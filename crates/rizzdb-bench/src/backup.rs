@@ -16,7 +16,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::{RngExt, SeedableRng};
@@ -40,6 +40,12 @@ pub struct BackupBenchOpts {
     pub backups: usize,
     /// The load's and the writers' seed.
     pub seed: u64,
+    /// Unmeasured writer warm-up before the backups window starts (`1 s` in the CLI benchmark).
+    pub warmup: Duration,
+    /// Minimum commits that must start and finish inside each window before closing it (`0` in the
+    /// CLI benchmark so `with` and `without` have exact equal wall-clock length; `>= 1` in small
+    /// smoke tests to synchronize on commit events rather than wall-clock scheduling).
+    pub min_window_commits: usize,
 }
 
 /// One backup of the series.
@@ -244,16 +250,18 @@ pub fn backup_bench(dir: &Path, dest: &Path, opts: &BackupBenchOpts) -> BackupBe
     report.load = t0.elapsed();
     let done = AtomicBool::new(false);
     let samples: Mutex<Vec<(Instant, Duration, bool)>> = Mutex::new(Vec::new());
+    let sample_cv = Condvar::new();
     let next_id = AtomicI64::new(opts.rows);
     let zipf = Zipf::default();
     let target = |i: usize| dest.join(format!("backup-{i}"));
     let mut source_rows = Vec::new();
     let mut backup_ts = rizzdb_core::Timestamp::ZERO;
     let (mut with, mut without) = (Instant::now(), Instant::now());
+    let mut without_end = without;
     std::thread::scope(|scope| {
         for w in 0..2u64 {
-            let (engine, done, samples, next_id, zipf) =
-                (&engine, &done, &samples, &next_id, &zipf);
+            let (engine, done, samples, sample_cv, next_id, zipf) =
+                (&engine, &done, &samples, &sample_cv, &next_id, &zipf);
             let seed = opts.seed;
             let interval = Duration::from_secs_f64(2.0 / opts.commit_rate);
             scope.spawn(move || {
@@ -267,15 +275,35 @@ pub fn backup_bench(dir: &Path, dest: &Path, opts: &BackupBenchOpts) -> BackupBe
                     let t = Instant::now();
                     let ok = write_one(engine, &mut rng, zipf, next_id);
                     samples.lock().expect("samples").push((t, t.elapsed(), ok));
+                    sample_cv.notify_all();
                 }
             });
         }
-        // The writers' first second is not measured.
-        std::thread::sleep(Duration::from_secs(1));
+        let wait_window_commits = |from: Instant, min_commits: usize| {
+            if min_commits == 0 {
+                return;
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut guard = samples.lock().expect("samples");
+            while guard.iter().filter(|(at, _, _)| *at >= from).count() < min_commits {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("writers did not record {min_commits} commit(s) within 30 s");
+                };
+                let (g, _) = sample_cv.wait_timeout(guard, rem).expect("sample_cv");
+                guard = g;
+            }
+        };
+        // The writers' warm-up is not measured.
+        if !opts.warmup.is_zero() {
+            std::thread::sleep(opts.warmup);
+        }
         with = Instant::now();
         let mut pin = None;
         for i in 0..opts.backups {
             if i + 1 == opts.backups {
+                // Ensure concurrent commits land inside the backups window before the final backup
+                // seals when event-synchronized mode is requested.
+                wait_window_commits(with, opts.min_window_commits);
                 pin = Some(engine.begin_read_only());
             }
             let dest_vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(target(i)).expect("dest"));
@@ -309,13 +337,18 @@ pub fn backup_bench(dir: &Path, dest: &Path, opts: &BackupBenchOpts) -> BackupBe
         };
         without = Instant::now();
         std::thread::sleep(length);
+        wait_window_commits(without, opts.min_window_commits);
+        without_end = if opts.min_window_commits > 0 {
+            Instant::now()
+        } else {
+            without + length
+        };
         done.store(true, Ordering::Release);
     });
-    let end = without + report.with.length;
     {
         let samples = samples.lock().expect("samples");
         report.with = window(&samples, with, with + report.with.length);
-        report.without = window(&samples, without, end);
+        report.without = window(&samples, without, without_end);
     }
     drop(engine);
     assert!(
