@@ -30,3 +30,5 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 
+- 2026-12-09 (ISS-w2e6): A cloud session's own instructions name a session branch to develop on, while AGENTS.md says to push to main also from cloud sessions; the review session had to decide which wins. One sentence in AGENTS.md saying that it overrides a session's designated branch (or that it does not) would remove the guess.
+- 2026-12-09 (ISS-w2e6): SQL has no statement to force a flush or compaction (CHECKPOINT is not parsed), so checking a storage-dependent result through psql needed a Rust program over Database::checkpoint/compact_table; a SQL CHECKPOINT/COMPACT would let a reviewer or an slt file cover memtable-versus-run differences.
