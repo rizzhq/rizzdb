@@ -463,6 +463,8 @@ name = "rizzdb-core"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rand",
+ "rand_chacha",
  "rizzdb-seed",
  "serde_json",
 ]
@@ -545,7 +547,6 @@ dependencies = [
  "rand",
  "rand_chacha",
  "rizzdb-core",
- "rizzdb-query",
  "rizzdb-seed",
 ]
 

@@ -15,6 +15,8 @@ serde_json.workspace = true
 # The RIZZDB_SEED proptest config (ADR-0011).
 rizzdb-seed.workspace = true
 proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 
 [lints]
 workspace = true

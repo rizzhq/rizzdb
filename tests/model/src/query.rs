@@ -6,8 +6,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use rizzdb_core::ast::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
 use rizzdb_core::{Column, DataType, Error, ResultBatch, Row, RowId, Value};
-use rizzdb_query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
 
 /// A reference result: the result set and, per cell, the allowed absolute error (`0` = exact,
 /// infinite = unchecked).
@@ -383,8 +383,8 @@ pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rizzdb_core::ast::{Query, avg, col, count, count_star, lit, max, min, sum};
     use rizzdb_core::{ColumnDef, ColumnId, TableDef, TableId};
-    use rizzdb_query::{Query, avg, col, count, count_star, lit, max, min, sum};
 
     fn table() -> TableDef {
         let c = |name: &str, data_type, nullable| ColumnDef {

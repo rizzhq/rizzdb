@@ -1,5 +1,6 @@
-//! Shared identifiers, schema, values and errors for RizzDB.
+//! Shared identifiers, schema, values, query AST and errors for RizzDB.
 
+pub mod ast;
 pub mod bands;
 pub mod batch;
 pub mod chunk;

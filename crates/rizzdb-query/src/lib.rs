@@ -54,7 +54,7 @@
 //! ```
 
 mod aggregate;
-mod ast;
+use rizzdb_core::ast;
 mod budget;
 pub mod cost;
 mod distinct;
@@ -69,7 +69,6 @@ mod reader;
 mod rewrite;
 pub mod sql;
 
-pub use ast::*;
 pub use budget::QueryMemoryPool;
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{
@@ -86,6 +85,10 @@ pub use logical::{JoinKind, LogicalPlan, Schema, explain_logical, logical_plan};
 pub use plan::{BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical};
 pub use reader::{Batches, Reader};
 pub use rewrite::{optimize, simplify_expr};
+pub use rizzdb_core::ast::{
+    AccessPath, Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, InList, Order, Query,
+    ResultSet, RowView, Rows, avg, col, count, count_star, lit, max, min, sum,
+};
 pub use sql::{
     PreparedDescription, PreparedSql, SqlArg, SqlQueryStats, SqlResult, execute_sql,
     execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, parse_sql, prepare_sql,

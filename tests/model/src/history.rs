@@ -16,7 +16,7 @@ use rizzdb_core::{
 
 use crate::query::{Expected, evaluate, matches};
 use crate::{Model, ModelTxn, TableDefInput};
-use rizzdb_query::{
+use rizzdb_core::ast::{
     Agg, Expr, Order, Query, ResultSet, avg, col, count, count_star, lit, max, min, sum,
 };
 
@@ -1566,7 +1566,7 @@ pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
 }
 
 fn agg_name(agg: &Agg) -> &'static str {
-    use rizzdb_query::AggFunc;
+    use rizzdb_core::ast::AggFunc;
     match agg.func {
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",

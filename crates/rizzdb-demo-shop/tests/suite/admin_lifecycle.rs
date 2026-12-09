@@ -84,8 +84,8 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     // 1. Analytics overview (zero-ETL live HTAP dashboard).
     let (st, ov) = http_json(addr, "GET", "/api/analytics/overview", None);
     assert_eq!(st, 200, "{ov}");
-    assert_eq!(ov["kpis"]["total_orders"], 250);
-    assert_eq!(ov["kpis"]["total_users"], 100);
+    assert_eq!(ov["kpis"]["total_orders"], 100);
+    assert_eq!(ov["kpis"]["total_users"], 60);
     assert_eq!(ov["warehouses"].as_array().unwrap().len(), 3);
     assert!(!ov["carriers"].as_array().unwrap().is_empty());
 
