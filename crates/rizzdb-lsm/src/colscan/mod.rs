@@ -371,7 +371,7 @@ impl LsmColumnScan {
     ) -> Result<Self> {
         let types: Vec<DataType> = def.columns.iter().map(|c| c.data_type).collect();
         let mut slots = columns.to_vec();
-        let filters: Arc<[(usize, ValueRange)]> = filters
+        let mut filters: Vec<(usize, ValueRange)> = filters
             .into_iter()
             .map(|(c, r)| {
                 let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
@@ -381,6 +381,15 @@ impl LsmColumnScan {
                 (k, r)
             })
             .collect();
+        // Evaluate point-equality filters (`col = lit`) before open/range filters (`ts >= lit`)
+        // so selective equalities prune groups before wide range columns are read.
+        filters.sort_by_key(|(_, r)| {
+            !matches!(
+                (&r.lower, &r.upper),
+                (std::ops::Bound::Included(a), std::ops::Bound::Included(b)) if a == b
+            )
+        });
+        let filters: Arc<[(usize, ValueRange)]> = filters.into();
         let text_filters: Arc<[(usize, TextFilter)]> = text_filters
             .into_iter()
             .map(|(c, f)| {

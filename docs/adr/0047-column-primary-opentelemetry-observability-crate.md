@@ -3,7 +3,7 @@ id: ADR-0047
 title: "Column-primary OpenTelemetry observability crate"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0130, ISS-0p4g]
+issues: [ISS-0130, ISS-0p4g, ISS-0143]
 ---
 
 # ADR-0047 — Column-primary OpenTelemetry observability crate
@@ -74,3 +74,24 @@ the full `DatabaseMetrics` snapshot and a deterministic `engine.status` (`health
 - **No idle DB writes.** Live sparkline history (`system.history`) is kept in a bounded
   in-memory ring buffer (120 samples) updated on poll, avoiding background DB writes when idle
   or breaking deterministic `otel_metrics` row counts in tests.
+
+### 2026-12-09, ISS-0143
+
+`OtelStore::overview`, `OtelStore::query_metrics`, and error-filtered `OtelStore::list_traces`
+replace client-side 50k-row `ORDER BY ... LIMIT 50000` scans with SQL-pushed columnar rollups:
+
+- **Pre-prepared 2-key SQL rollups (`RollupStmts`).** `overview()` pushes time-bucketing,
+  route grouping, error counting, and a 24-bin logarithmic `duration_us` histogram (with exact
+  per-bin `[MIN, MAX]` interpolation) into SQL `GROUP BY` queries whose keys stay within
+  `Aggregator`'s 2-key fast paths (`(I64, I64)` and `(Dict, I64)`), removing the 50k-row client
+  truncation bias while keeping exact counts/errors/averages and `<5%` quantile accuracy.
+- **Disjoint pushable entry-span predicates.** Entry spans (`http_route > ''`, non-HTTP
+  `kind = 2`, and non-HTTP non-SERVER `parent_span_id = ''`) are split into pushable `AND`
+  predicates so `ColumnScan` avoids scanning `parent_span_id` on HTTP spans and evaluates
+  `parent_span_id = ''` over raw encoded bytes. Independent overview rollups execute across a
+  balanced 2-thread `std::thread::scope` over concurrent MVCC `Connection`s (outside deterministic
+  storage simulation, `ADR-0011`).
+- **Metrics & error-trace pushdown.** `query_metrics()` pushes catalog discovery, bucketed
+  `AVG`/`MIN`/`MAX`/`COUNT` rollups, and latest-value queries into SQL `GROUP BY`; error-filtered
+  `list_traces()` resolves matching `trace_id`s through the `status_code = 2` bitmap index before
+  fetching only those traces' spans.

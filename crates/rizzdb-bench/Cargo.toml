@@ -15,6 +15,7 @@ rizzdb-txn.workspace = true
 rizzdb-query.workspace = true
 rizzdb-lsm.workspace = true
 rizzdb-events.workspace = true
+rizzdb-otel.workspace = true
 rizzdb = { workspace = true, default-features = false }
 stats_alloc.workspace = true
 

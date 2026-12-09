@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use rizzdb_core::{Column, ColumnVec, DataType, TextFilter, Value};
+use rizzdb_core::{Column, ColumnVec, DataType, Physical, TextFilter, Value, ValueRange};
 
 use crate::colblock::{packed_len, unpack_one};
 
@@ -11,10 +11,57 @@ use super::for_pack::{bias, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, for_each_offset, for_each_offset_range, slice_at};
 use super::{Checked, ChunkDict, Data, FusedCheck, ValueChunk};
 
+/// Borrowed text predicate evaluated directly over stored column bytes without allocating
+/// `Arc<str>` for non-matching rows.
+#[derive(Clone, Copy)]
+enum TextPred<'a> {
+    Like(&'a TextFilter),
+    Range(&'a ValueRange),
+}
+
+impl<'a> TextPred<'a> {
+    #[inline]
+    fn matches_str(self, s: &str) -> bool {
+        match self {
+            Self::Like(f) => f.matches_str(s),
+            Self::Range(r) => r.matches_physical(DataType::Text, Physical::Text(s)),
+        }
+    }
+
+    #[inline]
+    fn single_substring(self) -> Option<(&'a [u8], bool)> {
+        match self {
+            Self::Like(f) => f.single_substring(),
+            Self::Range(_) => None,
+        }
+    }
+
+    #[inline]
+    fn is_exact_empty(self) -> bool {
+        match self {
+            Self::Range(r) => matches!(
+                (&r.lower, &r.upper),
+                (
+                    std::ops::Bound::Included(Value::Text(lo)),
+                    std::ops::Bound::Included(Value::Text(hi)),
+                ) if lo.is_empty() && hi.is_empty()
+            ),
+            Self::Like(_) => false,
+        }
+    }
+}
+
 impl ValueChunk {
     /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR slot without NULLs.
     pub fn selects_i64(&self) -> bool {
         self.validity.is_none() && matches!(self.data, Data::For(_))
+    }
+
+    /// Whether this chunk is a non-dictionary `Text` slot (`Plain` or `Fsst`) where evaluating
+    /// a `ValueRange` directly over stored bytes avoids allocating `Arc<str>` for non-matching rows.
+    pub fn is_raw_text(&self) -> bool {
+        self.spec.data_type == DataType::Text
+            && matches!(self.data, Data::Plain { .. } | Data::Fsst { .. })
     }
 
     /// Code-domain filter: over slots `r` of a FOR slot without NULLs
@@ -104,6 +151,10 @@ impl ValueChunk {
     ///
     /// A chunk value rule (G9, G12).
     pub fn dict_text_matches(&self, filter: &TextFilter) -> Result<Option<Arc<[bool]>>, String> {
+        self.dict_text_matches_pred(TextPred::Like(filter))
+    }
+
+    fn dict_text_matches_pred(&self, filter: TextPred<'_>) -> Result<Option<Arc<[bool]>>, String> {
         let Data::DictText {
             k,
             fsst,
@@ -169,11 +220,46 @@ impl ValueChunk {
     /// # Panics
     ///
     /// If the chunk is not a `Text` slot or `r` is not within `0..len()`.
-    #[allow(clippy::too_many_lines)]
     pub fn select_text(
         &self,
         r: Range<usize>,
         filter: &TextFilter,
+        dict_pass: Option<&[bool]>,
+        fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        self.select_text_pred(r, TextPred::Like(filter), dict_pass, fused, kept, out)
+    }
+
+    /// Evaluates a `ValueRange` directly over the stored bytes of a `Text` slot `r` without
+    /// allocating `Arc<str>` for non-matching rows. Appends relative indices `0..r.len()` of
+    /// matching rows to `kept`; when `out` is `Some`, appends only the matching rows' values.
+    /// Returns the number of non-NULL values evaluated.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G8, G9, G12).
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not a `Text` slot or `r` is not within `0..len()`.
+    pub fn select_text_range(
+        &self,
+        r: Range<usize>,
+        range: &ValueRange,
+        fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        self.select_text_pred(r, TextPred::Range(range), None, fused, kept, out)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn select_text_pred(
+        &self,
+        r: Range<usize>,
+        filter: TextPred<'_>,
         dict_pass: Option<&[bool]>,
         mut fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
@@ -224,7 +310,7 @@ impl ValueChunk {
                     Some(p) => p,
                     None => {
                         owned_pass = self
-                            .dict_text_matches(filter)?
+                            .dict_text_matches_pred(filter)?
                             .expect("DictText produces a mask");
                         &owned_pass
                     }
@@ -544,6 +630,7 @@ impl ValueChunk {
                     ));
                 }
                 let mut scratch = Vec::new();
+                let skip_nonempty = self.checked == Checked::Full && filter.is_exact_empty();
                 if self.validity.is_none() {
                     let mut p = p_start;
                     for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
@@ -552,16 +639,23 @@ impl ValueChunk {
                                 "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
                             ));
                         }
-                        let dec = table.decompress_slice(
-                            &data_bytes[prev_off as usize..hi_u64 as usize],
-                            &mut scratch,
-                        )?;
-                        let s = std::str::from_utf8(dec)
-                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                        if filter.matches_str(s) {
-                            kept.push(p - r.start);
-                            if let Some(col) = out.as_deref_mut() {
-                                col.push(&Value::text(s));
+                        let raw = &data_bytes[prev_off as usize..hi_u64 as usize];
+                        if raw.is_empty() {
+                            if filter.matches_str("") {
+                                kept.push(p - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    col.push(&Value::text(""));
+                                }
+                            }
+                        } else if !skip_nonempty {
+                            let dec = table.decompress_slice(raw, &mut scratch)?;
+                            let s = std::str::from_utf8(dec)
+                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                            if filter.matches_str(s) {
+                                kept.push(p - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    col.push(&Value::text(s));
+                                }
                             }
                         }
                         prev_off = hi_u64;
@@ -579,16 +673,23 @@ impl ValueChunk {
                                 "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
                             ));
                         }
-                        let dec = table.decompress_slice(
-                            &data_bytes[prev_off as usize..hi_u64 as usize],
-                            &mut scratch,
-                        )?;
-                        let s = std::str::from_utf8(dec)
-                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                        if filter.matches_str(s) {
-                            kept.push(slot - r.start);
-                            if let Some(col) = out.as_deref_mut() {
-                                col.push(&Value::text(s));
+                        let raw = &data_bytes[prev_off as usize..hi_u64 as usize];
+                        if raw.is_empty() {
+                            if filter.matches_str("") {
+                                kept.push(slot - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    col.push(&Value::text(""));
+                                }
+                            }
+                        } else if !skip_nonempty {
+                            let dec = table.decompress_slice(raw, &mut scratch)?;
+                            let s = std::str::from_utf8(dec)
+                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                            if filter.matches_str(s) {
+                                kept.push(slot - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    col.push(&Value::text(s));
+                                }
                             }
                         }
                         prev_off = hi_u64;
@@ -621,6 +722,34 @@ impl ValueChunk {
         sel: &[u32],
         filter: &TextFilter,
         kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        self.select_text_pred_candidates(sel, TextPred::Like(filter), kept, out)
+    }
+
+    /// Evaluates a `ValueRange` directly on the candidate slot positions `sel` of a `Text` slot
+    /// without allocating `Arc<str>` for non-matching rows. Appends indices into `sel`
+    /// (`0..sel.len()`) of passing candidates to `kept`, and when `out` is `Some` appends only the
+    /// matching rows' values. Returns the number of non-NULL values evaluated.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G8, G9, G12).
+    pub fn select_text_range_candidates(
+        &self,
+        sel: &[u32],
+        range: &ValueRange,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        self.select_text_pred_candidates(sel, TextPred::Range(range), kept, out)
+    }
+
+    fn select_text_pred_candidates(
+        &self,
+        sel: &[u32],
+        filter: TextPred<'_>,
+        kept: &mut Vec<usize>,
         mut out: Option<&mut Column>,
     ) -> Result<u64, String> {
         assert_eq!(self.spec.data_type, DataType::Text);
@@ -629,6 +758,7 @@ impl ValueChunk {
         }
         let b = self.body();
         let mut evaluated = 0u64;
+        let skip_nonempty = self.checked == Checked::Full && filter.is_exact_empty();
         match &self.data {
             Data::DictText {
                 k,
@@ -686,6 +816,9 @@ impl ValueChunk {
                     evaluated += 1;
                     let p = self.data_index(i);
                     let raw = slice_at(b, offsets, bytes, p, "PLAIN offsets")?;
+                    if skip_nonempty && !raw.is_empty() {
+                        continue;
+                    }
                     let s =
                         std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
                     if filter.matches_str(s) {
@@ -710,6 +843,18 @@ impl ValueChunk {
                     evaluated += 1;
                     let p = self.data_index(i);
                     let raw = slice_at(b, offsets, bytes, p, "FSST offsets")?;
+                    if raw.is_empty() {
+                        if filter.matches_str("") {
+                            kept.push(x);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(""));
+                            }
+                        }
+                        continue;
+                    }
+                    if skip_nonempty {
+                        continue;
+                    }
                     let dec = table.decompress_slice(raw, &mut scratch)?;
                     let s =
                         std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;

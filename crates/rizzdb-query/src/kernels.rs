@@ -1208,6 +1208,21 @@ pub(crate) fn single_i64_key_hash(x: i64) -> u64 {
     h.folded()
 }
 
+/// [`key_hash`] of a non-NULL `(Text, I64)` (when `text_first`) or `(I64, Text)` pair given the
+/// precomputed [`text_hash`] of the text key, without allocating a `Vec<Value>`.
+#[inline]
+pub(crate) fn pair_text_i64_key_hash(th: u64, x: i64, text_first: bool) -> u64 {
+    let mut h = FxHasher::default();
+    if text_first {
+        h.write_u64(th);
+        h.write_u64(x as u64);
+    } else {
+        h.write_u64(x as u64);
+        h.write_u64(th);
+    }
+    h.folded()
+}
+
 /// [`key_hash`] of a single `NULL` key, without allocating a `Vec<Value>`.
 #[inline]
 pub(crate) fn single_null_key_hash() -> u64 {

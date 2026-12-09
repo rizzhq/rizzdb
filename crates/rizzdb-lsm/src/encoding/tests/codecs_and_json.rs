@@ -607,6 +607,125 @@ fn select_text_equals_decode_then_filter() {
 }
 
 #[test]
+fn select_text_range_equals_decode_then_filter() {
+    use std::ops::Bound;
+
+    // Short unique strings -> Plain encoding.
+    let mut plain_vals: Vec<Value> = (0..120)
+        .map(|k| {
+            if k % 11 == 0 {
+                Value::Null
+            } else if k % 5 == 0 {
+                Value::text("")
+            } else {
+                Value::text(&format!("p{k:03x}"))
+            }
+        })
+        .collect();
+    plain_vals[1] = Value::text("alpha");
+    plain_vals[2] = Value::text("zeta");
+
+    // Long repetitive unique strings -> Fsst encoding.
+    let fsst_vals: Vec<Value> = (0..160)
+        .map(|k| {
+            if k % 13 == 0 {
+                Value::Null
+            } else if k % 7 == 0 {
+                Value::text("")
+            } else {
+                Value::text(&format!(
+                    "https://api.example.com/v1/traces/{k:08x}/spans/parent-{k:04x}-payload"
+                ))
+            }
+        })
+        .collect();
+
+    let sp = spec(DataType::Text, true);
+    let datasets = [
+        ("plain", &plain_vals, Encoding::Plain),
+        ("fsst", &fsst_vals, Encoding::Fsst),
+    ];
+    let ranges = [
+        ValueRange {
+            column: rizzdb_core::ColumnId::ZERO,
+            lower: Bound::Included(Value::text("")),
+            upper: Bound::Included(Value::text("")),
+        },
+        ValueRange {
+            column: rizzdb_core::ColumnId::ZERO,
+            lower: Bound::Excluded(Value::text("")),
+            upper: Bound::Unbounded,
+        },
+        ValueRange {
+            column: rizzdb_core::ColumnId::ZERO,
+            lower: Bound::Included(Value::text("https://api.example.com/v1/traces/00000010")),
+            upper: Bound::Excluded(Value::text("https://api.example.com/v1/traces/00000050")),
+        },
+    ];
+    for (name, vals, want_enc) in datasets {
+        let (enc, bytes) = encode(sp, vals);
+        assert_eq!(enc, want_enc, "{name}");
+        let refs: Vec<&Value> = vals.iter().filter(|v| !matches!(v, Value::Null)).collect();
+        let nulls = vals.iter().filter(|v| matches!(v, Value::Null)).count() as u32;
+        let zone = Zone::of(&refs, nulls);
+        let n = vals.len() as u32;
+        let full = ValueChunk::full_zoned(bytes.clone(), sp, n, Some(&zone)).unwrap();
+        let structural = ValueChunk::structural(bytes, sp, n).unwrap();
+        let sel: Vec<u32> = (0..n).step_by(3).collect();
+        for (mode, chunk) in [("full", &full), ("structural", &structural)] {
+            for range in &ranges {
+                let want_idx: Vec<usize> = vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| range.matches(v))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let want_vals: Vec<Value> = want_idx.iter().map(|&idx| vals[idx].clone()).collect();
+                let mut kept = Vec::new();
+                let mut col = Column::empty(DataType::Text);
+                let mut f = FusedCheck::new(chunk);
+                chunk
+                    .select_text_range(
+                        0..vals.len(),
+                        range,
+                        Some(&mut f),
+                        &mut kept,
+                        Some(&mut col),
+                    )
+                    .unwrap();
+                f.finish(chunk, Some(&zone)).unwrap();
+                assert_eq!(kept, want_idx, "{name} {mode} range={range:?}");
+                assert_eq!(decoded_of(&col), want_vals, "{name} {mode} vals");
+
+                let want_c_idx: Vec<usize> = sel
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| range.matches(&vals[**s as usize]))
+                    .map(|(x, _)| x)
+                    .collect();
+                let want_c_vals: Vec<Value> = want_c_idx
+                    .iter()
+                    .map(|&x| vals[sel[x] as usize].clone())
+                    .collect();
+                let mut c_kept = Vec::new();
+                let mut c_col = Column::empty(DataType::Text);
+                chunk
+                    .select_text_range_candidates(&sel, range, &mut c_kept, Some(&mut c_col))
+                    .unwrap();
+                assert_eq!(c_kept, want_c_idx, "{name} {mode} cands");
+                assert_eq!(decoded_of(&c_col), want_c_vals, "{name} {mode} cand vals");
+
+                let mut c_kept_no_out = Vec::new();
+                chunk
+                    .select_text_range_candidates(&sel, range, &mut c_kept_no_out, None)
+                    .unwrap();
+                assert_eq!(c_kept_no_out, want_c_idx, "{name} {mode} cands no_out");
+            }
+        }
+    }
+}
+
+#[test]
 fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
     // 1. RLE Int64: 10 runs of 400 values each across a wide range -> RLE beats FOR and DICT.
     let i64_vals: Vec<Value> = (0..4_000)

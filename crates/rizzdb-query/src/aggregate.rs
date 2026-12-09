@@ -1116,9 +1116,11 @@ impl<'q> Aggregator<'q> {
             [c0, c1] => match (c0.data(), c1.data()) {
                 (ColumnVec::Int64(xs), ColumnVec::Dict(d)) => {
                     self.int_dict_pair_group_of_whole(c0, xs, c1, d, false, out)
+                        || self.int_dict_hash_pair_group_of_whole(c0, xs, c1, d, false, out)
                 }
                 (ColumnVec::Dict(d), ColumnVec::Int64(xs)) => {
                     self.int_dict_pair_group_of_whole(c1, xs, c0, d, true, out)
+                        || self.int_dict_hash_pair_group_of_whole(c1, xs, c0, d, true, out)
                 }
                 (ColumnVec::Int64(x0), ColumnVec::Int64(x1)) => {
                     self.int_int_pair_group_of_whole(c0, x0, c1, x1, out)
@@ -1438,7 +1440,9 @@ impl<'q> Aggregator<'q> {
     }
 
     /// Whole-batch 2-key `(I64, Dict)` (`dict_first == false`) or `(Dict, I64)` (`dict_first == true`)
-    /// direct 2D group lookup into `out` (`int_span * dict.len() <= DENSE_GROUP_MAX`).
+    /// direct 2D group lookup into `out` (`int_span * dict.len() <= DENSE_PAIR_MAX`). Larger
+    /// products fall through to [`Self::int_dict_hash_pair_group_of_whole`] so multi-group scans
+    /// with distinct per-group dictionaries do not repeatedly copy a large sparse 2D table.
     fn int_dict_pair_group_of_whole(
         &mut self,
         int_col: &Column,
@@ -1448,16 +1452,17 @@ impl<'q> Aggregator<'q> {
         dict_first: bool,
         out: &mut Vec<u32>,
     ) -> bool {
+        const DENSE_PAIR_MAX: usize = 4_096;
         let dict_len = d.dict.len();
         if dict_len == 0
             || !d.extra().is_empty()
-            || dict_len > DENSE_GROUP_MAX
+            || dict_len > DENSE_PAIR_MAX
             || !crate::kernels::all_valid(int_col.validity())
             || !crate::kernels::all_valid(dict_col.validity())
         {
             return false;
         }
-        let max_int_span = DENSE_GROUP_MAX / dict_len;
+        let max_int_span = DENSE_PAIR_MAX / dict_len;
         let mut cache = match std::mem::take(&mut self.dense) {
             DenseGroups::IntDict(c) if std::sync::Arc::ptr_eq(&c.dict, &d.dict) => c,
             DenseGroups::IntDict(c) => {
@@ -1546,6 +1551,101 @@ impl<'q> Aggregator<'q> {
             i += 1;
         }
         self.dense = DenseGroups::IntDict(cache);
+        true
+    }
+
+    /// Whole-batch 2-key `(I64, Dict)` / `(Dict, I64)` typed hash lookup into `out` when the
+    /// 2D dense cache would exceed `DENSE_PAIR_MAX`: pre-hashes each batch dictionary entry once,
+    /// batches 64-way `GroupTable::touch` prefetches, and avoids `Vec<Value>` allocations.
+    fn int_dict_hash_pair_group_of_whole(
+        &mut self,
+        int_col: &Column,
+        xs: &[i64],
+        dict_col: &Column,
+        d: &rizzdb_core::Dict,
+        dict_first: bool,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        let dict_idx = usize::from(!dict_first);
+        let int_idx = usize::from(dict_first);
+        if d.dict.is_empty()
+            || !d.extra().is_empty()
+            || !crate::kernels::all_valid(int_col.validity())
+            || !crate::kernels::all_valid(dict_col.validity())
+            || !matches!(self.keys[dict_idx].data(), ColumnVec::Text(_))
+            || !matches!(self.keys[int_idx].data(), ColumnVec::Int64(_))
+        {
+            return false;
+        }
+        let dict_hashes: Vec<u64> = d
+            .dict
+            .iter()
+            .map(|s| crate::kernels::text_hash(s))
+            .collect();
+        out.clear();
+        out.reserve(xs.len());
+        let mut last_key: Option<(u32, i64, u32)> = None;
+        let mut hashes = [0u64; 64];
+        let mut is_repeat = [false; 64];
+        let mut base = 0usize;
+        while base < xs.len() {
+            let chunk_len = (xs.len() - base).min(64);
+            let mut nh = 0usize;
+            let mut prev = last_key.map(|(c, x, _)| (c, x));
+            for (k, rep) in is_repeat.iter_mut().enumerate().take(chunk_len) {
+                let r = base + k;
+                let code = d.codes[r];
+                let x = xs[r];
+                let same = prev == Some((code, x));
+                *rep = same;
+                if !same {
+                    hashes[nh] = crate::kernels::pair_text_i64_key_hash(
+                        dict_hashes[code as usize],
+                        x,
+                        dict_first,
+                    );
+                    nh += 1;
+                    prev = Some((code, x));
+                }
+            }
+            if nh > 0 {
+                self.table.touch(&hashes[..nh]);
+            }
+            let mut hi = 0usize;
+            for (k, &rep) in is_repeat.iter().enumerate().take(chunk_len) {
+                let r = base + k;
+                let g = if rep {
+                    last_key.expect("repeat implies previous key").2
+                } else {
+                    let h = hashes[hi];
+                    hi += 1;
+                    let code = d.codes[r];
+                    let x = xs[r];
+                    let s = &d.dict[code as usize];
+                    let found = self.table.find(h, |g| {
+                        self.keys[int_idx].validity()[g]
+                            && self.keys[dict_idx].validity()[g]
+                            && matches!(self.keys[int_idx].data(), ColumnVec::Int64(v) if v[g] == x)
+                            && matches!(
+                                self.keys[dict_idx].data(),
+                                ColumnVec::Text(v) if std::sync::Arc::ptr_eq(s, &v[g]) || **s == *v[g]
+                            )
+                    });
+                    let g = match found {
+                        Some(g) => g,
+                        None => {
+                            self.keys[dict_idx].push_arc_str(std::sync::Arc::clone(s));
+                            self.keys[int_idx].push_i64(x);
+                            self.new_group(h)
+                        }
+                    };
+                    last_key = Some((code, x, g));
+                    g
+                };
+                out.push(g);
+            }
+            base += chunk_len;
+        }
         true
     }
 

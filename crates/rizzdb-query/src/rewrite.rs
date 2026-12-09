@@ -56,19 +56,36 @@ pub fn simplify_expr(expr: BoundExpr) -> BoundExpr {
         BoundExpr::Cmp(op, a, b) => {
             let a = simplify_expr(*a);
             let b = simplify_expr(*b);
-            match (a, b) {
-                (BoundExpr::Literal(va), BoundExpr::Literal(vb)) => match va.sql_cmp(&vb) {
-                    None => BoundExpr::Literal(Value::Null),
-                    Some(ord) => BoundExpr::Literal(Value::Bool(op.holds(ord))),
-                },
+            let (op, a, b) = match (a, b) {
+                (BoundExpr::Literal(va), BoundExpr::Literal(vb)) => {
+                    return match va.sql_cmp(&vb) {
+                        None => BoundExpr::Literal(Value::Null),
+                        Some(ord) => BoundExpr::Literal(Value::Bool(op.holds(ord))),
+                    };
+                }
                 // Normalize `literal op column` -> `column op.flipped() literal`.
-                (BoundExpr::Literal(v), BoundExpr::Column(c, t)) => BoundExpr::Cmp(
-                    op.flipped(),
-                    Box::new(BoundExpr::Column(c, t)),
-                    Box::new(BoundExpr::Literal(v)),
-                ),
-                (a, b) => BoundExpr::Cmp(op, Box::new(a), Box::new(b)),
-            }
+                (BoundExpr::Literal(v), BoundExpr::Column(c, t)) => {
+                    (op.flipped(), BoundExpr::Column(c, t), BoundExpr::Literal(v))
+                }
+                (a, b) => (op, a, b),
+            };
+            // Exact in 3VL: `""` (and `b""`) is the minimum value of `Text` (`Bytes`), so
+            // `col != ''` and `col > ''` agree on NULL, empty, and non-empty values while
+            // turning `!=` into a pushable `ValueRange`.
+            let op = match (&op, &a, &b) {
+                (
+                    CmpOp::Ne,
+                    BoundExpr::Column(_, DataType::Text),
+                    BoundExpr::Literal(Value::Text(s)),
+                ) if s.is_empty() => CmpOp::Gt,
+                (
+                    CmpOp::Ne,
+                    BoundExpr::Column(_, DataType::Bytes),
+                    BoundExpr::Literal(Value::Bytes(bs)),
+                ) if bs.is_empty() => CmpOp::Gt,
+                _ => op,
+            };
+            BoundExpr::Cmp(op, Box::new(a), Box::new(b))
         }
         BoundExpr::Not(inner) => match simplify_expr(*inner) {
             BoundExpr::Literal(Value::Bool(b)) => BoundExpr::Literal(Value::Bool(!b)),
@@ -76,7 +93,7 @@ pub fn simplify_expr(expr: BoundExpr) -> BoundExpr {
             // Exact in 3VL: NOT (NOT x) == x.
             BoundExpr::Not(x) => *x,
             // Exact in 3VL: if either side is NULL, both sides yield NULL.
-            BoundExpr::Cmp(op, a, b) => BoundExpr::Cmp(op.negated(), a, b),
+            BoundExpr::Cmp(op, a, b) => simplify_expr(BoundExpr::Cmp(op.negated(), a, b)),
             // De Morgan's laws are exact in 3VL.
             BoundExpr::And(a, b) => simplify_expr(BoundExpr::Or(
                 Box::new(BoundExpr::Not(a)),
@@ -1036,5 +1053,42 @@ mod tests {
             matches!(opt_nested, LogicalPlan::Limit { count: 3, .. }),
             "{opt_nested}"
         );
+    }
+
+    #[test]
+    fn ne_empty_rewrites_to_gt_empty() {
+        let def = table("t", &[("s", DataType::Text), ("b", DataType::Bytes)]);
+        for expr in [
+            BoundExpr::Cmp(
+                CmpOp::Ne,
+                Box::new(BoundExpr::Column(ColumnId::new(0), DataType::Text)),
+                Box::new(BoundExpr::Literal(Value::text(""))),
+            ),
+            BoundExpr::Not(Box::new(BoundExpr::Cmp(
+                CmpOp::Eq,
+                Box::new(BoundExpr::Column(ColumnId::new(0), DataType::Text)),
+                Box::new(BoundExpr::Literal(Value::text(""))),
+            ))),
+        ] {
+            let simplified = simplify_expr(expr);
+            assert!(
+                matches!(
+                    simplified,
+                    BoundExpr::Cmp(CmpOp::Gt, _, ref lit)
+                        if matches!(lit.as_ref(), BoundExpr::Literal(Value::Text(s)) if s.is_empty())
+                ),
+                "expected s > '', got {simplified}"
+            );
+        }
+        let b_ne = simplify_expr(BoundExpr::Cmp(
+            CmpOp::Ne,
+            Box::new(BoundExpr::Column(ColumnId::new(1), DataType::Bytes)),
+            Box::new(BoundExpr::Literal(Value::Bytes(vec![].into()))),
+        ));
+        assert!(
+            matches!(b_ne, BoundExpr::Cmp(CmpOp::Gt, _, _)),
+            "expected b > b'', got {b_ne}"
+        );
+        let _ = def;
     }
 }

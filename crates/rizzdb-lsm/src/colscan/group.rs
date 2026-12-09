@@ -728,6 +728,68 @@ impl LsmColumnScan {
                         .then(|| passed.clone());
                         filtered.push((fk, Decoded::Rows(col, rows)));
                         kept = Some(passed);
+                    } else if vc.is_raw_text() {
+                        let need_out = fk < self.columns && !filtered.iter().any(|(c, _)| *c == fk);
+                        let mut col = need_out.then(|| Column::empty(vc.spec().data_type));
+                        if kept.is_none() && n == r.len() {
+                            let mut passed = Vec::new();
+                            let evaluated = self.folded(i, fk, vc, r.clone(), |fused| {
+                                vc.select_text_range(
+                                    r.clone(),
+                                    range,
+                                    fused,
+                                    &mut passed,
+                                    col.as_mut(),
+                                )
+                            })?;
+                            self.stats.values_decoded += r.len() as u64;
+                            self.stats.scan.filter_evaluations += evaluated;
+                            if let Some(col) = col {
+                                let rows = (at + 1 < filters.len()
+                                    || !self.text_filters.is_empty()
+                                    || !self.json_filters.is_empty())
+                                .then(|| passed.clone());
+                                filtered.push((fk, Decoded::Rows(col, rows)));
+                            }
+                            kept = Some(passed);
+                        } else {
+                            let narrowed: Option<Vec<u32>> = kept
+                                .as_ref()
+                                .map(|kept| kept.iter().map(|x| cands.put(*x)).collect());
+                            let all;
+                            let at_puts = match (&narrowed, cands) {
+                                (Some(narrowed), _) => narrowed.as_slice(),
+                                (None, Candidates::Listed { puts, .. }) => puts,
+                                (None, Candidates::Run { .. }) => {
+                                    all = (0..n).map(|x| cands.put(x)).collect::<Vec<u32>>();
+                                    all.as_slice()
+                                }
+                            };
+                            let mut passed_idx = Vec::new();
+                            let evaluated = vc
+                                .select_text_range_candidates(
+                                    at_puts,
+                                    range,
+                                    &mut passed_idx,
+                                    col.as_mut(),
+                                )
+                                .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            self.stats.values_decoded += m as u64;
+                            self.stats.scan.filter_evaluations += evaluated;
+                            let prev = kept.take();
+                            let next_kept: Vec<usize> = match &prev {
+                                None => passed_idx,
+                                Some(prev) => passed_idx.iter().map(|&idx| prev[idx]).collect(),
+                            };
+                            if let Some(col) = col {
+                                let rows = (at + 1 < filters.len()
+                                    || !self.text_filters.is_empty()
+                                    || !self.json_filters.is_empty())
+                                .then(|| next_kept.clone());
+                                filtered.push((fk, Decoded::Rows(col, rows)));
+                            }
+                            kept = Some(next_kept);
+                        }
                     } else if 8 * m >= r.len() {
                         let col = self.decode_over(i, fk, vc, &r)?;
                         // `select` over the range: every value decoded is tested.

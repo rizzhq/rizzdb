@@ -155,6 +155,274 @@ pub fn now_unix_ns() -> i64 {
     i64::try_from(nanos).unwrap_or(i64::MAX)
 }
 
+const LAT_BIN_COUNT: usize = 24;
+const LAT_EDGES_US: [i64; LAT_BIN_COUNT - 1] = [
+    100, 200, 350, 600, 1_000, 1_600, 2_500, 4_000, 6_500, 10_000, 16_000, 25_000, 40_000, 65_000,
+    100_000, 160_000, 260_000, 420_000, 700_000, 1_200_000, 2_000_000, 4_000_000, 10_000_000,
+];
+
+fn lat_bin_case_sql() -> String {
+    use std::fmt::Write as _;
+    let mut sql = String::from("CASE");
+    for (i, edge) in LAT_EDGES_US.iter().enumerate() {
+        let _ = write!(sql, " WHEN duration_us < {edge} THEN {i}");
+    }
+    let _ = write!(sql, " ELSE {} END", LAT_BIN_COUNT - 1);
+    sql
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatBin {
+    count: u64,
+    min_us: i64,
+    max_us: i64,
+}
+
+impl Default for LatBin {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            min_us: i64::MAX,
+            max_us: i64::MIN,
+        }
+    }
+}
+
+impl LatBin {
+    fn merge(&mut self, count: u64, min_us: i64, max_us: i64) {
+        if count == 0 {
+            return;
+        }
+        self.count += count;
+        self.min_us = self.min_us.min(min_us);
+        self.max_us = self.max_us.max(max_us);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LatHist {
+    bins: [LatBin; LAT_BIN_COUNT],
+    total: u64,
+}
+
+impl Default for LatHist {
+    fn default() -> Self {
+        Self {
+            bins: [LatBin::default(); LAT_BIN_COUNT],
+            total: 0,
+        }
+    }
+}
+
+impl LatHist {
+    fn add_bin(&mut self, idx: usize, count: u64, min_us: i64, max_us: i64) {
+        if count == 0 {
+            return;
+        }
+        let b = idx.min(LAT_BIN_COUNT - 1);
+        self.bins[b].merge(count, min_us, max_us);
+        self.total += count;
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn percentile_ms(&self, p: f64) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        let target = (p / 100.0) * (self.total - 1) as f64;
+        let mut seen = 0u64;
+        for bin in &self.bins {
+            if bin.count == 0 {
+                continue;
+            }
+            if (seen + bin.count) as f64 > target {
+                if bin.count == 1 || bin.min_us >= bin.max_us {
+                    return bin.min_us as f64 / 1_000.0;
+                }
+                let offset = (target - seen as f64).clamp(0.0, (bin.count - 1) as f64);
+                let frac = offset / (bin.count - 1) as f64;
+                let us = bin.min_us as f64 + frac * (bin.max_us - bin.min_us) as f64;
+                return us / 1_000.0;
+            }
+            seen += bin.count;
+        }
+        0.0
+    }
+}
+
+struct RollupStmts {
+    ov_services_all: PreparedStatement,
+    ov_services_svc: PreparedStatement,
+    ov_buckets_http_all: PreparedStatement,
+    ov_buckets_http_svc: PreparedStatement,
+    ov_routes_http_all: PreparedStatement,
+    ov_routes_http_svc: PreparedStatement,
+    ov_non_http_server_all: PreparedStatement,
+    ov_non_http_server_svc: PreparedStatement,
+    ov_non_http_root_all: PreparedStatement,
+    ov_non_http_root_svc: PreparedStatement,
+    ov_bucket_db_all: PreparedStatement,
+    ov_bucket_db_svc: PreparedStatement,
+    ov_logs_all: PreparedStatement,
+    ov_logs_svc: PreparedStatement,
+    ov_metrics_all: PreparedStatement,
+    ov_metrics_svc: PreparedStatement,
+    metrics_catalog: PreparedStatement,
+    metrics_series_all: PreparedStatement,
+    metrics_series_svc: PreparedStatement,
+    metrics_latest_all: PreparedStatement,
+    metrics_latest_svc: PreparedStatement,
+}
+
+impl RollupStmts {
+    fn prepare(db: &Database) -> Result<Self> {
+        let lb = lat_bin_case_sql();
+        let err_sum = "SUM(CASE WHEN status_code = 2 OR http_status >= 500 THEN 1 ELSE 0 END)";
+        let method_code = "CASE http_method WHEN 'GET' THEN 1 WHEN 'POST' THEN 2 WHEN 'PUT' THEN 3 \
+                           WHEN 'PATCH' THEN 4 WHEN 'DELETE' THEN 5 WHEN 'HEAD' THEN 6 \
+                           WHEN 'OPTIONS' THEN 7 ELSE 0 END";
+        let ml_expr = format!("({method_code}) * 24 + ({lb})");
+        let other_k = format!("((start_ns - $1) / $2) * 24 + ({lb})");
+
+        Ok(Self {
+            ov_services_all: db.prepare(
+                "SELECT service, COUNT(*) AS spans, \
+                        SUM(CASE WHEN http_route = '' AND kind = 2 THEN 1 ELSE 0 END) AS nh_srv_cnt \
+                 FROM otel_spans WHERE start_ns >= $1 GROUP BY service",
+            )?,
+            ov_services_svc: db.prepare(
+                "SELECT service, COUNT(*) AS spans, \
+                        SUM(CASE WHEN http_route = '' AND kind = 2 THEN 1 ELSE 0 END) AS nh_srv_cnt \
+                 FROM otel_spans WHERE start_ns >= $1 AND service = $2 GROUP BY service",
+            )?,
+            ov_buckets_http_all: db.prepare(&format!(
+                "SELECT (start_ns - $1) / $2 AS b, {lb} AS lb, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, SUM(duration_us) AS dur_sum, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND http_route > '' \
+                 GROUP BY (start_ns - $1) / $2, {lb}"
+            ))?,
+            ov_buckets_http_svc: db.prepare(&format!(
+                "SELECT (start_ns - $1) / $2 AS b, {lb} AS lb, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, SUM(duration_us) AS dur_sum, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $3 AND http_route > '' \
+                 GROUP BY (start_ns - $1) / $2, {lb}"
+            ))?,
+            ov_routes_http_all: db.prepare(&format!(
+                "SELECT http_route, {ml_expr} AS ml, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max, \
+                        MIN(http_method) AS m \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND http_route > '' \
+                 GROUP BY http_route, {ml_expr}"
+            ))?,
+            ov_routes_http_svc: db.prepare(&format!(
+                "SELECT http_route, {ml_expr} AS ml, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max, \
+                        MIN(http_method) AS m \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $2 AND http_route > '' \
+                 GROUP BY http_route, {ml_expr}"
+            ))?,
+            ov_non_http_server_all: db.prepare(&format!(
+                "SELECT name, {other_k} AS k, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, SUM(duration_us) AS dur_sum, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND http_route = '' AND kind = 2 \
+                 GROUP BY name, {other_k}"
+            ))?,
+            ov_non_http_server_svc: db.prepare(&format!(
+                "SELECT name, {other_k} AS k, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, SUM(duration_us) AS dur_sum, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $3 AND http_route = '' AND kind = 2 \
+                 GROUP BY name, {other_k}"
+            ))?,
+            ov_non_http_root_all: db.prepare(&format!(
+                "SELECT name, {other_k} AS k, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, SUM(duration_us) AS dur_sum, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND http_route = '' AND kind != 2 AND parent_span_id = '' \
+                 GROUP BY name, {other_k}"
+            ))?,
+            ov_non_http_root_svc: db.prepare(&format!(
+                "SELECT name, {other_k} AS k, \
+                        COUNT(*) AS reqs, {err_sum} AS errs, SUM(duration_us) AS dur_sum, \
+                        MIN(duration_us) AS dur_min, MAX(duration_us) AS dur_max \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $3 AND http_route = '' AND kind != 2 AND parent_span_id = '' \
+                 GROUP BY name, {other_k}"
+            ))?,
+            ov_bucket_db_all: db.prepare(
+                "SELECT (start_ns - $1) / $2 AS b, COUNT(*) AS db_cnt, SUM(duration_us) AS db_dur_us \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND name LIKE 'rizzdb.%' \
+                 GROUP BY (start_ns - $1) / $2",
+            )?,
+            ov_bucket_db_svc: db.prepare(
+                "SELECT (start_ns - $1) / $2 AS b, COUNT(*) AS db_cnt, SUM(duration_us) AS db_dur_us \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $3 AND name LIKE 'rizzdb.%' \
+                 GROUP BY (start_ns - $1) / $2",
+            )?,
+            ov_logs_all: db.prepare(
+                "SELECT COUNT(*) AS total, \
+                        SUM(CASE WHEN severity_num >= 17 THEN 1 ELSE 0 END) AS errs \
+                 FROM otel_logs WHERE timestamp_ns >= $1",
+            )?,
+            ov_logs_svc: db.prepare(
+                "SELECT COUNT(*) AS total, \
+                        SUM(CASE WHEN severity_num >= 17 THEN 1 ELSE 0 END) AS errs \
+                 FROM otel_logs WHERE timestamp_ns >= $1 AND service = $2",
+            )?,
+            ov_metrics_all: db.prepare(
+                "SELECT COUNT(*) AS c FROM otel_metrics WHERE timestamp_ns >= $1",
+            )?,
+            ov_metrics_svc: db.prepare(
+                "SELECT COUNT(*) AS c FROM otel_metrics WHERE timestamp_ns >= $1 AND service = $2",
+            )?,
+            metrics_catalog: db.prepare(
+                "SELECT name, metric_type, unit, service, COUNT(*) AS pts \
+                 FROM otel_metrics \
+                 WHERE timestamp_ns >= $1 \
+                 GROUP BY name, metric_type, unit, service",
+            )?,
+            metrics_series_all: db.prepare(
+                "SELECT (timestamp_ns - $1) / $2 AS b, COUNT(*) AS cnt, \
+                        MIN(value_f64) AS mn, MAX(value_f64) AS mx, SUM(value_f64) AS sm \
+                 FROM otel_metrics \
+                 WHERE name = $3 AND timestamp_ns >= $1 \
+                 GROUP BY (timestamp_ns - $1) / $2",
+            )?,
+            metrics_series_svc: db.prepare(
+                "SELECT (timestamp_ns - $1) / $2 AS b, COUNT(*) AS cnt, \
+                        MIN(value_f64) AS mn, MAX(value_f64) AS mx, SUM(value_f64) AS sm \
+                 FROM otel_metrics \
+                 WHERE name = $3 AND timestamp_ns >= $1 AND service = $4 \
+                 GROUP BY (timestamp_ns - $1) / $2",
+            )?,
+            metrics_latest_all: db.prepare(
+                "SELECT timestamp_ns, value_f64 FROM otel_metrics \
+                 WHERE name = $1 AND timestamp_ns >= $2 \
+                 ORDER BY timestamp_ns DESC LIMIT 1",
+            )?,
+            metrics_latest_svc: db.prepare(
+                "SELECT timestamp_ns, value_f64 FROM otel_metrics \
+                 WHERE name = $1 AND timestamp_ns >= $2 AND service = $3 \
+                 ORDER BY timestamp_ns DESC LIMIT 1",
+            )?,
+        })
+    }
+}
+
 /// OpenTelemetry observability store backed by column-primary RizzDB tables.
 pub struct OtelStore {
     db: Arc<Database>,
@@ -166,6 +434,7 @@ pub struct OtelStore {
     ins_span: PreparedStatement,
     ins_log: PreparedStatement,
     ins_metric: PreparedStatement,
+    rollups: RollupStmts,
 }
 
 impl OtelStore {
@@ -190,6 +459,7 @@ impl OtelStore {
             db.prepare("INSERT INTO otel_logs VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
         let ins_metric =
             db.prepare("INSERT INTO otel_metrics VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+        let rollups = RollupStmts::prepare(&db)?;
 
         let system = SystemCollector::new(config.data_dir.clone(), config.open_ms);
         Ok(Self {
@@ -202,6 +472,7 @@ impl OtelStore {
             ins_span,
             ins_log,
             ins_metric,
+            rollups,
         })
     }
 
@@ -560,6 +831,7 @@ impl OtelStore {
             3_600
         };
         let bucket_span_ns = i128::from(bucket_span_secs) * 1_000_000_000;
+        let bucket_span_ns_i64 = i64::try_from(bucket_span_ns).unwrap_or(i64::MAX);
         let bucket_count = usize::try_from(
             ((effective_window + bucket_span_secs - 1) / bucket_span_secs).clamp(5, 36),
         )
@@ -568,180 +840,291 @@ impl OtelStore {
         let since_ns = i64::try_from(aligned_end_ns - (bucket_count as i128) * bucket_span_ns)
             .unwrap_or(0)
             .max(0);
-        let limit = self.config.max_scan_rows;
 
-        let mut conn = self.db.connect();
-        let spans_rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
-            let stmt = self.db.prepare(&format!(
-                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
-                        duration_us, status_code, http_method, http_route, http_status \
-                 FROM otel_spans \
-                 WHERE start_ns >= $1 AND service = $2 \
-                 ORDER BY start_ns DESC LIMIT {limit}"
-            ))?;
-            conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
-        } else {
-            let stmt = self.db.prepare(&format!(
-                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
-                        duration_us, status_code, http_method, http_route, http_status \
-                 FROM otel_spans \
-                 WHERE start_ns >= $1 \
-                 ORDER BY start_ns DESC LIMIT {limit}"
-            ))?;
-            conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+        let svc_filter = service.filter(|s| !s.is_empty());
+
+        // Execute the independent SQL rollups concurrently across MVCC read connections so wall
+        // latency is bounded by the single slowest 2-key DenseGroups scan rather than the sum of
+        // all 6 rollups (outside deterministic storage simulation, ADR-0011).
+        let run_bspan = |stmt_all: &PreparedStatement, stmt_svc: &PreparedStatement| {
+            let mut conn = self.db.connect();
+            if let Some(svc) = svc_filter {
+                conn.query_prepared(
+                    stmt_svc,
+                    &[
+                        Value::Int64(since_ns),
+                        Value::Int64(bucket_span_ns_i64),
+                        Value::text(svc),
+                    ],
+                )
+            } else {
+                conn.query_prepared(
+                    stmt_all,
+                    &[Value::Int64(since_ns), Value::Int64(bucket_span_ns_i64)],
+                )
+            }
+        };
+        let run_since = |stmt_all: &PreparedStatement, stmt_svc: &PreparedStatement| {
+            let mut conn = self.db.connect();
+            if let Some(svc) = svc_filter {
+                conn.query_prepared(stmt_svc, &[Value::Int64(since_ns), Value::text(svc)])
+            } else {
+                conn.query_prepared(stmt_all, &[Value::Int64(since_ns)])
+            }
         };
 
-        struct OverviewSpan {
-            trace_id: String,
-            parent_span_id: String,
-            kind: i64,
-            name: String,
-            start_ns: i64,
-            dur_ms: f64,
-            status_code: i64,
-            http_method: String,
-            http_route: String,
-            http_status: i64,
-        }
+        #[allow(clippy::disallowed_methods)]
+        let (
+            http_bucket_rows,
+            http_route_rows,
+            svc_rows,
+            db_rows,
+            nh_srv_rows,
+            nh_root_rows,
+            log_rows,
+            metric_rows,
+            engine_metrics,
+            cache_hit_pct,
+            sys_snap,
+        ) = std::thread::scope(|s| -> Result<_> {
+            // Worker thread: service/DB/non-HTTP/logs/metrics/system (~5.5 ms total).
+            let worker = s.spawn(|| -> Result<_> {
+                let svcs = run_since(&self.rollups.ov_services_all, &self.rollups.ov_services_svc)?;
+                let mut has_nh_srv = false;
+                for row in svcs.iter() {
+                    if row.get_i64("nh_srv_cnt")?.unwrap_or(0) > 0 {
+                        has_nh_srv = true;
+                        break;
+                    }
+                }
+                let nh_srv = if has_nh_srv {
+                    Some(run_bspan(
+                        &self.rollups.ov_non_http_server_all,
+                        &self.rollups.ov_non_http_server_svc,
+                    )?)
+                } else {
+                    None
+                };
+                let nh_root = run_bspan(
+                    &self.rollups.ov_non_http_root_all,
+                    &self.rollups.ov_non_http_root_svc,
+                )?;
+                let dbs = run_bspan(
+                    &self.rollups.ov_bucket_db_all,
+                    &self.rollups.ov_bucket_db_svc,
+                )?;
+                let logs = run_since(&self.rollups.ov_logs_all, &self.rollups.ov_logs_svc)?;
+                let metrics =
+                    run_since(&self.rollups.ov_metrics_all, &self.rollups.ov_metrics_svc)?;
+                let engine_metrics = self.db.metrics();
+                let bc = &engine_metrics.engine.block_cache;
+                let cache_total = bc.hits + bc.misses;
+                let cache_hit_pct = if cache_total == 0 {
+                    100.0
+                } else {
+                    (bc.hits as f64 / cache_total as f64) * 100.0
+                };
+                let sys_snap = self.system.snapshot(cache_hit_pct);
+                Ok((
+                    svcs,
+                    dbs,
+                    nh_srv,
+                    nh_root,
+                    logs,
+                    metrics,
+                    engine_metrics,
+                    cache_hit_pct,
+                    sys_snap,
+                ))
+            });
+
+            // Main thread: HTTP bucket histogram + HTTP per-route histogram (~5.0 ms total).
+            let hb = run_bspan(
+                &self.rollups.ov_buckets_http_all,
+                &self.rollups.ov_buckets_http_svc,
+            )?;
+            let hr = run_since(
+                &self.rollups.ov_routes_http_all,
+                &self.rollups.ov_routes_http_svc,
+            )?;
+
+            let (
+                svcs,
+                dbs,
+                nh_srv,
+                nh_root,
+                logs,
+                metrics,
+                engine_metrics,
+                cache_hit_pct,
+                sys_snap,
+            ) = worker.join().expect("overview worker thread panicked")?;
+            Ok((
+                hb,
+                hr,
+                svcs,
+                dbs,
+                nh_srv,
+                nh_root,
+                logs,
+                metrics,
+                engine_metrics,
+                cache_hit_pct,
+                sys_snap,
+            ))
+        })?;
 
         let mut services = BTreeSet::new();
-        let mut known_spans: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut parsed_spans: Vec<OverviewSpan> = Vec::with_capacity(spans_rows.len());
-
-        for row in spans_rows.iter() {
-            let trace_id = row.get_str("trace_id")?.unwrap_or("").to_owned();
-            let span_id = row.get_str("span_id")?.unwrap_or("").to_owned();
-            let parent_span_id = row.get_str("parent_span_id")?.unwrap_or("").to_owned();
-            let kind = row.get_i64("kind")?.unwrap_or(0);
+        let mut total_spans = 0u64;
+        for row in svc_rows.iter() {
             let svc = row.get_str("service")?.unwrap_or("unknown");
             services.insert(svc.to_owned());
-            if !trace_id.is_empty() && !span_id.is_empty() {
-                known_spans.insert((trace_id.clone(), span_id));
-            }
-            parsed_spans.push(OverviewSpan {
-                trace_id,
-                parent_span_id,
-                kind,
-                name: row.get_str("name")?.unwrap_or("").to_owned(),
-                start_ns: row.get_i64("start_ns")?.unwrap_or(since_ns),
-                dur_ms: row.get_i64("duration_us")?.unwrap_or(0) as f64 / 1_000.0,
-                status_code: row.get_i64("status_code")?.unwrap_or(0),
-                http_method: row.get_str("http_method")?.unwrap_or("").to_owned(),
-                http_route: row.get_str("http_route")?.unwrap_or("").to_owned(),
-                http_status: row.get_i64("http_status")?.unwrap_or(0),
-            });
+            total_spans += u64::try_from(row.get_i64("spans")?.unwrap_or(0)).unwrap_or(0);
         }
 
-        let mut root_lats_ms: Vec<f64> = Vec::new();
-        let mut db_lats_ms: Vec<f64> = Vec::new();
+        let mut root_hist = LatHist::default();
+        let mut total_requests = 0u64;
         let mut error_requests = 0u64;
-        let total_spans = parsed_spans.len() as u64;
-
-        let mut bucket_lats: Vec<Vec<f64>> = vec![Vec::new(); bucket_count];
+        let mut total_dur_us = 0i128;
+        let mut bucket_hists: Vec<LatHist> = vec![LatHist::default(); bucket_count];
         let mut bucket_errors: Vec<u64> = vec![0; bucket_count];
-        let mut bucket_db_ms: Vec<(f64, u64)> = vec![(0.0, 0); bucket_count];
+        let mut per_route: BTreeMap<String, (LatHist, u64)> = BTreeMap::new();
+        let max_b = (bucket_count - 1) as i64;
 
-        let mut per_route: BTreeMap<String, (Vec<f64>, u64)> = BTreeMap::new();
+        for row in http_bucket_rows.iter() {
+            let b_raw = row.get_i64("b")?.unwrap_or(0).clamp(0, max_b);
+            let b_idx = usize::try_from(b_raw).unwrap_or(0);
+            let lb = usize::try_from(row.get_i64("lb")?.unwrap_or(0).max(0)).unwrap_or(0);
+            let reqs = u64::try_from(row.get_i64("reqs")?.unwrap_or(0)).unwrap_or(0);
+            let errs = u64::try_from(row.get_i64("errs")?.unwrap_or(0)).unwrap_or(0);
+            let dur_sum = row.get_i64("dur_sum")?.unwrap_or(0);
+            let dur_min = row.get_i64("dur_min")?.unwrap_or(0);
+            let dur_max = row.get_i64("dur_max")?.unwrap_or(0);
 
-        for sp in &parsed_spans {
-            let rel = i128::from(sp.start_ns.saturating_sub(since_ns));
-            let b_idx =
-                usize::try_from((rel / bucket_span_ns).clamp(0, (bucket_count - 1) as i128))
-                    .unwrap_or(0);
+            total_requests += reqs;
+            error_requests += errs;
+            total_dur_us += i128::from(dur_sum);
+            root_hist.add_bin(lb, reqs, dur_min, dur_max);
+            bucket_hists[b_idx].add_bin(lb, reqs, dur_min, dur_max);
+            bucket_errors[b_idx] += errs;
+        }
 
-            if sp.name.starts_with("rizzdb.") {
-                db_lats_ms.push(sp.dur_ms);
-                bucket_db_ms[b_idx].0 += sp.dur_ms;
-                bucket_db_ms[b_idx].1 += 1;
-            }
-            // Treat a span as an entry-point request if it has no parent, OR its parent is an
-            // external upstream span (e.g. Cloud Run / load balancer `traceparent`) and it is a
-            // server/HTTP/non-DB span rather than an orphaned DB child span.
-            let has_local_parent = !sp.parent_span_id.is_empty()
-                && known_spans.contains(&(sp.trace_id.clone(), sp.parent_span_id.clone()));
-            let is_entry = sp.parent_span_id.is_empty()
-                || (!has_local_parent
-                    && (sp.kind == 2
-                        || !sp.http_route.is_empty()
-                        || !sp.name.starts_with("rizzdb.")));
-            if is_entry {
-                root_lats_ms.push(sp.dur_ms);
-                bucket_lats[b_idx].push(sp.dur_ms);
-                let is_err = sp.status_code == 2 || sp.http_status >= 500;
-                if is_err {
-                    error_requests += 1;
-                    bucket_errors[b_idx] += 1;
-                }
-                let route_key = if !sp.http_route.is_empty() {
-                    if sp.http_method.is_empty() {
-                        sp.http_route.clone()
-                    } else {
-                        format!("{} {}", sp.http_method, sp.http_route)
-                    }
-                } else {
-                    sp.name.clone()
-                };
-                let entry = per_route.entry(route_key).or_default();
-                entry.0.push(sp.dur_ms);
-                if is_err {
-                    entry.1 += 1;
-                }
+        for row in http_route_rows.iter() {
+            let http_route = row.get_str("http_route")?.unwrap_or("");
+            let ml = row.get_i64("ml")?.unwrap_or(0).max(0);
+            let lb = usize::try_from(ml % 24).unwrap_or(0);
+            let http_method = row.get_str("m")?.unwrap_or("");
+            let route_key = if http_method.is_empty() {
+                http_route.to_owned()
+            } else {
+                format!("{http_method} {http_route}")
+            };
+            let reqs = u64::try_from(row.get_i64("reqs")?.unwrap_or(0)).unwrap_or(0);
+            let errs = u64::try_from(row.get_i64("errs")?.unwrap_or(0)).unwrap_or(0);
+            let dur_min = row.get_i64("dur_min")?.unwrap_or(0);
+            let dur_max = row.get_i64("dur_max")?.unwrap_or(0);
+            let entry = per_route.entry(route_key).or_default();
+            entry.0.add_bin(lb, reqs, dur_min, dur_max);
+            entry.1 += errs;
+        }
+
+        for rows in nh_srv_rows.iter().chain(std::iter::once(&nh_root_rows)) {
+            for row in rows.iter() {
+                let name = row.get_str("name")?.unwrap_or("");
+                let k = row.get_i64("k")?.unwrap_or(0).max(0);
+                let lb = usize::try_from(k % 24).unwrap_or(0);
+                let b_raw = (k / 24).clamp(0, max_b);
+                let b_idx = usize::try_from(b_raw).unwrap_or(0);
+                let reqs = u64::try_from(row.get_i64("reqs")?.unwrap_or(0)).unwrap_or(0);
+                let errs = u64::try_from(row.get_i64("errs")?.unwrap_or(0)).unwrap_or(0);
+                let dur_sum = row.get_i64("dur_sum")?.unwrap_or(0);
+                let dur_min = row.get_i64("dur_min")?.unwrap_or(0);
+                let dur_max = row.get_i64("dur_max")?.unwrap_or(0);
+
+                total_requests += reqs;
+                error_requests += errs;
+                total_dur_us += i128::from(dur_sum);
+                root_hist.add_bin(lb, reqs, dur_min, dur_max);
+                bucket_hists[b_idx].add_bin(lb, reqs, dur_min, dur_max);
+                bucket_errors[b_idx] += errs;
+                let entry = per_route.entry(name.to_owned()).or_default();
+                entry.0.add_bin(lb, reqs, dur_min, dur_max);
+                entry.1 += errs;
             }
         }
 
-        // Also include services present in logs or metrics.
-        let total_logs = count_since(&self.db, "otel_logs", "timestamp_ns", since_ns, service)?;
-        let error_logs = count_error_logs_since(&self.db, since_ns, service)?;
-        let total_metrics =
-            count_since(&self.db, "otel_metrics", "timestamp_ns", since_ns, service)?;
+        let mut bucket_db_us: Vec<(i128, u64)> = vec![(0, 0); bucket_count];
+        let mut db_spans_total = 0u64;
+        let mut db_dur_us_total = 0i128;
+        for row in db_rows.iter() {
+            let b_raw = row.get_i64("b")?.unwrap_or(0).clamp(0, max_b);
+            let b_idx = usize::try_from(b_raw).unwrap_or(0);
+            let cnt = u64::try_from(row.get_i64("db_cnt")?.unwrap_or(0)).unwrap_or(0);
+            let dur = i128::from(row.get_i64("db_dur_us")?.unwrap_or(0));
+            bucket_db_us[b_idx].0 += dur;
+            bucket_db_us[b_idx].1 += cnt;
+            db_spans_total += cnt;
+            db_dur_us_total += dur;
+        }
 
-        root_lats_ms.sort_by(f64::total_cmp);
-        let total_requests = root_lats_ms.len() as u64;
+        let (total_logs, error_logs) = if log_rows.is_empty() {
+            (0u64, 0u64)
+        } else {
+            let row = log_rows.row(0);
+            (
+                u64::try_from(row.get_i64("total")?.unwrap_or(0)).unwrap_or(0),
+                u64::try_from(row.get_i64("errs")?.unwrap_or(0)).unwrap_or(0),
+            )
+        };
+        let total_metrics = if metric_rows.is_empty() {
+            0u64
+        } else {
+            u64::try_from(metric_rows.row(0).get_i64("c")?.unwrap_or(0)).unwrap_or(0)
+        };
+
         let error_rate_pct = if total_requests == 0 {
             0.0
         } else {
             (error_requests as f64 / total_requests as f64) * 100.0
         };
-        let p50_ms = percentile_f64(&root_lats_ms, 50.0);
-        let p95_ms = percentile_f64(&root_lats_ms, 95.0);
-        let p99_ms = percentile_f64(&root_lats_ms, 99.0);
-        let avg_ms = if root_lats_ms.is_empty() {
+        let p50_ms = root_hist.percentile_ms(50.0);
+        let p95_ms = root_hist.percentile_ms(95.0);
+        let p99_ms = root_hist.percentile_ms(99.0);
+        let avg_ms = if total_requests == 0 {
             0.0
         } else {
-            root_lats_ms.iter().sum::<f64>() / root_lats_ms.len() as f64
+            (total_dur_us as f64 / 1_000.0) / total_requests as f64
         };
-        let avg_db_ms = if db_lats_ms.is_empty() {
+        let avg_db_ms = if db_spans_total == 0 {
             0.0
         } else {
-            db_lats_ms.iter().sum::<f64>() / db_lats_ms.len() as f64
+            (db_dur_us_total as f64 / 1_000.0) / db_spans_total as f64
         };
 
         let mut buckets = Vec::with_capacity(bucket_count);
         for i in 0..bucket_count {
             let ts_ms = ((i128::from(since_ns) + i as i128 * bucket_span_ns) / 1_000_000) as i64;
-            let mut lats = std::mem::take(&mut bucket_lats[i]);
-            lats.sort_by(f64::total_cmp);
-            let db_avg = if bucket_db_ms[i].1 == 0 {
+            let hist = &bucket_hists[i];
+            let db_avg = if bucket_db_us[i].1 == 0 {
                 0.0
             } else {
-                bucket_db_ms[i].0 / bucket_db_ms[i].1 as f64
+                (bucket_db_us[i].0 as f64 / 1_000.0) / bucket_db_us[i].1 as f64
             };
             buckets.push(json!({
                 "ts_ms": ts_ms,
-                "requests": lats.len(),
+                "requests": hist.total,
                 "errors": bucket_errors[i],
-                "p50_ms": round3(percentile_f64(&lats, 50.0)),
-                "p95_ms": round3(percentile_f64(&lats, 95.0)),
-                "p99_ms": round3(percentile_f64(&lats, 99.0)),
+                "p50_ms": round3(hist.percentile_ms(50.0)),
+                "p95_ms": round3(hist.percentile_ms(95.0)),
+                "p99_ms": round3(hist.percentile_ms(99.0)),
                 "avg_db_ms": round3(db_avg),
             }));
         }
 
         let mut routes: Vec<serde_json::Value> = per_route
             .into_iter()
-            .map(|(route, (mut lats, errs))| {
-                lats.sort_by(f64::total_cmp);
-                let count = lats.len() as u64;
+            .map(|(route, (hist, errs))| {
+                let count = hist.total;
                 let err_pct = if count == 0 {
                     0.0
                 } else {
@@ -752,24 +1135,15 @@ impl OtelStore {
                     "requests": count,
                     "errors": errs,
                     "error_rate_pct": round3(err_pct),
-                    "p50_ms": round3(percentile_f64(&lats, 50.0)),
-                    "p95_ms": round3(percentile_f64(&lats, 95.0)),
-                    "p99_ms": round3(percentile_f64(&lats, 99.0)),
+                    "p50_ms": round3(hist.percentile_ms(50.0)),
+                    "p95_ms": round3(hist.percentile_ms(95.0)),
+                    "p99_ms": round3(hist.percentile_ms(99.0)),
                 })
             })
             .collect();
         routes.sort_by(|a, b| b["requests"].as_u64().cmp(&a["requests"].as_u64()));
         routes.truncate(20);
 
-        let engine_metrics = self.db.metrics();
-        let bc = &engine_metrics.engine.block_cache;
-        let cache_total = bc.hits + bc.misses;
-        let cache_hit_pct = if cache_total == 0 {
-            100.0
-        } else {
-            (bc.hits as f64 / cache_total as f64) * 100.0
-        };
-        let sys_snap = self.system.snapshot(cache_hit_pct);
         let (health_status, status_reasons) =
             evaluate_health(&engine_metrics, cache_hit_pct, &sys_snap);
         let engine_json = build_engine_json(
@@ -792,7 +1166,7 @@ impl OtelStore {
                 "p99_ms": round3(p99_ms),
                 "avg_ms": round3(avg_ms),
                 "total_spans": total_spans,
-                "db_spans": db_lats_ms.len(),
+                "db_spans": db_spans_total,
                 "avg_db_ms": round3(avg_db_ms),
                 "total_logs": total_logs,
                 "error_logs": error_logs,
@@ -840,76 +1214,184 @@ impl OtelStore {
 
         let mut conn = self.db.connect();
         let svc = filter.service.as_deref().filter(|s| !s.is_empty());
-        let rows = match &cursor {
-            OtelCursor::After((cur_ns, _)) => {
-                if let Some(svc) = svc {
-                    let stmt = self.db.prepare(&format!(
+        let is_error_status = filter
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"));
+        let has_other_filter = filter
+            .query
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || filter.min_ms.is_some();
+
+        let rows = if is_error_status {
+            let trace_cap = if has_other_filter { 500 } else { limit + 2 };
+            let tid_rows = match &cursor {
+                OtelCursor::After((cur_ns, _)) => {
+                    if let Some(svc) = svc {
+                        let stmt = self.db.prepare(&format!(
+                            "SELECT trace_id, MAX(start_ns) AS ts FROM otel_spans \
+                             WHERE status_code = 2 AND start_ns >= $1 AND start_ns <= $2 AND service = $3 \
+                             GROUP BY trace_id ORDER BY ts DESC LIMIT {trace_cap}"
+                        ))?;
+                        conn.query_prepared(
+                            &stmt,
+                            &[
+                                Value::Int64(since_ns),
+                                Value::Int64(*cur_ns),
+                                Value::text(svc),
+                            ],
+                        )?
+                    } else {
+                        let stmt = self.db.prepare(&format!(
+                            "SELECT trace_id, MAX(start_ns) AS ts FROM otel_spans \
+                             WHERE status_code = 2 AND start_ns >= $1 AND start_ns <= $2 \
+                             GROUP BY trace_id ORDER BY ts DESC LIMIT {trace_cap}"
+                        ))?;
+                        conn.query_prepared(
+                            &stmt,
+                            &[Value::Int64(since_ns), Value::Int64(*cur_ns)],
+                        )?
+                    }
+                }
+                OtelCursor::Before((cur_ns, _)) => {
+                    let lower_ns = since_ns.max(*cur_ns);
+                    if let Some(svc) = svc {
+                        let stmt = self.db.prepare(&format!(
+                            "SELECT trace_id, MIN(start_ns) AS ts FROM otel_spans \
+                             WHERE status_code = 2 AND start_ns >= $1 AND service = $2 \
+                             GROUP BY trace_id ORDER BY ts ASC LIMIT {trace_cap}"
+                        ))?;
+                        conn.query_prepared(&stmt, &[Value::Int64(lower_ns), Value::text(svc)])?
+                    } else {
+                        let stmt = self.db.prepare(&format!(
+                            "SELECT trace_id, MIN(start_ns) AS ts FROM otel_spans \
+                             WHERE status_code = 2 AND start_ns >= $1 \
+                             GROUP BY trace_id ORDER BY ts ASC LIMIT {trace_cap}"
+                        ))?;
+                        conn.query_prepared(&stmt, &[Value::Int64(lower_ns)])?
+                    }
+                }
+                OtelCursor::First => {
+                    if let Some(svc) = svc {
+                        let stmt = self.db.prepare(&format!(
+                            "SELECT trace_id, MAX(start_ns) AS ts FROM otel_spans \
+                             WHERE status_code = 2 AND start_ns >= $1 AND service = $2 \
+                             GROUP BY trace_id ORDER BY ts DESC LIMIT {trace_cap}"
+                        ))?;
+                        conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
+                    } else {
+                        let stmt = self.db.prepare(&format!(
+                            "SELECT trace_id, MAX(start_ns) AS ts FROM otel_spans \
+                             WHERE status_code = 2 AND start_ns >= $1 \
+                             GROUP BY trace_id ORDER BY ts DESC LIMIT {trace_cap}"
+                        ))?;
+                        conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+                    }
+                }
+            };
+            let mut tids: Vec<Value> = Vec::with_capacity(tid_rows.len());
+            for row in tid_rows.iter() {
+                if let Some(tid) = row.get_str("trace_id")?
+                    && !tid.is_empty()
+                {
+                    tids.push(Value::text(tid));
+                }
+            }
+            if tids.is_empty() {
+                return Ok(json!({
+                    "traces": [],
+                    "total_scanned_spans": 0,
+                    "has_more": false,
+                    "has_prev": matches!(cursor, OtelCursor::After(_)),
+                    "next_cursor": serde_json::Value::Null,
+                    "prev_cursor": serde_json::Value::Null,
+                }));
+            }
+            let placeholders: Vec<String> = (1..=tids.len()).map(|i| format!("${i}")).collect();
+            let stmt = self.db.prepare(&format!(
+                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
+                        duration_us, status_code, http_method, http_route, http_status, db_statement \
+                 FROM otel_spans \
+                 WHERE trace_id IN ({})",
+                placeholders.join(", ")
+            ))?;
+            conn.query_prepared(&stmt, &tids)?
+        } else {
+            match &cursor {
+                OtelCursor::After((cur_ns, _)) => {
+                    if let Some(svc) = svc {
+                        let stmt = self.db.prepare(&format!(
                         "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
                                 duration_us, status_code, http_method, http_route, http_status, db_statement \
                          FROM otel_spans \
                          WHERE start_ns >= $1 AND start_ns <= $2 AND service = $3 \
                          ORDER BY start_ns DESC LIMIT {scan_limit}"
                     ))?;
-                    conn.query_prepared(
-                        &stmt,
-                        &[
-                            Value::Int64(since_ns),
-                            Value::Int64(*cur_ns),
-                            Value::text(svc),
-                        ],
-                    )?
-                } else {
-                    let stmt = self.db.prepare(&format!(
+                        conn.query_prepared(
+                            &stmt,
+                            &[
+                                Value::Int64(since_ns),
+                                Value::Int64(*cur_ns),
+                                Value::text(svc),
+                            ],
+                        )?
+                    } else {
+                        let stmt = self.db.prepare(&format!(
                         "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
                                 duration_us, status_code, http_method, http_route, http_status, db_statement \
                          FROM otel_spans \
                          WHERE start_ns >= $1 AND start_ns <= $2 \
                          ORDER BY start_ns DESC LIMIT {scan_limit}"
                     ))?;
-                    conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::Int64(*cur_ns)])?
+                        conn.query_prepared(
+                            &stmt,
+                            &[Value::Int64(since_ns), Value::Int64(*cur_ns)],
+                        )?
+                    }
                 }
-            }
-            OtelCursor::Before((cur_ns, _)) => {
-                let lower_ns = since_ns.max(*cur_ns);
-                if let Some(svc) = svc {
-                    let stmt = self.db.prepare(&format!(
+                OtelCursor::Before((cur_ns, _)) => {
+                    let lower_ns = since_ns.max(*cur_ns);
+                    if let Some(svc) = svc {
+                        let stmt = self.db.prepare(&format!(
                         "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
                                 duration_us, status_code, http_method, http_route, http_status, db_statement \
                          FROM otel_spans \
                          WHERE start_ns >= $1 AND service = $2 \
                          ORDER BY start_ns ASC LIMIT {scan_limit}"
                     ))?;
-                    conn.query_prepared(&stmt, &[Value::Int64(lower_ns), Value::text(svc)])?
-                } else {
-                    let stmt = self.db.prepare(&format!(
+                        conn.query_prepared(&stmt, &[Value::Int64(lower_ns), Value::text(svc)])?
+                    } else {
+                        let stmt = self.db.prepare(&format!(
                         "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
                                 duration_us, status_code, http_method, http_route, http_status, db_statement \
                          FROM otel_spans \
                          WHERE start_ns >= $1 \
                          ORDER BY start_ns ASC LIMIT {scan_limit}"
                     ))?;
-                    conn.query_prepared(&stmt, &[Value::Int64(lower_ns)])?
+                        conn.query_prepared(&stmt, &[Value::Int64(lower_ns)])?
+                    }
                 }
-            }
-            OtelCursor::First => {
-                if let Some(svc) = svc {
-                    let stmt = self.db.prepare(&format!(
+                OtelCursor::First => {
+                    if let Some(svc) = svc {
+                        let stmt = self.db.prepare(&format!(
                         "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
                                 duration_us, status_code, http_method, http_route, http_status, db_statement \
                          FROM otel_spans \
                          WHERE start_ns >= $1 AND service = $2 \
                          ORDER BY start_ns DESC LIMIT {scan_limit}"
                     ))?;
-                    conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
-                } else {
-                    let stmt = self.db.prepare(&format!(
+                        conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
+                    } else {
+                        let stmt = self.db.prepare(&format!(
                         "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
                                 duration_us, status_code, http_method, http_route, http_status, db_statement \
                          FROM otel_spans \
                          WHERE start_ns >= $1 \
                          ORDER BY start_ns DESC LIMIT {scan_limit}"
                     ))?;
-                    conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+                        conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+                    }
                 }
             }
         };
@@ -1481,16 +1963,10 @@ impl OtelStore {
         let now_ns = now_unix_ns();
         let effective_window = window_secs.clamp(60, 7 * 86_400);
         let since_ns = now_ns.saturating_sub(effective_window.saturating_mul(1_000_000_000));
-        let limit = self.config.max_scan_rows;
 
         let mut conn = self.db.connect();
-        let cat_stmt = self.db.prepare(&format!(
-            "SELECT timestamp_ns, name, metric_type, unit, service \
-             FROM otel_metrics \
-             WHERE timestamp_ns >= $1 \
-             ORDER BY timestamp_ns DESC LIMIT {limit}"
-        ))?;
-        let cat_rows = conn.query_prepared(&cat_stmt, &[Value::Int64(since_ns)])?;
+        let cat_rows =
+            conn.query_prepared(&self.rollups.metrics_catalog, &[Value::Int64(since_ns)])?;
 
         let mut catalog: BTreeMap<String, (String, String, BTreeSet<String>, u64)> =
             BTreeMap::new();
@@ -1502,11 +1978,12 @@ impl OtelStore {
             let mtype = row.get_str("metric_type")?.unwrap_or("gauge");
             let unit = row.get_str("unit")?.unwrap_or("");
             let svc = row.get_str("service")?.unwrap_or("unknown");
+            let pts = u64::try_from(row.get_i64("pts")?.unwrap_or(0)).unwrap_or(0);
             let entry = catalog
                 .entry(mname)
                 .or_insert_with(|| (mtype.to_owned(), unit.to_owned(), BTreeSet::new(), 0));
             entry.2.insert(svc.to_owned());
-            entry.3 += 1;
+            entry.3 += pts;
         }
 
         let selected_name = name
@@ -1537,15 +2014,36 @@ impl OtelStore {
                 selected_type.clone_from(t);
                 selected_unit.clone_from(u);
             }
-            let pts_rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
-                let stmt = self.db.prepare(&format!(
-                    "SELECT timestamp_ns, value_f64, count \
-                     FROM otel_metrics \
-                     WHERE name = $1 AND timestamp_ns >= $2 AND service = $3 \
-                     ORDER BY timestamp_ns ASC LIMIT {limit}"
-                ))?;
+            let bucket_count = 30usize;
+            let bucket_span_ns =
+                ((effective_window as i128 * 1_000_000_000) / bucket_count as i128).max(1);
+            let bucket_span_ns_i64 = i64::try_from(bucket_span_ns).unwrap_or(i64::MAX);
+            let svc_filter = service.filter(|s| !s.is_empty());
+
+            let agg_rows = if let Some(svc) = svc_filter {
                 conn.query_prepared(
-                    &stmt,
+                    &self.rollups.metrics_series_svc,
+                    &[
+                        Value::Int64(since_ns),
+                        Value::Int64(bucket_span_ns_i64),
+                        Value::text(target),
+                        Value::text(svc),
+                    ],
+                )?
+            } else {
+                conn.query_prepared(
+                    &self.rollups.metrics_series_all,
+                    &[
+                        Value::Int64(since_ns),
+                        Value::Int64(bucket_span_ns_i64),
+                        Value::text(target),
+                    ],
+                )?
+            };
+
+            let latest_rows = if let Some(svc) = svc_filter {
+                conn.query_prepared(
+                    &self.rollups.metrics_latest_svc,
                     &[
                         Value::text(target),
                         Value::Int64(since_ns),
@@ -1553,35 +2051,39 @@ impl OtelStore {
                     ],
                 )?
             } else {
-                let stmt = self.db.prepare(&format!(
-                    "SELECT timestamp_ns, value_f64, count \
-                     FROM otel_metrics \
-                     WHERE name = $1 AND timestamp_ns >= $2 \
-                     ORDER BY timestamp_ns ASC LIMIT {limit}"
-                ))?;
-                conn.query_prepared(&stmt, &[Value::text(target), Value::Int64(since_ns)])?
+                conn.query_prepared(
+                    &self.rollups.metrics_latest_all,
+                    &[Value::text(target), Value::Int64(since_ns)],
+                )?
             };
-
-            let bucket_count = 30usize;
-            let bucket_span_ns =
-                ((effective_window as i128 * 1_000_000_000) / bucket_count as i128).max(1);
-            let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); bucket_count];
-
-            for row in pts_rows.iter() {
-                let ts_ns = row.get_i64("timestamp_ns")?.unwrap_or(since_ns);
-                let val = row.get_f64("value_f64")?.unwrap_or(0.0);
-                latest_value = Some(val);
-                let rel = i128::from(ts_ns.saturating_sub(since_ns));
-                let idx =
-                    usize::try_from((rel / bucket_span_ns).clamp(0, (bucket_count - 1) as i128))
-                        .unwrap_or(0);
-                buckets[idx].push(val);
+            if !latest_rows.is_empty() {
+                latest_value = latest_rows.row(0).get_f64("value_f64")?;
             }
 
-            for (i, vals) in buckets.into_iter().enumerate() {
+            let mut buckets: Vec<(u64, f64, f64, f64)> =
+                vec![(0, f64::INFINITY, f64::NEG_INFINITY, 0.0); bucket_count];
+            let max_b = (bucket_count - 1) as i64;
+            for row in agg_rows.iter() {
+                let b_raw = row.get_i64("b")?.unwrap_or(0).clamp(0, max_b);
+                let idx = usize::try_from(b_raw).unwrap_or(0);
+                let cnt = u64::try_from(row.get_i64("cnt")?.unwrap_or(0)).unwrap_or(0);
+                if cnt == 0 {
+                    continue;
+                }
+                let mn = row.get_f64("mn")?.unwrap_or(0.0);
+                let mx = row.get_f64("mx")?.unwrap_or(0.0);
+                let sm = row.get_f64("sm")?.unwrap_or(0.0);
+                let b = &mut buckets[idx];
+                b.0 += cnt;
+                b.1 = b.1.min(mn);
+                b.2 = b.2.max(mx);
+                b.3 += sm;
+            }
+
+            for (i, (cnt, mn, mx, sum)) in buckets.into_iter().enumerate() {
                 let ts_ms =
                     ((i128::from(since_ns) + i as i128 * bucket_span_ns) / 1_000_000) as i64;
-                if vals.is_empty() {
+                if cnt == 0 {
                     series.push(json!({
                         "ts_ms": ts_ms,
                         "count": 0,
@@ -1591,14 +2093,11 @@ impl OtelStore {
                         "sum": 0.0,
                     }));
                 } else {
-                    let sum: f64 = vals.iter().sum();
-                    let mn = vals.iter().copied().fold(f64::INFINITY, f64::min);
-                    let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     series.push(json!({
                         "ts_ms": ts_ms,
-                        "count": vals.len(),
+                        "count": cnt,
                         "min": round3(mn),
-                        "avg": round3(sum / vals.len() as f64),
+                        "avg": round3(sum / cnt as f64),
                         "max": round3(mx),
                         "sum": round3(sum),
                     }));
@@ -1624,48 +2123,6 @@ fn max_table_id(db: &Database, table: &str) -> Result<i64> {
         return Ok(0);
     }
     Ok(rows.row(0).get_i64("m")?.unwrap_or(0))
-}
-
-fn count_since(
-    db: &Database,
-    table: &str,
-    ts_col: &str,
-    since_ns: i64,
-    service: Option<&str>,
-) -> Result<u64> {
-    let mut conn = db.connect();
-    let rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
-        let stmt = db.prepare(&format!(
-            "SELECT COUNT(*) AS c FROM {table} WHERE {ts_col} >= $1 AND service = $2"
-        ))?;
-        conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
-    } else {
-        let stmt = db.prepare(&format!(
-            "SELECT COUNT(*) AS c FROM {table} WHERE {ts_col} >= $1"
-        ))?;
-        conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
-    };
-    let c = rows.row(0).get_i64("c")?.unwrap_or(0);
-    Ok(u64::try_from(c).unwrap_or(0))
-}
-
-fn count_error_logs_since(db: &Database, since_ns: i64, service: Option<&str>) -> Result<u64> {
-    let mut conn = db.connect();
-    let rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
-        let stmt = db.prepare(
-            "SELECT COUNT(*) AS c FROM otel_logs \
-             WHERE timestamp_ns >= $1 AND service = $2 AND severity_num >= 17",
-        )?;
-        conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
-    } else {
-        let stmt = db.prepare(
-            "SELECT COUNT(*) AS c FROM otel_logs \
-             WHERE timestamp_ns >= $1 AND severity_num >= 17",
-        )?;
-        conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
-    };
-    let c = rows.row(0).get_i64("c")?.unwrap_or(0);
-    Ok(u64::try_from(c).unwrap_or(0))
 }
 
 fn collect_number_points(
@@ -1836,17 +2293,6 @@ fn normalize_severity(raw: &str, sev_num: i64) -> &'static str {
             _ => "INFO",
         },
     }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = (((p / 100.0) * sorted.len() as f64).ceil() as usize)
-        .saturating_sub(1)
-        .min(sorted.len() - 1);
-    sorted[idx]
 }
 
 fn round3(v: f64) -> f64 {

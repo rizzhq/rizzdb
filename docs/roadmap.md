@@ -13,16 +13,12 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
-  $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
-  for sub-5 ms open (`ISS-0140`, done), Block-Max WAND exact top-K BM25 (`ISS-0141`), automaton
-  typo search & SQL FTS predicate (`ISS-0142`).
+- [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
+  SQL-pushed OTel `overview()` rollup (`ISS-0143`), batched OTLP ingest & adaptive WAL sizing
+  (`ISS-0144`), delta-of-delta timestamp & Gorilla/XOR metric compression (`ISS-0145`).
 
 ## Next
 
-- [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
-  SQL-pushed OTel `overview()` rollup (`ISS-0143`), batched OTLP ingest & adaptive WAL sizing
-  (`ISS-0144`), delta-of-delta timestamp/metric encoding & Zstd (`ISS-0145`).
 - [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md): crash
   loops with concurrent writers, fuzzing, more loom models, fault injection.
 
@@ -73,5 +69,11 @@ scripts/records.py issue next                       # what to work on
   integration test binaries, external crates 130 → 102 with 0 Linux proc-macros and optional
   `tls`/`events` via `ADR-0050`, `ADR-0051` backfilled, ~8.8k LOC pruned, and Tier-1 production
   plus top-3 test monoliths split).
+- [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
+  closed on 2026-12-09; E1–E5 met (4/4 issues done, zero new deps: lazy `.fts` v4 with 1024-bit
+  per-block Bloom filters & `Lev1Automaton`, $O(\text{terms})$ incremental updates `0.056 ms/doc`
+  (155× faster), exact Block-Max WAND BM25 `0.062 ms` broad / `0.336 ms` FTS+facets beating
+  Tantivy, SQL `fts_match`/`MATCH ... AGAINST`/`bm25()` over embedded SQL & pgwire via `ADR-0052`,
+  and verified live on 1M-product `rizzdb-demo-shop`).
 
 

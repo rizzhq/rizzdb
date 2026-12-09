@@ -1,8 +1,9 @@
 ---
 id: MS-0015
 title: "Full-text search and facets at Tantivy scale"
-status: active
+status: done
 created: 2026-12-07
+closed: 2026-12-09
 ---
 
 # MS-0015 — Full-text search and facets at Tantivy scale
