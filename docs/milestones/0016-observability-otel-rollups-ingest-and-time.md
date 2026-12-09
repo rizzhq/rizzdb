@@ -1,8 +1,9 @@
 ---
 id: MS-0016
 title: "Observability OTel rollups, ingest and time-series compression"
-status: active
+status: done
 created: 2026-12-07
+closed: 2026-12-09
 ---
 
 # MS-0016 — Observability OTel rollups, ingest and time-series compression

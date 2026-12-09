@@ -13,9 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
-  SQL-pushed OTel `overview()` rollup (`ISS-0143`), batched OTLP ingest & adaptive WAL sizing
-  (`ISS-0144`), delta-of-delta timestamp & Gorilla/XOR metric compression (`ISS-0145`).
+- *(No active milestone — pick the next one from `## Next` below.)*
 
 ## Next
 
@@ -75,5 +73,13 @@ scripts/records.py issue next                       # what to work on
   (155× faster), exact Block-Max WAND BM25 `0.062 ms` broad / `0.336 ms` FTS+facets beating
   Tantivy, SQL `fts_match`/`MATCH ... AGAINST`/`bm25()` over embedded SQL & pgwire via `ADR-0052`,
   and verified live on 1M-product `rizzdb-demo-shop`).
+- [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
+  closed on 2026-12-09; E1–E4 met (3/3 issues done, zero new deps: SQL-pushed OTel rollups
+  cutting Probe D1 `overview` warm p50 from `173.2 ms` to `7.315 ms`, batched direct-engine OTLP
+  ingest + zero-alloc FTS commit path reaching `54.2k / 50.0k / 87.6k rec/s`, adaptive WAL
+  preallocation cutting fresh small-DB WAL from `32.0 MiB` to `2.00 MiB`, and pure-Rust `Delta2` /
+  `FloatXor` + Format-4 key/index delta compression cutting non-WAL density from `138 B/rec` to
+  `46.6 B/rec`, verified live on `rizzdb-demo-shop`).
+
 
 
