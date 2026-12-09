@@ -35,6 +35,8 @@ PER_CRATE = (
     "rizzdb-lsm",
     "rizzdb-txn",
     "rizzdb-model",
+    "rizzdb-otel",
+    "rizzdb-demo-shop",
 )
 
 CI_NEXTEST_CMD = [

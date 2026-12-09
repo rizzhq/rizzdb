@@ -13,12 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0018 — Cooldown: stability, dependency audit, architecture review, and codebase hygiene](milestones/0018-cooldown-stability-dependency-audit-architecture.md):
-  fix live CI/Nightly failures & fast-tier flakes (`ISS-tcst`), closeout/CI/tooling/docs hygiene
-  (`ISS-cfqn`), testing strategy & pre-push speed redesign (`ISS-t47s`), development process
-  retrospective & ceremony pruning (`ISS-ckp5`), direct & transitive dependency audit (`ISS-4kap`)
-  + cleanup (`ISS-bkrf`), independent architecture/pruning/ADR/README review (`ISS-jqcp`), and
-  targeted splits of oversized production (`ISS-92d3`) and test (`ISS-2jy4`) modules.
+- *(No active milestone yet — choosing the next milestone after closing `MS-0018`.)*
 
 ## Next
 
@@ -73,4 +68,11 @@ scripts/records.py issue next                       # what to work on
   84.5 MiB and 3.89× smaller row at 98.1 MiB via FSST/RLE/LZ4/prefix compression, `DESC` ordered
   indexes `catalog_filter` 0.30 ms, `MIN`/`MAX` 0.15–0.21 ms, pgwire `IN (50)` 0.65 ms, CTE
   pushdown, and 49× fewer cold cluster `file_reads`; optional GCP closeout run waived).
+- [MS-0018 — Cooldown: stability, dependency audit, architecture review, and codebase hygiene](milestones/0018-cooldown-stability-dependency-audit-architecture.md):
+  closed on 2026-12-09; E1–E6 met (11/11 issues done: 0 known flakes + 2 P0 safety/budget fixes
+  `ISS-q8k5` & `ISS-5j6j`, local `--pre-push` 316.4 s → 131.1 s with 0 slow tests, 88 → 20
+  integration test binaries, external crates 130 → 102 with 0 Linux proc-macros and optional
+  `tls`/`events` via `ADR-0050`, `ADR-0051` backfilled, ~8.8k LOC pruned, and Tier-1 production
+  plus top-3 test monoliths split).
+
 

@@ -30,4 +30,3 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 
-- 2026-12-09 (ISS-92d3): Making events an optional default-on feature on rizzdb passed cargo clippy --workspace due to workspace feature unification, but broke standalone -p rizzdb-demo-shop in Deploy demo because rizzdb-demo-shop had default-features = false without features = ["events"]; adding rizzdb-demo-shop and rizzdb-otel to PER_CRATE in scripts/check-closeout.py (or running standalone -p checks when editing Cargo features) would catch this locally.
