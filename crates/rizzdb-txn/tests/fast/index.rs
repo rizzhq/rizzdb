@@ -870,3 +870,176 @@ fn fts_and_jbm_open_rejects_future_persisted_ts_and_rebuilds() {
         .unwrap();
     assert_eq!(real_hits.len(), 1);
 }
+
+#[test]
+fn txn_writes_bounded_early_before_commit_section() {
+    let vfs = Arc::new(SimVfs::new(6610));
+    let e = Engine::create(vfs, EngineConfig::default()).unwrap();
+    let (tid, _) = e
+        .create_table(TableDefInput {
+            name: "blobs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+
+    // Inserting > 16 MiB in one transaction must fail immediately during `insert`,
+    // before ever calling `commit()` or acquiring `CommitSection`.
+    let big_text = "x".repeat(1024 * 1024); // 1 MiB per row
+    let mut tx = e.begin();
+    let mut rejected = None;
+    for i in 0..20i64 {
+        let res = tx.insert(tid, Row::new(vec![Value::Int64(i), Value::text(&big_text)]));
+        if let Err(err) = res {
+            rejected = Some((i, err));
+            break;
+        }
+    }
+    let (at_row, err) = rejected.expect("expected early TransactionTooLarge during insert");
+    assert!(
+        matches!(err, Error::TransactionTooLarge { .. }),
+        "expected TransactionTooLarge, got {err:?}"
+    );
+    assert!(
+        at_row <= 16,
+        "must reject right around 16 MiB, not after buffering unbounded rows (at_row={at_row})"
+    );
+}
+
+#[test]
+fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
+    let vfs = Arc::new(SimVfs::new(6611));
+    let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    let (tid, _) = e
+        .create_table(TableDefInput {
+            name: "items".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "title".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (_, _) = e
+        .create_ordered_index("idx_items_cat", tid, vec![ColumnId::new(1)], false)
+        .unwrap();
+    let _ = e
+        .create_fulltext_index("idx_items_fts", tid, vec![ColumnId::new(2)])
+        .unwrap();
+    let _ = e
+        .create_json_bitmap_index("idx_items_jbm", tid, ColumnId::new(3))
+        .unwrap();
+
+    let mut tx = e.begin();
+    for i in 1..=5i64 {
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::text("books"),
+                Value::text("quantum physics"),
+                Value::Json(rizzdb_core::Json::parse(r#"{"brand":"old"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    // Hold an older MVCC snapshot across metadata-level TRUNCATE TABLE.
+    let old_snap = e.begin_read_only();
+    let (new_tid, removed, _) = e.truncate_table(tid).unwrap();
+    assert_ne!(new_tid, tid);
+    assert_eq!(removed, 5);
+
+    // Older snapshot still reads all 5 pre-truncate rows!
+    assert_eq!(old_snap.scan(tid).unwrap().len(), 5);
+    drop(old_snap);
+
+    // New snapshots see 0 rows, empty FTS, and can insert new rows using the recreated indexes.
+    let ro = e.begin_read_only();
+    assert_eq!(ro.table("items").unwrap(), new_tid);
+    assert!(ro.scan(new_tid).unwrap().is_empty());
+    assert_eq!(
+        ro.fts_search("idx_items_fts", "quantum", None, 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    drop(ro);
+
+    let mut tx = e.begin();
+    tx.insert(
+        new_tid,
+        Row::new(vec![
+            Value::Int64(100),
+            Value::text("music"),
+            Value::text("symphony orchestra"),
+            Value::Json(rizzdb_core::Json::parse(r#"{"brand":"fresh"}"#).unwrap()),
+        ]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        e.fts_search("idx_items_fts", "symphony", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+    let new_jbm = e.begin_read_only().index("idx_items_jbm").unwrap();
+    assert_eq!(
+        e.begin_read_only()
+            .json_bitmap_eval(
+                new_jbm,
+                &[rizzdb_txn::JsonBitmapPred::Values {
+                    path: "brand",
+                    values: &[Value::text("fresh")],
+                }],
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Reopen must recover the truncated table and all its recreated indexes cleanly.
+    drop(e);
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    let ro = reopened.begin_read_only();
+    let reopened_tid = ro.table("items").unwrap();
+    assert_eq!(ro.scan(reopened_tid).unwrap().len(), 1);
+    assert_eq!(
+        ro.fts_search("idx_items_fts", "symphony", None, 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+}

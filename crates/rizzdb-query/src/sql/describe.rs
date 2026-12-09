@@ -108,6 +108,7 @@ fn infer_expr_type(
         | SqlExpr::IsNull(_)
         | SqlExpr::Like { .. }
         | SqlExpr::InSubquery { .. }
+        | SqlExpr::InSet { .. }
         | SqlExpr::Exists { .. } => Some(DataType::Bool),
         SqlExpr::Neg(a) => infer_expr_type(a, scope, params),
         SqlExpr::BinOp(_, a, b) => {
@@ -184,7 +185,10 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
                 set_param(params, *idx, DataType::Bool);
             }
         }
-        SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+        SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => {
             infer_expr_params(a, scope, params);
         }
         SqlExpr::Like { expr, pattern, .. } => {

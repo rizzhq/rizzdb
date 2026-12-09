@@ -115,6 +115,8 @@ pub struct ServerConfig {
     pub metrics_addr: Option<String>,
     /// Optional cap on concurrent client connections (`None` = unlimited).
     pub max_connections: Option<usize>,
+    /// Optional cooperative statement timeout for wire queries (`None` inherits `DatabaseConfig::statement_timeout`).
+    pub statement_timeout: Option<Duration>,
 }
 
 impl Default for ServerConfig {
@@ -127,6 +129,7 @@ impl Default for ServerConfig {
             idle_in_transaction_timeout: None,
             metrics_addr: None,
             max_connections: None,
+            statement_timeout: None,
         }
     }
 }
@@ -194,6 +197,9 @@ pub(super) struct ServerRuntime {
     pub(super) require_tls: bool,
     pub(super) connection_timeout: Option<Duration>,
     pub(super) idle_in_transaction_timeout: Option<Duration>,
+    pub(super) statement_timeout: Option<Duration>,
+    pub(super) active_cancels:
+        std::sync::Mutex<std::collections::HashMap<(u32, u32), Arc<AtomicBool>>>,
     pub(super) metrics: ServerMetrics,
 }
 
@@ -319,6 +325,8 @@ impl Server {
             require_tls,
             connection_timeout: config.connection_timeout,
             idle_in_transaction_timeout: config.idle_in_transaction_timeout,
+            statement_timeout: config.statement_timeout.or_else(|| db.statement_timeout()),
+            active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
             metrics: ServerMetrics::default(),
         });
 
@@ -345,6 +353,15 @@ impl Server {
         let accept_thread = thread::Builder::new()
             .name("rizzdb-accept".to_owned())
             .spawn(move || {
+                struct ActiveConnGuard(Arc<ServerRuntime>);
+                impl Drop for ActiveConnGuard {
+                    fn drop(&mut self) {
+                        self.0
+                            .metrics
+                            .connections_active
+                            .fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
                 let mut clients: Vec<JoinHandle<()>> = Vec::new();
                 while !accept_runtime.shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -378,15 +395,16 @@ impl Server {
                             if let Ok(h) = thread::Builder::new()
                                 .name(format!("rizzdb-conn-{pid}"))
                                 .spawn(move || {
-                                    let _ = protocol::handle_client(
-                                        stream,
-                                        Arc::clone(&client_rt),
-                                        pid,
-                                    );
-                                    client_rt
-                                        .metrics
-                                        .connections_active
-                                        .fetch_sub(1, Ordering::Relaxed);
+                                    let _active_guard = ActiveConnGuard(Arc::clone(&client_rt));
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            let _ = protocol::handle_client(
+                                                stream,
+                                                Arc::clone(&client_rt),
+                                                pid,
+                                            );
+                                        },
+                                    ));
                                 })
                             {
                                 clients.push(h);

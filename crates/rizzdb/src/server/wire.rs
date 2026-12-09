@@ -80,6 +80,19 @@ impl ClientStream {
         }
     }
 
+    /// Clones the underlying `TcpStream` (if available) so a long-running query can perform
+    /// non-blocking `peek` checks to detect peer disconnects without consuming buffered bytes.
+    pub(super) fn try_clone_tcp(&self) -> Option<TcpStream> {
+        let tcp = match &self.inner {
+            Transport::Plain(s) => s,
+            #[cfg(feature = "tls")]
+            Transport::Tls(s) => s.get_ref(),
+        };
+        let cloned = tcp.try_clone().ok()?;
+        let _ = cloned.set_nonblocking(true);
+        Some(cloned)
+    }
+
     #[cfg(feature = "tls")]
     pub(super) fn is_tls(&self) -> bool {
         matches!(self.inner, Transport::Tls(_))
@@ -171,7 +184,7 @@ impl Write for ClientStream {
 /// Outcome of reading a startup packet on a newly accepted connection.
 pub(super) enum StartupPacket {
     SslRequest,
-    CancelRequest,
+    CancelRequest { pid: u32, secret_key: u32 },
     Startup { params: Vec<(String, String)> },
     Closed,
 }
@@ -218,7 +231,12 @@ pub(super) fn read_startup_packet(
         return Ok(StartupPacket::SslRequest);
     }
     if code == PG_CANCEL_REQUEST {
-        return Ok(StartupPacket::CancelRequest);
+        if rest.len() >= 12 {
+            let pid = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+            let secret_key = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+            return Ok(StartupPacket::CancelRequest { pid, secret_key });
+        }
+        return Ok(StartupPacket::Closed);
     }
     if code != PG_PROTOCOL_V3 {
         return Ok(StartupPacket::Closed);
@@ -599,6 +617,7 @@ pub(super) fn sqlstate(err: &Error) -> &'static str {
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
         Error::WriteConflict { .. } => "40001",
         Error::MemoryBudgetExceeded { .. } => "53200",
+        Error::QueryCancelled { .. } => "57014",
         Error::Unsupported { .. } => "0A000",
         _ => "XX000",
     }

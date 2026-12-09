@@ -381,6 +381,16 @@ pub enum SqlExpr {
         /// `true` for `NOT IN`.
         negated: bool,
     },
+    /// Materialized `expr [NOT] IN (<hashed value set>)` produced from `InSubquery`.
+    /// Preserves `expr` even when `values` is empty so binding and type-checking still run.
+    InSet {
+        /// Left-hand expression.
+        expr: Box<SqlExpr>,
+        /// Materialized hashed set of subquery values.
+        values: std::sync::Arc<InValueSet>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
     /// `[NOT] EXISTS (SELECT ...)`.
     Exists {
         /// Subquery tested for non-emptiness.
@@ -390,6 +400,154 @@ pub enum SqlExpr {
     },
     /// Scalar subquery `(SELECT ...)` returning at most one row of one column.
     ScalarSubquery(Box<SelectStmt>),
+}
+
+/// Wrapper around [`Value`] providing SQL-equality hashing (`-0.0 == +0.0`, NaN != NaN)
+/// via [`rizzdb_core::Value::physical`] (ADR-0026).
+#[derive(Clone, Debug)]
+struct HashedValue(Value);
+
+impl PartialEq for HashedValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_type(&other.0) && self.0.sql_cmp(&other.0) == Some(std::cmp::Ordering::Equal)
+    }
+}
+
+impl Eq for HashedValue {}
+
+impl std::hash::Hash for HashedValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use rizzdb_core::Physical;
+        std::mem::discriminant(&self.0).hash(state);
+        match self.0.physical() {
+            Physical::Null => {}
+            Physical::I64(x) => x.hash(state),
+            Physical::F64(x) => {
+                let f = x.get();
+                let canonical = if f == 0.0 { 0.0f64 } else { f };
+                canonical.to_bits().hash(state);
+            }
+            Physical::Bool(b) => b.hash(state),
+            Physical::Text(s) => s.hash(state),
+            Physical::Json(j) => j.hash(state),
+            Physical::Bytes(b) => b.hash(state),
+        }
+    }
+}
+
+/// Deduplicated, O(1)-lookup value set materialized from an `IN (SELECT ...)` subquery.
+#[derive(Debug)]
+pub struct InValueSet {
+    values: Vec<Value>,
+    hashed: std::collections::HashSet<
+        HashedValue,
+        std::hash::BuildHasherDefault<crate::kernels::FxHasher>,
+    >,
+    data_type: Option<DataType>,
+    has_null: bool,
+}
+
+impl PartialEq for InValueSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.has_null == other.has_null
+            && self.data_type == other.data_type
+            && self.values == other.values
+    }
+}
+
+impl InValueSet {
+    /// Builds an [`InValueSet`] from a uniform-type single-column subquery result.
+    pub(crate) fn new(data_type: Option<DataType>) -> Self {
+        Self {
+            values: Vec::new(),
+            hashed: std::collections::HashSet::with_hasher(Default::default()),
+            data_type,
+            has_null: false,
+        }
+    }
+
+    /// Inserts one value from the subquery into the set; returns `true` if a new non-null
+    /// distinct entry was added.
+    pub(crate) fn insert(&mut self, v: Value) -> bool {
+        if v == Value::Null {
+            self.has_null = true;
+            return false;
+        }
+        if self.data_type.is_none() {
+            self.data_type = crate::sql::expr_eval::value_data_type(&v);
+        }
+        // NaN never equals anything in SQL (`sql_cmp` returns `None`), so skip inserting NaN
+        // into the equality hash set.
+        if v.sql_cmp(&v).is_none() {
+            return false;
+        }
+        if self.hashed.insert(HashedValue(v.clone())) {
+            self.values.push(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the subquery produced zero rows (no non-null values and no NULLs).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty() && !self.has_null
+    }
+
+    /// Distinct non-null values in insertion order.
+    pub(crate) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Whether the subquery contained at least one `NULL`.
+    pub(crate) fn has_null(&self) -> bool {
+        self.has_null
+    }
+
+    /// Element type of the subquery column, if known.
+    pub(crate) fn data_type(&self) -> Option<DataType> {
+        self.data_type
+    }
+
+    /// Evaluates `lv [NOT] IN self` with full SQL 3-valued NULL semantics and type checks.
+    pub(crate) fn eval(&self, lv: &Value, negated: bool) -> Result<Value> {
+        if self.is_empty() {
+            return Ok(Value::Bool(negated));
+        }
+        if *lv == Value::Null {
+            return Ok(Value::Null);
+        }
+        let Some(lv_dt) = crate::sql::expr_eval::value_data_type(lv) else {
+            return Ok(Value::Null);
+        };
+        let found = if let Some(set_dt) = self.data_type {
+            if !DataType::comparable(lv_dt, set_dt) {
+                return Err(Error::InvalidQuery {
+                    message: format!("comparison of {lv_dt:?} with {set_dt:?}"),
+                });
+            }
+            if self.values.is_empty() {
+                false
+            } else if lv_dt == set_dt || set_dt.admits(lv) {
+                self.hashed.contains(&HashedValue(lv.clone()))
+            } else if let Ok(coerced) = lv.clone().coerce_to_type(set_dt) {
+                self.hashed.contains(&HashedValue(coerced))
+            } else {
+                // `lv` has finer Decimal precision or overflows `set_dt`'s range, so it cannot
+                // equal any value representable in `set_dt`.
+                false
+            }
+        } else {
+            false
+        };
+        if found {
+            Ok(Value::Bool(!negated))
+        } else if self.has_null {
+            Ok(Value::Null)
+        } else {
+            Ok(Value::Bool(negated))
+        }
+    }
 }
 
 /// Parses a single SQL statement (trailing `;` optional).

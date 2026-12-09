@@ -410,6 +410,7 @@ fn compile_expr_hint(
         | SqlExpr::Agg { .. }
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
+        | SqlExpr::InSet { .. }
         | SqlExpr::Exists { .. }
         | SqlExpr::ScalarSubquery(_) => None,
     }

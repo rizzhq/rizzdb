@@ -98,6 +98,71 @@ fn estimate_row_bytes(row: &[Value]) -> usize {
     bytes
 }
 
+/// Effective standalone memory cap for a join operator:
+/// - When a [`crate::QueryMemoryPool`] is active and `memory_budget` is the default
+///   [`DEFAULT_JOIN_MEMORY_BUDGET`], returns `None` so `QueryMemoryPool` is the single
+///   source of truth (avoiding a 64 MiB split-brain cap).
+/// - Otherwise (unmetered caller or explicit custom `ExecConfig::join_memory_budget`),
+///   enforces `Some(memory_budget)`.
+pub(super) fn effective_join_cap(memory_budget: usize) -> Option<usize> {
+    if crate::budget::metered() && memory_budget == DEFAULT_JOIN_MEMORY_BUDGET {
+        None
+    } else {
+        Some(memory_budget)
+    }
+}
+
+/// Incremental memory tracker for join build tables and probe/cross-join outputs.
+///
+/// Charges `QueryMemoryPool` via a [`crate::budget::BudgetGuard`] (refunding transient working
+/// memory on drop), honors explicit `ExecConfig::join_memory_budget` when set or unmetered,
+/// and polls cooperative cancellation in chunked 64 KiB steps.
+struct JoinBudget {
+    explicit_cap: Option<usize>,
+    guard: crate::budget::BudgetGuard,
+    local_used: usize,
+    pending: usize,
+}
+
+impl JoinBudget {
+    fn new(memory_budget: usize) -> Self {
+        Self {
+            explicit_cap: effective_join_cap(memory_budget),
+            guard: crate::budget::BudgetGuard::new(),
+            local_used: 0,
+            pending: 0,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) -> Result<()> {
+        self.local_used = self.local_used.saturating_add(bytes);
+        if let Some(cap) = self.explicit_cap
+            && self.local_used > cap
+        {
+            return Err(Error::MemoryBudgetExceeded {
+                used: self.local_used,
+                budget: cap,
+            });
+        }
+        self.pending = self.pending.saturating_add(bytes);
+        if self.pending >= 64 * 1024 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.pending > 0 {
+            let p = self.pending;
+            self.pending = 0;
+            self.guard.reserve(p)?;
+        } else {
+            crate::budget::check_cancel()?;
+        }
+        Ok(())
+    }
+}
+
 /// Evaluates a bound expression on a single row with a caller-provided column resolver.
 fn eval_expr_with<'a>(e: &BoundExpr, get_col: &impl Fn(ColumnId) -> &'a Value) -> Value {
     match e {
@@ -553,18 +618,22 @@ fn sort_result_set(
     if total == 0 || limit == Some(0) {
         return Ok(ResultSet::new(schema, Vec::new()));
     }
+    let mut sort_guard = crate::budget::BudgetGuard::new();
     if crate::budget::metered() {
         let mut bytes = total * std::mem::size_of::<usize>();
         for rb in rs.batches() {
             bytes += crate::budget::columns_bytes(rb.columns(), rb.len());
         }
-        crate::budget::charge_checked(bytes)?;
+        sort_guard.reserve(bytes)?;
+    } else {
+        crate::budget::check_cancel()?;
     }
     let mut columns: Vec<Column> = schema
         .iter()
         .map(|(_, dt)| Column::with_capacity(*dt, total))
         .collect();
     for rb in rs.batches() {
+        crate::budget::check_cancel()?;
         for (dst, src) in columns.iter_mut().zip(rb.columns()) {
             dst.append(src, 0..rb.len());
         }
@@ -589,6 +658,7 @@ fn sort_result_set(
     };
     let positions: Vec<usize> = (0..columns.len()).collect();
     let (out, _) = emit(columns, total, &positions, &order);
+    drop(sort_guard);
     Ok(ResultSet::new(schema, out.into_iter().collect()))
 }
 
@@ -1146,13 +1216,9 @@ fn hash_join_i64_columnar(
                     )
                 };
 
-            let mut used = estimate_columnar_build_bytes(build_cols, build_len);
-            if used > memory_budget {
-                return Err(Error::MemoryBudgetExceeded {
-                    used,
-                    budget: memory_budget,
-                });
-            }
+            let mut build_budget = JoinBudget::new(memory_budget);
+            build_budget.add(estimate_columnar_build_bytes(build_cols, build_len))?;
+            build_budget.flush()?;
 
             let mut table: HashMap<i64, Vec<usize>, BuildHasherDefault<FxHasher>> =
                 HashMap::with_capacity_and_hasher(
@@ -1160,30 +1226,36 @@ fn hash_join_i64_columnar(
                     BuildHasherDefault::<FxHasher>::default(),
                 );
             for idx in 0..build_len {
+                if idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 if !build_val[idx] {
                     continue;
                 }
                 let entry = table.entry(build_keys[idx]);
+                let mut delta = std::mem::size_of::<usize>();
                 if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
-                    used += std::mem::size_of::<i64>() + std::mem::size_of::<Vec<usize>>();
+                    delta += std::mem::size_of::<i64>() + std::mem::size_of::<Vec<usize>>();
                 }
                 entry.or_default().push(idx);
-                used += std::mem::size_of::<usize>();
-                if used > memory_budget {
-                    return Err(Error::MemoryBudgetExceeded {
-                        used,
-                        budget: memory_budget,
-                    });
-                }
+                build_budget.add(delta)?;
             }
+            build_budget.flush()?;
 
-            let mut left_idx = Vec::with_capacity(probe_len);
-            let mut right_idx = Vec::with_capacity(probe_len);
+            let mut probe_budget = JoinBudget::new(memory_budget);
+            let out_row_est =
+                srcs.len().max(1) * std::mem::size_of::<i64>() + 2 * std::mem::size_of::<usize>();
+            let mut left_idx = Vec::with_capacity(probe_len.min(4096));
+            let mut right_idx = Vec::with_capacity(probe_len.min(4096));
             for p_idx in 0..probe_len {
+                if p_idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 if !probe_val[p_idx] {
                     continue;
                 }
                 if let Some(matches) = table.get(&probe_keys[p_idx]) {
+                    probe_budget.add(matches.len().saturating_mul(out_row_est))?;
                     for &b_idx in matches {
                         if swap_inner {
                             left_idx.push(b_idx);
@@ -1195,6 +1267,9 @@ fn hash_join_i64_columnar(
                     }
                 }
             }
+            probe_budget.flush()?;
+            drop(table);
+            drop(build_budget);
 
             if left_idx.is_empty() {
                 return Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())));
@@ -1209,59 +1284,68 @@ fn hash_join_i64_columnar(
                     }
                 })
                 .collect();
-            Ok(Some(ResultSet::new(
-                out_schema.clone(),
-                vec![ResultBatch::new(out_cols)],
-            )))
+            drop(left_idx);
+            drop(right_idx);
+            drop(probe_budget);
+            let batch = ResultBatch::new(out_cols);
+            crate::budget::charge_result(&batch);
+            crate::budget::check()?;
+            Ok(Some(ResultSet::new(out_schema.clone(), vec![batch])))
         }
         JoinKind::Left => {
-            let mut used = estimate_columnar_build_bytes(&right_cols, right_len);
-            if used > memory_budget {
-                return Err(Error::MemoryBudgetExceeded {
-                    used,
-                    budget: memory_budget,
-                });
-            }
+            let mut build_budget = JoinBudget::new(memory_budget);
+            build_budget.add(estimate_columnar_build_bytes(&right_cols, right_len))?;
+            build_budget.flush()?;
             let mut table: HashMap<i64, Vec<usize>, BuildHasherDefault<FxHasher>> =
                 HashMap::with_capacity_and_hasher(
                     right_len,
                     BuildHasherDefault::<FxHasher>::default(),
                 );
             for idx in 0..right_len {
+                if idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 if !r_val[idx] {
                     continue;
                 }
                 let entry = table.entry(r_keys[idx]);
+                let mut delta = std::mem::size_of::<usize>();
                 if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
-                    used += std::mem::size_of::<i64>() + std::mem::size_of::<Vec<usize>>();
+                    delta += std::mem::size_of::<i64>() + std::mem::size_of::<Vec<usize>>();
                 }
                 entry.or_default().push(idx);
-                used += std::mem::size_of::<usize>();
-                if used > memory_budget {
-                    return Err(Error::MemoryBudgetExceeded {
-                        used,
-                        budget: memory_budget,
-                    });
-                }
+                build_budget.add(delta)?;
             }
+            build_budget.flush()?;
 
-            let mut left_idx = Vec::with_capacity(left_len);
-            let mut right_opt = Vec::with_capacity(left_len);
+            let mut probe_budget = JoinBudget::new(memory_budget);
+            let out_row_est = srcs.len().max(1) * std::mem::size_of::<i64>()
+                + 2 * std::mem::size_of::<Option<usize>>();
+            let mut left_idx = Vec::with_capacity(left_len.min(4096));
+            let mut right_opt = Vec::with_capacity(left_len.min(4096));
             let mut any_null = false;
             for l_idx in 0..left_len {
+                if l_idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 if l_val[l_idx]
                     && let Some(matches) = table.get(&l_keys[l_idx])
                 {
+                    probe_budget.add(matches.len().saturating_mul(out_row_est))?;
                     for &r_idx in matches {
                         left_idx.push(l_idx);
                         right_opt.push(Some(r_idx));
                     }
                 } else {
+                    probe_budget.add(out_row_est)?;
                     left_idx.push(l_idx);
                     right_opt.push(None);
                     any_null = true;
                 }
             }
+            probe_budget.flush()?;
+            drop(table);
+            drop(build_budget);
 
             let right_dense: Vec<usize> = if any_null {
                 Vec::new()
@@ -1280,43 +1364,46 @@ fn hash_join_i64_columnar(
                     }
                 })
                 .collect();
-            Ok(Some(ResultSet::new(
-                out_schema.clone(),
-                vec![ResultBatch::new(out_cols)],
-            )))
+            drop(left_idx);
+            drop(right_opt);
+            drop(right_dense);
+            drop(probe_budget);
+            let batch = ResultBatch::new(out_cols);
+            crate::budget::charge_result(&batch);
+            crate::budget::check()?;
+            Ok(Some(ResultSet::new(out_schema.clone(), vec![batch])))
         }
         JoinKind::Semi | JoinKind::Anti => {
-            let mut used = estimate_columnar_build_bytes(&right_cols, right_len);
-            if used > memory_budget {
-                return Err(Error::MemoryBudgetExceeded {
-                    used,
-                    budget: memory_budget,
-                });
-            }
+            let mut build_budget = JoinBudget::new(memory_budget);
+            build_budget.add(estimate_columnar_build_bytes(&right_cols, right_len))?;
+            build_budget.flush()?;
             let mut set: HashSet<i64, BuildHasherDefault<FxHasher>> =
                 HashSet::with_capacity_and_hasher(
                     right_len,
                     BuildHasherDefault::<FxHasher>::default(),
                 );
             for idx in 0..right_len {
+                if idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 if r_val[idx] && set.insert(r_keys[idx]) {
-                    used += std::mem::size_of::<i64>();
-                    if used > memory_budget {
-                        return Err(Error::MemoryBudgetExceeded {
-                            used,
-                            budget: memory_budget,
-                        });
-                    }
+                    build_budget.add(std::mem::size_of::<i64>())?;
                 }
             }
+            build_budget.flush()?;
             let want_match = kind == JoinKind::Semi;
             let mut left_idx = Vec::new();
             for l_idx in 0..left_len {
+                if l_idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 let matched = l_val[l_idx] && set.contains(&l_keys[l_idx]);
                 if matched == want_match {
                     left_idx.push(l_idx);
                 }
             }
+            drop(set);
+            drop(build_budget);
             if left_idx.is_empty() {
                 return Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())));
             }
@@ -1324,10 +1411,10 @@ fn hash_join_i64_columnar(
                 .iter()
                 .map(|&(_, p)| left_cols[p].gather(&left_idx))
                 .collect();
-            Ok(Some(ResultSet::new(
-                out_schema.clone(),
-                vec![ResultBatch::new(out_cols)],
-            )))
+            let batch = ResultBatch::new(out_cols);
+            crate::budget::charge_result(&batch);
+            crate::budget::check()?;
+            Ok(Some(ResultSet::new(out_schema.clone(), vec![batch])))
         }
     }
 }
@@ -1372,14 +1459,16 @@ fn hash_join(
     let _t = profile::timer(Phase::JoinProbe);
     profile::count(Counter::JoinProbeRows, left_rs.row_count() as u64);
     profile::count(Counter::JoinBuildRows, right_rs.row_count() as u64);
-    // Charge the row form of both inputs to the query memory pool.
+    // Charge the row form of both inputs transiently (refunded when the join finishes).
+    let mut input_guard = crate::budget::BudgetGuard::new();
     if crate::budget::metered() {
         let value = std::mem::size_of::<Value>();
-        crate::budget::charge(
+        input_guard.reserve(
             left_rs.row_count() * (left_rs.columns().len() * value + 24)
                 + right_rs.row_count() * (right_rs.columns().len() * value + 24),
-        );
-        crate::budget::check()?;
+        )?;
+    } else {
+        crate::budget::check_cancel()?;
     }
     let left_rows = left_rs.to_rows();
     let right_rows = right_rs.to_rows();
@@ -1410,31 +1499,47 @@ fn hash_join(
     // Cardinality-based build-side choice: for Inner joins, build on the smaller side.
     let swap_inner = kind == JoinKind::Inner && left_rows.len() < right_rows.len();
 
-    // Cross join (no equijoin keys): nested loop with memory budget check on build side.
+    // Cross join (no equijoin keys): nested loop with incremental output + build memory metering.
     if on.is_empty() {
-        let mut used = 0usize;
-        for r in &right_rows {
-            used += estimate_row_bytes(r);
-            if used > memory_budget {
-                return Err(Error::MemoryBudgetExceeded {
-                    used,
-                    budget: memory_budget,
-                });
+        let mut build_budget = JoinBudget::new(memory_budget);
+        for (i, r) in right_rows.iter().enumerate() {
+            if i & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
             }
+            build_budget.add(estimate_row_bytes(r))?;
         }
-        return Ok(rows_to_result_set(
-            schema,
-            &cross_join(kind, &left_rows, &right_rows, right_width, filter),
-        ));
+        build_budget.flush()?;
+        let mut out_budget = JoinBudget::new(memory_budget);
+        let out = cross_join(
+            kind,
+            &left_rows,
+            &right_rows,
+            right_width,
+            filter,
+            &mut out_budget,
+        )?;
+        out_budget.flush()?;
+        drop(build_budget);
+        let rs = rows_to_result_set(schema, &out);
+        drop(out);
+        drop(out_budget);
+        drop(left_rows);
+        drop(right_rows);
+        drop(input_guard);
+        return charged(rs);
     }
 
     if swap_inner {
         // Build on left, probe with right, still emit (left ++ right).
-        let (table, _) = build_hash_table(&left_rows, on, true, memory_budget)?;
+        let (table, build_budget) = build_hash_table(&left_rows, on, true, memory_budget)?;
+        let mut out_budget = JoinBudget::new(memory_budget);
         let mut out = Vec::new();
         let mut combined = Vec::with_capacity(left_width + right_width);
         let mut key_buf = Vec::with_capacity(on.len());
-        for r in &right_rows {
+        for (ri, r) in right_rows.iter().enumerate() {
+            if ri & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
             key_buf.clear();
             let mut has_null = false;
             for &(_, r_pos) in on {
@@ -1453,22 +1558,36 @@ fn hash_join(
                     combined.extend_from_slice(&left_rows[l_idx]);
                     combined.extend_from_slice(r);
                     if filter.is_none_or(|f| eval_row_expr(f, &combined) == Value::Bool(true)) {
+                        out_budget.add(estimate_row_bytes(&combined))?;
                         out.push(combined.clone());
                     }
                 }
             }
         }
-        return Ok(rows_to_result_set(schema, &out));
+        out_budget.flush()?;
+        drop(table);
+        drop(build_budget);
+        let rs = rows_to_result_set(schema, &out);
+        drop(out);
+        drop(out_budget);
+        drop(left_rows);
+        drop(right_rows);
+        drop(input_guard);
+        return charged(rs);
     }
 
     // Standard path: build on right, probe with left.
-    let (table, _) = build_hash_table(&right_rows, on, false, memory_budget)?;
+    let (table, build_budget) = build_hash_table(&right_rows, on, false, memory_budget)?;
+    let mut out_budget = JoinBudget::new(memory_budget);
     let mut out = Vec::new();
     let mut combined = Vec::with_capacity(left_width + right_width);
     let mut key_buf = Vec::with_capacity(on.len());
     let nulls = vec![Value::Null; right_width];
 
-    for l in &left_rows {
+    for (li, l) in left_rows.iter().enumerate() {
+        if li & 0x3ff == 0 {
+            crate::budget::check_cancel()?;
+        }
         key_buf.clear();
         let mut has_null = false;
         for &(l_pos, _) in on {
@@ -1494,7 +1613,10 @@ fn hash_join(
                 if filter.is_none_or(|f| eval_row_expr(f, &combined) == Value::Bool(true)) {
                     matched = true;
                     match kind {
-                        JoinKind::Inner | JoinKind::Left => out.push(combined.clone()),
+                        JoinKind::Inner | JoinKind::Left => {
+                            out_budget.add(estimate_row_bytes(&combined))?;
+                            out.push(combined.clone());
+                        }
                         JoinKind::Semi | JoinKind::Anti => break,
                     }
                 }
@@ -1508,23 +1630,34 @@ fn hash_join(
                     combined.clear();
                     combined.extend_from_slice(l);
                     combined.extend_from_slice(&nulls);
+                    out_budget.add(estimate_row_bytes(&combined))?;
                     out.push(combined.clone());
                 }
             }
             JoinKind::Semi => {
                 if matched {
+                    out_budget.add(estimate_row_bytes(l))?;
                     out.push(l.clone());
                 }
             }
             JoinKind::Anti => {
                 if !matched {
+                    out_budget.add(estimate_row_bytes(l))?;
                     out.push(l.clone());
                 }
             }
         }
     }
-
-    Ok(rows_to_result_set(schema, &out))
+    out_budget.flush()?;
+    drop(table);
+    drop(build_budget);
+    let rs = rows_to_result_set(schema, &out);
+    drop(out);
+    drop(out_budget);
+    drop(left_rows);
+    drop(right_rows);
+    drop(input_guard);
+    charged(rs)
 }
 
 fn build_hash_table(
@@ -1532,18 +1665,15 @@ fn build_hash_table(
     on: &[(usize, usize)],
     use_left_pos: bool,
     memory_budget: usize,
-) -> Result<(JoinMap, usize)> {
+) -> Result<(JoinMap, JoinBudget)> {
     let _t = profile::timer(Phase::JoinBuild);
     let mut table: JoinMap = HashMap::with_hasher(BuildHasherDefault::<FxHasher>::default());
-    let mut used = 0usize;
+    let mut budget = JoinBudget::new(memory_budget);
     for (idx, row) in build_rows.iter().enumerate() {
-        used += estimate_row_bytes(row);
-        if used > memory_budget {
-            return Err(Error::MemoryBudgetExceeded {
-                used,
-                budget: memory_budget,
-            });
+        if idx & 0x3ff == 0 {
+            crate::budget::check_cancel()?;
         }
+        budget.add(estimate_row_bytes(row))?;
         let mut key = Vec::with_capacity(on.len());
         let mut has_null = false;
         for &(l_pos, r_pos) in on {
@@ -1560,20 +1690,16 @@ fn build_hash_table(
         let entry = table.entry(JoinKey(key));
         let is_new = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
         entry.or_default().push(idx);
-        used += std::mem::size_of::<usize>();
+        let mut delta = std::mem::size_of::<usize>();
         if is_new {
-            used += std::mem::size_of::<JoinKey>()
+            delta += std::mem::size_of::<JoinKey>()
                 + std::mem::size_of::<Vec<usize>>()
                 + on.len() * std::mem::size_of::<Value>();
         }
-        if used > memory_budget {
-            return Err(Error::MemoryBudgetExceeded {
-                used,
-                budget: memory_budget,
-            });
-        }
+        budget.add(delta)?;
     }
-    Ok((table, used))
+    budget.flush()?;
+    Ok((table, budget))
 }
 
 fn cross_join(
@@ -1582,20 +1708,29 @@ fn cross_join(
     right_rows: &[Vec<Value>],
     right_width: usize,
     filter: Option<&BoundExpr>,
-) -> Vec<Vec<Value>> {
+    out_budget: &mut JoinBudget,
+) -> Result<Vec<Vec<Value>>> {
     let mut out = Vec::new();
     let mut combined = Vec::new();
     let nulls = vec![Value::Null; right_width];
+    let mut iter_count = 0usize;
     for l in left_rows {
         let mut matched = false;
         for r in right_rows {
+            iter_count = iter_count.wrapping_add(1);
+            if iter_count & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
             combined.clear();
             combined.extend_from_slice(l);
             combined.extend_from_slice(r);
             if filter.is_none_or(|f| eval_row_expr(f, &combined) == Value::Bool(true)) {
                 matched = true;
                 match kind {
-                    JoinKind::Inner | JoinKind::Left => out.push(combined.clone()),
+                    JoinKind::Inner | JoinKind::Left => {
+                        out_budget.add(estimate_row_bytes(&combined))?;
+                        out.push(combined.clone());
+                    }
                     JoinKind::Semi | JoinKind::Anti => break,
                 }
             }
@@ -1606,12 +1741,19 @@ fn cross_join(
                 combined.clear();
                 combined.extend_from_slice(l);
                 combined.extend_from_slice(&nulls);
+                out_budget.add(estimate_row_bytes(&combined))?;
                 out.push(combined.clone());
             }
-            JoinKind::Semi if matched => out.push(l.clone()),
-            JoinKind::Anti if !matched => out.push(l.clone()),
+            JoinKind::Semi if matched => {
+                out_budget.add(estimate_row_bytes(l))?;
+                out.push(l.clone());
+            }
+            JoinKind::Anti if !matched => {
+                out_budget.add(estimate_row_bytes(l))?;
+                out.push(l.clone());
+            }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }

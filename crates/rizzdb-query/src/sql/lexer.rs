@@ -274,6 +274,12 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 if idx == 0 {
                     return Err(lex_err("parameter indices are 1-based (got $0)"));
                 }
+                const MAX_PARAM_INDEX: usize = 32_767;
+                if idx > MAX_PARAM_INDEX {
+                    return Err(lex_err(format!(
+                        "parameter index ${idx} exceeds maximum ({MAX_PARAM_INDEX})"
+                    )));
+                }
                 out.push(Token::Param(idx));
             }
             _ => {

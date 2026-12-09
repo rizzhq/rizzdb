@@ -226,6 +226,45 @@ where
                 negated: *negated,
             }
         }
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => {
+            let BoundExpr::Column(col_id, col_dt) = bind_expr_with(expr, resolve_leaf)? else {
+                return Err(invalid(
+                    "non-column IN subquery expressions require the expression evaluator",
+                ));
+            };
+            if values.is_empty() {
+                return Ok(BoundExpr::Literal(Value::Bool(*negated)));
+            }
+            if let Some(set_dt) = values.data_type()
+                && !DataType::comparable(col_dt, set_dt)
+            {
+                return Err(invalid(format!("comparison of {col_dt:?} with {set_dt:?}")));
+            }
+            let mut list_vals: Vec<Value> =
+                Vec::with_capacity(values.values().len() + usize::from(values.has_null()));
+            for v in values.values() {
+                if col_dt.admits(v) {
+                    list_vals.push(v.clone());
+                } else if let Ok(coerced) = v.clone().coerce_to_type(col_dt) {
+                    list_vals.push(coerced);
+                }
+            }
+            if values.has_null() {
+                list_vals.push(Value::Null);
+            }
+            let il = BoundExpr::InList(std::sync::Arc::new(crate::InList::new(
+                col_id, col_dt, list_vals,
+            )));
+            if *negated {
+                BoundExpr::Not(Box::new(il))
+            } else {
+                il
+            }
+        }
         SqlExpr::BinOp(..)
         | SqlExpr::Neg(_)
         | SqlExpr::Case { .. }

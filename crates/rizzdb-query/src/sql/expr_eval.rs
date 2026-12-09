@@ -25,8 +25,32 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
+/// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
+/// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
+/// are losslessly widened via `common_type` + `coerce_to_type`).
+fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
+    if *a == Value::Null || *b == Value::Null {
+        return Ok(None);
+    }
+    let (Some(at), Some(bt)) = (value_data_type(a), value_data_type(b)) else {
+        return Ok(None);
+    };
+    if !DataType::comparable(at, bt) {
+        return Err(invalid(format!("comparison of {at:?} with {bt:?}")));
+    }
+    if at == bt {
+        return Ok(a.sql_cmp(b));
+    }
+    let common = at
+        .common_type(bt)
+        .ok_or_else(|| invalid(format!("comparison of {at:?} with {bt:?}")))?;
+    let ca = a.clone().coerce_to_type(common)?;
+    let cb = b.clone().coerce_to_type(common)?;
+    Ok(ca.sql_cmp(&cb))
+}
+
 /// Returns `true` if `expr` uses computed expression constructs (`BinOp`, `Neg`, `Case`, `Func`,
-/// `Cast`, or an aggregate over a non-column expression).
+/// `Cast`, non-column `InSet`, or an aggregate over a non-column expression).
 pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::BinOp(..)
@@ -34,6 +58,7 @@ pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
         | SqlExpr::Case { .. }
         | SqlExpr::Func { .. }
         | SqlExpr::Cast { .. } => true,
+        SqlExpr::InSet { expr, .. } => !matches!(expr.as_ref(), SqlExpr::Column(_)),
         SqlExpr::Agg { arg, .. } => arg
             .as_deref()
             .is_some_and(|a| !matches!(a, SqlExpr::Column(_))),
@@ -66,9 +91,11 @@ pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => expr_contains_agg(a) || expr_contains_agg(b),
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            expr_contains_agg(a)
-        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_contains_agg(a),
         SqlExpr::Like { expr, pattern, .. } => {
             expr_contains_agg(expr) || expr_contains_agg(pattern)
         }
@@ -134,7 +161,11 @@ pub(super) fn collect_aggs(
             collect_aggs(a, out)?;
             collect_aggs(b, out)?;
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => {
             collect_aggs(a, out)?;
         }
         SqlExpr::Like { expr, pattern, .. } => {
@@ -256,12 +287,7 @@ pub(super) fn eval_sql_expr_with(
         SqlExpr::Cmp(op, a, b) => {
             let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
             let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
-            if let (Some(lt), Some(rt)) = (value_data_type(&lv), value_data_type(&rv))
-                && !DataType::comparable(lt, rt)
-            {
-                return Err(invalid(format!("comparison of {lt:?} with {rt:?}")));
-            }
-            Ok(match lv.sql_cmp(&rv) {
+            Ok(match safe_sql_cmp(&lv, &rv)? {
                 None => Value::Null,
                 Some(ord) => Value::Bool(op.holds(ord)),
             })
@@ -322,7 +348,7 @@ pub(super) fn eval_sql_expr_with(
                     for (when_expr, then_expr) in branches {
                         let wv =
                             eval_sql_expr_with(when_expr, resolve_col, resolve_agg, resolve_group)?;
-                        if ov.sql_cmp(&wv) == Some(Ordering::Equal) {
+                        if safe_sql_cmp(&ov, &wv)? == Some(Ordering::Equal) {
                             return eval_sql_expr_with(
                                 then_expr,
                                 resolve_col,
@@ -357,6 +383,14 @@ pub(super) fn eval_sql_expr_with(
         SqlExpr::Cast { expr, data_type } => {
             let v = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
             eval_cast(v, *data_type)
+        }
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => {
+            let lv = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
+            values.eval(&lv, *negated)
         }
         SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
             Err(invalid("unmaterialized subquery in expression evaluation"))
@@ -519,7 +553,7 @@ fn eval_scalar_func(
             }
             let a = eval(&args[0])?;
             let b = eval(&args[1])?;
-            if a != Value::Null && b != Value::Null && a.sql_cmp(&b) == Some(Ordering::Equal) {
+            if safe_sql_cmp(&a, &b)? == Some(Ordering::Equal) {
                 Ok(Value::Null)
             } else {
                 Ok(a)
@@ -1013,7 +1047,14 @@ impl ExprAggState {
                 *n += 1;
             }
             Self::CountDistinct(set) => {
-                set.insert(val);
+                let bytes = if crate::budget::metered() {
+                    crate::budget::value_bytes(&val) + 16
+                } else {
+                    0
+                };
+                if set.insert(val) && bytes > 0 {
+                    crate::budget::charge_checked(bytes)?;
+                }
             }
             Self::Sum {
                 distinct,
@@ -1021,10 +1062,18 @@ impl ExprAggState {
                 float_sum,
                 is_float,
             } => {
-                if let Some(set) = distinct
-                    && !set.insert(val.clone())
-                {
-                    return Ok(());
+                if let Some(set) = distinct {
+                    let bytes = if crate::budget::metered() {
+                        crate::budget::value_bytes(&val) + 16
+                    } else {
+                        0
+                    };
+                    if !set.insert(val.clone()) {
+                        return Ok(());
+                    }
+                    if bytes > 0 {
+                        crate::budget::charge_checked(bytes)?;
+                    }
                 }
                 match val {
                     Value::Int64(x) => {
@@ -1058,10 +1107,18 @@ impl ExprAggState {
                 is_float,
                 count,
             } => {
-                if let Some(set) = distinct
-                    && !set.insert(val.clone())
-                {
-                    return Ok(());
+                if let Some(set) = distinct {
+                    let bytes = if crate::budget::metered() {
+                        crate::budget::value_bytes(&val) + 16
+                    } else {
+                        0
+                    };
+                    if !set.insert(val.clone()) {
+                        return Ok(());
+                    }
+                    if bytes > 0 {
+                        crate::budget::charge_checked(bytes)?;
+                    }
                 }
                 match val {
                     Value::Int64(x) => {
@@ -1091,7 +1148,7 @@ impl ExprAggState {
             Self::Extreme { is_min, best } => match best {
                 None => *best = Some(val),
                 Some(cur) => {
-                    let ord = val.sql_cmp(cur).ok_or_else(|| {
+                    let ord = safe_sql_cmp(&val, cur)?.ok_or_else(|| {
                         invalid("MIN/MAX expression produced non-comparable values")
                     })?;
                     let replace = if *is_min {
@@ -1326,9 +1383,13 @@ fn exec_scan_with_json_pushdown(
     if early_stop_at != Some(0) {
         let stream = plan.open_batches(reader, early_stop_at)?;
         'batches: for batch_res in stream {
+            crate::budget::check_cancel()?;
             let batch = batch_res?;
             let n = batch.len();
             for ri in 0..n {
+                if ri & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 let resolve_col = |c: &ColRef| -> Result<Value> {
                     let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
                     Ok(batch.columns[idx].get(ri))
@@ -1529,8 +1590,14 @@ fn exec_agg_from_rows(
 
     let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
+    let metered = crate::budget::metered();
+    let mut agg_guard = crate::budget::BudgetGuard::new();
+    let mut pending_bytes = 0usize;
 
-    for row in &scan_rows {
+    for (ri, row) in scan_rows.iter().enumerate() {
+        if ri & 0x3ff == 0 {
+            crate::budget::check_cancel()?;
+        }
         let resolve_col = |c: &ColRef| -> Result<Value> {
             let idx = resolve_col_in_meta(c, &scan_cols, &col_qualifiers)?;
             Ok(row[idx].clone())
@@ -1553,6 +1620,14 @@ fn exec_agg_from_rows(
             None => {
                 let id = groups.len();
                 let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+                if metered {
+                    let kb: usize = key.iter().map(crate::budget::value_bytes).sum();
+                    pending_bytes += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
+                    if pending_bytes >= 64 * 1024 {
+                        agg_guard.reserve(pending_bytes)?;
+                        pending_bytes = 0;
+                    }
+                }
                 group_map.insert(key.clone(), id);
                 groups.push((key, states));
                 id
@@ -1568,6 +1643,9 @@ fn exec_agg_from_rows(
                 }
             }
         }
+    }
+    if metered && pending_bytes > 0 {
+        agg_guard.reserve(pending_bytes)?;
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {
@@ -1652,11 +1730,18 @@ fn exec_agg_with_json_pushdown(
     let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
     let mut key_buf: Vec<Value> = Vec::with_capacity(effective_group_by.len());
+    let metered = crate::budget::metered();
+    let mut agg_guard = crate::budget::BudgetGuard::new();
+    let mut pending_bytes = 0usize;
 
     for batch_res in stream {
+        crate::budget::check_cancel()?;
         let batch = batch_res?;
         let n = batch.len();
         for ri in 0..n {
+            if ri & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
             let resolve_col = |c: &ColRef| -> Result<Value> {
                 let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
                 Ok(batch.columns[idx].get(ri))
@@ -1690,6 +1775,14 @@ fn exec_agg_with_json_pushdown(
                     let id = groups.len();
                     let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
                     let owned = key_buf.clone();
+                    if metered {
+                        let kb: usize = owned.iter().map(crate::budget::value_bytes).sum();
+                        pending_bytes += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
+                        if pending_bytes >= 64 * 1024 {
+                            agg_guard.reserve(pending_bytes)?;
+                            pending_bytes = 0;
+                        }
+                    }
                     group_map.insert(owned.clone(), id);
                     groups.push((owned, states));
                     id
@@ -1707,6 +1800,9 @@ fn exec_agg_with_json_pushdown(
                 }
             }
         }
+    }
+    if metered && pending_bytes > 0 {
+        agg_guard.reserve(pending_bytes)?;
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {
@@ -2014,7 +2110,9 @@ fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
             collect_expr_cols(a, out);
             collect_expr_cols(b, out);
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => collect_expr_cols(a, out),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::InSet { expr: a, .. } => {
+            collect_expr_cols(a, out)
+        }
         SqlExpr::Like { expr, pattern, .. } => {
             collect_expr_cols(expr, out);
             collect_expr_cols(pattern, out);
@@ -2422,7 +2520,8 @@ fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
-        (x, y) => x.sql_cmp(y).unwrap_or(Ordering::Equal),
+        (x, y) if x.same_type(y) => x.sql_cmp(y).unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
     };
     match order {
         Order::Asc => ord,
@@ -2596,11 +2695,30 @@ pub(super) fn apply_post_ops_with_keys(
         }
     }
     if distinct {
+        let mut seen: HashSet<Vec<Value>, std::hash::BuildHasherDefault<crate::kernels::FxHasher>> =
+            HashSet::with_capacity_and_hasher(rows.len(), Default::default());
         let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-        for row in rows.drain(..) {
-            if !unique.contains(&row) {
+        let mut guard = crate::budget::BudgetGuard::new();
+        let metered = crate::budget::metered();
+        let mut pending_bytes = 0usize;
+        for (i, row) in rows.drain(..).enumerate() {
+            if i & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
+            if seen.insert(row.clone()) {
+                if metered {
+                    pending_bytes += std::mem::size_of::<Vec<Value>>()
+                        + row.iter().map(crate::budget::value_bytes).sum::<usize>();
+                    if pending_bytes >= 64 * 1024 {
+                        guard.reserve(pending_bytes)?;
+                        pending_bytes = 0;
+                    }
+                }
                 unique.push(row);
             }
+        }
+        if metered && pending_bytes > 0 {
+            guard.reserve(pending_bytes)?;
         }
         *rows = unique;
     }

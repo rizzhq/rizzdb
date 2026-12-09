@@ -9,7 +9,6 @@ use rizzdb_core::{
     TableId, TableStorage, Value, ValueRange,
 };
 
-use crate::CmpOp;
 use crate::ResultSet;
 use crate::reader::{Batches, Reader};
 
@@ -53,9 +52,11 @@ pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => expr_has_subquery(a) || expr_has_subquery(b),
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            expr_has_subquery(a)
-        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_has_subquery(a),
         SqlExpr::Like { expr, pattern, .. } => {
             expr_has_subquery(expr) || expr_has_subquery(pattern)
         }
@@ -78,6 +79,7 @@ struct VirtualTable {
     def: TableDef,
     batches: Vec<Batch>,
     row_count: usize,
+    _budget: crate::budget::BudgetGuard,
 }
 
 impl VirtualTable {
@@ -152,6 +154,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             storage: TableStorage::Column,
             evolution: Default::default(),
         };
+        let mut guard = crate::budget::BudgetGuard::new();
         if crate::budget::metered() {
             let bytes: usize = rs
                 .batches()
@@ -161,7 +164,9 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
                         + crate::budget::columns_bytes(b.columns(), b.len())
                 })
                 .sum();
-            crate::budget::charge_checked(bytes)?;
+            guard.reserve(bytes)?;
+        } else {
+            crate::budget::check_cancel()?;
         }
         let mut batches = Vec::with_capacity(rs.batches().len());
         let mut next_row_id = 0u64;
@@ -187,6 +192,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
                 def,
                 batches,
                 row_count,
+                _budget: guard,
             },
         );
         Ok(())
@@ -857,7 +863,7 @@ fn expr_has_agg(expr: &SqlExpr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_agg)
         }
         SqlExpr::Func { args, .. } => args.iter().any(expr_has_agg),
-        SqlExpr::Cast { expr, .. } => expr_has_agg(expr),
+        SqlExpr::Cast { expr, .. } | SqlExpr::InSet { expr, .. } => expr_has_agg(expr),
         SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => false,
     }
 }
@@ -942,6 +948,15 @@ fn rewrite_filter_expr(
         SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
             expr: Box::new(rewrite_filter_expr(expr, resolve)?),
             data_type: *data_type,
+        },
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::InSet {
+            expr: Box::new(rewrite_filter_expr(expr, resolve)?),
+            values: std::sync::Arc::clone(values),
+            negated: *negated,
         },
         SqlExpr::Agg { .. }
         | SqlExpr::InSubquery { .. }
@@ -1246,6 +1261,15 @@ fn rewrite_outer_expr(
         SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
             expr: Box::new(rewrite_outer_expr(expr, resolve, allow_aggs)?),
             data_type: *data_type,
+        },
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::InSet {
+            expr: Box::new(rewrite_outer_expr(expr, resolve, allow_aggs)?),
+            values: std::sync::Arc::clone(values),
+            negated: *negated,
         },
         SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
             return None;
@@ -1622,6 +1646,15 @@ fn materialize_expr<R: Reader>(
             expr: Box::new(materialize_expr(vreader, expr)?),
             data_type: *data_type,
         },
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::InSet {
+            expr: Box::new(materialize_expr(vreader, expr)?),
+            values: std::sync::Arc::clone(values),
+            negated: *negated,
+        },
         SqlExpr::InSubquery {
             expr,
             subquery,
@@ -1635,29 +1668,43 @@ fn materialize_expr<R: Reader>(
                     rs.columns().len()
                 )));
             }
-            let rows = rs.to_rows();
-            if rows.is_empty() {
-                return Ok(SqlExpr::Literal(Value::Bool(*negated)));
-            }
-            let mut combined: Option<SqlExpr> = None;
-            for row in rows {
-                let eq = SqlExpr::Cmp(
-                    CmpOp::Eq,
-                    Box::new(lhs.clone()),
-                    Box::new(SqlExpr::Literal(
-                        row.into_iter().next().unwrap_or(Value::Null),
-                    )),
-                );
-                combined = Some(match combined {
-                    None => eq,
-                    Some(prev) => SqlExpr::Or(Box::new(prev), Box::new(eq)),
-                });
-            }
-            let pred = combined.expect("non-empty rows");
-            if *negated {
-                SqlExpr::Not(Box::new(pred))
+            let col_dt = rs.columns()[0].1;
+            let mut set = super::parser::InValueSet::new(if rs.row_count() > 0 {
+                Some(col_dt)
             } else {
-                pred
+                None
+            });
+            let metered = crate::budget::metered();
+            let mut pending_bytes = 0usize;
+            for rb in rs.batches() {
+                crate::budget::check_cancel()?;
+                let col = &rb.columns()[0];
+                for i in 0..rb.len() {
+                    if i & 0x3ff == 0 {
+                        crate::budget::check_cancel()?;
+                    }
+                    let val = col.get(i);
+                    let approx = if metered {
+                        crate::budget::value_bytes(&val) * 2 + 16
+                    } else {
+                        0
+                    };
+                    if set.insert(val) && metered {
+                        pending_bytes += approx;
+                        if pending_bytes >= 64 * 1024 {
+                            crate::budget::charge_checked(pending_bytes)?;
+                            pending_bytes = 0;
+                        }
+                    }
+                }
+            }
+            if metered && pending_bytes > 0 {
+                crate::budget::charge_checked(pending_bytes)?;
+            }
+            SqlExpr::InSet {
+                expr: Box::new(lhs),
+                values: std::sync::Arc::new(set),
+                negated: *negated,
             }
         }
         SqlExpr::Exists { subquery, negated } => {

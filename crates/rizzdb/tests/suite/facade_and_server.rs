@@ -2347,3 +2347,35 @@ fn online_fts_and_json_bitmap_builds_catch_up_concurrent_commits() {
         Some(2_000 + n_live)
     );
 }
+
+#[test]
+fn statement_timeout_and_metadata_truncate_through_facade() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        statement_timeout: Some(Duration::from_millis(5)),
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL)")
+        .unwrap();
+    let mut rows = Vec::with_capacity(2_000);
+    for i in 0..2_000i64 {
+        rows.push(vec![Value::Int64(i), Value::Int64(i)]);
+    }
+    db.insert_rows("big", rows).unwrap();
+
+    // Heavy cross-join must be interrupted promptly by statement_timeout with QueryCancelled.
+    let err = db
+        .query("SELECT COUNT(*) FROM big a CROSS JOIN big b")
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb::Error::QueryCancelled { .. }),
+        "expected QueryCancelled on statement_timeout, got {err:?}"
+    );
+
+    // Subsequent normal statements and metadata-level TRUNCATE succeed cleanly.
+    let cnt = db.query("SELECT COUNT(*) AS c FROM big").unwrap();
+    assert_eq!(cnt.row(0).get_i64("c").unwrap(), Some(2_000));
+    db.execute("TRUNCATE TABLE big").unwrap();
+    let after = db.query("SELECT COUNT(*) AS c FROM big").unwrap();
+    assert_eq!(after.row(0).get_i64("c").unwrap(), Some(0));
+}

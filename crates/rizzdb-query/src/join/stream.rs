@@ -147,21 +147,23 @@ pub(super) fn stream_join(
     let probe_schema = probe.schema();
     let probe_types: Vec<DataType> = probe_keys.iter().map(|&p| probe_schema[p].1).collect();
     profile::count(Counter::JoinBuildRows, build_len as u64);
+    let effective_budget =
+        super::effective_join_cap(config.join_memory_budget).unwrap_or(usize::MAX);
     let table = profile::timed(Phase::JoinBuild, || {
         BuildTable::new(
             &build_key_cols,
             build_len,
             &probe_types,
             &build_cols,
-            config.join_memory_budget,
+            effective_budget,
         )
     })?;
-    // Charge the build side's columns and table to the query memory pool.
-    crate::budget::charge_checked(
-        estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24,
-    )?;
+    // Charge the build side's columns and table transiently (refunded when stream_join ends).
+    let mut build_guard = crate::budget::BudgetGuard::new();
+    build_guard.reserve(estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24)?;
 
     let mut probe_batch = |cols: &[Column], len: usize, probe_map: &[usize]| -> Result<()> {
+        crate::budget::check_cancel()?;
         let _t = profile::timer(Phase::JoinProbe);
         profile::count(Counter::JoinProbeRows, len as u64);
         let keys: Vec<&Column> = probe_keys.iter().map(|&p| &cols[probe_map[p]]).collect();
