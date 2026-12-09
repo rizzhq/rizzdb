@@ -25,8 +25,8 @@ pub const MAX_JSON_BITMAP_VALUES_PER_PATH: usize = 65_536;
 /// Maximum UTF-8 byte length of a single indexed JSON dot-path.
 pub const MAX_JSON_BITMAP_PATH_LEN: usize = 256;
 
-const MAGIC: &[u8; 4] = b"RJBM";
-const FORMAT_VERSION: u32 = 1;
+/// 8-byte header magic (`RZJBM\0\0` + version byte `1`; ADR-0049, ADR-0053).
+const MAGIC_V1: &[u8; 8] = b"RZJBM\0\0\x01";
 
 const TYPE_BOOL: u8 = 1 << 0;
 const TYPE_INT64: u8 = 1 << 1;
@@ -680,11 +680,10 @@ impl JsonBitmapIndex {
         (counts, uncertain)
     }
 
-    /// Serializes the index with `persisted_ts` and a trailing CRC32C checksum (`RJBM` v1).
+    /// Serializes the index with `persisted_ts` and a trailing CRC32C checksum (`RZJBM\0\0\x01`).
     pub fn encode_with_ts(&self, persisted_ts: u64) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(256);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(MAGIC_V1);
         out.extend_from_slice(&persisted_ts.to_le_bytes());
         write_bitmap(&mut out, &self.live_docs)?;
         write_bitmap(&mut out, &self.overflow_path_docs)?;
@@ -710,7 +709,7 @@ impl JsonBitmapIndex {
         Ok(out)
     }
 
-    /// Decodes a CRC32C-checked `RJBM` v1 payload, returning `(persisted_ts, index)`.
+    /// Decodes a CRC32C-checked `RZJBM\0\0\x01` payload, returning `(persisted_ts, index)`.
     ///
     /// Rejects truncated inputs, unknown versions, CRC mismatches, non-canonical floats, invalid
     /// UTF-8, and trailing bytes.
@@ -729,12 +728,11 @@ impl JsonBitmapIndex {
             return Err(corrupt("crc32c mismatch"));
         }
         let mut r = SliceReader::new(&bytes[..body_len]);
-        let magic = r.take(4)?;
-        if magic != MAGIC {
+        let magic = r.take(8)?;
+        if magic[..7] != MAGIC_V1[..7] {
             return Err(corrupt("bad magic"));
         }
-        let version = r.u32()?;
-        if version != FORMAT_VERSION {
+        if magic[7] != MAGIC_V1[7] {
             return Err(corrupt("unsupported format version"));
         }
         let persisted_ts = r.u64()?;
@@ -1012,12 +1010,26 @@ mod tests {
             Some(&Json::parse(r#"{"brand":"Solstice","weight":2.1,"ok":false,"n":7}"#).unwrap()),
         );
         let bytes = idx.encode_with_ts(99).unwrap();
+        assert_eq!(&bytes[..8], b"RZJBM\0\0\x01");
         let (ts, decoded) = JsonBitmapIndex::decode_with_ts(&bytes).unwrap();
         assert_eq!(ts, 99);
         assert_eq!(decoded.doc_count(), 2);
         let (hits, unc) = decoded.match_values("brand", &[Value::text("Kinetix")]);
         assert!(unc.is_empty());
         assert_eq!(hits.iter().collect::<Vec<_>>(), vec![10]);
+
+        // Legacy 4-byte `RJBM` magic and unknown format version are rejected (resealed CRC).
+        for patch in [
+            |buf: &mut [u8]| buf[..8].copy_from_slice(b"RJBM\x01\0\0\0"),
+            |buf: &mut [u8]| buf[7] = 2,
+        ] {
+            let mut patched = bytes.clone();
+            patch(&mut patched);
+            let body_len = patched.len() - 4;
+            let crc = rizzdb_log::crc32c(&patched[..body_len]);
+            patched[body_len..].copy_from_slice(&crc.to_le_bytes());
+            assert!(JsonBitmapIndex::decode_with_ts(&patched).is_err());
+        }
 
         // Corruption: flip one byte.
         let mut bad = bytes.clone();

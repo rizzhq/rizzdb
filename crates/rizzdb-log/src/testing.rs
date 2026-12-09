@@ -59,24 +59,40 @@ pub fn checkpoint_name(ts: Timestamp) -> String {
     format!("checkpoint-{:020}.ckpt", ts.get())
 }
 
-/// Sets the format byte (byte 7) of a format 8 manifest file to `format`, leaving every other
-/// byte (a byte patcher: a format byte 1 to 7 or above 8 is refused on the magic
+/// Sets the format byte (byte 7) of a format 9 manifest file to `format`, leaving every other
+/// byte (a byte patcher: a format byte 1 to 8 or above 9 is refused on the magic
 /// alone, CRC or not; 0 only with a valid CRC over the whole file, [`seal_manifest_crc`]).
 ///
 /// # Panics
 ///
-/// If `data` is not a format 8 manifest.
+/// If `data` is not a format 9 manifest.
 pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
     assert_eq!(
         data[..8],
-        crate::manifest::MANIFEST_V8_MAGIC,
-        "this binary writes format 8"
+        crate::manifest::MANIFEST_V9_MAGIC,
+        "this binary writes format 9"
     );
     data[7] = format;
 }
 
+/// Rewrites a format 9 manifest header into a pre-rename `NXMAN\0\0` header with format byte
+/// `format` (ADR-0053 legacy refusal tests).
+///
+/// # Panics
+///
+/// If `data` is not a format 9 manifest.
+pub fn rewrite_manifest_legacy_nx(data: &mut [u8], format: u8) {
+    assert_eq!(
+        data[..8],
+        crate::manifest::MANIFEST_V9_MAGIC,
+        "this binary writes format 9"
+    );
+    data[..7].copy_from_slice(b"NXMAN\0\0");
+    data[7] = format;
+}
+
 /// Recomputes the CRC over the whole file but its last four bytes into those bytes: the
-/// trailer manifest formats 0 to 7 ended in (a manifest whose byte 7 is 0 is
+/// trailer manifest formats 0 to 8 ended in (a manifest whose byte 7 is 0 is
 /// `UnsupportedFormat` only with this CRC valid, else a torn file).
 ///
 /// # Panics
@@ -98,6 +114,17 @@ pub fn patch_segment_format(data: &mut [u8], format: u8) {
     data[7] = format;
     let crc = crate::crc32c(&data[..24]);
     data[24..crate::wal::HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Rewrites a WAL segment's header to the pre-rename `NXWAL\0\0` magic with format byte
+/// `format` and recomputes the 28-byte header CRC (ADR-0053 legacy refusal tests).
+///
+/// # Panics
+///
+/// If `data` is shorter than a header.
+pub fn patch_segment_legacy_nx(data: &mut [u8], format: u8) {
+    data[..7].copy_from_slice(b"NXWAL\0\0");
+    patch_segment_format(data, format);
 }
 
 /// Sets the payload format byte (the payload's first byte) of frame `frame` of a current WAL
@@ -132,12 +159,12 @@ pub fn patch_payload_format(data: &mut [u8], frame: Option<usize>, format: u8) {
     assert!(patched, "frame {frame:?} of {i}");
 }
 
-/// Appends `edit` as frame `seq` to the format 8 manifest `name` (its salt read from the
-/// snapshot frame), synced: what item 26a/3's installs write, for the recovery tests.
+/// Appends `edit` as frame `seq` to the format 9 manifest `name` (its salt read from the
+/// snapshot frame), synced: what installs write, for the recovery tests.
 ///
 /// # Errors
 ///
-/// I/O errors; `InvalidRecord` if `name` is not a format 8 manifest or the edit is too large.
+/// I/O errors; `InvalidRecord` if `name` is not a format 9 manifest or the edit is too large.
 pub fn append_manifest_edit(
     vfs: &dyn Vfs,
     name: &str,
@@ -146,8 +173,8 @@ pub fn append_manifest_edit(
 ) -> Result<()> {
     let data = vfs.open(name)?.read_all()?;
     let bad = |reason: String| rizzdb_core::Error::InvalidRecord { reason };
-    if data.get(..8) != Some(crate::manifest::MANIFEST_V8_MAGIC.as_slice()) {
-        return Err(bad(format!("{name} is not a format 8 manifest")));
+    if data.get(..8) != Some(crate::manifest::MANIFEST_V9_MAGIC.as_slice()) {
+        return Err(bad(format!("{name} is not a format 9 manifest")));
     }
     let salt = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
     let frame = crate::manifest::edit_frame(salt, seq, edit).map_err(bad)?;

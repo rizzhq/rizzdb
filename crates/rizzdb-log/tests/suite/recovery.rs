@@ -248,7 +248,7 @@ fn torn_newer_manifest_is_reported_and_does_not_block_checkpoints() {
     db.checkpoint().unwrap();
     drop(db);
     let torn = manifest_name(9);
-    vfs.create(&torn).unwrap().append(b"NXMAN").unwrap();
+    vfs.create(&torn).unwrap().append(b"RZMAN").unwrap();
     let mut db = open(&vfs).unwrap();
     assert_eq!(db.recovery_report().newer_files, vec![torn.clone()]);
     assert!(db.recovery_report().orphans_deleted.is_empty());

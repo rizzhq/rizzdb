@@ -955,7 +955,7 @@ fn replay_record(
 // Loss reports and quarantine
 // ---------------------------------------------------------------------------------------------
 
-const REPORT_MAGIC: [u8; 8] = *b"NXLOST\0\x01";
+const REPORT_MAGIC: [u8; 8] = *b"RZLOST\0\x01";
 
 /// `lost-<first_lost:020>-<k>.<ext>` for a report (`ext` = `report` or `done`).
 pub fn report_name(first_lost: Timestamp, k: u64, ext: &str) -> String {

@@ -1149,13 +1149,14 @@ fn assert_refused_by_both(
 }
 
 /// The manifest format bytes of the table test: every older one, and newer ones.
-const OTHER_MANIFEST_FORMATS: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 255];
+const OTHER_MANIFEST_FORMATS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255];
 
-/// Format check (manifest): the newest manifest's format byte patched to 1–7, 9 or
+/// Format check (manifest): the newest manifest's format byte patched to 1–8, 10 or
 /// 255 (CRC left invalid), or to 0 with a valid CRC over the whole file, alone or above an
 /// older valid manifest, is `UnsupportedFormat` at `open` (never a fallback to the older
 /// manifest, never a torn file); `create` says `DatabaseExists` for an older format and returns
-/// the error for a newer one; nothing changes.
+/// the error for a newer one; nothing changes. Pre-rename `NXMAN\0\0` manifests (formats 1–8)
+/// follow the same refusal rule (ADR-0053).
 #[test]
 fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
     // The fixture with its copy above opens: the refusals below are the format byte's.
@@ -1177,7 +1178,7 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 }
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 8 }
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
                     if *file == name && *f == u32::from(found))
             };
             assert_refused_by_both(
@@ -1185,12 +1186,34 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 &format!("format {found}, above an older one {above_older}"),
                 refused,
                 |e| {
-                    if found < 8 {
+                    if found < 9 {
                         matches!(e, Error::DatabaseExists)
                     } else {
                         refused(e)
                     }
                 },
+                true,
+            );
+        }
+        for found in [1u8, 8] {
+            let vfs = current_fixture();
+            let name = copy_newest_manifest_above(&vfs);
+            if !above_older {
+                vfs.remove(&manifest_name(1)).unwrap();
+                vfs.sync_dir().unwrap();
+            }
+            rewrite(&vfs, &name, |data| {
+                rizzdb_log::testing::rewrite_manifest_legacy_nx(data, found);
+            });
+            let refused = |e: &Error| {
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
+                    if *file == name && *f == u32::from(found))
+            };
+            assert_refused_by_both(
+                &vfs,
+                &format!("legacy NXMAN format {found}, above an older one {above_older}"),
+                refused,
+                |e| matches!(e, Error::DatabaseExists),
                 true,
             );
         }
@@ -1204,7 +1227,7 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
 fn torn_byte_7_0_manifests(real: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut cases = Vec::new();
     for len in [8, 512, real.len()] {
-        let mut bytes = rizzdb_log::manifest::MANIFEST_V8_MAGIC[..5].to_vec();
+        let mut bytes = rizzdb_log::manifest::MANIFEST_V9_MAGIC[..5].to_vec();
         bytes.resize(len, 0);
         cases.push((format!("magic's first five bytes, zeros to {len}"), bytes));
     }
@@ -1343,7 +1366,7 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             rewrite(vfs, &first, |data| data.truncate(16 + 5));
         }),
     ));
-    for format in [2u8, 3, 4, 5, 7, 255] {
+    for format in [2u8, 3, 4, 5, 6, 8, 255] {
         cases.push((
             format!("a segment of format {format} with data"),
             wal_case(&segment_format(format, false)),
@@ -1353,6 +1376,14 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             wal_case(&segment_format(format, true)),
         ));
     }
+    cases.push((
+        "a legacy NXWAL format 6 segment with data".to_owned(),
+        wal_case(&|vfs| {
+            rewrite(vfs, &first, |data| {
+                rizzdb_log::testing::patch_segment_legacy_nx(data, 6);
+            });
+        }),
+    ));
     for payload in [0u8, 1, 2, 3, 4, 5, 7, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
@@ -1383,22 +1414,28 @@ fn empty_database() -> SimVfs {
 
 /// `e` is `UnsupportedFormat` of `kind` naming `file`, with format byte `found`.
 fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
-    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected: 6 }
-        if f == file && *k == kind && *n == u32::from(found))
+    let exp = match kind {
+        FormatKind::WalSegment => u32::from(rizzdb_log::wal::SEGMENT_FORMAT),
+        FormatKind::RecordPayload => u32::from(rizzdb_log::codec::FORMAT_VERSION),
+        FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V9_MAGIC[7]),
+    };
+    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
+        if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
 }
 
 /// Format check (WAL segments under a current manifest): the only (frameless) segment,
 /// header-only or with a zero tail to the segment size (a preallocated one), or a later one
-/// whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a segment whose byte 7
-/// is 1 (header-only, with a zero tail, or with frames), are `UnsupportedFormat` at `plan` and
-/// `open` before anything is written, `DatabaseExists` at `create`, nothing changed; the last,
-/// frameless segment with byte 7 = 0 (invalid, zeros after the header) is a torn tail.
+/// whose header is patched to format 2–6, 8 or 255 (CRC recomputed), legacy `NXWAL` format 6,
+/// and a segment whose byte 7 is 1 (header-only, with a zero tail, or with frames), are
+/// `UnsupportedFormat` at `plan` and `open` before anything is written, `DatabaseExists` at
+/// `create`, nothing changed; the last, frameless segment with byte 7 = 0 (invalid, zeros
+/// after the header) is a torn tail.
 #[test]
 fn a_segment_of_another_format_is_refused_under_a_manifest() {
     let first = segment_name(Timestamp::new(1));
     let later = segment_name(Timestamp::new(5));
     let mut cases: Vec<(String, SimVfs, String, u8)> = Vec::new();
-    for found in [2u8, 3, 4, 5, 7, 255] {
+    for found in [2u8, 3, 4, 5, 6, 8, 255] {
         let vfs = empty_database();
         rewrite(&vfs, &first, |data| {
             rizzdb_log::testing::patch_segment_format(data, found);
@@ -1432,6 +1469,16 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
             found,
         ));
     }
+    let vfs = current_fixture();
+    rewrite(&vfs, &later, |data| {
+        rizzdb_log::testing::patch_segment_legacy_nx(data, 6);
+    });
+    cases.push((
+        "a later legacy NXWAL format 6 segment".to_owned(),
+        vfs,
+        later.clone(),
+        6,
+    ));
     let vfs = empty_database();
     rewrite(&vfs, &first, |data| data[7] = 1);
     cases.push(("a header-only P0 segment".to_owned(), vfs, first.clone(), 1));
@@ -1489,9 +1536,9 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
     ));
 }
 
-/// The format bytes of the covered-segment tests: older (2–5) and newer (7), CRC recomputed,
+/// The format bytes of the covered-segment tests: older (2–6) and newer (8), CRC recomputed,
 /// and P0 (1).
-const COVERED_FORMATS: [u8; 6] = [2, 3, 4, 5, 7, 1];
+const COVERED_FORMATS: [u8; 7] = [2, 3, 4, 5, 6, 8, 1];
 
 /// Sets a segment's format byte to `found` (for 2 to 255 with the header CRC recomputed).
 fn patch_format(data: &mut [u8], found: u8) {

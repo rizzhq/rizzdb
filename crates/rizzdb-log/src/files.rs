@@ -63,15 +63,15 @@ impl FileKind {
         matches!(self, FileKind::System | FileKind::Table | FileKind::Index)
     }
 
-    /// The header magic (bytes 0..8 of the file; the last byte is the format version).
+    /// The header magic (bytes 0..8 of the file; the last byte is the format version; ADR-0053).
     pub const fn magic(self) -> [u8; 8] {
         match self {
-            FileKind::System => *b"NXSYS\0\0\x01",
-            FileKind::Table => *b"NXTBL\0\0\x01",
-            FileKind::Run => *b"NXRUN\0\0\x01",
+            FileKind::System => *b"RZSYS\0\0\x01",
+            FileKind::Table => *b"RZTBL\0\0\x01",
+            FileKind::Run => *b"RZRUN\0\0\x01",
             // Version 2 (positions and bands); a version 1 file fails validation and the
             // index is rebuilt (a derived file).
-            FileKind::Index => *b"NXIDX\0\0\x02",
+            FileKind::Index => *b"RZIDX\0\0\x02",
         }
     }
 }
@@ -112,8 +112,8 @@ pub const FILE_ID_LEASE: u64 = 1_024;
 pub const HEADER_LEN: usize = 16;
 /// Length of the small-file footer.
 pub const SMALL_FOOTER_LEN: usize = 32;
-/// Magic of the small-file footer.
-pub const SMALL_FOOTER_MAGIC: [u8; 4] = *b"NXFT";
+/// Magic of the small-file footer (ADR-0053).
+pub const SMALL_FOOTER_MAGIC: [u8; 4] = *b"RZFT";
 
 /// The common 16-byte header of an id-named file.
 pub fn encode_header(kind: FileKind, id: FileId) -> [u8; HEADER_LEN] {
@@ -580,7 +580,7 @@ mod tests {
             parse_file_name("00000000000000000043.idx"),
             Some((FileId(43), FileKind::Index))
         );
-        assert_eq!(FileKind::Index.magic(), *b"NXIDX\0\0\x02");
+        assert_eq!(FileKind::Index.magic(), *b"RZIDX\0\0\x02");
         let small: Vec<FileKind> = FileKind::ALL.into_iter().filter(|k| k.is_small()).collect();
         assert_eq!(small, [FileKind::System, FileKind::Table, FileKind::Index]);
         let vfs = SimVfs::new(0);

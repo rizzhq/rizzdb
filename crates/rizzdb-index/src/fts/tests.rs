@@ -141,11 +141,24 @@ fn fts_binary_roundtrip_and_corruption_detection() {
     idx.insert_doc(1, "Asus RT-BE96U Router", "Quad-band Wi-Fi 7 10GbE");
     idx.insert_doc(2, "NordTech Ultrabook", "OLED 64GB USB-C");
     let bytes = idx.encode_with_ts(42);
+    assert_eq!(&bytes[..8], b"RZFTS\0\0\x04");
+    assert_eq!(
+        &bytes[bytes.len() - FOOTER_LEN + 56..bytes.len() - FOOTER_LEN + 64],
+        b"RZFTS\0\0\x04"
+    );
     let (ts, decoded) = FtsIndex::decode_with_ts("test.fts", &bytes).unwrap();
     assert_eq!(ts, 42);
     assert_eq!(decoded.doc_count(), 2);
     assert_eq!(decoded.search("wifi", None, 10).total_hits, 1);
     assert_eq!(decoded.search("usbc", None, 10).total_hits, 1);
+
+    // Pre-unification magic (`RZFTS004`) is rejected so open rebuilds the derived index.
+    let mut legacy = bytes.clone();
+    legacy[..8].copy_from_slice(b"RZFTS004");
+    assert!(matches!(
+        FtsIndex::decode_with_ts("test.fts", &legacy),
+        Err(Error::StorageCorrupted { .. })
+    ));
 
     // Bit-flip detection via CRC32C.
     let mut bad = bytes.clone();

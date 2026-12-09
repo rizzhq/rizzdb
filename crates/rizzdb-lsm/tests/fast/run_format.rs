@@ -566,12 +566,12 @@ fn properties_are_tied_to_the_data() {
 #[test]
 fn layout_and_retire_hook() {
     let (_, data, run) = fixture();
-    assert_eq!(&data[..8], b"NXRUN\0\0\x01");
+    assert_eq!(&data[..8], b"RZRUN\0\0\x01");
     assert_eq!(u64_at(&data, 8), 5);
     assert_eq!(&data[16..24], &[2, 3, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&data[24..32], &[0; 8], "index id 0 and padding");
     let n = data.len();
-    assert_eq!(&data[n - 8..n - 4], b"NXRF");
+    assert_eq!(&data[n - 8..n - 4], b"RZRF");
     assert_eq!(u64_at(&data, n - 16), 5);
     assert_eq!(run.file.len, n as u64);
     let retired = Arc::new(AtomicU64::new(0));

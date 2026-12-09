@@ -12,8 +12,8 @@ use rizzdb_log::manifest::RunRef;
 pub const RUN_HEADER_LEN: usize = HEADER_LEN + 16;
 /// Length of the run footer.
 pub const FOOTER_LEN: usize = 64;
-/// Magic of the run footer.
-pub const FOOTER_MAGIC: [u8; 4] = *b"NXRF";
+/// Magic of the run footer (ADR-0053).
+pub const FOOTER_MAGIC: [u8; 4] = *b"RZRF";
 /// Format byte of a key-prefix + LZ4 compressed entries run (ADR-0014 amendment).
 pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
 /// Entries between full-key restart points inside a compressed entries block.

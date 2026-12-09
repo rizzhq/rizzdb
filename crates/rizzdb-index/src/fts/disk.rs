@@ -1,4 +1,4 @@
-//! Lazy disk-backed blocked FTS segment (`RZFTS003`, format v3) reader, bounded cache, and
+//! Lazy disk-backed blocked FTS segment (`RZFTS\0\0\x04`, format v4) reader, bounded cache, and
 //! streaming writer.
 
 use std::collections::{HashMap, VecDeque};
@@ -94,7 +94,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     }
 }
 
-/// Immutable lazy disk-backed FTS segment (`RZFTS003`).
+/// Immutable lazy disk-backed FTS segment (`RZFTS\0\0\x04`, format v4).
 pub(super) struct DiskFtsSegment {
     pub(super) file_name: String,
     pub(super) reader: Box<dyn VfsReadFile>,
@@ -418,7 +418,7 @@ impl<'a> BaseTermCursor<'a> {
     }
 }
 
-pub(super) fn write_v3_header_and_doc_lengths<F: FnMut(&[u8]) -> Result<()>>(
+pub(super) fn write_v4_header_and_doc_lengths<F: FnMut(&[u8]) -> Result<()>>(
     w: &mut StreamWriter<'_, F>,
     doc_lengths: &[u16],
 ) -> Result<u64> {
@@ -590,7 +590,7 @@ pub(super) fn write_posting_set<F: FnMut(&[u8]) -> Result<()>>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_v3_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
+pub(super) fn write_v4_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
     w: &mut StreamWriter<'_, F>,
     persisted_ts: u64,
     doc_count: u64,
