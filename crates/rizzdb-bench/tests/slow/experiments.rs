@@ -36,6 +36,8 @@ fn backup_bench_restores_at_small_scale() {
         commit_rate: 200.0,
         backups: 3,
         seed: 1,
+        warmup: Duration::ZERO,
+        min_window_commits: 1,
     };
     let report = rizzdb_bench::backup::backup_bench(&dir.join("db"), &dir.join("dest"), &opts);
     let kept: Vec<_> = std::fs::read_dir(dir.join("dest"))
@@ -57,7 +59,7 @@ fn backup_bench_restores_at_small_scale() {
         report.with.commits > 0 && report.without.commits > 0,
         "{report:?}"
     );
-    assert_eq!(report.with.length, report.without.length);
+    assert!(report.without.length >= report.with.length, "{report:?}");
     let text = report.render();
     assert!(
         text.contains("window without backups") && text.contains("gate:"),

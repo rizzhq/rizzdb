@@ -477,6 +477,8 @@ fn main() {
                 commit_rate: arg("--commit-rate", 100) as f64,
                 backups: usize::try_from(arg("--backups", 20)).expect("backups"),
                 seed,
+                warmup: Duration::from_secs(1),
+                min_window_commits: 0,
             };
             let report = rizzdb_bench::backup::backup_bench(
                 std::path::Path::new(&dir),
