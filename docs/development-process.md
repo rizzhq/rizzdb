@@ -80,13 +80,16 @@ a blocker of the work ([issues](issues/README.md)).
    is how another session sees the issue is taken, and `records.py check` refuses a commit
    whose subject names a planned issue. If it changes behaviour or public
    API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).
-2. **When closing an issue** (in the closing commit): write `## Outcome` (delivered as specified
-   or what differed, measurements with their protocol, the gate the claim rests on), run
-   `scripts/records.py issue close ISS-XXXX` (sets `status: done` and `closed: <date>` and prints
-   closeout reminders), write or amend an ADR if a significant decision was made or changed, file
-   each follow-up as a new issue (`scripts/records.py issue new`), update `README.md` if
-   architecture, crates or public capabilities changed, and include `Friction / suggestions:` in
-   the close report.
+2. **When closing an issue** (in the closing commit): run closeout checks, pause to review the
+   whole session (including verification) and log any unexpected friction, slowdown, workaround,
+   ambiguity, or mismatch via `scripts/records.py suggest ISS-XXXX "..."`, write `## Outcome`
+   (delivered as specified or what differed, measurements with their protocol, the gate the claim
+   rests on), write or amend an ADR if a significant decision was made or changed, file each
+   follow-up as a new issue (`scripts/records.py issue new`), update `README.md` if architecture,
+   crates or public capabilities changed, run `scripts/records.py issue close ISS-XXXX` (sets
+   `status: done` and `closed: <date>` and prints closeout reminders) and `scripts/records.py
+   check`, and include `Friction / suggestions:` in the close report (`none` only if nothing
+   caused friction or needed a workaround).
 
 An issue is one deliverable with a checkable goal; a list of loosely related items is several
 issues. Commits of an issue end their subject with its ID:

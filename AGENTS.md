@@ -14,14 +14,19 @@
   rewrite an accepted ADR's body). Skip ADRs for local optimizations, bug fixes, and UI polish.
 - **Identifiers & code comments:** Always write `MS-NNNN`, `ISS-XXXX`, `ADR-NNNN`, `G7`. Code
   comments cite decisions (`ADR-NNNN`) or rules, never `ISS-XXXX` or `Phase N`.
-- **Suggestion box ([docs/suggestions.md](docs/suggestions.md)):** Log process/tooling/doc friction
-  or small out-of-scope nits right away via `scripts/records.py suggest ISS-XXXX "..."` (do not
-  fix out-of-scope nits in the current issue). Engine defects/features are issues (`issue new`).
-  Triage at **milestone close or ≥ 5 open entries**.
-- **Issue close checklist:** Write `## Outcome`, run `scripts/records.py issue close ISS-XXXX`
-  (read its closeout reminders), add/amend an ADR if warranted, update `README.md` if
-  crates/architecture/public capabilities changed, run closeout checks, and include a 1-line
-  `Friction / suggestions:` line in the close report.
+- **Suggestion box ([docs/suggestions.md](docs/suggestions.md)):** Log any unexpected friction,
+  slowdown, workaround, ambiguity, or mismatch in process, tooling, tests, environment, or docs
+  right away via `scripts/records.py suggest ISS-XXXX "..."` (do not fix out-of-scope nits in the
+  current issue). If you had to work around, retry, wait unexpectedly long for, or guess around
+  something during the session, it belongs here — never treat worked-around pain as normal noise.
+  Engine defects/features are issues (`issue new`). Triage at **milestone close or ≥ 5 open
+  entries**.
+- **Issue close checklist:** Run closeout checks, pause to review the whole session (including
+  verification) and log any friction via `scripts/records.py suggest`, write `## Outcome`,
+  add/amend an ADR if warranted, update `README.md` if crates/architecture/public capabilities
+  changed, run `scripts/records.py issue close ISS-XXXX` (read its closeout reminders) and
+  `scripts/records.py check`, commit & push, and include a 1-line `Friction / suggestions:` line
+  in the close report (`none` only if nothing caused friction or needed a workaround).
 - **Guardrails:**
   - Engine changes help every user, not a benchmark or demo — no query/schema/dataset special cases
     ([Measurements](docs/development-process.md#measurements)).
@@ -71,11 +76,11 @@ the failure, fixes and verifies locally, pushes, and watches again (cap at 2 con
 attempts; if it still fails or needs a human decision, stop and report). Exit `3` means a newer
 push superseded this run.
 
-Full checks, once at issue close (`scripts/check-closeout.py`, or `gh workflow run nightly.yml`):
+Full checks, once at issue close (`scripts/check-closeout.py --fast` locally + CI, or full matrix via `scripts/check-closeout.py` / `gh workflow run nightly.yml`):
 
 ```bash
-scripts/check-closeout.py --fast                     # fast local closeout (~3-4 min: all static/doc/loom/plain/per-crate + ci tests; `--from STEP` resumes)
-scripts/check-closeout.py                            # full matrix (+ debug workspace slow tests, release differentials, lsm-tiny, storage-column)
+scripts/check-closeout.py --fast                     # fast local closeout (all CI fast Rust checks + --no-default-features + doctests + ci nextest; auto-uses mold/lld; `--from STEP` resumes)
+scripts/check-closeout.py                            # full matrix (+ per-crate checks, loom, bench-plain, rustdoc --all-features, clippy --release, slow workspace tests, differentials, lsm-tiny, storage-column)
 cargo nextest run --workspace
 cargo test --doc --workspace
 scripts/check-closeout.py --differentials            # release differentials scoped to .config/nextest.toml
