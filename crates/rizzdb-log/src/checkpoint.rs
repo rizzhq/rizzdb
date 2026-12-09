@@ -554,6 +554,12 @@ impl Checkpointer {
         }
     }
 
+    /// Whether any [`FileHold`] (online backup, ADR-0040) is currently active on this
+    /// checkpointer. Callers holding the manifest mutex are strictly ordered with [`Self::hold`].
+    pub fn has_active_holds(&self) -> bool {
+        !self.holds.lock().1.is_empty()
+    }
+
     /// The next id of the lease; if the lease is used up, first extends it by
     /// [`FILE_ID_LEASE`] (one manifest edit) and hands the id out only after that edit is
     /// durable.
