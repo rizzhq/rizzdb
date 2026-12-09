@@ -1615,3 +1615,104 @@ fn case_int_bands_matches_general_case_and_handles_nulls() {
         ]
     );
 }
+
+/// Mixed-scale `Decimal` branches in `CASE` and `COALESCE` must be widened losslessly to their
+/// common scale (never silently reinterpreted at the first row's scale), and overflow or
+/// incompatible branch types must return an error instead of corrupting or panicking.
+#[test]
+fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
+    let engine = Engine::create(
+        Arc::new(SimVfs::new(712)),
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE decs (id INT PRIMARY KEY, d1 DECIMAL(10, 1), d2 DECIMAL(10, 2))",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO decs VALUES \
+            (1, DECIMAL '1.5', DECIMAL '1.50'), \
+            (2, NULL, DECIMAL '1.50'), \
+            (3, DECIMAL '2.0', DECIMAL '0.75')",
+    )
+    .unwrap();
+
+    let d150 = Value::decimal(150, 2).unwrap();
+    let d075 = Value::decimal(75, 2).unwrap();
+
+    // 1. CASE returning scale-1 (1.5) for id=1 and scale-2 (1.50, 0.75) for id=2,3 must widen
+    //    row 1 to 1.50 (units=150, scale=2) rather than misinterpreting row 2's 150 as 15.0.
+    let case_rows = query_rows(
+        &engine,
+        "SELECT id, CASE WHEN id = 1 THEN d1 ELSE d2 END AS v FROM decs ORDER BY id ASC",
+    );
+    assert_eq!(
+        case_rows,
+        vec![
+            vec![Value::Int64(1), d150.clone()],
+            vec![Value::Int64(2), d150.clone()],
+            vec![Value::Int64(3), d075.clone()],
+        ]
+    );
+
+    // 2. COALESCE(d1, d2) with row 1 picking d1 (1.5 -> 1.50), row 2 picking d2 (1.50),
+    //    row 3 picking d1 (2.0 -> 2.00), plus DISTINCT & ORDER BY on the mixed-scale result.
+    let d200 = Value::decimal(200, 2).unwrap();
+    let coal_rows = query_rows(
+        &engine,
+        "SELECT DISTINCT COALESCE(d1, d2) AS v FROM decs ORDER BY v ASC",
+    );
+    assert_eq!(coal_rows, vec![vec![d150.clone()], vec![d200.clone()]]);
+
+    // 3. ORDER BY an unprojected mixed-scale CASE expression sorts by numeric value cleanly.
+    let ordered = query_rows(
+        &engine,
+        "SELECT id FROM decs ORDER BY CASE WHEN id = 1 THEN d1 ELSE d2 END ASC, id ASC",
+    );
+    assert_eq!(
+        ordered,
+        vec![
+            vec![Value::Int64(3)], // 0.75
+            vec![Value::Int64(1)], // 1.50
+            vec![Value::Int64(2)], // 1.50
+        ]
+    );
+
+    // 4. Incompatible branch types (Decimal vs Text) return InvalidQuery cleanly.
+    let bad = execute_sql(
+        &engine,
+        "SELECT CASE WHEN id = 1 THEN d1 ELSE 'oops' END FROM decs",
+    );
+    assert!(
+        matches!(bad, Err(rizzdb_core::Error::InvalidQuery { .. })),
+        "expected InvalidQuery for mixed Decimal/Text CASE, got {bad:?}"
+    );
+
+    // 5. Rescaling overflow (> 18 decimal digits) returns InvalidValue cleanly.
+    execute_sql(
+        &engine,
+        "CREATE TABLE big_decs (id INT PRIMARY KEY, a DECIMAL(18, 0), b DECIMAL(18, 2))",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO big_decs VALUES \
+            (1, DECIMAL '999999999999999999', DECIMAL '0.01'), \
+            (2, DECIMAL '1', DECIMAL '0.01')",
+    )
+    .unwrap();
+    let overflow = execute_sql(
+        &engine,
+        "SELECT CASE WHEN id = 1 THEN a ELSE b END FROM big_decs",
+    );
+    assert!(
+        matches!(overflow, Err(rizzdb_core::Error::InvalidValue { .. })),
+        "expected InvalidValue on 18-digit decimal rescale overflow, got {overflow:?}"
+    );
+}

@@ -934,7 +934,7 @@ pub(super) fn try_exec_fts_select(
             Some(m) => m,
             None => infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?,
         };
-        return Ok(Some(rows_to_result_set(meta, out_rows)));
+        return Ok(Some(rows_to_result_set(meta, out_rows)?));
     }
 
     // General FTS pushdown path: resolve all match sets + BM25 score maps.
@@ -1107,7 +1107,7 @@ pub(super) fn try_exec_fts_select(
         }
     }
 
-    let meta = match out_meta {
+    let mut meta = match out_meta {
         Some(mut m) => {
             for (ci, (_, dt)) in m.iter_mut().enumerate() {
                 if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
@@ -1122,13 +1122,13 @@ pub(super) fn try_exec_fts_select(
     apply_post_ops_with_keys(
         &mut out_rows,
         eval_order_keys.then_some(sort_keys),
-        &meta,
+        &mut meta,
         &select.order_by,
         select.distinct,
         select.offset.unwrap_or(0),
         select.limit,
     )?;
-    Ok(Some(rows_to_result_set(meta, out_rows)))
+    Ok(Some(rows_to_result_set(meta, out_rows)?))
 }
 
 fn exec_fts_agg_from_batches(

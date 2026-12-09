@@ -749,13 +749,13 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
     apply_post_ops_with_keys(
         &mut rows,
         sort_keys,
-        &meta,
+        &mut meta,
         &select.order_by,
         select.distinct,
         select.offset.unwrap_or(0),
         select.limit,
     )?;
-    Ok(rows_to_result_set(meta, rows))
+    rows_to_result_set(meta, rows)
 }
 
 fn exec_scan_with_exprs(
@@ -907,7 +907,7 @@ fn exec_scan_with_exprs(
         crate::budget::charge_checked(pending_bytes)?;
     }
 
-    let meta = match out_meta {
+    let mut meta = match out_meta {
         Some(mut m) => {
             // Refine any column whose first row was NULL using later non-NULL rows.
             for (ci, (_, dt)) in m.iter_mut().enumerate() {
@@ -924,14 +924,14 @@ fn exec_scan_with_exprs(
         apply_post_ops_with_keys(
             &mut out_rows,
             eval_order_keys.then_some(sort_keys),
-            &meta,
+            &mut meta,
             &select.order_by,
             select.distinct,
             select.offset.unwrap_or(0),
             select.limit,
         )?;
     }
-    Ok(rows_to_result_set(meta, out_rows))
+    rows_to_result_set(meta, out_rows)
 }
 
 pub(super) enum ExprAggState {
@@ -1420,7 +1420,7 @@ fn exec_scan_with_json_pushdown(
         crate::budget::charge_checked(pending_bytes)?;
     }
 
-    let meta = match out_meta {
+    let mut meta = match out_meta {
         Some(mut m) => {
             for (ci, (_, dt)) in m.iter_mut().enumerate() {
                 if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
@@ -1435,13 +1435,13 @@ fn exec_scan_with_json_pushdown(
     apply_post_ops_with_keys(
         &mut out_rows,
         eval_order_keys.then_some(sort_keys),
-        &meta,
+        &mut meta,
         &select.order_by,
         select.distinct,
         select.offset.unwrap_or(0),
         select.limit,
     )?;
-    Ok(rows_to_result_set(meta, out_rows))
+    rows_to_result_set(meta, out_rows)
 }
 
 fn exec_agg_from_rows(
@@ -1909,7 +1909,7 @@ pub(super) fn finish_agg_rows(
         out_rows.push(out_row);
     }
 
-    let meta = match out_meta {
+    let mut meta = match out_meta {
         Some(mut m) => {
             for (ci, (_, dt)) in m.iter_mut().enumerate() {
                 if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
@@ -1952,13 +1952,13 @@ pub(super) fn finish_agg_rows(
     apply_post_ops_with_keys(
         &mut out_rows,
         eval_order_keys.then_some(sort_keys),
-        &meta,
+        &mut meta,
         &select.order_by,
         select.distinct,
         select.offset.unwrap_or(0),
         select.limit,
     )?;
-    Ok(rows_to_result_set(meta, out_rows))
+    rows_to_result_set(meta, out_rows)
 }
 
 fn collect_and_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
@@ -2430,17 +2430,101 @@ fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
     }
 }
 
+/// Reconciles per-column value types across all output rows (`ADR-0026`):
+/// - Mixed-scale `Decimal` values in the same column are losslessly widened via
+///   [`DataType::common_type`] + [`Value::coerce_to_type`] (or rejected if rescaling overflows 18
+///   digits).
+/// - Incompatible types in the same column return `InvalidQuery` instead of panicking or silently
+///   reinterpreting physical storage in `Column::push`.
+pub(super) fn reconcile_result_columns(
+    meta: &mut [(String, DataType)],
+    rows: &mut [Vec<Value>],
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for (ci, (col_name, col_dt)) in meta.iter_mut().enumerate() {
+        let mut common: Option<DataType> = None;
+        for row in rows.iter() {
+            if let Some(dt) = value_data_type(&row[ci]) {
+                common = Some(match common {
+                    None => dt,
+                    Some(prev) => prev.common_type(dt).ok_or_else(|| {
+                        invalid(format!(
+                            "incompatible types {prev:?} and {dt:?} in column {col_name:?}"
+                        ))
+                    })?,
+                });
+            }
+        }
+        let Some(target) = common else {
+            continue;
+        };
+        // Preserve a table column's exact declared `DataType` (e.g. `Decimal(10, 2)`) when it
+        // already admits every non-NULL value in the column; otherwise adopt the reconciled type.
+        let keep_declared = rows
+            .iter()
+            .all(|r| r[ci] == Value::Null || col_dt.admits(&r[ci]));
+        if !keep_declared {
+            *col_dt = target;
+            for row in rows.iter_mut() {
+                if row[ci] != Value::Null && !target.admits(&row[ci]) {
+                    let val = std::mem::replace(&mut row[ci], Value::Null);
+                    row[ci] = val.coerce_to_type(target)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reconciles pre-evaluated `ORDER BY` sort keys so mixed-scale `Decimal`s compare at a common
+/// scale and incompatible types fail with `InvalidQuery` instead of panicking in `sql_cmp`.
+fn reconcile_sort_keys(keys: &mut [Vec<Value>], key_count: usize) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    for ki in 0..key_count {
+        let mut common: Option<DataType> = None;
+        for row_keys in keys.iter() {
+            if let Some(dt) = value_data_type(&row_keys[ki]) {
+                common = Some(match common {
+                    None => dt,
+                    Some(prev) => prev.common_type(dt).ok_or_else(|| {
+                        invalid(format!(
+                            "incompatible types {prev:?} and {dt:?} in ORDER BY key {}",
+                            ki + 1
+                        ))
+                    })?,
+                });
+            }
+        }
+        let Some(target) = common else {
+            continue;
+        };
+        for row_keys in keys.iter_mut() {
+            if row_keys[ki] != Value::Null && !target.admits(&row_keys[ki]) {
+                let val = std::mem::replace(&mut row_keys[ki], Value::Null);
+                row_keys[ki] = val.coerce_to_type(target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_post_ops_with_keys(
     rows: &mut Vec<Vec<Value>>,
-    sort_keys: Option<Vec<Vec<Value>>>,
-    meta: &[(String, DataType)],
+    mut sort_keys: Option<Vec<Vec<Value>>>,
+    meta: &mut [(String, DataType)],
     order_by: &[OrderItem],
     distinct: bool,
     offset: usize,
     limit: Option<usize>,
 ) -> Result<()> {
+    reconcile_result_columns(meta, rows)?;
     if !order_by.is_empty() {
-        if let Some(keys) = sort_keys {
+        if let Some(ref mut keys) = sort_keys {
+            reconcile_sort_keys(keys, order_by.len())?;
             let mut idx: Vec<usize> = (0..rows.len()).collect();
             idx.sort_by(|&ai, &bi| {
                 for (ki, item) in order_by.iter().enumerate() {
@@ -2536,17 +2620,18 @@ pub(super) fn apply_post_ops_with_keys(
 }
 
 pub(super) fn rows_to_result_set(
-    meta: Vec<(String, DataType)>,
-    rows: Vec<Vec<Value>>,
-) -> ResultSet {
+    mut meta: Vec<(String, DataType)>,
+    mut rows: Vec<Vec<Value>>,
+) -> Result<ResultSet> {
     if rows.is_empty() {
-        return ResultSet::new(meta, Vec::new());
+        return Ok(ResultSet::new(meta, Vec::new()));
     }
+    reconcile_result_columns(&mut meta, &mut rows)?;
     let mut cols: Vec<Column> = meta.iter().map(|(_, dt)| Column::empty(*dt)).collect();
     for row in &rows {
         for (col, val) in cols.iter_mut().zip(row.iter()) {
             col.push(val);
         }
     }
-    ResultSet::new(meta, vec![ResultBatch::new(cols)])
+    Ok(ResultSet::new(meta, vec![ResultBatch::new(cols)]))
 }
