@@ -628,6 +628,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let mut plan = recovery::plan(&vfs)?;
     let checkpointer = plan.checkpointer(vfs.clone());
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
+    // lock: rank::MANIFEST (recovery checkpointer)
     let manifest = std::sync::Mutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
     // With LSM tables replay spills; the lease counts a quarter memtable of WAL bytes per

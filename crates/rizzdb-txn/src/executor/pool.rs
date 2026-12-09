@@ -579,6 +579,7 @@ impl WorkerPool {
         std::sync::Arc::new(Self {
             shared,
             workers,
+            // lock: leaf (pool thread join handles)
             threads: std::sync::Mutex::new(threads),
             _clock_wake: clock_wake,
         })

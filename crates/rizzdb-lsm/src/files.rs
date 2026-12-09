@@ -78,6 +78,7 @@ impl RunFiles {
         Self {
             vfs,
             capacity: capacity.max(1),
+            // lock: leaf (RunFiles open-FD cache)
             state: Mutex::default(),
             opens: AtomicU64::new(0),
             closes: AtomicU64::new(0),

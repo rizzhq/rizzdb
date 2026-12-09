@@ -337,6 +337,7 @@ impl BlockCache {
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
         assert!(shards > 0, "a cache has a shard");
         Self {
+            // lock: leaf (sharded BlockCache)
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
             shard_capacity: capacity / shards as u64,
             hits: AtomicU64::new(0),

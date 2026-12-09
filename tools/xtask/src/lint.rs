@@ -553,10 +553,87 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
     (found, seen)
 }
 
-/// Phase 29c (ADR-0041 decision 2): a dependency edge `from -> to (kind)` against the
-/// direction. Only `rizzdb-txn` depends on `rizzdb-index`; only `rizzdb-index` and `rizzdb-txn`
-/// on `rizzdb-base`; a crate's dev edge to itself is excepted; the outgoing edges of the two
-/// crates are allow-listed.
+/// Complete allowed workspace-to-workspace dependency DAG (ADR-0041): `(crate, normal_deps,
+/// dev_deps)`. Every workspace member must appear here; any new crate or edge requires updating
+/// this table and amending `ADR-0041`.
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
+    ("xtask", &[], &[]),
+    ("rizzdb-seed", &[], &[]),
+    ("rizzdb-core", &[], &["rizzdb-seed"]),
+    ("rizzdb-model", &["rizzdb-core", "rizzdb-seed"], &[]),
+    (
+        "rizzdb-log",
+        &["rizzdb-core"],
+        &["rizzdb-model", "rizzdb-seed"],
+    ),
+    ("rizzdb-base", &["rizzdb-core", "rizzdb-log"], &[]),
+    (
+        "rizzdb-lsm",
+        &["rizzdb-core", "rizzdb-log"],
+        &["rizzdb-seed"],
+    ),
+    (
+        "rizzdb-index",
+        &["rizzdb-base", "rizzdb-core", "rizzdb-log"],
+        &["rizzdb-seed"],
+    ),
+    (
+        "rizzdb-txn",
+        &[
+            "rizzdb-base",
+            "rizzdb-core",
+            "rizzdb-index",
+            "rizzdb-log",
+            "rizzdb-lsm",
+        ],
+        &["rizzdb-model", "rizzdb-seed"],
+    ),
+    (
+        "rizzdb-events",
+        &["rizzdb-core", "rizzdb-log", "rizzdb-txn"],
+        &[],
+    ),
+    (
+        "rizzdb-query",
+        &["rizzdb-core", "rizzdb-txn"],
+        &["rizzdb-log", "rizzdb-model", "rizzdb-seed"],
+    ),
+    (
+        "rizzdb",
+        &[
+            "rizzdb-core",
+            "rizzdb-events",
+            "rizzdb-log",
+            "rizzdb-query",
+            "rizzdb-txn",
+        ],
+        &[],
+    ),
+    ("rizzdb-otel", &["rizzdb"], &[]),
+    ("rizzdb-demo-shop", &["rizzdb", "rizzdb-otel"], &[]),
+    (
+        "rizzdb-bench",
+        &[
+            "rizzdb",
+            "rizzdb-core",
+            "rizzdb-events",
+            "rizzdb-log",
+            "rizzdb-lsm",
+            "rizzdb-otel",
+            "rizzdb-query",
+            "rizzdb-txn",
+        ],
+        &["rizzdb-seed"],
+    ),
+];
+
+fn is_workspace_crate(name: &str) -> bool {
+    WORKSPACE_DAG.iter().any(|(c, _, _)| *c == name)
+}
+
+/// ADR-0041: a dependency edge `from -> to (kind)` against the workspace DAG. Every
+/// workspace-to-workspace edge is allow-listed in [`WORKSPACE_DAG`] (a crate's dev edge to itself
+/// is excepted), and `rizzdb-base` / `rizzdb-index` also allow-list their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 3] = ["rizzdb-core", "rizzdb-log", "loom"];
     const INDEX_OUT: [&str; 5] = [
@@ -570,17 +647,21 @@ pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     if from == to && kind == "dev" {
         return false;
     }
-    if to == "rizzdb-index" && from != "rizzdb-txn" {
-        return true;
-    }
-    if to == "rizzdb-base" && from != "rizzdb-txn" && from != "rizzdb-index" {
-        return true;
-    }
     if from == "rizzdb-base" {
         return !BASE_OUT.contains(&to);
     }
     if from == "rizzdb-index" {
         return !INDEX_OUT.contains(&to) && !(kind == "dev" && INDEX_DEV.contains(&to));
+    }
+    if is_workspace_crate(to) {
+        let Some((_, normal, dev)) = WORKSPACE_DAG.iter().find(|(c, _, _)| *c == from) else {
+            return true;
+        };
+        return match kind {
+            "normal" => !normal.contains(&to),
+            "dev" => !normal.contains(&to) && !dev.contains(&to),
+            _ => true,
+        };
     }
     false
 }
@@ -599,6 +680,163 @@ pub(crate) fn edge_lines(src: &Source) -> BTreeSet<usize> {
                     f[3].trim_start_matches('(').trim_end_matches(')'),
                 )
         })
+        .collect()
+}
+
+/// Whether an item is gated on `#[cfg(feature = "testing")]`.
+fn testing_only(toks: &[Tok], item: &Item) -> bool {
+    item.attrs.iter().any(|attr| {
+        attr_args(toks, attr, "cfg").is_some_and(|args| has_feature(toks, args, "testing"))
+    })
+}
+
+/// Scans `use` items in `src` (outside test/testing items) for imports of `std::sync::Mutex` or
+/// `std::sync::RwLock`.
+fn std_sync_imports(src: &Source) -> (bool, bool) {
+    let t = &src.toks;
+    let (mut has_mutex, mut has_rwlock) = (false, false);
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) || testing_only(t, item) {
+            return None;
+        }
+        let body = item.body.clone();
+        let mut j = body.start;
+        if j < body.end && t[j].is_ident("pub") {
+            j += 1;
+            if j < body.end
+                && let Some(close) = t[j].opens('(')
+            {
+                j = close + 1;
+            }
+        }
+        if j < body.end && t[j].is_ident("use") {
+            j += 1;
+            if path_sep(t, j) {
+                j += 2;
+            }
+            if j + 5 < body.end
+                && t[j].is_ident("std")
+                && path_sep(t, j + 1)
+                && t[j + 3].is_ident("sync")
+                && path_sep(t, j + 4)
+            {
+                let target = j + 6;
+                if t.get(target).is_some_and(|x| x.is_ident("Mutex")) {
+                    has_mutex = true;
+                } else if t.get(target).is_some_and(|x| x.is_ident("RwLock")) {
+                    has_rwlock = true;
+                } else if t.get(target).is_some_and(|x| x.is_punct('*')) {
+                    has_mutex = true;
+                    has_rwlock = true;
+                } else if let Some(close) = t.get(target).and_then(|x| x.opens('{')) {
+                    for tok in &t[target + 1..close] {
+                        if tok.is_ident("Mutex") {
+                            has_mutex = true;
+                        } else if tok.is_ident("RwLock") {
+                            has_rwlock = true;
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    });
+    (has_mutex, has_rwlock)
+}
+
+/// Skips an optional turbofish `::<...>` starting at `pos` (where `t[pos]` is `:`), returning the
+/// index immediately after `>` if present, else `pos`.
+fn skip_turbofish(t: &[Tok], pos: usize) -> usize {
+    if !path_sep(t, pos) || !t.get(pos + 2).is_some_and(|x| x.is_punct('<')) {
+        return pos;
+    }
+    let mut depth = 0usize;
+    let mut k = pos + 2;
+    while k < t.len() {
+        if t[k].is_punct('<') {
+            depth += 1;
+        } else if t[k].is_punct('>') {
+            depth -= 1;
+            if depth == 0 {
+                return k + 1;
+            }
+        }
+        k += 1;
+    }
+    pos
+}
+
+/// Whether `t[pos..]` starts with `::new` or `::default` (optionally after a `::<...>` turbofish).
+fn is_ctor_suffix(t: &[Tok], pos: usize) -> bool {
+    let after = skip_turbofish(t, pos);
+    path_sep(t, after)
+        && t.get(after + 2)
+            .is_some_and(|x| x.is_ident("new") || x.is_ident("default"))
+}
+
+/// ADR-0019: raw `std::sync::{Mutex, RwLock}` constructors and any `std::sync::RwLock` type in
+/// engine production code without a `// lock: <rank or justification>` marker (prefer
+/// `rizzdb_base::sync` or `locks::ranked` and document every raw `std::sync` lock explicitly).
+pub(crate) fn std_locks(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let (imports_mutex, imports_rwlock) = std_sync_imports(src);
+    let mut uses = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) || testing_only(t, item) {
+            return None;
+        }
+        // Skip `use` statements themselves; imports are handled via `std_sync_imports`.
+        let mut head = item.body.start;
+        if head < item.body.end && t[head].is_ident("pub") {
+            head += 1;
+            if head < item.body.end
+                && let Some(close) = t[head].opens('(')
+            {
+                head = close + 1;
+            }
+        }
+        if head < item.body.end && t[head].is_ident("use") {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            // Explicit `std::sync::RwLock` (type or constructor).
+            if i + 6 < t.len()
+                && t[i].is_ident("std")
+                && path_sep(t, i + 1)
+                && t[i + 3].is_ident("sync")
+                && path_sep(t, i + 4)
+                && t[i + 6].is_ident("RwLock")
+            {
+                uses.insert(t[i + 6].line);
+                continue;
+            }
+            // Explicit `std::sync::Mutex::new` / `default` (including turbofish).
+            if i + 6 < t.len()
+                && t[i].is_ident("std")
+                && path_sep(t, i + 1)
+                && t[i + 3].is_ident("sync")
+                && path_sep(t, i + 4)
+                && t[i + 6].is_ident("Mutex")
+                && is_ctor_suffix(t, i + 7)
+            {
+                uses.insert(t[i + 6].line);
+                continue;
+            }
+            let preceded_by_path = i >= 2 && path_sep(t, i - 2);
+            if preceded_by_path {
+                continue;
+            }
+            if (imports_rwlock && t[i].is_ident("RwLock"))
+                || (imports_mutex && t[i].is_ident("Mutex") && is_ctor_suffix(t, i + 1))
+            {
+                uses.insert(t[i].line);
+            }
+        }
+        Some(())
+    });
+    uses.iter()
+        .copied()
+        .filter(|&l| !marked(src, l, "// lock:", &uses))
         .collect()
 }
 
@@ -1092,10 +1330,14 @@ impl<'a> Lint<'a> {
             .as_array()
             .ok_or("cargo metadata lists no packages")?;
         let (mut edges, mut members) = (Vec::new(), BTreeSet::new());
+        let mut unknown = Vec::new();
         for pkg in packages {
             let from = pkg["name"]
                 .as_str()
                 .ok_or("cargo metadata: a package without a name")?;
+            if !is_workspace_crate(from) {
+                unknown.push(from.to_owned());
+            }
             members.insert(PathBuf::from(pkg["manifest_path"].as_str().unwrap_or("")));
             for dep in pkg["dependencies"]
                 .as_array()
@@ -1111,6 +1353,12 @@ impl<'a> Lint<'a> {
                 ));
             }
         }
+        if !unknown.is_empty() {
+            return Err(format!(
+                "workspace crate(s) not listed in WORKSPACE_DAG (add to tools/xtask/src/lint.rs and amend ADR-0041):\n{}",
+                unknown.join("\n")
+            ));
+        }
         if !edges
             .iter()
             .any(|(f, t, k)| f == "rizzdb-txn" && t == "rizzdb-base" && k == "normal")
@@ -1124,7 +1372,7 @@ impl<'a> Lint<'a> {
             .collect();
         if !bad.is_empty() {
             return Err(format!(
-                "dependency edges against ADR-0041 decision 2 (only rizzdb-txn depends on rizzdb-index; only rizzdb-index and rizzdb-txn on rizzdb-base; the two crates' own edges allow-listed):\n{}",
+                "dependency edges against the workspace crate DAG (ADR-0041; update WORKSPACE_DAG and amend ADR-0041 for intentional layer changes):\n{}",
                 bad.join("\n")
             ));
         }
@@ -1264,6 +1512,48 @@ impl Lint<'_> {
         );
         Ok(())
     }
+
+    /// ADR-0019: every raw `std::sync::{Mutex, RwLock}` constructor and every `std::sync::RwLock`
+    /// type in engine production code must carry an explicit `// lock: <rank or justification>`
+    /// marker (prefer `rizzdb_base::sync` or `locks::ranked`).
+    fn std_locks(&self) -> Res<()> {
+        let fixture = self.fixture("std-locks", &["locks/std_locks.rs"], &std_locks)?;
+        let mut dirs = Vec::new();
+        for name in [
+            "rizzdb-core",
+            "rizzdb-log",
+            "rizzdb-lsm",
+            "rizzdb-index",
+            "rizzdb-txn",
+            "rizzdb-query",
+        ] {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the std-locks check's directory crates/{name}/src does not exist"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty(
+            "std-locks",
+            files(&dirs, &|p| {
+                is_production_name(p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+            })?,
+        )?;
+        self.scan(
+            &paths,
+            "raw std::sync::{Mutex, RwLock} in engine code without a '// lock:' rank/leaf justification (ADR-0019)",
+            &std_locks,
+        )?;
+        println!(
+            "check-disallowed: std locks ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
 }
 
 /// Runs every rule; the error is the first failing rule's report.
@@ -1271,6 +1561,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     let lint = Lint::new(root);
     lint.clippy_config()?;
     lint.slot()?;
+    lint.std_locks()?;
     lint.dispatch()?;
     lint.unsafe_code()?;
     lint.loom()?;
@@ -1297,8 +1588,9 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 11] = [
+        let cases: [(&str, &[&str], Rule<'_>); 12] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
+            ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
                 dispatch_uses(s, &CODEC_FNS)
             }),
@@ -1356,6 +1648,14 @@ mod tests {
                 "fn f() { vec![c.raw_parts_mut()]; }"
             ),
             [1]
+        );
+        assert_eq!(
+            lines(
+                &std_locks,
+                "a.rs",
+                "use std::sync::Mutex;\nfn f() {\n    let _ = vec![Mutex\n        ::new(1)];\n}"
+            ),
+            [3]
         );
     }
 

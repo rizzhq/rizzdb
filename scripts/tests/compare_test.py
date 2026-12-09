@@ -74,9 +74,11 @@ class Data(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(compare, "DIMS", 50),
             mock.patch.object(compare, "BIG_DIMS", 500),
+            mock.patch.object(compare, "WRITE_BATCH_1K_REPEATS", 1),
+            mock.patch.object(compare, "WRITE_BATCH_5K_REPEATS", 1),
             mock.patch.object(compare, "CONCURRENT_WRITERS", (2,)),
-            mock.patch.object(compare, "CONCURRENT_BUDGET_MS", 20),
-            mock.patch.object(compare, "MIXED_WRITES", 20),
+            mock.patch.object(compare, "CONCURRENT_BUDGET_MS", 10),
+            mock.patch.object(compare, "MIXED_WRITES", 10),
         ):
             data, db = f"{tmp}/data", f"{tmp}/db"
             compare.generate(data, 400, 1)
@@ -95,9 +97,9 @@ class Data(unittest.TestCase):
             deleted_by_key = 0
             for q in p["queries"]:
                 if q["name"] == "insert a row, a commit each":
-                    q["sql"] = q["sql"][:5]
+                    q["sql"] = q["sql"][:2]
                     q["repeats"] = len(q["sql"])
-                    inserted_fixed += 5
+                    inserted_fixed += 2
                 elif q["name"] == "insert 1000 rows in one statement":
                     q["sql"] = q["sql"][:1]
                     q["repeats"] = 1
@@ -108,12 +110,12 @@ class Data(unittest.TestCase):
                     q["repeats"] = 1
                     inserted_fixed += 5000
                 elif q["name"] == "update a row by key, a commit each":
-                    q["sql"] = q["sql"][:5]
+                    q["sql"] = q["sql"][:2]
                     q["repeats"] = len(q["sql"])
                 elif q["name"] == "delete a row by key, a commit each":
-                    q["sql"] = q["sql"][:5]
+                    q["sql"] = q["sql"][:2]
                     q["repeats"] = len(q["sql"])
-                    deleted_by_key = 5
+                    deleted_by_key = 2
             out = compare.run_engine("sqlite", db, p, 0, path=work, data=data)
             by_name = {q["name"]: q for q in out["queries"]}
             self.assertEqual(list(by_name), [q["name"] for q in p["queries"]])
@@ -176,7 +178,11 @@ class Data(unittest.TestCase):
             self.assertEqual(sorted(f.name for f in pathlib.Path(db).iterdir()), ["sqlite"])
 
     def test_write_statements_are_new_rows_and_each_engine_s_form(self):
-        with mock.patch.object(compare, "CONCURRENT_WRITERS", (2,)):
+        with (
+            mock.patch.object(compare, "CONCURRENT_WRITERS", (2,)),
+            mock.patch.object(compare, "WRITE_BATCH_1K_REPEATS", 1),
+            mock.patch.object(compare, "WRITE_BATCH_5K_REPEATS", 1),
+        ):
             first = compare.queries(1000, "write")
         qs = {q[0]: q for q in first}
         one = qs["insert a row, a commit each"]

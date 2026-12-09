@@ -555,6 +555,7 @@ impl SimVfs {
 
     fn from_inner(inner: Inner) -> Self {
         Self {
+            // lock: leaf (SimVfs internal state)
             inner: Arc::new(Mutex::new(inner)),
             measure: Arc::default(),
         }

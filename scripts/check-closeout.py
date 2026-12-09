@@ -458,9 +458,14 @@ def changed_steps(
             plan.append(("scripts check", [sys.executable, "scripts/check-scripts.py"], {}))
         return plan
 
-    clippy_cmd = ["cargo", "clippy"]
-    for pkg in affected:
-        clippy_cmd.extend(["-p", pkg])
+    # Keep the Cargo package selection aligned with `--pre-push` (`--workspace --exclude
+    # rizzdb-bench`, or `--workspace` when `rizzdb-bench` itself changed) so Cargo resolves the
+    # exact same unified feature graph and never recompiles untouched upstream crates when
+    # alternating between `--changed` and `--pre-push` / `--fast`.
+    include_bench = "rizzdb-bench" in affected
+    clippy_cmd = ["cargo", "clippy", "--workspace"]
+    if not include_bench:
+        clippy_cmd.extend(["--exclude", "rizzdb-bench"])
     clippy_cmd.extend(["--all-targets", "--", "-D", "warnings"])
 
     plan = [
@@ -471,13 +476,22 @@ def changed_steps(
     ]
 
     # `[profile.ci]` filters out `package(rizzdb-bench)`; keep clippy on bench if changed, and run
-    # nextest on all other affected crates.
+    # nextest only on affected packages while preserving workspace feature unification.
     test_pkgs = [pkg for pkg in affected if pkg != "rizzdb-bench"]
     if test_pkgs:
-        nextest_cmd = ["cargo", "nextest", "run"]
-        for pkg in test_pkgs:
-            nextest_cmd.extend(["-p", pkg])
-        nextest_cmd.extend(["--profile", "ci"])
+        pkg_filter = " | ".join(f"package({pkg})" for pkg in test_pkgs)
+        nextest_cmd = [
+            "cargo",
+            "nextest",
+            "run",
+            "--workspace",
+            "--exclude",
+            "rizzdb-bench",
+            "--profile",
+            "ci",
+            "-E",
+            pkg_filter,
+        ]
         plan.append(("nextest (affected ci)", nextest_cmd, ci_nextest_env(caller_env)))
 
     if scripts_changed:

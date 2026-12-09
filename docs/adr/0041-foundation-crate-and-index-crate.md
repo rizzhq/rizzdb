@@ -4,6 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
+issues: [ISS-qxqz]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -197,3 +198,13 @@ The body is unchanged; what it says differently from the lint as built:
 - **Decision 8's explicit list** of `rizzdb_txn::locks` is checked: that module re-exports
   exactly its six items, and no other file of `rizzdb-txn` re-exports from
   `rizzdb_base::locks` but the crate root's `WaitHistogram`.
+
+### 2026-12-09, ISS-qxqz
+
+Extended the `cargo xtask check-disallowed` dependency-direction rule (`tools/xtask/src/lint.rs`,
+`WORKSPACE_DAG`) from checking only `rizzdb-base` and `rizzdb-index` edges to enforcing the
+complete workspace-to-workspace dependency allow-list across all 15 workspace crates (normal and
+dev edges; a crate's dev edge to itself remains excepted, and `rizzdb-base`/`rizzdb-index` keep
+their external-dependency allow-lists). Any unrecognized workspace crate or unapproved cross-layer
+edge now fails `xtask` with a pointer to update `WORKSPACE_DAG` and amend this ADR, proven by
+`tests/fixtures/deps/edges.txt`.

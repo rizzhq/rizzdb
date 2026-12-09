@@ -324,6 +324,7 @@ impl RowCache {
         let shards = if shard_capacity == 0 {
             Vec::new().into_boxed_slice()
         } else {
+            // lock: leaf (sharded RowCache)
             (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect()
         };
         Self {

@@ -228,6 +228,7 @@ impl FullStateDurability {
     /// table without a manifest entry).
     pub(crate) fn new(component: Option<TableComponent>) -> Self {
         Self {
+            // lock: rank::AUTHORITY (component cell)
             component: std::sync::Mutex::new(component),
             last_mutation_ts: std::sync::atomic::AtomicU64::new(0),
         }
