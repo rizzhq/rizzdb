@@ -6,6 +6,7 @@ priority: P1
 depends: []
 created: 2026-12-08
 closed: 2026-12-08
+adrs: [ADR-0051, ADR-0002, ADR-0040]
 ---
 
 # ISS-tnbh — Use direct-run bulk_load and zero-DOM canonical JSON for bulk table ingestion

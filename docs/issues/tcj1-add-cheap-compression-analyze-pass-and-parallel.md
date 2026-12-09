@@ -6,6 +6,7 @@ priority: P1
 depends: []
 created: 2026-12-08
 closed: 2026-12-08
+adrs: [ADR-0051, ADR-0034]
 ---
 
 # ISS-tcj1 — Add cheap compression Analyze pass and parallel bulk encoding and index builds

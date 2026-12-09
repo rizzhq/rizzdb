@@ -4,6 +4,7 @@ title: "Column run format 2: row groups, typed encodings and a scan that merges 
 status: accepted
 created: 2026-11-19
 note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068); deep groups close at 2 MiB (ISS-0111); a scan of columns small against the cache fills it (ISS-0104)"
+issues: [ISS-tcj1, ISS-4paf]
 ---
 
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
@@ -325,5 +326,14 @@ The body above is unchanged. What it says that is no longer true:
   - `ValueChunk::extra_heap_bytes` accounts for all nested subcolumn and residual chunks; `ValueChunk::decode_json_subcolumn`, `gather_json_subcolumn`, `select_json_subcolumn`, and `json_subcolumn_may_match` allow `colscan` to prune groups on subcolumn zones and decode/filter single shredded subcolumns without reconstructing or parsing full JSON documents.
 - **Why:** Semi-structured `DataType::Json` columns previously stored opaque JSON blobs, forcing analytical queries over JSON paths to decode and parse entire documents for every row without zone pruning.
 
+### 2026-12-09, ISS-tcj1, ISS-4paf
 
-
+- **Changed (decision 4, encoding selection):**
+  - `encode_slot` now uses a DuckDB-style **Analyze-then-Encode** selector (`choose_best_encoding`
+    in `crates/rizzdb-lsm/src/encoding.rs`) that computes exact encoded byte lengths (and strict
+    FSST lower bounds) before allocating codec buffers, avoiding materializing losing candidates
+    while preserving the exact same `(length, rank)` winner and on-disk chunk format.
+  - Redundant FSST symbol-table training is skipped on low-cardinality text and shredded JSON
+    chunks where dictionary encoding already dominates (`ISS-4paf`).
+- **Why:** Materializing every candidate codec per column chunk dominated bulk-load and flush CPU
+  time without changing the winning bytes on disk.

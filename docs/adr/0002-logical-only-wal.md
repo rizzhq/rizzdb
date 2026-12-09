@@ -3,8 +3,9 @@ id: ADR-0002
 title: "Logical-only WAL with checksummed commit records"
 status: accepted
 created: 2026-10-31
-amended-by: [ADR-0018, ADR-0020, ADR-0022, ADR-0023, ADR-0027, ADR-0036]
+amended-by: [ADR-0018, ADR-0020, ADR-0022, ADR-0023, ADR-0027, ADR-0036, ADR-0051]
 note: "amended in Phase 29a (another format is `UnsupportedFormat`)"
+issues: [ISS-tnbh, ISS-jqcp]
 ---
 
 # ADR-0002 — Logical-only WAL with checksummed commit records
@@ -143,3 +144,11 @@ no longer holds: a WAL segment or record payload of another format, older or new
 with `Error::UnsupportedFormat { file, kind, found, expected }`, and a manifest-less directory
 that holds data with `ManifestMissing` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md),
 "Format check"; see ADR-0036 and ADR-0018).
+
+### 2026-12-09, ISS-tnbh, ISS-jqcp (ADR-0051)
+
+Direct-run `Engine::bulk_load` on an empty, unindexed LSM table (`ADR-0051`) is the sole
+WAL-bypassing write path: it installs deep runs directly in an atomic manifest checkpoint at
+`load_ts = t0 + 1` and advances the WAL watermark (`Durable::advance_for_bulk_load`) without
+emitting per-row WAL records. Every normal OLTP transaction, DDL change, and fallback
+`bulk_load_batched` write remains logical-WAL-only.

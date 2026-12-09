@@ -26,21 +26,31 @@ synchronized systems.
   ([ADR-0040](docs/adr/0040-online-backup.md)).
 - **Per-table authoritative storage:** chosen at table creation (`row` or `column` LSM;
   [ADR-0014](docs/adr/0014-lsm-row-store.md), [ADR-0015](docs/adr/0015-column-primary-tables.md),
-  [ADR-0034](docs/adr/0034-column-run-format-v2-and-no-merge-scan.md)). A table is its own
-  authority and is not stored twice.
+  [ADR-0034](docs/adr/0034-column-run-format-v2-and-no-merge-scan.md)). Column-primary runs select
+  per-chunk typed encodings (`FOR`, `RLE`, `DICT`, `FSST`, `DICT_FSST`, `JsonShredded`) via an
+  Analyze-then-Encode pass, with LZ4 entries compression and direct-run `bulk_load` + `Executor`-
+  parallel encoding ([ADR-0051](docs/adr/0051-direct-run-bulk-load-and-executor-based-parallel.md)).
+  A table is its own authority and is not stored twice.
+- **Semi-structured JSON:** validated canonical `JSON` columns with automatic dynamic subcolumn
+  shredding (`JsonShredded`), per-subcolumn zone maps, SQL path operators (`->`, `->>`, `col.key`,
+  `JSON_TEXT`/`JSON_INT`/`JSON_FLOAT`/`JSON_BOOL`, `CAST`), JSON path bitmap & full-text indexes,
+  and disjunctive JSON facets
+  ([ADR-0049](docs/adr/0049-json-dynamic-subcolumns-sql-path-expressions-and.md)).
 - **Secondary access paths:**
-  - **Ordered indexes** (1–16 columns, optional `UNIQUE`) stored as table trees with online builds
-    and `ORDER BY ... LIMIT` pushdown ([ADR-0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md),
+  - **Ordered indexes** (1–16 columns, per-column `ASC`/`DESC`, optional `UNIQUE`) stored as table
+    trees with online builds and `ORDER BY ... LIMIT` pushdown
+    ([ADR-0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md),
     [ADR-0030](docs/adr/0030-online-index-build-and-representation-drops.md)).
-  - **Bitmap / facet indexes** (1–16 positions, optional numeric bands, `BANDS (...)`) for
-    disjunctive faceted counts and bitmap-prefiltered scans; a facet request's range on a banded
-    column is answered by its bands ([ADR-0008](docs/adr/0008-bitmap-index-candidate-superset.md),
+  - **Bitmap / facet indexes** (1–16 positions, optional numeric bands, `BANDS (...)`, or dynamic
+    JSON paths) for disjunctive faceted counts and bitmap-prefiltered scans; a facet request's range
+    on a banded column is answered by its bands
+    ([ADR-0008](docs/adr/0008-bitmap-index-candidate-superset.md),
     [ADR-0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md),
     [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md),
     [ADR-0044](docs/adr/0044-a-facet-request-s-range-answered-by-a-banded.md)).
-  - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`) backed by lazy disk-backed blocked
-    term dictionaries, roaring bitmaps, BM25 ranking, plural stemming, hyphen folding, typo
-    fallback, and facet-query integration
+  - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`, over `TEXT` and `JSON` columns)
+    backed by lazy disk-backed blocked term dictionaries, roaring bitmaps, BM25 ranking, plural
+    stemming, hyphen folding, typo fallback, and facet-query integration
     ([ADR-0046](docs/adr/0046-persistent-full-text-indexes-and-lazy-disk.md)).
 
 ```sql
@@ -49,13 +59,14 @@ CREATE TABLE products (
     name TEXT NOT NULL,
     category_id INT NOT NULL,
     brand TEXT NOT NULL,
-    price_cents INT NOT NULL
+    price_cents INT NOT NULL,
+    specs JSON NOT NULL
 ) WITH (storage = 'column');
 
-CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id);
+CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id ASC, price_cents DESC, id ASC);
 CREATE INDEX idx_products_facets    ON products USING BITMAP
     (category_id, brand, price_cents BANDS (2000, 5000, 10000, 20000));
-CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand);
+CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, specs);
 ```
 
 ## Non-Negotiable Invariants
@@ -79,18 +90,18 @@ CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand);
 
 | Crate | Role |
 | --- | --- |
-| `rizzdb` | Public embedding facade (`Database`, `Connection`, `PreparedStatement`, `QueryMemoryPool`, `profile`) and standalone PostgreSQL v3.0 wire server (`rizzdb-server`) |
-| `rizzdb-core` | Core identifiers, schemas, types, values, encoded keys, columnar batches, errors, and the per-query profile (`profile`: counters and exclusive phase times behind `EXPLAIN ANALYZE`) |
+| `rizzdb` | Public embedding facade (`Database`, `Connection`, `PreparedStatement`, `QueryMemoryPool`, `profile`, `bulk_load`) and standalone PostgreSQL v3.0 wire server (`rizzdb-server`; optional `tls` feature, [ADR-0050](docs/adr/0050-minimal-runtime-dependency-surface-and-optional.md)) |
+| `rizzdb-core` | Core identifiers, schemas, types, values, canonical JSON, encoded keys, columnar batches, errors, and per-query profiling (`profile` behind `EXPLAIN ANALYZE`) |
 | `rizzdb-log` | Durability: `Vfs` / `SimVfs`, logical WAL, manifests, checkpointer, and crash recovery |
-| `rizzdb-lsm` | Row-primary and column-primary LSM trees, row groups, Bloom filters, sharded block cache, flushes, compaction, and columnar scans |
+| `rizzdb-lsm` | Row-primary and column-primary LSM trees, row groups, typed chunk compression (`FOR`/`RLE`/`DICT`/`FSST`/`DICT_FSST`/`JsonShredded`), LZ4 entries, Bloom filters, sharded block cache, flushes, compaction, and columnar scans |
 | `rizzdb-base` | Concurrency primitives (`loom` switch, lock ranks, clocks, `RootCell`, commit stream) |
-| `rizzdb-index` | Ordered-index encoding, persistent roaring bitmap/facet indexes, and inverted full-text index |
-| `rizzdb-txn` | MVCC engine (`Engine`, `Session`, `Txn`), group-commit pipeline, background maintenance, DDL, index lifecycle, FTS store, checkpoints, and online backup |
-| `rizzdb-query` | Logical plan IR, optimizer, cost-based planner, streaming operators, hash/key-lookup joins, facet/FTS execution, shared `QueryMemoryPool`, and zero-dependency SQL frontend |
-| `rizzdb-events` | `bitmapist`-style roaring event & cohort analytics crate and HTTP JSON server |
-| `rizzdb-otel` | Self-contained OpenTelemetry observability backend (OTLP/HTTP JSON ingest on column-primary tables, TTL retention) and Monitoring UI |
-| `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb`, `rizzdb-events`, and `rizzdb-otel` |
-| `rizzdb-bench` | Experiment, crash-loop, and benchmark harness (`rizzdb-experiment`, `rizzdb-memory`) |
+| `rizzdb-index` | Ordered-index encoding, persistent roaring bitmap/facet and JSON-path bitmap indexes, and inverted full-text index |
+| `rizzdb-txn` | MVCC engine (`Engine`, `Session`, `Txn`), group-commit pipeline, direct-run `bulk_load`, `Executor` worker pool, background maintenance, DDL, index lifecycle, FTS/JSON-bitmap stores, checkpoints, and online backup |
+| `rizzdb-query` | Logical plan IR, optimizer, cost-based planner, streaming operators, vectorized expression evaluation, hash/key-lookup joins, facet/FTS/JSON-subcolumn execution, shared `QueryMemoryPool`, and zero-dependency SQL frontend |
+| `rizzdb-events` | `bitmapist`-style roaring event & cohort analytics crate (striped write locks, lazy bucket cache) and HTTP JSON server |
+| `rizzdb-otel` | Self-contained OpenTelemetry observability backend (OTLP/HTTP JSON ingest on column-primary tables, TTL retention) and disk-served Preact Monitoring UI ([ADR-0047](docs/adr/0047-column-primary-opentelemetry-observability-crate.md), [ADR-0048](docs/adr/0048-shared-preact-frontend-compiling-to-embedded.md)) |
+| `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb`, `rizzdb-events`, and `rizzdb-otel` with shared Preact Storefront & Admin UI served from `web/dist/` (`--assets-dir` / `RIZZDB_ASSETS_DIR`) |
+| `rizzdb-bench` | Experiment, crash-loop, and benchmark harness (`rizzdb-experiment`, `rizzdb-memory`, `rizzdb-sqlbench`) |
 | `tests/model`, `tests/seed` | Normative single-threaded MVCC reference model and deterministic test seeds (`RIZZDB_SEED`) |
 | `tools/xtask` | Rust source lints (`check-disallowed`) and line counting (`count-lines`) |
 

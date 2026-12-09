@@ -6,6 +6,7 @@ priority: P1
 depends: []
 created: 2026-12-08
 closed: 2026-12-08
+adrs: [ADR-0034]
 ---
 
 # ISS-4paf — Skip redundant FSST training on low-cardinality text and shredded JSON, fast-path reconstruct_json_row
