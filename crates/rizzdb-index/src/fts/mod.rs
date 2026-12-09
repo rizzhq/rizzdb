@@ -36,20 +36,20 @@ use roaring::RoaringBitmap;
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 
 /// Magic header & footer tag for lazy disk-backed blocked `.fts` files.
-const MAGIC_V3: &[u8; 8] = b"RZFTS003";
+const MAGIC_V4: &[u8; 8] = b"RZFTS004";
 
-/// The `.fts` file format version: 3 uses a lazy disk-backed front-coded term dictionary with
-/// inline singleton postings and CRC32C-checked on-demand blocks; older versions (1, 2) are
-/// automatically rebuilt on open.
-const FORMAT_VERSION: u32 = 3;
+/// The `.fts` file format version: 4 adds a 1024-bit per-block Bloom filter (`BLOCK_BLOOM_BYTES`
+/// = 128 B) in the sparse block index for O(1) negative lookups and sub-millisecond automaton typo
+/// pruning; older versions (1, 2, 3) are automatically rebuilt on open.
+const FORMAT_VERSION: u32 = 4;
 
 /// Number of sorted terms packed into each front-coded dictionary block.
 const DICT_BLOCK_TERMS: usize = 128;
 
-/// Fixed footer length in bytes at the end of a v3 `.fts` file.
+/// Fixed footer length in bytes at the end of a v4 `.fts` file.
 const FOOTER_LEN: usize = 76;
 
-/// Header length in bytes at offset 0 of a v3 `.fts` file (`MAGIC_V3` + `FORMAT_VERSION`).
+/// Header length in bytes at offset 0 of a v4 `.fts` file (`MAGIC_V4` + `FORMAT_VERSION`).
 const HEADER_LEN: usize = 12;
 
 /// Maximum decoded dictionary blocks retained in the per-segment bounded cache.
@@ -64,10 +64,7 @@ const MAX_CACHED_POSTING_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum typo-matched vocabulary terms unioned per query token.
 const MAX_TYPO_EXPANSIONS: usize = 16;
 
-/// Vocabulary threshold above which typo fallback probes exact distance-1 candidates instead
-/// of scanning every dictionary block.
-const TYPO_SCAN_VOCAB_LIMIT: usize = 4_096;
-
+mod automaton;
 mod bulk;
 mod disk;
 mod tokenize;
@@ -76,6 +73,10 @@ mod wand;
 pub use bulk::{FtsBulkBuilder, SortedFtsShard};
 pub use tokenize::{stem, tokenize, within_edit_distance_one};
 
+use automaton::{
+    BLOCK_BLOOM_BYTES, BlockBloom, Lev1Automaton, collect_btree_typo_terms,
+    for_each_edit_distance_one,
+};
 use disk::{
     BaseTermCursor, BoundedCache, DictEntry, DiskFtsSegment, SliceReadFile, SparseBlockRef,
     StreamWriter, flush_dict_block, write_posting_bm, write_posting_set,
@@ -589,7 +590,7 @@ impl FtsIndex {
 
         // 1. Verify leading magic & format version.
         let hdr = reader.read_at(0, HEADER_LEN)?;
-        if hdr.len() != HEADER_LEN || &hdr[0..8] != MAGIC_V3 {
+        if hdr.len() != HEADER_LEN || &hdr[0..8] != MAGIC_V4 {
             return Err(corrupt(0, "invalid fts magic"));
         }
         let hdr_ver = u32::from_le_bytes(hdr[8..12].try_into().expect("u32"));
@@ -607,7 +608,7 @@ impl FtsIndex {
         if rizzdb_log::crc32c(&footer[..72]) != expected_fcrc {
             return Err(corrupt(footer_off + 72, "fts footer crc32c mismatch"));
         }
-        if &footer[56..64] != MAGIC_V3 {
+        if &footer[56..64] != MAGIC_V4 {
             return Err(corrupt(footer_off + 56, "invalid fts footer magic"));
         }
         let f_ver = u32::from_le_bytes(footer[64..68].try_into().expect("ver"));
@@ -650,7 +651,7 @@ impl FtsIndex {
             doc_lengths.push(u16::from_le_bytes(chunk));
         }
 
-        // 4. Read & verify sparse dictionary block index.
+        // 4. Read & verify sparse dictionary block index (including per-block 1024-bit Bloom).
         if dict_index_len < 4 || dict_index_offset + dict_index_len as u64 != footer_off {
             return Err(corrupt(dict_index_offset, "dict_index out of bounds"));
         }
@@ -678,7 +679,7 @@ impl FtsIndex {
             }
             let tlen = u16::from_le_bytes(idx_raw[pos..pos + 2].try_into().expect("u16")) as usize;
             pos += 2;
-            if pos + tlen + 12 > idx_body {
+            if pos + tlen + 12 + BLOCK_BLOOM_BYTES > idx_body {
                 return Err(corrupt(
                     dict_index_offset + pos as u64,
                     "truncated sparse index entry",
@@ -692,6 +693,10 @@ impl FtsIndex {
             pos += 8;
             let block_len = u32::from_le_bytes(idx_raw[pos..pos + 4].try_into().expect("u32"));
             pos += 4;
+            let bloom_bytes: [u8; BLOCK_BLOOM_BYTES] = idx_raw[pos..pos + BLOCK_BLOOM_BYTES]
+                .try_into()
+                .expect("128-byte bloom");
+            pos += BLOCK_BLOOM_BYTES;
             if block_off + u64::from(block_len) > dict_index_offset {
                 return Err(corrupt(
                     dict_index_offset + pos as u64,
@@ -702,6 +707,7 @@ impl FtsIndex {
                 first_term: term.into(),
                 block_off,
                 block_len,
+                bloom: BlockBloom(bloom_bytes),
             });
         }
         if pos != idx_body {
@@ -870,11 +876,7 @@ impl FtsIndex {
     ) -> Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> {
         let mut out: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> = Vec::new();
         let has_delta = !self.postings.is_empty();
-        let mut seen_from_base: HashSet<Box<str>> = if has_delta {
-            HashSet::new()
-        } else {
-            HashSet::new()
-        };
+        let mut seen_from_base: HashSet<Box<str>> = HashSet::new();
 
         if let Some(seg) = self.base.as_deref()
             && !seg.blocks.is_empty()
@@ -1040,30 +1042,84 @@ impl FtsIndex {
     }
 
     /// Finds up to [`MAX_TYPO_EXPANSIONS`] terms within Damerau-Levenshtein distance 1 of `tok`
-    /// without scanning huge multi-million-term dictionaries.
+    /// using per-block 1024-bit Bloom pruning + [`Lev1Automaton`] on disk segments (reading each
+    /// surviving block at most once with zero candidate `String` allocations) and bounded lookups
+    /// on the live in-memory delta.
     fn collect_typo_matches(
         &self,
         tok: &str,
         need_title: bool,
     ) -> Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> {
         let mut matches: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> = Vec::new();
-        let mut visited: HashSet<String> = HashSet::new();
+        let mut visited: HashSet<Box<str>> = HashSet::new();
 
-        // Small dictionary path: direct scan of delta + blocks.
-        let use_candidate_probe = self
-            .base
-            .as_deref()
-            .is_some_and(|seg| seg.vocab_size > TYPO_SCAN_VOCAB_LIMIT);
+        // 1. Disk segment: probe edit-distance-1 neighborhood against sparse blocks + Bloom
+        //    filters using a stack buffer, then scan each surviving block at most once with the
+        //    Damerau-Levenshtein-1 automaton.
+        if let Some(seg) = self.base.as_deref()
+            && !seg.blocks.is_empty()
+        {
+            if tok.len() <= 30 && tok.is_ascii() {
+                let mut hit_blocks: Vec<usize> = Vec::new();
+                for_each_edit_distance_one(tok, |cand| {
+                    if let Some(bi) = seg.block_for_term(cand)
+                        && seg.blocks[bi].bloom.may_contain(cand)
+                        && !hit_blocks.contains(&bi)
+                    {
+                        hit_blocks.push(bi);
+                    }
+                    true
+                });
 
-        if !use_candidate_probe {
-            if let Some(seg) = self.base.as_deref() {
+                hit_blocks.sort_unstable();
+                let auto = Lev1Automaton::new(tok.as_bytes());
+                for bi in hit_blocks {
+                    let Ok(block) = seg.read_dict_block(bi) else {
+                        continue;
+                    };
+                    for e in block.iter() {
+                        let is_hit = match &auto {
+                            Some(a) => {
+                                let mut st = a.start();
+                                let mut alive = true;
+                                for &b in e.term.as_bytes() {
+                                    st = a.accept(st, b);
+                                    if !a.can_match(st) {
+                                        alive = false;
+                                        break;
+                                    }
+                                }
+                                alive && a.is_match(st)
+                            }
+                            None => within_edit_distance_one(tok, e.term.as_ref()),
+                        };
+                        if is_hit && visited.insert(e.term.clone()) {
+                            let delta_all = self.postings.get(e.term.as_ref());
+                            let delta_title = if need_title {
+                                self.title_postings.get(e.term.as_ref())
+                            } else {
+                                None
+                            };
+                            if let Some(pair) =
+                                self.resolve_entry(Some(e), delta_all, delta_title, need_title)
+                            {
+                                matches.push(pair);
+                                if matches.len() >= MAX_TYPO_EXPANSIONS {
+                                    return matches;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Rare fallback for very long (>30 byte) tokens.
                 for bi in 0..seg.blocks.len() {
                     let Ok(block) = seg.read_dict_block(bi) else {
                         break;
                     };
                     for e in block.iter() {
                         if within_edit_distance_one(tok, e.term.as_ref())
-                            && visited.insert(e.term.to_string())
+                            && visited.insert(e.term.clone())
                         {
                             let delta_all = self.postings.get(e.term.as_ref());
                             let delta_title = if need_title {
@@ -1083,106 +1139,22 @@ impl FtsIndex {
                     }
                 }
             }
-            for term in self.postings.keys() {
-                if within_edit_distance_one(tok, term.as_ref())
-                    && visited.insert(term.to_string())
-                    && let Some(pair) = self.resolve_exact_term(term.as_ref(), need_title)
-                {
-                    matches.push(pair);
-                    if matches.len() >= MAX_TYPO_EXPANSIONS {
-                        return matches;
-                    }
-                }
-            }
-            return matches;
         }
 
-        // Large vocabulary path: probe exact ASCII edit-distance-1 candidates against the
-        // sparse block index (same-first-char edits first for best block cache locality).
-        if tok.len() <= 24 {
-            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-            let tb = tok.as_bytes();
-            let mut same_first: Vec<String> = Vec::new();
-            let mut diff_first: Vec<String> = Vec::new();
-            let mut push_cand = |s: String| {
-                if s.as_bytes().first() == tb.first() {
-                    same_first.push(s);
-                } else {
-                    diff_first.push(s);
-                }
-            };
-
-            // Deletions
-            for i in 0..tb.len() {
-                let mut s = String::with_capacity(tb.len() - 1);
-                s.push_str(&tok[..i]);
-                s.push_str(&tok[i + 1..]);
-                push_cand(s);
-            }
-            // Adjacent transpositions
-            for i in 0..tb.len().saturating_sub(1) {
-                if tb[i] != tb[i + 1] {
-                    let mut v = tb.to_vec();
-                    v.swap(i, i + 1);
-                    if let Ok(s) = String::from_utf8(v) {
-                        push_cand(s);
-                    }
-                }
-            }
-            // Substitutions
-            for i in 0..tb.len() {
-                for &ch in ALPHABET {
-                    if ch != tb[i] {
-                        let mut v = tb.to_vec();
-                        v[i] = ch;
-                        if let Ok(s) = String::from_utf8(v) {
-                            push_cand(s);
-                        }
-                    }
-                }
-            }
-            // Insertions
-            for i in 0..=tb.len() {
-                for &ch in ALPHABET {
-                    let mut v = Vec::with_capacity(tb.len() + 1);
-                    v.extend_from_slice(&tb[..i]);
-                    v.push(ch);
-                    v.extend_from_slice(&tb[i..]);
-                    if let Ok(s) = String::from_utf8(v) {
-                        push_cand(s);
-                    }
-                }
-            }
-
-            same_first.sort_unstable();
-            same_first.dedup();
-            diff_first.sort_unstable();
-            diff_first.dedup();
-
-            for cand in same_first.into_iter().chain(diff_first) {
-                if visited.insert(cand.clone())
-                    && let Some(pair) = self.resolve_exact_term(&cand, need_title)
-                {
-                    matches.push(pair);
-                    if matches.len() >= MAX_TYPO_EXPANSIONS {
-                        return matches;
-                    }
-                }
-            }
-        }
-
-        // Also check the small live delta in case a freshly inserted term matches.
-        for term in self.postings.keys() {
-            if within_edit_distance_one(tok, term.as_ref())
-                && visited.insert(term.to_string())
-                && let Some(pair) = self.resolve_exact_term(term.as_ref(), need_title)
+        // 2. In-memory delta: bounded prefix / exact-probe lookup (never O(|V|) scan).
+        collect_btree_typo_terms(&self.postings, tok, |term| {
+            if !visited.contains(term)
+                && let Some(pair) = self.resolve_exact_term(term, need_title)
             {
+                visited.insert(Box::from(term));
                 matches.push(pair);
                 if matches.len() >= MAX_TYPO_EXPANSIONS {
-                    return matches;
+                    return false;
                 }
             }
-        }
+            true
+        });
+
         matches
     }
 

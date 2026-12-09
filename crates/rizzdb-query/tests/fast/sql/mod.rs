@@ -10,6 +10,7 @@ use rizzdb_txn::Engine;
 mod aggregates;
 mod ddl_dml;
 mod expressions_cte;
+mod fts;
 mod joins;
 mod json_facets;
 mod ordered_index;

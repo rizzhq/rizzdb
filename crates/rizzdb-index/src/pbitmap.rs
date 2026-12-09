@@ -587,7 +587,7 @@ impl Candidates {
                         let n_runs =
                             u16::from_le_bytes(buf.get(pos..pos + 2)?.try_into().ok()?) as usize;
                         2 + n_runs * 4
-                    } else if usize::from(card_m1) + 1 <= ARRAY_LIMIT {
+                    } else if usize::from(card_m1) < ARRAY_LIMIT {
                         (usize::from(card_m1) + 1) * 2
                     } else {
                         BITMAP_BYTES

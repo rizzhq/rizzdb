@@ -578,6 +578,27 @@ pub trait Reader {
         let _ = (index, query, within, limit);
         Err(unsupported("fts_search"))
     }
+    /// Returns up to `limit` BM25-ranked `(RowId, score)` pairs from fulltext index `index`
+    /// restricted to `within`, without decoding full row payloads when supported
+    /// (`Txn::fts_rank_scored`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::fts_search`].
+    fn fts_rank_scored(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        let hits = self.fts_search(index, query, within, limit)?;
+        Ok(hits
+            .ids
+            .into_iter()
+            .zip(hits.rows.into_iter().map(|(score, _)| score))
+            .collect())
+    }
     /// Returns up to `limit` BM25-ranked [`RowId`]s from fulltext index `index` restricted to
     /// `within`, without decoding full row payloads when supported (`Txn::fts_rank`).
     ///
@@ -1228,6 +1249,17 @@ impl Reader for Txn<'_> {
         })?;
         profile::count(Counter::FtsMatches, hits.total_hits);
         Ok(hits)
+    }
+    fn fts_rank_scored(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        profile::timed(Phase::FtsMatch, || {
+            Txn::fts_rank_scored(self, index, query, within, limit)
+        })
     }
     fn fts_rank(
         &self,

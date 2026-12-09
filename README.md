@@ -49,9 +49,11 @@ synchronized systems.
     [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md),
     [ADR-0044](docs/adr/0044-a-facet-request-s-range-answered-by-a-banded.md)).
   - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`, over `TEXT` and `JSON` columns)
-    backed by lazy disk-backed blocked term dictionaries, roaring bitmaps, BM25 ranking, plural
-    stemming, hyphen folding, typo fallback, and facet-query integration
-    ([ADR-0046](docs/adr/0046-persistent-full-text-indexes-and-lazy-disk.md)).
+    backed by lazy disk-backed blocked term dictionaries with per-block Bloom filters, roaring
+    bitmaps, exact Block-Max WAND BM25 ranking, plural stemming, hyphen folding, automaton-guided
+    typo search, facet-query integration, and SQL `fts_match` / `MATCH ... AGAINST` / `bm25()`
+    pushdown ([ADR-0046](docs/adr/0046-persistent-full-text-indexes-and-lazy-disk.md),
+    [ADR-0052](docs/adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md)).
 
 ```sql
 CREATE TABLE products (
@@ -67,6 +69,12 @@ CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id ASC, 
 CREATE INDEX idx_products_facets    ON products USING BITMAP
     (category_id, brand, price_cents BANDS (2000, 5000, 10000, 20000));
 CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, specs);
+
+SELECT id, name, bm25() AS score
+FROM products
+WHERE fts_match('oled ultrabook')
+ORDER BY bm25() DESC
+LIMIT 20;
 ```
 
 ## Non-Negotiable Invariants

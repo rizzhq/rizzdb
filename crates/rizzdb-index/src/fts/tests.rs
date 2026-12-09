@@ -570,3 +570,95 @@ fn explicit_prefix_star_vs_exact_match() {
     assert_eq!(r_partial.total_hits, 1);
     assert_eq!(r_partial.top_docs[0].0, 3);
 }
+
+#[test]
+fn lev1_automaton_matches_reference_distance_one_across_all_edits() {
+    let query = "ultrabook";
+    let auto = automaton::Lev1Automaton::new(query.as_bytes()).unwrap();
+    let cases = [
+        // Exact
+        ("ultrabook", true),
+        // Deletions (first, middle, last)
+        ("ltrabook", true),
+        ("ultrabok", true),
+        ("ultraboo", true),
+        // Insertions (first, middle, last)
+        ("xultrabook", true),
+        ("ultraabook", true),
+        ("ultrabooks", true),
+        // Substitutions (first, middle, last)
+        ("oltrabook", true),
+        ("ultraboxk", true),
+        ("ultrabooz", true),
+        // Adjacent transpositions (first, middle, last)
+        ("lutrabook", true),
+        ("ulrtabook", true),
+        ("ultraboko", true),
+        // Distance 2+ negatives
+        ("ulratbook", false),
+        ("ltrabok", false),
+        ("oltrabok", false),
+        ("ultrb", false),
+        ("ultrabookxx", false),
+        ("luatrbook", false),
+        ("laptop", false),
+        ("", false),
+    ];
+    for (cand, expected) in cases {
+        assert_eq!(
+            auto.matches(cand.as_bytes()),
+            expected,
+            "Lev1Automaton mismatch on {cand:?}"
+        );
+        assert_eq!(
+            within_edit_distance_one(query, cand),
+            expected,
+            "within_edit_distance_one mismatch on {cand:?}"
+        );
+    }
+}
+
+#[test]
+fn block_filter_automaton_typo_reads_minimal_disk_blocks() {
+    let mut bulk = FtsBulkBuilder::new();
+    for id in 1..=6_000u32 {
+        let sku = format!("SKU-{id:06}");
+        let title = if id % 20 == 0 {
+            format!("{sku} NordTech Ultrabook")
+        } else {
+            format!("{sku} Brand{} Monitor", id % 50)
+        };
+        bulk.add_doc(id, &title, "oled chassis");
+    }
+    let bytes = bulk.encode_with_ts(1);
+    let counter = CountingReadFile::new(bytes);
+    let (_, mut lazy) = FtsIndex::open_reader("typo.fts", Box::new(counter.clone())).unwrap();
+    let reads_after_open = counter.0.reads.load(AtomicOrdering::Relaxed);
+
+    // Same-first-char typo ("ultrabok") and diff-first-char typos ("oltrabook", "ltrabook",
+    // "lutrabook", "xultrabook") must all find the 300 Ultrabook docs while reading only a
+    // tiny fraction of the ~94 dictionary blocks thanks to per-block Bloom pruning.
+    for q in [
+        "ultrabok",
+        "oltrabook",
+        "ltrabook",
+        "lutrabook",
+        "xultrabook",
+    ] {
+        let r = lazy.search(q, None, 10);
+        assert_eq!(r.total_hits, 300, "typo query {q:?}");
+        assert!(r.used_typo_fallback, "expected typo fallback for {q:?}");
+    }
+    let total_typo_reads = counter.0.reads.load(AtomicOrdering::Relaxed) - reads_after_open;
+    assert!(
+        total_typo_reads <= 25,
+        "expected Bloom+automaton pruning to avoid reading most blocks across 5 typo queries, got {total_typo_reads} reads"
+    );
+
+    // Live delta typo match on top of disk base.
+    lazy.insert_doc(6_001, "Quantum Mechanical Keyboard", "qmk");
+    let r_delta = lazy.search("quantm", None, 5);
+    assert_eq!(r_delta.total_hits, 1);
+    assert_eq!(r_delta.top_docs[0].0, 6_001);
+    assert!(r_delta.used_typo_fallback);
+}

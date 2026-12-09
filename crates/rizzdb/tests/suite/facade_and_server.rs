@@ -255,7 +255,7 @@ impl PgClient {
                     resp.ready_status = body[0];
                     return resp;
                 }
-                b'R' | b'S' | b'K' | b'I' => {}
+                b'R' | b'S' | b'K' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
                 other => panic!("unexpected PG backend tag '{}'", other as char),
             }
         }
@@ -337,6 +337,93 @@ fn pgwire_server_end_to_end_tcp_sessions_transactions_and_clean_shutdown() {
     assert_eq!(final_r.rows, vec![vec![Some("2".to_owned())]]);
 
     c1.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_sql_fts_search_and_bm25_ranking() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let mut client = PgClient::connect(addr, false);
+
+    let r = client.query(
+        "CREATE TABLE products (id BIGINT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);
+         CREATE FULLTEXT INDEX idx_prod_fts ON products (title, body);
+         INSERT INTO products VALUES
+             (1, 'NordTech OLED Ultrabook', 'Lightweight titanium laptop with OLED screen'),
+             (2, 'OLED 4K Monitor', 'Bright OLED monitor for color grading'),
+             (3, 'Wireless Headphones', 'Noise cancelling wireless audio');",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+    // Simple Query: fts_match + bm25() ordering + typo search.
+    let r = client.query(
+        "SELECT id, title, bm25() AS score
+         FROM products
+         WHERE fts_match('oled')
+         ORDER BY bm25() DESC
+         LIMIT 5",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(r.columns[2], ("score".to_owned(), 701)); // FLOAT8 OID = 701
+    let s0: f64 = r.rows[0][2].as_deref().unwrap().parse().unwrap();
+    let s1: f64 = r.rows[1][2].as_deref().unwrap().parse().unwrap();
+    assert!(s0 >= s1 && s1 > 0.0);
+
+    // Extended Query (Parse + Describe + Bind($1='ultrabok') + Execute + Sync) over pgwire.
+    let send_msg = |stream: &mut std::net::TcpStream, tag: u8, body: &[u8]| {
+        let len = i32::try_from(body.len() + 4).unwrap();
+        stream.write_all(&[tag]).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+    };
+    let sql = b"SELECT id, bm25() AS score FROM products WHERE MATCH (title, body) AGAINST ($1) ORDER BY bm25() DESC LIMIT 3";
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"fts_q\0");
+    parse.extend_from_slice(sql);
+    parse.push(0);
+    parse.extend_from_slice(&0_i16.to_be_bytes());
+    send_msg(&mut client.stream, b'P', &parse);
+
+    let mut describe = Vec::new();
+    describe.push(b'S');
+    describe.extend_from_slice(b"fts_q\0");
+    send_msg(&mut client.stream, b'D', &describe);
+
+    let param = b"ultrabok";
+    let mut bind = Vec::new();
+    bind.push(0); // unnamed portal
+    bind.extend_from_slice(b"fts_q\0");
+    bind.extend_from_slice(&0_i16.to_be_bytes()); // param format count (text)
+    bind.extend_from_slice(&1_i16.to_be_bytes()); // 1 param
+    bind.extend_from_slice(&(param.len() as i32).to_be_bytes());
+    bind.extend_from_slice(param);
+    bind.extend_from_slice(&0_i16.to_be_bytes()); // result format count (text)
+    send_msg(&mut client.stream, b'B', &bind);
+
+    let mut exec = Vec::new();
+    exec.push(0); // unnamed portal
+    exec.extend_from_slice(&0_i32.to_be_bytes()); // no row cap
+    send_msg(&mut client.stream, b'E', &exec);
+    send_msg(&mut client.stream, b'S', &[]);
+    client.stream.flush().unwrap();
+
+    let ext = client.read_until_ready();
+    assert!(ext.errors.is_empty(), "{:?}", ext.errors);
+    assert_eq!(ext.rows.len(), 1);
+    assert_eq!(ext.rows[0][0].as_deref(), Some("1"));
+    assert_eq!(ext.columns[1], ("score".to_owned(), 701));
+
+    client.terminate();
     handle.shutdown().unwrap();
 }
 
