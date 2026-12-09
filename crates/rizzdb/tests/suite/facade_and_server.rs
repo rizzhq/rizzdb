@@ -657,6 +657,7 @@ fn prepared_sql_pk_range_fast_path_bounds_mvcc_and_fallbacks() {
     db.close().unwrap();
 }
 
+#[cfg(feature = "events")]
 #[test]
 fn phase49_event_and_cohort_analytics_persistence() {
     use rizzdb::Durability;
@@ -779,6 +780,7 @@ fn phase49_event_and_cohort_analytics_persistence() {
     db.close().unwrap();
 }
 
+#[cfg(feature = "events")]
 #[test]
 fn phase51_bytes_type_and_event_store_lru_lazy_loading() {
     use rizzdb::events::{CohortQuery, EventExpr};

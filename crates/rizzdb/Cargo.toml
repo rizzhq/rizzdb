@@ -11,15 +11,16 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["tls"]
+default = ["tls", "events"]
 tls = ["dep:rustls", "dep:rustls-pki-types"]
+events = ["dep:rizzdb-events"]
 
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
 rizzdb-query.workspace = true
 rizzdb-txn.workspace = true
-rizzdb-events.workspace = true
+rizzdb-events = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 

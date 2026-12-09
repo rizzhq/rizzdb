@@ -20,8 +20,6 @@ mod checkpoint_capture;
 mod chunked;
 pub mod clock;
 mod close;
-#[cfg(feature = "testing")]
-mod columnar;
 mod config;
 mod conflict;
 mod ddl;

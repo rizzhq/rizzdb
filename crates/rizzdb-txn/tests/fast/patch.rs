@@ -14,7 +14,7 @@ use rizzdb_core::{
     ColumnDef, ColumnId, ConflictTarget, DataType, Error, Row, RowId, TableDefInput, TableId, Value,
 };
 use rizzdb_log::{SimVfs, Vfs};
-use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks};
+use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage};
 
 const STORAGES: [RowStorage; 3] = [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column];
 
@@ -339,27 +339,6 @@ fn patches_conflict_with_deletes() {
         assert_eq!(stale.commit(), conflict(ids[2]), "{storage:?}");
         assert_eq!(get(&e, t, ids[2]), None);
     }
-}
-
-#[test]
-fn insert_only_tables_refuse_patches() {
-    let cfg = EngineConfig {
-        test: TestHooks {
-            columnar_tables: vec!["items".to_owned()],
-            ..TestHooks::default()
-        },
-        ..config(RowStorage::Reference)
-    };
-    let e = Engine::create(Arc::new(SimVfs::new(5)), cfg).unwrap();
-    let (t, _) = e.create_table(items()).unwrap();
-    let mut tx = e.begin();
-    let id = tx.insert(t, row(0, 0, None, 0)).unwrap();
-    tx.commit().unwrap();
-    let mut tx = e.begin();
-    assert!(matches!(
-        tx.update_columns(t, id, &[(A, int(1))]),
-        Err(Error::Unsupported { .. })
-    ));
 }
 
 /// The WAL bytes of a one-slot patch against the `Put` of the same row (exit 5's mechanism; the

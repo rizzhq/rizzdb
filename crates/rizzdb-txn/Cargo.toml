@@ -20,9 +20,9 @@ rizzdb-lsm.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
-# Phase 29a (criterion 4): test hooks, probes, oracles and test authorities (`mod testing`,
-# `TestHooks`, `AppendOnlyColumnar`, ...) are compiled only with this feature. This crate's
-# tests get it through the dev-dependency on itself, other crates' tests through theirs.
+# Test hooks, probes, and oracles (`mod testing`, `TestHooks`, ...) are compiled only with this
+# feature. This crate's tests get it through the dev-dependency on itself, other crates' tests
+# through theirs.
 [features]
 testing = ["rizzdb-index/testing", "rizzdb-log/testing", "rizzdb-lsm/testing"]
 

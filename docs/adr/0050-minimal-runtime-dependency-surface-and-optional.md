@@ -3,7 +3,7 @@ id: ADR-0050
 title: "Minimal runtime dependency surface and optional TLS feature"
 status: accepted
 created: 2026-12-08
-issues: [ISS-bkrf]
+issues: [ISS-bkrf, ISS-92d3]
 ---
 
 # ADR-0050 — Minimal runtime dependency surface and optional TLS feature
@@ -75,3 +75,13 @@ Several runtime dependencies crossed crate boundaries unnecessarily:
   (`rand`, `rand_core`, `r-efi` duplicates eliminated; `getrandom` reduced from 3 versions to 2).
 - `rizzdb-otel` and `rizzdb-bench` (measurement build) no longer link `rustls`/`ring` or
   `proptest`/`rizzdb-model`.
+
+## Amendments
+
+### 2026-12-09, ISS-92d3
+
+Put `rizzdb-events` behind a default-on `events` Cargo feature on `rizzdb` (`default = ["tls",
+"events"]`, gating `rizzdb::events`, `Database::events`, and `Database::events_lazy`). SQL-only
+embedded consumers using `rizzdb` with `default-features = false` now skip compiling
+`rizzdb-events` alongside `rustls`/`ring`.
+

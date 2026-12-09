@@ -12,19 +12,6 @@ use crate::{EngineInner, RepId, RowStorage, anatomy, index};
 use rizzdb_base::sync::{Arc, Ordering, write};
 
 impl EngineInner {
-    /// Whether `TestHooks::columnar_tables` names table `name` (the columnar test authority's
-    /// branches; `false` without the `testing` feature).
-    #[inline]
-    fn columnar_test_table(&self, name: &str) -> bool {
-        #[cfg(feature = "testing")]
-        return self.config.test.columnar_tables.iter().any(|t| t == name);
-        #[cfg(not(feature = "testing"))]
-        {
-            let _ = name;
-            false
-        }
-    }
-
     /// Publishes a DDL commit in its drained section: the next snapshot is the section's with
     /// `change` applied (catalog vectors cloned, every `Arc<Table>` shared); the section's
     /// copy and the cell take it; `before_publish` runs (`schema_changed`, representation
@@ -106,8 +93,6 @@ impl EngineInner {
             // Chosen at creation from explicit DDL override or engine configuration.
             let storage = if let Some(explicit) = storage_override {
                 explicit
-            } else if self.columnar_test_table(&input.name) {
-                rizzdb_core::TableStorage::Reference
             } else if self.config.row_storage == RowStorage::Column
                 || self.config.column_primary_tables.contains(&input.name)
             {
@@ -197,8 +182,7 @@ impl EngineInner {
     /// # Errors
     ///
     /// `InvalidSchema` (name empty or taken among live columns, a default of another type or
-    /// `Null` for a NOT NULL column), `UnknownTable`, `Unsupported` for a table of
-    /// `columnar_tables`, `Poisoned`, `CommitOutcomeUnknown`.
+    /// `Null` for a NOT NULL column), `UnknownTable`, `Poisoned`, `CommitOutcomeUnknown`.
     pub fn add_column(
         &self,
         table: TableId,
@@ -269,16 +253,6 @@ impl EngineInner {
             let store = section.catalog.clone();
             let latest = store.catalog.latest_catalog_version();
             let current = store.catalog.table_def(latest, table)?;
-            if matches!(&change, rizzdb_core::SchemaChange::AddColumn { .. })
-                && self.columnar_test_table(&current.name)
-            {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "table {:?}: ADD COLUMN on the columnar test authority",
-                        current.name
-                    ),
-                });
-            }
             if let rizzdb_core::SchemaChange::DropColumn { column } = &change {
                 // Dropped indexes no longer reference the column.
                 let indexed = store.catalog.indexes.iter().any(|e| {

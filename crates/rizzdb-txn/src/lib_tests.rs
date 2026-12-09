@@ -344,39 +344,29 @@ fn open_authority_checks_the_component() {
     };
     let duplicate = write(5, &[7, 7]);
     let valid = write(6, &[7, 8]);
-    let columnar = EngineConfig {
-        test: TestHooks {
-            columnar_tables: vec!["t".to_owned()],
-            ..TestHooks::default()
-        },
-        maintenance: crate::Maintenance::Manual,
-        ..EngineConfig::default()
+    let Err(Error::CheckpointCorrupted { reason, .. }) = open(&config, &duplicate) else {
+        panic!("a duplicate primary key must fail the open");
     };
-    for c in [&config, &columnar] {
-        let Err(Error::CheckpointCorrupted { reason, .. }) = open(c, &duplicate) else {
-            panic!("a duplicate primary key must fail the open");
-        };
-        assert!(reason.contains("duplicate"), "{reason}");
-        let a = open(c, &valid).unwrap();
-        assert_eq!(
-            rizzdb_core::SnapshotInterval {
-                lower: a.reader.lower(),
-                upper: a.sink.applied_through()
-            },
-            rizzdb_core::SnapshotInterval {
-                lower: ts(3),
-                upper: ts(3)
-            }
-        );
-        assert_eq!(a.durable.component(), Some(valid.clone()));
-        assert_eq!(
-            crate::table::read_all(&*a.reader, ts(3), locks::WORK_BOUND)
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(a.sink.allocate_sequence(), 10);
-    }
+    assert!(reason.contains("duplicate"), "{reason}");
+    let a = open(&config, &valid).unwrap();
+    assert_eq!(
+        rizzdb_core::SnapshotInterval {
+            lower: a.reader.lower(),
+            upper: a.sink.applied_through()
+        },
+        rizzdb_core::SnapshotInterval {
+            lower: ts(3),
+            upper: ts(3)
+        }
+    );
+    assert_eq!(a.durable.component(), Some(valid.clone()));
+    assert_eq!(
+        crate::table::read_all(&*a.reader, ts(3), locks::WORK_BOUND)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(a.sink.allocate_sequence(), 10);
 }
 
 /// The install assertion (release builds too) rejects a full-state entry without a file and

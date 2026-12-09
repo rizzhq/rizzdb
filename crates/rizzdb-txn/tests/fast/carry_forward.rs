@@ -38,7 +38,7 @@ fn row(k: i64, v: i64) -> Row {
     Row::new(vec![Value::Int64(k), Value::Int64(v)])
 }
 
-fn config(columnar: &[&str]) -> EngineConfig {
+fn config() -> EngineConfig {
     EngineConfig {
         durable: DurableConfig {
             segment_size: 1_024,
@@ -49,7 +49,6 @@ fn config(columnar: &[&str]) -> EngineConfig {
         row_storage: rizzdb_txn::RowStorage::Reference,
         test: TestHooks {
             work_batch: 3,
-            columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
             ..TestHooks::default()
         },
         maintenance: rizzdb_txn::Maintenance::Manual,
@@ -97,7 +96,7 @@ fn written_at(vfs: &SimVfs, m: &ManifestV2, def: &TableDef, created_at: Timestam
 #[test]
 fn an_idle_table_is_carried_forward() {
     let vfs = SimVfs::new(1);
-    let e = Engine::create(shared(&vfs), config(&[])).unwrap();
+    let e = Engine::create(shared(&vfs), config()).unwrap();
     let mut validator = ShadowValidator::attach(&e).unwrap();
     let (busy, _) = e.create_table(table("busy")).unwrap();
     let (idle, idle_created) = e.create_table(table("idle")).unwrap();
@@ -166,7 +165,7 @@ fn an_idle_table_is_carried_forward() {
     let state = validator.state().clone();
     drop(validator);
     drop(e);
-    let e = Engine::open(shared(&vfs.crash(2)), config(&[])).unwrap();
+    let e = Engine::open(shared(&vfs.crash(2)), config()).unwrap();
     assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &state);
     assert_eq!(file_id(&e.current_manifest(), idle), idle_file);
 }
@@ -176,7 +175,7 @@ fn an_idle_table_is_carried_forward() {
 #[test]
 fn a_new_table_is_written_at_the_next_checkpoint() {
     let vfs = SimVfs::new(2);
-    let e = Engine::create(shared(&vfs), config(&[])).unwrap();
+    let e = Engine::create(shared(&vfs), config()).unwrap();
     let (a, _) = e.create_table(table("a")).unwrap();
     insert(&e, a, 0, 4);
     e.checkpoint().unwrap();
@@ -201,7 +200,7 @@ fn a_new_table_is_written_at_the_next_checkpoint() {
 #[test]
 fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
     let vfs = SimVfs::new(3);
-    let e = Engine::create(shared(&vfs), config(&[])).unwrap();
+    let e = Engine::create(shared(&vfs), config()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 0, 3);
     e.create_index("i", t, ColumnId::new(1)).unwrap();
@@ -245,37 +244,13 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
     assert_eq!(state.tables[&t].rows, rows);
 }
 
-/// The columnar test authority is a full-state component too (carried when idle) and its
-/// file reloads.
-#[test]
-fn the_columnar_test_authority_writes_full_state_files() {
-    let vfs = SimVfs::new(4);
-    let e = Engine::create(shared(&vfs), config(&["c"])).unwrap();
-    let (c, _) = e.create_table(table("c")).unwrap();
-    let (r, _) = e.create_table(table("r")).unwrap();
-    insert(&e, c, 0, 8);
-    e.checkpoint().unwrap();
-    let m0 = e.current_manifest();
-    insert(&e, r, 0, 1);
-    e.checkpoint().unwrap();
-    assert_eq!(
-        file_id(&e.current_manifest(), c),
-        file_id(&m0, c),
-        "carried"
-    );
-    let expected = e.latest_versions(c).unwrap();
-    drop(e);
-    let e = Engine::open(shared(&vfs.crash(1)), config(&["c"])).unwrap();
-    assert_eq!(e.latest_versions(c).unwrap(), expected);
-}
-
 /// A checkpoint that fails while writing a table file returns the error, keeps the previous
 /// manifest and leaves the engine usable; the next checkpoint succeeds, and the failed
 /// attempt's files are deleted by its cleanup (retired).
 #[test]
 fn a_failed_checkpoint_keeps_the_previous_manifest() {
     let vfs = SimVfs::new(5);
-    let e = Engine::create(shared(&vfs), config(&[])).unwrap();
+    let e = Engine::create(shared(&vfs), config()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 0, 10);
     e.checkpoint().unwrap();
@@ -329,7 +304,7 @@ fn a_failed_checkpoint_keeps_the_previous_manifest() {
 #[test]
 fn a_commit_into_a_carried_table_during_its_checkpoint_survives() {
     let vfs = SimVfs::new(6);
-    let e = Engine::create(shared(&vfs), config(&[])).unwrap();
+    let e = Engine::create(shared(&vfs), config()).unwrap();
     let (busy, _) = e.create_table(table("busy")).unwrap();
     let (idle, _) = e.create_table(table("idle")).unwrap();
     insert(&e, busy, 0, 5);
@@ -365,7 +340,7 @@ fn a_commit_into_a_carried_table_during_its_checkpoint_survives() {
     drop(e);
 
     let crashed = vfs.crash(1);
-    let e = Engine::open(shared(&crashed), config(&[])).unwrap();
+    let e = Engine::open(shared(&crashed), config()).unwrap();
     assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
     assert_eq!(
         e.recovery_report().replayed,
@@ -374,7 +349,7 @@ fn a_commit_into_a_carried_table_during_its_checkpoint_survives() {
     );
     e.checkpoint().unwrap();
     drop(e);
-    let e = Engine::open(shared(&crashed.crash(2)), config(&[])).unwrap();
+    let e = Engine::open(shared(&crashed.crash(2)), config()).unwrap();
     assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
     assert_eq!(manifest_state(&shared(&crashed)).unwrap().1, expected);
 }
@@ -502,7 +477,7 @@ fn unreferenced(vfs: &SimVfs, m: &ManifestV2) -> Vec<String> {
 /// An engine with one table of 10 rows checkpointed, plus 10 more rows committed (dirty).
 fn faulted_engine(sim: &SimVfs) -> (FaultVfs, Engine, TableId) {
     let vfs = FaultVfs::new(sim);
-    let e = Engine::create(Arc::new(vfs.clone()), config(&[])).unwrap();
+    let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 0, 10);
     e.checkpoint().unwrap();
@@ -536,7 +511,7 @@ fn a_failed_manifest_sync_is_removed_and_retried() {
     assert!(unreferenced(&sim, &m1).is_empty(), "retired files deleted");
     let expected = ShadowValidator::attach(&e).unwrap().state().clone();
     drop(e);
-    let e = Engine::open(shared(&sim.crash(3)), config(&[])).unwrap();
+    let e = Engine::open(shared(&sim.crash(3)), config()).unwrap();
     assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
 }
 
@@ -560,7 +535,7 @@ fn a_stranded_manifest_opens_consistently_and_its_files_become_orphans() {
     assert!(sim.list().unwrap().contains(&stranded), "removal failed");
     let expected = ShadowValidator::attach(&e).unwrap().state().clone();
     for seed in 0..8 {
-        let r = Engine::open(shared(&sim.crash(seed)), config(&[])).unwrap();
+        let r = Engine::open(shared(&sim.crash(seed)), config()).unwrap();
         assert_eq!(
             ShadowValidator::attach(&r).unwrap().state(),
             &expected,
@@ -574,12 +549,12 @@ fn a_stranded_manifest_opens_consistently_and_its_files_become_orphans() {
     let expected = ShadowValidator::attach(&e).unwrap().state().clone();
     drop(e);
     let crashed = sim.crash(9);
-    let r = Engine::open(shared(&crashed), config(&[])).unwrap();
+    let r = Engine::open(shared(&crashed), config()).unwrap();
     assert_eq!(ShadowValidator::attach(&r).unwrap().state(), &expected);
     // The next recovery that writes a manifest deletes the orphans (P0 rule).
     insert(&r, t, 30, 1);
     drop(r);
-    let r = Engine::open(shared(&crashed), config(&[])).unwrap();
+    let r = Engine::open(shared(&crashed), config()).unwrap();
     assert!(r.recovery_report().checkpointed);
     let m = r.current_manifest();
     assert!(unreferenced(&crashed, &m).is_empty(), "orphans deleted");
@@ -626,7 +601,7 @@ fn a_crash_before_the_install_leaves_orphans_for_the_reopen() {
         !orphans.is_empty(),
         "the uninstalled files survived the crash"
     );
-    let r = Engine::open(shared(&crashed), config(&[])).unwrap();
+    let r = Engine::open(shared(&crashed), config()).unwrap();
     assert_eq!(ShadowValidator::attach(&r).unwrap().state(), &expected);
     let report = r.recovery_report().clone();
     assert!(report.checkpointed);
@@ -665,7 +640,7 @@ fn a_failed_sync_during_recovery_leaves_a_reopenable_directory() {
     };
     let (sim, _, _) = fixture();
     let vfs = FaultVfs::new(&sim);
-    drop(Engine::open(Arc::new(vfs.clone()), config(&[])).unwrap());
+    drop(Engine::open(Arc::new(vfs.clone()), config()).unwrap());
     let calls = vfs.faults().sync_dir_calls;
     assert!(calls >= 3, "{calls} sync_dir calls");
     let mut failed = 0;
@@ -677,7 +652,7 @@ fn a_failed_sync_during_recovery_leaves_a_reopenable_directory() {
         } else {
             sim.fail_syncs_matching("MANIFEST-");
         }
-        let result = Engine::open(Arc::new(vfs.clone()), config(&[]));
+        let result = Engine::open(Arc::new(vfs.clone()), config());
         sim.clear_faults();
         vfs.faults().fail_sync_dir_call = None;
         if let Ok(e) = result {
@@ -688,7 +663,7 @@ fn a_failed_sync_during_recovery_leaves_a_reopenable_directory() {
         failed += 1;
         let (m, _) = manifest_state(&shared(&sim)).unwrap();
         assert!(m.n <= m0 + 2, "fault {k}: manifest {}", m.n);
-        let e = Engine::open(shared(&sim), config(&[])).unwrap();
+        let e = Engine::open(shared(&sim), config()).unwrap();
         assert_eq!(
             ShadowValidator::attach(&e).unwrap().state(),
             &expected,
@@ -696,7 +671,7 @@ fn a_failed_sync_during_recovery_leaves_a_reopenable_directory() {
         );
         insert(&e, TableId::ZERO, 100, 1);
         drop(e);
-        let e = Engine::open(shared(&sim), config(&[])).unwrap();
+        let e = Engine::open(shared(&sim), config()).unwrap();
         assert!(e.recovery_report().checkpointed);
         let m = e.current_manifest();
         assert!(

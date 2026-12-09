@@ -160,7 +160,7 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
     Arc::new(vfs.clone())
 }
 
-fn config(policy: InvalidRecordPolicy, columnar: &[&str]) -> EngineConfig {
+fn config(policy: InvalidRecordPolicy) -> EngineConfig {
     EngineConfig {
         durable: DurableConfig {
             segment_size: 512,
@@ -169,7 +169,6 @@ fn config(policy: InvalidRecordPolicy, columnar: &[&str]) -> EngineConfig {
         },
         test: TestHooks {
             work_batch: 2,
-            columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
             ..TestHooks::default()
         },
         maintenance: rizzdb_txn::Maintenance::Manual,
@@ -178,16 +177,13 @@ fn config(policy: InvalidRecordPolicy, columnar: &[&str]) -> EngineConfig {
 }
 
 fn open(vfs: &SimVfs) -> Result<Engine, Error> {
-    Engine::open(shared(vfs), config(InvalidRecordPolicy::Fail, &[]))
+    Engine::open(shared(vfs), config(InvalidRecordPolicy::Fail))
 }
 
 /// [`open`] with `RowStorage::Reference` (tests counting manifests and versions of the
 /// reference authority).
 fn open_reference(vfs: &SimVfs) -> Result<Engine, Error> {
-    Engine::open(
-        shared(vfs),
-        reference(config(InvalidRecordPolicy::Fail, &[])),
-    )
+    Engine::open(shared(vfs), reference(config(InvalidRecordPolicy::Fail)))
 }
 
 fn reference(config: EngineConfig) -> EngineConfig {
@@ -198,7 +194,7 @@ fn reference(config: EngineConfig) -> EngineConfig {
 }
 
 fn open_stop(vfs: &SimVfs) -> Result<Engine, Error> {
-    Engine::open(shared(vfs), config(InvalidRecordPolicy::StopBefore, &[]))
+    Engine::open(shared(vfs), config(InvalidRecordPolicy::StopBefore))
 }
 
 /// The engine's state as a `DurableState` (catalog, counters and every table's latest rows),
@@ -468,11 +464,7 @@ fn engine_recovery_crash_at_every_operation() {
 /// checkpoint after it extends the lease (one manifest) before writing any file.
 fn lease_fixture() -> SimVfs {
     let vfs = SimVfs::new(11);
-    let e = Engine::create(
-        shared(&vfs),
-        reference(config(InvalidRecordPolicy::Fail, &[])),
-    )
-    .unwrap();
+    let e = Engine::create(shared(&vfs), reference(config(InvalidRecordPolicy::Fail))).unwrap();
     let input = |name: &str| TableDefInput {
         name: name.to_owned(),
         columns: def(0).columns,
@@ -672,7 +664,7 @@ fn lsm_replay_checks_patch_bases_under_both_policies() {
             } else {
                 rizzdb_txn::RowStorage::Column
             },
-            ..config(policy, &[])
+            ..config(policy)
         };
         let with = |m: RowMutation| {
             let mut records = base.clone();
@@ -740,91 +732,13 @@ fn engine_replay_uses_the_records_context() {
     assert_eq!(state(&open(&vfs).unwrap()), model(&records, 19));
 }
 
-/// The storage kind rules at replay: a table of the columnar test authority (insert-only)
-/// opens from its component and replays inserts; an update of it in the WAL violates a
-/// row-level rule (`Fail`: `WalCorrupted`; the reference authority accepts the same record).
-#[test]
-fn insert_only_tables_reject_replayed_updates() {
-    let columnar = |policy| config(policy, &["t0"]);
-    let builder = FixtureBuilder::new(history())
-        .system_at(12)
-        .table_at(t(0), 6);
-    // Record 8 updates t0 row 0 and record 10 deletes a t0 row; both are above t0's point 6.
-    let vfs = fixture(&builder, 1);
-    let reason = match Engine::open(shared(&vfs), columnar(InvalidRecordPolicy::Fail)) {
-        Err(Error::WalCorrupted { reason, .. }) => reason,
-        other => panic!(
-            "expected WalCorrupted, got {:?}",
-            other.map(|e| e.visible_ts())
-        ),
-    };
-    assert!(
-        reason.contains("commit record at commit_ts 8")
-            && reason.contains("update or delete of a row of an insert-only table"),
-        "{reason}"
-    );
-    // Inserts only: the columnar table opens from its component and replays.
-    let mut records = history();
-    records.truncate(6); // t0, t1 and inserts only
-    let vfs = fixture(
-        &FixtureBuilder::new(records.clone())
-            .system_at(4)
-            .table_at(t(0), 2),
-        1,
-    );
-    let e = Engine::open(shared(&vfs), columnar(InvalidRecordPolicy::Fail)).unwrap();
-    assert_eq!(state(&e), model(&records, 6));
-}
-
-/// Code review of item 5b (finding 3): `StopBefore` stopping at an insert-only violation (the
-/// engine's storage-kind rule, which `MirroredDurable` and the model do not have): record 8
-/// updates a row of the columnar test authority's table, so recovery stops before it with the
-/// exact loss.
-#[test]
-fn stop_before_at_an_insert_only_violation() {
-    let records = history();
-    let vfs = fixture(
-        &FixtureBuilder::new(records.clone())
-            .system_at(6)
-            .table_at(t(0), 6)
-            .records_per_segment(3),
-        2,
-    );
-    let e = Engine::open(
-        shared(&vfs),
-        config(InvalidRecordPolicy::StopBefore, &["t0"]),
-    )
-    .unwrap();
-    assert_eq!(state(&e), model(&records, 7));
-    assert_eq!(
-        e.recovery_report().truncated,
-        Some(Truncation {
-            first_lost: Timestamp::new(8),
-            last_lost: Timestamp::new(18),
-            records_lost: 11,
-            record: "commit record at commit_ts 8 (txn 108, 1 mutations)".to_owned(),
-            rule: "table 0 \"t0\", RowId(0), key Int64(0): update or delete of a row of an \
-                   insert-only table"
-                .to_owned(),
-        })
-    );
-    assert_eq!(
-        records[7].describe(),
-        e.recovery_report().truncated.clone().unwrap().record
-    );
-    drop(e);
-    let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail, &["t0"])).unwrap();
-    assert_eq!(state(&e), model(&records, 7));
-    assert_eq!(e.recovery_report().truncated, None);
-}
-
 /// Code review of item 5b (finding 1): replay keeps no superseded version past `end_replay`:
 /// after reopening an update and delete tail, every table holds one version per live row, and
 /// key index, live bytes and retained bytes equal those of a checkpoint-then-reopen of the
 /// same state (whose authorities were loaded from files).
 #[test]
 fn replay_leaves_no_superseded_versions() {
-    let cfg = || reference(config(InvalidRecordPolicy::Fail, &[]));
+    let cfg = || reference(config(InvalidRecordPolicy::Fail));
     let vfs = SimVfs::new(21);
     let e = Engine::create(shared(&vfs), cfg()).unwrap();
     let input = TableDefInput {
@@ -890,30 +804,28 @@ fn replay_raises_the_sequence_above_every_replayed_row() {
     let mut records = history();
     records.truncate(6); // t0, t1 and inserts only
     records.push(commit(7, 2, vec![put(0, 40, 40, 0)]));
-    for columnar in [&[][..], &["t0"][..]] {
-        let vfs = fixture(
-            &FixtureBuilder::new(records.clone())
-                .system_at(4)
-                .table_at(t(0), 2),
-            1,
-        );
-        let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail, columnar)).unwrap();
-        assert_eq!(state(&e), model(&records, 7), "{columnar:?}");
-        let mut tx = e.begin();
-        let id = tx
-            .insert(t(0), Row::new(vec![Value::Int64(41), Value::Int64(0)]))
-            .unwrap();
-        tx.commit().unwrap();
-        assert!(id.sequence >= 41, "{columnar:?}: {id:?}");
-        drop(e);
-        let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail, columnar)).unwrap();
-        let mut tx = e.begin();
-        let next = tx
-            .insert(t(0), Row::new(vec![Value::Int64(42), Value::Int64(0)]))
-            .unwrap();
-        tx.commit().unwrap();
-        assert!(next.sequence > id.sequence, "{columnar:?}: {next:?}");
-    }
+    let vfs = fixture(
+        &FixtureBuilder::new(records.clone())
+            .system_at(4)
+            .table_at(t(0), 2),
+        1,
+    );
+    let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
+    assert_eq!(state(&e), model(&records, 7));
+    let mut tx = e.begin();
+    let id = tx
+        .insert(t(0), Row::new(vec![Value::Int64(41), Value::Int64(0)]))
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(id.sequence >= 41, "{id:?}");
+    drop(e);
+    let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
+    let mut tx = e.begin();
+    let next = tx
+        .insert(t(0), Row::new(vec![Value::Int64(42), Value::Int64(0)]))
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(next.sequence > id.sequence, "{next:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1236,7 +1148,7 @@ fn a_leftover_segment_file_is_left_alone() {
 /// bootstrap's manifest (no checkpoint), the engine dropped.
 fn current_database(seed: u64) -> SimVfs {
     let vfs = SimVfs::new(seed);
-    let e = Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap();
+    let e = Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
     e.create_table(TableDefInput {
         name: "t".to_owned(),
         columns: def(0).columns,
@@ -1335,7 +1247,7 @@ fn invalid_edit_refuses_open_and_deletes_nothing() {
         for _ in 0..2 {
             let config = EngineConfig {
                 row_storage: storage,
-                ..config(InvalidRecordPolicy::Fail, &[])
+                ..config(InvalidRecordPolicy::Fail)
             };
             match Engine::open(shared(&vfs), config) {
                 Err(Error::CheckpointCorrupted { file, reason }) => {
@@ -1353,7 +1265,7 @@ fn invalid_edit_refuses_open_and_deletes_nothing() {
         }
     }
     assert!(matches!(
-        Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
+        Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
         Err(Error::DatabaseExists)
     ));
     assert!(snapshot(&vfs) == files, "create changed a file");
@@ -1392,7 +1304,7 @@ fn assert_refused_through_the_engine(
             let files = snapshot(vfs);
             let config = EngineConfig {
                 row_storage: storage,
-                ..config(InvalidRecordPolicy::Fail, &[])
+                ..config(InvalidRecordPolicy::Fail)
             };
             match Engine::open(shared(vfs), config) {
                 Err(e) => assert!(open_err(&e), "{case}, {storage:?}: open: {e:?}"),
@@ -1412,7 +1324,7 @@ fn assert_refused_through_the_engine(
         }
     }
     let files = snapshot(vfs);
-    match Engine::create(shared(vfs), config(InvalidRecordPolicy::Fail, &[])) {
+    match Engine::create(shared(vfs), config(InvalidRecordPolicy::Fail)) {
         Err(e) => assert!(create_err(&e), "{case}: create: {e:?}"),
         Ok(_) => panic!("{case}: create succeeded"),
     }
@@ -1525,7 +1437,7 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file_through_the_engine() {
         }
         assert!(
             matches!(
-                Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
+                Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
                 Err(Error::DatabaseExists)
             ),
             "{case}"
@@ -1561,7 +1473,7 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file_through_the_engine() {
             "{case}, alone, no data"
         );
         assert!(snapshot(&vfs) == files, "{case}: open changed a file");
-        drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap());
+        drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
         let manifests: Vec<String> = vfs
             .list()
             .unwrap()
@@ -1659,7 +1571,7 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
 /// `SimVfs` does not prefer preallocation, so the segment is not preallocated).
 fn empty_database(seed: u64) -> SimVfs {
     let vfs = SimVfs::new(seed);
-    drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap());
+    drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
     vfs
 }
 
@@ -1758,7 +1670,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
     });
     drop(open(&vfs).unwrap());
     assert!(matches!(
-        Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
+        Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
         Err(Error::DatabaseExists)
     ));
 }
@@ -1797,7 +1709,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
                 });
                 let config = EngineConfig {
                     row_storage: storage,
-                    ..config(InvalidRecordPolicy::Fail, &[])
+                    ..config(InvalidRecordPolicy::Fail)
                 };
                 let e = Engine::open(shared(&vfs), config)
                     .unwrap_or_else(|e| panic!("{case}, {storage:?}: open: {e:?}"));
@@ -1868,7 +1780,7 @@ fn a_manifestless_header_followed_by_zeros_is_no_database_through_the_engine() {
         data.resize(4096, 0);
     });
     assert!(matches!(open(&vfs), Err(Error::NotADatabase)));
-    drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap());
+    drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
 }
 
 /// `create` in a directory with a file no interrupted
@@ -1886,7 +1798,7 @@ fn create_refuses_a_foreign_file_and_deletes_nothing() {
     put_file(&vfs, "notes.txt", b"the user's notes");
     assert!(matches!(open(&vfs), Err(Error::NotADatabase)));
     let files = snapshot(&vfs);
-    match Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])) {
+    match Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)) {
         Err(Error::DirectoryNotEmpty { name }) => assert_eq!(name, "notes.txt"),
         Err(e) => panic!("expected DirectoryNotEmpty, got {e:?}"),
         Ok(_) => panic!("create succeeded"),
@@ -1906,7 +1818,10 @@ fn create_refuses_a_foreign_file_and_deletes_nothing() {
 fn reopen_equals_the_model_across_checkpoints_and_crashes() {
     for seed in 0..4u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let cfg = || config(InvalidRecordPolicy::Fail, &["c"]);
+        let cfg = || EngineConfig {
+            column_primary_tables: vec!["c".to_owned()],
+            ..config(InvalidRecordPolicy::Fail)
+        };
         let mut vfs = SimVfs::new(seed);
         let e = Engine::create(shared(&vfs), cfg()).unwrap();
         let input = |name: &str| TableDefInput {
@@ -2232,7 +2147,7 @@ fn two_components_on_one_table_skip_what_their_files_hold() {
     ] {
         let what = format!("inject {inject:?}");
         let vfs = fixture(&builder, 1);
-        let mut cfg = config(InvalidRecordPolicy::Fail, &[]);
+        let mut cfg = config(InvalidRecordPolicy::Fail);
         cfg.test.inject_rep_panic = inject.map(|(rep, ts)| (rep, Timestamp::new(ts)));
         let e = Engine::open(shared(&vfs), cfg).unwrap();
         assert_eq!(state(&e), model(&records, 10), "{what}");

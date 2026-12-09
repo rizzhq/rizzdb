@@ -308,9 +308,8 @@ impl EngineInner {
 
     /// Constructs the authority of a table (the only place that names an authority type),
     /// by the storage kind its definition records: an LSM authority for
-    /// [`TableStorage::Lsm`](rizzdb_core::TableStorage), else the columnar test authority if
-    /// `config.test.columnar_tables` names the table (only with the `testing` feature), else
-    /// the reference authority. `component` is
+    /// [`TableStorage::Lsm`](rizzdb_core::TableStorage) or [`TableStorage::Column`](rizzdb_core::TableStorage),
+    /// else the reference authority. `component` is
     /// a full-state authority's installed manifest entry (`None` for a table without one; an
     /// LSM table is created without one).
     ///
@@ -351,19 +350,6 @@ impl EngineInner {
                 Table::new(id, a, Some(storage)),
             )));
         }
-        #[cfg(feature = "testing")]
-        if config.test.columnar_tables.contains(&def.name) {
-            let table = Table::new(
-                id,
-                std::sync::Arc::new(
-                    crate::columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
-                        .with_batch(config.test_work_batch())
-                        .with_component(component),
-                ),
-                None,
-            );
-            return Ok(std::sync::Arc::new(with_read_faults(config, &name, table)));
-        }
         let table = Table::new(
             id,
             std::sync::Arc::new(
@@ -380,8 +366,7 @@ impl EngineInner {
     }
 
     /// Recovery: the authority of a table whose component is `component`. A full-state entry
-    /// (`CreateTable` records with `kind_version` 1: the reference authority, or the columnar
-    /// test authority for a table `config.test.columnar_tables` names) streams its rows from
+    /// (`CreateTable` records with `kind_version` 1: the reference authority) streams its rows from
     /// its `.tbl` file ([`TableFileReader`]: file and row checks, `body_crc` before the
     /// authority is returned); coverage `[replay_from, replay_from]`, `next_sequence` from the
     /// entry, `component()` the entry. An LSM entry opens every run it names.
@@ -442,18 +427,6 @@ impl EngineInner {
         let load = |load_row: &dyn Fn(rizzdb_core::RowId, Timestamp, rizzdb_core::Row) -> bool| {
             load_component_rows(&entry, def, created_at, vfs, names, load_row)
         };
-        #[cfg(feature = "testing")]
-        if config.test.columnar_tables.contains(&def.name) {
-            let a = crate::columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
-                .with_batch(config.test_work_batch())
-                .with_component(Some(component.clone()))
-                .opened_at(at);
-            load(&|id, ts, row| a.load_row(id, ts, row))?;
-            let table = Table::new(def.id, std::sync::Arc::new(a), None);
-            return Ok(std::sync::Arc::new(with_read_faults(
-                config, &def.name, table,
-            )));
-        }
         let a = with_apply_checks(
             config,
             RefAuthority::new(d, created_at, entry.next_sequence, l)

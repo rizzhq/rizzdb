@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use rizzdb_core::{
-    Batch, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, KeyRange, Result, Row, RowId,
-    TableDef, TableId, TableStorage, Value, ValueRange,
+    Batch, ColumnDef, ColumnId, Error, IndexDef, IndexId, KeyRange, Result, Row, RowId, TableDef,
+    TableId, TableStorage, Value, ValueRange,
 };
 
 use crate::CmpOp;
@@ -1692,10 +1692,4 @@ fn materialize_expr<R: Reader>(
             }
         }
     })
-}
-
-/// Ensures `Value::Null` columns in an empty `ResultSet` still have a valid `DataType`.
-#[allow(dead_code)]
-fn _default_type() -> DataType {
-    DataType::Int64
 }

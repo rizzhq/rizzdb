@@ -327,27 +327,6 @@ fn main() {
     lsm_settings();
     let seed = arg("--seed", 1);
     match std::env::args().nth(1).as_deref() {
-        Some("v3") => {
-            println!("{VALIDATION}");
-            experiments::v3(rows(), seed);
-        }
-        Some("v2") => {
-            println!("{VALIDATION}");
-            let window = seconds("--seconds", 30);
-            #[allow(clippy::cast_precision_loss)]
-            let rate = arg("--rate", 10_000) as f64;
-            let (engine, executor, _vfs) = experiments::background_engine(rows(), seed);
-            let r = experiments::v2(&engine, rows(), rate, window, seed);
-            if !r.sustained() {
-                for lower in [5_000.0, 2_000.0, 1_000.0, 500.0] {
-                    if experiments::v2(&engine, rows(), lower, window, seed).sustained() {
-                        break;
-                    }
-                }
-            }
-            drop(engine);
-            assert!(executor.panics().is_empty(), "{:?}", executor.panics());
-        }
         Some("latency") => {
             println!("{VALIDATION}");
             #[allow(clippy::cast_precision_loss)]
@@ -416,10 +395,6 @@ fn main() {
             );
             println!("commit-disk: {report:#?}");
         }
-        Some("new-values") => {
-            let n = i64::try_from(arg("--commits", 1_000_000)).expect("commits");
-            experiments::new_values(n);
-        }
         Some("lsm-reads") => {
             let ops = usize::try_from(arg("--ops", 20_000)).expect("ops");
             // `--unsettled` reads after a tenth of the rows was updated, with no settle or
@@ -450,25 +425,6 @@ fn main() {
                 eprintln!("facet-sel: {e}");
                 std::process::exit(2);
             }
-        }
-        Some("drop-column") => {
-            // `--runs N` runs (seeds `seed..seed + N`). Its result check reads runs through the
-            // test support (`verify`).
-            needs_verify("drop-column");
-            #[cfg(feature = "verify")]
-            for run in 0..arg("--runs", 1) {
-                experiments::drop_column(rows(), seed + run);
-            }
-        }
-        Some("column-scan") => {
-            // `--runs N` runs (seeds `seed..seed + N`).
-            for run in 0..arg("--runs", 1) {
-                experiments::column_scan(rows(), seed + run);
-            }
-        }
-        Some("help-tail") => {
-            let n = usize::try_from(arg("--commits", 3_000_000)).expect("commits");
-            experiments::help_tail(n, seed);
         }
         Some("facet-plan") => {
             // `facet_plan` over seven positions against one (local only).
@@ -508,28 +464,6 @@ fn main() {
                 println!("{costs:#?}");
                 print!("{}", costs.q3.table());
             }
-        }
-        Some("manifest-install") => {
-            // Local release benchmark: one flush install's time with about 10 and about
-            // `--runs R` runs in other tables.
-            let r = rizzdb_bench::manifest_install::manifest_install(
-                usize::try_from(arg("--runs", 2_000)).expect("runs"),
-                usize::try_from(arg("--installs", 200)).expect("installs"),
-                seed,
-            );
-            println!(
-                "manifest-install: median with {} other runs {:?}, with {} {:?}: ratio {:.2} ({})",
-                r.small.other_runs,
-                r.small.flush[0],
-                r.large.other_runs,
-                r.large.flush[0],
-                r.median_ratio,
-                if r.median_ratio <= 2.0 {
-                    "ok, ≤ 2"
-                } else {
-                    "ABOVE 2"
-                }
-            );
         }
         Some("backup") => {
             // `--backups N` backups in a row of a loaded LSM database on `StdVfs` under

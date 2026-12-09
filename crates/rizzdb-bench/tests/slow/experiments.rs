@@ -3,43 +3,6 @@
 use std::time::Duration;
 
 use rizzdb_bench::experiments;
-use rizzdb_query::AccessPath;
-
-#[test]
-fn measurement_runs_complete_at_small_scale() {
-    // ADR-0035: V1 (the projection's delta fraction) is deleted with projections.
-    let v3 = experiments::v3(3_000, 1);
-    assert_eq!(v3.len(), 4);
-    for p in &v3 {
-        // Both forced lookups take the zero-copy path (pushdown exactness).
-        for (path, t) in [
-            (AccessPath::Index, p.index_trace),
-            (AccessPath::TableColumns, p.column_trace),
-        ] {
-            assert_eq!(t.path, path, "{p:?}");
-            assert!(!t.fallback, "{p:?}");
-            // Three columns a batch (a stream's first batches are small, so there are two).
-            assert_eq!(
-                (t.moved_columns, t.gathered_columns),
-                (3 * u32::try_from(t.batches).expect("few batches"), 0),
-                "{} on {path:?}: {t:?}",
-                p.category
-            );
-        }
-        assert!(p.index_result_rows > 0, "{p:?}");
-        assert_eq!(p.index_result_rows, p.column_result_rows, "{p:?}");
-    }
-    assert!(v3[0].to_rows.is_none(), "5 % category: no to_rows");
-    assert!(
-        v3[1..].iter().all(|p| p.to_rows.is_some()),
-        "≤ 1 %: to_rows"
-    );
-    let (engine, executor, _vfs) = experiments::background_engine(3_000, 1);
-    let r = experiments::v2(&engine, 3_000, 2_000.0, Duration::from_secs(1), 1);
-    assert!(r.achieved_rows_per_s > 0.0);
-    drop(engine);
-    assert!(executor.panics().is_empty());
-}
 
 /// The real-disk commit measurement runs end to end (1 s windows; its figures are not checked:
 /// a temporary directory may not honor `fsync`).
@@ -273,8 +236,6 @@ fn item_8_harnesses_complete_at_small_scale() {
             "{r:?}"
         );
     }
-    let tail = experiments::help_tail(20_000, 1);
-    assert_eq!(tail.all.1, 20_000);
     let dir = std::env::temp_dir().join(format!("rizzdb-ltm-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let report = rizzdb_bench::ltm::larger_than_memory(
@@ -423,31 +384,6 @@ fn loaded_recovery_runs_complete_at_small_scale() {
         rizzdb_txn::RowStorage::Lsm,
     );
     assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
-}
-
-/// The `column-scan` experiment at small scale: both sides settle to no memtable and no level-0
-/// run, answer alike, and the column side reads column blocks; the filtered query skips values by
-/// zone maps (ids are loaded in order, so blocks past `id < 100 000` are excluded).
-#[test]
-fn column_scan_completes_at_small_scale() {
-    let r = rizzdb_bench::experiments::column_scan(150_000, 1);
-    assert!(r.column.column_counters[0][0] > 0, "{r:?}");
-    assert!(r.column.column_counters[2][2] > 0, "values skipped: {r:?}");
-    assert_eq!(r.row.column_counters, [[0; 3]; 3], "{r:?}");
-    assert!(r.bytes_ratio.0 > 0.0 && r.bytes_ratio.0 < 1.0, "{r:?}");
-}
-
-/// The `drop-column` experiment at small scale: the dropped column's data leaves the runs of both
-/// storages, and the row tree shrinks within target (≤ 0.95× for both storages; with `JsonShredded`
-/// subcolumn compression the 50 %-null `payload` JSON column accounts for ~8.3 % of the compressed
-/// column run rather than >25 % uncompressed).
-#[test]
-fn drop_column_completes_at_small_scale() {
-    for side in rizzdb_bench::experiments::drop_column(30_000, 1) {
-        assert!(side.puts.0 > 0 && side.puts.1 > 0, "{side:?}");
-        assert_eq!(side.puts.2, 0, "{side:?}");
-        assert!(side.ratio <= 0.95, "{side:?}");
-    }
 }
 
 /// `facet-sel` runs at a small scale: every table, sweep and point with both forced paths (whose
@@ -613,17 +549,4 @@ fn lsm_reads_unsettled_updates_completes() {
     let by_key = &reports[0].reads["point by key"];
     assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON);
     assert!(reports[0].shape.0[0] > 0, "{:?}", reports[0].shape);
-}
-
-/// The `manifest-install` command measures both cases.
-#[test]
-fn manifest_install_completes() {
-    let r = rizzdb_bench::manifest_install::manifest_install(100, 20, 1);
-    assert!(
-        r.small.other_runs >= 10 && r.large.other_runs >= 100,
-        "{r:?}"
-    );
-    assert_eq!(r.large.installs, 20);
-    assert!(r.large.manifest_bytes_per_install > 0.0, "{r:?}");
-    assert!(r.median_ratio > 0.0);
 }

@@ -1,6 +1,5 @@
 //! Consolidated `diff` integration test binary.
 mod column_tables;
-mod columnar;
 #[path = "../common/mod.rs"]
 mod common;
 mod conflicts;

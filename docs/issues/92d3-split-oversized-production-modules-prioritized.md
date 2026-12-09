@@ -1,11 +1,12 @@
 ---
 id: ISS-92d3
 title: "Split oversized production modules prioritized by the architecture review"
-status: planned
+status: in-progress
 priority: P2
 milestone: MS-0018
 depends: [ISS-jqcp]
 created: 2026-12-08
+adrs: [ADR-0050]
 ---
 
 # ISS-92d3 — Split oversized production modules prioritized by the architecture review
