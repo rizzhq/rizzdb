@@ -27,9 +27,9 @@ synchronized systems.
 - **Per-table authoritative storage:** chosen at table creation (`row` or `column` LSM;
   [ADR-0014](docs/adr/0014-lsm-row-store.md), [ADR-0015](docs/adr/0015-column-primary-tables.md),
   [ADR-0034](docs/adr/0034-column-run-format-v2-and-no-merge-scan.md)). Column-primary runs select
-  per-chunk typed encodings (`FOR`, `RLE`, `DICT`, `FSST`, `DICT_FSST`, `JsonShredded`) via an
-  Analyze-then-Encode pass, with LZ4 entries compression and direct-run `bulk_load` + `Executor`-
-  parallel encoding ([ADR-0051](docs/adr/0051-direct-run-bulk-load-and-executor-based-parallel.md)).
+  per-chunk typed encodings (`FOR`, `RLE`, `Delta2`, `FloatXor`, `DICT`, `FSST`, `DICT_FSST`,
+  `JsonShredded`) via an Analyze-then-Encode pass, with LZ4/delta entries compression and
+  direct-run `bulk_load` + `Executor`-parallel encoding ([ADR-0051](docs/adr/0051-direct-run-bulk-load-and-executor-based-parallel.md)).
   A table is its own authority and is not stored twice.
 - **Semi-structured JSON:** validated canonical `JSON` columns with automatic dynamic subcolumn
   shredding (`JsonShredded`), per-subcolumn zone maps, SQL path operators (`->`, `->>`, `col.key`,
@@ -101,7 +101,7 @@ LIMIT 20;
 | `rizzdb` | Public embedding facade (`Database`, `Connection`, `PreparedStatement`, `QueryMemoryPool`, `profile`, `bulk_load`) and standalone PostgreSQL v3.0 wire server (`rizzdb-server`; optional default-on `tls` and `events` features, [ADR-0050](docs/adr/0050-minimal-runtime-dependency-surface-and-optional.md)) |
 | `rizzdb-core` | Core identifiers, schemas, types, values, canonical JSON, encoded keys, columnar batches, errors, and per-query profiling (`profile` behind `EXPLAIN ANALYZE`) |
 | `rizzdb-log` | Durability: `Vfs` / `SimVfs`, logical WAL, manifests, checkpointer, and crash recovery |
-| `rizzdb-lsm` | Row-primary and column-primary LSM trees, row groups, typed chunk compression (`FOR`/`RLE`/`DICT`/`FSST`/`DICT_FSST`/`JsonShredded`), LZ4 entries, Bloom filters, sharded block cache, flushes, compaction, and columnar scans |
+| `rizzdb-lsm` | Row-primary and column-primary LSM trees, row groups, typed chunk compression (`FOR`/`RLE`/`Delta2`/`FloatXor`/`DICT`/`FSST`/`DICT_FSST`/`JsonShredded`), LZ4/delta entries, Bloom filters, sharded block cache, flushes, compaction, and columnar scans |
 | `rizzdb-base` | Concurrency primitives (`loom` switch, lock ranks, clocks, `RootCell`, commit stream) |
 | `rizzdb-index` | Ordered-index encoding, persistent roaring bitmap/facet and JSON-path bitmap indexes, and inverted full-text index |
 | `rizzdb-txn` | MVCC engine (`Engine`, `Session`, `Txn`), group-commit pipeline, direct-run `bulk_load`, `Executor` worker pool, background maintenance, DDL, index lifecycle, FTS/JSON-bitmap stores, checkpoints, and online backup |

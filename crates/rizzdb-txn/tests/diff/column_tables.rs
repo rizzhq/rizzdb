@@ -103,8 +103,8 @@ fn row_storage_column_writes_column_runs_and_reopens() {
         "a column-format (format 2) row run: {formats:?}"
     );
     assert!(
-        formats.contains(&3),
-        "the key tree's compressed entries runs (format 3): {formats:?}"
+        formats.contains(&4),
+        "the key tree's delta-compressed entries runs (format 4): {formats:?}"
     );
     let before = rows(&e, t);
     drop(e);

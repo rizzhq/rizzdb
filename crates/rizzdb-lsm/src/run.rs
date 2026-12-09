@@ -72,8 +72,8 @@ pub struct RunHandle {
     cache: Option<Arc<BlockCache>>,
     /// The data block format; for column runs, paired with the group directory.
     format: BlockFormat,
-    /// Whether entries-format data blocks use format 3 (key-prefix + varint + optional LZ4).
-    compressed_entries: bool,
+    /// Entries-format block encoding (`0` raw, `3` prefix+LZ4, `4` delta key/index+LZ4).
+    entries_format: u8,
     groups: Vec<GroupMeta>,
     dir_bytes: usize,
     /// Where the clusters of several groups lie (`None`: every group is one range).

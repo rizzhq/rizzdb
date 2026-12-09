@@ -111,6 +111,112 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return result;
                 }
+                (Data::Delta2 { offsets, bytes }, ColumnVec::Int64(v)) => {
+                    let before = v.len();
+                    v.reserve(r.len());
+                    let t = self.spec.data_type;
+                    let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is I64");
+                    let mut result = Ok(());
+                    let (mut bmin, mut bmax) = (u64::MAX, 0u64);
+                    let mut any = false;
+                    let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];
+                    if r.start < r.end {
+                        let first_blk = r.start / super::ts_codecs::DELTA2_BLOCK;
+                        let last_blk = (r.end - 1) / super::ts_codecs::DELTA2_BLOCK;
+                        'blks: for blk in first_blk..=last_blk {
+                            let blk_start = blk * super::ts_codecs::DELTA2_BLOCK;
+                            let blk_len = super::ts_codecs::DELTA2_BLOCK.min(self.q - blk_start);
+                            let slice = match super::ts_codecs::block_slice(
+                                b, offsets, bytes, blk, "Delta2",
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    result = Err(e);
+                                    break;
+                                }
+                            };
+                            if let Err(e) =
+                                super::ts_codecs::decode_delta2_block(slice, blk_len, &mut blk_buf)
+                            {
+                                result = Err(e);
+                                break;
+                            }
+                            let sub_lo = r.start.saturating_sub(blk_start);
+                            let sub_hi = (r.end - blk_start).min(blk_len);
+                            for &x in &blk_buf[sub_lo..sub_hi] {
+                                if x < t_lo || x > t_hi {
+                                    result = Err(format!("G12: {x} is not a value of {t:?}"));
+                                    break 'blks;
+                                }
+                                let bx = super::for_pack::bias(x);
+                                bmin = bmin.min(bx);
+                                bmax = bmax.max(bx);
+                                any = true;
+                                v.push(x);
+                            }
+                        }
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        if any {
+                            f.fold_raw(bmin);
+                            f.fold_raw(bmax);
+                        }
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
+                (Data::FloatXor { offsets, bytes }, ColumnVec::Float64(v)) => {
+                    let before = v.len();
+                    v.reserve(r.len());
+                    let mut extremes: Option<(F64, F64)> = None;
+                    let mut result = Ok(());
+                    let mut blk_buf = [F64::new(0.0); super::ts_codecs::FLOAT_XOR_BLOCK];
+                    if r.start < r.end {
+                        let first_blk = r.start / super::ts_codecs::FLOAT_XOR_BLOCK;
+                        let last_blk = (r.end - 1) / super::ts_codecs::FLOAT_XOR_BLOCK;
+                        for blk in first_blk..=last_blk {
+                            let blk_start = blk * super::ts_codecs::FLOAT_XOR_BLOCK;
+                            let blk_len = super::ts_codecs::FLOAT_XOR_BLOCK.min(self.q - blk_start);
+                            let slice = match super::ts_codecs::block_slice(
+                                b, offsets, bytes, blk, "FloatXor",
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    result = Err(e);
+                                    break;
+                                }
+                            };
+                            if let Err(e) = super::ts_codecs::decode_float_xor_block(
+                                slice,
+                                blk_len,
+                                &mut blk_buf,
+                            ) {
+                                result = Err(e);
+                                break;
+                            }
+                            let sub_lo = r.start.saturating_sub(blk_start);
+                            let sub_hi = (r.end - blk_start).min(blk_len);
+                            for &x in &blk_buf[sub_lo..sub_hi] {
+                                extremes = Some(
+                                    extremes.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))),
+                                );
+                                v.push(x);
+                            }
+                        }
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        if let Some((lo, hi)) = extremes {
+                            f.fmin = Some(f.fmin.map_or(lo, |m| m.min(lo)));
+                            f.fmax = Some(f.fmax.map_or(hi, |m| m.max(hi)));
+                        }
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
                 (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
                     let before = v.len();
                     v.reserve(r.len());

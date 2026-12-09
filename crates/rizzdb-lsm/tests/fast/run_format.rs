@@ -568,7 +568,7 @@ fn layout_and_retire_hook() {
     let (_, data, run) = fixture();
     assert_eq!(&data[..8], b"RZRUN\0\0\x01");
     assert_eq!(u64_at(&data, 8), 5);
-    assert_eq!(&data[16..24], &[2, 3, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&data[16..24], &[2, 4, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&data[24..32], &[0; 8], "index id 0 and padding");
     let n = data.len();
     assert_eq!(&data[n - 8..n - 4], b"RZRF");
@@ -697,7 +697,7 @@ fn index_tree_runs() {
         .read_all()
         .unwrap();
     assert_eq!(data[16], 3, "tree tag 3");
-    assert_eq!(data[17], 3, "format 3 compressed entries");
+    assert_eq!(data[17], 4, "format 4 delta-compressed index entries");
     assert_eq!(&data[24..32], &[3, 0, 0, 0, 0, 0, 0, 0]);
     let h = RunHandle::open(&vfs, &run, tree, TABLE).unwrap();
     for prefix in [&b"aa"[..], b"ab", b"b"] {
@@ -910,6 +910,9 @@ fn format_3_decoders_are_total_on_corrupt_blocks() {
         let _ = Block::decode_v3_owned(buf.clone(), Tree::Rows);
         let _ = Block::decode_v3_eager(buf.clone(), Tree::Keys);
         let _ = Block::decode_v3_owned(buf.clone(), Tree::Index(rizzdb_core::IndexId::new(1)));
+        let _ = Block::decode_v4_owned(buf.clone(), Tree::Keys);
+        let _ = Block::decode_v4_owned(buf.clone(), Tree::Index(rizzdb_core::IndexId::new(1)));
+        let _ = Block::decode_v4_owned(buf.clone(), Tree::Rows);
         let _ = scratch.decode_into_v3(&buf);
     }
 }

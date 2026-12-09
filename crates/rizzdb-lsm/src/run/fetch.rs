@@ -1138,7 +1138,7 @@ impl RunHandle {
     ) -> Result<()> {
         debug_assert!(self.tree == Tree::Rows && !self.grouped());
         let corrupt = |reason: String| self.corrupt_block(i, reason);
-        if self.compressed_entries {
+        if self.entries_format == super::ENTRIES_COMPRESSED_FORMAT {
             out.decode_into_v3(bytes).map_err(corrupt)?;
         } else {
             out.decode_into(bytes).map_err(corrupt)?;
@@ -1202,16 +1202,24 @@ impl RunHandle {
                 Block::decode_group(bytes.into(), specs, meta).map_err(corrupt)?
             }
             _ => {
-                let mut block = if self.compressed_entries {
-                    if eager {
-                        Block::decode_v3_eager(bytes, self.tree).map_err(corrupt)?
-                    } else {
-                        Block::decode_v3_owned(bytes, self.tree).map_err(corrupt)?
+                let mut block = match self.entries_format {
+                    super::ENTRIES_DELTA_FORMAT => {
+                        Block::decode_v4_owned(bytes, self.tree).map_err(corrupt)?
                     }
-                } else if eager {
-                    Block::decode_eager(bytes, self.tree).map_err(corrupt)?
-                } else {
-                    Block::decode_owned(bytes, self.tree).map_err(corrupt)?
+                    super::ENTRIES_COMPRESSED_FORMAT => {
+                        if eager {
+                            Block::decode_v3_eager(bytes, self.tree).map_err(corrupt)?
+                        } else {
+                            Block::decode_v3_owned(bytes, self.tree).map_err(corrupt)?
+                        }
+                    }
+                    _ => {
+                        if eager {
+                            Block::decode_eager(bytes, self.tree).map_err(corrupt)?
+                        } else {
+                            Block::decode_owned(bytes, self.tree).map_err(corrupt)?
+                        }
+                    }
                 };
                 if let Some(cache) = &self.cache {
                     if eager && self.tree == Tree::Rows {

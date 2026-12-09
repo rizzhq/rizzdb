@@ -16,6 +16,9 @@ pub const FOOTER_LEN: usize = 64;
 pub const FOOTER_MAGIC: [u8; 4] = *b"RZRF";
 /// Format byte of a key-prefix + LZ4 compressed entries run (ADR-0014 amendment).
 pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
+/// Format byte of a delta-encoded (tuple-prefix + zigzag owner/ts delta + LZ4) key/index run
+/// (ADR-0014 amendment).
+pub const ENTRIES_DELTA_FORMAT: u8 = 4;
 /// Entries between full-key restart points inside a compressed entries block.
 pub const RESTART_INTERVAL: usize = 16;
 /// High bit of the Format-3 block count word marking an LZ4-compressed payload.
@@ -451,4 +454,14 @@ pub(super) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+#[inline]
+pub(super) const fn zigzag_encode_i64(x: i64) -> u64 {
+    ((x << 1) ^ (x >> 63)) as u64
+}
+
+#[inline]
+pub(super) const fn zigzag_decode_u64(u: u64) -> i64 {
+    ((u >> 1) as i64) ^ -((u & 1) as i64)
 }

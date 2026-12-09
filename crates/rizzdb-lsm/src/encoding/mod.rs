@@ -69,6 +69,10 @@ pub enum Encoding {
     DictFsst = 8,
     /// Dynamically shredded JSON subcolumns (ADR-0049) plus optional lossless residual.
     JsonShredded = 9,
+    /// Blocked 128-value second-difference (delta-of-delta) encoding for `I64` / `Timestamp` columns.
+    Delta2 = 10,
+    /// Blocked 128-value Gorilla/Chimp XOR bitstream encoding for `F64` columns.
+    FloatXor = 11,
 }
 
 impl Encoding {
@@ -83,6 +87,8 @@ impl Encoding {
             7 => Encoding::Fsst,
             8 => Encoding::DictFsst,
             9 => Encoding::JsonShredded,
+            10 => Encoding::Delta2,
+            11 => Encoding::FloatXor,
             _ => return None,
         })
     }
@@ -101,8 +107,8 @@ impl Encoding {
     pub fn admits(self, t: PhysicalType) -> bool {
         matches!(
             (self, t),
-            (Encoding::For, PhysicalType::I64)
-                | (Encoding::Float, PhysicalType::F64)
+            (Encoding::For | Encoding::Delta2, PhysicalType::I64)
+                | (Encoding::Float | Encoding::FloatXor, PhysicalType::F64)
                 | (Encoding::Bool, PhysicalType::Bool)
                 | (Encoding::Rle, PhysicalType::I64 | PhysicalType::Bool)
                 | (Encoding::JsonShredded, PhysicalType::Json)
@@ -137,6 +143,7 @@ mod for_pack;
 mod fused;
 mod json_shred;
 mod select;
+mod ts_codecs;
 
 #[cfg(test)]
 pub use analyze::candidate_lengths;
@@ -144,10 +151,13 @@ pub use analyze::encode_slot;
 pub use for_pack::{PackedU64, put_for_u64};
 pub use fused::FusedCheck;
 
-use for_pack::{ForHdr, bit, body_of, unbias, unpack_block};
+use for_pack::{ForHdr, bias, bit, body_of, unbias, unpack_block};
 use fused::{
     FOR_BLOCK, check_bitmap_padding, check_text_bytes, for_each_offset, i64_ok, i64_value,
     plain_ends, rle_run_of, slice_at, slice_lt, text_value,
+};
+use ts_codecs::{
+    DELTA2_BLOCK, FLOAT_XOR_BLOCK, block_slice, decode_delta2_block, decode_float_xor_block,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -219,6 +229,14 @@ enum Data {
     JsonShredded {
         subcols: Arc<[ShreddedSubcol]>,
         residual: Option<Arc<ValueChunk>>,
+    },
+    Delta2 {
+        offsets: ForHdr,
+        bytes: Range<usize>,
+    },
+    FloatXor {
+        offsets: ForHdr,
+        bytes: Range<usize>,
     },
 }
 
@@ -583,6 +601,28 @@ impl ValueChunk {
                     subcols: subcols.into(),
                     residual,
                 }
+            }
+            Encoding::Delta2 => {
+                if q < 3 {
+                    return Err(format!("G7: Delta2 requires q >= 3, got {q}"));
+                }
+                let n_blocks = q.div_ceil(DELTA2_BLOCK);
+                let offsets = ForHdr::parse(body, &mut at, n_blocks + 1, "Delta2 offsets")?;
+                let len = plain_ends(body, &offsets, "Delta2 offsets")?;
+                let bytes = at..at + len;
+                at += len;
+                Data::Delta2 { offsets, bytes }
+            }
+            Encoding::FloatXor => {
+                if q < 2 {
+                    return Err(format!("G7: FloatXor requires q >= 2, got {q}"));
+                }
+                let n_blocks = q.div_ceil(FLOAT_XOR_BLOCK);
+                let offsets = ForHdr::parse(body, &mut at, n_blocks + 1, "FloatXor offsets")?;
+                let len = plain_ends(body, &offsets, "FloatXor offsets")?;
+                let bytes = at..at + len;
+                at += len;
+                Data::FloatXor { offsets, bytes }
             }
         };
         if at > body.len() {
@@ -1056,6 +1096,50 @@ impl ValueChunk {
                     }
                 }
             }
+            Data::Delta2 { offsets, bytes } => {
+                self.check_plain_offsets_canonical(offsets, bytes)?;
+                let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is I64");
+                let n_blocks = self.q.div_ceil(DELTA2_BLOCK);
+                let mut blk_buf = [0i64; DELTA2_BLOCK];
+                let (mut bmin, mut bmax) = (u64::MAX, 0u64);
+                for blk in 0..n_blocks {
+                    let blk_start = blk * DELTA2_BLOCK;
+                    let blk_len = DELTA2_BLOCK.min(self.q - blk_start);
+                    let slice = block_slice(b, offsets, bytes, blk, "Delta2")?;
+                    decode_delta2_block(slice, blk_len, &mut blk_buf)?;
+                    for &x in &blk_buf[..blk_len] {
+                        if x < t_lo || x > t_hi {
+                            return Err(format!("G12: {x} is not a value of {t:?}"));
+                        }
+                        let bx = bias(x);
+                        bmin = bmin.min(bx);
+                        bmax = bmax.max(bx);
+                    }
+                }
+                fused.fold_raw(bmin);
+                fused.fold_raw(bmax);
+                fused.finish(self, fold_zone)?;
+            }
+            Data::FloatXor { offsets, bytes } => {
+                self.check_plain_offsets_canonical(offsets, bytes)?;
+                let n_blocks = self.q.div_ceil(FLOAT_XOR_BLOCK);
+                let mut blk_buf = [F64::new(0.0); FLOAT_XOR_BLOCK];
+                let mut extremes: Option<(F64, F64)> = None;
+                for blk in 0..n_blocks {
+                    let blk_start = blk * FLOAT_XOR_BLOCK;
+                    let blk_len = FLOAT_XOR_BLOCK.min(self.q - blk_start);
+                    let slice = block_slice(b, offsets, bytes, blk, "FloatXor")?;
+                    decode_float_xor_block(slice, blk_len, &mut blk_buf)?;
+                    for &x in &blk_buf[..blk_len] {
+                        extremes = Some(extremes.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                    }
+                }
+                if let Some((lo, hi)) = extremes {
+                    fused.fmin = Some(lo);
+                    fused.fmax = Some(hi);
+                }
+                fused.finish(self, fold_zone)?;
+            }
         }
         // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
         if check_zone && zoned != zone.is_some() {
@@ -1375,6 +1459,28 @@ impl ValueChunk {
             Data::JsonShredded { subcols, residual } => {
                 Self::reconstruct_shredded_at(subcols, residual.as_deref(), j).map(Value::Json)
             }
+            Data::Delta2 { offsets, bytes } => {
+                let blk = j / DELTA2_BLOCK;
+                let blk_start = blk * DELTA2_BLOCK;
+                let blk_len = DELTA2_BLOCK.min(self.q - blk_start);
+                let slice = block_slice(b, offsets, bytes, blk, "Delta2")?;
+                let mut blk_buf = [0i64; DELTA2_BLOCK];
+                decode_delta2_block(slice, blk_len, &mut blk_buf)?;
+                let x = blk_buf[j - blk_start];
+                if !i64_ok(t, x) {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                Ok(Value::from_physical(t, Physical::I64(x)))
+            }
+            Data::FloatXor { offsets, bytes } => {
+                let blk = j / FLOAT_XOR_BLOCK;
+                let blk_start = blk * FLOAT_XOR_BLOCK;
+                let blk_len = FLOAT_XOR_BLOCK.min(self.q - blk_start);
+                let slice = block_slice(b, offsets, bytes, blk, "FloatXor")?;
+                let mut blk_buf = [F64::new(0.0); FLOAT_XOR_BLOCK];
+                decode_float_xor_block(slice, blk_len, &mut blk_buf)?;
+                Ok(Value::Float64(blk_buf[j - blk_start]))
+            }
         }
     }
 
@@ -1534,6 +1640,36 @@ impl ValueChunk {
                 let json = Self::reconstruct_shredded_at(subcols, residual.as_deref(), j)?;
                 validity.push(data.push_value(&Value::Json(json)));
                 return Ok(());
+            }
+            (Data::Delta2 { offsets, bytes }, ColumnVec::Int64(v)) => {
+                let blk = j / DELTA2_BLOCK;
+                let blk_start = blk * DELTA2_BLOCK;
+                let blk_len = DELTA2_BLOCK.min(self.q - blk_start);
+                let slice = block_slice(b, offsets, bytes, blk, "Delta2")?;
+                let mut blk_buf = [0i64; DELTA2_BLOCK];
+                decode_delta2_block(slice, blk_len, &mut blk_buf)?;
+                let x = blk_buf[j - blk_start];
+                if !i64_ok(t, x) {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                if let Some(f) = fused {
+                    f.fold_raw(bias(x));
+                }
+                v.push(x);
+            }
+            (Data::FloatXor { offsets, bytes }, ColumnVec::Float64(v)) => {
+                let blk = j / FLOAT_XOR_BLOCK;
+                let blk_start = blk * FLOAT_XOR_BLOCK;
+                let blk_len = FLOAT_XOR_BLOCK.min(self.q - blk_start);
+                let slice = block_slice(b, offsets, bytes, blk, "FloatXor")?;
+                let mut blk_buf = [F64::new(0.0); FLOAT_XOR_BLOCK];
+                decode_float_xor_block(slice, blk_len, &mut blk_buf)?;
+                let x = blk_buf[j - blk_start];
+                if let Some(f) = fused {
+                    f.fmin = Some(f.fmin.map_or(x, |m| m.min(x)));
+                    f.fmax = Some(f.fmax.map_or(x, |m| m.max(x)));
+                }
+                v.push(x);
             }
             (d, c) => unreachable!("chunk data {d:?} into column {c:?}"),
         }

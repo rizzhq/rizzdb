@@ -355,11 +355,12 @@ fn fused_check_folds_contiguous_slices() {
             }
         }
     };
-    // FOR over 0..100 (width 7, 700 bits: 4 padding bits).
-    let hundred: Vec<Value> = (0..100).map(i).collect();
+    // FOR over a permutation of 0..100 (width 7, 700 bits: 4 padding bits; non-linear so FOR
+    // beats Delta2 and DICT).
+    let deltas: Vec<u64> = (0..100u64).map(|k| (k * 37) % 100).collect();
+    let hundred: Vec<Value> = deltas.iter().map(|&k| i(k as i64)).collect();
     let (e, good) = encode(ints, &hundred);
     assert_eq!(e, Encoding::For);
-    let deltas: Vec<u64> = (0..100).collect();
     let mut repacked = good[..11].to_vec();
     pack(deltas.iter().copied(), 7, &mut repacked);
     assert_eq!(repacked, good[..good.len() - 4], "the FOR layout");
@@ -572,24 +573,35 @@ proptest! {
 #[test]
 fn select_i64_bounds_and_checks() {
     let s = spec(DataType::Int64, false);
-    let vals: Vec<Value> = (-50..50).map(i).collect();
+    // Permuted -50..50 so FOR (not Delta2) wins and we exercise FOR base/delta checks below.
+    let raw_deltas: Vec<u64> = (0..100u64).map(|k| (k * 37) % 100).collect();
+    let vals: Vec<Value> = raw_deltas.iter().map(|&d| i(d as i64 - 50)).collect();
     let (e, bytes) = encode(s, &vals);
     assert_eq!(e, Encoding::For);
     let c = ValueChunk::full(bytes.clone(), s, 100).unwrap();
     let zone = zone_of(DataType::Int64, &vals);
-    let at = |x: i64| usize::try_from(x + 50).unwrap();
-    let cases: [((i64, i64), Vec<usize>); 9] = [
-        ((-10, 10), (at(-10)..=at(10)).collect()),
-        ((-50, 49), (0..100).collect()),
-        ((i64::MIN, i64::MAX), (0..100).collect()),
-        ((i64::MIN, -50), vec![0]),
-        ((49, i64::MAX), vec![99]),
-        ((7, 7), vec![at(7)]),
-        ((50, 100), vec![]),
-        ((-100, -51), vec![]),
-        ((1, 0), vec![]),
+    let expected = |lo: i64, hi: i64| -> Vec<usize> {
+        vals.iter()
+            .enumerate()
+            .filter_map(|(idx, v)| match v {
+                Value::Int64(x) if *x >= lo && *x <= hi => Some(idx),
+                _ => None,
+            })
+            .collect()
+    };
+    let cases: [(i64, i64); 9] = [
+        (-10, 10),
+        (-50, 49),
+        (i64::MIN, i64::MAX),
+        (i64::MIN, -50),
+        (49, i64::MAX),
+        (7, 7),
+        (50, 100),
+        (-100, -51),
+        (1, 0),
     ];
-    for (bounds, want) in cases {
+    for bounds in cases {
+        let want = expected(bounds.0, bounds.1);
         for step in [1, 7, 100] {
             let (kept, got, f) = select_slices(&c, step, bounds).unwrap();
             assert_eq!(kept, want, "{bounds:?} {step}");
@@ -644,12 +656,13 @@ fn select_i64_bounds_and_checks() {
         let base = u64::from_le_bytes(b[2..10].try_into().unwrap()) - 1;
         b[2..10].copy_from_slice(&le(base));
         b.truncate(11);
-        pack(1..=100u64, 7, b);
+        pack(raw_deltas.iter().map(|d| d + 1), 7, b);
     });
     let c = ValueChunk::structural(low, s, 100).unwrap();
+    let want_mid = expected(-10, 10);
     for step in [1, 7, 100] {
         let (kept, _, f) = select_slices(&c, step, (-10, 10)).unwrap();
-        assert_eq!(kept, (at(-10)..=at(10)).collect::<Vec<_>>());
+        assert_eq!(kept, want_mid);
         assert!(f.finish(&c, zone.as_ref()).unwrap_err().starts_with("G7"));
     }
 }

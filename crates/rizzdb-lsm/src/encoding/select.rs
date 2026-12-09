@@ -52,9 +52,9 @@ impl<'a> TextPred<'a> {
 }
 
 impl ValueChunk {
-    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR slot without NULLs.
+    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR or Delta2 slot without NULLs.
     pub fn selects_i64(&self) -> bool {
-        self.validity.is_none() && matches!(self.data, Data::For(_))
+        self.validity.is_none() && matches!(self.data, Data::For(_) | Data::Delta2 { .. })
     }
 
     /// Whether this chunk is a non-dictionary `Text` slot (`Plain` or `Fsst`) where evaluating
@@ -64,13 +64,11 @@ impl ValueChunk {
             && matches!(self.data, Data::Plain { .. } | Data::Fsst { .. })
     }
 
-    /// Code-domain filter: over slots `r` of a FOR slot without NULLs
+    /// Code-domain / block-wise filter: over slots `r` of a FOR or Delta2 slot without NULLs
     /// ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start` of every slot
-    /// whose value lies in `lo..=hi`, and the value to `out`, in one pass of the word-wise
-    /// unpack: no decoded column of the range. Every value is checked and folded into `fused`
-    /// exactly as by [`ValueChunk::decode_range`]. The bounds are compared in the code domain:
-    /// rebased once against the base, a delta `d` passes iff `d − dlo ≤ dhi − dlo` (unsigned),
-    /// since the bias keeps the order of `i64`.
+    /// whose value lies in `lo..=hi`, and the value to `out`, in one pass with no intermediate
+    /// decoded column. Every value is checked and folded into `fused`
+    /// exactly as by [`ValueChunk::decode_range`].
     ///
     /// # Errors
     ///
@@ -78,8 +76,8 @@ impl ValueChunk {
     ///
     /// # Panics
     ///
-    /// If the chunk is not a FOR slot without NULLs, `out` is not an `Int64` column, or `r`
-    /// is not within `0..len()`.
+    /// If the chunk is not a FOR or Delta2 slot without NULLs, `out` is not an `Int64` column, or
+    /// `r` is not within `0..len()`.
     pub fn select_i64(
         &self,
         r: Range<usize>,
@@ -95,10 +93,10 @@ impl ValueChunk {
         );
         // Mutate the column parts in place; debug builds verify the column before the return.
         let (data, validity) = out.raw_parts_mut();
-        let (Some(Data::For(h)), ColumnVec::Int64(v)) =
+        let (Some(chunk_data), ColumnVec::Int64(v)) =
             (self.selects_i64().then_some(&self.data), data)
         else {
-            panic!("select_i64 of a FOR slot without NULLs into an Int64 column")
+            panic!("select_i64 of a FOR/Delta2 slot without NULLs into an Int64 column")
         };
         let folding = match fused.as_deref_mut() {
             Some(f) => f.begin(&r),
@@ -107,33 +105,95 @@ impl ValueChunk {
         let (start, end) = (r.start, r.end);
         let before = v.len();
         let f = if folding { fused.as_deref_mut() } else { None };
-        // The bounds in the code domain: `blo ≤ base + d ≤ bhi` on the biased values.
-        let (blo, bhi) = (bias(lo), bias(hi));
-        let dlo = blo.saturating_sub(h.base);
-        let result = match bhi.checked_sub(h.base) {
-            // `dlo ≤ dhi` iff `lo ≤ hi` (the bias preserves order).
-            Some(dhi) if dlo <= dhi => {
-                let span = dhi - dlo;
-                // Without a branch per value: each value is written past the kept ones, and
-                // the count grows by whether it passed.
-                let (base, len) = (h.base, r.len());
+        let result = match chunk_data {
+            Data::For(h) => {
+                // The bounds in the code domain: `blo ≤ base + d ≤ bhi` on the biased values.
+                let (blo, bhi) = (bias(lo), bias(hi));
+                let dlo = blo.saturating_sub(h.base);
+                match bhi.checked_sub(h.base) {
+                    // `dlo ≤ dhi` iff `lo ≤ hi` (the bias preserves order).
+                    Some(dhi) if dlo <= dhi => {
+                        let span = dhi - dlo;
+                        // Without a branch per value: each value is written past the kept ones,
+                        // and the count grows by whether it passed.
+                        let (base, len) = (h.base, r.len());
+                        let (k0, v0) = (kept.len(), v.len());
+                        kept.resize(k0 + len, 0);
+                        v.resize(v0 + len, 0);
+                        let mut m = 0;
+                        let result = self.unpack_for(h, r, f, |i, deltas| {
+                            for (k, d) in deltas.iter().enumerate() {
+                                kept[k0 + m] = i + k - start;
+                                v[v0 + m] = unbias(base.wrapping_add(*d));
+                                m += usize::from(d.wrapping_sub(dlo) <= span);
+                            }
+                        });
+                        kept.truncate(k0 + m);
+                        v.truncate(v0 + m);
+                        result
+                    }
+                    // No value of the chunk passes: still checked and folded.
+                    _ => self.unpack_for(h, r, f, |_, _| {}),
+                }
+            }
+            Data::Delta2 { offsets, bytes } => {
+                let b = self.body();
+                let t = self.spec.data_type;
+                let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is I64");
                 let (k0, v0) = (kept.len(), v.len());
+                let len = r.len();
                 kept.resize(k0 + len, 0);
                 v.resize(v0 + len, 0);
-                let mut m = 0;
-                let result = self.unpack_for(h, r, f, |i, deltas| {
-                    for (k, d) in deltas.iter().enumerate() {
-                        kept[k0 + m] = i + k - start;
-                        v[v0 + m] = unbias(base.wrapping_add(*d));
-                        m += usize::from(d.wrapping_sub(dlo) <= span);
+                let mut m = 0usize;
+                let mut f = f;
+                let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];
+                let mut res = Ok(());
+                if start < end {
+                    let first_blk = start / super::ts_codecs::DELTA2_BLOCK;
+                    let last_blk = (end - 1) / super::ts_codecs::DELTA2_BLOCK;
+                    'blks: for blk in first_blk..=last_blk {
+                        let blk_start = blk * super::ts_codecs::DELTA2_BLOCK;
+                        let blk_len = super::ts_codecs::DELTA2_BLOCK.min(self.q - blk_start);
+                        let slice =
+                            match super::ts_codecs::block_slice(b, offsets, bytes, blk, "Delta2") {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            };
+                        if let Err(e) =
+                            super::ts_codecs::decode_delta2_block(slice, blk_len, &mut blk_buf)
+                        {
+                            res = Err(e);
+                            break;
+                        }
+                        let sub_lo = start.saturating_sub(blk_start);
+                        let sub_hi = (end - blk_start).min(blk_len);
+                        let (mut bmin, mut bmax) = (u64::MAX, 0u64);
+                        for (idx, &x) in blk_buf[sub_lo..sub_hi].iter().enumerate() {
+                            if x < t_lo || x > t_hi {
+                                res = Err(format!("G12: {x} is not a value of {t:?}"));
+                                break 'blks;
+                            }
+                            let bx = bias(x);
+                            bmin = bmin.min(bx);
+                            bmax = bmax.max(bx);
+                            kept[k0 + m] = (blk_start + sub_lo + idx) - start;
+                            v[v0 + m] = x;
+                            m += usize::from(x >= lo && x <= hi);
+                        }
+                        if let Some(fc) = f.as_deref_mut() {
+                            fc.fold_raw(bmin);
+                            fc.fold_raw(bmax);
+                        }
                     }
-                });
+                }
                 kept.truncate(k0 + m);
                 v.truncate(v0 + m);
-                result
+                res
             }
-            // No value of the chunk passes: still checked and folded.
-            _ => self.unpack_for(h, r, f, |_, _| {}),
+            _ => unreachable!("checked by selects_i64"),
         };
         validity.extend(std::iter::repeat_n(true, v.len() - before));
         if folding && let Some(f) = fused {

@@ -4,7 +4,7 @@ title: "Column run format 2: row groups, typed encodings and a scan that merges 
 status: accepted
 created: 2026-11-19
 note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068); deep groups close at 2 MiB (ISS-0111); a scan of columns small against the cache fills it (ISS-0104)"
-issues: [ISS-tcj1, ISS-4paf]
+issues: [ISS-tcj1, ISS-4paf, ISS-0145]
 ---
 
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
@@ -337,3 +337,12 @@ The body above is unchanged. What it says that is no longer true:
     chunks where dictionary encoding already dominates (`ISS-4paf`).
 - **Why:** Materializing every candidate codec per column chunk dominated bulk-load and flush CPU
   time without changing the winning bytes on disk.
+
+### 2026-12-09, ISS-0145
+
+- **Changed (decision 4, typed encodings):**
+  - Adds pure-Rust zero-dependency **`Encoding::Delta2` (byte 10)** for `PhysicalType::I64` (`q >= 3`; `ADR-0050`): `FOR_u64(n_blocks + 1) block_offsets | blocks`, where each block of up to 128 values stores `v0 i64 | [d0 i64 | [width u8 | packed(m - 2 zigzag(d2), width)]]`. Supports O(1) block-indexed random access, fast block-wise `decode_range`, and vectorized `select_i64` with full G7 (minimal block width, zero padding, canonical offsets), G12 (type range), and G13 (zone) validation.
+  - Adds pure-Rust zero-dependency **`Encoding::FloatXor` (byte 11)** for `PhysicalType::F64` (`q >= 2`; `ADR-0050`): `FOR_u64(n_blocks + 1) block_offsets | blocks`, where each block of up to 128 values stores `v0 u64` followed by an MSB-first Gorilla/Chimp XOR bitstream (`0` for equal, `10` + reused window, `11` + 5-bit lead + 6-bit `(sig_len - 1)` + significant bits), verifying canonical `F64` bits (G12), exact byte consumption and zero trailing padding bits (G7), and exact zone bounds (G13).
+  - Updated strict tie-breaking rank in `encode_slot` (smallest byte length always wins first): `For | Float | Bool (0) < Rle | JsonShredded (1) < Delta2 | FloatXor (2) < Dict (3) < DictFsst (4) < Fsst (5) < Plain (6)`. Both codecs use zero-allocation exact length estimators (`delta2_encoded_len`, `float_xor_encoded_len`) in the Analyze-then-Encode selector so losing codecs are never materialized.
+- **Why:** Monotonic/regularly spaced timestamps (`start_ns`, `end_ns`, `timestamp_ns`, sequential `id`) previously fell back to ~32–40 bit/value `FOR`, and smooth `Float64` metrics/measurements stored raw 64-bit IEEE words; adding pure-Rust blocked `Delta2` and `FloatXor` compresses both dramatically with zero new C dependencies.
+

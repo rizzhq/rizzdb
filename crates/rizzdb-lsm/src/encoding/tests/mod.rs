@@ -217,10 +217,11 @@ proptest! {
         let rank = |e: Encoding| match e {
             Encoding::For | Encoding::Float | Encoding::Bool => 0,
             Encoding::Rle | Encoding::JsonShredded => 1,
-            Encoding::Dict => 2,
-            Encoding::DictFsst => 3,
-            Encoding::Fsst => 4,
-            Encoding::Plain => 5,
+            Encoding::Delta2 | Encoding::FloatXor => 2,
+            Encoding::Dict => 3,
+            Encoding::DictFsst => 4,
+            Encoding::Fsst => 5,
+            Encoding::Plain => 6,
         };
         let best = lengths.iter().min_by_key(|(e, l)| (*l, rank(*e))).unwrap().0;
         let mut out = Vec::new();

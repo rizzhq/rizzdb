@@ -164,6 +164,19 @@ impl FusedCheck {
                 chunk.check_all(None, false)?;
                 return Ok(()); // JSON slots are not zoned at the outer chunk level
             }
+            Data::Delta2 { offsets, bytes } => {
+                chunk.check_plain_offsets_canonical(offsets, bytes)?;
+                let lo = unbias(self.min);
+                let hi = unbias(self.max);
+                (Some(i64_value(t, lo)?), Some(i64_value(t, hi)?))
+            }
+            Data::FloatXor { offsets, bytes } => {
+                chunk.check_plain_offsets_canonical(offsets, bytes)?;
+                (
+                    self.fmin.map(|f| Value::from_physical(t, Physical::F64(f))),
+                    self.fmax.map(|f| Value::from_physical(t, Physical::F64(f))),
+                )
+            }
         };
         if let Some(z) = zone {
             let values: Vec<&Value> = min.iter().chain(max.iter()).collect();

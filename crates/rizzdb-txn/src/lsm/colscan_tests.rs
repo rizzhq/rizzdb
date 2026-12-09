@@ -1167,24 +1167,22 @@ fn plant(h: &H, c: ChunkId, reseal: bool, edit: impl FnOnce(&mut Vec<u8>)) {
     h.f.sim.overwrite(run.name(), file);
 }
 
-/// Slot `k` (column 0, `Int64`, NOT NULL, FOR over the keys 0..3 000) with a base one below the
-/// minimum and every delta one higher: the same values and width under a valid CRC (G7 F).
+/// Slot `k` (column 0, `Int64`, NOT NULL, Delta2 over the keys 0..3 000) with a non-zero
+/// padding bit in its `FOR_u64` block-offset header: every offset and value decodes identically
+/// under a valid CRC, while full/fused canonicality checking fails with G7.
 fn plant_low_base(h: &H) {
     plant(h, ChunkId::Slot(0), true, |b| {
-        assert_eq!(b[..2], [rizzdb_lsm::encoding::Encoding::For as u8, 0]);
-        let base = u64::from_le_bytes(b[2..10].try_into().unwrap());
+        assert_eq!(b[..2], [rizzdb_lsm::encoding::Encoding::Delta2 as u8, 0]);
         let width = b[10];
-        let n = usize::try_from(CHECKED_ROWS).unwrap();
-        let deltas: Vec<u64> = (0..n)
-            .map(|j| rizzdb_lsm::colblock::unpack_one(&b[11..], width, j))
-            .collect();
-        assert!(
-            deltas.iter().max().unwrap() + 1 < 1 << width,
-            "the width holds"
+        let n_offsets = usize::try_from(CHECKED_ROWS).unwrap().div_ceil(128) + 1;
+        let used_bits = n_offsets * usize::from(width);
+        assert_ne!(
+            used_bits % 8,
+            0,
+            "offsets must have padding bits to corrupt"
         );
-        b[2..10].copy_from_slice(&(base - 1).to_le_bytes());
-        b.truncate(11);
-        rizzdb_lsm::colblock::pack(deltas.iter().map(|d| d + 1), width, b);
+        let last_off_byte = 11 + rizzdb_lsm::colblock::packed_len(n_offsets, width) - 1;
+        b[last_off_byte] |= 0x80;
     });
 }
 
@@ -1287,13 +1285,15 @@ fn scan_fuses_the_check_across_slices() {
     assert!(rule_of(&results[2]).contains("G7"), "{results:?}");
     assert_eq!(s.values_checked_fused, 0);
 
-    // G13: the last key's delta one lower (2 998, the width's top bit still set, the base still
-    // the minimum): the chunk's maximum is no longer the directory zone's.
+    // G13: decrement the last Delta2 block's v0 by 1 (2 944 → 2 943, so the chunk's maximum is
+    // 2 998 instead of 2 999 while every block stays canonical): the chunk's maximum no longer
+    // matches the directory zone.
     let h = checked_table();
     plant(&h, ChunkId::Slot(0), true, |b| {
-        let bit = 11 * 8 + 2_999 * 12;
-        assert_eq!(rizzdb_lsm::colblock::unpack_one(&b[11..], 12, 2_999), 2_999);
-        b[bit / 8] &= !(1 << (bit % 8));
+        let last_v0_at = b.len() - 17;
+        let v0 = i64::from_le_bytes(b[last_v0_at..last_v0_at + 8].try_into().unwrap());
+        assert_eq!(v0, 23 * 128);
+        b[last_v0_at..last_v0_at + 8].copy_from_slice(&(v0 - 1).to_le_bytes());
     });
     let (results, _) = chunk_results(&h, &K, &[]);
     assert!(
@@ -1359,9 +1359,8 @@ fn scan_fuses_the_check_across_slices() {
 fn scan_rejects_a_chunk_that_fails_its_crc() {
     let h = checked_table();
     plant(&h, ChunkId::Slot(0), false, |b| {
-        // Key 1 500's delta (width 12): its lowest bit.
-        let bit = 11 * 8 + 1_500 * 12;
-        b[bit / 8] ^= 1 << (bit % 8);
+        let mid = b.len() / 2;
+        b[mid] ^= 1;
     });
     let (results, s) = chunk_results(&h, &K, &[]);
     assert_eq!(results.len(), 1, "{results:?}");
@@ -1457,8 +1456,8 @@ fn a_kept_scan_rejects_a_corrupt_chunk_at_its_read() {
     let budget = LsmConfig::standard().memory_budget;
     let h = kept_table(budget);
     plant(&h, ChunkId::Slot(0), false, |b| {
-        let bit = 11 * 8 + 1_500 * 12;
-        b[bit / 8] ^= 1 << (bit % 8);
+        let mid = b.len() / 2;
+        b[mid] ^= 1;
     });
     for _ in 0..2 {
         let (results, _) = chunk_results(&h, &K, &[]);
