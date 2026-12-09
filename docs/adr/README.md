@@ -1,20 +1,20 @@
 # Architecture Decision Records
 
 One file per decision: `NNNN-<slug>.md`, referred to as `ADR-NNNN` everywhere, created with
-`scripts/records.py adr new "Title" --issue ISS-XXXX` from the [template](template.md) (checks
-`origin/main` before allocating the next sequential number; keep new ADRs concise, ~30–60 lines
-like [ADR-0045](0045-binaries-stay-on-the-system-allocator.md)). See
-[the development process](../development-process.md#adr-lifecycle) for when to write one.
+`scripts/records.py adr new "Title" --issue ISS-XXXX` (defaults to `status: accepted`; pass
+`--proposed` for a draft; checks `origin/main` before allocating the next sequential number;
+keep new ADRs concise, ~30–60 lines like [ADR-0045](0045-binaries-stay-on-the-system-allocator.md)).
+See [the development process](../development-process.md#adr-lifecycle) for when to write one.
 
-An ADR's state is its front matter: `status` (`proposed` → `accepted` → `superseded` or
+An ADR's state is its front matter: `status` (`proposed` | `accepted` → `superseded` or
 `deprecated`), `created`, `superseded-by` (the whole decision replaced),
 `superseded-in-part-by`, `amended-by` (other ADRs that change it), `issues` (the issues that
 made or amended it) and `note` (what the fields do not say, such as a phase that amended it).
 The bullets under the title are its history as written (acceptance, audit, amendments). The
 body of an accepted ADR is never rewritten: a reversed decision gets a new ADR and the old one
-is marked superseded; anything smaller, including a cut, is a dated entry in the ADR's
-`Amendments` section and its front matter, made in the same commit as the change. List them
-with `scripts/records.py adr list` (`--all` for superseded ones).
+is marked superseded; anything smaller, including a cut, is a dated entry added with
+`scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX` in the same commit as the change. List
+them with `scripts/records.py adr list` (`--all` for superseded ones).
 
 **Audit of 2026-11-26:** all 40 ADRs were checked against the code and later ADRs (P2 decision log
 row 72). Three are current as written (ADR-0021, ADR-0028, ADR-0036), two were already

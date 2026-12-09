@@ -3,6 +3,7 @@ id: ADR-0049
 title: "JSON dynamic subcolumns, SQL path expressions, and JSON path indexing"
 status: accepted
 created: 2026-12-07
+issues: [ISS-0167, ISS-0168, ISS-0169]
 ---
 
 # ADR-0049 — JSON dynamic subcolumns, SQL path expressions, and JSON path indexing

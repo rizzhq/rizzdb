@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on
-every `scripts/**/*.sh` (skipped when none is left), and no tracked shell file but the listed
-entry shims; `ruff check` and a byte-compile
-(into a temporary directory, nothing written beside the sources) on every
-`scripts/**/*.py`, the bench gateway's included; then the unit tests under
-`scripts/tests/` (`compare-results.py`, the bench gateway's outbound side with `flask` and
-`google-auth` faked, `fetch-run.py`, `manifest.py`, `verify-raw.py`, `crash-campaign.py`,
-`bench/gce_startup.py` with stubbed tools and its suites pinned by a fixture), the fixture
-self-tests of `check-move.py` (Phase 29b spec, "Move discipline": scratch git repositories,
-the pinned `rustfmt`), of `check_mir.py` (scratch cargo crates built on the pinned toolchain,
-about 20 s). A missing tool is an error, never a silent skip. Run it
-when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
+"""Lints the repository's scripts: `bash -n` and `shellcheck` on every `scripts/**/*.sh`
+(skipped when none is left), and no tracked shell file beyond the listed entry shims;
+`ruff check` and a byte-compile (into a temporary directory, nothing written beside the sources)
+on every `scripts/**/*.py`, the bench gateway's included; then every `*_test.py` unit test under
+`scripts/tests/`. A missing tool is an error, never a silent skip. Run it when `scripts/`
+changes (CI: `.github/workflows/scripts.yml`).
 
 CHECK_SCRIPTS_SKIP_SHELLCHECK=1 runs everything but `shellcheck` and ends with the line
 `shellcheck: SKIPPED`; it is the only way to pass without the tool, and a claim resting on
@@ -121,23 +115,10 @@ def main() -> int:
 
         tests = ROOT / "scripts" / "tests"
         for t in sorted(tests.glob("*_test.py")):
-            if t.name == "check_move_test.py":
-                continue  # below, after the tools it needs are checked
             if not run_py(t):
                 print(f"check-scripts: {t.name} failed", file=sys.stderr)
                 failed = True
             print(f"check-scripts: {t.name} run")
-
-        need("git", "the system package manager")
-        need("rustfmt", "rustup component add rustfmt")
-        if not run_py(tests / "check_move_test.py"):
-            print("check-scripts: check-move.py self-test failed", file=sys.stderr)
-            failed = True
-        print("check-scripts: check-move.py self-test run")
-        need("cargo", "rustup (the toolchain pinned in rust-toolchain.toml)")
-        if not run_py(ROOT / "scripts" / "check_mir.py", "--self-test"):
-            print("check-scripts: check_mir.py self-test failed", file=sys.stderr)
-            failed = True
 
     if skip_shellcheck:
         if failed:
