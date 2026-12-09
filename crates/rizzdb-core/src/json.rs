@@ -263,16 +263,23 @@ fn has_escaped_key(s: &str) -> bool {
     false
 }
 
+/// Classification of a field value encountered by [`scan_flat_canonical_object`].
+#[derive(Clone, Copy, Debug)]
+enum FlatVal<'a> {
+    Scalar(JsonScalarRef<'a>),
+    Null,
+    Unshreddable,
+}
+
 /// Parses one flat canonical JSON object (satisfying [`is_flat_canonical_object`]) in a single
-/// pass without allocating a DOM tree, invoking `f(key, scalar_opt)` for every key-value pair
-/// (`scalar_opt` is `None` for JSON `null` or non-canonical `-0.0`).
+/// pass without allocating a DOM tree, invoking `f(key, val)` for every key-value pair.
 ///
 /// Unescaped string values are borrowed zero-copy; escaped string values (e.g. `"2.5\" SATA"`)
 /// are unescaped individually. Returns `false` if a key contains an escape or the input is
 /// unexpectedly malformed, letting callers fall back to `serde_json`.
 fn scan_flat_canonical_object<'a, F>(s: &'a str, mut f: F) -> bool
 where
-    F: FnMut(&'a str, Option<JsonScalarRef<'_>>),
+    F: FnMut(&'a str, FlatVal<'_>),
 {
     let b = s.as_bytes();
     let end = b.len() - 1;
@@ -327,13 +334,16 @@ where
                 let quote_end = i;
                 i += 1;
                 if !has_escape {
-                    f(key, Some(JsonScalarRef::Text(&s[v_start..quote_end])));
+                    f(
+                        key,
+                        FlatVal::Scalar(JsonScalarRef::Text(&s[v_start..quote_end])),
+                    );
                 } else {
                     let Ok(unesc) = serde_json::from_str::<String>(&s[quote_start..=quote_end])
                     else {
                         return false;
                     };
-                    f(key, Some(JsonScalarRef::Text(&unesc)));
+                    f(key, FlatVal::Scalar(JsonScalarRef::Text(&unesc)));
                 }
             }
             b't' => {
@@ -341,21 +351,21 @@ where
                     return false;
                 }
                 i += 4;
-                f(key, Some(JsonScalarRef::Bool(true)));
+                f(key, FlatVal::Scalar(JsonScalarRef::Bool(true)));
             }
             b'f' => {
                 if i + 5 > end || &b[i..i + 5] != b"false" {
                     return false;
                 }
                 i += 5;
-                f(key, Some(JsonScalarRef::Bool(false)));
+                f(key, FlatVal::Scalar(JsonScalarRef::Bool(false)));
             }
             b'n' => {
                 if i + 4 > end || &b[i..i + 4] != b"null" {
                     return false;
                 }
                 i += 4;
-                f(key, None);
+                f(key, FlatVal::Null);
             }
             b'-' | b'0'..=b'9' => {
                 let n_start = i;
@@ -363,22 +373,26 @@ where
                     i += 1;
                 }
                 let num_str = &s[n_start..i];
-                let scalar = if !num_str
+                let has_dot_or_exp = num_str
                     .as_bytes()
                     .iter()
-                    .any(|&c| matches!(c, b'.' | b'e' | b'E'))
+                    .any(|&c| matches!(c, b'.' | b'e' | b'E'));
+                let val = if !has_dot_or_exp
+                    && num_str != "-0"
                     && let Ok(n) = num_str.parse::<i64>()
                 {
-                    Some(JsonScalarRef::Int64(n))
-                } else if let Ok(v) = num_str.parse::<f64>()
+                    FlatVal::Scalar(JsonScalarRef::Int64(n))
+                } else if has_dot_or_exp
+                    && let Ok(v) = num_str.parse::<f64>()
                     && v.is_finite()
                     && v.to_bits() != (-0.0_f64).to_bits()
+                    && serde_json::Number::from_f64(v).is_some_and(|n2| n2.to_string() == num_str)
                 {
-                    Some(JsonScalarRef::Float64(v))
+                    FlatVal::Scalar(JsonScalarRef::Float64(v))
                 } else {
-                    None
+                    FlatVal::Unshreddable
                 };
-                f(key, scalar);
+                f(key, val);
             }
             _ => return false,
         }
@@ -392,28 +406,60 @@ where
     }
 }
 
-/// Visits every scalar leaf of a JSON object as `(dot_path, JsonScalarRef)` up to `max_depth`
-/// nesting levels without allocating a DOM tree or owned per-field strings on flat canonical
-/// objects (`ADR-0049`).
+/// One indexing event emitted by [`json_for_each_indexable`] (`ADR-0049`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JsonIndexEvent<'a> {
+    /// A lossless indexable scalar at dot-path `path`.
+    Scalar(&'a str, JsonScalarRef<'a>),
+    /// An unindexed value at known dot-path `path` (nested object, array, `-0.0`,
+    /// `u64 > i64::MAX`, or non-lossless float); callers mark `path`'s per-path overflow bitmap.
+    OverflowPath(&'a str),
+    /// Unindexed content whose path cannot be represented (depth `>= max_depth`, empty/dot/NUL
+    /// key, or non-object non-null root); callers mark the document's global overflow bitmap.
+    OverflowAny,
+}
+
+/// Visits every lossless indexable scalar leaf of a JSON object as `(dot_path, JsonScalarRef)` up
+/// to `max_depth` nesting levels without allocating a DOM tree or owned per-field strings on flat
+/// canonical objects (`ADR-0049`).
 ///
 /// Object keys containing `.` or NUL are skipped so dot-paths remain unambiguous. Non-object
-/// roots, arrays, explicit JSON `null` leaves, and non-canonical `-0.0` produce no callbacks.
+/// roots, arrays, explicit JSON `null` leaves, non-canonical `-0.0`, and non-lossless numbers
+/// (such as `u64 > i64::MAX`) produce no callbacks.
 pub fn json_for_each_scalar<F>(json: &Json, max_depth: usize, mut f: F) -> Result<()>
 where
     F: FnMut(&str, JsonScalarRef<'_>),
 {
+    json_for_each_indexable(json, max_depth, |ev| {
+        if let JsonIndexEvent::Scalar(path, sv) = ev {
+            f(path, sv);
+        }
+    })
+}
+
+/// Visits every indexable scalar leaf of `json` AND reports every unindexed value via
+/// [`JsonIndexEvent`] so bitmap indexes uphold the candidate-superset invariant (`ADR-0049`).
+pub fn json_for_each_indexable<F>(json: &Json, max_depth: usize, mut f: F) -> Result<()>
+where
+    F: FnMut(JsonIndexEvent<'_>),
+{
     if max_depth == 0 {
+        if json.as_str() != "null" && json.as_str() != "{}" {
+            f(JsonIndexEvent::OverflowAny);
+        }
         return Ok(());
     }
     let s = json.as_str();
     if is_flat_canonical_object(s) && !has_escaped_key(s) {
         let ok = scan_flat_canonical_object(s, |k, val| {
-            if !k.is_empty()
-                && !k.as_bytes().contains(&b'.')
-                && !k.as_bytes().contains(&0)
-                && let Some(sv) = val
-            {
-                f(k, sv);
+            if k.is_empty() || k.as_bytes().contains(&b'.') || k.as_bytes().contains(&0) {
+                f(JsonIndexEvent::OverflowAny);
+                return;
+            }
+            match val {
+                FlatVal::Scalar(sv) => f(JsonIndexEvent::Scalar(k, sv)),
+                FlatVal::Unshreddable => f(JsonIndexEvent::OverflowPath(k)),
+                FlatVal::Null => {}
             }
         });
         if ok {
@@ -421,29 +467,37 @@ where
         }
     }
     let doc = parse_doc(json)?;
+    if !matches!(doc, serde_json::Value::Object(_) | serde_json::Value::Null) {
+        f(JsonIndexEvent::OverflowAny);
+        return Ok(());
+    }
     let mut prefix = String::new();
-    for_each_rec(&doc, max_depth, 0, &mut prefix, &mut f);
+    for_each_indexable_rec(&doc, max_depth, 0, &mut prefix, &mut f);
     Ok(())
 }
 
-fn for_each_rec<F>(
+fn for_each_indexable_rec<F>(
     val: &serde_json::Value,
     max_depth: usize,
     depth: usize,
     prefix: &mut String,
     f: &mut F,
 ) where
-    F: FnMut(&str, JsonScalarRef<'_>),
+    F: FnMut(JsonIndexEvent<'_>),
 {
     let Some(map) = val.as_object() else {
         return;
     };
     if depth >= max_depth {
+        if !map.is_empty() {
+            f(JsonIndexEvent::OverflowAny);
+        }
         return;
     }
     let saved_len = prefix.len();
     for (k, v) in map {
         if k.is_empty() || k.contains('.') || k.contains('\0') {
+            f(JsonIndexEvent::OverflowAny);
             continue;
         }
         if saved_len > 0 {
@@ -452,21 +506,45 @@ fn for_each_rec<F>(
         prefix.push_str(k);
         match v {
             serde_json::Value::Object(_) => {
-                for_each_rec(v, max_depth, depth + 1, prefix, f);
+                f(JsonIndexEvent::OverflowPath(prefix.as_str()));
+                for_each_indexable_rec(v, max_depth, depth + 1, prefix, f);
             }
-            serde_json::Value::Bool(b) => f(prefix.as_str(), JsonScalarRef::Bool(*b)),
-            serde_json::Value::String(s) => f(prefix.as_str(), JsonScalarRef::Text(s.as_str())),
+            serde_json::Value::Array(_) => f(JsonIndexEvent::OverflowPath(prefix.as_str())),
+            serde_json::Value::Bool(b) => {
+                f(JsonIndexEvent::Scalar(
+                    prefix.as_str(),
+                    JsonScalarRef::Bool(*b),
+                ));
+            }
+            serde_json::Value::String(s) => {
+                f(JsonIndexEvent::Scalar(
+                    prefix.as_str(),
+                    JsonScalarRef::Text(s.as_str()),
+                ));
+            }
             serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    f(prefix.as_str(), JsonScalarRef::Int64(i));
+                if let Some(i) = n.as_i64()
+                    && serde_json::Number::from(i).to_string() == n.to_string()
+                {
+                    f(JsonIndexEvent::Scalar(
+                        prefix.as_str(),
+                        JsonScalarRef::Int64(i),
+                    ));
                 } else if let Some(fv) = n.as_f64()
                     && fv.is_finite()
                     && fv.to_bits() != (-0.0_f64).to_bits()
+                    && serde_json::Number::from_f64(fv)
+                        .is_some_and(|n2| n2.to_string() == n.to_string())
                 {
-                    f(prefix.as_str(), JsonScalarRef::Float64(fv));
+                    f(JsonIndexEvent::Scalar(
+                        prefix.as_str(),
+                        JsonScalarRef::Float64(fv),
+                    ));
+                } else {
+                    f(JsonIndexEvent::OverflowPath(prefix.as_str()));
                 }
             }
-            serde_json::Value::Null | serde_json::Value::Array(_) => {}
+            serde_json::Value::Null => {}
         }
         prefix.truncate(saved_len);
     }
@@ -516,7 +594,11 @@ pub fn coerce_shredded_scalar(val: &Value, target: crate::DataType) -> Value {
         | (Value::Bool(_), crate::DataType::Bool) => val.clone(),
         (Value::Int64(n), crate::DataType::Float64) => Value::float(*n as f64),
         (Value::Int64(n), crate::DataType::Text) => Value::text(&n.to_string()),
-        (Value::Float64(f), crate::DataType::Text) => Value::text(&f.get().to_string()),
+        (Value::Float64(f), crate::DataType::Text) => serde_json::Number::from_f64(f.get())
+            .map_or_else(
+                || Value::text(&f.get().to_string()),
+                |n| Value::text(&n.to_string()),
+            ),
         (Value::Bool(b), crate::DataType::Text) => Value::text(if *b { "true" } else { "false" }),
         (Value::Text(s), crate::DataType::Json) => {
             Value::Json(Json::from_value(&serde_json::Value::String(s.to_string())))
@@ -758,7 +840,7 @@ fn try_shred_flat_json_batch(docs: &[&Json], max_paths: usize) -> Option<Shredde
                 clean = false;
                 return;
             }
-            let Some(sv) = val else {
+            let FlatVal::Scalar(sv) = val else {
                 clean = false;
                 return;
             };
@@ -809,7 +891,7 @@ fn try_shred_flat_json_batch(docs: &[&Json], max_paths: usize) -> Option<Shredde
         let cur_gen = u32::try_from(row_idx + 1).expect("chunk rows fit in u32");
         let ok = scan_flat_canonical_object(doc.as_str(), |k, val| {
             if let Some(&col_idx) = path_index.get(k)
-                && let Some(sv) = val
+                && let FlatVal::Scalar(sv) = val
             {
                 columns[col_idx].push(&sv.to_value());
                 seen_gen[col_idx] = cur_gen;
@@ -1460,7 +1542,7 @@ mod tests {
     fn json_for_each_scalar_matches_serde_json_across_edge_cases() {
         let docs = [
             r#"{}"#,
-            r#"{"a":1,"b":-42,"c":1.5,"d":true,"e":false,"f":"M4 Pro","g":null,"h":-0.0,"i":"2.5-inch, v2:ok"}"#,
+            r#"{"a":1,"b":-42,"c":1.5,"d":true,"e":false,"f":"M4 Pro","g":null,"h":-0.0,"i":"2.5-inch, v2:ok","big":10000000000000000001}"#,
             r#"{"a.b":1,"":2,"ok":"yes","nested":{"x":3},"arr":[1,2],"esc":"quote\"here"}"#,
             r#"[1,2,3]"#,
             r#"42"#,
@@ -1471,13 +1553,11 @@ mod tests {
             let parsed = parse_doc(&j).unwrap();
             let mut want = Vec::new();
             let mut prefix = String::new();
-            for_each_rec(
-                &parsed,
-                MAX_JSON_FLATTEN_DEPTH,
-                0,
-                &mut prefix,
-                &mut |p, sv| want.push((p.to_owned(), sv.to_value())),
-            );
+            for_each_indexable_rec(&parsed, MAX_JSON_FLATTEN_DEPTH, 0, &mut prefix, &mut |ev| {
+                if let JsonIndexEvent::Scalar(p, sv) = ev {
+                    want.push((p.to_owned(), sv.to_value()));
+                }
+            });
             assert_eq!(got, want, "mismatch on {raw}");
         }
         // Flat shredder fast path must accept escaped string values (e.g. `2.5" SATA`).

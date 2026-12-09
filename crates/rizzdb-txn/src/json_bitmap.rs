@@ -655,18 +655,26 @@ fn eval_json_scalar(val: &Value, path: &str) -> Option<Value> {
 }
 
 fn match_json_values_row(val: &Value, path: &str, values: &[Value]) -> bool {
-    let Some(sv) = eval_json_scalar(val, path) else {
+    let Value::Json(j) = val else {
         return false;
     };
+    if let Some(sv) = eval_json_scalar(val, path) {
+        return values.iter().any(|target| {
+            if sv == *target {
+                return true;
+            }
+            match target {
+                Value::Float64(_) => coerce_shredded_scalar(&sv, DataType::Float64) == *target,
+                Value::Text(_) => coerce_shredded_scalar(&sv, DataType::Text) == *target,
+                _ => false,
+            }
+        });
+    }
     values.iter().any(|target| {
-        if sv == *target {
-            return true;
-        }
-        match target {
-            Value::Float64(_) => coerce_shredded_scalar(&sv, DataType::Float64) == *target,
-            Value::Text(_) => coerce_shredded_scalar(&sv, DataType::Text) == *target,
-            _ => false,
-        }
+        let Some(dt) = DataType::of_literal(target) else {
+            return false;
+        };
+        json_extract_typed(j, path, dt).ok().as_ref() == Some(target)
     })
 }
 

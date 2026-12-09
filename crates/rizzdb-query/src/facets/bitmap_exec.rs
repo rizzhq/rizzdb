@@ -20,18 +20,23 @@ pub(super) fn match_json_row_values(val: &Value, path: &str, values: &[Value]) -
     let Value::Json(j) = val else {
         return false;
     };
-    let Ok(Some(sv)) = json_extract_scalar(j, path) else {
-        return false;
-    };
+    if let Ok(Some(sv)) = json_extract_scalar(j, path) {
+        return values.iter().any(|target| {
+            if sv == *target {
+                return true;
+            }
+            match target {
+                Value::Float64(_) => coerce_shredded_scalar(&sv, DataType::Float64) == *target,
+                Value::Text(_) => coerce_shredded_scalar(&sv, DataType::Text) == *target,
+                _ => false,
+            }
+        });
+    }
     values.iter().any(|target| {
-        if sv == *target {
-            return true;
-        }
-        match target {
-            Value::Float64(_) => coerce_shredded_scalar(&sv, DataType::Float64) == *target,
-            Value::Text(_) => coerce_shredded_scalar(&sv, DataType::Text) == *target,
-            _ => false,
-        }
+        let Some(dt) = DataType::of_literal(target) else {
+            return false;
+        };
+        json_extract_typed(j, path, dt).ok().as_ref() == Some(target)
     })
 }
 
