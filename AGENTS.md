@@ -60,6 +60,14 @@ scripts/records.py check               # issues, ADRs, suggestion box, milestone
 cargo nextest run --workspace --exclude rizzdb-bench --profile ci   # fast tier, fails tests > 15 s (.config/nextest.toml)
 ```
 
+After every push to `main`, start `scripts/watch-ci.py` in the background (Antigravity:
+`run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1800`,
+then stop calling tools so this session wakes when it finishes; Claude Code: `Monitor` or
+background Bash). It watches all push workflows for `HEAD` plus downstream `Deploy demo` without
+polling in the model loop. On exit `1`, this same session investigates the failure, fixes and
+verifies locally, pushes, and watches again (cap at 2 consecutive auto-fix attempts; if it still
+fails or needs a human decision, stop and report). Exit `3` means a newer push superseded this run.
+
 Full checks, once at issue close (`scripts/check-closeout.py`, or `gh workflow run nightly.yml`):
 
 ```bash
