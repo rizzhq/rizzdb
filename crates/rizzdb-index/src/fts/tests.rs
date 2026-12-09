@@ -456,3 +456,117 @@ fn incremental_updates_deletes_and_reinserts_match_fresh_rebuild() {
     assert!(mem.title_postings.is_empty());
     assert!(mem.delta_docs.is_empty());
 }
+
+#[test]
+fn block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
+    // Seed 50,000 docs (crossing the old 40k cap) with varied lengths and place the highest-BM25
+    // shortest title matches near doc_id = 49_990..49_999 so any 40k truncation would miss them.
+    let mut bulk = FtsBulkBuilder::new();
+    for id in 1..=50_000u32 {
+        let (title, body) = if id >= 49_990 {
+            ("Pro", "wireless")
+        } else if id % 7 == 0 {
+            (
+                "NordTech Pro Studio Edition",
+                "wireless gaming usb mechanical oled prograde chassis battery",
+            )
+        } else if id % 5 == 0 {
+            (
+                "Aether Wireless Gaming",
+                "pro processor projector protective chassis aluminum thermal battery gen4",
+            )
+        } else {
+            (
+                "Standard Device",
+                "pro wireless standard budget chassis v1 v2 v3 v4 v5 v6 v7 v8",
+            )
+        };
+        bulk.add_doc(id, title, body);
+    }
+    let bytes = bulk.encode_with_ts(77);
+    let (_, mut idx) = FtsIndex::decode_with_ts("wand50k.fts", &bytes).unwrap();
+    // Apply a live mutation & delete to exercise block_min_dl updates + delta/tombstone merge.
+    idx.insert_doc(49_995, "Pro Wireless", "");
+    idx.remove_doc(49_991);
+
+    let mut filter = RoaringBitmap::new();
+    for id in (1..=50_000u32).step_by(3) {
+        filter.insert(id);
+    }
+
+    let queries = [
+        ("pro", None, 20),
+        ("pro*", None, 20),
+        ("pro", Some(&filter), 15),
+        ("pro wireless", None, 20),
+        ("wireless gaming", None, 15),
+        ("wirel", None, 10),
+        ("proje", None, 10),
+        ("nordtch", None, 10),
+        ("pro wireless", Some(&filter), 10),
+    ];
+
+    for (q, filt, limit) in queries {
+        let got = idx.search(q, filt, limit);
+        let (top_k_hits, top_k_docs, top_k_typo) = idx.search_top_k(q, filt, limit);
+        assert_eq!(
+            top_k_hits, got.total_hits,
+            "search_top_k total_hits for {q:?}"
+        );
+        assert_eq!(top_k_docs, got.top_docs, "search_top_k top_docs for {q:?}");
+        assert_eq!(
+            top_k_typo, got.used_typo_fallback,
+            "search_top_k typo for {q:?}"
+        );
+
+        let (resolved, _) = idx.resolve_query_tokens(q, true).expect("resolved");
+        let brute = wand::score_top_k_brute_force(
+            &got.matched,
+            &resolved,
+            idx.doc_count,
+            idx.total_doc_len,
+            &idx.doc_lengths,
+            limit,
+        );
+        assert_eq!(
+            got.top_docs, brute,
+            "Block-Max WAND must be bit-identical to brute-force BM25 for {q:?}"
+        );
+    }
+
+    // Verify high-doc_id shortest title hits (> 49_990) actually dominate top-K for `"pro"`!
+    let r_pro = idx.search("pro", None, 10);
+    assert_eq!(r_pro.total_hits, 49_999);
+    assert!(
+        r_pro.top_docs[0].0 >= 49_990,
+        "expected shortest high-doc_id title hit at rank 0, got {:?}",
+        r_pro.top_docs[0]
+    );
+    // Explicit `*` expands exact + prefix (`pro` + `prograde`, `processor`, `projector`, `protective`).
+    let r_exact = idx.search("pro", None, 0);
+    let r_star = idx.search("pro*", None, 0);
+    assert!(r_star.total_hits >= r_exact.total_hits);
+}
+
+#[test]
+fn explicit_prefix_star_vs_exact_match() {
+    let mut idx = FtsIndex::new();
+    idx.insert_doc(1, "MacBook Pro", "laptop");
+    idx.insert_doc(2, "Protective Case", "silicone");
+    idx.insert_doc(3, "4K Projector", "cinema");
+
+    // Exact `"pro"` matches only doc 1 (no spurious prefix pollution).
+    let r_exact = idx.search("pro", None, 10);
+    assert_eq!(r_exact.total_hits, 1);
+    assert_eq!(r_exact.top_docs[0].0, 1);
+
+    // Explicit `"pro*"` matches exact + prefix terms (docs 1, 2, 3), ranking exact doc 1 first.
+    let r_star = idx.search("pro*", None, 10);
+    assert_eq!(r_star.total_hits, 3);
+    assert_eq!(r_star.top_docs[0].0, 1);
+
+    // Partial word `"proj"` (no exact match) still auto-expands to `"projector"`.
+    let r_partial = idx.search("proj", None, 10);
+    assert_eq!(r_partial.total_hits, 1);
+    assert_eq!(r_partial.top_docs[0].0, 3);
+}

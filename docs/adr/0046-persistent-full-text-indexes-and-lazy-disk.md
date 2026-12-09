@@ -3,7 +3,7 @@ id: ADR-0046
 title: "Persistent full-text indexes and lazy disk format v3"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0027, ISS-0030, ISS-0140]
+issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141]
 ---
 
 # ADR-0046 — Persistent full-text indexes and lazy disk format v3
@@ -63,3 +63,20 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
 - `.fts` v1/v2 files are automatically rebuilt to v3 on open; no manual migration is required.
 - Future `MS-0015` work (incremental `O(terms)` deletes/updates, Block-Max WAND exact top-K BM25,
   FST Levenshtein automaton) will amend this ADR if the on-disk format or ranking contract changes.
+
+## Amendments
+
+### 2026-12-09, ISS-0141
+
+- **Exact Block-Max WAND replaces the 40k candidate cap:** `MAX_BM25_CANDIDATES = 40_000` is
+  removed. `FtsIndex` now maintains per-block minimum document lengths (`block_min_dl`, 128 docs
+  per block) and `global_min_dl`, and `crates/rizzdb-index/src/fts/wand.rs` scores exact top-K
+  BM25 over all matching documents (tiered roaring-algebra scoring for single-token queries and
+  lockstep block-cursor WAND for multi-token queries), skipping non-competitive blocks and tiers
+  while guaranteeing bit-identical results to full-corpus brute-force BM25.
+- **Exact-first prefix expansion & explicit `*`:** Query tokens with an exact dictionary match
+  borrow the cached roaring bitmap without prefix expansion unless explicitly suffixed with `*`
+  (e.g., `"pro*"`); tokens without an exact match (e.g., `"sam"`, `"wirel"`) still auto-expand
+  up to `MAX_PREFIX_EXPANSIONS = 64` terms. `MAX_CACHED_DICT_BLOCKS` is raised from `64` to `256`
+  (capped at `4 MiB`) and `limit == 0` queries skip loading title postings.
+

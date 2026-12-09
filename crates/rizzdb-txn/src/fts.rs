@@ -925,23 +925,21 @@ impl crate::Txn<'_> {
         Ok(hits)
     }
 
-    /// Returns up to `limit` BM25-ranked [`RowId`]s from the `FULLTEXT` index `index_name`
-    /// restricted to `within`, without fetching row payloads from table storage.
-    ///
-    /// Callers that already filtered `within` to visible snapshot rows (e.g. `facet_rows`) can
-    /// fetch only the projected page columns directly instead of decoding full `Projection::Rows`.
+    /// Returns up to `limit` BM25-ranked `(RowId, score)` pairs from the `FULLTEXT` index
+    /// `index_name` restricted to `within`, without fetching row payloads from table storage or
+    /// cloning the full match bitmap.
     ///
     /// # Errors
     ///
     /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext index,
     /// and catalog lookup errors.
-    pub fn fts_rank(
+    pub fn fts_rank_scored(
         &self,
         index_name: &str,
         query: &str,
         within: Option<&rizzdb_index::RoaringBitmap>,
         limit: usize,
-    ) -> Result<Vec<RowId>> {
+    ) -> Result<Vec<(RowId, f32)>> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
             message: format!("unknown fulltext index {index_name:?}"),
         })?;
@@ -960,14 +958,37 @@ impl crate::Txn<'_> {
             .fts
             .get(idx_id)
             .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let search_res = {
+        let (_, top_docs, _) = {
             let fts = read(&live.inner);
-            fts.search(query, within, limit)
+            fts.search_top_k(query, within, limit)
         };
-        Ok(search_res
-            .top_docs
+        Ok(top_docs
             .into_iter()
-            .map(|(doc_id, _)| RowId::new(u64::from(doc_id)))
+            .map(|(doc_id, score)| (RowId::new(u64::from(doc_id)), score))
+            .collect())
+    }
+
+    /// Returns up to `limit` BM25-ranked [`RowId`]s from the `FULLTEXT` index `index_name`
+    /// restricted to `within`, without fetching row payloads from table storage.
+    ///
+    /// Callers that already filtered `within` to visible snapshot rows (e.g. `facet_rows`) can
+    /// fetch only the projected page columns directly instead of decoding full `Projection::Rows`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext index,
+    /// and catalog lookup errors.
+    pub fn fts_rank(
+        &self,
+        index_name: &str,
+        query: &str,
+        within: Option<&rizzdb_index::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<RowId>> {
+        Ok(self
+            .fts_rank_scored(index_name, query, within, limit)?
+            .into_iter()
+            .map(|(id, _)| id)
             .collect())
     }
 }

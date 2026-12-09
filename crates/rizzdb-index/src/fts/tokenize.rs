@@ -96,6 +96,56 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
     out
 }
 
+/// Tokenizes a search query identically to [`tokenize`] with `emit_parts = false`, while also
+/// recording whether each normalized token was explicitly suffixed with `'*'` (e.g. `"pro*"`).
+pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut compound = String::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+
+    let flush = |out: &mut Vec<(String, bool)>,
+                 compound: &mut String,
+                 parts: &mut Vec<String>,
+                 cur: &mut String,
+                 explicit_prefix: bool| {
+        if !cur.is_empty() {
+            parts.push(std::mem::take(cur));
+        }
+        if parts.is_empty() {
+            compound.clear();
+            return;
+        }
+        if parts.len() == 1 {
+            out.push((parts.pop().unwrap_or_default(), explicit_prefix));
+        } else {
+            parts.clear();
+            if !compound.is_empty() {
+                out.push((std::mem::take(compound), explicit_prefix));
+            }
+        }
+        compound.clear();
+    };
+
+    for ch in text.chars() {
+        if let Some(fc) = fold_char(ch) {
+            cur.push(fc);
+            compound.push(fc);
+        } else if ch == '-' || ch == '–' || ch == '—' {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            flush(&mut out, &mut compound, &mut parts, &mut cur, ch == '*');
+        }
+    }
+    flush(&mut out, &mut compound, &mut parts, &mut cur, false);
+    for (t, _) in &mut out {
+        stem(t);
+    }
+    out
+}
+
 /// A light English plural stemmer (after Harman's S-stemmer), applied to every token
 /// at indexing and at query time, so `"laptops"` finds `"laptop"` and `"batteries"` finds
 /// `"battery"`. Only alphabetic tokens of at least 4 letters change (`"ssds"` → `"ssd"`; model
