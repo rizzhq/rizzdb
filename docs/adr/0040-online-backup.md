@@ -3,7 +3,9 @@ id: ADR-0040
 title: "Online backup: a held manifest, exported immutable files and a sealed WAL tail"
 status: accepted
 created: 2026-11-22
+amended-by: [ADR-0051]
 note: "(Phase 26b); amended: the export always copies; amended in Phase 29a (`BackupOptions.mode`, `linked_bytes` removed); amended in Phase 30a (a failed cleanup may leave a complete backup)"
+issues: [ISS-tnbh, ISS-jqcp]
 ---
 
 # ADR-0040 — Online backup: a held manifest, exported immutable files and a sealed WAL tail
@@ -127,3 +129,12 @@ The barrier above is needed only when a manifest may exist. When the manifest's 
 failed, no file can hold its snapshot (at most an empty one, which `open` skips as torn), so
 the cleanup removes that name best effort and then every data file, whatever `sync_dir` and
 `exists` return. A destination that holds a manifest is still always a complete backup.
+
+### 2026-12-09, ISS-tnbh, ISS-jqcp (ADR-0051)
+
+Because direct-run `Engine::bulk_load` (`ADR-0051`) installs a checkpoint at `t0 + 1` and
+advances the WAL watermark without writing a WAL frame for `t0 + 1`, an active backup hold
+(`BackupPoint::Held` through `BackupPoint::Sealed`) cannot straddle a direct `bulk_load` without
+breaking recovery from the held manifest + WAL tail. Direct `bulk_load` must fall back to
+WAL-logged `bulk_load_batched` while a backup hold is active (or serialize against backup steps
+2–3; fix tracked in `ISS-q8k5`).

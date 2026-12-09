@@ -1,0 +1,59 @@
+---
+id: ADR-0051
+title: "Direct-run bulk load and Executor-based parallel encoding and index builds"
+status: accepted
+created: 2026-12-09
+issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp]
+---
+
+# ADR-0051 — Direct-run bulk load and Executor-based parallel encoding and index builds
+
+- **Related:** amends ADR-0002 (logical-only WAL), amends ADR-0040 (online backup); relates to
+  ADR-0011 (`Executor` seam), ADR-0015 (column-primary tables), ADR-0034 (column run format v2),
+  ADR-0036 (manifest edit log).
+
+## Context
+
+Bulk-ingesting 1M+ rows into an empty table through normal OLTP transactions pays WAL
+serialization, memtable insertion, L0 flush, and compaction amplification twice (rows + keys) and
+single-threaded column encoding / secondary index construction. We needed high-throughput initial
+loading without introducing an out-of-band offline loader tool or violating `ADR-0011` (all
+concurrency through `Executor`).
+
+## Decision
+
+1. **Direct-run `Engine::bulk_load` (fast path with automatic transactional fallback).**
+   - When the target table is an empty, unindexed LSM table (`RowStorage::Lsm` or
+     `RowStorage::Column`) with no derived index entries in the manifest, `Engine::bulk_load`
+     flushes a clean checkpoint at `t0`, validates and encodes incoming rows directly into deep
+     (`LEVELS - 1`) `Rows` and `Keys` runs stamped at `load_ts = t0 + 1`, writes a new system file,
+     installs a single atomic `ManifestEdit` (`Checkpoint { checkpoint_ts: load_ts }`, table runs,
+     and `RaiseReplayFrom` on other tables), and advances the WAL watermark via
+     `Durable::advance_for_bulk_load` under an exclusive `bulk_gate` write lock + `COMMIT` section.
+   - Because direct `bulk_load` bypasses per-row WAL logging (`ADR-0002` amendment), it must never
+     interleave with an active `ADR-0040` online backup manifest hold (tracked in `ISS-q8k5`: fall
+     back to WAL-logged batched transactions or serialize against backup holds).
+   - For non-empty, indexed, `Reference`, or in-memory tables, `bulk_load` falls back automatically
+     to batched 5,000-row MVCC transactions (`bulk_load_batched`).
+2. **`Executor`-based parallel encoding and bulk index builds (`ISS-tcj1`).**
+   - When `Executor::concurrent_workers() >= 1`, `bulk_load_write` pipelines closed `GroupBuilder`s
+     onto worker threads (bounded to `workers.min(4)` in-flight groups) with a caller-side
+     work-stealing fallback mutex so 0-worker or `SimExecutor` environments never deadlock.
+   - Bulk `FtsIndex` and `JsonBitmapIndex` builds similarly shard input row-group batches across
+     `Executor` workers and deterministically merge sorted per-worker shards before writing the
+     persisted index file, keeping `ADR-0011` deterministic simulation intact.
+
+## Alternatives considered
+
+- **Streaming all bulk rows through WAL + memtable:** simpler crash/backup coupling, but ~3–5×
+  slower ingestion and double write amplification on initial database seeding.
+- **Spawning ad-hoc `std::thread` / `rayon` pools:** violates `ADR-0011` (disallowed `std::thread`)
+  and breaks deterministic simulation and bounded worker budgets on small containers.
+
+## Consequences
+
+- Initial 1M-row column-primary seeding runs at multi-core speed with zero L0 compaction churn
+  while preserving MVCC snapshot isolation (`commit_ts = t0 + 1` is invisible to snapshots `<= t0`).
+- Direct-run `bulk_load` is the sole WAL-bypassing write path in the engine; any feature assuming
+  every state transition after an older manifest is WAL-replayed (specifically `ADR-0040` online
+  backup) must coordinate with it (`ISS-q8k5`).
