@@ -7,7 +7,7 @@ use roaring::RoaringBitmap;
 
 use super::disk::{
     DiskPostingRef, SparseBlockRef, StreamWriter, flush_dict_block_entries, write_posting_set_buf,
-    write_v3_header_and_doc_lengths, write_v3_sparse_and_footer,
+    write_v4_header_and_doc_lengths, write_v4_sparse_and_footer,
 };
 use super::tokenize::TokenizeScratch;
 use super::{DICT_BLOCK_TERMS, FtsIndex, PostingSet};
@@ -312,7 +312,7 @@ fn write_bulk_postings<F: FnMut(&[u8]) -> Result<()>>(
 ///
 /// Stages postings in a single arena-backed hash table with reusable tokenization buffers (zero
 /// per-document `HashSet` / `Vec<String>` and zero per-term `Box<str>` allocations) and streams
-/// directly to format v3 (`RZFTS003`) via one prefix-keyed sort at finish without constructing
+/// directly to format v4 (`RZFTS\0\0\x04`) via one prefix-keyed sort at finish without constructing
 /// two giant `BTreeMap`s.
 #[derive(Default)]
 pub struct FtsBulkBuilder {
@@ -480,7 +480,7 @@ impl FtsBulkBuilder {
     }
 
     /// Streams one or more pre-sorted disjoint-document [`SortedFtsShard`]s directly into a
-    /// format v3 (`RZFTS003`) byte sink via K-way merge, producing byte-for-byte identical output
+    /// format v4 (`RZFTS\0\0\x04`) byte sink via K-way merge, producing byte-for-byte identical output
     /// to building a single [`FtsBulkBuilder`].
     ///
     /// # Errors
@@ -516,7 +516,7 @@ impl FtsBulkBuilder {
         }
 
         let mut w = StreamWriter::new(&mut sink);
-        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &doc_lengths)?;
+        let doc_lengths_offset = write_v4_header_and_doc_lengths(&mut w, &doc_lengths)?;
         let doc_lengths_len = doc_lengths.len() as u32;
         drop(doc_lengths);
 
@@ -652,7 +652,7 @@ impl FtsBulkBuilder {
             }
         }
 
-        write_v3_sparse_and_footer(
+        write_v4_sparse_and_footer(
             &mut w,
             persisted_ts,
             doc_count,
@@ -665,7 +665,7 @@ impl FtsBulkBuilder {
     }
 
     /// Streams this bulk-built index and its `persisted_ts` directly into a format v3
-    /// (`RZFTS003`) byte sink, consuming the builder so staging memory is freed on return.
+    /// (`RZFTS\0\0\x04`) byte sink, consuming the builder so staging memory is freed on return.
     ///
     /// # Errors
     ///
@@ -677,7 +677,7 @@ impl FtsBulkBuilder {
         Self::write_merged_with_ts(vec![self.into_sorted_shard()], persisted_ts, sink)
     }
 
-    /// Encodes this bulk-built index into a format v3 (`RZFTS003`) byte buffer.
+    /// Encodes this bulk-built index into a format v4 (`RZFTS\0\0\x04`) byte buffer.
     pub fn encode_with_ts(self, persisted_ts: u64) -> Vec<u8> {
         let mut out = Vec::new();
         let _ = self.write_with_ts(persisted_ts, |chunk| {

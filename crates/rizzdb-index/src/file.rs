@@ -1,6 +1,6 @@
-//! Index files `<id>.idx` (ADR-0022 amendment 2): the published [`IndexRoot`] of an attached
-//! index at a checkpoint timestamp — bitmaps in value order, D as row sequences, `lower` and
-//! `rows` — in the small-file envelope (magic `NXIDX\0\0\x02`, footer `count` = number of
+//! Index files `<id>.idx` (ADR-0022 amendment 2, ADR-0053): the published [`IndexRoot`] of an
+//! attached index at a checkpoint timestamp — bitmaps in value order, D as row sequences, `lower`
+//! and `rows` — in the small-file envelope (magic `RZIDX\0\0\x02`, footer `count` = number of
 //! values over the positions, `body_crc` over header and body). The writer's tables are not in
 //! the file: [`LoadedIndexWriter::from_file`](crate::writer::LoadedIndexWriter::from_file)
 //! reconstructs them (inversion, `UNKNOWN` latest values for the rows of D).

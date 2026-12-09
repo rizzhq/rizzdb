@@ -513,7 +513,7 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
                 let mut bytes = vfs.durable_content(&n).unwrap();
                 assert_eq!(
                     bytes[..8],
-                    *b"NXIDX\0\0\x02",
+                    *b"RZIDX\0\0\x02",
                     "this binary writes version 2"
                 );
                 bytes[7] = 1;

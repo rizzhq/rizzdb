@@ -34,10 +34,13 @@ pub use component_edit::*;
 pub use entries::*;
 use wire::*;
 
-/// Format 8 manifest magic (format generation C; ADR-0036): the format this binary
+/// Format 9 manifest magic (format generation D; ADR-0036, ADR-0053): the format this binary
 /// writes and reads, a snapshot frame (format 2's layout plus a salt) and edit frames. Run
-/// files, index file version 2, WAL segment format 6 and payload format 6 are unchanged.
-pub const MANIFEST_V8_MAGIC: [u8; 8] = *b"NXMAN\0\0\x08";
+/// files, index file version 2, WAL segment format 7 and payload format 6 share the `RZ*` prefix.
+pub const MANIFEST_V9_MAGIC: [u8; 8] = *b"RZMAN\0\0\x09";
+/// Pre-rename manifest magic prefix (formats 0–8; ADR-0053): refused as `UnsupportedFormat`
+/// so older `NX*` databases are never treated as torn or deleted by `bootstrap`.
+const LEGACY_NX_MANIFEST_PREFIX: [u8; 7] = *b"NXMAN\0\0";
 /// The payload version of every edit frame this binary writes and reads: it names the encoding
 /// **and** the apply rules of every [`EditOp`] (ADR-0036 decision 1). Changing either is a new
 /// version; an edit of another payload version is refused as a newer binary's
@@ -140,14 +143,14 @@ pub enum ManifestDecode {
     /// may already have deleted the files an older manifest references (ADR-0036 decision 4).
     Corrupted(String),
     /// A manifest this binary does not read, with the error recovery returns: the manifest
-    /// magic with a format byte 1 to 7 or above 8, older or newer, is
-    /// [`Error::UnsupportedFormat`] on the magic alone, with no CRC check, and with format byte
-    /// 0 only when the CRC over the whole file is valid (ADR-0036 and ADR-0018 as
-    /// amended: an older magic 1–7 is never a fallback and never a leftover); a
-    /// CRC-valid format 8 snapshot with an entry of an unknown kind or `kind_version`, or an
-    /// edit with an unknown payload version or op, is a newer binary's (`Error::Unsupported`).
-    /// Recovery must not fall back past either (an older manifest may name files the newer one
-    /// already retired), so it fails.
+    /// magic with a format byte 1 to 8 or above 9 (or legacy `NXMAN\0\0` with byte 1 to 8),
+    /// older or newer, is [`Error::UnsupportedFormat`] on the magic alone, with no CRC check,
+    /// and with format byte 0 only when the CRC over the whole file is valid (ADR-0036,
+    /// ADR-0018 as amended, ADR-0053: an older magic 1–8 is never a fallback and never a
+    /// leftover); a CRC-valid format 9 snapshot with an entry of an unknown kind or
+    /// `kind_version`, or an edit with an unknown payload version or op, is a newer binary's
+    /// (`Error::Unsupported`). Recovery must not fall back past either (an older manifest may
+    /// name files the newer one already retired), so it fails.
     Unsupported(Error),
 }
 
@@ -155,33 +158,38 @@ impl ManifestV2 {
     /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (one
     /// format check, on byte 7 of the magic).
     ///
-    /// With the 7-byte magic prefix, a format byte 1 to 7 or above 8 is `UnsupportedFormat` on
-    /// the magic alone, CRC or not: an older format is never a fallback or a leftover. Format
-    /// byte 0 checks the CRC over the whole file first: a mismatch is `Invalid` (torn), and
-    /// only a CRC-valid file is `UnsupportedFormat {
-    /// found: 0 }`. The magic's bytes 5 and 6 are zero, so a file whose first bytes were
-    /// written and whose rest reads as zeros has the prefix and byte 7 = 0; refusing it would
-    /// leave a database unopenable after a crash that tore its newest manifest (contract change
-    /// of 2026-11-26).
+    /// With the 7-byte magic prefix (`RZMAN\0\0`, or legacy `NXMAN\0\0` for formats 0–8;
+    /// ADR-0053), a format byte 1 to 8 or above 9 is `UnsupportedFormat` on the magic alone,
+    /// CRC or not: an older format is never a fallback or a leftover. Format byte 0 checks the
+    /// CRC over the whole file first: a mismatch is `Invalid` (torn), and only a CRC-valid
+    /// file is `UnsupportedFormat { found: 0 }`. The magic's bytes 5 and 6 are zero, so a file
+    /// whose first bytes were written and whose rest reads as zeros has the prefix and byte 7
+    /// = 0; refusing it would leave a database unopenable after a crash that tore its newest
+    /// manifest (contract change of 2026-11-26).
     pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
         if data.len() > MAX_MANIFEST_LEN {
             return ManifestDecode::Corrupted(format!("length {} above 64 MiB", data.len()));
         }
-        if data.len() < 8 || data[..7] != MANIFEST_V8_MAGIC[..7] {
+        if data.len() < 8 {
+            return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
+        }
+        let current_prefix = data[..7] == MANIFEST_V9_MAGIC[..7];
+        let legacy_nx = data[..7] == LEGACY_NX_MANIFEST_PREFIX && data[7] < MANIFEST_V9_MAGIC[7];
+        if !current_prefix && !legacy_nx {
             return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
         }
         if data[7] == 0 && check_crc(data).is_none() {
             return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
         }
-        if data[7] != MANIFEST_V8_MAGIC[7] {
+        if legacy_nx || data[7] != MANIFEST_V9_MAGIC[7] {
             return ManifestDecode::Unsupported(Error::UnsupportedFormat {
                 file: name.to_owned(),
                 kind: FormatKind::Manifest,
                 found: u32::from(data[7]),
-                expected: u32::from(MANIFEST_V8_MAGIC[7]),
+                expected: u32::from(MANIFEST_V9_MAGIC[7]),
             });
         }
-        decode_v8(name, data)
+        decode_v9(name, data)
     }
 }
 

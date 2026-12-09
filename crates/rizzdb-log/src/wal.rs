@@ -17,12 +17,15 @@ use crate::vfs::{SyncHandle, Vfs, VfsFile};
 
 /// Maximum encoded record size.
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-/// Segment magic; the format byte follows it.
-pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
+/// Segment magic; the format byte follows it (ADR-0053).
+pub const SEGMENT_MAGIC: [u8; 7] = *b"RZWAL\0\0";
+/// Pre-rename segment magic prefix (formats 1–6; ADR-0053): refused as `UnsupportedFormat`
+/// so older `NX*` WAL segments are never treated as empty or deleted by `bootstrap`.
+const LEGACY_NX_SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
 /// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`, ADR
-/// 0023 decision 5; ADR-0033). A segment of any other format is refused with
+/// 0023 decision 5; ADR-0033; ADR-0053). A segment of any other format is refused with
 /// `Error::UnsupportedFormat`, never read (via one classifier, `segment_format_error`).
-pub const SEGMENT_FORMAT: u8 = 6;
+pub const SEGMENT_FORMAT: u8 = 7;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
 /// Frame header: `len`, `crc`, `synced_through`.
@@ -102,8 +105,9 @@ impl SegmentHeader {
 enum SegmentClass {
     /// The magic, format byte [`SEGMENT_FORMAT`] and a valid 28-byte header CRC.
     Current(SegmentHeader),
-    /// A segment of another format, by its format byte: older (2 to 5) or newer (above 6) with
-    /// a valid 28-byte header CRC, or P0 (byte 7 = 1, whose 16-byte header had no CRC).
+    /// A segment of another format, by its format byte: older (2 to 6, under `RZWAL\0\0` or
+    /// legacy `NXWAL\0\0`) or newer (above 7, under `RZWAL\0\0`) with a valid 28-byte header
+    /// CRC, or P0 (byte 7 = 1, whose 16-byte header had no CRC).
     Other(u8),
     /// Anything else: no magic, a bad header CRC, format byte 0, too short.
     Invalid,
@@ -111,7 +115,10 @@ enum SegmentClass {
 
 /// Classifies a segment by its first bytes ([`SegmentClass`]).
 fn classify(data: &[u8]) -> SegmentClass {
-    if data.get(..7) != Some(SEGMENT_MAGIC.as_slice()) {
+    let prefix = data.get(..7);
+    let is_current = prefix == Some(SEGMENT_MAGIC.as_slice());
+    let is_legacy_nx = prefix == Some(LEGACY_NX_SEGMENT_MAGIC.as_slice());
+    if !is_current && !is_legacy_nx {
         return SegmentClass::Invalid;
     }
     let Some(&format) = data.get(7) else {
@@ -127,6 +134,13 @@ fn classify(data: &[u8]) -> SegmentClass {
     if format == 0 || crate::crc32c(&head[..24]) != crc {
         return SegmentClass::Invalid;
     }
+    if is_legacy_nx {
+        return if format < SEGMENT_FORMAT {
+            SegmentClass::Other(format)
+        } else {
+            SegmentClass::Invalid
+        };
+    }
     if format != SEGMENT_FORMAT {
         return SegmentClass::Other(format);
     }
@@ -140,7 +154,8 @@ fn classify(data: &[u8]) -> SegmentClass {
 
 /// The `UnsupportedFormat` error of segment `name` if its first bytes (`data`, at least the
 /// header's 28 when the segment has them) are of another format: an older (2 to
-/// 5), newer (above 6) or P0 (1) format byte. `None` for a current or an invalid header.
+/// 6, including legacy `NXWAL`), newer (above 7) or P0 (1) format byte. `None` for a current
+/// or an invalid header.
 pub(crate) fn segment_format_error(name: &str, data: &[u8]) -> Option<Error> {
     match classify(data) {
         SegmentClass::Other(found) => Some(Error::UnsupportedFormat {
@@ -1506,8 +1521,13 @@ mod tests {
 
     /// `e` is `UnsupportedFormat` of `kind` naming `file`, with format byte `found`.
     fn unsupported(e: &Error, file: &str, kind: rizzdb_core::FormatKind, found: u8) -> bool {
-        matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected: 6 }
-            if f == file && *k == kind && *n == u32::from(found))
+        let exp = match kind {
+            rizzdb_core::FormatKind::WalSegment => u32::from(SEGMENT_FORMAT),
+            rizzdb_core::FormatKind::RecordPayload => u32::from(FORMAT_VERSION),
+            rizzdb_core::FormatKind::Manifest => u32::from(crate::manifest::MANIFEST_V9_MAGIC[7]),
+        };
+        matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
+            if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
     }
 
     /// The sync histogram's quantiles are within one sub-bucket (about 6 %) of the true value
@@ -2104,19 +2124,36 @@ mod tests {
         assert_eq!(w.synced_through(), Timestamp::new(1));
     }
 
-    /// A segment of another format (P0 1, older 2–5, newer 7 and 255; the header CRC
-    /// recomputed) that must be read is `UnsupportedFormat`, whatever follows its header, as the
-    /// first segment or after a current one; covered by the replay start it is skipped unread.
+    /// A segment of another format (P0 1, older 2–6, newer 8 and 255, plus legacy `NXWAL` 1–6;
+    /// the header CRC recomputed) that must be read is `UnsupportedFormat`, whatever follows its
+    /// header, as the first segment or after a current one; covered by the replay start it is
+    /// skipped unread.
     #[test]
     fn segments_of_another_format_are_refused() {
         let first = segment_name(Timestamp::new(1));
-        for found in [1u8, 2, 3, 4, 5, 7, 255] {
+        for (legacy_nx, found) in [
+            (false, 1u8),
+            (false, 2),
+            (false, 3),
+            (false, 4),
+            (false, 5),
+            (false, 6),
+            (false, 8),
+            (false, 255),
+            (true, 1),
+            (true, 2),
+            (true, 6),
+        ] {
             let patch = |vfs: &SimVfs, name: &str, header_only: bool| {
                 let mut data = vfs.durable_content(name).unwrap();
                 if header_only {
                     data.truncate(HEADER_LEN);
                 }
-                crate::testing::patch_segment_format(&mut data, found);
+                if legacy_nx {
+                    crate::testing::patch_segment_legacy_nx(&mut data, found);
+                } else {
+                    crate::testing::patch_segment_format(&mut data, found);
+                }
                 vfs.overwrite(name, data);
             };
             for header_only in [false, true] {
@@ -2126,7 +2163,7 @@ mod tests {
                 let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
                 assert!(
                     unsupported(&e, &first, rizzdb_core::FormatKind::WalSegment, found),
-                    "{found} {header_only}: {e:?}"
+                    "legacy={legacy_nx} {found} {header_only}: {e:?}"
                 );
                 // Covered by the replay start, it is skipped unread.
                 let mut w =
@@ -2145,20 +2182,20 @@ mod tests {
             let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
             assert!(
                 unsupported(&e, &second, rizzdb_core::FormatKind::WalSegment, found),
-                "{found}: {e:?}"
+                "legacy={legacy_nx} {found}: {e:?}"
             );
         }
     }
 
     /// A segment of a newer
-    /// binary (a valid header CRC, format byte 7) and a CRC-valid frame of payload format 7 are
+    /// binary (a valid header CRC, format byte 8) and a CRC-valid frame of payload format 7 are
     /// `UnsupportedFormat`; a newer segment holds data, whatever follows; a torn last segment
     /// whose format byte is high but whose header CRC is invalid keeps the torn-header handling.
     #[test]
     fn newer_formats_are_refused_and_torn_headers_stay_torn() {
         let first = segment_name(Timestamp::new(1));
         let mut newer = SegmentHeader::new(Timestamp::new(1), 9).encode();
-        crate::testing::patch_segment_format(&mut newer, 7);
+        crate::testing::patch_segment_format(&mut newer, 8);
         for tail in [vec![0u8; 40], vec![1u8; 40]] {
             let vfs = SimVfs::new(1);
             let mut bytes = newer.clone();
@@ -2168,7 +2205,7 @@ mod tests {
             f.sync().unwrap();
             let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
             assert!(
-                unsupported(&e, &first, rizzdb_core::FormatKind::WalSegment, 7),
+                unsupported(&e, &first, rizzdb_core::FormatKind::WalSegment, 8),
                 "{e:?}"
             );
             // Review of items 2–3: a directory holding it holds data (no create deletes it).
@@ -2181,7 +2218,7 @@ mod tests {
         let vfs = SimVfs::new(2);
         crate::testing::write_segment(&vfs, &[rec(1, 10)], 0, None).unwrap();
         let mut torn = SegmentHeader::new(Timestamp::new(2), 9).encode();
-        crate::testing::patch_segment_format(&mut torn, 7);
+        crate::testing::patch_segment_format(&mut torn, 8);
         torn[24] ^= 1;
         torn.extend_from_slice(&[0; 40]);
         let mut f = vfs.create(&segment_name(Timestamp::new(2))).unwrap();
@@ -2192,7 +2229,7 @@ mod tests {
             timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
             vec![1]
         );
-        // Payload format 7 in a valid format 6 frame: refused.
+        // Payload format 7 in a valid format 7 frame: refused.
         let vfs = SimVfs::new(3);
         let header = SegmentHeader::new(Timestamp::new(1), 5);
         let mut payload = encode_record(&rec(1, 10));
@@ -2621,7 +2658,7 @@ mod tests {
     fn segment_header_layout() {
         let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
         let bytes = h.encode();
-        let mut expected = b"NXWAL\0\0\x06".to_vec();
+        let mut expected = b"RZWAL\0\0\x07".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let crc = crate::crc32c(&expected);
@@ -2639,7 +2676,7 @@ mod tests {
         }
         // A header of another format byte parses to nothing, its CRC valid or not
         // (the reader refuses it, `segments_of_another_format_are_refused`).
-        for format in [0u8, 1, 2, 5, 7, 255] {
+        for format in [0u8, 1, 2, 6, 8, 255] {
             let mut other = bytes.clone();
             crate::testing::patch_segment_format(&mut other, format);
             assert_eq!(SegmentHeader::parse(&other), None, "format {format}");
@@ -3362,7 +3399,7 @@ mod review_b4_tests {
             &crate::files::file_name(crate::files::FileId(1), crate::files::FileKind::System),
             b"junk system file",
         );
-        let mut manifest = crate::manifest::MANIFEST_V8_MAGIC.to_vec();
+        let mut manifest = crate::manifest::MANIFEST_V9_MAGIC.to_vec();
         manifest.extend_from_slice(&[0xab; 40]);
         put(&vfs, &crate::checkpoint::manifest_name(1), &manifest);
         if let Some(bytes) = segment {

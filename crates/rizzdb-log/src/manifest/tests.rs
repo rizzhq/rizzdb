@@ -523,10 +523,10 @@ fn byte_level_rules_are_named() {
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
     rejects(&bad, "CRC mismatch");
-    // A format byte 1–7 or above 8 is refused on the magic alone, its CRC valid or
+    // A format byte 1–8 or above 9 is refused on the magic alone, its CRC valid or
     // not; 0 only with a valid CRC over the whole file, else it is torn
     // (`unknown_versions_are_unsupported_not_invalid`).
-    for format in [0, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+    for format in [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
         let mut bad = good.clone();
         bad[7] = format;
         if format == 0 {
@@ -803,7 +803,7 @@ fn newest_valid_manifest_skips_only_torn_files() {
             file,
             kind: FormatKind::Manifest,
             found: 1,
-            expected: 8,
+            expected: 9,
         }) => assert_eq!(file, manifest_name(1)),
         other => panic!("expected UnsupportedFormat, got {other:?}"),
     }
@@ -875,18 +875,27 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let m = base();
     let good = m.encode(SALT).unwrap();
     let name = manifest_name(5);
-    assert_eq!(good[..8], MANIFEST_V8_MAGIC);
+    assert_eq!(good[..8], MANIFEST_V9_MAGIC);
     let mut cases: Vec<(Vec<u8>, Error)> = Vec::new();
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 200, 255] {
-        let format = |f: u8| Error::UnsupportedFormat {
-            file: name.clone(),
-            kind: FormatKind::Manifest,
-            found: u32::from(f),
-            expected: 8,
-        };
+    let format = |f: u8| Error::UnsupportedFormat {
+        file: name.clone(),
+        kind: FormatKind::Manifest,
+        found: u32::from(f),
+        expected: 9,
+    };
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 200, 255] {
         let mut patched = good.clone();
         patched[7] = found;
         // Byte 7 = 0 keeps the CRC-first rule: only a CRC-valid file is unsupported (below).
+        if found != 0 {
+            cases.push((patched.clone(), format(found)));
+        }
+        cases.push((resealed(patched), format(found)));
+    }
+    for found in [0u8, 1, 8] {
+        let mut patched = good.clone();
+        patched[..7].copy_from_slice(b"NXMAN\0\0");
+        patched[7] = found;
         if found != 0 {
             cases.push((patched.clone(), format(found)));
         }
@@ -953,7 +962,7 @@ fn unknown_versions_are_unsupported_not_invalid() {
     zero[7] = 0;
     let mut cases = vec![zero];
     for len in [8, 9, 12, 512, good.len()] {
-        let mut bytes = MANIFEST_V8_MAGIC[..5].to_vec();
+        let mut bytes = MANIFEST_V9_MAGIC[..5].to_vec();
         bytes.resize(len, 0);
         cases.push(bytes);
     }

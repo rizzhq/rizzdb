@@ -1363,7 +1363,7 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
     copy_newest_manifest_above(&vfs);
     drop(open(&vfs).unwrap());
     for above_older in [false, true] {
-        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
             let vfs = current_database(7);
             let older = newest_manifest_name(&vfs);
             let name = copy_newest_manifest_above(&vfs);
@@ -1378,7 +1378,7 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 }
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 8 }
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
                     if *file == name && *f == u32::from(found))
             };
             assert_refused_through_the_engine(
@@ -1386,12 +1386,35 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 &format!("format {found}, above an older one {above_older}"),
                 refused,
                 |e| {
-                    if found < 8 {
+                    if found < 9 {
                         matches!(e, Error::DatabaseExists)
                     } else {
                         refused(e)
                     }
                 },
+                true,
+            );
+        }
+        for found in [1u8, 8] {
+            let vfs = current_database(7);
+            let older = newest_manifest_name(&vfs);
+            let name = copy_newest_manifest_above(&vfs);
+            if !above_older {
+                vfs.remove(&older).unwrap();
+                vfs.sync_dir().unwrap();
+            }
+            rewrite(&vfs, &name, |data| {
+                rizzdb_log::testing::rewrite_manifest_legacy_nx(data, found);
+            });
+            let refused = |e: &Error| {
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
+                    if *file == name && *f == u32::from(found))
+            };
+            assert_refused_through_the_engine(
+                &vfs,
+                &format!("legacy NXMAN format {found}, above an older one {above_older}"),
+                refused,
+                |e| matches!(e, Error::DatabaseExists),
                 true,
             );
         }
@@ -1416,7 +1439,7 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file_through_the_engine() {
     let expected = state(&open(&current_database(7)).unwrap());
     let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
     for len in [8, 512, real.len()] {
-        let mut bytes = rizzdb_log::manifest::MANIFEST_V8_MAGIC[..5].to_vec();
+        let mut bytes = rizzdb_log::manifest::MANIFEST_V9_MAGIC[..5].to_vec();
         bytes.resize(len, 0);
         cases.push((format!("magic's first five bytes, zeros to {len}"), bytes));
     }
@@ -1531,7 +1554,7 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
             wal_case(&|data| rizzdb_log::testing::patch_segment_format(data, 1)),
         ),
     ];
-    for format in [2u8, 3, 4, 5, 7, 255] {
+    for format in [2u8, 3, 4, 5, 6, 8, 255] {
         cases.push((
             format!("a segment of format {format} with data"),
             wal_case(&|data| rizzdb_log::testing::patch_segment_format(data, format)),
@@ -1544,6 +1567,10 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
             }),
         ));
     }
+    cases.push((
+        "a legacy NXWAL format 6 segment with data".to_owned(),
+        wal_case(&|data| rizzdb_log::testing::patch_segment_legacy_nx(data, 6)),
+    ));
     for payload in [0u8, 1, 2, 3, 4, 5, 7, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
@@ -1563,8 +1590,13 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
 
 /// `e` is `UnsupportedFormat` of `kind` naming `file`, with format byte `found`.
 fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
-    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected: 6 }
-        if f == file && *k == kind && *n == u32::from(found))
+    let exp = match kind {
+        FormatKind::WalSegment => u32::from(rizzdb_log::wal::SEGMENT_FORMAT),
+        FormatKind::RecordPayload => u32::from(rizzdb_log::codec::FORMAT_VERSION),
+        FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V9_MAGIC[7]),
+    };
+    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
+        if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
 }
 
 /// A database of this binary with no commit: its only WAL segment is header-only (frameless;
@@ -1586,10 +1618,11 @@ fn segment_names(vfs: &SimVfs) -> Vec<String> {
 
 /// WAL segment format check under a current manifest through the engine: the only (frameless)
 /// segment, header-only or with a zero tail to the segment size (a preallocated one), or a
-/// later one whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a segment
-/// whose byte 7 is 1 (header-only, with a zero tail, or with frames), are `UnsupportedFormat` at
-/// `open` on every storage before anything is written, `DatabaseExists` at `create`, nothing
-/// changed; the last, frameless segment with byte 7 = 0 is a torn tail.
+/// later one whose header is patched to format 2–6, 8 or 255 (CRC recomputed), legacy `NXWAL`
+/// format 6, and a segment whose byte 7 is 1 (header-only, with a zero tail, or with frames),
+/// are `UnsupportedFormat` at `open` on every storage before anything is written,
+/// `DatabaseExists` at `create`, nothing changed; the last, frameless segment with byte 7 = 0
+/// is a torn tail.
 #[test]
 fn a_segment_of_another_format_is_refused_through_the_engine() {
     // `current_database` with a small segment size: several segments, every one read.
@@ -1599,7 +1632,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
         vfs
     };
     let mut cases: Vec<(String, SimVfs, String, u8)> = Vec::new();
-    for found in [2u8, 3, 4, 5, 7, 255] {
+    for found in [2u8, 3, 4, 5, 6, 8, 255] {
         let vfs = empty_database(7);
         let only = segment_names(&vfs)[0].clone();
         rewrite(&vfs, &only, |data| {
@@ -1636,6 +1669,17 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
             found,
         ));
     }
+    let vfs = several();
+    let later = segment_names(&vfs)[1].clone();
+    rewrite(&vfs, &later, |data| {
+        rizzdb_log::testing::patch_segment_legacy_nx(data, 6);
+    });
+    cases.push((
+        "a later legacy NXWAL format 6 segment".to_owned(),
+        vfs,
+        later,
+        6,
+    ));
     let vfs = empty_database(7);
     let only = segment_names(&vfs)[0].clone();
     rewrite(&vfs, &only, |data| data[7] = 1);
@@ -1676,7 +1720,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
 }
 
 /// A segment wholly below the manifest's
-/// replay start is not read, so a header of another format there (older 2–5, newer 7, P0 1)
+/// replay start is not read, so a header of another format there (older 2–6, newer 8, P0 1)
 /// does not prevent `open`, on every storage. The components are at 16 and the WAL holds every
 /// record from 1 in segments 1, 5, 9, 13 and 17; the first four are covered. The first segment
 /// read (17) of another format is refused.
@@ -1700,7 +1744,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
         }
     };
     for covered in [1u64, 9, 13] {
-        for found in [2u8, 3, 4, 5, 7, 1] {
+        for found in [2u8, 3, 4, 5, 6, 8, 1] {
             let case = format!("segment {covered}, format {found}");
             for storage in STORAGES {
                 let vfs = fixture(&builder, 1);
@@ -1718,7 +1762,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
             }
         }
     }
-    for found in [2u8, 3, 4, 5, 7, 1] {
+    for found in [2u8, 3, 4, 5, 6, 8, 1] {
         let vfs = fixture(&builder, 1);
         let name = segment_name(Timestamp::new(17));
         rewrite(&vfs, &name, |data| patch(data, found));

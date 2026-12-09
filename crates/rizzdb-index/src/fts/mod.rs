@@ -6,7 +6,7 @@
 //! - **Normalization:** ASCII lowercasing, Latin diacritics folding (`á→a`, `č→c`, `ř→r`,
 //!   `ü→u`, `é→e`, …), light English plural stemming, and hyphen/slash compound folding so
 //!   `"wifi"` matches `"Wi-Fi 7"` and `"usbc"` matches `"USB-C"`.
-//! - **Lazy disk-backed blocked dictionary (`RZFTS003`, format v3):** Persisted `.fts` segments
+//! - **Lazy disk-backed blocked dictionary (`RZFTS\0\0\x04`, format v4):** Persisted `.fts` segments
 //!   store a compact front-coded sorted term dictionary in 128-term CRC32C-checked blocks with
 //!   a tiny sparse index loaded at open (`O(vocab / 128)` RAM). Singleton postings (`df == 1`,
 //!   such as unique SKUs) are stored inline as a 4-byte `doc_id` inside the dictionary entry
@@ -35,12 +35,12 @@ use roaring::RoaringBitmap;
 /// entire vocabulary).
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 
-/// Magic header & footer tag for lazy disk-backed blocked `.fts` files.
-const MAGIC_V4: &[u8; 8] = b"RZFTS004";
+/// Magic header & footer tag for lazy disk-backed blocked `.fts` files (ADR-0046, ADR-0053).
+const MAGIC_V4: &[u8; 8] = b"RZFTS\0\0\x04";
 
 /// The `.fts` file format version: 4 adds a 1024-bit per-block Bloom filter (`BLOCK_BLOOM_BYTES`
 /// = 128 B) in the sparse block index for O(1) negative lookups and sub-millisecond automaton typo
-/// pruning; older versions (1, 2, 3) are automatically rebuilt on open.
+/// pruning; older versions (1, 2, 3) and pre-unification magics are automatically rebuilt on open.
 const FORMAT_VERSION: u32 = 4;
 
 /// Number of sorted terms packed into each front-coded dictionary block.
@@ -80,7 +80,7 @@ use automaton::{
 use disk::{
     BaseTermCursor, BoundedCache, DictEntry, DiskFtsSegment, SliceReadFile, SparseBlockRef,
     StreamWriter, flush_dict_block, write_posting_bm, write_posting_set,
-    write_v3_header_and_doc_lengths, write_v3_sparse_and_footer,
+    write_v4_header_and_doc_lengths, write_v4_sparse_and_footer,
 };
 use tokenize::tokenize_query;
 use wand::{
@@ -204,7 +204,7 @@ impl PostingSet {
 }
 
 /// Compact hybrid inverted roaring-bitmap Full-Text Search index: an optional lazy disk-backed
-/// base segment (`RZFTS003`) overlaid with a small in-memory delta and tombstone bitmap for
+/// base segment (`RZFTS\0\0\x04`) overlaid with a small in-memory delta and tombstone bitmap for
 /// recent commits.
 #[derive(Clone, Debug, Default)]
 pub struct FtsIndex {
@@ -406,7 +406,7 @@ impl FtsIndex {
     }
 
     /// Streams this [`FtsIndex`] (merging any lazy disk base + live delta + tombstones in O(1)
-    /// memory) and its `persisted_ts` into an append-only byte sink in format v3 (`RZFTS003`).
+    /// memory) and its `persisted_ts` into an append-only byte sink in format v4 (`RZFTS\0\0\x04`).
     ///
     /// # Errors
     ///
@@ -416,7 +416,7 @@ impl FtsIndex {
         F: FnMut(&[u8]) -> Result<()>,
     {
         let mut w = StreamWriter::new(&mut sink);
-        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &self.doc_lengths)?;
+        let doc_lengths_offset = write_v4_header_and_doc_lengths(&mut w, &self.doc_lengths)?;
 
         // 3. Streaming 2-way merge of base disk segment (minus tombstones) and live delta.
         let mut base_cur = self.base.as_deref().map(BaseTermCursor::new);
@@ -544,7 +544,7 @@ impl FtsIndex {
         }
         flush_dict_block(&mut w, &mut pending_block, &mut sparse_index)?;
 
-        write_v3_sparse_and_footer(
+        write_v4_sparse_and_footer(
             &mut w,
             persisted_ts,
             self.doc_count,
@@ -557,7 +557,7 @@ impl FtsIndex {
     }
 
     /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
-    /// CRC32C-checked v3 (`RZFTS003`) binary buffer.
+    /// CRC32C-checked v4 (`RZFTS\0\0\x04`) binary buffer.
     pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.memory_bytes().min(16 * 1024 * 1024));
         let _ = self.write_with_ts(persisted_ts, |chunk| {
@@ -567,7 +567,7 @@ impl FtsIndex {
         out
     }
 
-    /// Lazily opens a persisted v3 (`RZFTS003`) `.fts` file from a random-access
+    /// Lazily opens a persisted v4 (`RZFTS\0\0\x04`) `.fts` file from a random-access
     /// [`VfsReadFile`]: reads only the 12-byte header, 76-byte footer, `doc_lengths`, and the
     /// tiny sparse block index (`O(vocab / 128)`), leaving dictionary blocks and posting bitmaps
     /// on disk until queried.
@@ -751,7 +751,7 @@ impl FtsIndex {
         ))
     }
 
-    /// Decodes a CRC32C-checked v3 (`RZFTS003`) buffer written by [`FtsIndex::encode_with_ts`].
+    /// Decodes a CRC32C-checked v4 (`RZFTS\0\0\x04`) buffer written by [`FtsIndex::encode_with_ts`].
     ///
     /// # Errors
     ///
