@@ -74,7 +74,8 @@ push superseded this run.
 Full checks, once at issue close (`scripts/check-closeout.py`, or `gh workflow run nightly.yml`):
 
 ```bash
-scripts/check-closeout.py                            # full matrix (`--fast` skips lsm-tiny/storage-column)
+scripts/check-closeout.py --fast                     # fast local closeout (~3-4 min: all static/doc/loom/plain/per-crate + ci tests; `--from STEP` resumes)
+scripts/check-closeout.py                            # full matrix (+ debug workspace slow tests, release differentials, lsm-tiny, storage-column)
 cargo nextest run --workspace
 cargo test --doc --workspace
 scripts/check-closeout.py --differentials            # release differentials scoped to .config/nextest.toml

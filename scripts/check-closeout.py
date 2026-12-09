@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Run the pre-push or full issue-close verification matrix from AGENTS.md in one command.
+"""Run the pre-push, fast closeout, or full verification matrix from AGENTS.md in one command.
 
 Usage:
-    scripts/check-closeout.py [--pre-push | --fast | --differentials] [--dry-run]
+    scripts/check-closeout.py [--pre-push | --fast | --differentials] [--from STEP] [--dry-run]
 
-`--pre-push` runs the fast local pre-push gate (`fmt`, `clippy --all-targets`, cached
-`xtask check-disallowed`, `records check`, and scoped `--profile ci` tests excluding
-`rizzdb-bench`); CI `fast` additionally checks `--lib --bins`, `cargo doc`, uncached `xtask`,
-and `frontend`.
-`--fast` runs the full closeout matrix except the two alternate-mode workspace test runs
-(`RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column`), which also run in CI's nightly workflow.
-`--differentials` runs only the release differentials command, dynamically scoped to the exact
-crates and test binaries selected by `[profile.differentials]` in `.config/nextest.toml`.
-`--dry-run` prints the commands without executing them.
+Modes (ordered fail-fast from quickest static/lint checks to heaviest test suites):
+- `--pre-push`: fast local pre-push gate (~2 min): `fmt`, `records check`, cached `xtask`,
+  `clippy --all-targets`, and `nextest --exclude rizzdb-bench --profile ci`.
+- `--fast`: fast local issue-close gate (~3-4 min): all CI/static/feature/doc/loom/plain/release-clippy
+  checks plus `nextest --profile ci`, skipping slow debug workspace crash-loops, release
+  differentials, `RIZZDB_LSM_TINY=1`, and `RIZZDB_STORAGE=column` (all covered by `nightly.yml`).
+- default (no mode flag): full local closeout matrix including `nextest --workspace`, scoped
+  release differentials, `RIZZDB_LSM_TINY=1`, and `RIZZDB_STORAGE=column`.
+- `--differentials`: only the scoped release differentials command selected by
+  `[profile.differentials]` in `.config/nextest.toml`.
+
+Use `--from STEP` (case-insensitive substring match against step labels) to resume after fixing a
+failure without re-running earlier steps, and `--dry-run` to print the plan without executing it.
 """
 
 from __future__ import annotations
@@ -49,6 +53,8 @@ CI_NEXTEST_CMD = [
     "--profile",
     "ci",
 ]
+
+Step = tuple[str, list[str], dict[str, str]]
 
 
 def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str], bool, list[str]]:
@@ -101,27 +107,31 @@ def steps(
     fast: bool,
     differentials_only: bool = False,
     pre_push: bool = False,
-) -> list[tuple[str, list[str], dict[str, str]]]:
-    """Return `(label, argv, extra_env)` tuples for the verification matrix."""
+) -> list[Step]:
+    """Return `(label, argv, extra_env)` tuples ordered fail-fast for the chosen mode."""
     if pre_push:
         return [
             ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
+            ("records check", [sys.executable, "scripts/records.py", "check"], {}),
+            ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {}),
             (
                 "clippy (all targets)",
                 ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
                 {},
             ),
-            ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {}),
-            ("records check", [sys.executable, "scripts/records.py", "check"], {}),
             ("nextest (ci)", list(CI_NEXTEST_CMD), {}),
         ]
 
-    diff_step = ("nextest (release differentials)", differentials_cmd(), {})
+    diff_step: Step = ("nextest (release differentials)", differentials_cmd(), {})
     if differentials_only:
         return [diff_step]
 
-    plan: list[tuple[str, list[str], dict[str, str]]] = [
+    # Fail-fast prefix shared by `--fast` and full closeout: cheapest static, feature, and
+    # compilation gates run before multi-minute test matrices.
+    plan: list[Step] = [
         ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
+        ("records check", [sys.executable, "scripts/records.py", "check"], {}),
+        ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {"XTASK_NO_CACHE": "1"}),
         (
             "clippy (all targets)",
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
@@ -133,40 +143,6 @@ def steps(
             {},
         ),
         (
-            "clippy (release)",
-            ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"],
-            {},
-        ),
-        ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {"XTASK_NO_CACHE": "1"}),
-        ("records check", [sys.executable, "scripts/records.py", "check"], {}),
-        ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
-        (
-            "rustdoc (all features)",
-            ["cargo", "doc", "--workspace", "--no-deps", "--all-features"],
-            {"RUSTDOCFLAGS": "-D warnings"},
-        ),
-        ("doctests", ["cargo", "test", "--doc", "--workspace"], {}),
-        ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
-        diff_step,
-        (
-            "loom tests",
-            [
-                "cargo",
-                "test",
-                "-p",
-                "rizzdb-txn",
-                "-p",
-                "rizzdb-lsm",
-                "-p",
-                "rizzdb-index",
-                "--release",
-                "--lib",
-                "loom_",
-            ],
-            {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
-        ),
-        ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
-        (
             "cargo check -p rizzdb --no-default-features",
             ["cargo", "check", "-p", "rizzdb", "--no-default-features", "--all-targets"],
             {},
@@ -174,12 +150,71 @@ def steps(
     ]
     for crate in PER_CRATE:
         plan.append((f"cargo check -p {crate}", ["cargo", "check", "-p", crate, "--all-targets"], {}))
-    if not fast:
-        plan.append(("nextest (RIZZDB_LSM_TINY=1)", ["cargo", "nextest", "run", "--workspace"], {"RIZZDB_LSM_TINY": "1"}))
-        plan.append(
-            ("nextest (RIZZDB_STORAGE=column)", ["cargo", "nextest", "run", "--workspace"], {"RIZZDB_STORAGE": "column"})
-        )
+
+    plan.extend(
+        [
+            (
+                "loom tests",
+                [
+                    "cargo",
+                    "test",
+                    "-p",
+                    "rizzdb-txn",
+                    "-p",
+                    "rizzdb-lsm",
+                    "-p",
+                    "rizzdb-index",
+                    "--release",
+                    "--lib",
+                    "loom_",
+                ],
+                {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
+            ),
+            ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
+            ("doctests", ["cargo", "test", "--doc", "--workspace"], {}),
+            ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
+            (
+                "rustdoc (all features)",
+                ["cargo", "doc", "--workspace", "--no-deps", "--all-features"],
+                {"RUSTDOCFLAGS": "-D warnings"},
+            ),
+            (
+                "clippy (release)",
+                ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"],
+                {},
+            ),
+        ]
+    )
+
+    if fast:
+        plan.append(("nextest (ci)", list(CI_NEXTEST_CMD), {}))
+        return plan
+
+    plan.extend(
+        [
+            ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
+            diff_step,
+            ("nextest (RIZZDB_LSM_TINY=1)", ["cargo", "nextest", "run", "--workspace"], {"RIZZDB_LSM_TINY": "1"}),
+            (
+                "nextest (RIZZDB_STORAGE=column)",
+                ["cargo", "nextest", "run", "--workspace"],
+                {"RIZZDB_STORAGE": "column"},
+            ),
+        ]
+    )
     return plan
+
+
+def slice_from_step(plan: list[Step], from_step: str | None) -> list[Step]:
+    """Slice `plan` starting at the first step whose label matches `from_step` (case-insensitive)."""
+    if not from_step:
+        return plan
+    needle = from_step.lower()
+    for i, (label, _, _) in enumerate(plan):
+        if needle in label.lower():
+            return plan[i:]
+    available = ", ".join(label for label, _, _ in plan)
+    raise ValueError(f"--from {from_step!r} did not match any step (available: {available})")
 
 
 def main(argv: list[str]) -> int:
@@ -188,23 +223,40 @@ def main(argv: list[str]) -> int:
     mode.add_argument(
         "--pre-push",
         action="store_true",
-        help="run the fast local pre-push gate (fmt, clippy, cached xtask, records, scoped ci nextest)",
+        help="run the fast local pre-push gate (fmt, records, cached xtask, clippy, scoped ci nextest)",
     )
-    mode.add_argument("--fast", action="store_true", help="skip RIZZDB_LSM_TINY and RIZZDB_STORAGE=column runs")
+    mode.add_argument(
+        "--fast",
+        action="store_true",
+        help="run all fast/static/doc/loom/plain/release-clippy gates + ci nextest (skip heavy nightly matrices)",
+    )
     mode.add_argument(
         "--differentials",
         action="store_true",
         help="run only the scoped release differentials step",
     )
+    parser.add_argument(
+        "--from",
+        dest="from_step",
+        metavar="STEP",
+        help="resume from the first step whose label contains STEP (case-insensitive)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print commands without executing them")
     args = parser.parse_args(argv)
 
-    total_start = time.monotonic()
-    for label, cmd, extra_env in steps(
+    plan = steps(
         args.fast,
         differentials_only=args.differentials,
         pre_push=args.pre_push,
-    ):
+    )
+    try:
+        plan = slice_from_step(plan, args.from_step)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    total_start = time.monotonic()
+    for label, cmd, extra_env in plan:
         prefix = " ".join(f"{k}={v!r}" for k, v in extra_env.items())
         shown = f"{prefix} {' '.join(cmd)}".strip()
         print(f"==> {label}: {shown}", flush=True)
