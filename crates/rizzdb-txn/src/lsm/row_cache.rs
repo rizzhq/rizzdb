@@ -12,9 +12,13 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicUsize, fence as atomic_fence};
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicUsize, fence as atomic_fence};
+
+use rizzdb_base::sync::{AtomicU64, Mutex, MutexGuard, Ordering, lock};
 use rizzdb_core::{Row, RowId, Timestamp};
 
 const SHARDS: usize = 16;
@@ -324,7 +328,6 @@ impl RowCache {
         let shards = if shard_capacity == 0 {
             Vec::new().into_boxed_slice()
         } else {
-            // lock: leaf (sharded RowCache)
             (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect()
         };
         Self {
@@ -344,11 +347,23 @@ impl RowCache {
         self.entries.load(Ordering::Relaxed) == 0
     }
 
+    /// Writer-side check paired with `write_gen.fetch_add(1, Release)` and `insert_if_clean`'s
+    /// `entries.fetch_add(1, Relaxed)` -> `fence(SeqCst)` -> `write_gen.load(Acquire)` Dekker
+    /// handshake: guarantees that a concurrent reader populating an initially empty cache either
+    /// observes the bumped `write_gen` and aborts its insert, or is observed here so the writer
+    /// invalidates it.
+    #[inline]
+    pub(crate) fn has_entries_for_writer(&self) -> bool {
+        if self.shard_capacity == 0 {
+            return false;
+        }
+        atomic_fence(Ordering::SeqCst);
+        self.entries.load(Ordering::Acquire) != 0
+    }
+
     #[inline]
     fn shard(&self, key: &[u8]) -> MutexGuard<'_, Shard> {
-        self.shards[shard_index(key)]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.shards[shard_index(key)])
     }
 
     fn apply_delta(&self, delta: isize) {
@@ -420,9 +435,7 @@ impl RowCache {
             if starts[s] == end {
                 continue;
             }
-            let shard = self.shards[s]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let shard = lock(&self.shards[s]);
             for &i in &order[starts[s]..end] {
                 let (start, len, seq) = specs[i];
                 let key = &arena[start as usize..(start + len) as usize];
@@ -437,6 +450,10 @@ impl RowCache {
 
     /// Populates `key` on a read miss only if `write_gen` has not changed since before the
     /// miss read started.
+    ///
+    /// Announces the pending fill with `entries.fetch_add(1, SeqCst)` *before* reading
+    /// `write_gen.load(SeqCst)` while holding the shard lock, closing both the unlock-to-count
+    /// scheduling window and StoreLoad reordering against `LsmAuthority::apply`.
     pub(crate) fn insert_if_clean(
         &self,
         key: &[u8],
@@ -453,14 +470,17 @@ impl RowCache {
         if charge > self.shard_capacity {
             return;
         }
-        let delta = {
-            let mut s = self.shard(key);
-            if write_gen.load(Ordering::Acquire) != expected_gen {
-                return;
-            }
-            s.put(key, valid_from, row_id, row, charge, self.shard_capacity)
-        };
-        self.apply_delta(delta);
+        let mut s = self.shard(key);
+        self.entries.fetch_add(1, Ordering::Relaxed);
+        atomic_fence(Ordering::SeqCst);
+        if write_gen.load(Ordering::Acquire) != expected_gen {
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let delta = s.put(key, valid_from, row_id, row, charge, self.shard_capacity);
+        // Net count change adjusts for the optimistic `+1` reservation above while still holding
+        // the shard lock so `entries` never drops to 0 before the entry is visible.
+        self.apply_delta(delta - 1);
     }
 
     /// Updates or removes `key` if it is already cached (called by `LsmAuthority::apply`).
@@ -471,26 +491,29 @@ impl RowCache {
         commit_ts: Timestamp,
         value: Option<(RowId, Row)>,
     ) {
-        if self.shard_capacity == 0 || self.entries.load(Ordering::Relaxed) == 0 {
+        if self.shard_capacity == 0 || self.entries.load(Ordering::Acquire) == 0 {
             return;
         }
-        let delta = {
-            let mut s = self.shard(key);
-            s.update_if_present(key, commit_ts, value, self.shard_capacity)
-        };
+        let mut s = self.shard(key);
+        let delta = s.update_if_present(key, commit_ts, value, self.shard_capacity);
         self.apply_delta(delta);
     }
 
-    /// Drops all cached entries (called on schema change / DDL).
+    /// Drops all cached entries (called on schema change / DDL / bulk load under an odd
+    /// `write_gen`). Subtracts the exact per-shard removed count under each shard lock so
+    /// concurrent aborted `insert_if_clean` reservations cannot underflow `entries`.
     pub(crate) fn clear(&self) {
         if self.shard_capacity == 0 {
             return;
         }
+        atomic_fence(Ordering::SeqCst);
         for shard in &self.shards {
-            let mut s = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            s.clear();
+            let mut s = lock(shard);
+            let removed = s.clear();
+            if removed > 0 {
+                self.entries.fetch_sub(removed, Ordering::Relaxed);
+            }
         }
-        self.entries.store(0, Ordering::Relaxed);
     }
 }
 
@@ -569,5 +592,165 @@ mod tests {
                 assert_eq!(row.values()[0], Value::Int64(i_u64 as i64));
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn empty_cache_concurrent_fill_never_retains_superseded_or_deleted_row() {
+        let k = b"hot-pk";
+        let old_row = Row::new(vec![Value::Int64(1), Value::Int64(10)]);
+        let new_row = Row::new(vec![Value::Int64(1), Value::Int64(20)]);
+        for iter in 0..200u64 {
+            let cache = std::sync::Arc::new(RowCache::new(64 * 1024));
+            let wgen = std::sync::Arc::new(AtomicU64::new(0));
+            let c_reader = std::sync::Arc::clone(&cache);
+            let w_reader = std::sync::Arc::clone(&wgen);
+            let r_old = old_row.clone();
+            let delete_case = iter % 2 == 0;
+            let r_new = new_row.clone();
+
+            let reader = std::thread::spawn(move || {
+                c_reader.insert_if_clean(k, Timestamp::new(1), RowId::new(1), r_old, &w_reader, 0);
+            });
+            wgen.fetch_add(1, Ordering::SeqCst);
+            if cache.has_entries_for_writer() {
+                let next = if delete_case {
+                    None
+                } else {
+                    Some((RowId::new(1), r_new.clone()))
+                };
+                cache.update_if_present(k, Timestamp::new(2), next);
+            }
+            wgen.fetch_add(1, Ordering::Release);
+            reader.join().unwrap();
+
+            let got = cache.get(k, Timestamp::new(2));
+            if delete_case {
+                assert!(got.is_none(), "iter {iter}: deleted row lingered in cache");
+                assert!(cache.is_empty(), "iter {iter}: entries counter drifted");
+            } else if let Some((_, row)) = got {
+                assert_eq!(
+                    row.values()[1],
+                    Value::Int64(20),
+                    "iter {iter}: stale superseded row lingered in cache"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clear_with_aborted_insert_keeps_entries_exact() {
+        let cache = RowCache::new(64 * 1024);
+        let wgen = AtomicU64::new(0);
+        let k = b"k";
+        let r = Row::new(vec![Value::Int64(1)]);
+        cache.insert_if_clean(k, Timestamp::new(1), RowId::new(1), r.clone(), &wgen, 0);
+        assert!(!cache.is_empty());
+
+        // Bumped write_gen causes insert_if_clean to roll back its reservation cleanly.
+        wgen.fetch_add(1, Ordering::SeqCst);
+        cache.insert_if_clean(b"k2", Timestamp::new(1), RowId::new(2), r, &wgen, 0);
+        cache.clear();
+        wgen.fetch_add(1, Ordering::SeqCst);
+        assert!(cache.is_empty());
+        assert_eq!(cache.entries.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::thread;
+    use rizzdb_core::Value;
+
+    /// Exhaustive loom proof that populating an initially empty `RowCache` concurrently with an
+    /// `LsmAuthority::apply` update or delete can never leave the stale row visible at `commit_ts`.
+    #[test]
+    fn loom_row_cache_empty_fast_path_coherency() {
+        for delete_case in [false, true] {
+            loom::model(move || {
+                let cache = Arc::new(RowCache::new(64 * 1024));
+                let wgen = Arc::new(AtomicU64::new(0));
+                let c_reader = Arc::clone(&cache);
+                let w_reader = Arc::clone(&wgen);
+
+                let reader = thread::spawn(move || {
+                    let old_row = Row::new(vec![Value::Int64(1), Value::Int64(10)]);
+                    c_reader.insert_if_clean(
+                        b"pk",
+                        Timestamp::new(1),
+                        RowId::new(1),
+                        old_row,
+                        &w_reader,
+                        0,
+                    );
+                });
+
+                wgen.fetch_add(1, Ordering::SeqCst);
+                if cache.has_entries_for_writer() {
+                    let next = if delete_case {
+                        None
+                    } else {
+                        Some((
+                            RowId::new(1),
+                            Row::new(vec![Value::Int64(1), Value::Int64(20)]),
+                        ))
+                    };
+                    cache.update_if_present(b"pk", Timestamp::new(2), next);
+                }
+                wgen.fetch_add(1, Ordering::SeqCst);
+
+                reader.join().unwrap();
+
+                let got = cache.get(b"pk", Timestamp::new(2));
+                if delete_case {
+                    assert!(got.is_none(), "deleted row survived in RowCache");
+                    assert_eq!(cache.entries.load(Ordering::SeqCst), 0);
+                } else if let Some((_, row)) = got {
+                    assert_eq!(
+                        row.values()[1],
+                        Value::Int64(20),
+                        "superseded row survived in RowCache"
+                    );
+                    assert_eq!(cache.entries.load(Ordering::SeqCst), 1);
+                } else {
+                    assert_eq!(cache.entries.load(Ordering::SeqCst), 0);
+                }
+            });
+        }
+    }
+
+    /// Exhaustive loom proof that `RowCache::clear` racing `insert_if_clean` never leaves a stale
+    /// entry and never underflows the `entries` counter.
+    #[test]
+    fn loom_row_cache_clear_concurrent_with_insert() {
+        loom::model(|| {
+            let cache = Arc::new(RowCache::new(64 * 1024));
+            let wgen = Arc::new(AtomicU64::new(0));
+            let c_reader = Arc::clone(&cache);
+            let w_reader = Arc::clone(&wgen);
+
+            let reader = thread::spawn(move || {
+                let old_row = Row::new(vec![Value::Int64(1)]);
+                c_reader.insert_if_clean(
+                    b"pk",
+                    Timestamp::new(1),
+                    RowId::new(1),
+                    old_row,
+                    &w_reader,
+                    0,
+                );
+            });
+
+            wgen.fetch_add(1, Ordering::SeqCst);
+            cache.clear();
+            wgen.fetch_add(1, Ordering::SeqCst);
+
+            reader.join().unwrap();
+
+            assert!(cache.get(b"pk", Timestamp::new(2)).is_none());
+            assert_eq!(cache.entries.load(Ordering::SeqCst), 0);
+        });
     }
 }

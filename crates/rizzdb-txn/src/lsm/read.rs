@@ -545,7 +545,7 @@ impl TableReader for LsmAuthority {
         if let Some(hit) = self.row_cache.get(key_bytes, ts) {
             return Ok(Some(hit));
         }
-        let wgen = self.write_gen.load(std::sync::atomic::Ordering::Acquire);
+        let wgen = self.write_gen.load(Ordering::Acquire);
         // One root for both trees (review 13b-6).
         let root = self.load();
         let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
@@ -585,7 +585,7 @@ impl TableReader for LsmAuthority {
         if let Some(hit) = self.row_cache.get(key_bytes, ts) {
             return Ok(Some(hit));
         }
-        let wgen = self.write_gen.load(std::sync::atomic::Ordering::Acquire);
+        let wgen = self.write_gen.load(Ordering::Acquire);
         let root = self.load();
         let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
             return Ok(None);

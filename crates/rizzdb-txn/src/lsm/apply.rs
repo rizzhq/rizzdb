@@ -143,11 +143,10 @@ impl ApplySink for LsmAuthority {
             "an apply carries the table's mutations"
         );
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-        // Mark write in progress (odd gen) so concurrent read-miss fills skip
-        // inserting stale rows while mutations are being applied.
-        self.write_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        let cache_active = !self.row_cache.is_empty();
+        // Mark write in progress (odd gen) with SeqCst before checking whether the row cache
+        // has any live or in-flight entries (Dekker handshake with `RowCache::insert_if_clean`).
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+        let cache_active = self.row_cache.has_entries_for_writer();
         debug_assert!(
             commit_ts.get() > self.applied.load(Ordering::Relaxed),
             "commits apply in order"
@@ -240,8 +239,7 @@ impl ApplySink for LsmAuthority {
         }
         self.applied.store(commit_ts.get(), Ordering::Release);
         // Mark write complete (even gen) before releasing the writer lock.
-        self.write_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
         drop(w);
     }
 
@@ -255,8 +253,7 @@ impl ApplySink for LsmAuthority {
     fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
         let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
         let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
-        self.write_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
         self.row_cache.clear();
         let w: &mut MemWriter = &mut guard;
         let old = self.schema();
@@ -273,7 +270,6 @@ impl ApplySink for LsmAuthority {
             *w = self.fresh_writer(&w.trees());
             self.publish_mem(Self::mem_root(w), None);
         }
-        self.write_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
     }
 }

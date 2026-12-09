@@ -161,7 +161,7 @@ impl LsmAuthority {
             } else {
                 0
             }),
-            write_gen: std::sync::atomic::AtomicU64::new(0),
+            write_gen: AtomicU64::new(0),
         }
     }
 
@@ -1102,8 +1102,7 @@ impl LsmAuthority {
         load_ts: Timestamp,
         wal_now: u64,
     ) {
-        self.write_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
         self.row_cache.clear();
         self.next_sequence
             .store(entry.next_sequence, Ordering::Relaxed);
@@ -1120,7 +1119,6 @@ impl LsmAuthority {
         }
         self.swap_version(version, None, 0);
         self.applied.store(load_ts.get(), Ordering::Release);
-        self.write_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
     }
 }

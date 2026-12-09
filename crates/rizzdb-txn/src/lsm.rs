@@ -176,7 +176,7 @@ pub struct LsmAuthority {
     row_cache: RowCache,
     /// Even/odd generation bracket around `apply` / `schema_changed` guarding cache
     /// miss population against concurrent writes.
-    write_gen: std::sync::atomic::AtomicU64,
+    write_gen: AtomicU64,
 }
 
 fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
