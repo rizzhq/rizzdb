@@ -802,14 +802,15 @@ impl<'a> Lint<'a> {
             return Err("clippy.toml lists no disallowed path".into());
         }
         let stamp_path = self.root.join("target/xtask-clippy-fixture.stamp");
-        let stamp = self.clippy_fixture_stamp(&toml)?;
         let no_cache = std::env::var_os("XTASK_NO_CACHE").is_some_and(|v| !v.is_empty());
-        if !no_cache && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
-        {
-            println!(
-                "check-disallowed: ok ({expected}/{expected} methods and types flagged, cached)"
-            );
-            return Ok(());
+        if !no_cache {
+            let stamp = self.clippy_fixture_stamp(&toml)?;
+            if std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
+                println!(
+                    "check-disallowed: ok ({expected}/{expected} methods and types flagged, cached)"
+                );
+                return Ok(());
+            }
         }
         let (ok, output) = self.cargo(
             &self.root.join("tests/fixtures/disallowed"),
@@ -840,6 +841,7 @@ impl<'a> Lint<'a> {
             ));
         }
         if let Some(parent) = stamp_path.parent() {
+            let stamp = self.clippy_fixture_stamp(&toml)?;
             let _ = std::fs::create_dir_all(parent);
             let _ = std::fs::write(&stamp_path, &stamp);
         }
@@ -848,7 +850,8 @@ impl<'a> Lint<'a> {
     }
 
     /// Deterministic FNV-1a fingerprint over every file that can change the `clippy.toml` fixture
-    /// check's outcome.
+    /// check's outcome. `tests/fixtures/disallowed/Cargo.lock` is untracked and absent on fresh
+    /// checkouts until clippy runs, so it is hashed when present.
     fn clippy_fixture_stamp(&self, clippy_toml: &str) -> Res<String> {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
@@ -863,12 +866,20 @@ impl<'a> Lint<'a> {
         for rel in [
             "rust-toolchain.toml",
             "tests/fixtures/disallowed/Cargo.toml",
-            "tests/fixtures/disallowed/Cargo.lock",
             "tests/fixtures/disallowed/src/main.rs",
         ] {
             let data = std::fs::read(self.root.join(rel))
                 .map_err(|e| format!("cannot read {rel}: {e}"))?;
             mix(&data);
+        }
+        match std::fs::read(self.root.join("tests/fixtures/disallowed/Cargo.lock")) {
+            Ok(data) => mix(&data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => mix(b"<missing>"),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read tests/fixtures/disallowed/Cargo.lock: {e}"
+                ));
+            }
         }
         Ok(format!("{h:016x}\n"))
     }
