@@ -1,0 +1,338 @@
+use super::*;
+use rizzdb_base::sync::{AtomicU64, Ordering as AtomicOrdering};
+
+struct CountingInner {
+    data: Vec<u8>,
+    bytes_read: AtomicU64,
+    reads: AtomicU64,
+}
+
+#[derive(Clone)]
+struct CountingReadFile(Arc<CountingInner>);
+
+impl CountingReadFile {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(CountingInner {
+            data: bytes,
+            bytes_read: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+        }))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.0.bytes_read.load(AtomicOrdering::Relaxed)
+    }
+}
+
+impl VfsReadFile for CountingReadFile {
+    fn len(&self) -> Result<u64> {
+        Ok(self.0.data.len() as u64)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let start = usize::try_from(offset)
+            .unwrap_or(self.0.data.len())
+            .min(self.0.data.len());
+        let end = start.saturating_add(len).min(self.0.data.len());
+        let slice = &self.0.data[start..end];
+        self.0
+            .bytes_read
+            .fetch_add(slice.len() as u64, AtomicOrdering::Relaxed);
+        self.0.reads.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(slice.to_vec())
+    }
+}
+
+#[test]
+fn plurals_stem_to_their_singular_on_both_sides() {
+    let stemmed = |w: &str| tokenize(w, false);
+    for (plural, singular) in [
+        ("Laptops", "laptop"),
+        ("batteries", "battery"),
+        ("boxes", "box"),
+        ("switches", "switch"),
+        ("classes", "class"),
+        ("headphones", "headphone"),
+        ("SSDs", "ssd"),
+    ] {
+        assert_eq!(stemmed(plural), stemmed(singular), "{plural}");
+        assert_eq!(stemmed(plural), vec![singular.to_owned()], "{plural}");
+    }
+    // Short, numeric and `-ss` / `-us` / `-is` words stay.
+    for w in ["gps", "4ks", "glass", "bus", "axis"] {
+        assert_eq!(stemmed(w), vec![w.to_owned()], "{w}");
+    }
+    let mut idx = FtsIndex::default();
+    idx.insert_doc(7, "Kinetix Apex Book", "laptops notebook");
+    assert_eq!(idx.search("laptop", None, 10).total_hits, 1);
+    assert_eq!(idx.search("Notebooks", None, 10).total_hits, 1);
+}
+
+#[test]
+fn tokenize_folds_diacritics_and_hyphen_compounds() {
+    let idx_toks = tokenize("Wi-Fi 7 USB-C Příliš žluťoučký kůň", true);
+    assert!(idx_toks.contains(&"wifi".to_string()));
+    assert!(idx_toks.contains(&"wi".to_string()));
+    assert!(idx_toks.contains(&"fi".to_string()));
+    assert!(idx_toks.contains(&"7".to_string()));
+    assert!(idx_toks.contains(&"usbc".to_string()));
+    assert!(idx_toks.contains(&"prilis".to_string()));
+    assert!(idx_toks.contains(&"zlutoucky".to_string()));
+    assert!(idx_toks.contains(&"kun".to_string()));
+
+    assert_eq!(tokenize("Wi-Fi 7", false), vec!["wifi", "7"]);
+    assert_eq!(tokenize("wifi 7", false), vec!["wifi", "7"]);
+}
+
+#[test]
+fn fts_matches_hyphenated_prefix_typo_and_ranks_title_first() {
+    let mut idx = FtsIndex::new();
+    idx.insert_doc(1, "Asus RT-BE96U Router", "Quad-band Wi-Fi 7 10GbE USB-C");
+    idx.insert_doc(2, "Wi-Fi 7 Mesh Pro", "Tri-band wireless mesh system");
+    idx.insert_doc(3, "Samsung Galaxy S25 Ultra", "AMOLED 120Hz 5G USB-C");
+    idx.insert_doc(4, "Apple MacBook Pro 16", "M4 Max 64GB OLED laptop");
+
+    // 1. "wifi" matches BOTH "Wi-Fi 7" docs, ranking title hit (#2) above body hit (#1).
+    let r = idx.search("wifi", None, 10);
+    assert_eq!(r.total_hits, 2);
+    assert_eq!(r.top_docs[0].0, 2);
+    assert_eq!(r.top_docs[1].0, 1);
+    assert!(!r.used_typo_fallback);
+
+    // 2. "usbc" matches both "USB-C" docs.
+    let r_usb = idx.search("usbc", None, 10);
+    assert_eq!(r_usb.total_hits, 2);
+    assert!(r_usb.matched.contains(1));
+    assert!(r_usb.matched.contains(3));
+
+    // 3. Prefix matching ("sam" -> "samsung").
+    let r_pre = idx.search("sam", None, 10);
+    assert_eq!(r_pre.total_hits, 1);
+    assert_eq!(r_pre.top_docs[0].0, 3);
+
+    // 4. Typo tolerance ("samsng" -> "samsung", "macbok" -> "macbook").
+    let r_typo = idx.search("samsng", None, 10);
+    assert_eq!(r_typo.total_hits, 1);
+    assert_eq!(r_typo.top_docs[0].0, 3);
+    assert!(r_typo.used_typo_fallback);
+
+    let r_trans = idx.search("samsugn", None, 10);
+    assert_eq!(r_trans.total_hits, 1);
+    assert_eq!(r_trans.top_docs[0].0, 3);
+
+    // 5. Filter bitmap intersection.
+    let mut filter = RoaringBitmap::new();
+    filter.insert(1);
+    let r_filt = idx.search("wifi", Some(&filter), 10);
+    assert_eq!(r_filt.total_hits, 1);
+    assert_eq!(r_filt.top_docs[0].0, 1);
+
+    // 6. Remove doc.
+    idx.remove_doc(2);
+    assert_eq!(idx.doc_count(), 3);
+    let r_after = idx.search("wifi", None, 10);
+    assert_eq!(r_after.total_hits, 1);
+    assert_eq!(r_after.top_docs[0].0, 1);
+}
+
+#[test]
+fn fts_binary_roundtrip_and_corruption_detection() {
+    let mut idx = FtsIndex::new();
+    idx.insert_doc(1, "Asus RT-BE96U Router", "Quad-band Wi-Fi 7 10GbE");
+    idx.insert_doc(2, "NordTech Ultrabook", "OLED 64GB USB-C");
+    let bytes = idx.encode_with_ts(42);
+    let (ts, decoded) = FtsIndex::decode_with_ts("test.fts", &bytes).unwrap();
+    assert_eq!(ts, 42);
+    assert_eq!(decoded.doc_count(), 2);
+    assert_eq!(decoded.search("wifi", None, 10).total_hits, 1);
+    assert_eq!(decoded.search("usbc", None, 10).total_hits, 1);
+
+    // Bit-flip detection via CRC32C.
+    let mut bad = bytes.clone();
+    bad[16] ^= 0x01;
+    assert!(matches!(
+        FtsIndex::decode_with_ts("test.fts", &bad),
+        Err(Error::StorageCorrupted { .. })
+    ));
+    // Truncation detection.
+    assert!(matches!(
+        FtsIndex::decode_with_ts("test.fts", &bytes[..bytes.len() - 5]),
+        Err(Error::StorageCorrupted { .. })
+    ));
+}
+
+#[test]
+fn lazy_disk_fts_opens_without_reading_blocks_handles_high_cardinality_skus_and_delta_merges() {
+    // 6,000 docs with unique SKUs -> >12,000 distinct terms (crosses both DICT_BLOCK_TERMS
+    // and TYPO_SCAN_VOCAB_LIMIT).
+    let mut idx = FtsIndex::new();
+    for id in 1..=6_000u32 {
+        let sku = format!("RZ-01-{id:06}");
+        let title = if id % 10 == 0 {
+            format!("{sku} NordTech OLED Ultrabook")
+        } else {
+            format!("{sku} Aether Studio Monitor")
+        };
+        idx.insert_doc(id, &title, "USB-C Wi-Fi 7 Thunderbolt");
+    }
+    let bytes = idx.encode_with_ts(100);
+    let file_size = bytes.len() as u64;
+
+    let counter = CountingReadFile::new(bytes);
+    let reader: Box<dyn VfsReadFile> = Box::new(counter.clone());
+    let (ts, mut lazy) = FtsIndex::open_reader("sku.fts", reader).unwrap();
+    assert_eq!(ts, 100);
+    assert_eq!(lazy.doc_count(), 6_000);
+    assert!(lazy.vocab_size() >= 12_000);
+
+    // Lazy open must read ONLY header + footer + doc_lengths + sparse index (a small fraction
+    // of the total file size!).
+    let open_bytes = counter.bytes_read();
+    assert!(
+        open_bytes < file_size / 3,
+        "lazy open read too much: {open_bytes} of {file_size} bytes"
+    );
+    assert!(
+        lazy.memory_bytes() < 64 * 1024,
+        "lazy open heap too large: {} bytes",
+        lazy.memory_bytes()
+    );
+
+    // Exact SKU lookup (inline singleton -> zero posting-section seek!).
+    let r_sku = lazy.search("RZ-01-004242", None, 5);
+    assert_eq!(r_sku.total_hits, 1);
+    assert_eq!(r_sku.top_docs[0].0, 4242);
+
+    // Prefix + BM25 + typo fallback on >4,096-term disk dictionary.
+    let r_oled = lazy.search("oled", None, 10);
+    assert_eq!(r_oled.total_hits, 600);
+    let r_typo = lazy.search("ultrabok", None, 10);
+    assert_eq!(r_typo.total_hits, 600);
+    assert!(r_typo.used_typo_fallback);
+
+    // Live mutations on top of disk base: update #4242, delete #10, insert #6001.
+    lazy.insert_doc(4242, "RZ-01-004242 Quantum Keyboard", "Hall-Effect QMK");
+    lazy.remove_doc(10);
+    lazy.insert_doc(6001, "RZ-09-006001 Quantum Mouse", "Optical 8K");
+
+    assert_eq!(lazy.search("quantum", None, 10).total_hits, 2);
+    assert_eq!(lazy.search("oled", None, 10).total_hits, 599);
+    assert!(!lazy.search("aether", None, 10).matched.contains(4242));
+
+    // Stream-merge base + delta + tombstones into a fresh v3 file and reopen cleanly.
+    let merged_bytes = lazy.encode_with_ts(200);
+    let (ts2, reopened) = FtsIndex::decode_with_ts("merged.fts", &merged_bytes).unwrap();
+    assert_eq!(ts2, 200);
+    assert_eq!(reopened.doc_count(), 6_000);
+    assert_eq!(reopened.search("quantum", None, 10).total_hits, 2);
+    assert_eq!(reopened.search("oled", None, 10).total_hits, 599);
+    assert!(!reopened.search("aether", None, 10).matched.contains(4242));
+    assert_eq!(reopened.search("RZ-09-006001", None, 5).total_hits, 1);
+}
+
+#[test]
+fn bulk_builder_produces_byte_identical_v3_and_search_results() {
+    // Empty index parity.
+    assert_eq!(
+        FtsBulkBuilder::new().encode_with_ts(0),
+        FtsIndex::new().encode_with_ts(0),
+        "empty FtsBulkBuilder must match empty FtsIndex"
+    );
+
+    let mut inc = FtsIndex::new();
+    let mut bulk = FtsBulkBuilder::new();
+    // Mix out-of-order doc IDs, diacritics, hyphen compounds, duplicate tokens, and empty docs.
+    let docs: &[(u32, &str, &str)] = &[
+        (
+            12,
+            "Wi-Fi–Ready Monitor",
+            "QD-OLED 32\" ultrawide glasses bus axis",
+        ),
+        (
+            1,
+            "RZ-01-000001 NordTech Pro Book",
+            "Wi-Fi 7 USB-C Laptops OLED batteries 2.5\" SATA",
+        ),
+        (
+            2,
+            "RZ-02-000002 Aether Studio",
+            "Černý řidič -- Pro-Grade headphones USB-C",
+        ),
+        (3, "RZ-01-000003", "NordTech Pro Pro Book switches"),
+        (7, "", ""),
+        (5, "NordTech USB-C", "Pro Book ultrawide"),
+    ];
+    let mut stream = FtsBulkBuilder::new();
+    for &(id, title, body) in docs {
+        inc.insert_doc(id, title, body);
+        bulk.add_doc(id, title, body);
+        stream.begin_doc();
+        stream.add_text_field(title, true);
+        stream.add_text_field(body, false);
+        stream.finish_doc(id);
+    }
+    // Add 1,500 sequential SKUs sharing an 8-byte prefix (`sku00000...`) to exercise
+    // BulkTermTable::grow(), prefix_key8 tie-breaking, and multi-block v3 streaming, plus
+    // dictionary term interning via `intern_text_into` + `add_interned_terms`.
+    let mut dict_cache: Vec<Option<Vec<u32>>> = vec![None; 31];
+    for i in 100u32..1_600 {
+        let title = format!("SKU00000-{i:06} Brand{}", i % 17);
+        let series = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
+        inc.insert_doc(i, &title, &series);
+        bulk.add_doc(i, &title, &series);
+        stream.begin_doc();
+        stream.add_text_field(&title, true);
+        let slot = (i % 31) as usize;
+        let series_prefix = format!("Series-{slot}");
+        let ids = dict_cache[slot].get_or_insert_with(|| {
+            let mut v = Vec::new();
+            stream.intern_text_into(&series_prefix, &mut v);
+            v
+        });
+        stream.add_interned_terms(ids, false);
+        let tail = format!("{} GB Wi-Fi", (i % 4 + 1) * 16);
+        stream.add_text_field(&tail, false);
+        stream.finish_doc(i);
+    }
+
+    let inc_bytes = inc.encode_with_ts(42);
+    let bulk_bytes = bulk.encode_with_ts(42);
+    let stream_bytes = stream.encode_with_ts(42);
+    assert_eq!(
+        bulk_bytes, inc_bytes,
+        "FtsBulkBuilder v3 bytes must be byte-for-byte identical to FtsIndex"
+    );
+    assert_eq!(
+        stream_bytes, inc_bytes,
+        "FtsBulkBuilder streaming/interning v3 bytes must be byte-for-byte identical to FtsIndex"
+    );
+
+    // Verify 2-shard and 4-shard K-way merges produce byte-for-byte identical v3 output.
+    for num_shards in [2usize, 4] {
+        let mut shards: Vec<FtsBulkBuilder> =
+            (0..num_shards).map(|_| FtsBulkBuilder::new()).collect();
+        for (idx, &(id, title, body)) in docs.iter().enumerate() {
+            shards[idx % num_shards].add_doc(id, title, body);
+        }
+        for i in 100u32..1_600 {
+            let title = format!("SKU00000-{i:06} Brand{}", i % 17);
+            let series = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
+            let bucket = ((i - 100) as usize * num_shards) / 1_500;
+            shards[bucket].add_doc(i, &title, &series);
+        }
+        let sorted: Vec<SortedFtsShard> = shards
+            .into_iter()
+            .map(FtsBulkBuilder::into_sorted_shard)
+            .collect();
+        let mut merged_bytes = Vec::new();
+        FtsBulkBuilder::write_merged_with_ts(sorted, 42, |chunk| {
+            merged_bytes.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            merged_bytes, inc_bytes,
+            "{num_shards}-shard merged FtsBulkBuilder must be byte-for-byte identical to FtsIndex"
+        );
+    }
+}

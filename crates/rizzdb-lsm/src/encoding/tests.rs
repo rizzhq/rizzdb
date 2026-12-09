@@ -4,9 +4,11 @@
 //! Per-entry DICT `select`, RLE, and the fused check across a scan's slices are tested with
 //! their respective suites.
 
+use super::for_pack::{bias, seal};
 use super::*;
+use crate::colblock::pack;
 use proptest::prelude::*;
-use rizzdb_core::{Decimal, Json};
+use rizzdb_core::{Decimal, Json, TextFilter, ValueRange, json_extract_typed};
 use std::ops::Bound;
 
 fn spec(data_type: DataType, nullable: bool) -> ColumnSpec {

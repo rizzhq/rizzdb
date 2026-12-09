@@ -36,6 +36,7 @@ const TEST_FILES: &[&str] = &[
     "crates/rizzdb-lsm/src/encoding/tests.rs",
     "crates/rizzdb-query/src/exec_kernel_tests.rs",
     "crates/rizzdb-index/src/file_tests.rs",
+    "crates/rizzdb-index/src/fts/tests.rs",
     "crates/rizzdb-txn/src/checkpoint_capture_tests.rs",
     "crates/rizzdb-txn/src/close_loom.rs",
     "crates/rizzdb-txn/src/close_tests.rs",
