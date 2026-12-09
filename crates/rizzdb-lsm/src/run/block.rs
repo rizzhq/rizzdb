@@ -9,7 +9,7 @@ use rizzdb_log::codec::{Reader, append_walked_row_slots, skip_row_framing};
 use super::{
     BLOCK_LZ4_FLAG, MAX_BLOCK_ENTRIES, RESTART_INTERVAL, RunValue, TRAILER_LEN, Tree,
     count_row_materialized, decode_value, get_bytes, get_varint_u32, get_varint_u64, u32_at,
-    u64_at,
+    u64_at, zigzag_decode_u64,
 };
 use crate::colblock::ColumnSpec;
 use crate::group::{CheckedChunk, CheckedGroup, GroupMeta};
@@ -168,6 +168,129 @@ impl Block {
     /// As [`Block::decode_v3_owned`], plus full row decoding checks.
     pub fn decode_v3_eager(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
         Self::decode_v3_mode(&bytes, tree, true)
+    }
+
+    /// Decodes a Format-4 (tuple-prefix + zigzag owner/ts delta + optional LZ4) key or ordered
+    /// index block. Total on arbitrary corrupted input.
+    ///
+    /// # Errors
+    ///
+    /// The rule that failed (CRC, truncation, LZ4 framing, delta/prefix framing, ordering).
+    pub fn decode_v4_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+        if !tree.is_key_form() {
+            return Err("format 4 is only valid for key and ordered-index trees".to_owned());
+        }
+        let disk_len = bytes.len();
+        let mut lz4_buf = Vec::new();
+        let (src, count) = unpack_v3_payload(&bytes, &mut lz4_buf)?;
+        let mut pos = 0usize;
+        let mut prev_prefix: Vec<u8> = Vec::new();
+        let mut cur_prefix: Vec<u8> = Vec::new();
+        let mut prev_full_key: Vec<u8> = Vec::new();
+        let mut cur_full_key: Vec<u8> = Vec::new();
+        let mut prev_owner = 0u64;
+        let mut prev_ts = 0u64;
+
+        let mut raw = Vec::with_capacity(src.len().saturating_add(count * 24));
+        let mut offsets = Vec::with_capacity(count);
+        let is_index = matches!(tree, Tree::Index(_));
+
+        for idx in 0..count {
+            let shared = get_varint_u32(src, &mut pos)? as usize;
+            let unshared = get_varint_u32(src, &mut pos)? as usize;
+            if shared > prev_prefix.len() {
+                return Err(format!(
+                    "shared prefix {shared} exceeds previous length {}",
+                    prev_prefix.len()
+                ));
+            }
+            let end = pos
+                .checked_add(unshared)
+                .ok_or_else(|| "key suffix length overflow".to_owned())?;
+            let suffix = src
+                .get(pos..end)
+                .ok_or_else(|| "key suffix truncated".to_owned())?;
+            pos = end;
+            cur_prefix.clear();
+            cur_prefix.extend_from_slice(&prev_prefix[..shared]);
+            cur_prefix.extend_from_slice(suffix);
+
+            let (owner_from_key, t) = if is_index {
+                let d_owner = zigzag_decode_u64(get_varint_u64(src, &mut pos)?);
+                let owner = prev_owner.wrapping_add(d_owner as u64);
+                prev_owner = owner;
+                let d_ts = zigzag_decode_u64(get_varint_u64(src, &mut pos)?);
+                let ts_u64 = prev_ts.wrapping_add(d_ts as u64);
+                cur_full_key.clear();
+                cur_full_key.extend_from_slice(&cur_prefix);
+                cur_full_key.extend_from_slice(&owner.to_be_bytes());
+                (Some(owner), Timestamp::new(ts_u64))
+            } else {
+                let d_ts = zigzag_decode_u64(get_varint_u64(src, &mut pos)?);
+                let ts_u64 = prev_ts.wrapping_add(d_ts as u64);
+                cur_full_key.clear();
+                cur_full_key.extend_from_slice(&cur_prefix);
+                (None, Timestamp::new(ts_u64))
+            };
+
+            if idx > 0
+                && entry_cmp(
+                    (&prev_full_key, Timestamp::new(prev_ts)),
+                    (&cur_full_key, t),
+                ) != Ordering::Less
+            {
+                return Err("block entries out of order".to_owned());
+            }
+
+            let kind = *src
+                .get(pos)
+                .ok_or_else(|| "entry kind truncated".to_owned())?;
+            pos += 1;
+
+            let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
+            offsets.push(entry_start);
+            let klen = u32::try_from(cur_full_key.len()).map_err(|_| "key too long")?;
+            raw.extend_from_slice(&klen.to_le_bytes());
+            raw.extend_from_slice(&cur_full_key);
+            raw.extend_from_slice(&t.get().to_le_bytes());
+            match kind {
+                0 => raw.push(0),
+                1 => {
+                    raw.push(1);
+                    let owner = if let Some(o) = owner_from_key {
+                        o
+                    } else {
+                        let d_owner = zigzag_decode_u64(get_varint_u64(src, &mut pos)?);
+                        let o = prev_owner.wrapping_add(d_owner as u64);
+                        prev_owner = o;
+                        o
+                    };
+                    raw.extend_from_slice(&8u32.to_le_bytes());
+                    raw.extend_from_slice(&owner.to_le_bytes());
+                }
+                k => return Err(format!("entry kind {k}")),
+            }
+
+            std::mem::swap(&mut prev_prefix, &mut cur_prefix);
+            std::mem::swap(&mut prev_full_key, &mut cur_full_key);
+            prev_ts = t.get();
+        }
+        if pos != src.len() {
+            return Err("trailing bytes in block".to_owned());
+        }
+        let raw = raw.into_boxed_slice();
+        let offsets = offsets.into_boxed_slice();
+        let charge = 16 + std::mem::size_of::<Self>() + offsets.len() * 4 + raw.len();
+        Ok(Self {
+            values: Values::RawKeys {
+                raw,
+                offsets,
+                cells: std::sync::OnceLock::new(),
+            },
+            encoded_len: disk_len,
+            charge: charge as u64,
+            grown: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     fn decode_v3_mode(bytes: &[u8], tree: Tree, eager: bool) -> std::result::Result<Self, String> {

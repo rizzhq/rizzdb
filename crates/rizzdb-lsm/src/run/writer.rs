@@ -10,9 +10,10 @@ use rizzdb_log::{Vfs, VfsFile};
 
 use super::{
     BLOCK_LZ4_FLAG, BlockCompression, DEFAULT_BLOCK_BYTES, DEFAULT_BLOOM_BITS_PER_KEY,
-    ENTRIES_COMPRESSED_FORMAT, Footer, MAX_BLOCK_ENTRIES, Origin, RESTART_INTERVAL, RUN_HEADER_LEN,
-    RunProps, RunValue, Tree, common_prefix_len, encode_owner_value, encode_row_value, put_bytes,
-    put_varint_u32, put_varint_u64, u32_at, u64_at,
+    ENTRIES_COMPRESSED_FORMAT, ENTRIES_DELTA_FORMAT, Footer, MAX_BLOCK_ENTRIES, Origin,
+    RESTART_INTERVAL, RUN_HEADER_LEN, RunProps, RunValue, Tree, common_prefix_len,
+    encode_owner_value, encode_row_value, put_bytes, put_varint_u32, put_varint_u64, u32_at,
+    u64_at, zigzag_encode_i64,
 };
 use crate::bloom::{BloomFilter, key_hash};
 use crate::colblock::BlockFormat;
@@ -112,8 +113,12 @@ pub struct RunWriter {
     block_entries: u32,
     /// Uncompressed logical entry bytes accumulated in `block` (for block-size targeting).
     block_raw_bytes: usize,
-    /// Previous key in the current Format-3 block (empty at block start).
+    /// Previous key (or index tuple prefix) in the current Format-3/4 block (empty at block start).
     block_prev_key: Vec<u8>,
+    /// Previous owner sequence in the current Format-4 key/index block.
+    block_prev_owner: u64,
+    /// Previous commit timestamp in the current Format-4 key/index block.
+    block_prev_ts: u64,
     /// Reusable scratch buffer for LZ4 block compression.
     comp_scratch: Vec<u8>,
     index_offsets: Vec<u32>,
@@ -185,7 +190,11 @@ impl RunWriter {
         let mut header = encode_header(FileKind::Run, id).to_vec();
         header.push(tree.tag());
         let format_tag = if columns.is_none() && options.compression == BlockCompression::Lz4 {
-            ENTRIES_COMPRESSED_FORMAT
+            if tree.is_key_form() {
+                ENTRIES_DELTA_FORMAT
+            } else {
+                ENTRIES_COMPRESSED_FORMAT
+            }
         } else {
             options.format.tag()
         };
@@ -206,6 +215,8 @@ impl RunWriter {
             block_entries: 0,
             block_raw_bytes: 0,
             block_prev_key: Vec::new(),
+            block_prev_owner: 0,
+            block_prev_ts: 0,
             comp_scratch: Vec::new(),
             index_offsets: Vec::new(),
             index_entries: Vec::new(),
@@ -507,6 +518,82 @@ impl RunWriter {
         {
             self.write_block()?;
         }
+        if self.tree.is_key_form() {
+            // Format 4 (ENTRIES_DELTA_FORMAT): prefix-compress the key (or tuple prefix before
+            // the trailing 8-byte RowId for ordered indexes) and zigzag-delta-encode owner & ts.
+            match self.tree {
+                Tree::Index(_) => {
+                    let tuple = &key[..key.len() - 8];
+                    let owner = u64::from_be_bytes(
+                        key[key.len() - 8..].try_into().expect("index key >= 8"),
+                    );
+                    let shared = common_prefix_len(&self.block_prev_key, tuple);
+                    let unshared = tuple.len() - shared;
+                    put_varint_u32(
+                        u32::try_from(shared).expect("shared prefix fits u32"),
+                        &mut self.block,
+                    );
+                    put_varint_u32(
+                        u32::try_from(unshared).expect("unshared suffix fits u32"),
+                        &mut self.block,
+                    );
+                    self.block.extend_from_slice(&tuple[shared..]);
+                    let d_owner = owner.wrapping_sub(self.block_prev_owner) as i64;
+                    put_varint_u64(zigzag_encode_i64(d_owner), &mut self.block);
+                    let d_ts = ts.get().wrapping_sub(self.block_prev_ts) as i64;
+                    put_varint_u64(zigzag_encode_i64(d_ts), &mut self.block);
+                    match value {
+                        None => self.block.push(0),
+                        Some(v) => {
+                            assert_eq!(
+                                u64_at(v, 0),
+                                owner,
+                                "ordered-index owner must match key RowId suffix"
+                            );
+                            self.block.push(1);
+                        }
+                    }
+                    self.block_prev_key.clear();
+                    self.block_prev_key.extend_from_slice(tuple);
+                    self.block_prev_owner = owner;
+                    self.block_prev_ts = ts.get();
+                }
+                Tree::Keys => {
+                    let shared = common_prefix_len(&self.block_prev_key, key);
+                    let unshared = key.len() - shared;
+                    put_varint_u32(
+                        u32::try_from(shared).expect("shared prefix fits u32"),
+                        &mut self.block,
+                    );
+                    put_varint_u32(
+                        u32::try_from(unshared).expect("unshared suffix fits u32"),
+                        &mut self.block,
+                    );
+                    self.block.extend_from_slice(&key[shared..]);
+                    let d_ts = ts.get().wrapping_sub(self.block_prev_ts) as i64;
+                    put_varint_u64(zigzag_encode_i64(d_ts), &mut self.block);
+                    match value {
+                        None => self.block.push(0),
+                        Some(v) => {
+                            debug_assert_eq!(v.len(), 8);
+                            let owner = u64_at(v, 0);
+                            self.block.push(1);
+                            let d_owner = owner.wrapping_sub(self.block_prev_owner) as i64;
+                            put_varint_u64(zigzag_encode_i64(d_owner), &mut self.block);
+                            self.block_prev_owner = owner;
+                        }
+                    }
+                    self.block_prev_key.clear();
+                    self.block_prev_key.extend_from_slice(key);
+                    self.block_prev_ts = ts.get();
+                }
+                Tree::Rows => unreachable!("checked by is_key_form"),
+            }
+            self.block_raw_bytes += raw_est;
+            self.block_entries += 1;
+            return Ok(());
+        }
+
         let shared = if (self.block_entries as usize).is_multiple_of(RESTART_INTERVAL) {
             0
         } else {
@@ -527,29 +614,9 @@ impl RunWriter {
             None => self.block.push(0),
             Some(v) => {
                 self.block.push(1);
-                match self.tree {
-                    Tree::Index(_) => {
-                        // ADR-0029 decision 2: ordered-index owner equals the key's last 8 bytes
-                        // (big-endian), so storing it again is redundant.
-                        let key_owner = u64::from_be_bytes(
-                            key[key.len() - 8..].try_into().expect("index key >= 8"),
-                        );
-                        assert_eq!(
-                            u64_at(v, 0),
-                            key_owner,
-                            "ordered-index owner must match key RowId suffix"
-                        );
-                    }
-                    Tree::Keys => {
-                        debug_assert_eq!(v.len(), 8);
-                        put_varint_u64(u64_at(v, 0), &mut self.block);
-                    }
-                    Tree::Rows => {
-                        let len = u32::try_from(v.len()).expect("value fits a u32 length");
-                        put_varint_u32(len, &mut self.block);
-                        self.block.extend_from_slice(v);
-                    }
-                }
+                let len = u32::try_from(v.len()).expect("value fits a u32 length");
+                put_varint_u32(len, &mut self.block);
+                self.block.extend_from_slice(v);
             }
         }
         self.block_prev_key.clear();
@@ -614,6 +681,8 @@ impl RunWriter {
         self.block_entries = 0;
         self.block_raw_bytes = 0;
         self.block_prev_key.clear();
+        self.block_prev_owner = 0;
+        self.block_prev_ts = 0;
         block.clear();
         self.block = block;
         Ok(())

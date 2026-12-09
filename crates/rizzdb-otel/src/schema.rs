@@ -51,15 +51,14 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             count INT NOT NULL,
             attributes_json TEXT NOT NULL
         ) WITH (storage = 'column')",
-        "CREATE INDEX IF NOT EXISTS idx_otel_spans_time ON otel_spans USING ORDERED (start_ns, id)",
+        "CREATE INDEX IF NOT EXISTS idx_otel_spans_time ON otel_spans USING ORDERED (start_ns)",
         "CREATE INDEX IF NOT EXISTS idx_otel_spans_trace ON otel_spans USING ORDERED (trace_id, start_ns, id)",
         "CREATE INDEX IF NOT EXISTS idx_otel_spans_svc ON otel_spans USING BITMAP (service, status_code, http_status)",
         "CREATE INDEX IF NOT EXISTS idx_otel_logs_time ON otel_logs USING ORDERED (timestamp_ns, id)",
         "CREATE INDEX IF NOT EXISTS idx_otel_logs_trace ON otel_logs USING ORDERED (trace_id, timestamp_ns, id)",
         "CREATE INDEX IF NOT EXISTS idx_otel_logs_svc_sev ON otel_logs USING BITMAP (service, severity_text)",
         "CREATE FULLTEXT INDEX IF NOT EXISTS idx_otel_logs_fts ON otel_logs (body, service, attributes_json)",
-        "CREATE INDEX IF NOT EXISTS idx_otel_metrics_name_time ON otel_metrics USING ORDERED (name, timestamp_ns, id)",
-        "CREATE INDEX IF NOT EXISTS idx_otel_metrics_time ON otel_metrics USING ORDERED (timestamp_ns, id)",
+        "CREATE INDEX IF NOT EXISTS idx_otel_metrics_name_time ON otel_metrics USING ORDERED (name, timestamp_ns)",
         "CREATE INDEX IF NOT EXISTS idx_otel_metrics_svc_name ON otel_metrics USING BITMAP (service, name)",
     ];
     for ddl in statements {

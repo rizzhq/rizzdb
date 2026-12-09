@@ -11,6 +11,9 @@ use crate::colblock::{ColumnSpec, Zone, pack, packed_len, width_of};
 use super::Encoding;
 use super::for_pack::{bias, for_u64_len, put_bitmap, put_for_u64, seal};
 use super::fused::fsst_encode_slice;
+use super::ts_codecs::{
+    delta2_encoded_len, encode_delta2, encode_float_xor, float_xor_encoded_len,
+};
 
 // ---------------------------------------------------------------------------------------------
 // The writer
@@ -29,7 +32,8 @@ fn candidates(
     let mut out = Vec::new();
     match (values.data(), t) {
         (ColumnVec::Int64(v), PhysicalType::I64) => {
-            let biased: Vec<u64> = present.iter().map(|i| bias(v[*i])).collect();
+            let raw_i64: Vec<i64> = present.iter().map(|i| v[*i]).collect();
+            let biased: Vec<u64> = raw_i64.iter().map(|&x| bias(x)).collect();
             let mut data = Vec::new();
             put_for_u64(&biased, &mut data);
             out.push((Encoding::For, data));
@@ -56,6 +60,10 @@ fn candidates(
                     out.push((Encoding::Rle, data));
                 }
 
+                if q >= 3 {
+                    out.push((Encoding::Delta2, encode_delta2(&raw_i64)));
+                }
+
                 let mut entries = biased.clone();
                 entries.sort_unstable();
                 entries.dedup();
@@ -72,11 +80,15 @@ fn candidates(
             }
         }
         (ColumnVec::Float64(v), PhysicalType::F64) => {
+            let raw_f64: Vec<rizzdb_core::F64> = present.iter().map(|i| v[*i]).collect();
             let mut data = Vec::with_capacity(8 * q);
-            for i in &present {
-                data.extend_from_slice(&v[*i].get().to_bits().to_le_bytes());
+            for x in &raw_f64 {
+                data.extend_from_slice(&x.get().to_bits().to_le_bytes());
             }
             out.push((Encoding::Float, data));
+            if q >= 2 {
+                out.push((Encoding::FloatXor, encode_float_xor(&raw_f64)));
+            }
         }
         (ColumnVec::Bool(v), PhysicalType::Bool) => {
             let mut data = Vec::new();
@@ -193,10 +205,11 @@ const fn encoding_rank(e: Encoding) -> u8 {
     match e {
         Encoding::For | Encoding::Float | Encoding::Bool => 0,
         Encoding::Rle | Encoding::JsonShredded => 1,
-        Encoding::Dict => 2,
-        Encoding::DictFsst => 3,
-        Encoding::Fsst => 4,
-        Encoding::Plain => 5,
+        Encoding::Delta2 | Encoding::FloatXor => 2,
+        Encoding::Dict => 3,
+        Encoding::DictFsst => 4,
+        Encoding::Fsst => 5,
+        Encoding::Plain => 6,
     }
 }
 
@@ -221,9 +234,11 @@ fn choose_best_encoding(
     let validity = values.validity();
     match (values.data(), t) {
         (ColumnVec::Int64(v), PhysicalType::I64) => {
+            let mut raw_i64 = Vec::with_capacity(v.len());
             let mut biased = Vec::with_capacity(v.len());
             for (&x, &ok) in v.iter().zip(validity.iter()) {
                 if ok {
+                    raw_i64.push(x);
                     biased.push(bias(x));
                 }
             }
@@ -271,7 +286,19 @@ fn choose_best_encoding(
                 }
             }
 
-            // Analyze Dict (rank 2: must be strictly smaller than best_len; impossible when
+            // Analyze Delta2 (rank 2: must be strictly smaller than FOR/RLE; impossible when
+            // `for_width == 0` since FOR is already 9 bytes).
+            let mut delta2_wins = false;
+            if q >= 3 && for_width > 0 && 26 < best_len {
+                let d2_len = delta2_encoded_len(&raw_i64);
+                if d2_len < best_len {
+                    best_len = d2_len;
+                    delta2_wins = true;
+                    rle_choice = None;
+                }
+            }
+
+            // Analyze Dict (rank 3: must be strictly smaller than best_len; impossible when
             // FOR width <= 1 bit/value).
             if for_width > 1 && 14 < best_len {
                 let mut entries = biased.clone();
@@ -294,6 +321,10 @@ fn choose_best_encoding(
                 }
             }
 
+            if delta2_wins {
+                return (Encoding::Delta2, encode_delta2(&raw_i64));
+            }
+
             if let Some((ends, run_vals)) = rle_choice {
                 let mut data = Vec::with_capacity(best_len);
                 data.extend_from_slice(&u32::try_from(ends.len()).expect("fits").to_le_bytes());
@@ -307,11 +338,19 @@ fn choose_best_encoding(
             (Encoding::For, data)
         }
         (ColumnVec::Float64(v), PhysicalType::F64) => {
-            let mut data = Vec::with_capacity(8 * v.len());
+            let mut raw_f64 = Vec::with_capacity(v.len());
             for (&x, &ok) in v.iter().zip(validity.iter()) {
                 if ok {
-                    data.extend_from_slice(&x.get().to_bits().to_le_bytes());
+                    raw_f64.push(x);
                 }
+            }
+            let q = raw_f64.len();
+            if q >= 2 && float_xor_encoded_len(&raw_f64) < 8 * q {
+                return (Encoding::FloatXor, encode_float_xor(&raw_f64));
+            }
+            let mut data = Vec::with_capacity(8 * q);
+            for x in &raw_f64 {
+                data.extend_from_slice(&x.get().to_bits().to_le_bytes());
             }
             (Encoding::Float, data)
         }

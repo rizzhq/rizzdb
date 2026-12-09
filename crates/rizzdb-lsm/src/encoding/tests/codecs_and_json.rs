@@ -1046,3 +1046,177 @@ fn low_cardinality_text_and_shredded_json_skip_redundant_fsst() {
     let jc = ValueChunk::full(jbytes, s_json, 400).unwrap();
     assert_eq!(decoded(&jc), jvals);
 }
+
+#[test]
+fn delta2_and_float_xor_round_trip_select_and_corruption_rules() {
+    // 1. Delta2 over 400 jittery monotonic nanosecond timestamps (spans 4 blocks: 128+128+128+16).
+    let ts_base: i64 = 1_765_000_000_000_000_000;
+    let ts_vals: Vec<Value> = (0..400i64)
+        .map(|k| Value::Int64(ts_base + k * 50_000_000 + ((k * 17) % 13) - 6))
+        .collect();
+    let s_i64 = spec(DataType::Int64, false);
+    let (enc, bytes) = encode(s_i64, &ts_vals);
+    assert_eq!(enc, Encoding::Delta2);
+    // Raw 400*8 = 3200 B; FOR needs ~35 bits/val (~1750 B); Delta2 needs < 350 B (>5x smaller).
+    assert!(
+        bytes.len() < 350,
+        "Delta2 bytes={} expected < 350",
+        bytes.len()
+    );
+    let zone = zone_of(DataType::Int64, &ts_vals);
+    let full = ValueChunk::full_zoned(bytes.clone(), s_i64, 400, zone.as_ref()).unwrap();
+    let structural = ValueChunk::structural(bytes.clone(), s_i64, 400).unwrap();
+    assert_eq!(decoded(&full), ts_vals);
+    assert_eq!(decoded(&structural), ts_vals);
+    for idx in [0, 1, 2, 127, 128, 129, 255, 256, 399] {
+        assert_eq!(full.get(idx).unwrap(), ts_vals[idx]);
+        assert_eq!(structural.get(idx).unwrap(), ts_vals[idx]);
+    }
+    // Vectorized select_i64 over Delta2 across multiple slice steps + fused check.
+    assert!(full.selects_i64());
+    let lo = ts_base + 100 * 50_000_000;
+    let hi = ts_base + 275 * 50_000_000;
+    let want_idx: Vec<usize> = ts_vals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| match v {
+            Value::Int64(x) if *x >= lo && *x <= hi => Some(idx),
+            _ => None,
+        })
+        .collect();
+    for step in [1, 13, 128, 400] {
+        let mut kept = Vec::new();
+        let mut col = Column::empty(DataType::Int64);
+        let mut f = FusedCheck::new(&structural);
+        let mut start = 0;
+        while start < 400 {
+            let end = (start + step).min(400);
+            let mut slice_kept = Vec::new();
+            structural
+                .select_i64(
+                    start..end,
+                    (lo, hi),
+                    Some(&mut f),
+                    &mut slice_kept,
+                    &mut col,
+                )
+                .unwrap();
+            kept.extend(slice_kept.into_iter().map(|o| start + o));
+            start = end;
+        }
+        f.finish(&structural, zone.as_ref()).unwrap();
+        assert_eq!(kept, want_idx, "Delta2 select_i64 step={step}");
+        let want_vals: Vec<Value> = want_idx.iter().map(|&idx| ts_vals[idx].clone()).collect();
+        assert_eq!(decoded_of(&col), want_vals);
+    }
+
+    // 2. Delta2 with NULLs and signed i64 wrap-around edges.
+    let s_i64_null = spec(DataType::Int64, true);
+    let mut nullable_ts: Vec<Value> = (0..260i64)
+        .map(|k| {
+            if k % 9 == 0 {
+                Value::Null
+            } else {
+                Value::Int64(ts_base + k * 10_000_000)
+            }
+        })
+        .collect();
+    nullable_ts[1] = Value::Int64(i64::MIN);
+    nullable_ts[2] = Value::Int64(i64::MAX);
+    let (enc_n, bytes_n) = encode(s_i64_null, &nullable_ts);
+    assert_eq!(enc_n, Encoding::Delta2);
+    let zn = zone_of(DataType::Int64, &nullable_ts);
+    let cn = ValueChunk::full_zoned(bytes_n, s_i64_null, 260, zn.as_ref()).unwrap();
+    assert_eq!(decoded(&cn), nullable_ts);
+    let sel_pos = [0u32, 1, 2, 9, 127, 128, 259];
+    let mut gcol = Column::empty(DataType::Int64);
+    cn.gather(&sel_pos, &mut gcol).unwrap();
+    assert_eq!(
+        decoded_of(&gcol),
+        sel_pos
+            .iter()
+            .map(|&p| nullable_ts[p as usize].clone())
+            .collect::<Vec<_>>()
+    );
+
+    // 3. FloatXor over 400 smooth gauge/counter metrics (spans 4 blocks) + NULL-mixed variant.
+    let f_vals: Vec<Value> = (0..400)
+        .map(|k| {
+            Value::Float64(F64::new(
+                50.0 + (k as f64) * 0.125 + ((k % 4) as f64) * 0.25,
+            ))
+        })
+        .collect();
+    let s_f64 = spec(DataType::Float64, false);
+    let (fenc, fbytes) = encode(s_f64, &f_vals);
+    assert_eq!(fenc, Encoding::FloatXor);
+    // Raw 400*8 = 3200 B; Gorilla XOR compresses smooth 0.125-stepped floats dramatically (< 700 B).
+    assert!(
+        fbytes.len() < 700,
+        "FloatXor bytes={} expected < 700",
+        fbytes.len()
+    );
+    let fzone = zone_of(DataType::Float64, &f_vals);
+    let ffull = ValueChunk::full_zoned(fbytes.clone(), s_f64, 400, fzone.as_ref()).unwrap();
+    let fstruct = ValueChunk::structural(fbytes.clone(), s_f64, 400).unwrap();
+    assert_eq!(decoded(&ffull), f_vals);
+    assert_eq!(decoded(&fstruct), f_vals);
+    for idx in [0, 1, 127, 128, 255, 256, 399] {
+        assert_eq!(ffull.get(idx).unwrap(), f_vals[idx]);
+    }
+    let mut fcol = Column::empty(DataType::Float64);
+    let mut ff = FusedCheck::new(&fstruct);
+    fstruct
+        .decode_range(0..130, &mut fcol, Some(&mut ff))
+        .unwrap();
+    fstruct
+        .decode_range(130..400, &mut fcol, Some(&mut ff))
+        .unwrap();
+    ff.finish(&fstruct, fzone.as_ref()).unwrap();
+    assert_eq!(decoded_of(&fcol), f_vals);
+
+    // Nullable FloatXor including NaN, +0.0, +/-inf, and repeated constants.
+    let s_f64_null = spec(DataType::Float64, true);
+    let mut fn_vals: Vec<Value> = (0..200)
+        .map(|k| {
+            if k % 11 == 0 {
+                Value::Null
+            } else {
+                Value::Float64(F64::new(42.5))
+            }
+        })
+        .collect();
+    fn_vals[1] = Value::Float64(F64::new(0.0));
+    fn_vals[2] = Value::Float64(F64::new(f64::INFINITY));
+    fn_vals[3] = Value::Float64(F64::new(f64::NEG_INFINITY));
+    fn_vals[4] = Value::Float64(F64::new(f64::NAN));
+    let (fn_enc, fn_bytes) = encode(s_f64_null, &fn_vals);
+    assert_eq!(fn_enc, Encoding::FloatXor);
+    let fnz = zone_of(DataType::Float64, &fn_vals);
+    let fnc = ValueChunk::full_zoned(fn_bytes, s_f64_null, 200, fnz.as_ref()).unwrap();
+    assert_eq!(decoded(&fnc), fn_vals);
+
+    // 4. Bit-flip / truncation corruption: every single-byte flip (with recomputed CRC) either
+    // fails validation cleanly or produces a decoded stream differing from the original without
+    // ever panicking.
+    for (label, raw_bytes, sp, count, orig) in [
+        ("Delta2", &bytes, s_i64, 400u32, &ts_vals),
+        ("FloatXor", &fbytes, s_f64, 400u32, &f_vals),
+    ] {
+        let mut rejected = 0usize;
+        for pos in 2..raw_bytes.len() - 4 {
+            let mutated = resealed(raw_bytes, |b| b[pos] ^= 0x5A);
+            match ValueChunk::full(mutated, sp, count) {
+                Err(_) => rejected += 1,
+                Ok(c) => {
+                    let dec = decoded(&c);
+                    assert_ne!(&dec, orig, "{label} flip at {pos} silently kept original");
+                }
+            }
+        }
+        assert!(
+            rejected > 0,
+            "{label}: expected corrupted chunks to be rejected"
+        );
+    }
+}

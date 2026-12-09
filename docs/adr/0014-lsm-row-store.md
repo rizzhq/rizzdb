@@ -4,6 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
+issues: [ISS-0145]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -198,3 +199,15 @@ by bit 31 of the block trailer's `count` field; stored uncompressed when LZ4 doe
 least 4 bytes). `RunHandle` continues to open legacy format 0 runs (`header[17] = 0`) without
 migration, and decoded blocks stay in the existing `Block` layout inside `BlockCache` so warm
 point reads incur no decompression cost.
+
+### 2026-12-09, ISS-0145
+
+Extends the Format 3 amendment for key-form runs (`Tree::Keys` and `Tree::Index`): `RunWriter`
+now writes **format 4** (`header[17] = 4`, `ENTRIES_DELTA_FORMAT`) when `BlockCompression::Lz4`
+is enabled on `Tree::Keys` or `Tree::Index` (row-tree entries runs continue writing format 3).
+Inside each LZ4-framed block, `Tree::Index` prefix-compresses only the index tuple prefix (before
+its trailing 8-byte `RowId` suffix) and encodes both the 8-byte `RowId` owner and `commit_ts` as
+zigzag-delta varints from the previous entry (`Tree::Keys` prefix-compresses the primary key and
+zigzag-delta-encodes `commit_ts` and the 8-byte owner). `RunHandle` continues to open format 0
+and format 3 runs unchanged alongside format 4.
+

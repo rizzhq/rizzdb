@@ -11,8 +11,8 @@ use rizzdb_log::files::{FileId, FileKind, check_header, file_name};
 use rizzdb_log::manifest::RunRef;
 
 use super::{
-    ENTRIES_COMPRESSED_FORMAT, FOOTER_LEN, Footer, MAX_BLOCK_ENTRIES, RUN_HEADER_LEN, RunFile,
-    RunHandle, RunProps, TRAILER_LEN, Tree, get_bytes, u32_at,
+    ENTRIES_COMPRESSED_FORMAT, ENTRIES_DELTA_FORMAT, FOOTER_LEN, Footer, MAX_BLOCK_ENTRIES,
+    RUN_HEADER_LEN, RunFile, RunHandle, RunProps, TRAILER_LEN, Tree, get_bytes, u32_at,
 };
 use crate::bloom::BloomFilter;
 use crate::cache::BlockCache;
@@ -282,8 +282,12 @@ impl RunHandle {
         if header[17] == 1 && want == 2 {
             return Err(corrupt(0, "G0: format 1 column run".into()));
         }
-        let compressed_entries = want == 0 && header[17] == ENTRIES_COMPRESSED_FORMAT;
-        if header[17] != want && !compressed_entries {
+        let entries_format = if want == 0 { header[17] } else { 0 };
+        let valid_entries = want == 0
+            && (header[17] == 0
+                || header[17] == ENTRIES_COMPRESSED_FORMAT
+                || (header[17] == ENTRIES_DELTA_FORMAT && tree.is_key_form()));
+        if header[17] != want && !valid_entries {
             return Err(corrupt(
                 0,
                 format!("C1: block format {} instead of {want}", header[17]),
@@ -338,7 +342,7 @@ impl RunHandle {
         let (index_bytes, rest) = meta.split_at(f.index_len as usize);
         let (filter_bytes, rest) = rest.split_at(f.filter_len as usize);
         let (props_bytes, zone_bytes) = rest.split_at(f.props_len as usize);
-        let min_block_len = if compressed_entries {
+        let min_block_len = if entries_format != 0 {
             TRAILER_LEN + 2
         } else {
             TRAILER_LEN + 13
@@ -456,7 +460,7 @@ impl RunHandle {
                 }
                 _ => format.clone(),
             },
-            compressed_entries,
+            entries_format,
             clusters,
             groups,
             dir_bytes: zone_bytes.len(),
