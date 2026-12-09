@@ -458,6 +458,71 @@ impl Database {
         }
     }
 
+    /// Inserts multiple rows into `table` in a single atomic `Durability::Sync` transaction,
+    /// resolving table metadata and ordered indexes once per batch instead of per-row SQL
+    /// statement execution.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`,
+    /// `UniqueViolation`, or a storage/transaction error.
+    pub fn insert_rows<I>(&self, table: &str, rows: I) -> Result<usize>
+    where
+        I: IntoIterator<Item = Vec<Value>>,
+    {
+        self.insert_rows_with_durability(table, rows, Durability::Sync)
+    }
+
+    /// Like [`Database::insert_rows`], with an explicit commit [`Durability`] mode
+    /// (`Durability::Sync` waits for `fdatasync`; `Durability::Async` returns once visible and
+    /// is synced by the background group-commit drainer or the next checkpoint/close).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`,
+    /// `UniqueViolation`, or a storage/transaction error.
+    pub fn insert_rows_with_durability<I>(
+        &self,
+        table: &str,
+        rows: I,
+        durability: Durability,
+    ) -> Result<usize>
+    where
+        I: IntoIterator<Item = Vec<Value>>,
+    {
+        let mut tx = self.engine.begin();
+        tx.set_durability(durability);
+        let table_id = tx.table(table)?;
+        let def = tx.table_def(table_id)?;
+        let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
+        let total_slots = def.columns.len();
+        let all_live =
+            live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
+        let count = if all_live {
+            tx.insert_batch(table_id, rows.into_iter().map(rizzdb_core::Row::new))?
+        } else {
+            let mut mapped = Vec::new();
+            for vals in rows {
+                if vals.len() != live_slots.len() {
+                    return Err(Error::ArityMismatch {
+                        expected: live_slots.len(),
+                        actual: vals.len(),
+                    });
+                }
+                let mut full = vec![Value::Null; total_slots];
+                for (&slot, v) in live_slots.iter().zip(vals) {
+                    full[slot] = v;
+                }
+                mapped.push(rizzdb_core::Row::new(full));
+            }
+            tx.insert_batch(table_id, mapped)?
+        };
+        if count > 0 {
+            tx.commit()?;
+        }
+        Ok(count)
+    }
+
     /// Searches a live engine-managed `FULLTEXT` index by name, returning up to `limit`
     /// BM25-ranked visible rows at a consistent MVCC snapshot.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsRows> {

@@ -38,6 +38,77 @@ impl<'e> Txn<'e> {
         Ok(id)
     }
 
+    /// Inserts multiple rows into `t` inside this transaction, resolving the table definition,
+    /// authority handle, and ordered-index list once per batch while performing the exact same
+    /// schema, primary-key uniqueness, unique-index, and snapshot-liveness checks as
+    /// [`Txn::insert`]. Returns the number of inserted rows.
+    pub fn insert_batch(
+        &mut self,
+        t: TableId,
+        rows: impl IntoIterator<Item = Row>,
+    ) -> Result<usize> {
+        self.writable()?;
+        self.enter()?;
+        let (def, authority, ixs) = {
+            let store = &*self.catalog;
+            let def = store
+                .catalog
+                .table_def(self.snapshot.catalog_version, t)?
+                .clone();
+            let authority = store.table(t).clone();
+            let ixs = self.ordered_of(t)?;
+            (def, authority, ixs)
+        };
+        let has_unique = ixs.iter().any(|ix| ix.unique);
+        let skip_uniqueness = self.engine.config.test_break_uniqueness();
+        let read_ts = self.snapshot.read_ts;
+        let mut count = 0usize;
+        for row in rows {
+            def.check_row(&row)?;
+            let key = def.key_of(&row);
+            let committed = authority
+                .reader
+                .key_owner(read_ts, &key)?
+                .filter(|id| !self.writes.contains_key(&(t, *id)))
+                .filter(|_| !skip_uniqueness);
+            if committed.is_some() {
+                self.pin.check_live()?;
+                return Err(Error::DuplicateKey { table: t });
+            }
+            if has_unique {
+                let own = self
+                    .own_keys
+                    .get(&t)
+                    .is_some_and(|keys| keys.contains_key(&key));
+                if own {
+                    self.pin.check_live()?;
+                    return Err(Error::DuplicateKey { table: t });
+                }
+                let indexed =
+                    self.index_check_with(t, None, None, false, Some(&row), &authority, &ixs)?;
+                self.pin.check_live()?;
+                let id = RowId::new(authority.sink.allocate_sequence());
+                self.writes.insert((t, id), WriteOp::Insert(row));
+                self.add_own_key(t, key, id);
+                self.indexes.record(t, id, indexed);
+            } else {
+                use std::collections::hash_map::Entry;
+                let own_table = self.own_keys.entry(t).or_default();
+                let entry = own_table.entry(key);
+                if matches!(entry, Entry::Occupied(_)) {
+                    self.pin.check_live()?;
+                    return Err(Error::DuplicateKey { table: t });
+                }
+                self.pin.check_live()?;
+                let id = RowId::new(authority.sink.allocate_sequence());
+                entry.or_insert((1, id));
+                self.writes.insert((t, id), WriteOp::Insert(row));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Counts a row that entered the write set with `key` (an `Insert`, or the first `Update`
     /// or `Patch` of a committed row).
     fn add_own_key(&mut self, t: TableId, key: Key, id: RowId) {

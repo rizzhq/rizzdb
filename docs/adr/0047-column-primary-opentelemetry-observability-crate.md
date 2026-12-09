@@ -3,7 +3,7 @@ id: ADR-0047
 title: "Column-primary OpenTelemetry observability crate"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0130, ISS-0p4g, ISS-0143]
+issues: [ISS-0130, ISS-0p4g, ISS-0143, ISS-0144]
 ---
 
 # ADR-0047 — Column-primary OpenTelemetry observability crate
@@ -95,3 +95,19 @@ replace client-side 50k-row `ORDER BY ... LIMIT 50000` scans with SQL-pushed col
   `AVG`/`MIN`/`MAX`/`COUNT` rollups, and latest-value queries into SQL `GROUP BY`; error-filtered
   `list_traces()` resolves matching `trace_id`s through the `status_code = 2` bitmap index before
   fetching only those traces' spans.
+
+### 2026-12-09, ISS-0144
+
+`OtelStore` replaces per-row prepared SQL `INSERT` loops with direct multi-row engine batch
+inserts (`Database::insert_rows_with_durability`, backed by `Txn::insert_batch`) and configurable
+durability:
+
+- **Direct batch ingest (`Database::insert_rows` / `insert_rows_with_durability`).** OTLP
+  `ingest_traces_json`, `ingest_logs_json`, and `ingest_metrics_json` construct one batch of
+  live-column rows per OTLP request (reusing shared `Arc<str>` values and a single-pass attribute
+  serializer) and commit them atomically in one transaction without per-row SQL AST binding.
+- **Configurable telemetry durability (`OtelConfig::durability`).** Defaults to
+  `Durability::Async` so high-rate telemetry batches avoid per-batch `fdatasync` stalls while
+  remaining immediately queryable and durable across clean checkpoints/closes; callers requiring
+  per-batch sync durability can opt into `Durability::Sync`.
+

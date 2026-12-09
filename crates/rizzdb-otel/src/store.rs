@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rizzdb::{Database, PreparedStatement, Result, Value};
+use rizzdb::{Database, Durability, PreparedStatement, Result, Value};
 use serde_json::{Map, json};
 
 use crate::schema::ensure_schema;
@@ -26,6 +26,9 @@ pub struct OtelConfig {
     pub data_dir: Option<PathBuf>,
     /// Optional database startup/open latency in milliseconds reported under `system.open_ms`.
     pub open_ms: Option<f64>,
+    /// Commit durability mode for OTLP ingest batches (`Durability::Async` by default for
+    /// high-throughput telemetry streams; set `Durability::Sync` for per-batch `fdatasync`).
+    pub durability: Durability,
 }
 
 impl Default for OtelConfig {
@@ -35,6 +38,7 @@ impl Default for OtelConfig {
             max_scan_rows: 50_000,
             data_dir: None,
             open_ms: None,
+            durability: Durability::Async,
         }
     }
 }
@@ -431,9 +435,6 @@ pub struct OtelStore {
     next_span_id: AtomicI64,
     next_log_id: AtomicI64,
     next_metric_id: AtomicI64,
-    ins_span: PreparedStatement,
-    ins_log: PreparedStatement,
-    ins_metric: PreparedStatement,
     rollups: RollupStmts,
 }
 
@@ -449,16 +450,6 @@ impl OtelStore {
         let max_span = max_table_id(&db, "otel_spans")?;
         let max_log = max_table_id(&db, "otel_logs")?;
         let max_metric = max_table_id(&db, "otel_metrics")?;
-
-        let ins_span = db.prepare(
-            "INSERT INTO otel_spans VALUES (\
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17\
-             )",
-        )?;
-        let ins_log =
-            db.prepare("INSERT INTO otel_logs VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
-        let ins_metric =
-            db.prepare("INSERT INTO otel_metrics VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
         let rollups = RollupStmts::prepare(&db)?;
 
         let system = SystemCollector::new(config.data_dir.clone(), config.open_ms);
@@ -469,9 +460,6 @@ impl OtelStore {
             next_span_id: AtomicI64::new(max_span + 1),
             next_log_id: AtomicI64::new(max_log + 1),
             next_metric_id: AtomicI64::new(max_metric + 1),
-            ins_span,
-            ins_log,
-            ins_metric,
             rollups,
         })
     }
@@ -515,9 +503,12 @@ impl OtelStore {
         else {
             return Ok(0);
         };
+        let empty_str = Value::text("");
+        let empty_json = Value::text("{}");
+        let mut attrs_buf = String::with_capacity(256);
         let mut rows_to_insert = Vec::new();
         for rs in resource_spans {
-            let service = extract_service_name(rs.get("resource"));
+            let service_val = Value::text(&extract_service_name(rs.get("resource")));
             let Some(scope_spans) = rs.get("scopeSpans").and_then(serde_json::Value::as_array)
             else {
                 continue;
@@ -526,14 +517,15 @@ impl OtelStore {
                 let Some(spans) = ss.get("spans").and_then(serde_json::Value::as_array) else {
                     continue;
                 };
+                rows_to_insert.reserve(spans.len());
                 for sp in spans {
-                    let trace_id = json_str(sp.get("traceId"));
-                    let span_id = json_str(sp.get("spanId"));
+                    let trace_id = json_str_ref(sp.get("traceId"));
+                    let span_id = json_str_ref(sp.get("spanId"));
                     if trace_id.is_empty() || span_id.is_empty() {
                         continue;
                     }
-                    let parent_span_id = json_str(sp.get("parentSpanId"));
-                    let name = json_str(sp.get("name"));
+                    let parent_span_id = json_str_ref(sp.get("parentSpanId"));
+                    let name = json_str_ref(sp.get("name"));
                     let kind = json_i64(sp.get("kind")).unwrap_or(0);
                     let start_ns =
                         json_i64(sp.get("startTimeUnixNano")).unwrap_or_else(now_unix_ns);
@@ -544,14 +536,89 @@ impl OtelStore {
                         .and_then(|s| json_i64(s.get("code")))
                         .unwrap_or(0);
 
-                    let attrs = parse_otlp_attributes(sp.get("attributes"));
-                    let http_method = attr_str(&attrs, &["http.request.method", "http.method"]);
-                    let http_route = attr_str(&attrs, &["http.route", "url.path", "http.target"]);
-                    let http_status =
-                        attr_i64(&attrs, &["http.response.status_code", "http.status_code"]);
-                    let db_statement = attr_str(&attrs, &["db.statement"]);
-                    let db_plan = attr_str(&attrs, &["db.rizzdb.plan", "rizzdb.plan"]);
-                    let attrs_json = serde_json::Value::Object(attrs).to_string();
+                    let mut hm: &str = "";
+                    let mut hm_prio: u8 = u8::MAX;
+                    let mut hr: &str = "";
+                    let mut hr_prio: u8 = u8::MAX;
+                    let mut hs: i64 = 0;
+                    let mut hs_prio: u8 = u8::MAX;
+                    let mut ds: &str = "";
+                    let mut dp: &str = "";
+                    let mut dp_prio: u8 = u8::MAX;
+
+                    let attrs_json_val = match sp
+                        .get("attributes")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|a| !a.is_empty())
+                    {
+                        None => empty_json.clone(),
+                        Some(arr) => {
+                            format_otlp_attributes_into(arr, &mut attrs_buf, |key, v| match key {
+                                "http.request.method" if hm_prio > 0 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        hm = s;
+                                        hm_prio = 0;
+                                    }
+                                }
+                                "http.method" if hm_prio > 1 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        hm = s;
+                                        hm_prio = 1;
+                                    }
+                                }
+                                "http.route" if hr_prio > 0 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        hr = s;
+                                        hr_prio = 0;
+                                    }
+                                }
+                                "url.path" if hr_prio > 1 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        hr = s;
+                                        hr_prio = 1;
+                                    }
+                                }
+                                "http.target" if hr_prio > 2 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        hr = s;
+                                        hr_prio = 2;
+                                    }
+                                }
+                                "http.response.status_code" if hs_prio > 0 => {
+                                    if let Some(i) = otlp_i64(v) {
+                                        hs = i;
+                                        hs_prio = 0;
+                                    }
+                                }
+                                "http.status_code" if hs_prio > 1 => {
+                                    if let Some(i) = otlp_i64(v) {
+                                        hs = i;
+                                        hs_prio = 1;
+                                    }
+                                }
+                                "db.statement" => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        ds = s;
+                                    }
+                                }
+                                "db.rizzdb.plan" if dp_prio > 0 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        dp = s;
+                                        dp_prio = 0;
+                                    }
+                                }
+                                "rizzdb.plan" if dp_prio > 1 => {
+                                    if let Some(s) = otlp_str_ref(v) {
+                                        dp = s;
+                                        dp_prio = 1;
+                                    }
+                                }
+                                _ => {}
+                            });
+                            Value::text(&attrs_buf)
+                        }
+                    };
+                    let http_status = hs;
                     let effective_status = if status_code == 2 || http_status >= 500 {
                         2
                     } else if status_code == 1 || (200..400).contains(&http_status) {
@@ -563,22 +630,22 @@ impl OtelStore {
                     let id = self.next_span_id.fetch_add(1, Ordering::Relaxed);
                     rows_to_insert.push(vec![
                         Value::Int64(id),
-                        Value::text(&trace_id),
-                        Value::text(&span_id),
-                        Value::text(&parent_span_id),
-                        Value::text(&service),
-                        Value::text(&name),
+                        Value::text(trace_id),
+                        Value::text(span_id),
+                        text_or_shared(parent_span_id, &empty_str),
+                        service_val.clone(),
+                        text_or_shared(name, &empty_str),
                         Value::Int64(kind),
                         Value::Int64(start_ns),
                         Value::Int64(end_ns),
                         Value::Int64(duration_us),
                         Value::Int64(effective_status),
-                        Value::text(&http_method),
-                        Value::text(&http_route),
+                        text_or_shared(hm, &empty_str),
+                        text_or_shared(hr, &empty_str),
                         Value::Int64(http_status),
-                        Value::text(&db_statement),
-                        Value::text(&db_plan),
-                        Value::text(&attrs_json),
+                        text_or_shared(ds, &empty_str),
+                        text_or_shared(dp, &empty_str),
+                        attrs_json_val,
                     ]);
                 }
             }
@@ -586,14 +653,8 @@ impl OtelStore {
         if rows_to_insert.is_empty() {
             return Ok(0);
         }
-        let count = rows_to_insert.len();
-        let mut conn = self.db.connect();
-        conn.begin()?;
-        for params in &rows_to_insert {
-            conn.execute_prepared(&self.ins_span, params)?;
-        }
-        conn.commit()?;
-        Ok(count)
+        self.db
+            .insert_rows_with_durability("otel_spans", rows_to_insert, self.config.durability)
     }
 
     /// Ingests an OTLP/HTTP JSON `ExportLogsServiceRequest` (`{"resourceLogs": [...]}`).
@@ -608,9 +669,21 @@ impl OtelStore {
         else {
             return Ok(0);
         };
+        let empty_str = Value::text("");
+        let empty_json = Value::text("{}");
+        let sev_vals = [
+            Value::text("TRACE"),
+            Value::text("DEBUG"),
+            Value::text("INFO"),
+            Value::text("WARN"),
+            Value::text("ERROR"),
+            Value::text("FATAL"),
+        ];
+        let mut attrs_buf = String::with_capacity(128);
+        let mut last_attrs: Option<Value> = None;
         let mut rows_to_insert = Vec::new();
         for rl in resource_logs {
-            let service = extract_service_name(rl.get("resource"));
+            let service_val = Value::text(&extract_service_name(rl.get("resource")));
             let Some(scope_logs) = rl.get("scopeLogs").and_then(serde_json::Value::as_array) else {
                 continue;
             };
@@ -619,30 +692,57 @@ impl OtelStore {
                 else {
                     continue;
                 };
+                rows_to_insert.reserve(records.len());
                 for rec in records {
                     let ts_ns = json_i64(rec.get("timeUnixNano"))
                         .or_else(|| json_i64(rec.get("observedTimeUnixNano")))
                         .unwrap_or_else(now_unix_ns);
                     let sev_num = json_i64(rec.get("severityNumber")).unwrap_or(9);
-                    let raw_sev_text = json_str(rec.get("severityText"));
-                    let sev_text = normalize_severity(&raw_sev_text, sev_num);
-                    let trace_id = json_str(rec.get("traceId"));
-                    let span_id = json_str(rec.get("spanId"));
+                    let raw_sev_text = json_str_ref(rec.get("severityText"));
+                    let sev_val = match normalize_severity(raw_sev_text, sev_num) {
+                        "TRACE" => sev_vals[0].clone(),
+                        "DEBUG" => sev_vals[1].clone(),
+                        "INFO" => sev_vals[2].clone(),
+                        "WARN" => sev_vals[3].clone(),
+                        "ERROR" => sev_vals[4].clone(),
+                        "FATAL" => sev_vals[5].clone(),
+                        other => Value::text(other),
+                    };
+                    let trace_id = json_str_ref(rec.get("traceId"));
+                    let span_id = json_str_ref(rec.get("spanId"));
                     let body = extract_any_value_text(rec.get("body"));
-                    let attrs = parse_otlp_attributes(rec.get("attributes"));
-                    let attrs_json = serde_json::Value::Object(attrs).to_string();
+                    let attrs_val = match rec
+                        .get("attributes")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|a| !a.is_empty())
+                    {
+                        None => empty_json.clone(),
+                        Some(arr) => {
+                            format_otlp_attributes_into(arr, &mut attrs_buf, |_, _| {});
+                            match &last_attrs {
+                                Some(Value::Text(prev)) if prev.as_ref() == attrs_buf.as_str() => {
+                                    Value::Text(Arc::clone(prev))
+                                }
+                                _ => {
+                                    let v = Value::text(&attrs_buf);
+                                    last_attrs = Some(v.clone());
+                                    v
+                                }
+                            }
+                        }
+                    };
 
                     let id = self.next_log_id.fetch_add(1, Ordering::Relaxed);
                     rows_to_insert.push(vec![
                         Value::Int64(id),
                         Value::Int64(ts_ns),
-                        Value::text(&service),
+                        service_val.clone(),
                         Value::Int64(sev_num),
-                        Value::text(sev_text),
-                        Value::text(&trace_id),
-                        Value::text(&span_id),
-                        Value::text(&body),
-                        Value::text(&attrs_json),
+                        sev_val,
+                        text_or_shared(trace_id, &empty_str),
+                        text_or_shared(span_id, &empty_str),
+                        text_or_shared(&body, &empty_str),
+                        attrs_val,
                     ]);
                 }
             }
@@ -650,14 +750,8 @@ impl OtelStore {
         if rows_to_insert.is_empty() {
             return Ok(0);
         }
-        let count = rows_to_insert.len();
-        let mut conn = self.db.connect();
-        conn.begin()?;
-        for params in &rows_to_insert {
-            conn.execute_prepared(&self.ins_log, params)?;
-        }
-        conn.commit()?;
-        Ok(count)
+        self.db
+            .insert_rows_with_durability("otel_logs", rows_to_insert, self.config.durability)
     }
 
     /// Ingests an OTLP/HTTP JSON `ExportMetricsServiceRequest` (`{"resourceMetrics": [...]}`).
@@ -674,9 +768,14 @@ impl OtelStore {
         else {
             return Ok(0);
         };
+        let empty_str = Value::text("");
+        let empty_json = Value::text("{}");
+        let gauge_type = Value::text("gauge");
+        let sum_type = Value::text("sum");
+        let hist_type = Value::text("histogram");
         let mut rows_to_insert = Vec::new();
         for rm in resource_metrics {
-            let service = extract_service_name(rm.get("resource"));
+            let service_val = Value::text(&extract_service_name(rm.get("resource")));
             let Some(scope_metrics) = rm.get("scopeMetrics").and_then(serde_json::Value::as_array)
             else {
                 continue;
@@ -686,18 +785,20 @@ impl OtelStore {
                     continue;
                 };
                 for m in metrics {
-                    let name = json_str(m.get("name"));
+                    let name = json_str_ref(m.get("name"));
                     if name.is_empty() {
                         continue;
                     }
-                    let unit = json_str(m.get("unit"));
+                    let name_val = Value::text(name);
+                    let unit_val = text_or_shared(json_str_ref(m.get("unit")), &empty_str);
                     if let Some(gauge) = m.get("gauge") {
                         collect_number_points(
                             &self.next_metric_id,
-                            &service,
-                            &name,
-                            "gauge",
-                            &unit,
+                            &service_val,
+                            &name_val,
+                            &gauge_type,
+                            &unit_val,
+                            &empty_json,
                             gauge.get("dataPoints"),
                             &mut rows_to_insert,
                         );
@@ -705,10 +806,11 @@ impl OtelStore {
                     if let Some(sum) = m.get("sum") {
                         collect_number_points(
                             &self.next_metric_id,
-                            &service,
-                            &name,
-                            "sum",
-                            &unit,
+                            &service_val,
+                            &name_val,
+                            &sum_type,
+                            &unit_val,
+                            &empty_json,
                             sum.get("dataPoints"),
                             &mut rows_to_insert,
                         );
@@ -717,6 +819,7 @@ impl OtelStore {
                         && let Some(dps) =
                             hist.get("dataPoints").and_then(serde_json::Value::as_array)
                     {
+                        rows_to_insert.reserve(dps.len());
                         for dp in dps {
                             let ts_ns =
                                 json_i64(dp.get("timeUnixNano")).unwrap_or_else(now_unix_ns);
@@ -739,10 +842,10 @@ impl OtelStore {
                             rows_to_insert.push(vec![
                                 Value::Int64(id),
                                 Value::Int64(ts_ns),
-                                Value::text(&service),
-                                Value::text(&name),
-                                Value::text("histogram"),
-                                Value::text(&unit),
+                                service_val.clone(),
+                                name_val.clone(),
+                                hist_type.clone(),
+                                unit_val.clone(),
                                 Value::float(avg_val),
                                 Value::Int64(count),
                                 Value::text(&attrs_json),
@@ -755,14 +858,8 @@ impl OtelStore {
         if rows_to_insert.is_empty() {
             return Ok(0);
         }
-        let count = rows_to_insert.len();
-        let mut conn = self.db.connect();
-        conn.begin()?;
-        for params in &rows_to_insert {
-            conn.execute_prepared(&self.ins_metric, params)?;
-        }
-        conn.commit()?;
-        Ok(count)
+        self.db
+            .insert_rows_with_durability("otel_metrics", rows_to_insert, self.config.durability)
     }
 
     /// Deletes telemetry rows older than `cutoff_ns` across `otel_spans`, `otel_logs`, and
@@ -2125,49 +2222,167 @@ fn max_table_id(db: &Database, table: &str) -> Result<i64> {
     Ok(rows.row(0).get_i64("m")?.unwrap_or(0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_number_points(
     next_id: &AtomicI64,
-    service: &str,
-    name: &str,
-    metric_type: &str,
-    unit: &str,
+    service: &Value,
+    name: &Value,
+    metric_type: &Value,
+    unit: &Value,
+    empty_json: &Value,
     dps: Option<&serde_json::Value>,
     out: &mut Vec<Vec<Value>>,
 ) {
     let Some(arr) = dps.and_then(serde_json::Value::as_array) else {
         return;
     };
+    out.reserve(arr.len());
+    let mut attrs_buf = String::new();
     for dp in arr {
         let ts_ns = json_i64(dp.get("timeUnixNano")).unwrap_or_else(now_unix_ns);
         #[allow(clippy::cast_precision_loss)]
         let val = json_f64(dp.get("asDouble"))
             .or_else(|| json_i64(dp.get("asInt")).map(|i| i as f64))
             .unwrap_or(0.0);
-        let attrs = parse_otlp_attributes(dp.get("attributes"));
-        let attrs_json = serde_json::Value::Object(attrs).to_string();
+        let attrs_val = match dp
+            .get("attributes")
+            .and_then(serde_json::Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            None => empty_json.clone(),
+            Some(attrs) => {
+                format_otlp_attributes_into(attrs, &mut attrs_buf, |_, _| {});
+                Value::text(&attrs_buf)
+            }
+        };
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         out.push(vec![
             Value::Int64(id),
             Value::Int64(ts_ns),
-            Value::text(service),
-            Value::text(name),
-            Value::text(metric_type),
-            Value::text(unit),
+            service.clone(),
+            name.clone(),
+            metric_type.clone(),
+            unit.clone(),
             Value::float(val),
             Value::Int64(1),
-            Value::text(&attrs_json),
+            attrs_val,
         ]);
     }
 }
 
 fn extract_service_name(resource: Option<&serde_json::Value>) -> String {
-    let attrs = parse_otlp_attributes(resource.and_then(|r| r.get("attributes")));
-    let s = attr_str(&attrs, &["service.name"]);
-    if s.is_empty() {
-        "unknown".to_owned()
-    } else {
-        s
+    if let Some(arr) = resource
+        .and_then(|r| r.get("attributes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            if item.get("key").and_then(serde_json::Value::as_str) == Some("service.name")
+                && let Some(v) = item.get("value")
+            {
+                if let Some(s) = otlp_str_ref(v)
+                    && !s.is_empty()
+                {
+                    return s.to_owned();
+                }
+                let decoded = decode_otlp_any_value(v);
+                if !decoded.is_null() {
+                    let s = decoded.to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
     }
+    "unknown".to_owned()
+}
+
+#[inline]
+fn otlp_str_ref(v: &serde_json::Value) -> Option<&str> {
+    v.get("stringValue")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| v.as_str())
+}
+
+#[inline]
+fn otlp_i64(v: &serde_json::Value) -> Option<i64> {
+    json_i64(v.get("intValue"))
+        .or_else(|| json_i64(v.get("stringValue")))
+        .or_else(|| json_i64(Some(v)))
+}
+
+fn write_json_quoted(buf: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    buf.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            buf.push_str(&s[start..i]);
+        }
+        match esc {
+            Some(e) => buf.push_str(e),
+            None => {
+                let _ = write!(buf, "\\u{b:04x}");
+            }
+        }
+        start = i + 1;
+    }
+    if start < s.len() {
+        buf.push_str(&s[start..]);
+    }
+    buf.push('"');
+}
+
+fn format_otlp_attributes_into<'a, F: FnMut(&'a str, &'a serde_json::Value)>(
+    arr: &'a [serde_json::Value],
+    buf: &mut String,
+    mut on_attr: F,
+) {
+    use std::fmt::Write as _;
+    buf.clear();
+    buf.push('{');
+    let mut first = true;
+    for item in arr {
+        let Some(key) = item.get("key").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(v) = item.get("value") else {
+            continue;
+        };
+        on_attr(key, v);
+        if !first {
+            buf.push(',');
+        }
+        first = false;
+        write_json_quoted(buf, key);
+        buf.push(':');
+        if let Some(s) = v.get("stringValue").and_then(serde_json::Value::as_str) {
+            write_json_quoted(buf, s);
+        } else if let Some(i) = json_i64(v.get("intValue")) {
+            let _ = write!(buf, "{i}");
+        } else if let Some(b) = v.get("boolValue").and_then(serde_json::Value::as_bool) {
+            buf.push_str(if b { "true" } else { "false" });
+        } else if let Some(f) = json_f64(v.get("doubleValue")) {
+            if f.is_finite() {
+                let _ = write!(buf, "{f}");
+            } else {
+                buf.push_str("null");
+            }
+        } else {
+            let _ = write!(buf, "{}", decode_otlp_any_value(v));
+        }
+    }
+    buf.push('}');
 }
 
 fn parse_otlp_attributes(val: Option<&serde_json::Value>) -> Map<String, serde_json::Value> {
@@ -2212,48 +2427,30 @@ fn decode_otlp_any_value(v: &serde_json::Value) -> serde_json::Value {
     v.clone()
 }
 
-fn extract_any_value_text(v: Option<&serde_json::Value>) -> String {
+fn extract_any_value_text(v: Option<&serde_json::Value>) -> std::borrow::Cow<'_, str> {
     let Some(v) = v else {
-        return String::new();
+        return std::borrow::Cow::Borrowed("");
     };
     if let Some(s) = v.get("stringValue").and_then(serde_json::Value::as_str) {
-        return s.to_owned();
+        return std::borrow::Cow::Borrowed(s);
     }
     if let Some(s) = v.as_str() {
-        return s.to_owned();
+        return std::borrow::Cow::Borrowed(s);
     }
-    decode_otlp_any_value(v).to_string()
+    std::borrow::Cow::Owned(decode_otlp_any_value(v).to_string())
 }
 
-fn attr_str(attrs: &Map<String, serde_json::Value>, keys: &[&str]) -> String {
-    for k in keys {
-        if let Some(v) = attrs.get(*k) {
-            if let Some(s) = v.as_str() {
-                return s.to_owned();
-            }
-            if !v.is_null() {
-                return v.to_string();
-            }
-        }
-    }
-    String::new()
+fn json_str_ref(v: Option<&serde_json::Value>) -> &str {
+    v.and_then(serde_json::Value::as_str).unwrap_or("")
 }
 
-fn attr_i64(attrs: &Map<String, serde_json::Value>, keys: &[&str]) -> i64 {
-    for k in keys {
-        if let Some(v) = attrs.get(*k)
-            && let Some(i) = json_i64(Some(v))
-        {
-            return i;
-        }
+#[inline]
+fn text_or_shared(s: &str, empty: &Value) -> Value {
+    if s.is_empty() {
+        empty.clone()
+    } else {
+        Value::text(s)
     }
-    0
-}
-
-fn json_str(v: Option<&serde_json::Value>) -> String {
-    v.and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_owned()
 }
 
 fn json_i64(v: Option<&serde_json::Value>) -> Option<i64> {

@@ -763,3 +763,85 @@ fn sql_pushed_overview_and_metrics_match_exact_reference() {
         "each error trace must include its child DB span: {err_traces:?}"
     );
 }
+
+#[test]
+fn otlp_ingest_supports_both_sync_and_async_durability() {
+    for durability in [rizzdb::Durability::Sync, rizzdb::Durability::Async] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::create(dir.path()).expect("create"));
+        let store = OtelStore::new(
+            Arc::clone(&db),
+            OtelConfig {
+                retention_secs: 0,
+                durability,
+                ..OtelConfig::default()
+            },
+        )
+        .expect("init store");
+        let now_ns = now_unix_ns();
+        assert_eq!(
+            store
+                .ingest_traces_json(&json!({
+                    "resourceSpans": [{
+                        "resource": { "attributes": [{"key": "service.name", "value": {"stringValue": "dur-svc"}}] },
+                        "scopeSpans": [{
+                            "spans": [{
+                                "traceId": "00112233445566778899aabbccddeeff",
+                                "spanId": "1122334455667788",
+                                "name": "GET /health",
+                                "kind": 2,
+                                "startTimeUnixNano": (now_ns - 5_000_000).to_string(),
+                                "endTimeUnixNano": now_ns.to_string(),
+                                "attributes": [
+                                    {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                                    {"key": "http.route", "value": {"stringValue": "/health"}},
+                                    {"key": "http.response.status_code", "value": {"intValue": "200"}}
+                                ]
+                            }]
+                        }]
+                    }]
+                }))
+                .expect("ingest traces"),
+            1
+        );
+        assert_eq!(
+            store
+                .ingest_logs_json(&json!({
+                    "resourceLogs": [{
+                        "resource": { "attributes": [{"key": "service.name", "value": {"stringValue": "dur-svc"}}] },
+                        "scopeLogs": [{
+                            "logRecords": [{
+                                "timeUnixNano": now_ns.to_string(),
+                                "severityNumber": 9,
+                                "severityText": "INFO",
+                                "body": {"stringValue": "ready"}
+                            }]
+                        }]
+                    }]
+                }))
+                .expect("ingest logs"),
+            1
+        );
+        drop(store);
+        Arc::try_unwrap(db)
+            .ok()
+            .expect("unique db")
+            .close()
+            .expect("close");
+
+        let reopened = Arc::new(Database::open(dir.path()).expect("reopen"));
+        let store2 = OtelStore::new(
+            Arc::clone(&reopened),
+            OtelConfig {
+                retention_secs: 0,
+                durability,
+                ..OtelConfig::default()
+            },
+        )
+        .expect("reopen store");
+        let ov = store2.overview(3600, None).expect("overview");
+        assert_eq!(ov["kpis"]["total_spans"], 1);
+        assert_eq!(ov["kpis"]["total_logs"], 1);
+        assert_eq!(ov["routes"][0]["route"], "GET /health");
+    }
+}

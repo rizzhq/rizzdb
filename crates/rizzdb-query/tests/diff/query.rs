@@ -1879,7 +1879,9 @@ mod composite_pushdown {
                 same_on_every_path(&e, t, &q);
                 let tx = e.begin();
                 let plan = explain(&tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();
-                let on_a = conjuncts.iter().any(|(c, op, _)| *c == 1 && *op != 5);
+                let on_a = conjuncts.iter().any(|(c, op, v)| {
+                    *c == 1 && (*op != 5 || leading(kind, *v) == Value::text(""))
+                });
                 prop_assert_eq!(
                     matches!(plan.scan, Scan::RowRange { .. }),
                     on_a,

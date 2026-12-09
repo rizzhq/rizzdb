@@ -56,9 +56,11 @@ pub struct DurableConfig {
     /// What recovery does with a WAL record that fails validation (default `Fail`; see
     /// [`InvalidRecordPolicy::StopBefore`] for the operator option, which loses commits).
     pub invalid_record: InvalidRecordPolicy,
-    /// Preallocate WAL segments (measured, default off): every new WAL segment is first written
-    /// zero-filled to `segment_size` and synced, so a commit's `sync_data` does not record a
-    /// size change ([`wal::WalWriter::create_with`]).
+    /// Preallocate WAL segments (measured, default off): new WAL segments are written
+    /// zero-filled and synced before use so a commit's `sync_data` does not record a size change
+    /// ([`wal::WalWriter::create_with`]). When `segment_size > 1 MiB`, preallocation starts at
+    /// `1 MiB` and doubles on rollover up to `segment_size` so small databases do not pay
+    /// full-segment disk overhead up front.
     pub preallocate: bool,
 }
 
