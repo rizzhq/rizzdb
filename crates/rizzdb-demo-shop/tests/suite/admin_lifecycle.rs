@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 use rizzdb_demo_shop::http::DemoHttpServer;
-use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
+use rizzdb_demo_shop::seed::{Scale, seed_database};
 use rizzdb_demo_shop::shop::ShopApp;
 use serde_json::json;
 
@@ -63,8 +63,7 @@ fn http_json(
 
 #[test]
 fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, events) = open_or_create(dir.path()).unwrap();
+    let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Small).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
@@ -614,8 +613,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
 
 #[test]
 fn admin_dashboard_parity_full_editing_and_category_facets() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, events) = open_or_create(dir.path()).unwrap();
+    let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Small).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
