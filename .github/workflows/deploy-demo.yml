@@ -1,4 +1,5 @@
 name: Deploy demo
+run-name: "Deploy demo (${{ github.event.workflow_run.head_sha || github.sha }})"
 
 # Continuous deployment of the Demo E-shop (crates/rizzdb-demo-shop) to Cloud Run
 # (docs/deploy-demo-shop.md). It runs after every successful `CI` run started by a push to

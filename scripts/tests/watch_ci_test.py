@@ -24,6 +24,9 @@ def make_run(
     status: str = "completed",
     conclusion: str = "success",
     created_at: str = "2026-12-09T12:00:00Z",
+    updated_at: str = "",
+    display_title: str = "",
+    head_sha: str = "",
 ) -> object:
     return mod.WorkflowRun(
         database_id=run_id,
@@ -33,6 +36,9 @@ def make_run(
         conclusion=conclusion,
         url=f"https://github.com/rizzhq/rizzdb/actions/runs/{run_id}",
         created_at=created_at,
+        updated_at=updated_at,
+        display_title=display_title,
+        head_sha=head_sha,
     )
 
 
@@ -271,6 +277,206 @@ class WatchCiTest(unittest.TestCase):
         self.assertEqual(code_follow_up, 4)
         self.assertTrue(any("Deploy demo" in line for line in lines))
 
+    def test_select_push_runs_ignores_foreign_workflow_run(self) -> None:
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        # Docs/scripts-only commit B never triggered CI, so a Deploy demo attached to B's headSha
+        # by GitHub's workflow_run event must be ignored.
+        runs_b = [
+            make_run(10, "Records", event="push", conclusion="success"),
+            make_run(11, "Scripts", event="push", conclusion="success"),
+            make_run(12, "Deploy demo", event="workflow_run", status="in_progress", conclusion="", head_sha=sha_b),
+        ]
+        selected_b = mod.select_push_runs(runs_b, sha=sha_b)
+        self.assertEqual([r.workflow_name for r in selected_b], ["Records", "Scripts"])
+
+        # Even if commit B also ran CI, a Deploy demo whose display_title names sha_a must be ignored.
+        runs_tagged = [
+            make_run(20, "CI", event="push", conclusion="success"),
+            make_run(
+                21,
+                "Deploy demo",
+                event="workflow_run",
+                status="completed",
+                conclusion="failure",
+                display_title=f"Deploy demo ({sha_a})",
+                head_sha=sha_b,
+            ),
+        ]
+        selected_tagged = mod.select_push_runs(runs_tagged, sha=sha_b)
+        self.assertEqual([r.workflow_name for r in selected_tagged], ["CI"])
+
+    def test_match_follow_up_run_embedded_sha_and_timestamp_fallback(self) -> None:
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        upstream = make_run(
+            1,
+            "CI",
+            event="push",
+            status="completed",
+            conclusion="success",
+            created_at="2026-12-09T12:27:17Z",
+            updated_at="2026-12-09T12:30:19Z",
+            head_sha=sha_a,
+        )
+        # Tagged run-name wins even when head_sha drifted to sha_b.
+        tagged_candidates = [
+            make_run(
+                100,
+                "Deploy demo",
+                event="workflow_run",
+                status="in_progress",
+                conclusion="",
+                created_at="2026-12-09T12:30:23Z",
+                display_title=f"Deploy demo ({sha_a})",
+                head_sha=sha_b,
+            ),
+            make_run(
+                101,
+                "Deploy demo",
+                event="workflow_run",
+                status="queued",
+                conclusion="",
+                created_at="2026-12-09T12:30:30Z",
+                display_title=f"Deploy demo ({sha_b})",
+                head_sha=sha_b,
+            ),
+        ]
+        matched = mod.match_follow_up_run(sha_a, "Deploy demo", upstream, tagged_candidates)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched.database_id, 100)
+
+        # Legacy untagged fallback picks the earliest run created right after upstream.updated_at.
+        legacy_candidates = [
+            make_run(
+                99,
+                "Deploy demo",
+                event="workflow_run",
+                created_at="2026-12-09T12:20:00Z",
+                display_title="Deploy demo",
+                head_sha=sha_b,
+            ),
+            make_run(
+                200,
+                "Deploy demo",
+                event="workflow_run",
+                created_at="2026-12-09T12:30:23Z",
+                display_title="Deploy demo",
+                head_sha=sha_b,
+            ),
+            make_run(
+                201,
+                "Deploy demo",
+                event="workflow_run",
+                created_at="2026-12-09T12:31:00Z",
+                display_title="Deploy demo",
+                head_sha=sha_b,
+            ),
+        ]
+        matched_legacy = mod.match_follow_up_run(sha_a, "Deploy demo", upstream, legacy_candidates)
+        self.assertIsNotNone(matched_legacy)
+        self.assertEqual(matched_legacy.database_id, 200)
+
+    def test_watch_tracks_drifted_head_sha_follow_up_across_polls(self) -> None:
+        fc = FakeClock()
+        sha_a = "7" * 40
+        sha_b = "8" * 40
+        ci_done = make_run(
+            1,
+            "CI",
+            event="push",
+            status="completed",
+            conclusion="success",
+            created_at="2026-12-09T12:27:17Z",
+            updated_at="2026-12-09T12:30:19Z",
+            head_sha=sha_a,
+        )
+        follow_up_polls = [
+            [],
+            [
+                make_run(
+                    42,
+                    "Deploy demo",
+                    event="workflow_run",
+                    status="in_progress",
+                    conclusion="",
+                    created_at="2026-12-09T12:30:23Z",
+                    display_title=f"Deploy demo ({sha_a})",
+                    head_sha=sha_b,
+                )
+            ],
+            [
+                make_run(
+                    42,
+                    "Deploy demo",
+                    event="workflow_run",
+                    status="completed",
+                    conclusion="failure",
+                    created_at="2026-12-09T12:30:23Z",
+                    display_title=f"Deploy demo ({sha_a})",
+                    head_sha=sha_b,
+                )
+            ],
+        ]
+        fu_idx = 0
+
+        def list_follow_ups(name: str) -> list[object]:
+            nonlocal fu_idx
+            self.assertEqual(name, "Deploy demo")
+            out = follow_up_polls[min(fu_idx, len(follow_up_polls) - 1)]
+            fu_idx += 1
+            return out
+
+        code, lines = mod.watch(
+            sha_a,
+            list_runs=lambda _sha: [ci_done],
+            list_follow_ups=list_follow_ups,
+            jobs_fn=lambda rid: [f"  job 'deploy' (failure) for {rid}"],
+            log_fn=lambda _rid, _n: ["error: unresolved import"],
+            interval=10.0,
+            follow_up_grace=60.0,
+            clock=fc.clock,
+            sleep=fc.sleep,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(fu_idx, 3)
+        joined = "\n".join(lines)
+        self.assertIn("FAILED: Deploy demo (id=42, conclusion=failure)", joined)
+        self.assertIn("error: unresolved import", joined)
+
+    def test_failed_log_tail_falls_back_to_job_api_and_strips_ansi(self) -> None:
+        from unittest import mock
+
+        class FakeProc:
+            def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> FakeProc:
+            calls.append(cmd)
+            if "--log-failed" in cmd:
+                return FakeProc(1, stderr="run 99 is still in progress")
+            if "--json" in cmd and "jobs" in cmd:
+                return FakeProc(
+                    0,
+                    stdout='{"jobs":[{"databaseId":555,"name":"frontend","status":"completed","conclusion":"failure"},'
+                    '{"databaseId":556,"name":"fast","status":"in_progress","conclusion":""}]}',
+                )
+            if cmd[:2] == ["gh", "api"]:
+                return FakeProc(0, stdout="\x1b[31mFAIL\x1b[0m typecheck\nline 2\n")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        gh = mod.GhCli(repo="rizzhq/rizzdb", sleep=lambda _dt: None)
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            tail = gh.failed_log_tail(99, 50)
+        self.assertEqual(tail, ["  [job 'frontend' (id=555)]", "FAIL typecheck", "line 2"])
+        self.assertTrue(
+            any(c[:3] == ["gh", "api", "--allow-escape-sequences"] and c[3].endswith("/actions/jobs/555/logs") for c in calls)
+        )
+
     def test_follow_ups_match_repository_workflows(self) -> None:
         ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         deploy_text = (ROOT / ".github/workflows/deploy-demo.yml").read_text(encoding="utf-8")
@@ -278,6 +484,9 @@ class WatchCiTest(unittest.TestCase):
         self.assertIn("name: Deploy demo", deploy_text)
         self.assertIn("workflow_run:", deploy_text)
         self.assertIn("workflows: [CI]", deploy_text)
+        self.assertIn("run-name:", deploy_text)
+        self.assertIn("github.event.workflow_run.head_sha", deploy_text)
+        self.assertEqual(mod.build_parser().parse_args([]).timeout, 1800.0)
 
 
 if __name__ == "__main__":

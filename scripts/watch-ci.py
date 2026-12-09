@@ -17,6 +17,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import shutil
@@ -32,13 +33,18 @@ PUSH_EVENTS = frozenset({"push", "workflow_run"})
 FOLLOW_UPS: dict[str, tuple[str, ...]] = {
     "CI": ("Deploy demo",),
 }
+FOLLOW_UP_UPSTREAM: dict[str, str] = {
+    down: up for up, downs in FOLLOW_UPS.items() for down in downs
+}
 
 PASS_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 CANCEL_CONCLUSIONS = frozenset({"cancelled", "stale"})
 FAIL_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 
-RUN_FIELDS = "databaseId,workflowName,event,status,conclusion,url,createdAt"
+RUN_FIELDS = "databaseId,workflowName,event,status,conclusion,url,createdAt,updatedAt,displayTitle,headSha"
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+EMBEDDED_SHA_RE = re.compile(r"\b[0-9a-fA-F]{40}\b")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,9 @@ class WorkflowRun:
     conclusion: str
     url: str
     created_at: str
+    updated_at: str = ""
+    display_title: str = ""
+    head_sha: str = ""
 
     @property
     def completed(self) -> bool:
@@ -70,6 +79,23 @@ class WorkflowRun:
         return self.completed and self.conclusion in PASS_CONCLUSIONS
 
 
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def embedded_shas(text: str) -> list[str]:
+    return [m.lower() for m in EMBEDDED_SHA_RE.findall(text)]
+
+
+def parse_iso_timestamp(ts: str) -> float | None:
+    if not ts:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def parse_runs(raw: list[dict[str, Any]]) -> list[WorkflowRun]:
     runs: list[WorkflowRun] = []
     for item in raw:
@@ -82,18 +108,44 @@ def parse_runs(raw: list[dict[str, Any]]) -> list[WorkflowRun]:
                 conclusion=str(item.get("conclusion") or ""),
                 url=str(item.get("url") or ""),
                 created_at=str(item.get("createdAt") or ""),
+                updated_at=str(item.get("updatedAt") or ""),
+                display_title=str(item.get("displayTitle") or ""),
+                head_sha=str(item.get("headSha") or ""),
             )
         )
     return runs
 
 
-def select_push_runs(runs: list[WorkflowRun], *, all_events: bool = False) -> list[WorkflowRun]:
-    """Filter to push-driven runs (including downstream `workflow_run`) and keep the latest
-    run per workflow name."""
+def select_push_runs(
+    runs: list[WorkflowRun],
+    *,
+    all_events: bool = False,
+    sha: str = "",
+) -> list[WorkflowRun]:
+    """Filter to push-driven runs (including matching downstream `workflow_run`s) and keep the
+    latest run per workflow name.
+
+    GitHub sets `headSha` on `workflow_run` runs to the current default-branch tip when the
+    upstream workflow finishes, which may be a newer commit that did not trigger the upstream
+    workflow itself. Ignoring a known downstream `workflow_run` unless its upstream `push` run
+    also exists on this commit (and any SHA embedded in `display_title` matches `sha`) prevents
+    attaching a foreign deploy to an unrelated commit.
+    """
+    push_workflows = {r.workflow_name for r in runs if r.event == "push"}
+    want_sha = sha.lower()
     latest: dict[str, WorkflowRun] = {}
     for run in runs:
-        if not all_events and run.event not in PUSH_EVENTS:
-            continue
+        if not all_events:
+            if run.event not in PUSH_EVENTS:
+                continue
+            if run.event == "workflow_run":
+                upstream = FOLLOW_UP_UPSTREAM.get(run.workflow_name)
+                if upstream is not None and upstream not in push_workflows:
+                    continue
+                if want_sha:
+                    title_shas = embedded_shas(run.display_title)
+                    if title_shas and want_sha not in title_shas:
+                        continue
         prev = latest.get(run.workflow_name)
         if prev is None or (run.database_id, run.created_at) > (prev.database_id, prev.created_at):
             latest[run.workflow_name] = run
@@ -118,6 +170,54 @@ def missing_follow_ups(
     return missing
 
 
+def match_follow_up_run(
+    sha: str,
+    downstream_name: str,
+    upstream: WorkflowRun,
+    candidates: list[WorkflowRun],
+    *,
+    grace: float = 90.0,
+) -> WorkflowRun | None:
+    """Match the downstream `workflow_run` triggered by `upstream` for `sha`.
+
+    1. Exact match: a candidate whose `display_title` embeds `sha` (via `run-name` in
+       `deploy-demo.yml`), picking the newest run if multiple exist.
+    2. Fallback (for runs without a SHA in `display_title`): prefer exact `head_sha == sha`,
+       otherwise the earliest candidate created within `[-5s, grace]` of `upstream.updated_at`.
+    """
+    want_sha = sha.lower()
+    eligible = [
+        r for r in candidates if r.event == "workflow_run" and r.workflow_name == downstream_name
+    ]
+    if not eligible:
+        return None
+
+    exact = [r for r in eligible if want_sha in embedded_shas(r.display_title)]
+    if exact:
+        return max(exact, key=lambda r: (r.database_id, r.created_at))
+
+    untagged = [r for r in eligible if not embedded_shas(r.display_title)]
+    if not untagged:
+        return None
+
+    same_head = [r for r in untagged if r.head_sha.lower() == want_sha]
+    if same_head:
+        return max(same_head, key=lambda r: (r.database_id, r.created_at))
+
+    up_ts = parse_iso_timestamp(upstream.updated_at or upstream.created_at)
+    if up_ts is None:
+        return None
+    window = []
+    for r in untagged:
+        cand_ts = parse_iso_timestamp(r.created_at)
+        if cand_ts is not None and -5.0 <= (cand_ts - up_ts) <= grace:
+            window.append((cand_ts, r.database_id, r))
+    if not window:
+        return None
+    window.sort(key=lambda item: (item[0], item[1]))
+    return window[0][2]
+
+
 def resolve_commit(ref: str) -> str:
     proc = subprocess.run(
         ["git", "rev-parse", ref],
@@ -135,15 +235,30 @@ def resolve_commit(ref: str) -> str:
     raise RuntimeError(f"git rev-parse {ref}: {err}")
 
 
+def tail_lines(lines: list[str], max_lines: int, run_id: int) -> list[str]:
+    if max_lines <= 0:
+        return []
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        return [
+            f"  ... ({omitted} earlier lines omitted; run `gh run view {run_id} --log-failed`) ..."
+        ] + lines[-max_lines:]
+    return lines
+
+
 class GhCli:
-    def __init__(self, repo: str | None = None) -> None:
+    def __init__(self, repo: str | None = None, *, sleep: Callable[[float], None] = time.sleep) -> None:
         self._repo = repo
+        self._sleep = sleep
 
     def _base(self, *args: str) -> list[str]:
         cmd = ["gh", *args]
         if self._repo:
             cmd.extend(["-R", self._repo])
         return cmd
+
+    def _repo_api_prefix(self) -> str:
+        return f"repos/{self._repo}" if self._repo else "repos/{owner}/{repo}"
 
     def list_runs(self, sha: str) -> list[WorkflowRun]:
         cmd = self._base("run", "list", "--commit", sha, "--limit", "30", "--json", RUN_FIELDS)
@@ -154,7 +269,31 @@ class GhCli:
         data = json.loads(proc.stdout or "[]")
         return parse_runs(data)
 
-    def failed_jobs_summary(self, run_id: int) -> list[str]:
+    def list_follow_up_runs(self, workflow_name: str) -> list[WorkflowRun]:
+        cmd = self._base(
+            "run",
+            "list",
+            "--workflow",
+            workflow_name,
+            "--branch",
+            "main",
+            "--event",
+            "workflow_run",
+            "--limit",
+            "10",
+            "--json",
+            RUN_FIELDS,
+        )
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return []
+        try:
+            data = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError:
+            return []
+        return parse_runs(data)
+
+    def _run_jobs(self, run_id: int) -> list[dict[str, Any]]:
         cmd = self._base("run", "view", str(run_id), "--json", "jobs")
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -163,8 +302,12 @@ class GhCli:
             payload = json.loads(proc.stdout or "{}")
         except json.JSONDecodeError:
             return []
+        jobs = payload.get("jobs", [])
+        return jobs if isinstance(jobs, list) else []
+
+    def failed_jobs_summary(self, run_id: int) -> list[str]:
         lines: list[str] = []
-        for job in payload.get("jobs", []):
+        for job in self._run_jobs(run_id):
             conclusion = str(job.get("conclusion") or "")
             if conclusion in PASS_CONCLUSIONS or conclusion == "":
                 continue
@@ -181,20 +324,45 @@ class GhCli:
                 lines.append(f"  job '{job_name}' ({conclusion})")
         return lines
 
+    def _fetch_job_logs_api(self, run_id: int) -> list[str]:
+        """Fetch logs directly per completed failed job via the REST API.
+
+        Works even while sibling jobs in a multi-job workflow are still running (when
+        `gh run view --log-failed` refuses to download the run-level log archive).
+        """
+        prefix = self._repo_api_prefix()
+        collected: list[str] = []
+        for job in self._run_jobs(run_id):
+            if str(job.get("status") or "") != "completed":
+                continue
+            conclusion = str(job.get("conclusion") or "")
+            if conclusion in PASS_CONCLUSIONS or conclusion in CANCEL_CONCLUSIONS or conclusion == "":
+                continue
+            job_id = job.get("databaseId")
+            if job_id is None:
+                continue
+            job_name = str(job.get("name") or job_id)
+            cmd = ["gh", "api", "--allow-escape-sequences", f"{prefix}/actions/jobs/{job_id}/logs"]
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            if proc.returncode == 0 and proc.stdout.strip():
+                collected.append(f"  [job '{job_name}' (id={job_id})]")
+                collected.extend(strip_ansi(proc.stdout).splitlines())
+        return collected
+
     def failed_log_tail(self, run_id: int, max_lines: int) -> list[str]:
         if max_lines <= 0:
             return []
-        cmd = self._base("run", "view", str(run_id), "--log-failed")
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
-        if proc.returncode != 0:
-            return []
-        lines = proc.stdout.splitlines()
-        if len(lines) > max_lines:
-            omitted = len(lines) - max_lines
-            return [f"  ... ({omitted} earlier lines omitted; run `gh run view {run_id} --log-failed`) ..."] + lines[
-                -max_lines:
-            ]
-        return lines
+        for attempt in range(2):
+            cmd = self._base("run", "view", str(run_id), "--log-failed")
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return tail_lines(strip_ansi(proc.stdout).splitlines(), max_lines, run_id)
+            job_logs = self._fetch_job_logs_api(run_id)
+            if job_logs:
+                return tail_lines(job_logs, max_lines, run_id)
+            if attempt == 0:
+                self._sleep(2.0)
+        return []
 
 
 def format_summary(sha: str, runs: list[WorkflowRun]) -> list[str]:
@@ -229,16 +397,54 @@ def format_failure_report(
     return lines
 
 
+def _resolve_follow_ups(
+    sha: str,
+    runs: list[WorkflowRun],
+    matched_ids: dict[str, int],
+    list_follow_ups: Callable[[str], list[WorkflowRun]] | None,
+    *,
+    grace: float,
+) -> list[WorkflowRun]:
+    if list_follow_ups is None:
+        return runs
+    by_name = {r.workflow_name: r for r in runs}
+    to_check = set(missing_follow_ups(runs))
+    for down in matched_ids:
+        if down not in by_name:
+            to_check.add(down)
+    if not to_check:
+        return runs
+
+    merged = list(runs)
+    for down in sorted(to_check):
+        upstream_name = FOLLOW_UP_UPSTREAM.get(down)
+        upstream = by_name.get(upstream_name) if upstream_name else None
+        if upstream is None:
+            continue
+        candidates = list_follow_ups(down)
+        found: WorkflowRun | None = None
+        if down in matched_ids:
+            target_id = matched_ids[down]
+            found = next((r for r in candidates if r.database_id == target_id), None)
+        if found is None:
+            found = match_follow_up_run(sha, down, upstream, candidates, grace=grace)
+        if found is not None:
+            matched_ids[down] = found.database_id
+            merged.append(found)
+    return sorted(merged, key=lambda r: (r.workflow_name, r.database_id))
+
+
 def watch(
     sha: str,
     *,
     list_runs: Callable[[str], list[WorkflowRun]],
     jobs_fn: Callable[[int], list[str]],
     log_fn: Callable[[int, int], list[str]],
+    list_follow_ups: Callable[[str], list[WorkflowRun]] | None = None,
     interval: float = 20.0,
     appear_timeout: float = 60.0,
     follow_up_grace: float = 90.0,
-    timeout: float = 2700.0,
+    timeout: float = 1800.0,
     wait_all: bool = False,
     once: bool = False,
     all_events: bool = False,
@@ -250,6 +456,7 @@ def watch(
     start = clock()
     follow_up_since: float | None = None
     consecutive_errors = 0
+    matched_follow_ups: dict[str, int] = {}
 
     while True:
         now = clock()
@@ -265,7 +472,14 @@ def watch(
             sleep(min(interval, max(0.0, timeout - (now - start))))
             continue
 
-        runs = select_push_runs(raw_runs, all_events=all_events)
+        runs = select_push_runs(raw_runs, all_events=all_events, sha=sha)
+        runs = _resolve_follow_ups(
+            sha,
+            runs,
+            matched_follow_ups,
+            list_follow_ups,
+            grace=follow_up_grace,
+        )
         failed = [r for r in runs if r.failed]
         in_progress = [r for r in runs if not r.completed]
         cancelled = [r for r in runs if r.cancelled]
@@ -354,8 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--timeout",
         type=float,
-        default=2700.0,
-        help="Maximum total wait time in seconds (default: 2700).",
+        default=1800.0,
+        help="Maximum total wait time in seconds (default: 1800).",
     )
     p.add_argument(
         "--wait-all",
@@ -399,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         list_runs=gh.list_runs,
         jobs_fn=gh.failed_jobs_summary,
         log_fn=gh.failed_log_tail,
+        list_follow_ups=gh.list_follow_up_runs,
         interval=args.interval,
         appear_timeout=args.appear_timeout,
         follow_up_grace=args.follow_up_grace,
