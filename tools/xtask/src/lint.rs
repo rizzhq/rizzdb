@@ -639,13 +639,22 @@ fn is_rust(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "rs")
 }
 
-/// A Rust file that is not a test file by its name (`*tests.rs`, `*_loom.rs`).
+/// A Rust file that is not a test file by its name (`*tests.rs`, `*_loom.rs`, or under `src/**/tests/`).
 fn is_production_name(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    is_rust(path) && !name.ends_with("tests.rs") && !name.ends_with("_loom.rs")
+    let mut after_src = false;
+    let in_src_tests = path.components().any(|c| {
+        if c.as_os_str() == "src" {
+            after_src = true;
+            false
+        } else {
+            after_src && c.as_os_str() == "tests"
+        }
+    });
+    is_rust(path) && !in_src_tests && !name.ends_with("tests.rs") && !name.ends_with("_loom.rs")
 }
 
 /// The `src` directory of every crate under `crates/`.

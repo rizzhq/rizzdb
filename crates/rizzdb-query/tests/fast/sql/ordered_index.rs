@@ -1,0 +1,1118 @@
+use std::sync::Arc;
+
+use rizzdb_core::Value;
+use rizzdb_log::SimVfs;
+use rizzdb_query::{Query, SqlResult, col, execute_sql, execute_sql_in_txn, lit};
+use rizzdb_txn::{Engine, EngineConfig};
+
+use super::{query_rows, wait_ordered_indexes_ready};
+
+#[test]
+fn descending_ordered_index_limit_and_unfiltered_pushdown() {
+    let vfs = Arc::new(SimVfs::new(5501));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (
+            id INT PRIMARY KEY,
+            cat INT NOT NULL,
+            price INT NOT NULL
+        )",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_price ON items (price)").unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_cat_price ON items (cat, price)").unwrap();
+    wait_ordered_indexes_ready(&engine, "items");
+
+    // Insert 2,000 rows in batches so multiple LSM runs/memtables are exercised, including ties.
+    for batch in 0..20 {
+        let mut vals = Vec::new();
+        for i in 0..100 {
+            let id = batch * 100 + i + 1;
+            let cat = (id % 4) + 1;
+            // Create deliberate ties every 3 rows.
+            let price = (id / 3) * 10;
+            vals.push(format!("({id}, {cat}, {price})"));
+        }
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO items VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+    }
+
+    // 1. Unfiltered ORDER BY price DESC LIMIT 5 must use OrderedIndex idx_price with keep=last(5).
+    let plan_text = match execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price FROM items ORDER BY price DESC LIMIT 5",
+    )
+    .unwrap()
+    {
+        SqlResult::Explain(s) => s,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan_text.contains("OrderedIndex idx_price") && plan_text.contains("keep=last(5)"),
+        "expected OrderedIndex idx_price keep=last(5), got:\n{plan_text}"
+    );
+
+    let top5 = query_rows(
+        &engine,
+        "SELECT id, price FROM items ORDER BY price DESC LIMIT 5",
+    );
+    assert_eq!(top5.len(), 5);
+    // Max id is 2000 -> price = (2000/3)*10 = 6660 (ids 1998, 1999, 2000), then 6650 (1995..1997).
+    assert_eq!(top5[0][1], Value::Int64(6660));
+    assert_eq!(top5[1][1], Value::Int64(6660));
+    assert_eq!(top5[2][1], Value::Int64(6660));
+    assert_eq!(top5[3][1], Value::Int64(6650));
+    assert_eq!(top5[4][1], Value::Int64(6650));
+
+    // 2. Prefix-filtered WHERE cat = 2 ORDER BY price DESC LIMIT 4 must use idx_cat_price keep=last(4).
+    let plan_cat = match execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price FROM items WHERE cat = 2 ORDER BY price DESC LIMIT 4",
+    )
+    .unwrap()
+    {
+        SqlResult::Explain(s) => s,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan_cat.contains("OrderedIndex idx_cat_price") && plan_cat.contains("keep=last(4)"),
+        "expected OrderedIndex idx_cat_price keep=last(4), got:\n{plan_cat}"
+    );
+
+    let cat2_top4 = query_rows(
+        &engine,
+        "SELECT id, price FROM items WHERE cat = 2 ORDER BY price DESC LIMIT 4",
+    );
+    // Compare against full scan (via non-indexed expression filter id > 0) to guarantee exact match.
+    let cat2_ref = query_rows(
+        &engine,
+        "SELECT id, price FROM items WHERE cat = 2 AND id > 0 ORDER BY price DESC LIMIT 4",
+    );
+    assert_eq!(cat2_top4, cat2_ref);
+
+    // 3. Verify uncommitted write-set overlay (insert new max, delete old max) with IndexKeep::Last.
+    let mut txn = engine.begin();
+    execute_sql_in_txn(&mut txn, "INSERT INTO items VALUES (9999, 2, 99999)").unwrap();
+    execute_sql_in_txn(&mut txn, "DELETE FROM items WHERE id = 2000").unwrap();
+    match execute_sql_in_txn(
+        &mut txn,
+        "SELECT id, price FROM items ORDER BY price DESC LIMIT 3",
+    )
+    .unwrap()
+    {
+        SqlResult::Query(rs) => {
+            let rows = rs.to_rows();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0], vec![Value::Int64(9999), Value::Int64(99999)]);
+            // id=2000 deleted, so next two are 6660 (ids 1998 and 1999).
+            assert_eq!(rows[1][1], Value::Int64(6660));
+            assert_eq!(rows[2][1], Value::Int64(6660));
+            assert_ne!(rows[1][0], Value::Int64(2000));
+            assert_ne!(rows[2][0], Value::Int64(2000));
+        }
+        other => panic!("expected Query, got {other:?}"),
+    }
+    txn.abort();
+
+    // 4. Verify work stays O(LIMIT), not O(table_size): compare ordered_entries_asked delta.
+    let before = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let _ = query_rows(
+        &engine,
+        "SELECT id, price FROM items ORDER BY price DESC LIMIT 5",
+    );
+    let asked = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - before;
+    assert!(
+        asked < 64,
+        "expected O(LIMIT) ordered_entries_asked (< 64), got {asked}"
+    );
+}
+
+#[test]
+fn ordered_index_early_stop_filter_limit() {
+    let vfs = Arc::new(SimVfs::new(59));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            cat INT NOT NULL,
+            price INT NOT NULL,
+            rating INT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_price ON products USING ORDERED (cat, price, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_rating ON products USING ORDERED (cat, rating, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_rating ON products USING ORDERED (rating, id)",
+    )
+    .unwrap();
+    wait_ordered_indexes_ready(&engine, "products");
+
+    let mut txn = engine.begin();
+    for id in 1..=1_500i64 {
+        let cat = (id % 3) + 1;
+        let price = ((id * 37) % 10_000) + 100;
+        let rating = (id % 20) + 31;
+        execute_sql_in_txn(
+            &mut txn,
+            &format!("INSERT INTO products VALUES ({id}, {cat}, {price}, {rating})"),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+
+    // 1. Range filter + ORDER BY rating DESC, id DESC LIMIT 5 picks idx_cat_rating and stops early.
+    let plan = match execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price, rating FROM products \
+         WHERE cat = 2 AND price >= 2000 AND price <= 8000 \
+         ORDER BY rating DESC, id DESC LIMIT 5",
+    )
+    .unwrap()
+    {
+        SqlResult::Explain(s) => s,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan.contains("OrderedIndex idx_cat_rating"),
+        "expected OrderedIndex idx_cat_rating, got:\n{plan}"
+    );
+
+    let before = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let got = query_rows(
+        &engine,
+        "SELECT id, price, rating FROM products \
+         WHERE cat = 2 AND price >= 2000 AND price <= 8000 \
+         ORDER BY rating DESC, id DESC LIMIT 5",
+    );
+    let asked = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - before;
+    assert_eq!(got.len(), 5);
+    assert!(
+        asked < 200,
+        "expected early stop (< 200 entries asked out of 500 in cat=2), got {asked}"
+    );
+
+    // Cross-check against unfiltered table scan in memory.
+    let mut expected: Vec<(i64, i64, i64)> = (1..=1_500i64)
+        .map(|id| (id, (id % 3) + 1, ((id * 37) % 10_000) + 100, (id % 20) + 31))
+        .filter(|&(_, cat, price, _)| cat == 2 && (2000..=8000).contains(&price))
+        .map(|(id, _, price, rating)| (id, price, rating))
+        .collect();
+    expected.sort_by_key(|&(id, _, rating)| (std::cmp::Reverse(rating), std::cmp::Reverse(id)));
+    expected.truncate(5);
+    let expected_vals: Vec<Vec<Value>> = expected
+        .into_iter()
+        .map(|(id, price, rating)| {
+            vec![Value::Int64(id), Value::Int64(price), Value::Int64(rating)]
+        })
+        .collect();
+    assert_eq!(got, expected_vals);
+
+    // 2. Ascending direction with residual filter + empty result case.
+    let got_asc = query_rows(
+        &engine,
+        "SELECT id, rating FROM products \
+         WHERE price >= 2000 AND price <= 8000 \
+         ORDER BY rating ASC, id ASC LIMIT 5",
+    );
+    assert_eq!(got_asc.len(), 5);
+    let empty = query_rows(
+        &engine,
+        "SELECT id, rating FROM products \
+         WHERE cat = 2 AND price >= 999999 \
+         ORDER BY rating DESC, id DESC LIMIT 5",
+    );
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(134));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        // Indexed table and unindexed oracle table hold identical data.
+        for tbl in ["items", "oracle"] {
+            execute_sql(
+                &engine,
+                &format!(
+                    "CREATE TABLE {tbl} (
+                        id INT PRIMARY KEY,
+                        cat INT NOT NULL,
+                        brand TEXT NOT NULL,
+                        in_stock INT NOT NULL,
+                        rating INT,
+                        tag TEXT,
+                        sku TEXT NOT NULL
+                    ) WITH (storage = '{storage}')"
+                ),
+            )
+            .unwrap();
+        }
+        // Populate first 300 rows BEFORE creating indexes so online backfill is exercised on DESC keys.
+        let mut txn = engine.begin();
+        for id in 1..=300_i64 {
+            let cat = id % 3;
+            let brand = if id % 2 == 0 { "alpha" } else { "beta" };
+            let in_stock = i64::from(id % 5 != 0);
+            let rating_sql = if id % 17 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("{}", 30 + (id % 11))
+            };
+            let tag_sql = if id % 13 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'t{:02}'", id % 20)
+            };
+            for tbl in ["items", "oracle"] {
+                execute_sql_in_txn(
+                    &mut txn,
+                    &format!(
+                        "INSERT INTO {tbl} VALUES ({id}, {cat}, '{brand}', {in_stock}, {rating_sql}, {tag_sql}, 'sku-{id:04}')"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        // Mixed ASC/DESC ordered index (both explicit USING ORDERED and default form).
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_cat_mixed ON items USING ORDERED (cat ASC, brand, in_stock, rating DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_tag_mixed ON items (tag DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE UNIQUE INDEX idx_uniq_desc ON items (sku DESC)",
+        )
+        .unwrap();
+        for idx_name in ["idx_cat_mixed", "idx_tag_mixed", "idx_uniq_desc"] {
+            let idx_id = engine.begin_read_only().index(idx_name).unwrap();
+            engine
+                .wait_index_ready(idx_id, std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+
+        // Parser rejects ASC/DESC on BITMAP and FULLTEXT indexes.
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE INDEX bad_bm ON items USING BITMAP (cat DESC)"
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE INDEX bad_ft ON items USING FULLTEXT (brand DESC)"
+            )
+            .is_err()
+        );
+
+        // Populate remaining 300 rows after indexes are ready (live maintenance).
+        let mut txn = engine.begin();
+        for id in 301..=600_i64 {
+            let cat = id % 3;
+            let brand = if id % 2 == 0 { "alpha" } else { "beta" };
+            let in_stock = i64::from(id % 5 != 0);
+            let rating_sql = if id % 17 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("{}", 30 + (id % 11))
+            };
+            let tag_sql = if id % 13 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'t{:02}'", id % 20)
+            };
+            for tbl in ["items", "oracle"] {
+                execute_sql_in_txn(
+                    &mut txn,
+                    &format!(
+                        "INSERT INTO {tbl} VALUES ({id}, {cat}, '{brand}', {in_stock}, {rating_sql}, {tag_sql}, 'sku-{id:04}')"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        // Unique constraint works on a DESC ordered index.
+        assert!(
+            execute_sql(
+                &engine,
+                "INSERT INTO items VALUES (9001, 0, 'alpha', 1, 40, 't01', 'sku-0001')"
+            )
+            .is_err()
+        );
+
+        // Apply committed updates and deletes (including NULL <-> non-NULL transitions).
+        let mut txn = engine.begin();
+        for tbl in ["items", "oracle"] {
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("DELETE FROM {tbl} WHERE id IN (2, 17, 34)"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("UPDATE {tbl} SET rating = 50 WHERE id = 8"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("UPDATE {tbl} SET rating = NULL WHERE id = 14"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("UPDATE {tbl} SET tag = 't99' WHERE id = 13"),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        let explain =
+            |e: &Engine, sql: &str| match execute_sql(e, &format!("EXPLAIN {sql}")).unwrap() {
+                SqlResult::Explain(s) => s,
+                other => panic!("expected Explain, got {other:?}"),
+            };
+
+        // 1. Forward mixed-direction pushdown: rating DESC, id ASC -> keep=first(5).
+        let q_fwd = "SELECT id, rating FROM items \
+                     WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
+                     ORDER BY rating DESC, id ASC LIMIT 5";
+        let plan_fwd = explain(&engine, q_fwd);
+        assert!(
+            plan_fwd.contains("OrderedIndex idx_cat_mixed") && plan_fwd.contains("keep=first(5)"),
+            "storage={storage}: expected idx_cat_mixed keep=first(5), got:\n{plan_fwd}"
+        );
+
+        // 2. Exact reverse mixed-direction pushdown: rating ASC, id DESC -> keep=last(5).
+        let q_rev = "SELECT id, rating FROM items \
+                     WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
+                     ORDER BY rating ASC, id DESC LIMIT 5";
+        let plan_rev = explain(&engine, q_rev);
+        assert!(
+            plan_rev.contains("OrderedIndex idx_cat_mixed") && plan_rev.contains("keep=last(5)"),
+            "storage={storage}: expected idx_cat_mixed keep=last(5), got:\n{plan_rev}"
+        );
+
+        // 3. Mismatched direction: rating DESC, id DESC -> keep=all (must NOT falsely push down).
+        let q_mis = "SELECT id, rating FROM items \
+                     WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
+                     ORDER BY rating DESC, id DESC LIMIT 5";
+        let plan_mis = explain(&engine, q_mis);
+        assert!(
+            plan_mis.contains("keep=all"),
+            "storage={storage}: mismatched order must use keep=all, got:\n{plan_mis}"
+        );
+
+        // 4. O(LIMIT) work check on forward and reverse mixed-direction queries.
+        for q in [q_fwd, q_rev] {
+            let before = engine
+                .index_stats()
+                .ordered_entries_asked
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let _ = query_rows(&engine, q);
+            let asked = engine
+                .index_stats()
+                .ordered_entries_asked
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before;
+            assert!(
+                asked < 32,
+                "storage={storage}: expected O(LIMIT) entries (< 32) for {q}, got {asked}"
+            );
+        }
+
+        // 5. Differential checks against unindexed oracle across ranges, NULLs, ties, and text DESC.
+        let queries = [
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating DESC, id ASC LIMIT 5",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating ASC, id DESC LIMIT 5",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating DESC, id DESC LIMIT 5",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating ASC, id ASC LIMIT 5",
+            // Range predicates on nullable DESC column (NULLs must be excluded by SQL semantics).
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating >= 35 AND rating <= 39 ORDER BY rating DESC, id ASC LIMIT 7",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating > 35 AND rating < 39 ORDER BY rating ASC, id DESC LIMIT 7",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating <= 33 ORDER BY rating DESC, id ASC",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating >= 39 ORDER BY rating ASC, id DESC",
+            // Unfiltered text DESC + id ASC (including NULLs: NULLS LAST in DESC, NULLS FIRST in ASC).
+            "SELECT id, tag FROM TBL ORDER BY tag DESC, id ASC LIMIT 12",
+            "SELECT id, tag FROM TBL ORDER BY tag ASC, id DESC LIMIT 12",
+            "SELECT id, tag FROM TBL WHERE tag >= 't05' AND tag < 't12' ORDER BY tag DESC, id ASC LIMIT 10",
+            "SELECT id, tag FROM TBL WHERE tag > 't05' AND tag <= 't12' ORDER BY tag ASC, id DESC LIMIT 10",
+            // Residual filter with mixed-direction early-stop.
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND id > 100 ORDER BY rating DESC, id ASC LIMIT 6",
+        ];
+        let verify_all = |e: &Engine, phase: &str| {
+            for q in queries {
+                let got = query_rows(e, &q.replace("TBL", "items"));
+                let expected = query_rows(e, &q.replace("TBL", "oracle"));
+                assert_eq!(
+                    got, expected,
+                    "storage={storage} phase={phase}: mismatch on query:\n{q}"
+                );
+            }
+        };
+        verify_all(&engine, "before-reopen");
+
+        // 6. Uncommitted write-set overlay (insert new top, delete existing top).
+        let mut txn = engine.begin();
+        for tbl in ["items", "oracle"] {
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("INSERT INTO {tbl} VALUES (999, 2, 'alpha', 1, 99, 't99', 'sku-0999')"),
+            )
+            .unwrap();
+            execute_sql_in_txn(&mut txn, &format!("DELETE FROM {tbl} WHERE id = 8")).unwrap();
+        }
+        for q in [q_fwd, q_rev] {
+            let SqlResult::Query(got) = execute_sql_in_txn(&mut txn, q).unwrap() else {
+                panic!("expected query");
+            };
+            let SqlResult::Query(exp) =
+                execute_sql_in_txn(&mut txn, &q.replace("items", "oracle")).unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(got.to_rows(), exp.to_rows(), "storage={storage} overlay");
+        }
+        txn.abort();
+
+        // 7. Reopen from WAL / checkpoint: tag-4 DESC metadata must round-trip cleanly.
+        drop(engine);
+        let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+        let plan_after = explain(&reopened, q_fwd);
+        assert!(
+            plan_after.contains("OrderedIndex idx_cat_mixed")
+                && plan_after.contains("keep=first(5)"),
+            "storage={storage}: after reopen expected idx_cat_mixed keep=first(5), got:\n{plan_after}"
+        );
+        verify_all(&reopened, "after-reopen");
+    }
+}
+
+#[test]
+fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(9701)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE ev (id INT PRIMARY KEY, dim INT NOT NULL, region TEXT NOT NULL, ts INT NOT NULL, amt INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&e, "CREATE INDEX idx_dim_ts ON ev (dim, ts DESC)").unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_dim_reg_ts ON ev (dim, region, ts DESC)",
+        )
+        .unwrap();
+        let ro = e.begin_read_only();
+        let wait_ids: Vec<_> = ["idx_dim_ts", "idx_dim_reg_ts"]
+            .into_iter()
+            .map(|n| ro.index(n).expect("index"))
+            .collect();
+        drop(ro);
+        for id in wait_ids {
+            e.wait_index_ready(id, std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+        // Insert 10,000 rows across 10 dim values (1,000 rows per dim) and checkpoint so run metadata exists.
+        for chunk_start in (1..=10_000i64).step_by(500) {
+            let vals: Vec<String> = (chunk_start..(chunk_start + 500).min(10_001))
+                .map(|i| {
+                    let dim = (i % 10) + 1;
+                    let reg = if i % 2 == 0 { "eu" } else { "us" };
+                    let ts = (i * 7919) % 100_000;
+                    let amt = (i * 31) % 1000;
+                    format!("({i},{dim},'{reg}',{ts},{amt})")
+                })
+                .collect();
+            execute_sql(&e, &format!("INSERT INTO ev VALUES {}", vals.join(","))).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+
+        // 1. Leading IN + ORDER BY ts DESC LIMIT 5 picks OrderedIndexIn with keep=first(5) (DESC column!).
+        let q1 = "SELECT id, dim, ts FROM ev WHERE dim IN (2, 5, 8) ORDER BY ts DESC LIMIT 5";
+        let SqlResult::Explain(p1) = execute_sql(&e, &format!("EXPLAIN {q1}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            p1.contains("OrderedIndexIn idx_dim_ts")
+                && p1.contains("keep=first(5)")
+                && !p1.contains("Filter"),
+            "storage={storage}: unexpected plan for q1:\n{p1}"
+        );
+        // Check against forced Row scan via builder API.
+        let ro = e.begin_read_only();
+        let dim_filter = col("dim")
+            .eq(lit(2i64))
+            .or(col("dim").eq(lit(5i64)))
+            .or(col("dim").eq(lit(8i64)));
+        let bq1 = Query::table("ev")
+            .filter(dim_filter.clone())
+            .select(["id", "dim", "ts"])
+            .order_by("ts", rizzdb_query::Order::Desc)
+            .limit(5);
+        let (auto1, trace1) = rizzdb_query::execute_traced(&ro, &bq1).unwrap();
+        let row1 = rizzdb_query::execute(
+            &ro,
+            &bq1.clone().force_access_path(rizzdb_query::AccessPath::Row),
+        )
+        .unwrap();
+        assert_eq!(auto1.to_rows(), row1.to_rows(), "storage={storage} q1");
+        assert!(
+            trace1.rows_fetched <= 30,
+            "storage={storage}: expected bounded per-range fetch, fetched {}",
+            trace1.rows_fetched
+        );
+
+        // 2. Leading IN + ORDER BY dim DESC, ts DESC LIMIT 5 stops on the first value (dim=8)!
+        let bq2 = Query::table("ev")
+            .filter(dim_filter)
+            .select(["id", "dim", "ts"])
+            .order_by("dim", rizzdb_query::Order::Desc)
+            .order_by("ts", rizzdb_query::Order::Desc)
+            .limit(5);
+        let (auto2, trace2) = rizzdb_query::execute_traced(&ro, &bq2).unwrap();
+        let row2 = rizzdb_query::execute(
+            &ro,
+            &bq2.clone().force_access_path(rizzdb_query::AccessPath::Row),
+        )
+        .unwrap();
+        assert_eq!(auto2.to_rows(), row2.to_rows(), "storage={storage} q2");
+        assert!(
+            trace2.rows_fetched <= 10,
+            "storage={storage}: expected stop_across_ranges after first dim, fetched {}",
+            trace2.rows_fetched
+        );
+
+        // 3. Composite prefix (dim IN + region = 'eu' + ts range) picks idx_dim_reg_ts with zero residual.
+        let q3 = "SELECT id, ts FROM ev WHERE dim IN (1, 4) AND region = 'eu' AND ts >= 50000 ORDER BY ts DESC LIMIT 5";
+        let SqlResult::Explain(p3) = execute_sql(&e, &format!("EXPLAIN {q3}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            p3.contains("OrderedIndexIn idx_dim_reg_ts")
+                && p3.contains("keep=first(5)")
+                && !p3.contains("Filter"),
+            "storage={storage}: unexpected plan for q3:\n{p3}"
+        );
+
+        // 4. Cost rule over the sum of ranges: an unbounded IN list matching 90% of rows
+        // (9 of 10 dim values = 9,000 of 10,000 rows) falls back to full scan instead of OrderedIndexIn.
+        let q_wide = "SELECT COUNT(*), SUM(amt) FROM ev WHERE dim IN (1, 2, 3, 4, 5, 6, 7, 8, 9)";
+        let SqlResult::Explain(p_wide) = execute_sql(&e, &format!("EXPLAIN {q_wide}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            !p_wide.contains("OrderedIndexIn"),
+            "storage={storage}: wide 90% unbounded IN should prefer full scan, got:\n{p_wide}"
+        );
+    }
+}
+
+/// Single-cursor `index_range_count` answers ungrouped `COUNT(*)` over `OrderedIndex` and
+/// `OrderedIndexIn` without fetching rows (including write-set overlay and `LIMIT 0`), while the
+/// calibrated unbounded ordered-index cost model switches column-primary wide counts to
+/// `TableColumnsScan` and keeps row-primary counts on `OrderedIndex`.
+#[test]
+fn ordered_index_single_cursor_count_and_cost_crossover() {
+    for storage in ["column", "row"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(9791)),
+            EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Lsm,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE inv (id INT PRIMARY KEY, stock INT NOT NULL, price INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_inv_stock ON inv USING ORDERED (stock, id)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&e, "inv");
+        // 25,000 rows: stock in 0..1000 uniformly (25 rows per stock value).
+        for base in (1..=25_000_i64).step_by(1_000) {
+            let vals: Vec<String> = (base..base + 1_000)
+                .map(|i| format!("({i}, {}, {})", (i - 1) % 1000, 100 + (i % 500)))
+                .collect();
+            execute_sql(&e, &format!("INSERT INTO inv VALUES {}", vals.join(", "))).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+        let tid = e.begin_read_only().table("inv").unwrap();
+        e.lsm_compact_all(tid).unwrap();
+
+        // 1. Narrow range (stock < 20 -> 500 rows): uses OrderedIndex and counts directly with
+        //    zero RowsFetched on both storage modes.
+        let narrow_sql = "SELECT COUNT(*) FROM inv WHERE stock < 20";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {narrow_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("OrderedIndex idx_inv_stock"),
+            "storage={storage}: expected narrow OrderedIndex count:\n{plan}"
+        );
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, narrow_sql));
+        assert_eq!(rows, vec![vec![Value::Int64(500)]]);
+        assert_eq!(
+            prof.counter(rizzdb_core::profile::Counter::RowsFetched),
+            0,
+            "storage={storage}: single-cursor index_range_count must not fetch rows"
+        );
+        assert_eq!(
+            prof.counter(rizzdb_core::profile::Counter::OrderedEntries),
+            500
+        );
+
+        // 2. OrderedIndexIn COUNT(*) (`IN (...)`) also uses index_range_count with 0 RowsFetched.
+        let in_sql = "SELECT COUNT(*) FROM inv WHERE stock IN (5, 10, 15)";
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, in_sql));
+        assert_eq!(rows, vec![vec![Value::Int64(75)]]);
+        assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 0);
+
+        // 3. LIMIT 0 and empty range edge cases.
+        assert!(query_rows(&e, "SELECT COUNT(*) FROM inv WHERE stock < 20 LIMIT 0").is_empty());
+        assert_eq!(
+            query_rows(&e, "SELECT COUNT(*) FROM inv WHERE stock < 0"),
+            vec![vec![Value::Int64(0)]]
+        );
+
+        // 4. Uncommitted write-set overlay (insert in/out, delete in, update into/out of range).
+        let mut tx = e.begin();
+        // Delete id = 1 (stock = 0, inside stock < 20) -> -1
+        rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM inv WHERE id = 1").unwrap();
+        // Update id = 2 (stock = 1 -> 500, leaves stock < 20) -> -1
+        rizzdb_query::execute_sql_in_txn(&mut tx, "UPDATE inv SET stock = 500 WHERE id = 2")
+            .unwrap();
+        // Update id = 100 (stock = 99 -> 3, enters stock < 20) -> +1
+        rizzdb_query::execute_sql_in_txn(&mut tx, "UPDATE inv SET stock = 3 WHERE id = 100")
+            .unwrap();
+        // Insert two new rows: one in range (stock = 7) and one out of range (stock = 777) -> +1
+        rizzdb_query::execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO inv VALUES (30001, 7, 10), (30002, 777, 10)",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_in_txn(&mut tx, narrow_sql).unwrap()
+        else {
+            panic!("expected query");
+        };
+        // 500 - 1 - 1 + 1 + 1 = 500
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(500)]]);
+        let SqlResult::Query(rs) =
+            rizzdb_query::execute_sql_in_txn(&mut tx, "SELECT COUNT(*) FROM inv WHERE stock = 7")
+                .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(26)]]);
+        drop(tx);
+
+        // 5. Calibrated cost crossover at 25% selectivity (6,250 of 25,000 rows, above
+        //    RANGE_ESTIMATE_MIN_ENTRIES = 4096):
+        //    - Column-primary COUNT(*) chooses TableColumnsScan (crossover ~5.5%).
+        //    - Row-primary COUNT(*) chooses OrderedIndex (crossover ~61%) with 0 RowsFetched.
+        //    - Row-primary SUM(price) chooses TableColumnsScan (1-col fetch crossover ~11%).
+        let wide_cnt_sql = "SELECT COUNT(*) FROM inv WHERE stock < 250";
+        let SqlResult::Explain(wide_plan) =
+            execute_sql(&e, &format!("EXPLAIN {wide_cnt_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, wide_cnt_sql));
+        assert_eq!(rows, vec![vec![Value::Int64(6_250)]]);
+        if storage == "column" {
+            assert!(
+                wide_plan.contains("TableColumnsScan inv"),
+                "column-primary 25% COUNT(*) should choose TableColumnsScan:\n{wide_plan}"
+            );
+        } else {
+            assert!(
+                wide_plan.contains("OrderedIndex idx_inv_stock"),
+                "row-primary 25% COUNT(*) should keep OrderedIndex:\n{wide_plan}"
+            );
+            assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 0);
+        }
+
+        let wide_sum_sql = "SELECT SUM(price) FROM inv WHERE stock < 250";
+        let SqlResult::Explain(sum_plan) =
+            execute_sql(&e, &format!("EXPLAIN {wide_sum_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            sum_plan.contains("TableColumnsScan inv"),
+            "storage={storage}: 25% SUM(price) should choose TableColumnsScan:\n{sum_plan}"
+        );
+    }
+}
+
+#[test]
+fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(9740 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE ledger (
+                    id INT PRIMARY KEY,
+                    cat INT NOT NULL,
+                    stock INT NOT NULL,
+                    score INT NOT NULL,
+                    opt_a INT,
+                    opt_b INT
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_stock ON ledger (stock, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_score_mixed ON ledger (score DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_cat_score ON ledger (cat, score DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_opt ON ledger (opt_a, opt_b)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&engine, "ledger");
+
+        let n = 2_000i64;
+        let mut tx = engine.begin();
+        for i in 1..=n {
+            let cat = i % 4;
+            let stock = (i - 1) / 20; // 0..99, 20 rows per stock level
+            let score = (i * 17) % 100;
+            let opt_a = if i % 11 == 0 {
+                "NULL".to_owned()
+            } else {
+                (i % 20).to_string()
+            };
+            let opt_b = if i % 7 == 0 {
+                "NULL".to_owned()
+            } else {
+                i.to_string()
+            };
+            execute_sql_in_txn(
+                &mut tx,
+                &format!(
+                    "INSERT INTO ledger VALUES ({i}, {cat}, {stock}, {score}, {opt_a}, {opt_b})"
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        let rtx = engine.begin();
+        let ord_asked = || {
+            engine
+                .index_stats()
+                .ordered_entries_asked
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        // 1. Backward keyset cursor near the start of `(stock, id)`: previously scanned all 2,000
+        //    entries; now seeks directly below `(0, 15)` and reads only the matching prefix.
+        let before_q = "SELECT id, stock FROM ledger \
+                        WHERE (stock < 0 OR (stock = 0 AND id < 15)) \
+                        ORDER BY stock DESC, id DESC LIMIT 5";
+        let ord0 = ord_asked();
+        let (before_rs, before_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, before_q).unwrap();
+        let ord_before = ord_asked() - ord0;
+        assert!(
+            before_stats.plan.contains("OrderedIndex idx_ledger_stock"),
+            "[{storage}] expected idx_ledger_stock, got: {}",
+            before_stats.plan
+        );
+        assert!(
+            ord_before <= 64,
+            "[{storage}] expected bounded ordered entries for before cursor, got {ord_before}"
+        );
+        assert!(
+            before_stats.rows_fetched <= 16,
+            "[{storage}] expected bounded fetch for before cursor, got {}",
+            before_stats.rows_fetched
+        );
+        assert_eq!(
+            before_rs.to_rows(),
+            vec![
+                vec![Value::Int64(14), Value::Int64(0)],
+                vec![Value::Int64(13), Value::Int64(0)],
+                vec![Value::Int64(12), Value::Int64(0)],
+                vec![Value::Int64(11), Value::Int64(0)],
+                vec![Value::Int64(10), Value::Int64(0)],
+            ]
+        );
+
+        // Empty backward cursor before the very first row `(0, 1)`.
+        let empty_q = "SELECT id, stock FROM ledger \
+                       WHERE (stock < 0 OR (stock = 0 AND id < 1)) \
+                       ORDER BY stock DESC, id DESC LIMIT 5";
+        let ord0 = ord_asked();
+        let (empty_rs, empty_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, empty_q).unwrap();
+        let ord_empty = ord_asked() - ord0;
+        assert_eq!(empty_rs.row_count(), 0);
+        assert_eq!(empty_stats.rows_fetched, 0);
+        assert!(
+            ord_empty <= 64,
+            "[{storage}] expected at most one chunk (<= 64) for empty keyset range, got {ord_empty}"
+        );
+
+        // 2. Forward keyset cursor deep into `(stock, id)` (stock = 80, id = 1610).
+        let after_q = "SELECT id, stock FROM ledger \
+                       WHERE (stock > 80 OR (stock = 80 AND id > 1610)) \
+                       ORDER BY stock ASC, id ASC LIMIT 5";
+        let ord0 = ord_asked();
+        let (after_rs, after_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, after_q).unwrap();
+        let ord_after = ord_asked() - ord0;
+        assert!(
+            after_stats.plan.contains("OrderedIndex idx_ledger_stock"),
+            "[{storage}] expected idx_ledger_stock, got: {}",
+            after_stats.plan
+        );
+        assert!(
+            ord_after <= 64,
+            "[{storage}] expected bounded ordered entries for after cursor, got {ord_after}"
+        );
+        assert!(
+            after_stats.rows_fetched <= 16,
+            "[{storage}] expected bounded fetch for after cursor, got {}",
+            after_stats.rows_fetched
+        );
+        assert_eq!(
+            after_rs.to_rows(),
+            vec![
+                vec![Value::Int64(1611), Value::Int64(80)],
+                vec![Value::Int64(1612), Value::Int64(80)],
+                vec![Value::Int64(1613), Value::Int64(80)],
+                vec![Value::Int64(1614), Value::Int64(80)],
+                vec![Value::Int64(1615), Value::Int64(80)],
+            ]
+        );
+
+        // 3. Mixed-direction index `(score DESC, id ASC)` forward & backward + equality-prefixed
+        //    `(cat, score DESC, id ASC)` — compare against reference (full scan without index).
+        let mixed_q = "SELECT id, score FROM ledger \
+                       WHERE (score < 50 OR (score = 50 AND id > 500)) \
+                       ORDER BY score DESC, id ASC LIMIT 6";
+        let (mixed_rs, mixed_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, mixed_q).unwrap();
+        assert!(
+            mixed_stats
+                .plan
+                .contains("OrderedIndex idx_ledger_score_mixed"),
+            "[{storage}] expected idx_ledger_score_mixed, got: {}",
+            mixed_stats.plan
+        );
+        assert!(mixed_stats.rows_fetched <= 16);
+        let mut expected_mixed: Vec<(i64, i64)> = (1..=n)
+            .map(|i| (i, (i * 17) % 100))
+            .filter(|&(i, s)| s < 50 || (s == 50 && i > 500))
+            .collect();
+        expected_mixed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_mixed.truncate(6);
+        assert_eq!(
+            mixed_rs.to_rows(),
+            expected_mixed
+                .into_iter()
+                .map(|(i, s)| vec![Value::Int64(i), Value::Int64(s)])
+                .collect::<Vec<_>>()
+        );
+
+        let eq_mixed_q = "SELECT id, score FROM ledger \
+                          WHERE cat = 1 AND ((score = 50 AND id >= 500) OR score < 50) \
+                          ORDER BY score DESC, id ASC LIMIT 6";
+        let (eq_mixed_rs, eq_mixed_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, eq_mixed_q).unwrap();
+        assert!(
+            eq_mixed_stats
+                .plan
+                .contains("OrderedIndex idx_ledger_cat_score"),
+            "[{storage}] expected idx_ledger_cat_score, got: {}",
+            eq_mixed_stats.plan
+        );
+        assert!(eq_mixed_stats.rows_fetched <= 16);
+        let mut expected_eq_mixed: Vec<(i64, i64)> = (1..=n)
+            .filter(|&i| i % 4 == 1)
+            .map(|i| (i, (i * 17) % 100))
+            .filter(|&(i, s)| s < 50 || (s == 50 && i >= 500))
+            .collect();
+        expected_eq_mixed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_eq_mixed.truncate(6);
+        assert_eq!(
+            eq_mixed_rs.to_rows(),
+            expected_eq_mixed
+                .into_iter()
+                .map(|(i, s)| vec![Value::Int64(i), Value::Int64(s)])
+                .collect::<Vec<_>>()
+        );
+
+        // 4. Nullable columns `(opt_a, opt_b)` in both directions: NULLs on `opt_a` must never
+        //    match; rows with `(opt_a < 2, opt_b IS NULL)` must match; rows with
+        //    `(opt_a = 2, opt_b IS NULL)` must NOT match.
+        let null_lt_q = "SELECT id, opt_a, opt_b FROM ledger \
+                         WHERE (opt_a < 2 OR (opt_a = 2 AND opt_b < 500)) \
+                         ORDER BY opt_a ASC, opt_b ASC, id ASC";
+        let (null_lt_rs, null_lt_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, null_lt_q).unwrap();
+        assert!(
+            null_lt_stats.plan.contains("OrderedIndex idx_ledger_opt")
+                || null_lt_stats.plan.contains("TableColumnsScan")
+                || null_lt_stats.plan.contains("RowScan"),
+            "[{storage}] unexpected plan: {}",
+            null_lt_stats.plan
+        );
+        let mut expected_null: Vec<(i64, Option<i64>, Option<i64>)> = (1..=n)
+            .map(|i| {
+                let oa = if i % 11 == 0 { None } else { Some(i % 20) };
+                let ob = if i % 7 == 0 { None } else { Some(i) };
+                (i, oa, ob)
+            })
+            .filter(|&(_, oa, ob)| {
+                oa.is_some_and(|a| a < 2 || (a == 2 && ob.is_some_and(|b| b < 500)))
+            })
+            .collect();
+        expected_null.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        assert_eq!(
+            null_lt_rs.to_rows(),
+            expected_null
+                .into_iter()
+                .map(|(i, oa, ob)| vec![
+                    Value::Int64(i),
+                    oa.map_or(Value::Null, Value::Int64),
+                    ob.map_or(Value::Null, Value::Int64),
+                ])
+                .collect::<Vec<_>>()
+        );
+
+        // 5. Composite primary key `(tenant, seq)` keyset pagination + uncommitted overlay.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE events_pk (
+                    tenant INT NOT NULL,
+                    seq INT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (tenant, seq)
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let mut tx = engine.begin();
+        for t in 1..=20i64 {
+            for s in 1..=25i64 {
+                execute_sql_in_txn(
+                    &mut tx,
+                    &format!("INSERT INTO events_pk VALUES ({t}, {s}, 'p-{t}-{s}')"),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(&mut wtx, "INSERT INTO events_pk VALUES (10, 26, 'p-10-26')").unwrap();
+        execute_sql_in_txn(
+            &mut wtx,
+            "DELETE FROM events_pk WHERE tenant = 10 AND seq = 24",
+        )
+        .unwrap();
+        let pk_q = "SELECT tenant, seq FROM events_pk \
+                    WHERE (tenant > 10 OR (tenant = 10 AND seq > 22)) \
+                    ORDER BY tenant ASC, seq ASC LIMIT 5";
+        let (pk_rs, pk_stats) = rizzdb_query::execute_sql_query_with_stats(&wtx, pk_q).unwrap();
+        assert!(
+            pk_stats.plan.contains("RowRangeScan events_pk"),
+            "[{storage}] expected RowRangeScan for composite PK keyset, got: {}",
+            pk_stats.plan
+        );
+        assert!(
+            pk_stats.rows_fetched <= 16,
+            "[{storage}] expected bounded fetch for composite PK keyset, got {}",
+            pk_stats.rows_fetched
+        );
+        assert_eq!(
+            pk_rs.to_rows(),
+            vec![
+                vec![Value::Int64(10), Value::Int64(23)],
+                vec![Value::Int64(10), Value::Int64(25)],
+                vec![Value::Int64(10), Value::Int64(26)],
+                vec![Value::Int64(11), Value::Int64(1)],
+                vec![Value::Int64(11), Value::Int64(2)],
+            ]
+        );
+    }
+}

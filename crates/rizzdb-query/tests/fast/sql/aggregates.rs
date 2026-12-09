@@ -1,0 +1,1002 @@
+use std::sync::Arc;
+
+use rizzdb_core::{Error, Value};
+use rizzdb_log::SimVfs;
+use rizzdb_query::{Query, SqlResult, execute_sql};
+use rizzdb_txn::{Engine, EngineConfig};
+
+use super::query_rows;
+
+/// Aggregates without GROUP BY fold a batch's columns in place: `COUNT`, `SUM`, `AVG`, `MIN`
+/// and `MAX` of integers and floats with and without NULLs, `MIN` / `MAX` of a text, next to
+/// a DISTINCT aggregate, under a filter that drops rows, and over no row at all.
+#[test]
+fn aggregates_without_group_by() {
+    let vfs = Arc::new(SimVfs::new(4404));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE m (id INT PRIMARY KEY, y INT NOT NULL, x INT, f FLOAT, s TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO m VALUES (1, 10, 5, 1.5, 'p'), (2, 20, NULL, NULL, NULL),
+            (3, 30, -7, -0.5, 'b'), (4, 40, 9, 4.0, 'z'), (5, 50, 5, 2.0, 'p')",
+    )
+    .unwrap();
+    let all = "COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x), SUM(f), MIN(f), MAX(f),
+               MIN(s), MAX(s), COUNT(s), SUM(y), MIN(y), MAX(y)";
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT {all} FROM m")),
+        vec![vec![
+            Value::Int64(5),
+            Value::Int64(4),
+            Value::Int64(12),
+            Value::float(3.0),
+            Value::Int64(-7),
+            Value::Int64(9),
+            Value::float(7.0),
+            Value::float(-0.5),
+            Value::float(4.0),
+            Value::text("b"),
+            Value::text("z"),
+            Value::Int64(4),
+            Value::Int64(150),
+            Value::Int64(10),
+            Value::Int64(50),
+        ]]
+    );
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT {all} FROM m WHERE x > 0")),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(3),
+            Value::Int64(19),
+            Value::float(19.0 / 3.0),
+            Value::Int64(5),
+            Value::Int64(9),
+            Value::float(7.5),
+            Value::float(1.5),
+            Value::float(4.0),
+            Value::text("p"),
+            Value::text("z"),
+            Value::Int64(3),
+            Value::Int64(100),
+            Value::Int64(10),
+            Value::Int64(50),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*), SUM(x), MIN(f), MAX(s), MIN(y) FROM m WHERE id > 100"
+        ),
+        vec![vec![
+            Value::Int64(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(DISTINCT x), SUM(y), MAX(x), MIN(s), COUNT(*) FROM m"
+        ),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(150),
+            Value::Int64(9),
+            Value::text("b"),
+            Value::Int64(5),
+        ]]
+    );
+}
+
+/// `DISTINCT` in an aggregate: its values (NULLs are none), its output name, in `HAVING`
+/// and in an expression; `MIN` and `MAX` take it with no effect; `COUNT(DISTINCT *)` is an
+/// error.
+#[test]
+fn aggregates_over_distinct_values() {
+    let vfs = Arc::new(SimVfs::new(4403));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE m (id INT PRIMARY KEY, g TEXT, x INT, f FLOAT, s TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO m VALUES
+            (1, 'a', 5, 1.5, 'p'), (2, 'a', 5, 1.5, 'q'), (3, 'a', 7, 2.5, 'p'),
+            (4, 'b', NULL, NULL, NULL), (5, 'b', 5, 0.0, 'r'), (6, 'b', 5, -0.0, 'r'),
+            (7, NULL, 9, 4.0, 's')",
+    )
+    .unwrap();
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "SELECT COUNT(DISTINCT x), SUM(DISTINCT x), AVG(DISTINCT x), COUNT(DISTINCT f),
+                SUM(DISTINCT f), COUNT(DISTINCT s), COUNT(DISTINCT g), MIN(DISTINCT x),
+                MAX(DISTINCT s), COUNT(x), SUM(x) FROM m",
+    )
+    .unwrap() else {
+        panic!("a query");
+    };
+    let names: Vec<&str> = rs.columns().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "count(distinct x)",
+            "sum(distinct x)",
+            "avg(distinct x)",
+            "count(distinct f)",
+            "sum(distinct f)",
+            "count(distinct s)",
+            "count(distinct g)",
+            "min(x)",
+            "max(s)",
+            "count(x)",
+            "sum(x)"
+        ]
+    );
+    assert_eq!(
+        rs.to_rows(),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(21),
+            Value::float(7.0),
+            // 1.5, 2.5, 4.0 and one zero.
+            Value::Int64(4),
+            Value::float(8.0),
+            Value::Int64(4),
+            Value::Int64(2),
+            Value::Int64(5),
+            Value::text("s"),
+            Value::Int64(6),
+            Value::Int64(36),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, COUNT(DISTINCT x), SUM(DISTINCT x), COUNT(DISTINCT s), COUNT(*)
+             FROM m WHERE g IS NOT NULL GROUP BY g ORDER BY g ASC"
+        ),
+        vec![
+            vec![
+                Value::text("a"),
+                Value::Int64(2),
+                Value::Int64(12),
+                Value::Int64(2),
+                Value::Int64(3)
+            ],
+            vec![
+                Value::text("b"),
+                Value::Int64(1),
+                Value::Int64(5),
+                Value::Int64(1),
+                Value::Int64(3)
+            ],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g FROM m GROUP BY g HAVING COUNT(DISTINCT x) >= 2"
+        ),
+        vec![vec![Value::text("a")]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(DISTINCT x) * 10 + COUNT(x) FROM m"),
+        vec![vec![Value::Int64(36)]]
+    );
+    // No row: a count of 0, a NULL sum.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(DISTINCT x), SUM(DISTINCT x) FROM m WHERE id > 100"
+        ),
+        vec![vec![Value::Int64(0), Value::Null]]
+    );
+    assert!(execute_sql(&engine, "SELECT COUNT(DISTINCT *) FROM m").is_err());
+    assert!(execute_sql(&engine, "SELECT SUM(DISTINCT s) FROM m").is_err());
+}
+
+#[test]
+fn phase45_having_clause() {
+    let vfs = Arc::new(SimVfs::new(4502));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, amount INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO sales VALUES
+            (1, 'eu', 10),
+            (2, 'eu', 25),
+            (3, 'us', 5),
+            (4, 'us', 10),
+            (5, 'us', 15),
+            (6, 'apac', 100)",
+    )
+    .unwrap();
+
+    // HAVING with aggregate in SELECT and another aggregate only in HAVING.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT region, SUM(amount) AS total
+             FROM sales
+             GROUP BY region
+             HAVING COUNT(*) >= 2 AND SUM(amount) >= 30
+             ORDER BY region ASC"
+        ),
+        vec![
+            vec![Value::text("eu"), Value::Int64(35)],
+            vec![Value::text("us"), Value::Int64(30)],
+        ]
+    );
+
+    // HAVING referencing a SELECT alias and parameterized $1 via PreparedSql.
+    let q = rizzdb_query::prepare_sql(
+        "SELECT region, COUNT(*) AS cnt
+         FROM sales
+         GROUP BY region
+         HAVING cnt >= $1
+         ORDER BY cnt DESC, region ASC",
+    )
+    .unwrap();
+    match q.execute(&engine, &[Value::Int64(2)]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::text("us"), Value::Int64(3)],
+                vec![Value::text("eu"), Value::Int64(2)],
+            ]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+
+    // HAVING on an aggregate-only query without SELECTing the aggregate.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT region FROM sales GROUP BY region HAVING MAX(amount) >= 25 ORDER BY region ASC"
+        ),
+        vec![vec![Value::text("apac")], vec![Value::text("eu")]]
+    );
+
+    // Ungrouped aggregate filtered out by HAVING -> 0 rows.
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM sales HAVING COUNT(*) > 100"),
+        Vec::<Vec<Value>>::new()
+    );
+
+    // Aggregate function inside WHERE is cleanly refused.
+    assert!(matches!(
+        execute_sql(&engine, "SELECT region FROM sales WHERE COUNT(*) > 1"),
+        Err(Error::InvalidQuery { .. })
+    ));
+}
+
+/// A `GROUP BY` of several columns with many groups equals the groups by hand: a text and
+/// an integer key (one from each side of a join, and of one table), NULL keys, more rows
+/// than a batch, keys that repeat within and across batches, on both storages; and the
+/// groups in an order, all of them and the first few.
+#[test]
+fn group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9109)), EngineConfig::default()).unwrap();
+    let n = 20_000i64;
+    // id -> (k: 0..3000 or NULL, s: text of 7 or NULL, v)
+    let row_of = |i: i64| {
+        (
+            (i % 17 != 0).then_some(i * 7919 % 3000),
+            (i % 19 != 0).then(|| format!("s{}", i % 7)),
+            i % 100,
+        )
+    };
+    type Key = (Option<String>, Option<i64>);
+    let mut by_hand: std::collections::BTreeMap<Key, (i64, i64)> = Default::default();
+    let mut joined: std::collections::BTreeMap<Key, (i64, i64)> = Default::default();
+    for i in 0..n {
+        let (k, s, v) = row_of(i);
+        let e = by_hand.entry((s, k)).or_default();
+        e.0 += 1;
+        e.1 += v;
+        if let Some(k) = k {
+            let e = joined
+                .entry((Some(format!("d{}", k % 11)), Some(k)))
+                .or_default();
+            e.0 += 1;
+            e.1 += v;
+        }
+    }
+    let int = Value::Int64;
+    let rows_of = |groups: &std::collections::BTreeMap<Key, (i64, i64)>| -> Vec<Vec<Value>> {
+        let mut rows: Vec<Vec<Value>> = groups
+            .iter()
+            .map(|((s, k), (count, sum))| {
+                vec![
+                    s.as_deref().map_or(Value::Null, Value::text),
+                    k.map_or(Value::Null, int),
+                    int(*count),
+                    int(*sum),
+                ]
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    for (table, storage) in [("r", "row"), ("c", "column")] {
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, k INT, s TEXT, v INT) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE d{table} (id INT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let dims: Vec<String> = (0..3000).map(|k| format!("({k}, 'd{}')", k % 11)).collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO d{table} VALUES {}", dims.join(", ")),
+        )
+        .unwrap();
+        let values: Vec<String> = (0..n)
+            .map(|i| {
+                let (k, s, v) = row_of(i);
+                format!(
+                    "({i}, {}, {}, {v})",
+                    k.map_or("NULL".to_owned(), |k| k.to_string()),
+                    s.map_or("NULL".to_owned(), |s| format!("'{s}'")),
+                )
+            })
+            .collect();
+        for (at, chunk) in values.chunks(1000).enumerate() {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO {table} VALUES {}", chunk.join(", ")),
+            )
+            .unwrap();
+            if at == 14 {
+                engine.checkpoint().unwrap();
+            }
+        }
+        let mut got = query_rows(
+            &engine,
+            &format!("SELECT s, k, COUNT(*), SUM(v) FROM {table} GROUP BY s, k"),
+        );
+        got.sort();
+        assert_eq!(got, rows_of(&by_hand), "{table}");
+        let mut got = query_rows(
+            &engine,
+            &format!(
+                "SELECT d.name, f.k, COUNT(*), SUM(f.v) FROM {table} f \
+                 JOIN d{table} d ON d.id = f.k GROUP BY d.name, f.k"
+            ),
+        );
+        got.sort();
+        assert_eq!(got, rows_of(&joined), "{table} joined");
+        // The groups in an order, all and the first of them: by the sum (ties by the keys)
+        // in both directions, over the join and over the one table.
+        for (groups, from) in [
+            (
+                &joined,
+                format!(
+                    "SELECT d.name AS s, f.k AS k, COUNT(*) AS n, SUM(f.v) AS t FROM {table} f \
+                     JOIN d{table} d ON d.id = f.k GROUP BY d.name, f.k"
+                ),
+            ),
+            (
+                &by_hand,
+                format!("SELECT s, k, COUNT(*) AS n, SUM(v) AS t FROM {table} GROUP BY s, k"),
+            ),
+        ] {
+            for desc in [false, true] {
+                let mut want = rows_of(groups);
+                want.sort_by(|a, b| {
+                    let by_sum = a[3].cmp(&b[3]);
+                    let by_sum = if desc { by_sum.reverse() } else { by_sum };
+                    by_sum.then_with(|| a[..2].cmp(&b[..2]))
+                });
+                let order = format!("ORDER BY t{}, s, k", if desc { " DESC" } else { "" });
+                assert_eq!(
+                    query_rows(&engine, &format!("{from} {order}")),
+                    want,
+                    "{table} {order}"
+                );
+                for limit in [1, 10, 300, 2999, 100_000] {
+                    assert_eq!(
+                        query_rows(&engine, &format!("{from} {order} LIMIT {limit}")),
+                        want[..limit.min(want.len())].to_vec(),
+                        "{table} {order} {limit}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aggregates_over_scalar_expressions() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7302)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE order_items (id INT PRIMARY KEY, cat TEXT NOT NULL, qty INT, unit_price INT, discount INT)",
+    )
+    .unwrap();
+
+    // Empty table: ungrouped aggregates over expressions return 1 row (0 / NULL); grouped returns 0 rows.
+    let SqlResult::Query(empty_ungrouped) = execute_sql(
+        &engine,
+        "SELECT COUNT(qty * unit_price), SUM(qty * unit_price), AVG(qty * unit_price), MIN(qty * unit_price), MAX(qty * unit_price) FROM order_items",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        empty_ungrouped.to_rows(),
+        vec![vec![
+            Value::Int64(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+    let SqlResult::Query(empty_grouped) = execute_sql(
+        &engine,
+        "SELECT cat, SUM(qty * unit_price) FROM order_items GROUP BY cat",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert!(empty_grouped.to_rows().is_empty());
+
+    execute_sql(
+        &engine,
+        "INSERT INTO order_items VALUES \
+         (1, 'books', 2, 500, 50), \
+         (2, 'books', 3, 200, 0), \
+         (3, 'books', NULL, 400, 0), \
+         (4, 'games', 1, 1000, 100), \
+         (5, 'games', 2, 500, 0), \
+         (6, 'toys', 4, 100, 10)",
+    )
+    .unwrap();
+
+    // Ungrouped SUM/AVG/MIN/MAX/COUNT/DISTINCT over expressions (row 3 has NULL qty -> NULL product ignored).
+    // Non-null qty * unit_price values: 1000, 600, 1000, 1000, 400 -> sum = 4000, distinct = {400, 600, 1000} (count=3, sum=2000)
+    let SqlResult::Query(ungrouped) = execute_sql(
+        &engine,
+        "SELECT \
+             COUNT(*) AS total_rows, \
+             COUNT(qty * unit_price) AS priced_rows, \
+             SUM(qty * unit_price) AS gross_rev, \
+             SUM(DISTINCT qty * unit_price) AS distinct_rev, \
+             COUNT(DISTINCT qty * unit_price) AS distinct_cnt, \
+             AVG(unit_price - discount) AS avg_net_unit, \
+             MIN(qty * unit_price) AS min_line, \
+             MAX(qty * unit_price) AS max_line, \
+             COUNT(CASE WHEN qty >= 2 THEN 1 END) AS multi_qty \
+         FROM order_items",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        ungrouped.to_rows(),
+        vec![vec![
+            Value::Int64(6),
+            Value::Int64(5),
+            Value::Int64(4000),
+            Value::Int64(2000),
+            Value::Int64(3),
+            Value::float((450.0 + 200.0 + 400.0 + 900.0 + 500.0 + 90.0) / 6.0),
+            Value::Int64(400),
+            Value::Int64(1000),
+            Value::Int64(4),
+        ]]
+    );
+
+    // Grouped SUM(qty * (unit_price - discount)) with HAVING on expression and alias, plus ORDER BY.
+    // books: 2*450 + 3*200 = 1500
+    // games: 1*900 + 2*500 = 1900
+    // toys:  4*90  = 360
+    let SqlResult::Query(grouped) = execute_sql(
+        &engine,
+        "SELECT cat, SUM(qty * (unit_price - discount)) AS net_rev \
+         FROM order_items \
+         GROUP BY cat \
+         HAVING SUM(qty * (unit_price - discount)) > 500 \
+         ORDER BY net_rev DESC",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        grouped.to_rows(),
+        vec![
+            vec![Value::Text("games".into()), Value::Int64(1900)],
+            vec![Value::Text("books".into()), Value::Int64(1500)],
+        ]
+    );
+
+    // HAVING referencing SELECT alias + computed WHERE expression.
+    let SqlResult::Query(having_alias) = execute_sql(
+        &engine,
+        "SELECT cat, SUM(qty * unit_price) AS rev \
+         FROM order_items \
+         WHERE qty * unit_price >= 500 \
+         GROUP BY cat \
+         HAVING rev >= 1600 \
+         ORDER BY cat ASC",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        having_alias.to_rows(),
+        vec![
+            vec![Value::Text("books".into()), Value::Int64(1600)],
+            vec![Value::Text("games".into()), Value::Int64(2000)],
+        ]
+    );
+
+    // Prepared statement parameter inside aggregate expression.
+    let prep =
+        rizzdb_query::prepare_sql("SELECT SUM(qty * $1) FROM order_items WHERE cat = $2").unwrap();
+    assert_eq!(prep.param_count(), 2);
+    let ro = engine.begin_read_only();
+    let rs = prep
+        .query(&ro, &[Value::Int64(10), Value::Text("books".into())])
+        .unwrap();
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(50)]]);
+
+    // Nested aggregate is cleanly rejected.
+    let nested = execute_sql(&engine, "SELECT SUM(COUNT(qty)) FROM order_items");
+    assert!(
+        matches!(nested, Err(Error::InvalidQuery { .. })),
+        "{nested:?}"
+    );
+}
+
+#[test]
+fn order_by_aggregates_ordinals_and_expressions() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(137)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE sales (id INT PRIMARY KEY, grp TEXT NOT NULL, amount INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO sales VALUES (1,'a',10),(2,'a',40),(3,'b',100),(4,'c',30),(5,'c',30)",
+        )
+        .unwrap();
+
+        // Projected aggregate without alias stays on the plain planner (Aggregate + Sort + Limit).
+        let q = "SELECT grp, SUM(amount) FROM sales GROUP BY grp ORDER BY SUM(amount) DESC LIMIT 2";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {q}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("Aggregate") && plan.contains("Sort") && plan.contains("Limit 2"),
+            "storage={storage}: expected plain planner top-K aggregate, got:\n{plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q),
+            vec![
+                vec![Value::text("b"), Value::Int64(100)],
+                vec![Value::text("c"), Value::Int64(60)],
+            ],
+            "storage={storage}"
+        );
+
+        // Unprojected aggregate in ORDER BY computes, sorts, limits, then projects.
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT grp FROM sales GROUP BY grp ORDER BY SUM(amount) DESC LIMIT 2"
+            ),
+            vec![vec![Value::text("b")], vec![Value::text("c")]],
+            "storage={storage} unprojected agg"
+        );
+
+        // Unprojected GROUP BY column in ORDER BY.
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT SUM(amount) FROM sales GROUP BY grp ORDER BY grp ASC"
+            ),
+            vec![
+                vec![Value::Int64(50)],
+                vec![Value::Int64(100)],
+                vec![Value::Int64(60)],
+            ],
+            "storage={storage} unprojected group_by"
+        );
+
+        // 1-based ordinals in both grouped and non-grouped queries.
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT grp, COUNT(*), SUM(amount) FROM sales GROUP BY grp ORDER BY 3 DESC, 1 ASC"
+            ),
+            vec![
+                vec![Value::text("b"), Value::Int64(1), Value::Int64(100)],
+                vec![Value::text("c"), Value::Int64(2), Value::Int64(60)],
+                vec![Value::text("a"), Value::Int64(2), Value::Int64(50)],
+            ],
+            "storage={storage} ordinal agg"
+        );
+
+        // Error diagnostics: out-of-range ordinals and aggregate without GROUP BY.
+        assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY 0").is_err());
+        assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY 5").is_err());
+        assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY SUM(amount) DESC").is_err());
+    }
+}
+
+#[test]
+fn min_and_max_from_pk_and_ordered_index_ends() {
+    let int = Value::Int64;
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(74));
+        let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE items (id INT PRIMARY KEY, cat TEXT NOT NULL, a INT, b INT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&e, "CREATE INDEX idx_a ON items (a)").unwrap();
+        execute_sql(&e, "CREATE INDEX idx_b_desc ON items (b DESC)").unwrap();
+        execute_sql(&e, "CREATE INDEX idx_cat_b ON items (cat, b DESC)").unwrap();
+        let ro = e.begin_read_only();
+        let wait_ids: Vec<_> = ["idx_a", "idx_b_desc", "idx_cat_b"]
+            .into_iter()
+            .map(|n| ro.index(n).expect("index"))
+            .collect();
+        drop(ro);
+        for idx_id in wait_ids {
+            e.wait_index_ready(idx_id, std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+
+        // Empty table returns NULL for MIN/MAX while still using IndexExtremes.
+        let q_all = "SELECT MIN(id), MAX(id), MIN(a), MAX(a), MIN(b), MAX(b) FROM items";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {q_all}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("IndexExtremes items")
+                && plan.contains("min(id) <- pk")
+                && plan.contains("max(id) <- pk")
+                && plan.contains("min(a) <- idx_a")
+                && plan.contains("max(b) <- idx_b_desc"),
+            "storage={storage}: unexpected EXPLAIN:\n{plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![Value::Null; 6]],
+            "storage={storage} empty table"
+        );
+
+        // Insert rows with NULLs on both ASC and DESC indexed columns, flush to runs, then add memtable rows.
+        execute_sql(
+            &e,
+            "INSERT INTO items VALUES \
+             (10, 'x', NULL, 50), \
+             (20, 'x', 100, NULL), \
+             (30, 'y', 5, 200), \
+             (40, 'y', NULL, NULL), \
+             (50, 'z', 40, -10)",
+        )
+        .unwrap();
+        e.checkpoint().unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO items VALUES (5, 'x', 200, 15), (60, 'y', NULL, 300)",
+        )
+        .unwrap();
+
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![int(5), int(60), int(5), int(200), int(-10), int(300)]],
+            "storage={storage} flushed + memtable"
+        );
+
+        // Prefix equality + range on composite ordered index, and all-NULL category.
+        execute_sql(&e, "INSERT INTO items VALUES (70, 'nulls', NULL, NULL)").unwrap();
+        let q_cat_y = "SELECT MIN(b), MAX(b) FROM items WHERE cat = 'y'";
+        let SqlResult::Explain(cat_plan) = execute_sql(&e, &format!("EXPLAIN {q_cat_y}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            cat_plan.contains("IndexExtremes items") && cat_plan.contains("idx_cat_b"),
+            "storage={storage}: expected IndexExtremes on idx_cat_b, got:\n{cat_plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q_cat_y),
+            vec![vec![int(200), int(300)]],
+            "storage={storage} composite index prefix"
+        );
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT MIN(b), MAX(b) FROM items WHERE cat = 'y' AND b < 300"
+            ),
+            vec![vec![int(200), int(200)]],
+            "storage={storage} composite index prefix + range"
+        );
+        assert_eq!(
+            query_rows(&e, "SELECT MIN(b), MAX(b) FROM items WHERE cat = 'nulls'"),
+            vec![vec![Value::Null, Value::Null]],
+            "storage={storage} all-NULL partition"
+        );
+
+        // Snapshot isolation: capture snapshot before deleting both extremes.
+        let old_snap = e.begin_read_only();
+        execute_sql(&e, "DELETE FROM items WHERE id IN (5, 60)").unwrap();
+        // Old snapshot still sees (5, 70) and b max 300.
+        let old_rs = rizzdb_query::execute_sql_query(&old_snap, q_all).unwrap();
+        assert_eq!(
+            old_rs.to_rows(),
+            vec![vec![int(5), int(70), int(5), int(200), int(-10), int(300)]],
+            "storage={storage} old snapshot"
+        );
+        drop(old_snap);
+        // Current snapshot skips tombstones at both ends.
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![int(10), int(70), int(5), int(100), int(-10), int(200)]],
+            "storage={storage} after deleting committed extremes"
+        );
+
+        // Uncommitted own write-set overlay: insert new extremes, update & delete committed extremes.
+        let mut txn = e.begin();
+        rizzdb_query::execute_sql_in_txn(&mut txn, "INSERT INTO items VALUES (1, 'x', -50, 999)")
+            .unwrap();
+        rizzdb_query::execute_sql_in_txn(&mut txn, "DELETE FROM items WHERE id = 70").unwrap();
+        rizzdb_query::execute_sql_in_txn(&mut txn, "UPDATE items SET b = 25 WHERE id = 50")
+            .unwrap();
+        let SqlResult::Query(ov_rs) = rizzdb_query::execute_sql_in_txn(&mut txn, q_all).unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            ov_rs.to_rows(),
+            vec![vec![int(1), int(50), int(-50), int(100), int(25), int(999)]],
+            "storage={storage} own write-set overlay"
+        );
+        // Deleting all rows in the same txn yields NULLs.
+        rizzdb_query::execute_sql_in_txn(&mut txn, "DELETE FROM items WHERE id >= 0").unwrap();
+        let SqlResult::Query(empty_ov) = rizzdb_query::execute_sql_in_txn(&mut txn, q_all).unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            empty_ov.to_rows(),
+            vec![vec![Value::Null; 6]],
+            "storage={storage} all deleted in own txn"
+        );
+        drop(txn);
+
+        // Composite primary key MIN/MAX (both leading col and trailing col after prefix equality).
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE comp (k1 TEXT NOT NULL, k2 INT NOT NULL, v INT, PRIMARY KEY (k1, k2)) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO comp VALUES ('a', 10, 1), ('a', 30, 2), ('b', 5, 3), ('b', 20, 4), ('b', 40, 5)",
+        )
+        .unwrap();
+        let q_comp = "SELECT MIN(k2), MAX(k2) FROM comp WHERE k1 = 'b' AND k2 > 5";
+        let SqlResult::Explain(comp_plan) = execute_sql(&e, &format!("EXPLAIN {q_comp}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            comp_plan.contains("IndexExtremes comp") && comp_plan.contains("pk"),
+            "storage={storage}: expected IndexExtremes on composite pk, got:\n{comp_plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q_comp),
+            vec![vec![int(20), int(40)]],
+            "storage={storage} composite pk"
+        );
+        assert_eq!(
+            query_rows(&e, "SELECT MIN(k1), MAX(k1) FROM comp"),
+            vec![vec![Value::text("a"), Value::text("b")]],
+            "storage={storage} composite pk leading col"
+        );
+
+        // Reopen and re-verify persisted runs.
+        e.checkpoint().unwrap();
+        drop(e);
+        let e = Engine::open(vfs, EngineConfig::default()).unwrap();
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![int(10), int(70), int(5), int(100), int(-10), int(200)]],
+            "storage={storage} after reopen"
+        );
+        // Verify zero rows fetched on the builder API too.
+        let ro = e.begin_read_only();
+        let bq = Query::table("items")
+            .agg(rizzdb_query::min("id"))
+            .agg(rizzdb_query::max("b"));
+        let (res, trace) = rizzdb_query::execute_traced(&ro, &bq).unwrap();
+        assert_eq!(res.to_rows(), vec![vec![int(10), int(200)]]);
+        assert_eq!(trace.rows_fetched, 0, "storage={storage} zero row fetches");
+    }
+}
+
+#[test]
+fn high_cardinality_text_and_wide_int_group_by_with_nulls_and_repeats() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(1));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE agg_src ( \
+            id INT PRIMARY KEY, \
+            sess TEXT, \
+            uid INT, \
+            tag TEXT NOT NULL, \
+            val INT NOT NULL \
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+
+    // Build > 200 rows spanning multiple 64-row hash-prefetch chunks with:
+    // - consecutive repeated Text and Int64 keys
+    // - NULLs interspersed right after a key switch across a 64-row chunk boundary
+    //   (testing `"k_prev"` -> `"k_new"` -> NULL -> `"k_prev"` lockstep)
+    // - wide Int64 span (> DENSE_GROUP_MAX = 65_536) and negative values
+    // - high-cardinality Text keys (Plain/FSST) alongside low-cardinality Dict `tag`
+    let mut rows_sql = Vec::new();
+    let mut expected_text: std::collections::BTreeMap<Option<String>, (i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+    let mut expected_int: std::collections::BTreeMap<Option<i64>, (i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+
+    for i in 0..220i64 {
+        let sess: Option<String> = match i {
+            63 => Some("edge_a".to_owned()),
+            64 => Some("edge_b".to_owned()),
+            65 => None,
+            66 => Some("edge_a".to_owned()),
+            67 => Some("edge_a".to_owned()),
+            _ if i % 17 == 0 => None,
+            _ => Some(format!("sess_{:04}", i / 3)),
+        };
+        let uid: Option<i64> = match i {
+            63 => Some(1_000_000),
+            64 => Some(-500_000),
+            65 => None,
+            66 => Some(1_000_000),
+            67 => Some(1_000_000),
+            _ if i % 19 == 0 => None,
+            _ => Some((i / 2) * 10_000 - 200_000),
+        };
+        let tag = match i % 4 {
+            0 => "alpha_one",
+            1 => "alpha_two",
+            2 => "beta_skip",
+            _ => "alpha_three",
+        };
+        let val = (i * 7) % 101 - 20;
+
+        let e_t = expected_text
+            .entry(sess.clone())
+            .or_insert((0, 0, i64::MIN));
+        e_t.0 += 1;
+        e_t.1 += val;
+        e_t.2 = e_t.2.max(val);
+
+        let e_i = expected_int.entry(uid).or_insert((0, 0, i64::MIN));
+        e_i.0 += 1;
+        e_i.1 += val;
+        e_i.2 = e_i.2.max(val);
+
+        let sess_lit = match &sess {
+            Some(s) => format!("'{s}'"),
+            None => "NULL".to_owned(),
+        };
+        let uid_lit = match uid {
+            Some(u) => u.to_string(),
+            None => "NULL".to_owned(),
+        };
+        rows_sql.push(format!(
+            "({}, {sess_lit}, {uid_lit}, '{tag}', {val})",
+            i + 1
+        ));
+    }
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO agg_src VALUES {}", rows_sql.join(", ")),
+    )
+    .unwrap();
+    engine.checkpoint().unwrap();
+
+    // 1. 1-key Text GROUP BY (nullable, consecutive repeats, chunk-boundary NULLs) with COUNT/SUM/MAX.
+    let got_text = query_rows(
+        &engine,
+        "SELECT sess, COUNT(*), SUM(val), MAX(val) FROM agg_src GROUP BY sess",
+    );
+    let mut got_text_map = std::collections::BTreeMap::new();
+    for r in got_text {
+        let k = match &r[0] {
+            Value::Null => None,
+            Value::Text(s) => Some(s.to_string()),
+            other => panic!("unexpected key {other:?}"),
+        };
+        let (Value::Int64(c), Value::Int64(s), Value::Int64(m)) = (&r[1], &r[2], &r[3]) else {
+            panic!("unexpected aggs {r:?}");
+        };
+        got_text_map.insert(k, (*c, *s, *m));
+    }
+    assert_eq!(got_text_map, expected_text);
+
+    // 2. 1-key wide-span nullable Int64 GROUP BY with COUNT/SUM/MAX (exceeds DENSE_GROUP_MAX).
+    let got_int = query_rows(
+        &engine,
+        "SELECT uid, COUNT(*), SUM(val), MAX(val) FROM agg_src GROUP BY uid",
+    );
+    let mut got_int_map = std::collections::BTreeMap::new();
+    for r in got_int {
+        let k = match &r[0] {
+            Value::Null => None,
+            Value::Int64(n) => Some(*n),
+            other => panic!("unexpected key {other:?}"),
+        };
+        let (Value::Int64(c), Value::Int64(s), Value::Int64(m)) = (&r[1], &r[2], &r[3]) else {
+            panic!("unexpected aggs {r:?}");
+        };
+        got_int_map.insert(k, (*c, *s, *m));
+    }
+    assert_eq!(got_int_map, expected_int);
+
+    // 3. DictText LIKE filter preserved into GROUP BY + vectorized CASE expression.
+    let got_like = query_rows(
+        &engine,
+        "SELECT tag, COUNT(*), SUM(CASE WHEN val >= 0 THEN val ELSE 0 END) \
+         FROM agg_src \
+         WHERE tag LIKE 'alpha_%' \
+         GROUP BY tag \
+         ORDER BY tag ASC",
+    );
+    assert_eq!(got_like.len(), 3);
+    assert_eq!(got_like[0][0], Value::text("alpha_one"));
+    assert_eq!(got_like[1][0], Value::text("alpha_three"));
+    assert_eq!(got_like[2][0], Value::text("alpha_two"));
+    let total_alpha: i64 = got_like
+        .iter()
+        .map(|r| match r[1] {
+            Value::Int64(n) => n,
+            _ => unreachable!(),
+        })
+        .sum();
+    assert_eq!(total_alpha, 165);
+}

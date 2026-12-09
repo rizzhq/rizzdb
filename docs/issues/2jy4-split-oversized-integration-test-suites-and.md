@@ -1,7 +1,7 @@
 ---
 id: ISS-2jy4
 title: "Split oversized integration test suites and tighten fast-tier test timing budget"
-status: planned
+status: in-progress
 priority: P2
 milestone: MS-0018
 depends: [ISS-tcst]

@@ -1,0 +1,1555 @@
+use std::sync::Arc;
+
+use rizzdb_core::{Error, Value};
+use rizzdb_log::SimVfs;
+use rizzdb_query::{SqlResult, execute_sql, execute_sql_in_txn};
+use rizzdb_txn::{Engine, EngineConfig};
+
+use super::{query_rows, wait_ordered_indexes_ready};
+
+#[test]
+fn phase44_in_like_distinct_and_offset() {
+    let vfs = Arc::new(SimVfs::new(4402));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            category TEXT,
+            name TEXT,
+            tag INT
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO products VALUES
+            (1, 'books', 'Rust Guide', 10),
+            (2, 'books', 'rust_101', 20),
+            (3, 'music', 'Český Folk', 10),
+            (4, 'music', 'Ambient', 30),
+            (5, NULL, '', NULL),
+            (6, 'books', NULL, 20)",
+    )
+    .unwrap();
+
+    // IN and NOT IN with literals, parameters, and 3VL NULL semantics.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag IN (10, 30) ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(4)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag IN (10, NULL) ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+    // 3VL: x NOT IN (10, NULL) is FALSE for 10 and NULL (unknown) for everything else -> 0 rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag NOT IN (10, NULL) ORDER BY id ASC"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    // NOT IN without NULL excludes matching rows AND rows where tag IS NULL.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag NOT IN (10, 20) ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(4)]]
+    );
+    let in_stmt =
+        rizzdb_query::prepare_sql("SELECT id FROM products WHERE tag IN ($1, $2) ORDER BY id ASC")
+            .unwrap();
+    match in_stmt
+        .execute(&engine, &[Value::Int64(20), Value::Int64(30)])
+        .unwrap()
+    {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(2)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(6)],
+            ]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+
+    // LIKE and NOT LIKE: %, _, Unicode, empty string, NULL, and $1 parameter.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name LIKE 'Rust%' ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name LIKE 'Č_sk%' ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name LIKE '' ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(5)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name NOT LIKE '%u%' ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(3)],
+            vec![Value::Int64(4)],
+            vec![Value::Int64(5)],
+        ]
+    );
+    let like_stmt =
+        rizzdb_query::prepare_sql("SELECT id FROM products WHERE name LIKE $1 ORDER BY id ASC")
+            .unwrap();
+    match like_stmt.execute(&engine, &[Value::text("%10_")]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]),
+        other => panic!("expected Query, got {other:?}"),
+    }
+    // LIKE on non-Text column fails with Error::InvalidQuery.
+    let err = execute_sql(&engine, "SELECT id FROM products WHERE id LIKE '1%'").unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+
+    // SELECT DISTINCT (including NULL collapsing) + ORDER BY + LIMIT + OFFSET.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT DISTINCT category FROM products ORDER BY category ASC"
+        ),
+        vec![
+            vec![Value::Null],
+            vec![Value::text("books")],
+            vec![Value::text("music")],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT DISTINCT category FROM products ORDER BY category ASC LIMIT 1 OFFSET 1"
+        ),
+        vec![vec![Value::text("books")]]
+    );
+
+    // LIMIT + OFFSET pagination (full planner and PreparedSql PK range fast path).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products ORDER BY id ASC LIMIT 2 OFFSET 2"
+        ),
+        vec![vec![Value::Int64(3)], vec![Value::Int64(4)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM products ORDER BY id ASC OFFSET 4"),
+        vec![vec![Value::Int64(5)], vec![Value::Int64(6)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products ORDER BY id ASC LIMIT 2 OFFSET 100"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+
+    let pk_page = rizzdb_query::prepare_sql(
+        "SELECT id, tag FROM products WHERE id >= $1 AND id < $2 ORDER BY id ASC LIMIT 2 OFFSET 1",
+    )
+    .unwrap();
+    match pk_page
+        .execute(&engine, &[Value::Int64(2), Value::Int64(6)])
+        .unwrap()
+    {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(3), Value::Int64(10)],
+                vec![Value::Int64(4), Value::Int64(30)],
+            ]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase46_case_between_arithmetic_and_functions() {
+    let vfs = Arc::new(SimVfs::new(4601));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // SELECT without FROM.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT 1 + 2 * 3, -(4 + 1), UPPER('ahoj'), LENGTH('český'), SUBSTR('rizzdb', 1, 4)"
+        ),
+        vec![vec![
+            Value::Int64(7),
+            Value::Int64(-5),
+            Value::text("AHOJ"),
+            Value::Int64(5),
+            Value::text("rizz"),
+        ]]
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (
+            id INT PRIMARY KEY,
+            region TEXT,
+            item TEXT,
+            qty INT,
+            price INT,
+            note TEXT
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO orders VALUES
+            (1, 'eu', '  Book  ', 3, 20, NULL),
+            (2, 'eu', 'Vinyl', 10, 15, 'vip'),
+            (3, 'us', 'Poster', 1, 5, ''),
+            (4, 'us', 'CD', -2, 10, NULL)",
+    )
+    .unwrap();
+
+    // BETWEEN and NOT BETWEEN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM orders WHERE qty BETWEEN 1 AND 5 ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM orders WHERE qty NOT BETWEEN 1 AND 5 ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(2)], vec![Value::Int64(4)]]
+    );
+
+    // SELECT arithmetic + WHERE arithmetic + searched CASE WHEN + ORDER BY alias.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id,
+                    qty * price AS total,
+                    CASE
+                        WHEN qty * price >= 100 THEN 'large'
+                        WHEN qty * price >= 50 THEN 'medium'
+                        ELSE 'small'
+                    END AS tier
+             FROM orders
+             WHERE qty * price > 0
+             ORDER BY total DESC"
+        ),
+        vec![
+            vec![Value::Int64(2), Value::Int64(150), Value::text("large")],
+            vec![Value::Int64(1), Value::Int64(60), Value::text("medium")],
+            vec![Value::Int64(3), Value::Int64(5), Value::text("small")],
+        ]
+    );
+
+    // Simple CASE + scalar functions (COALESCE, NULLIF, ABS, LOWER, TRIM, SUBSTR).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id,
+                    CASE region WHEN 'eu' THEN 1 WHEN 'us' THEN 2 END AS code,
+                    COALESCE(NULLIF(note, ''), 'none') AS tag,
+                    LOWER(TRIM(item)) AS clean,
+                    ABS(qty) AS abs_qty
+             FROM orders
+             ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::text("none"),
+                Value::text("book"),
+                Value::Int64(3)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(1),
+                Value::text("vip"),
+                Value::text("vinyl"),
+                Value::Int64(10)
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Int64(2),
+                Value::text("none"),
+                Value::text("poster"),
+                Value::Int64(1)
+            ],
+            vec![
+                Value::Int64(4),
+                Value::Int64(2),
+                Value::text("none"),
+                Value::text("cd"),
+                Value::Int64(2)
+            ],
+        ]
+    );
+
+    // Arithmetic over aggregates + computed HAVING + PreparedSql parameter.
+    let q = rizzdb_query::prepare_sql(
+        "SELECT region, SUM(price) * $1 AS scaled
+         FROM orders
+         GROUP BY region
+         HAVING SUM(price) + 10 > 30
+         ORDER BY scaled DESC",
+    )
+    .unwrap();
+    match q.execute(&engine, &[Value::Int64(2)]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![vec![Value::text("eu"), Value::Int64(70)]]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase47_ctes_and_subqueries() {
+    let vfs = Arc::new(SimVfs::new(4701));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status TEXT, amount INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO orders VALUES
+            (10, 1, 'paid', 100),
+            (11, 1, 'paid', 50),
+            (12, 2, 'paid', 200),
+            (13, 2, 'cancelled', 999),
+            (14, NULL, 'paid', 10)",
+    )
+    .unwrap();
+
+    // Chained CTEs with explicit column names + JOIN against base table.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH paid AS (
+                 SELECT customer_id, amount FROM orders WHERE status = 'paid' AND customer_id IS NOT NULL
+             ),
+             totals (cid, total) AS (
+                 SELECT customer_id, SUM(amount) FROM paid GROUP BY customer_id
+             )
+             SELECT c.name, totals.total
+             FROM customers c
+             INNER JOIN totals ON c.id = totals.cid
+             ORDER BY totals.total DESC"
+        ),
+        vec![
+            vec![Value::text("Bob"), Value::Int64(200)],
+            vec![Value::text("Alice"), Value::Int64(150)],
+        ]
+    );
+
+    // Derived tables in FROM and JOIN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sub.customer_id, sub.cnt
+             FROM (
+                 SELECT customer_id, COUNT(*) AS cnt
+                 FROM orders
+                 WHERE customer_id IS NOT NULL
+                 GROUP BY customer_id
+             ) AS sub
+             WHERE sub.cnt >= 2
+             ORDER BY sub.customer_id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(2)],
+        ]
+    );
+
+    // IN (SELECT ...) and NOT IN (SELECT ...) with empty and NULL 3VL.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name FROM customers
+             WHERE id IN (SELECT customer_id FROM orders WHERE status = 'paid')
+             ORDER BY name ASC"
+        ),
+        vec![vec![Value::text("Alice")], vec![Value::text("Bob")]]
+    );
+    // 3VL: subquery includes NULL -> NOT IN returns 0 rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name FROM customers
+             WHERE id NOT IN (SELECT customer_id FROM orders WHERE status = 'paid')"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    // Excluding NULLs from subquery -> Carol matches NOT IN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name FROM customers
+             WHERE id NOT IN (SELECT customer_id FROM orders WHERE status = 'paid' AND customer_id IS NOT NULL)"
+        ),
+        vec![vec![Value::text("Carol")]]
+    );
+    // Empty IN subquery -> 0 rows; empty NOT IN subquery -> all rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE amount > 9999)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM customers WHERE id NOT IN (SELECT customer_id FROM orders WHERE amount > 9999) ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+        ]
+    );
+
+    // EXISTS and NOT EXISTS.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM customers WHERE EXISTS (SELECT id FROM orders WHERE status = 'cancelled')"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM customers WHERE NOT EXISTS (SELECT id FROM orders WHERE status = 'refunded')"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    // Scalar subqueries: 1 row -> value, 0 rows -> NULL, >1 rows -> Error::InvalidQuery.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, amount - (SELECT MIN(amount) FROM orders WHERE status = 'paid') AS above_min
+             FROM orders
+             WHERE amount = (SELECT MAX(amount) FROM orders WHERE status = 'paid')"
+        ),
+        vec![vec![Value::Int64(12), Value::Int64(190)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT amount FROM orders WHERE id = 9999) AS missing"
+        ),
+        vec![vec![Value::Null]]
+    );
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT id FROM orders WHERE amount = (SELECT amount FROM orders)"
+        ),
+        Err(Error::InvalidQuery { .. })
+    ));
+
+    // Parameterized CTE via PreparedSql.
+    let q = rizzdb_query::prepare_sql(
+        "WITH big AS (SELECT customer_id FROM orders WHERE amount >= $1 AND customer_id IS NOT NULL)
+         SELECT name FROM customers WHERE id IN (SELECT customer_id FROM big) ORDER BY name ASC",
+    )
+    .unwrap();
+    match q.execute(&engine, &[Value::Int64(150)]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(rs.to_rows(), vec![vec![Value::text("Bob")]]),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}
+
+/// Statements with very long flat chains do not overflow the stack: `AND`, `OR` and `IN`
+/// lists of any length run (their trees are balanced), an arithmetic chain past the cap is
+/// refused at parse time.
+#[test]
+fn very_long_chains_run_or_are_refused() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9102)), EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t VALUES (1, 10), (2, 20), (30000, 30)",
+    )
+    .unwrap();
+    let n = 20_000;
+    let list: Vec<String> = (2..n).map(|i| i.to_string()).collect();
+    let count =
+        |filter: String| query_rows(&engine, &format!("SELECT COUNT(*) FROM t WHERE {filter}"));
+    assert_eq!(
+        count(format!("id IN ({})", list.join(", "))),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        count(format!("v NOT IN ({})", list.join(", "))),
+        vec![vec![Value::Int64(0)]]
+    );
+    let ors: Vec<String> = (2..n).map(|i| format!("id = {i}")).collect();
+    assert_eq!(count(ors.join(" OR ")), vec![vec![Value::Int64(1)]]);
+    let ands: Vec<String> = (2..n).map(|i| format!("id <> {i}")).collect();
+    assert_eq!(count(ands.join(" AND ")), vec![vec![Value::Int64(2)]]);
+    // Three-valued logic survives the balancing: a NULL operand anywhere in the chain.
+    assert_eq!(
+        count("id = 1 OR v = NULL OR id = 2 OR id = 7 OR v = NULL".to_owned()),
+        vec![vec![Value::Int64(2)]]
+    );
+    let sum = |terms: usize| {
+        format!(
+            "SELECT v + {} FROM t WHERE id = 1",
+            vec!["1"; terms].join(" + ")
+        )
+    };
+    assert_eq!(
+        query_rows(&engine, &sum(200)),
+        vec![vec![Value::Int64(210)]]
+    );
+    let err = execute_sql(&engine, &sum(100_000)).unwrap_err();
+    assert!(err.to_string().contains("chains more than"), "{err}");
+    let product = format!("SELECT v * {} FROM t", vec!["1"; 5000].join(" * "));
+    assert!(execute_sql(&engine, &product).is_err());
+}
+
+/// A select that only passes the rows of its CTE or derived table through (columns by name,
+/// an order, a limit, an offset) runs as one query with the inner one: its rows equal the
+/// grouped rows computed by hand, ordered and cut. Covered: all columns and a renamed,
+/// reordered subset, a CTE's column list, qualified names, an order by an alias, an inner
+/// select with a limit, an order or DISTINCT of its own, an outer filter (not passed
+/// through), and the errors of names the table does not have.
+#[test]
+fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
+    let vfs = Arc::new(SimVfs::new(4410));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k INT, v INT)").unwrap();
+    let rows: Vec<(i64, Option<i64>, i64)> = (0..3000i64)
+        .map(|i| ((i), (i % 29 != 0).then_some(i * 31 % 211), i * 17 % 13 - 4))
+        .collect();
+    let values: Vec<String> = rows
+        .iter()
+        .map(|(id, k, v)| {
+            format!(
+                "({id}, {}, {v})",
+                k.map_or("NULL".to_owned(), |k| k.to_string())
+            )
+        })
+        .collect();
+    for chunk in values.chunks(1000) {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO f VALUES {}", chunk.join(", ")),
+        )
+        .unwrap();
+    }
+    // Per key (NULL is a group): the rows and the sum.
+    let mut groups: std::collections::BTreeMap<Option<i64>, (i64, i64)> = Default::default();
+    for (_, k, v) in &rows {
+        let g = groups.entry(*k).or_default();
+        g.0 += 1;
+        g.1 += v;
+    }
+    let key = |k: &Option<i64>| k.map_or(Value::Null, Value::Int64);
+    // Ordered by the sum (descending or not), then the key (NULL first).
+    let by_sum = |desc: bool| {
+        let mut all: Vec<(Option<i64>, i64, i64)> =
+            groups.iter().map(|(k, (n, s))| (*k, *n, *s)).collect();
+        all.sort_by(|a, b| {
+            let o = a.2.cmp(&b.2);
+            (if desc { o.reverse() } else { o }).then(a.0.cmp(&b.0))
+        });
+        all
+    };
+    let inner = "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM f GROUP BY k";
+    for desc in [false, true] {
+        let dir = if desc { "DESC" } else { "ASC" };
+        let sorted = by_sum(desc);
+        for (limit, offset) in [(1usize, 0usize), (10, 0), (7, 3), (500, 0), (5, 208)] {
+            let cut: Vec<&(Option<i64>, i64, i64)> =
+                sorted.iter().skip(offset).take(limit).collect();
+            let all_columns: Vec<Vec<Value>> = cut
+                .iter()
+                .map(|(k, n, s)| vec![key(k), Value::Int64(*n), Value::Int64(*s)])
+                .collect();
+            let sum_and_key: Vec<Vec<Value>> = cut
+                .iter()
+                .map(|(k, _, s)| vec![Value::Int64(*s), key(k)])
+                .collect();
+            let tail = format!("LIMIT {limit} OFFSET {offset}");
+            for (sql, want) in [
+                (
+                    format!("WITH t AS ({inner}) SELECT * FROM t ORDER BY s {dir}, k {tail}"),
+                    &all_columns,
+                ),
+                (
+                    format!("SELECT * FROM ({inner}) AS d ORDER BY d.s {dir}, d.k {tail}"),
+                    &all_columns,
+                ),
+                (
+                    format!(
+                        "WITH t AS ({inner}) SELECT t.k, n, t.s FROM t ORDER BY t.s {dir}, k {tail}"
+                    ),
+                    &all_columns,
+                ),
+                (
+                    format!(
+                        "WITH t AS ({inner}) SELECT s AS total, k FROM t ORDER BY total {dir}, k {tail}"
+                    ),
+                    &sum_and_key,
+                ),
+                (
+                    format!("SELECT d.s, d.k AS key FROM ({inner}) d ORDER BY s {dir}, key {tail}"),
+                    &sum_and_key,
+                ),
+                (
+                    format!(
+                        "WITH t (a, b, c) AS ({inner}) SELECT c, a FROM t ORDER BY c {dir}, a {tail}"
+                    ),
+                    &sum_and_key,
+                ),
+                (
+                    format!(
+                        "WITH t (a, b, c) AS (SELECT k, COUNT(*), SUM(v) FROM f GROUP BY k) \
+                         SELECT c, a FROM t ORDER BY c {dir}, a {tail}"
+                    ),
+                    &sum_and_key,
+                ),
+                (
+                    format!(
+                        "WITH t (a, b, c) AS (SELECT k, COUNT(*), SUM(v) FROM f GROUP BY k) \
+                         SELECT * FROM t ORDER BY c {dir}, a {tail}"
+                    ),
+                    &all_columns,
+                ),
+            ] {
+                assert_eq!(&query_rows(&engine, &sql), want, "{sql}");
+            }
+        }
+    }
+    // Without an order: every group once, whatever the order.
+    let mut got = query_rows(&engine, &format!("SELECT s, k FROM ({inner}) AS d"));
+    got.sort();
+    let mut want: Vec<Vec<Value>> = groups
+        .iter()
+        .map(|(k, (_, s))| vec![Value::Int64(*s), key(k)])
+        .collect();
+    want.sort();
+    assert_eq!(got, want);
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT * FROM ({inner}) AS d LIMIT 4")).len(),
+        4
+    );
+    // The inner select's own limit and order come first: the outer one orders its five rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH t AS (SELECT id FROM f ORDER BY id LIMIT 5) SELECT id FROM t ORDER BY id DESC LIMIT 2"
+        ),
+        vec![vec![Value::Int64(4)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM (SELECT id FROM f WHERE id >= 10 ORDER BY id LIMIT 3 OFFSET 1) d \
+             ORDER BY id DESC"
+        ),
+        vec![
+            vec![Value::Int64(13)],
+            vec![Value::Int64(12)],
+            vec![Value::Int64(11)]
+        ]
+    );
+    // DISTINCT inside, a column of it outside.
+    let mut distinct: Vec<i64> = rows.iter().map(|r| r.2).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH t AS (SELECT DISTINCT v FROM f) SELECT v AS x FROM t ORDER BY x DESC LIMIT 4"
+        ),
+        distinct
+            .iter()
+            .rev()
+            .take(4)
+            .map(|v| vec![Value::Int64(*v)])
+            .collect::<Vec<_>>()
+    );
+    // A plain inner select with a filter, a subset outside.
+    let small: Vec<Vec<Value>> = rows
+        .iter()
+        .filter(|r| r.2 == 8)
+        .map(|r| vec![Value::Int64(r.0)])
+        .rev()
+        .take(6)
+        .collect();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM (SELECT id, k, v FROM f WHERE v = 8) AS d ORDER BY id DESC LIMIT 6"
+        ),
+        small
+    );
+    // An outer filter is not a pass-through: the groups it keeps, ordered and cut.
+    let kept: Vec<Vec<Value>> = by_sum(true)
+        .iter()
+        .filter(|(_, n, _)| *n >= 15)
+        .take(10)
+        .map(|(k, n, s)| vec![key(k), Value::Int64(*n), Value::Int64(*s)])
+        .collect();
+    assert_eq!(
+        query_rows(
+            &engine,
+            &format!(
+                "WITH t AS ({inner}) SELECT * FROM t WHERE n >= 15 ORDER BY s DESC, k LIMIT 10"
+            )
+        ),
+        kept
+    );
+    // Names the table does not have are refused, with or without the pass-through.
+    for sql in [
+        format!("WITH t AS ({inner}) SELECT v FROM t ORDER BY s LIMIT 3"),
+        format!("WITH t AS ({inner}) SELECT k FROM t ORDER BY v LIMIT 3"),
+        format!("WITH t AS ({inner}) SELECT f.k FROM t LIMIT 3"),
+        format!("WITH t (a, b, c) AS ({inner}) SELECT k FROM t LIMIT 3"),
+        format!("WITH t (a, b) AS ({inner}) SELECT a FROM t LIMIT 3"),
+    ] {
+        assert!(execute_sql(&engine, &sql).is_err(), "{sql}");
+    }
+}
+
+/// `LIKE` and `NOT LIKE` pushdown on `TableColumnsScan` drops the predicate from the residual
+/// filter and agrees with an unpushed scan across flushed runs, memtable, uncommitted writes,
+/// NULLs, and combined range predicates on both row-primary and column-primary tables.
+#[test]
+fn like_pushdown_matches_row_scan_with_overlay_and_nulls() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(9817)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY, grp INT, body TEXT, tag TEXT) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let mut model: std::collections::BTreeMap<i64, (i64, Option<String>, Option<String>)> =
+            std::collections::BTreeMap::new();
+        // Flushed rows (mix of PLAIN `body`, DICT `tag`, NULLs, empty strings, UTF-8).
+        for batch_start in (0..400i64).step_by(100) {
+            let mut vals = Vec::new();
+            for i in batch_start..batch_start + 100 {
+                let grp = i % 10;
+                let body = if i % 11 == 0 {
+                    None
+                } else if i % 7 == 0 {
+                    Some(format!("doc-{i}-kiba-čř"))
+                } else if i % 13 == 0 {
+                    Some(String::new())
+                } else {
+                    Some(format!("doc-{i}-plain"))
+                };
+                let tag = if i % 9 == 0 {
+                    None
+                } else {
+                    Some(format!("tag-{}", i % 5))
+                };
+                let b_sql = body
+                    .as_deref()
+                    .map_or("NULL".to_owned(), |s| format!("'{s}'"));
+                let t_sql = tag
+                    .as_deref()
+                    .map_or("NULL".to_owned(), |s| format!("'{s}'"));
+                vals.push(format!("({i}, {grp}, {b_sql}, {t_sql})"));
+                model.insert(i, (grp, body, tag));
+            }
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO docs VALUES {}", vals.join(", ")),
+            )
+            .unwrap();
+            if batch_start == 100 {
+                engine.checkpoint_flushing().unwrap();
+            }
+        }
+
+        // Verify EXPLAIN pushes LIKE into TableColumnsScan with no Filter residual.
+        let SqlResult::Explain(plan) = execute_sql(
+            &engine,
+            "EXPLAIN SELECT COUNT(*) FROM docs WHERE body LIKE '%kiba%'",
+        )
+        .unwrap() else {
+            panic!("expected explain");
+        };
+        assert!(
+            plan.contains("TableColumnsScan docs pushdown=body LIKE '%kiba%'"),
+            "{storage}: {plan}"
+        );
+        assert!(!plan.contains("Filter"), "{storage}: {plan}");
+
+        // Open a transaction with uncommitted insert, update, and delete overlaid on the scan.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO docs VALUES (500, 3, 'own-kiba-new', 'tag-2'), (501, 3, NULL, 'tag-2')",
+        )
+        .unwrap();
+        model.insert(500, (3, Some("own-kiba-new".into()), Some("tag-2".into())));
+        model.insert(501, (3, None, Some("tag-2".into())));
+        execute_sql_in_txn(
+            &mut tx,
+            "UPDATE docs SET body = 'updated-kiba' WHERE id = 1",
+        )
+        .unwrap();
+        model.get_mut(&1).unwrap().1 = Some("updated-kiba".into());
+        execute_sql_in_txn(&mut tx, "DELETE FROM docs WHERE id = 7").unwrap();
+        model.remove(&7);
+
+        type RowPred = fn(&(i64, Option<String>, Option<String>)) -> bool;
+        let queries: &[(&str, RowPred)] = &[
+            (
+                "SELECT id, body FROM docs WHERE body LIKE '%kiba%' ORDER BY id",
+                |r| r.1.as_deref().is_some_and(|s| s.contains("kiba")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE body NOT LIKE '%kiba%' ORDER BY id",
+                |r| r.1.as_deref().is_some_and(|s| !s.contains("kiba")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE grp >= 3 AND body LIKE '%kiba%' ORDER BY id",
+                |r| r.0 >= 3 && r.1.as_deref().is_some_and(|s| s.contains("kiba")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE tag LIKE '%-2' AND body LIKE 'doc-%' ORDER BY id",
+                |r| {
+                    r.2.as_deref().is_some_and(|s| s.ends_with("-2"))
+                        && r.1.as_deref().is_some_and(|s| s.starts_with("doc-"))
+                },
+            ),
+            (
+                "SELECT id, body FROM docs WHERE body LIKE '%čř%' ORDER BY id",
+                |r| r.1.as_deref().is_some_and(|s| s.contains("čř")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE body LIKE '' ORDER BY id",
+                |r| r.1.as_deref() == Some(""),
+            ),
+        ];
+        for &(sql, pred) in queries {
+            let SqlResult::Query(rs) = execute_sql_in_txn(&mut tx, sql).unwrap() else {
+                panic!("expected query");
+            };
+            let got: Vec<(i64, Option<String>)> = rs
+                .to_rows()
+                .into_iter()
+                .map(|r| {
+                    let Value::Int64(id) = r[0] else { panic!() };
+                    let body = match &r[1] {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s.to_string()),
+                        other => panic!("{other:?}"),
+                    };
+                    (id, body)
+                })
+                .collect();
+            let want: Vec<(i64, Option<String>)> = model
+                .iter()
+                .filter(|(_, r)| pred(r))
+                .map(|(&id, r)| (id, r.1.clone()))
+                .collect();
+            assert_eq!(got, want, "{storage}: {sql}");
+        }
+        tx.commit().unwrap();
+    }
+}
+
+/// Outer `WHERE` over a grouped or ungrouped CTE/derived table pushes down into `HAVING` /
+/// `WHERE` when sound, and falls back to columnar `VirtualTable` batches (supporting joins,
+/// range/text pushdown, `DISTINCT`/`LIMIT` inner queries, and expression safety) otherwise.
+#[test]
+fn cte_and_derived_filter_pushdown_and_columnar_materialization() {
+    let e = Engine::create(Arc::new(SimVfs::new(9721)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE f (id INT PRIMARY KEY, k INT NOT NULL, amt INT NOT NULL, tag TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE d (k INT PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    let mut vals = Vec::new();
+    for i in 1..=200_i64 {
+        let k = i % 25;
+        let amt = (i * 13) % 100;
+        let tag = if i % 3 == 0 { "alpha" } else { "beta" };
+        vals.push(format!("({i}, {k}, {amt}, '{tag}')"));
+    }
+    execute_sql(&e, &format!("INSERT INTO f VALUES {}", vals.join(", "))).unwrap();
+    let dvals: Vec<String> = (0..10_i64).map(|k| format!("({k}, 'lbl-{k}')")).collect();
+    execute_sql(&e, &format!("INSERT INTO d VALUES {}", dvals.join(", "))).unwrap();
+
+    // 1. Grouped CTE + derived table with outer WHERE -> inner HAVING, renames, inner HAVING,
+    // wildcard, and ORDER BY column outside outer SELECT list.
+    let direct = query_rows(
+        &e,
+        "SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k \
+         HAVING COUNT(*) >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+    );
+    assert_eq!(direct.len(), 5);
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT k, n, s FROM t WHERE n >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+        ),
+        direct
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t(gk, cnt, total) AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT gk, cnt, total FROM t WHERE cnt >= 8 AND gk > 5 ORDER BY total DESC, gk ASC LIMIT 5",
+        ),
+        direct
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT sub.k, sub.n, sub.s \
+             FROM (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k HAVING SUM(amt) > 0) sub \
+             WHERE sub.n >= 8 AND sub.k > 5 ORDER BY sub.s DESC, sub.k ASC LIMIT 5",
+        ),
+        direct
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT * FROM t WHERE n >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+        ),
+        direct
+    );
+    // ORDER BY on an inner column omitted from outer SELECT.
+    let expected_kn: Vec<Vec<Value>> = direct
+        .iter()
+        .map(|r| vec![r[0].clone(), r[1].clone()])
+        .collect();
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT k, n FROM t WHERE n >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+        ),
+        expected_kn
+    );
+
+    // 2. Ungrouped CTE with outer WHERE over plain columns + safety fallback for computed
+    // expression (division guarded by inner WHERE).
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT id, amt FROM f WHERE id <= 100) \
+             SELECT id, amt FROM t WHERE amt >= 90 ORDER BY amt DESC, id ASC LIMIT 5",
+        ),
+        query_rows(
+            &e,
+            "SELECT id, amt FROM f WHERE id <= 100 AND amt >= 90 ORDER BY amt DESC, id ASC LIMIT 5",
+        )
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, 100 / k AS q FROM f WHERE k <> 0) \
+             SELECT COUNT(*) FROM t WHERE q >= 50",
+        ),
+        query_rows(&e, "SELECT COUNT(*) FROM f WHERE k = 1 OR k = 2")
+    );
+
+    // 3. Columnar VirtualTable materialization: JOIN over grouped CTE, DISTINCT inner CTE with
+    // outer range + LIKE filter, and LIMIT inner CTE with outer filter.
+    let join_got = query_rows(
+        &e,
+        "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+         SELECT t.k, d.label, t.n, t.s FROM t JOIN d ON t.k = d.k \
+         WHERE t.n >= 8 ORDER BY t.s DESC, t.k ASC",
+    );
+    assert!(!join_got.is_empty());
+    let join_direct = query_rows(
+        &e,
+        "SELECT f.k, d.label, COUNT(*) AS n, SUM(f.amt) AS s \
+         FROM f JOIN d ON f.k = d.k GROUP BY f.k, d.label \
+         HAVING COUNT(*) >= 8 ORDER BY s DESC, f.k ASC",
+    );
+    assert_eq!(join_got, join_direct);
+
+    let distinct_filtered = query_rows(
+        &e,
+        "WITH t AS (SELECT DISTINCT k, tag FROM f) \
+         SELECT k, tag FROM t WHERE k < 5 AND tag LIKE 'al%' ORDER BY k ASC",
+    );
+    assert_eq!(
+        distinct_filtered,
+        (0..5_i64)
+            .map(|k| vec![Value::Int64(k), Value::text("alpha")])
+            .collect::<Vec<_>>()
+    );
+
+    let limited_filtered = query_rows(
+        &e,
+        "WITH t AS (SELECT id, amt FROM f ORDER BY id ASC LIMIT 20) \
+         SELECT COUNT(*) FROM t WHERE amt >= 50",
+    );
+    assert_eq!(
+        limited_filtered,
+        query_rows(&e, "SELECT COUNT(*) FROM f WHERE id <= 20 AND amt >= 50")
+    );
+}
+
+/// Scalar-expression queries prune `base_stmt` columns instead of running `SELECT *`, split
+/// top-level `AND` conjuncts so plain predicates reach indexes/column pushdowns, and push
+/// `ORDER BY`/`LIMIT`/`OFFSET` down into `base_stmt` whenever every sort key resolves to a
+/// plain base column (with no `post_filter` and no `DISTINCT`).
+#[test]
+fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(9781)),
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE products (\
+            id INT PRIMARY KEY, \
+            cat_id INT NOT NULL, \
+            sku TEXT NOT NULL, \
+            name TEXT NOT NULL, \
+            brand TEXT NOT NULL, \
+            price_cents INT NOT NULL, \
+            stock INT NOT NULL, \
+            description TEXT NOT NULL, \
+            tags TEXT NOT NULL\
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE cats (id INT PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE INDEX idx_products_stock ON products USING ORDERED (stock, id)",
+    )
+    .unwrap();
+    wait_ordered_indexes_ready(&e, "products");
+    execute_sql(
+        &e,
+        "INSERT INTO cats VALUES (1, 'Audio'), (2, 'Video'), (3, 'Office')",
+    )
+    .unwrap();
+
+    // Insert 2,000 products with wide description/tags (~1.5 KiB per row -> ~3 MiB full scan)
+    // and ~1,000 low-stock rows (`stock <= 10`).
+    let wide_desc = "D".repeat(1_024);
+    let wide_tags = "T".repeat(512);
+    for base in (1..=2_000_i64).step_by(200) {
+        let vals: Vec<String> = (base..base + 200)
+            .map(|i| {
+                let stock = if i % 2 == 0 { i % 11 } else { 20 + (i % 50) };
+                let brand = match i % 3 {
+                    0 => "Acme",
+                    1 => "Beta",
+                    _ => "Core",
+                };
+                let price_cents = 1_000 + (i % 200) * 100;
+                format!(
+                    "({i}, {}, 'SKU-{i:04}', 'Prod {i}', '{brand}', {price_cents}, {stock}, '{wide_desc}', '{wide_tags}')",
+                    (i % 3) + 1
+                )
+            })
+            .collect();
+        execute_sql(
+            &e,
+            &format!("INSERT INTO products VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+
+    // 1. Ordered-index + computed projection under tight 128 KiB budget:
+    //    without pushdown this materialized ~1,000 rows x all columns (> 1.5 MiB) and OOMed.
+    let low_stock_sql = "SELECT id, sku, name, brand, price_cents / 100 AS price_usd, stock \
+                         FROM products \
+                         WHERE stock <= 10 \
+                         ORDER BY stock ASC, id ASC \
+                         LIMIT 25";
+    let pool = rizzdb_query::QueryMemoryPool::new(128 * 1024);
+    let (low_rows, prof) = rizzdb_core::profile::capture(|| {
+        pool.run(|| {
+            let SqlResult::Query(rs) = execute_sql(&e, low_stock_sql)? else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap()
+    });
+    assert_eq!(low_rows.len(), 25);
+    assert_eq!(
+        prof.counter(rizzdb_core::profile::Counter::RowsFetched),
+        25,
+        "computed projection must push ORDER BY + LIMIT into idx_products_stock"
+    );
+    // Verify EXPLAIN ANALYZE shows pruned projection (no description/tags) and keep=first(25).
+    let SqlResult::Explain(analyze) =
+        execute_sql(&e, &format!("EXPLAIN ANALYZE {low_stock_sql}")).unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert!(
+        analyze.contains("OrderedIndex idx_products_stock")
+            && analyze.contains("keep=first(25)")
+            && !analyze.contains("description")
+            && !analyze.contains("tags"),
+        "expected pruned OrderedIndex keep=first(25):\n{analyze}"
+    );
+    // Cross-check first row (`stock = 0`, smallest even multiple of 11 is id = 22).
+    assert_eq!(low_rows[0][0], Value::Int64(22));
+    assert_eq!(low_rows[0][4], Value::Int64((1_000 + 22 * 100) / 100));
+    assert_eq!(low_rows[0][5], Value::Int64(0));
+
+    // 2. PK ORDER BY DESC LIMIT 10 composed with computed projection.
+    let pk_expr_sql =
+        "SELECT id, price_cents / 100 AS price_usd FROM products ORDER BY id DESC LIMIT 10";
+    let (pk_rows, prof) = rizzdb_core::profile::capture(|| {
+        pool.run(|| {
+            let SqlResult::Query(rs) = execute_sql(&e, pk_expr_sql)? else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap()
+    });
+    assert_eq!(pk_rows.len(), 10);
+    assert_eq!(pk_rows[0][0], Value::Int64(2_000));
+    assert_eq!(pk_rows[9][0], Value::Int64(1_991));
+    assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 10);
+
+    // 3. Aliased base column in ORDER BY, ordinal ORDER BY, OFFSET, and unprojected ORDER BY.
+    let aliased_rows = query_rows(
+        &e,
+        "SELECT id, stock AS s, price_cents / 100 AS price_usd \
+         FROM products WHERE stock <= 10 ORDER BY s ASC, 1 ASC LIMIT 5 OFFSET 3",
+    );
+    assert_eq!(
+        aliased_rows,
+        low_rows[3..8]
+            .iter()
+            .map(|r| vec![r[0].clone(), r[5].clone(), r[4].clone()])
+            .collect::<Vec<_>>()
+    );
+    let unprojected_order_rows = query_rows(
+        &e,
+        "SELECT id, price_cents / 100 AS price_usd \
+         FROM products WHERE stock <= 10 ORDER BY stock ASC, id ASC LIMIT 5",
+    );
+    assert_eq!(
+        unprojected_order_rows,
+        low_rows[..5]
+            .iter()
+            .map(|r| vec![r[0].clone(), r[4].clone()])
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Non-pushdown cases must remain exact:
+    //    (a) ORDER BY computed expression alias
+    let by_expr = query_rows(
+        &e,
+        "SELECT id, price_cents / 100 AS price_usd FROM products WHERE id <= 20 ORDER BY price_usd DESC, id ASC LIMIT 3",
+    );
+    assert_eq!(
+        by_expr,
+        vec![
+            vec![Value::Int64(20), Value::Int64(30)],
+            vec![Value::Int64(19), Value::Int64(29)],
+            vec![Value::Int64(18), Value::Int64(28)],
+        ]
+    );
+    //    (b) Computed alias shadowing a base column name (`-stock AS stock`)
+    let shadowed = query_rows(
+        &e,
+        "SELECT id, -stock AS stock FROM products WHERE id <= 6 ORDER BY stock ASC, id ASC LIMIT 2",
+    );
+    assert_eq!(shadowed[0][0], Value::Int64(5)); // id=5 has stock=25 -> -25
+    assert_eq!(shadowed[0][1], Value::Int64(-25));
+    assert_eq!(shadowed[1][0], Value::Int64(3)); // id=3 has stock=23 -> -23
+    assert_eq!(shadowed[1][1], Value::Int64(-23));
+    //    (c) DISTINCT + LIMIT
+    let distinct_rows = query_rows(
+        &e,
+        "SELECT DISTINCT stock, price_cents / 10000 AS tier FROM products WHERE stock <= 2 ORDER BY stock ASC, tier ASC LIMIT 3",
+    );
+    assert_eq!(
+        distinct_rows,
+        vec![
+            vec![Value::Int64(0), Value::Int64(0)],
+            vec![Value::Int64(0), Value::Int64(1)],
+            vec![Value::Int64(0), Value::Int64(2)],
+        ]
+    );
+
+    // 5. Mixed AND conjuncts in WHERE: plain conjunct (`stock <= 10`) pushes down to index/scan,
+    //    while expression conjunct (`price_cents / 100 >= 200`) filters in post_filter.
+    let mixed_sql = "SELECT id, price_cents / 100 AS price_usd, stock \
+                     FROM products \
+                     WHERE stock <= 10 AND price_cents / 100 >= 200 \
+                     ORDER BY stock ASC, id ASC LIMIT 5";
+    let SqlResult::Explain(mixed_analyze) =
+        execute_sql(&e, &format!("EXPLAIN ANALYZE {mixed_sql}")).unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert!(
+        mixed_analyze.contains("OrderedIndex idx_products_stock")
+            && !mixed_analyze.contains("description")
+            && !mixed_analyze.contains("tags"),
+        "expected stock <= 10 pushed into idx_products_stock with pruned columns:\n{mixed_analyze}"
+    );
+    let mixed_rows = query_rows(&e, mixed_sql);
+    assert_eq!(mixed_rows.len(), 5);
+    assert!(mixed_rows.iter().all(
+        |r| matches!((&r[1], &r[2]), (Value::Int64(p), Value::Int64(s)) if *p >= 200 && *s <= 10)
+    ));
+
+    // 6. Aggregate over scalar expression (`exec_agg_from_rows`): prunes wide columns and pushes
+    //    down plain WHERE conjunct (`stock <= 10`).
+    let agg_sql = "SELECT brand, SUM(price_cents * stock) AS inv_val \
+                   FROM products \
+                   WHERE stock <= 10 AND price_cents / 100 >= 100 \
+                   GROUP BY brand ORDER BY brand ASC";
+    let SqlResult::Explain(agg_analyze) =
+        execute_sql(&e, &format!("EXPLAIN ANALYZE {agg_sql}")).unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert!(
+        agg_analyze.contains("OrderedIndex idx_products_stock")
+            && !agg_analyze.contains("description")
+            && !agg_analyze.contains("tags"),
+        "expected pruned columns and stock <= 10 pushdown in exec_agg_from_rows:\n{agg_analyze}"
+    );
+    let agg_rows = query_rows(&e, agg_sql);
+    assert_eq!(agg_rows.len(), 3);
+
+    // 7. JOIN with computed projection + ORDER BY + LIMIT pushdown under tight budget.
+    let join_sql = "SELECT p.id, p.price_cents / 100 AS price_usd, c.label \
+                    FROM products p JOIN cats c ON p.cat_id = c.id \
+                    ORDER BY p.id DESC LIMIT 5";
+    let join_rows = pool
+        .run(|| {
+            let SqlResult::Query(rs) = execute_sql(&e, join_sql)? else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
+    assert_eq!(join_rows.len(), 5);
+    assert_eq!(join_rows[0][0], Value::Int64(2_000));
+    assert_eq!(join_rows[0][2], Value::text("Office"));
+}
+
+#[test]
+fn vectorized_expr_case_dict_and_derived_flattening() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7920)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE ev ( \
+             id INT PRIMARY KEY, \
+             sess TEXT, \
+             ev_type TEXT, \
+             status TEXT, \
+             ts INT NOT NULL, \
+             amt INT, \
+             denom INT \
+         ) WITH (storage = 'column')",
+    )
+    .unwrap();
+
+    // Seed enough rows across multiple batches & checkpoint so column chunks use Dict encoding
+    // for low-cardinality `ev_type` and `status`, plus NULLs in `ev_type`/`status`/`amt`/`denom`.
+    let mut wtx = engine.begin();
+    let rows = [
+        (
+            1,
+            Some("s1"),
+            Some("page_view"),
+            Some("paid"),
+            1050,
+            Some(100),
+            Some(2),
+        ),
+        (
+            2,
+            Some("s1"),
+            Some("search"),
+            Some("paid"),
+            1080,
+            Some(200),
+            Some(4),
+        ),
+        (
+            3,
+            Some("s1"),
+            Some("purchase"),
+            Some("cancelled"),
+            1120,
+            Some(500),
+            Some(0),
+        ),
+        (
+            4,
+            Some("s2"),
+            Some("product_view"),
+            Some("delivered"),
+            1150,
+            Some(300),
+            Some(3),
+        ),
+        (
+            5,
+            Some("s2"),
+            Some("add_to_cart"),
+            Some("paid"),
+            1210,
+            Some(400),
+            Some(0),
+        ),
+        (6, Some("s3"), None, None, 1250, None, Some(0)),
+        (
+            7,
+            Some("order_9"),
+            Some("purchase"),
+            Some("paid"),
+            1260,
+            Some(999),
+            Some(1),
+        ),
+    ];
+    for (id, sess, ev_type, status, ts, amt, denom) in rows {
+        let fmt_opt_str = |o: Option<&str>| match o {
+            Some(s) => format!("'{s}'"),
+            None => "NULL".to_owned(),
+        };
+        let fmt_opt_i = |o: Option<i64>| match o {
+            Some(v) => v.to_string(),
+            None => "NULL".to_owned(),
+        };
+        execute_sql_in_txn(
+            &mut wtx,
+            &format!(
+                "INSERT INTO ev VALUES ({id}, {}, {}, {}, {ts}, {}, {})",
+                fmt_opt_str(sess),
+                fmt_opt_str(ev_type),
+                fmt_opt_str(status),
+                fmt_opt_i(amt),
+                fmt_opt_i(denom),
+            ),
+        )
+        .unwrap();
+    }
+    wtx.commit().unwrap();
+    engine.checkpoint().unwrap();
+
+    // 1. Derived table under GROUP BY + conditional SUM(CASE ...) must flatten directly onto `ev`
+    //    (no materialized virtual table `o` in EXPLAIN ANALYZE) and return exact bucket sums.
+    let ord_q = "SELECT bkt, \
+                        COUNT(*) AS total_cnt, \
+                        SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_cnt, \
+                        SUM(CASE WHEN status != 'cancelled' THEN amt ELSE 0 END) AS rev_cents \
+                 FROM ( \
+                     SELECT (ts - 1000) / 100 AS bkt, status, amt \
+                     FROM ev \
+                     WHERE ts >= 1000 AND ts < 1300 \
+                 ) o \
+                 GROUP BY bkt \
+                 ORDER BY bkt ASC";
+    assert_eq!(
+        query_rows(&engine, ord_q),
+        vec![
+            vec![
+                Value::Int64(0),
+                Value::Int64(2),
+                Value::Int64(0),
+                Value::Int64(300)
+            ],
+            vec![
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::Int64(1),
+                Value::Int64(300)
+            ],
+            // Row 6 has status = NULL -> `status != 'cancelled'` is NULL (not true) -> ELSE 0.
+            vec![
+                Value::Int64(2),
+                Value::Int64(3),
+                Value::Int64(0),
+                Value::Int64(1399)
+            ],
+        ]
+    );
+    let SqlResult::Explain(ea) = execute_sql(&engine, &format!("EXPLAIN ANALYZE {ord_q}")).unwrap()
+    else {
+        panic!("expected Explain");
+    };
+    assert!(
+        ea.contains("TableColumnsScan ev"),
+        "derived table should flatten onto base table `ev`: {ea}"
+    );
+    assert!(
+        !ea.contains("TableColumnsScan o"),
+        "derived table `o` must not be materialized: {ea}"
+    );
+
+    // 2. Simple CASE over Dict column (`CaseTextToIntLut`) + searched CASE with IN list + NOT LIKE.
+    let funnel_q = "SELECT max_stage, COUNT(*) AS sessions, SUM(e0) AS e0, SUM(e1) AS e1, SUM(e4) AS e4 \
+                    FROM ( \
+                        SELECT sess, \
+                               MAX(CASE ev_type \
+                                   WHEN 'page_view' THEN 0 \
+                                   WHEN 'search' THEN 1 \
+                                   WHEN 'product_view' THEN 2 \
+                                   WHEN 'add_to_cart' THEN 3 \
+                                   WHEN 'purchase' THEN 4 \
+                                   ELSE -1 END) AS max_stage, \
+                               SUM(CASE WHEN ev_type = 'page_view' THEN 1 ELSE 0 END) AS e0, \
+                               SUM(CASE WHEN ev_type IN ('search', 'filter_apply') THEN 1 ELSE 0 END) AS e1, \
+                               SUM(CASE WHEN ev_type = 'purchase' THEN 1 ELSE 0 END) AS e4 \
+                        FROM ev \
+                        WHERE sess != '' AND sess NOT LIKE 'order_%' \
+                        GROUP BY sess \
+                    ) s \
+                    WHERE max_stage >= 0 \
+                    GROUP BY max_stage \
+                    ORDER BY max_stage ASC";
+    assert_eq!(
+        query_rows(&engine, funnel_q),
+        vec![
+            vec![
+                Value::Int64(3),
+                Value::Int64(1),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0)
+            ],
+            vec![
+                Value::Int64(4),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(1)
+            ],
+        ]
+    );
+
+    // 3. Searched CASE short-circuits fallible THEN branch (`amt / denom` must not divide by zero
+    //    on rows where `denom = 0`).
+    let sc_q = "SELECT id, CASE WHEN denom != 0 THEN amt / denom ELSE -1 END AS ratio \
+                FROM ev ORDER BY id ASC";
+    assert_eq!(
+        query_rows(&engine, sc_q),
+        vec![
+            vec![Value::Int64(1), Value::Int64(50)],
+            vec![Value::Int64(2), Value::Int64(50)],
+            vec![Value::Int64(3), Value::Int64(-1)],
+            vec![Value::Int64(4), Value::Int64(100)],
+            vec![Value::Int64(5), Value::Int64(-1)],
+            vec![Value::Int64(6), Value::Int64(-1)],
+            vec![Value::Int64(7), Value::Int64(999)],
+        ]
+    );
+
+    // 4. All-NULL dictionary column in `=`, `IN`, `LIKE`, and simple `CASE` must not panic.
+    execute_sql(
+        &engine,
+        "CREATE TABLE all_nulls (id INT PRIMARY KEY, tag TEXT) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO all_nulls VALUES (1, NULL), (2, NULL)").unwrap();
+    engine.checkpoint().unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*), \
+                    SUM(CASE WHEN tag = 'x' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN tag IN ('x', 'y') THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN tag LIKE 'x%' THEN 1 ELSE 0 END), \
+                    MAX(CASE tag WHEN 'x' THEN 1 ELSE -1 END) \
+             FROM all_nulls"
+        ),
+        vec![vec![
+            Value::Int64(2),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(-1),
+        ]]
+    );
+
+    // 5. Checked division-by-zero and integer overflow in vectorized scan expressions fail cleanly.
+    let div_err = execute_sql(&engine, "SELECT amt / denom FROM ev WHERE id = 3").unwrap_err();
+    assert!(matches!(div_err, Error::InvalidQuery { .. }), "{div_err:?}");
+
+    // 6. Single-use CTE flattening under GROUP BY + HAVING + ORDER BY + LIMIT.
+    let cte_q = "WITH base AS (SELECT (ts - 1000) / 100 AS bkt, amt FROM ev WHERE amt IS NOT NULL) \
+                 SELECT bkt, SUM(amt) AS total FROM base GROUP BY bkt HAVING SUM(amt) >= 600 ORDER BY total DESC LIMIT 1";
+    assert_eq!(
+        query_rows(&engine, cte_q),
+        vec![vec![Value::Int64(2), Value::Int64(1399)]]
+    );
+}
