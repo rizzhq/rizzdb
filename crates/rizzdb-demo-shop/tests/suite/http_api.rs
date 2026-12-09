@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use rizzdb_demo_shop::http::DemoHttpServer;
-use rizzdb_demo_shop::seed::{Scale, ensure_schema, open_or_create, seed_database};
+use rizzdb_demo_shop::seed::{Scale, ensure_schema, seed_database};
 use rizzdb_demo_shop::shop::ShopApp;
 use serde_json::json;
 
@@ -69,7 +69,6 @@ fn http_json(
 // Test fixture files live outside deterministic simulation (ADR-0011).
 #[allow(clippy::disallowed_methods)]
 fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
-    let dir = tempfile::tempdir().unwrap();
     let assets_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(assets_dir.path().join("shop")).unwrap();
     std::fs::write(
@@ -83,7 +82,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     )
     .unwrap();
 
-    let (db, events) = open_or_create(dir.path()).unwrap();
+    let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Small).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind_with_assets(
@@ -739,8 +738,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
 
 #[test]
 fn memory_endpoint_reports_rss_the_open_time_and_a_stable_instance_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, events) = open_or_create(dir.path()).unwrap();
+    let (db, events) = crate::open_in_memory();
     ensure_schema(&db).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
@@ -773,7 +771,7 @@ fn memory_endpoint_reports_rss_the_open_time_and_a_stable_instance_id() {
 fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
     let dir = tempfile::tempdir().unwrap();
     let missing_assets = dir.path().join("nonexistent-assets");
-    let (db, events) = open_or_create(dir.path()).unwrap();
+    let (db, events) = crate::open_in_memory();
     ensure_schema(&db).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv =

@@ -41,6 +41,8 @@ not (
     test(=facets::bitmap_scans_and_candidates_equal_a_scan_oracle::lsm) |
     test(=facets::filtered_counts_equal_a_scan_oracle::column) |
     test(=facets::filtered_counts_equal_a_scan_oracle::lsm) |
+    test(=facets::filtered_counts_over_an_index_built_online::column) |
+    test(=facets::filtered_counts_over_an_index_built_online::lsm) |
     test(=history::random_histories_match_shadow) |
     test(=index::tests::faults_and_freshness::a_parked_reader_does_not_delay_commits_or_prunes) |
     test(=index::tests::histories::dirty_on_change_by_band_matches_a_model_on_every_storage) |
