@@ -49,7 +49,9 @@ Rules (`scripts/records.py check`):
   the highest priority (then oldest created, then lowest id) planned issue of the active milestone;
   only one whose dependencies are done: `scripts/records.py issue next`.
 - **Closing a milestone waits for the user**: the coordinator measures the criteria by the
-  protocol, writes the outcome and asks; the user closes it and makes another one active.
+  protocol, writes the outcome, triages suggestions, and includes a brief retro/cooldown check
+  (whether to go straight to the next feature milestone or schedule hygiene/cooldown work); the
+  user closes it and makes another one active.
 
 MS-0001 to MS-0005 are the fixed milestone plans P0–P4 of before 2026-12-03; their plans and
 decision logs are in [archive/](../archive/). `milestone new` checks `origin/main` before

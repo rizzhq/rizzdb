@@ -425,6 +425,18 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("### 2026-12-10, ISS-7p2c\n", text2)
         self.assertIn("adrs: [ADR-0001]\n", (self.issues / "7p2c-b.md").read_text(encoding="utf-8"))
 
+        # Older ADRs with `## Amendments (ADR audit, ...)` also reuse their heading.
+        self.write(self.adrs, "0002-old.md",
+                   adr(2) + "\n## Amendments (ADR audit, 2026-11-26)\n\n- Old note.\n")
+        old_path = records.amend_adr(
+            records.load(records.ADR, self.adrs),
+            "ADR-0002",
+            "ISS-4k9m",
+            records.load(records.ISSUE, self.issues),
+            today="2026-12-11",
+        )
+        self.assertEqual(old_path.read_text(encoding="utf-8").count("## Amendments"), 1)
+
     def test_milestone_notes_detects_ready_active_and_done_planned(self) -> None:
         self.write(self.ms, "0001-act.md", milestone(1, "active"))
         self.write(self.ms, "0002-plan.md", milestone(2, "planned", sections="## Goal"))

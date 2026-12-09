@@ -30,4 +30,3 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 
-- 2026-12-09 (ISS-jqcp): scripts/records.py adr amend checks for exact '\n## Amendments\n', so older ADRs whose heading is '## Amendments (ADR audit, 2026-11-26)' get a second '## Amendments' heading appended; matching any '^## Amendments' heading would avoid manual cleanup.

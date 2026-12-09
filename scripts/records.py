@@ -314,7 +314,7 @@ def milestone_notes(records: list[Record]) -> list[str]:
         if r.status == "active" and open_count == 0:
             notes.append(
                 f"active milestone {r.id} has 0 open issues ({len(ms_issues)}/{len(ms_issues)} done)"
-                " — ready to close with the user"
+                " — ready to close with the user (suggestion triage + brief retro/cooldown check)"
             )
         elif r.status == "planned" and open_count == 0:
             notes.append(
@@ -547,7 +547,7 @@ def amend_adr(records: list[Record], adr_id: str, raw_issues: str,
     text = adr_rec.path.read_text(encoding="utf-8").rstrip("\n")
     heading = f"### {date}, {', '.join(issue_ids)}"
     stub = f"\n\n{heading}\n\nDescribe what changed and why.\n"
-    if "\n## Amendments\n" in text or text.endswith("\n## Amendments"):
+    if re.search(r"^## Amendments\b", text, re.MULTILINE):
         updated = text + stub
     else:
         updated = text + "\n\n## Amendments" + stub
