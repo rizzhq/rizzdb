@@ -1,0 +1,956 @@
+//! Typed `I64` and `Text` predicate pushdown on [`ValueChunk`].
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use rizzdb_core::{Column, ColumnVec, DataType, TextFilter, Value};
+
+use crate::colblock::{packed_len, unpack_one};
+
+use super::for_pack::{bias, unbias, unpack_block};
+use super::fused::{FOR_BLOCK, for_each_offset, for_each_offset_range, slice_at};
+use super::{Checked, ChunkDict, Data, FusedCheck, ValueChunk};
+
+impl ValueChunk {
+    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR slot without NULLs.
+    pub fn selects_i64(&self) -> bool {
+        self.validity.is_none() && matches!(self.data, Data::For(_))
+    }
+
+    /// Code-domain filter: over slots `r` of a FOR slot without NULLs
+    /// ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start` of every slot
+    /// whose value lies in `lo..=hi`, and the value to `out`, in one pass of the word-wise
+    /// unpack: no decoded column of the range. Every value is checked and folded into `fused`
+    /// exactly as by [`ValueChunk::decode_range`]. The bounds are compared in the code domain:
+    /// rebased once against the base, a delta `d` passes iff `d − dlo ≤ dhi − dlo` (unsigned),
+    /// since the bias keeps the order of `i64`.
+    ///
+    /// # Errors
+    ///
+    /// A V rule; a fold's F violation is reported by [`FusedCheck::finish`].
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not a FOR slot without NULLs, `out` is not an `Int64` column, or `r`
+    /// is not within `0..len()`.
+    pub fn select_i64(
+        &self,
+        r: Range<usize>,
+        (lo, hi): (i64, i64),
+        mut fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<(), String> {
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        // Mutate the column parts in place; debug builds verify the column before the return.
+        let (data, validity) = out.raw_parts_mut();
+        let (Some(Data::For(h)), ColumnVec::Int64(v)) =
+            (self.selects_i64().then_some(&self.data), data)
+        else {
+            panic!("select_i64 of a FOR slot without NULLs into an Int64 column")
+        };
+        let folding = match fused.as_deref_mut() {
+            Some(f) => f.begin(&r),
+            None => false,
+        };
+        let (start, end) = (r.start, r.end);
+        let before = v.len();
+        let f = if folding { fused.as_deref_mut() } else { None };
+        // The bounds in the code domain: `blo ≤ base + d ≤ bhi` on the biased values.
+        let (blo, bhi) = (bias(lo), bias(hi));
+        let dlo = blo.saturating_sub(h.base);
+        let result = match bhi.checked_sub(h.base) {
+            // `dlo ≤ dhi` iff `lo ≤ hi` (the bias preserves order).
+            Some(dhi) if dlo <= dhi => {
+                let span = dhi - dlo;
+                // Without a branch per value: each value is written past the kept ones, and
+                // the count grows by whether it passed.
+                let (base, len) = (h.base, r.len());
+                let (k0, v0) = (kept.len(), v.len());
+                kept.resize(k0 + len, 0);
+                v.resize(v0 + len, 0);
+                let mut m = 0;
+                let result = self.unpack_for(h, r, f, |i, deltas| {
+                    for (k, d) in deltas.iter().enumerate() {
+                        kept[k0 + m] = i + k - start;
+                        v[v0 + m] = unbias(base.wrapping_add(*d));
+                        m += usize::from(d.wrapping_sub(dlo) <= span);
+                    }
+                });
+                kept.truncate(k0 + m);
+                v.truncate(v0 + m);
+                result
+            }
+            // No value of the chunk passes: still checked and folded.
+            _ => self.unpack_for(h, r, f, |_, _| {}),
+        };
+        validity.extend(std::iter::repeat_n(true, v.len() - before));
+        if folding && let Some(f) = fused {
+            f.folded(end, result.is_ok());
+        }
+        out.debug_assert_parts();
+        result
+    }
+
+    /// For a `DictText` chunk, evaluates `filter` once per dictionary entry and returns the
+    /// per-entry pass mask (cached across slices of the same group). Returns `Ok(None)` for
+    /// non-dictionary text chunks.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G9, G12).
+    pub fn dict_text_matches(&self, filter: &TextFilter) -> Result<Option<Arc<[bool]>>, String> {
+        let Data::DictText {
+            k,
+            fsst,
+            offsets,
+            bytes,
+            ..
+        } = &self.data
+        else {
+            return Ok(None);
+        };
+        let b = self.body();
+        let data_bytes = &b[bytes.clone()];
+        let total = data_bytes.len() as u64;
+        let mut entry_pass = Vec::with_capacity(*k);
+        let mut lo = 0usize;
+        if let Some(table) = fsst {
+            let mut scratch = Vec::new();
+            for_each_offset(b, offsets, |hi_u64| {
+                if hi_u64 < lo as u64 || hi_u64 > total {
+                    return Err(format!(
+                        "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                    ));
+                }
+                let hi = hi_u64 as usize;
+                let dec = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                let s = std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                entry_pass.push(filter.matches_str(s));
+                lo = hi;
+                Ok(())
+            })?;
+        } else {
+            let dict_str =
+                std::str::from_utf8(data_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+            for_each_offset(b, offsets, |hi_u64| {
+                if hi_u64 < lo as u64 || hi_u64 > total {
+                    return Err(format!(
+                        "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                    ));
+                }
+                let hi = hi_u64 as usize;
+                if !dict_str.is_char_boundary(hi) {
+                    return Err("G12: invalid UTF-8".to_owned());
+                }
+                entry_pass.push(filter.matches_str(&dict_str[lo..hi]));
+                lo = hi;
+                Ok(())
+            })?;
+        }
+        Ok(Some(entry_pass.into()))
+    }
+
+    /// Evaluates a `TextFilter` (`LIKE` / `NOT LIKE`) directly over the stored bytes of slots `r`
+    /// without building strings for non-matching rows. Appends relative indices `0..r.len()` of
+    /// matching rows to `kept`; when `out` is `Some`, appends only the matching rows' values.
+    /// When `dict_pass` is `Some` (from [`ValueChunk::dict_text_matches`]), reuses the precomputed
+    /// per-entry mask without rescanning the dictionary.
+    /// Returns the number of non-NULL values evaluated.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G8, G9, G12).
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not a `Text` slot or `r` is not within `0..len()`.
+    #[allow(clippy::too_many_lines)]
+    pub fn select_text(
+        &self,
+        r: Range<usize>,
+        filter: &TextFilter,
+        dict_pass: Option<&[bool]>,
+        mut fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        mut out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        assert_eq!(self.spec.data_type, DataType::Text);
+        let folding = fused.as_deref_mut().is_some_and(|f| f.begin(&r));
+        if r.is_empty() {
+            if folding && let Some(f) = fused {
+                f.folded(r.end, true);
+            }
+            return Ok(0);
+        }
+        let b = self.body();
+        let (p_start, p_end) = match self.validity {
+            None => (r.start, r.end),
+            Some(_) => (self.data_index(r.start), self.data_index(r.end)),
+        };
+        let nulls_in_r = u32::try_from(r.len() - (p_end - p_start)).expect("fits u32");
+        if folding && let Some(f) = fused.as_deref_mut() {
+            f.nulls += nulls_in_r;
+        }
+        let evaluated = (p_end - p_start) as u64;
+        if p_start == p_end {
+            if folding && let Some(f) = fused {
+                f.folded(r.end, true);
+            }
+            return Ok(0);
+        }
+
+        let res: Result<(), String> = match &self.data {
+            Data::DictText {
+                k,
+                fsst,
+                offsets,
+                bytes,
+                width,
+                codes,
+                ..
+            } => (|| {
+                let owned_pass;
+                let entry_pass: &[bool] = match dict_pass {
+                    Some(p) => p,
+                    None => {
+                        owned_pass = self
+                            .dict_text_matches(filter)?
+                            .expect("DictText produces a mask");
+                        &owned_pass
+                    }
+                };
+
+                let any_pass = entry_pass.iter().any(|&p| p);
+                if !any_pass && self.checked == Checked::Full && !folding {
+                    return Ok(());
+                }
+
+                let need_out = out.is_some();
+                let mut entry_arcs: Vec<Option<Arc<str>>> = if need_out && any_pass {
+                    vec![None; *k]
+                } else {
+                    Vec::new()
+                };
+                let mut scratch = Vec::new();
+                let f = if folding { fused.as_deref_mut() } else { None };
+                if self.validity.is_none() {
+                    let w = usize::from(*width);
+                    let packed = &b[*codes..*codes + packed_len(self.q, *width)];
+                    let mut j = p_start;
+                    let mut handle_code = |slot: usize,
+                                           c: usize,
+                                           f: &mut Option<&mut FusedCheck>|
+                     -> Result<(), String> {
+                        if c >= *k {
+                            return Err(format!("G8: code {c} >= {}", *k));
+                        }
+                        if let Some(f) = f.as_deref_mut() {
+                            f.fold_code(c);
+                        }
+                        if entry_pass[c] {
+                            kept.push(slot - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                let s = match &entry_arcs[c] {
+                                    Some(s) => Arc::clone(s),
+                                    None => {
+                                        let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+                                        let arc: Arc<str> = if let Some(table) = fsst {
+                                            let dec = table.decompress_slice(raw, &mut scratch)?;
+                                            let st = std::str::from_utf8(dec)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        } else {
+                                            let st = std::str::from_utf8(raw)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        };
+                                        entry_arcs[c] = Some(Arc::clone(&arc));
+                                        arc
+                                    }
+                                };
+                                col.push(&Value::Text(s));
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mut f = f;
+                    if (1..=32).contains(&w) && packed.len() >= 8 {
+                        let wide = (packed.len() - 8) * 8 / w + 1;
+                        let first_aligned = ((j + 7) & !7).min(p_end);
+                        while j < first_aligned {
+                            let c = unpack_one(packed, *width, j) as usize;
+                            handle_code(j, c, &mut f)?;
+                            j += 1;
+                        }
+                        let mut block = [0u64; FOR_BLOCK];
+                        while j + FOR_BLOCK <= p_end && j + FOR_BLOCK <= wide {
+                            unpack_block(&packed[j * w / 8..], w, &mut block);
+                            for (o, &raw) in block.iter().enumerate() {
+                                handle_code(j + o, raw as usize, &mut f)?;
+                            }
+                            j += FOR_BLOCK;
+                        }
+                    }
+                    while j < p_end {
+                        let c = self.code(b, *codes, *width, j, *k)?;
+                        handle_code(j, c, &mut f)?;
+                        j += 1;
+                    }
+                } else {
+                    let mut p = p_start;
+                    let mut f = f;
+                    for i in r.clone() {
+                        if !self.is_valid(i) {
+                            continue;
+                        }
+                        let c = self.code(b, *codes, *width, p, *k)?;
+                        p += 1;
+                        if let Some(f) = f.as_deref_mut() {
+                            f.fold_code(c);
+                        }
+                        if entry_pass[c] {
+                            kept.push(i - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                let s = match &entry_arcs[c] {
+                                    Some(s) => Arc::clone(s),
+                                    None => {
+                                        let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+                                        let arc: Arc<str> = if let Some(table) = fsst {
+                                            let dec = table.decompress_slice(raw, &mut scratch)?;
+                                            let st = std::str::from_utf8(dec)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        } else {
+                                            let st = std::str::from_utf8(raw)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        };
+                                        entry_arcs[c] = Some(Arc::clone(&arc));
+                                        arc
+                                    }
+                                };
+                                col.push(&Value::Text(s));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })(),
+            Data::Plain { offsets, bytes } => (|| {
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let start_byte = offsets.get(b, p_start, "PLAIN offsets")?;
+                let end_byte = offsets.get(b, p_end, "PLAIN offsets")?;
+                if start_byte > end_byte || end_byte > total {
+                    return Err(format!(
+                        "G9: PLAIN offsets: offsets {start_byte}..{end_byte} of {total}"
+                    ));
+                }
+                let base_byte = start_byte as usize;
+                let sub_bytes = &data_bytes[base_byte..end_byte as usize];
+                let sub_str =
+                    std::str::from_utf8(sub_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+
+                if let Some((needle, negated)) = filter.single_substring() {
+                    // Structural chunks still verify offset monotonicity and UTF-8 boundaries.
+                    if self.checked == Checked::Structural {
+                        let mut prev_off = start_byte;
+                        for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                            if hi_u64 < prev_off || hi_u64 > end_byte {
+                                return Err(format!(
+                                    "G9: PLAIN offsets: offsets {prev_off}..{hi_u64} of {total}"
+                                ));
+                            }
+                            if !sub_str.is_char_boundary(hi_u64 as usize - base_byte) {
+                                return Err("G12: invalid UTF-8".to_owned());
+                            }
+                            prev_off = hi_u64;
+                            Ok(())
+                        })?;
+                    }
+                    let packed = offsets.packed(b);
+                    let w = offsets.width;
+                    let off_at = |idx: usize| -> u64 {
+                        if w == 0 {
+                            0
+                        } else {
+                            unpack_one(packed, w, idx)
+                        }
+                    };
+                    let mut matched_present: Vec<usize> = Vec::new();
+                    let mut pos = 0usize;
+                    let mut cur_p = p_start;
+                    while pos + needle.len() <= sub_bytes.len() {
+                        let Some(rel) = rizzdb_core::like::find_bytes(&sub_bytes[pos..], needle)
+                        else {
+                            break;
+                        };
+                        let hit = pos + rel;
+                        let abs_hit = (base_byte + hit) as u64;
+                        // Exponential gallop + binary search for `j` with `off[j] <= abs_hit < off[j+1]`.
+                        let mut lo_idx = cur_p;
+                        let mut step = 1usize;
+                        while lo_idx + step < p_end && off_at(lo_idx + step) <= abs_hit {
+                            lo_idx += step;
+                            step <<= 1;
+                        }
+                        let mut hi_idx = (lo_idx + step).min(p_end);
+                        while lo_idx + 1 < hi_idx {
+                            let mid = lo_idx + (hi_idx - lo_idx) / 2;
+                            if off_at(mid) <= abs_hit {
+                                lo_idx = mid;
+                            } else {
+                                hi_idx = mid;
+                            }
+                        }
+                        let row_end = off_at(lo_idx + 1) as usize - base_byte;
+                        if hit + needle.len() <= row_end {
+                            matched_present.push(lo_idx);
+                        }
+                        // Even when a match straddled `row_end`, no start in `hit..row_end` can fit
+                        // before `row_end`, so jumping directly to `row_end` is exact.
+                        cur_p = lo_idx + 1;
+                        pos = row_end;
+                    }
+                    if self.validity.is_none() {
+                        if !negated {
+                            for &p in &matched_present {
+                                kept.push(p - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    let rlo = off_at(p) as usize - base_byte;
+                                    let rhi = off_at(p + 1) as usize - base_byte;
+                                    col.push(&Value::text(&sub_str[rlo..rhi]));
+                                }
+                            }
+                        } else {
+                            let mut mi = 0usize;
+                            for p in p_start..p_end {
+                                if mi < matched_present.len() && matched_present[mi] == p {
+                                    mi += 1;
+                                    continue;
+                                }
+                                kept.push(p - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    let rlo = off_at(p) as usize - base_byte;
+                                    let rhi = off_at(p + 1) as usize - base_byte;
+                                    col.push(&Value::text(&sub_str[rlo..rhi]));
+                                }
+                            }
+                        }
+                    } else {
+                        let mut p = p_start;
+                        let mut mi = 0usize;
+                        for i in r.clone() {
+                            if !self.is_valid(i) {
+                                continue;
+                            }
+                            let is_hit = mi < matched_present.len() && matched_present[mi] == p;
+                            if is_hit {
+                                mi += 1;
+                            }
+                            if is_hit ^ negated {
+                                kept.push(i - r.start);
+                                if let Some(col) = out.as_deref_mut() {
+                                    let rlo = off_at(p) as usize - base_byte;
+                                    let rhi = off_at(p + 1) as usize - base_byte;
+                                    col.push(&Value::text(&sub_str[rlo..rhi]));
+                                }
+                            }
+                            p += 1;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                // General LIKE / NOT LIKE on PLAIN: evaluate directly on `&sub_str[lo..hi]` without
+                // allocating strings for non-matching rows.
+                let mut prev_off = start_byte;
+                if self.validity.is_none() {
+                    let mut p = p_start;
+                    for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                        if hi_u64 < prev_off || hi_u64 > end_byte {
+                            return Err(format!(
+                                "G9: PLAIN offsets: offsets {prev_off}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let rlo = prev_off as usize - base_byte;
+                        let rhi = hi_u64 as usize - base_byte;
+                        if !sub_str.is_char_boundary(rhi) {
+                            return Err("G12: invalid UTF-8".to_owned());
+                        }
+                        let s = &sub_str[rlo..rhi];
+                        if filter.matches_str(s) {
+                            kept.push(p - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(s));
+                            }
+                        }
+                        prev_off = hi_u64;
+                        p += 1;
+                        Ok(())
+                    })?;
+                } else {
+                    let mut slot = r.start;
+                    for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                        while !self.is_valid(slot) {
+                            slot += 1;
+                        }
+                        if hi_u64 < prev_off || hi_u64 > end_byte {
+                            return Err(format!(
+                                "G9: PLAIN offsets: offsets {prev_off}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let rlo = prev_off as usize - base_byte;
+                        let rhi = hi_u64 as usize - base_byte;
+                        if !sub_str.is_char_boundary(rhi) {
+                            return Err("G12: invalid UTF-8".to_owned());
+                        }
+                        let s = &sub_str[rlo..rhi];
+                        if filter.matches_str(s) {
+                            kept.push(slot - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(s));
+                            }
+                        }
+                        prev_off = hi_u64;
+                        slot += 1;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })(),
+            Data::Fsst {
+                table,
+                offsets,
+                bytes,
+            } => (|| {
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let mut prev_off = offsets.get(b, p_start, "FSST offsets")?;
+                let end_byte = offsets.get(b, p_end, "FSST offsets")?;
+                if prev_off > end_byte || end_byte > total {
+                    return Err(format!(
+                        "G9: FSST offsets: offsets {prev_off}..{end_byte} of {total}"
+                    ));
+                }
+                let mut scratch = Vec::new();
+                if self.validity.is_none() {
+                    let mut p = p_start;
+                    for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                        if hi_u64 < prev_off || hi_u64 > end_byte {
+                            return Err(format!(
+                                "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let dec = table.decompress_slice(
+                            &data_bytes[prev_off as usize..hi_u64 as usize],
+                            &mut scratch,
+                        )?;
+                        let s = std::str::from_utf8(dec)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                        if filter.matches_str(s) {
+                            kept.push(p - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(s));
+                            }
+                        }
+                        prev_off = hi_u64;
+                        p += 1;
+                        Ok(())
+                    })?;
+                } else {
+                    let mut slot = r.start;
+                    for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                        while !self.is_valid(slot) {
+                            slot += 1;
+                        }
+                        if hi_u64 < prev_off || hi_u64 > end_byte {
+                            return Err(format!(
+                                "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let dec = table.decompress_slice(
+                            &data_bytes[prev_off as usize..hi_u64 as usize],
+                            &mut scratch,
+                        )?;
+                        let s = std::str::from_utf8(dec)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                        if filter.matches_str(s) {
+                            kept.push(slot - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(s));
+                            }
+                        }
+                        prev_off = hi_u64;
+                        slot += 1;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })(),
+            _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
+        };
+
+        if folding && let Some(f) = fused {
+            f.folded(r.end, res.is_ok());
+        }
+        res?;
+        Ok(evaluated)
+    }
+
+    /// Evaluates a `TextFilter` directly on the candidate slot positions `sel` without building
+    /// strings for non-matching rows. Appends indices into `sel` (`0..sel.len()`) of passing
+    /// candidates to `kept`, and when `out` is `Some` appends only the matching rows' values.
+    /// Returns the number of non-NULL values evaluated.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G8, G9, G12).
+    pub fn select_text_candidates(
+        &self,
+        sel: &[u32],
+        filter: &TextFilter,
+        kept: &mut Vec<usize>,
+        mut out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        assert_eq!(self.spec.data_type, DataType::Text);
+        if sel.is_empty() {
+            return Ok(0);
+        }
+        let b = self.body();
+        let mut evaluated = 0u64;
+        match &self.data {
+            Data::DictText {
+                k,
+                fsst,
+                offsets,
+                bytes,
+                width,
+                codes,
+                ..
+            } => {
+                // Lazy per-entry cache: `None` = untested, `Some((pass, opt_arc))`.
+                let mut cache: Vec<Option<(bool, Option<Arc<str>>)>> = vec![None; *k];
+                let mut scratch = Vec::new();
+                for (x, &slot) in sel.iter().enumerate() {
+                    let i = slot as usize;
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    evaluated += 1;
+                    let p = self.data_index(i);
+                    let c = self.code(b, *codes, *width, p, *k)?;
+                    let entry = match &mut cache[c] {
+                        Some(e) => e,
+                        slot_ref @ None => {
+                            let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+                            let s = if let Some(table) = fsst {
+                                let dec = table.decompress_slice(raw, &mut scratch)?;
+                                std::str::from_utf8(dec)
+                                    .map_err(|_| "G12: invalid UTF-8".to_owned())?
+                            } else {
+                                std::str::from_utf8(raw)
+                                    .map_err(|_| "G12: invalid UTF-8".to_owned())?
+                            };
+                            let pass = filter.matches_str(s);
+                            let arc = (pass && out.is_some()).then(|| Arc::from(s));
+                            slot_ref.insert((pass, arc))
+                        }
+                    };
+                    if entry.0 {
+                        kept.push(x);
+                        if let Some(col) = out.as_deref_mut()
+                            && let Some(s) = &entry.1
+                        {
+                            col.push(&Value::Text(Arc::clone(s)));
+                        }
+                    }
+                }
+            }
+            Data::Plain { offsets, bytes } => {
+                for (x, &slot) in sel.iter().enumerate() {
+                    let i = slot as usize;
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    evaluated += 1;
+                    let p = self.data_index(i);
+                    let raw = slice_at(b, offsets, bytes, p, "PLAIN offsets")?;
+                    let s =
+                        std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    if filter.matches_str(s) {
+                        kept.push(x);
+                        if let Some(col) = out.as_deref_mut() {
+                            col.push(&Value::text(s));
+                        }
+                    }
+                }
+            }
+            Data::Fsst {
+                table,
+                offsets,
+                bytes,
+            } => {
+                let mut scratch = Vec::new();
+                for (x, &slot) in sel.iter().enumerate() {
+                    let i = slot as usize;
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    evaluated += 1;
+                    let p = self.data_index(i);
+                    let raw = slice_at(b, offsets, bytes, p, "FSST offsets")?;
+                    let dec = table.decompress_slice(raw, &mut scratch)?;
+                    let s =
+                        std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    if filter.matches_str(s) {
+                        kept.push(x);
+                        if let Some(col) = out.as_deref_mut() {
+                            col.push(&Value::text(s));
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
+        }
+        Ok(evaluated)
+    }
+
+    /// [`ValueChunk::select_text`] into a dictionary-coded column holding `dict`: passing rows
+    /// emit their dictionary codes directly without cloning or allocating `Arc<str>` values.
+    /// Falls back to [`ValueChunk::select_text`] if `out` does not hold `dict`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::select_text`].
+    ///
+    /// # Panics
+    ///
+    /// As [`ValueChunk::select_text`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_text_codes(
+        &self,
+        r: Range<usize>,
+        filter: &TextFilter,
+        dict: &ChunkDict,
+        dict_pass: Option<&[bool]>,
+        mut fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<u64, String> {
+        if !self.codes_into(dict, out) {
+            return self.select_text(r, filter, dict_pass, fused, kept, Some(out));
+        }
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        let Data::DictText {
+            k, width, codes, ..
+        } = &self.data
+        else {
+            unreachable!("a dictionary of a DICT Text chunk");
+        };
+        let folding = fused.as_deref_mut().is_some_and(|f| f.begin(&r));
+        if r.is_empty() {
+            if folding && let Some(f) = fused {
+                f.folded(r.end, true);
+            }
+            return Ok(0);
+        }
+        let b = self.body();
+        let (p_start, p_end) = match self.validity {
+            None => (r.start, r.end),
+            Some(_) => (self.data_index(r.start), self.data_index(r.end)),
+        };
+        let nulls_in_r = u32::try_from(r.len() - (p_end - p_start)).expect("fits u32");
+        if folding && let Some(f) = fused.as_deref_mut() {
+            f.nulls += nulls_in_r;
+        }
+        let evaluated = (p_end - p_start) as u64;
+        if p_start == p_end {
+            if folding && let Some(f) = fused {
+                f.folded(r.end, true);
+            }
+            return Ok(0);
+        }
+        let owned_pass: Vec<bool>;
+        let entry_pass: &[bool] = match dict_pass {
+            Some(p) => p,
+            None => {
+                owned_pass = dict
+                    .entries()
+                    .iter()
+                    .map(|s| filter.matches_str(s))
+                    .collect();
+                &owned_pass
+            }
+        };
+        let any_pass = entry_pass.iter().any(|&p| p);
+        if !any_pass && self.checked == Checked::Full && !folding {
+            return Ok(evaluated);
+        }
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Dict(d) = data else {
+            unreachable!("checked by `codes_into`");
+        };
+        let mut f = if folding { fused.as_deref_mut() } else { None };
+        let res: Result<(), String> = (|| {
+            if self.validity.is_none() {
+                let w = usize::from(*width);
+                let packed = &b[*codes..*codes + packed_len(self.q, *width)];
+                let mut j = p_start;
+                let mut handle_code = |slot: usize,
+                                       c: usize,
+                                       f: &mut Option<&mut FusedCheck>|
+                 -> Result<(), String> {
+                    if c >= *k {
+                        return Err(format!("G8: code {c} >= {}", *k));
+                    }
+                    if let Some(f) = f.as_deref_mut() {
+                        f.fold_code(c);
+                    }
+                    if entry_pass[c] {
+                        kept.push(slot - r.start);
+                        d.codes
+                            .push(u32::try_from(c).expect("dictionary codes fit in u32"));
+                        validity.push(true);
+                    }
+                    Ok(())
+                };
+                if (1..=32).contains(&w) && packed.len() >= 8 {
+                    let wide = (packed.len() - 8) * 8 / w + 1;
+                    let first_aligned = ((j + 7) & !7).min(p_end);
+                    while j < first_aligned {
+                        let c = unpack_one(packed, *width, j) as usize;
+                        handle_code(j, c, &mut f)?;
+                        j += 1;
+                    }
+                    let mut block = [0u64; FOR_BLOCK];
+                    while j + FOR_BLOCK <= p_end && j + FOR_BLOCK <= wide {
+                        unpack_block(&packed[j * w / 8..], w, &mut block);
+                        for (o, &raw) in block.iter().enumerate() {
+                            handle_code(j + o, raw as usize, &mut f)?;
+                        }
+                        j += FOR_BLOCK;
+                    }
+                }
+                while j < p_end {
+                    let c = self.code(b, *codes, *width, j, *k)?;
+                    handle_code(j, c, &mut f)?;
+                    j += 1;
+                }
+            } else {
+                let mut p = p_start;
+                for i in r.clone() {
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    let c = self.code(b, *codes, *width, p, *k)?;
+                    p += 1;
+                    if let Some(f) = f.as_deref_mut() {
+                        f.fold_code(c);
+                    }
+                    if entry_pass[c] {
+                        kept.push(i - r.start);
+                        d.codes
+                            .push(u32::try_from(c).expect("dictionary codes fit in u32"));
+                        validity.push(true);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        out.debug_assert_parts();
+        if folding && let Some(f) = fused {
+            f.folded(r.end, res.is_ok());
+        }
+        res?;
+        Ok(evaluated)
+    }
+
+    /// [`ValueChunk::select_text_candidates`] into a dictionary-coded column holding `dict`:
+    /// passing candidates emit their dictionary codes directly without cloning `Arc<str>` values.
+    /// Falls back to [`ValueChunk::select_text_candidates`] if `out` does not hold `dict`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::select_text_candidates`].
+    pub fn select_text_candidates_codes(
+        &self,
+        sel: &[u32],
+        filter: &TextFilter,
+        dict: &ChunkDict,
+        dict_pass: Option<&[bool]>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<u64, String> {
+        if !self.codes_into(dict, out) {
+            return self.select_text_candidates(sel, filter, kept, Some(out));
+        }
+        if sel.is_empty() {
+            return Ok(0);
+        }
+        let Data::DictText {
+            k, width, codes, ..
+        } = &self.data
+        else {
+            unreachable!("a dictionary of a DICT Text chunk");
+        };
+        let owned_pass: Vec<bool>;
+        let entry_pass: &[bool] = match dict_pass {
+            Some(p) => p,
+            None => {
+                owned_pass = dict
+                    .entries()
+                    .iter()
+                    .map(|s| filter.matches_str(s))
+                    .collect();
+                &owned_pass
+            }
+        };
+        let b = self.body();
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Dict(d) = data else {
+            unreachable!("checked by `codes_into`");
+        };
+        let mut evaluated = 0u64;
+        let mut result = Ok(());
+        for (x, &slot) in sel.iter().enumerate() {
+            let i = slot as usize;
+            if !self.is_valid(i) {
+                continue;
+            }
+            evaluated += 1;
+            let p = self.data_index(i);
+            match self.code(b, *codes, *width, p, *k) {
+                Ok(c) => {
+                    if entry_pass[c] {
+                        kept.push(x);
+                        d.codes
+                            .push(u32::try_from(c).expect("dictionary codes fit in u32"));
+                        validity.push(true);
+                    }
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        out.debug_assert_parts();
+        result?;
+        Ok(evaluated)
+    }
+}

@@ -326,9 +326,9 @@ class RecordsTest(unittest.TestCase):
     def test_close_reminders_report_missing_adr_and_triage_threshold(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
         rec = records.load(records.ISSUE, self.issues)[0]
-        notes = records.close_reminders(rec, 2, ["crates/rizzdb-index/src/fts.rs"])
+        notes = records.close_reminders(rec, 2, ["crates/rizzdb-index/src/fts/disk.rs"])
         self.assertEqual(len(notes), 2)
-        self.assertIn("fts.rs", notes[0])
+        self.assertIn("fts/disk.rs", notes[0])
         self.assertIn("2 open", notes[1])
         self.write(self.issues, "0002-b.md", issue(2, "done", priority="", extra="adrs: [ADR-0001]\n"))
         rec2 = next(r for r in records.load(records.ISSUE, self.issues) if r.id == "ISS-0002")

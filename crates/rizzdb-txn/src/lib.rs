@@ -14,6 +14,7 @@ pub mod authority;
 mod backup;
 mod batch_stream;
 mod build;
+mod bulk_load;
 mod catalog;
 mod checked_vfs;
 mod checkpoint_capture;

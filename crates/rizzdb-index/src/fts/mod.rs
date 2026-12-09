@@ -1,0 +1,1197 @@
+//! Native inverted roaring-bitmap Full-Text Search index.
+//!
+//! Designed for embedded HTAP and faceted catalog search under tight memory budgets
+//! (e.g. 1,000,000 products with unique SKU tokens inside 512 MiB RAM):
+//!
+//! - **Normalization:** ASCII lowercasing, Latin diacritics folding (`á→a`, `č→c`, `ř→r`,
+//!   `ü→u`, `é→e`, …), light English plural stemming, and hyphen/slash compound folding so
+//!   `"wifi"` matches `"Wi-Fi 7"` and `"usbc"` matches `"USB-C"`.
+//! - **Lazy disk-backed blocked dictionary (`RZFTS003`, format v3):** Persisted `.fts` segments
+//!   store a compact front-coded sorted term dictionary in 128-term CRC32C-checked blocks with
+//!   a tiny sparse index loaded at open (`O(vocab / 128)` RAM). Singleton postings (`df == 1`,
+//!   such as unique SKUs) are stored inline as a 4-byte `doc_id` inside the dictionary entry
+//!   (zero extra disk I/O), while multi-doc roaring bitmaps are loaded on demand into a bounded
+//!   cache. Live commits write into a small in-memory delta + tombstone bitmap merged lazily on
+//!   query and streamed out in a single sequential pass on checkpoint.
+//! - **Matching:** Multi-token AND, exact + prefix expansion, and Damerau-Levenshtein
+//!   edit-distance-1 typo fallback when a token (len ≥ 4) has no exact or prefix match.
+//! - **Ranking:** BM25 (`k1 = 1.2`, `b = 0.75`) with 2× title-field boost and exact-match
+//!   boost, bounded over top candidates so broad queries stay sub-5 ms even at 1M documents.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
+
+use rizzdb_base::sync::{Arc, Mutex};
+use rizzdb_core::{Error, Result};
+use rizzdb_log::VfsReadFile;
+use roaring::RoaringBitmap;
+
+/// Maximum prefix terms expanded per query token (prevents 1-char prefixes from unioning the
+/// entire vocabulary).
+const MAX_PREFIX_EXPANSIONS: usize = 64;
+
+/// Magic header & footer tag for lazy disk-backed blocked `.fts` files.
+const MAGIC_V3: &[u8; 8] = b"RZFTS003";
+
+/// The `.fts` file format version: 3 uses a lazy disk-backed front-coded term dictionary with
+/// inline singleton postings and CRC32C-checked on-demand blocks; older versions (1, 2) are
+/// automatically rebuilt on open.
+const FORMAT_VERSION: u32 = 3;
+
+/// Number of sorted terms packed into each front-coded dictionary block.
+const DICT_BLOCK_TERMS: usize = 128;
+
+/// Fixed footer length in bytes at the end of a v3 `.fts` file.
+const FOOTER_LEN: usize = 76;
+
+/// Header length in bytes at offset 0 of a v3 `.fts` file (`MAGIC_V3` + `FORMAT_VERSION`).
+const HEADER_LEN: usize = 12;
+
+/// Maximum decoded dictionary blocks retained in the per-segment bounded cache.
+const MAX_CACHED_DICT_BLOCKS: usize = 64;
+
+/// Maximum deserialized roaring bitmaps retained in the per-segment bounded posting cache.
+const MAX_CACHED_POSTINGS: usize = 256;
+
+/// Maximum aggregate serialized bytes retained in the per-segment bounded posting cache.
+const MAX_CACHED_POSTING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum typo-matched vocabulary terms unioned per query token.
+const MAX_TYPO_EXPANSIONS: usize = 16;
+
+/// Vocabulary threshold above which typo fallback probes exact distance-1 candidates instead
+/// of scanning every dictionary block.
+const TYPO_SCAN_VOCAB_LIMIT: usize = 4_096;
+
+/// Maximum candidate documents scored with BM25 per query (keeps broad queries like `"pro"` on
+/// 1M docs fast while still returning exact `total_hits` and `matched_bitmap`).
+const MAX_BM25_CANDIDATES: usize = 40_000;
+
+mod bulk;
+mod disk;
+mod tokenize;
+
+pub use bulk::{FtsBulkBuilder, SortedFtsShard};
+pub use tokenize::{stem, tokenize, within_edit_distance_one};
+
+use disk::{
+    BaseTermCursor, BoundedCache, DictEntry, DiskFtsSegment, SliceReadFile, SparseBlockRef,
+    StreamWriter, flush_dict_block, write_posting_bm, write_posting_set,
+    write_v3_header_and_doc_lengths, write_v3_sparse_and_footer,
+};
+
+/// Result of [`FtsIndex::search`].
+#[derive(Clone, Debug)]
+pub struct FtsSearchResult {
+    /// Exact total number of matching documents (after intersecting with `filter`, if any).
+    pub total_hits: u64,
+    /// Exact roaring bitmap of all matching document IDs (for zero-scan facet intersection).
+    pub matched: RoaringBitmap,
+    /// Up to `limit` top-ranked `(doc_id, bm25_score)` pairs in descending score order.
+    pub top_docs: Vec<(u32, f32)>,
+    /// Whether any query token used typo-tolerance fallback.
+    pub used_typo_fallback: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ScoredDoc {
+    score: f32,
+    doc_id: u32,
+}
+
+impl PartialEq for ScoredDoc {
+    fn eq(&self, other: &Self) -> bool {
+        self.doc_id == other.doc_id && self.score.to_bits() == other.score.to_bits()
+    }
+}
+
+impl Eq for ScoredDoc {}
+
+// Min-heap ordering: smallest score (and largest doc_id on tie) at the top so we can pop it
+// when the heap exceeds `limit`.
+impl Ord for ScoredDoc {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.doc_id.cmp(&other.doc_id))
+    }
+}
+
+impl PartialOrd for ScoredDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compact in-memory posting set that avoids heap-allocating a `RoaringBitmap` for singleton
+/// terms (such as unique SKU codes).
+#[derive(Clone, Debug)]
+pub(super) enum PostingSet {
+    One(u32),
+    Many(RoaringBitmap),
+}
+
+impl PostingSet {
+    pub(super) fn insert(&mut self, doc_id: u32) {
+        match self {
+            Self::One(existing) => {
+                if *existing != doc_id {
+                    let mut bm = RoaringBitmap::new();
+                    bm.insert(*existing);
+                    bm.insert(doc_id);
+                    *self = Self::Many(bm);
+                }
+            }
+            Self::Many(bm) => {
+                bm.insert(doc_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_sorted(&mut self, doc_id: u32) {
+        match self {
+            Self::One(existing) => {
+                if *existing != doc_id {
+                    let mut bm = RoaringBitmap::new();
+                    if *existing < doc_id {
+                        bm.push(*existing);
+                        bm.push(doc_id);
+                    } else {
+                        bm.push(doc_id);
+                        bm.push(*existing);
+                    }
+                    *self = Self::Many(bm);
+                }
+            }
+            Self::Many(bm) => {
+                if !bm.push(doc_id) {
+                    bm.insert(doc_id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, doc_id: u32) -> bool {
+        match self {
+            Self::One(existing) => *existing != doc_id,
+            Self::Many(bm) => {
+                bm.remove(doc_id);
+                if bm.len() == 1
+                    && let Some(only) = bm.iter().next()
+                {
+                    *self = Self::One(only);
+                    return true;
+                }
+                !bm.is_empty()
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(bm) => bm.len(),
+        }
+    }
+
+    fn to_bitmap(&self) -> RoaringBitmap {
+        match self {
+            Self::One(id) => {
+                let mut bm = RoaringBitmap::new();
+                bm.insert(*id);
+                bm
+            }
+            Self::Many(bm) => bm.clone(),
+        }
+    }
+
+    fn union_into(&self, dst: &mut RoaringBitmap) {
+        match self {
+            Self::One(id) => {
+                dst.insert(*id);
+            }
+            Self::Many(bm) => {
+                *dst |= bm;
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(bm) => bm.serialized_size(),
+        }
+    }
+}
+
+/// Compact hybrid inverted roaring-bitmap Full-Text Search index: an optional lazy disk-backed
+/// base segment (`RZFTS003`) overlaid with a small in-memory delta and tombstone bitmap for
+/// recent commits.
+#[derive(Clone, Debug, Default)]
+pub struct FtsIndex {
+    /// Immutable lazy disk-backed segment (populated on `open_reader` / after `persist_one`).
+    base: Option<Arc<DiskFtsSegment>>,
+    /// In-memory delta: term -> posting set of documents added/updated since `base`.
+    postings: BTreeMap<Box<str>, PostingSet>,
+    /// In-memory delta: term -> title-field posting set since `base`.
+    title_postings: BTreeMap<Box<str>, PostingSet>,
+    /// Document IDs deleted or replaced since `base` (subtracted from `base` postings on read).
+    tombstones: RoaringBitmap,
+    /// Dense document token lengths indexed by `doc_id` (`0` = absent/removed).
+    doc_lengths: Vec<u16>,
+    /// Number of live indexed documents.
+    doc_count: u64,
+    /// Sum of token lengths across all live documents (for BM25 `avgdl`).
+    total_doc_len: u64,
+}
+
+impl FtsIndex {
+    /// Creates an empty full-text index.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of live indexed documents.
+    pub fn doc_count(&self) -> u64 {
+        self.doc_count
+    }
+
+    /// Approximate number of distinct normalized terms in the vocabulary.
+    pub fn vocab_size(&self) -> usize {
+        match &self.base {
+            None => self.postings.len(),
+            Some(seg) => {
+                if self.postings.is_empty() {
+                    seg.vocab_size
+                } else {
+                    seg.vocab_size.max(self.postings.len())
+                }
+            }
+        }
+    }
+
+    /// Inserts or replaces document `doc_id` with `title` (2× BM25 boost) and `body` text.
+    pub fn insert_doc(&mut self, doc_id: u32, title: &str, body: &str) {
+        let idx = doc_id as usize;
+        if idx < self.doc_lengths.len() && self.doc_lengths[idx] > 0 {
+            self.remove_doc(doc_id);
+        }
+        let title_tokens = tokenize(title, true);
+        let body_tokens = tokenize(body, true);
+        let mut seen_all: HashSet<&str> =
+            HashSet::with_capacity(title_tokens.len() + body_tokens.len());
+        let mut seen_title: HashSet<&str> = HashSet::with_capacity(title_tokens.len());
+
+        for tok in &title_tokens {
+            if seen_title.insert(tok.as_str()) {
+                if let Some(ps) = self.title_postings.get_mut(tok.as_str()) {
+                    ps.insert(doc_id);
+                } else {
+                    self.title_postings
+                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
+                }
+            }
+            if seen_all.insert(tok.as_str()) {
+                if let Some(ps) = self.postings.get_mut(tok.as_str()) {
+                    ps.insert(doc_id);
+                } else {
+                    self.postings
+                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
+                }
+            }
+        }
+        for tok in &body_tokens {
+            if seen_all.insert(tok.as_str()) {
+                if let Some(ps) = self.postings.get_mut(tok.as_str()) {
+                    ps.insert(doc_id);
+                } else {
+                    self.postings
+                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
+                }
+            }
+        }
+
+        let dl = (seen_all.len().max(1)).min(u16::MAX as usize) as u16;
+        if idx >= self.doc_lengths.len() {
+            self.doc_lengths.resize(idx + 1, 0);
+        }
+        self.doc_lengths[idx] = dl;
+        self.doc_count += 1;
+        self.total_doc_len += u64::from(dl);
+    }
+
+    /// Removes `doc_id` from the index (if present).
+    pub fn remove_doc(&mut self, doc_id: u32) {
+        let idx = doc_id as usize;
+        if idx >= self.doc_lengths.len() || self.doc_lengths[idx] == 0 {
+            return;
+        }
+        let dl = self.doc_lengths[idx];
+        self.doc_lengths[idx] = 0;
+        self.doc_count = self.doc_count.saturating_sub(1);
+        self.total_doc_len = self.total_doc_len.saturating_sub(u64::from(dl));
+        if self.base.is_some() {
+            self.tombstones.insert(doc_id);
+        }
+        if !self.postings.is_empty() {
+            self.postings.retain(|_, ps| ps.remove(doc_id));
+        }
+        if !self.title_postings.is_empty() {
+            self.title_postings.retain(|_, ps| ps.remove(doc_id));
+        }
+    }
+
+    /// Shrinks internal vector allocations after bulk loading.
+    pub fn shrink_to_fit(&mut self) {
+        self.doc_lengths.shrink_to_fit();
+    }
+
+    /// Approximate heap memory footprint in bytes (including sparse index and bounded caches).
+    pub fn memory_bytes(&self) -> usize {
+        let map_bytes = |m: &BTreeMap<Box<str>, PostingSet>| -> usize {
+            m.iter()
+                .map(|(k, ps)| k.len() + 32 + ps.approx_bytes())
+                .sum()
+        };
+        let base_bytes = self.base.as_ref().map_or(0, |s| s.memory_bytes());
+        base_bytes
+            + map_bytes(&self.postings)
+            + map_bytes(&self.title_postings)
+            + self.tombstones.serialized_size()
+            + self.doc_lengths.capacity() * std::mem::size_of::<u16>()
+    }
+
+    /// Streams this [`FtsIndex`] (merging any lazy disk base + live delta + tombstones in O(1)
+    /// memory) and its `persisted_ts` into an append-only byte sink in format v3 (`RZFTS003`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates sink I/O errors or disk-segment read errors.
+    pub fn write_with_ts<F>(&self, persisted_ts: u64, mut sink: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let mut w = StreamWriter::new(&mut sink);
+        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &self.doc_lengths)?;
+
+        // 3. Streaming 2-way merge of base disk segment (minus tombstones) and live delta.
+        let mut base_cur = self.base.as_deref().map(BaseTermCursor::new);
+        let mut base_next = match base_cur.as_mut() {
+            Some(c) => c.next_entry()?,
+            None => None,
+        };
+        let mut delta_iter = self.postings.iter().peekable();
+
+        let mut vocab_size: u32 = 0;
+        let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
+        let mut pending_block: Vec<DictEntry> = Vec::with_capacity(DICT_BLOCK_TERMS);
+
+        loop {
+            enum Pick {
+                Base,
+                Delta,
+                Both,
+                Done,
+            }
+            let pick = match (&base_next, delta_iter.peek()) {
+                (Some(b), Some((d, _))) => match b.term.as_ref().cmp(d.as_ref()) {
+                    Ordering::Less => Pick::Base,
+                    Ordering::Greater => Pick::Delta,
+                    Ordering::Equal => Pick::Both,
+                },
+                (Some(_), None) => Pick::Base,
+                (None, Some(_)) => Pick::Delta,
+                (None, None) => Pick::Done,
+            };
+
+            let maybe_entry: Option<DictEntry> = match pick {
+                Pick::Done => break,
+                Pick::Delta => {
+                    let (term, ps) = delta_iter.next().expect("peeked");
+                    if let Some(all_ref) = write_posting_set(&mut w, ps)? {
+                        let title_ref = match self.title_postings.get(term.as_ref()) {
+                            Some(tps) => write_posting_set(&mut w, tps)?,
+                            None => None,
+                        };
+                        Some(DictEntry {
+                            term: term.clone(),
+                            all: all_ref,
+                            title: title_ref,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Pick::Base => {
+                    let b = base_next.take().expect("base_next");
+                    base_next = match base_cur.as_mut() {
+                        Some(c) => c.next_entry()?,
+                        None => None,
+                    };
+                    let seg = self.base.as_deref().expect("base seg");
+                    let mut all_bm = seg.read_posting(b.all)?.as_ref().clone();
+                    if !self.tombstones.is_empty() {
+                        all_bm -= &self.tombstones;
+                    }
+                    if let Some(all_ref) = write_posting_bm(&mut w, &all_bm)? {
+                        let title_ref = if let Some(tp) = b.title {
+                            let mut t_bm = seg.read_posting(tp)?.as_ref().clone();
+                            if !self.tombstones.is_empty() {
+                                t_bm -= &self.tombstones;
+                            }
+                            write_posting_bm(&mut w, &t_bm)?
+                        } else {
+                            None
+                        };
+                        Some(DictEntry {
+                            term: b.term,
+                            all: all_ref,
+                            title: title_ref,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Pick::Both => {
+                    let b = base_next.take().expect("base_next");
+                    base_next = match base_cur.as_mut() {
+                        Some(c) => c.next_entry()?,
+                        None => None,
+                    };
+                    let (term, ps) = delta_iter.next().expect("peeked");
+                    let seg = self.base.as_deref().expect("base seg");
+                    let mut all_bm = seg.read_posting(b.all)?.as_ref().clone();
+                    if !self.tombstones.is_empty() {
+                        all_bm -= &self.tombstones;
+                    }
+                    ps.union_into(&mut all_bm);
+                    if let Some(all_ref) = write_posting_bm(&mut w, &all_bm)? {
+                        let mut t_bm = if let Some(tp) = b.title {
+                            let mut bm = seg.read_posting(tp)?.as_ref().clone();
+                            if !self.tombstones.is_empty() {
+                                bm -= &self.tombstones;
+                            }
+                            bm
+                        } else {
+                            RoaringBitmap::new()
+                        };
+                        if let Some(tps) = self.title_postings.get(term.as_ref()) {
+                            tps.union_into(&mut t_bm);
+                        }
+                        let title_ref = write_posting_bm(&mut w, &t_bm)?;
+                        Some(DictEntry {
+                            term: term.clone(),
+                            all: all_ref,
+                            title: title_ref,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(entry) = maybe_entry {
+                vocab_size += 1;
+                pending_block.push(entry);
+                if pending_block.len() >= DICT_BLOCK_TERMS {
+                    flush_dict_block(&mut w, &mut pending_block, &mut sparse_index)?;
+                }
+            }
+        }
+        flush_dict_block(&mut w, &mut pending_block, &mut sparse_index)?;
+
+        write_v3_sparse_and_footer(
+            &mut w,
+            persisted_ts,
+            self.doc_count,
+            self.total_doc_len,
+            self.doc_lengths.len() as u32,
+            doc_lengths_offset,
+            vocab_size,
+            &sparse_index,
+        )
+    }
+
+    /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
+    /// CRC32C-checked v3 (`RZFTS003`) binary buffer.
+    pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.memory_bytes().min(16 * 1024 * 1024));
+        let _ = self.write_with_ts(persisted_ts, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        });
+        out
+    }
+
+    /// Lazily opens a persisted v3 (`RZFTS003`) `.fts` file from a random-access
+    /// [`VfsReadFile`]: reads only the 12-byte header, 76-byte footer, `doc_lengths`, and the
+    /// tiny sparse block index (`O(vocab / 128)`), leaving dictionary blocks and posting bitmaps
+    /// on disk until queried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageCorrupted`] on bad magic, unsupported version, checksum mismatch,
+    /// or truncated metadata, or propagates VFS read errors.
+    pub fn open_reader(file: &str, reader: Box<dyn VfsReadFile>) -> Result<(u64, Self)> {
+        let corrupt = |offset: u64, reason: &str| Error::StorageCorrupted {
+            file: file.to_owned(),
+            offset,
+            reason: reason.to_owned(),
+        };
+
+        let file_len = reader.len()?;
+        if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
+            return Err(corrupt(0, "truncated fts file"));
+        }
+
+        // 1. Verify leading magic & format version.
+        let hdr = reader.read_at(0, HEADER_LEN)?;
+        if hdr.len() != HEADER_LEN || &hdr[0..8] != MAGIC_V3 {
+            return Err(corrupt(0, "invalid fts magic"));
+        }
+        let hdr_ver = u32::from_le_bytes(hdr[8..12].try_into().expect("u32"));
+        if hdr_ver != FORMAT_VERSION {
+            return Err(corrupt(8, "unsupported fts format version"));
+        }
+
+        // 2. Verify trailing 76-byte footer & CRC32C.
+        let footer_off = file_len - FOOTER_LEN as u64;
+        let footer = reader.read_at(footer_off, FOOTER_LEN)?;
+        if footer.len() != FOOTER_LEN {
+            return Err(corrupt(footer_off, "truncated fts footer"));
+        }
+        let expected_fcrc = u32::from_le_bytes(footer[72..76].try_into().expect("crc"));
+        if rizzdb_log::crc32c(&footer[..72]) != expected_fcrc {
+            return Err(corrupt(footer_off + 72, "fts footer crc32c mismatch"));
+        }
+        if &footer[56..64] != MAGIC_V3 {
+            return Err(corrupt(footer_off + 56, "invalid fts footer magic"));
+        }
+        let f_ver = u32::from_le_bytes(footer[64..68].try_into().expect("ver"));
+        if f_ver != FORMAT_VERSION {
+            return Err(corrupt(footer_off + 64, "unsupported fts footer version"));
+        }
+
+        let persisted_ts = u64::from_le_bytes(footer[0..8].try_into().expect("u64"));
+        let doc_count = u64::from_le_bytes(footer[8..16].try_into().expect("u64"));
+        let total_doc_len = u64::from_le_bytes(footer[16..24].try_into().expect("u64"));
+        let dl_len = u32::from_le_bytes(footer[24..28].try_into().expect("u32")) as usize;
+        let dl_offset = u64::from_le_bytes(footer[28..36].try_into().expect("u64"));
+        let vocab_size = u32::from_le_bytes(footer[36..40].try_into().expect("u32")) as usize;
+        let dict_block_count = u32::from_le_bytes(footer[40..44].try_into().expect("u32")) as usize;
+        let dict_index_offset = u64::from_le_bytes(footer[44..52].try_into().expect("u64"));
+        let dict_index_len = u32::from_le_bytes(footer[52..56].try_into().expect("u32")) as usize;
+
+        // 3. Read & verify dense doc_lengths section.
+        let dl_bytes = dl_len
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| corrupt(dl_offset, "doc_lengths overflow"))?;
+        if dl_offset + dl_bytes as u64 > footer_off {
+            return Err(corrupt(dl_offset, "doc_lengths out of bounds"));
+        }
+        let dl_raw = reader.read_at(dl_offset, dl_bytes)?;
+        if dl_raw.len() != dl_bytes {
+            return Err(corrupt(dl_offset, "truncated doc_lengths"));
+        }
+        let dl_body = dl_bytes - 4;
+        let dl_crc = u32::from_le_bytes(dl_raw[dl_body..].try_into().expect("crc"));
+        if rizzdb_log::crc32c(&dl_raw[..dl_body]) != dl_crc {
+            return Err(corrupt(
+                dl_offset + dl_body as u64,
+                "fts doc_lengths crc mismatch",
+            ));
+        }
+        let mut doc_lengths = Vec::with_capacity(dl_len);
+        for &chunk in dl_raw[..dl_body].as_chunks::<2>().0 {
+            doc_lengths.push(u16::from_le_bytes(chunk));
+        }
+
+        // 4. Read & verify sparse dictionary block index.
+        if dict_index_len < 4 || dict_index_offset + dict_index_len as u64 != footer_off {
+            return Err(corrupt(dict_index_offset, "dict_index out of bounds"));
+        }
+        let idx_raw = reader.read_at(dict_index_offset, dict_index_len)?;
+        if idx_raw.len() != dict_index_len {
+            return Err(corrupt(dict_index_offset, "truncated dict_index"));
+        }
+        let idx_body = dict_index_len - 4;
+        let idx_crc = u32::from_le_bytes(idx_raw[idx_body..].try_into().expect("crc"));
+        if rizzdb_log::crc32c(&idx_raw[..idx_body]) != idx_crc {
+            return Err(corrupt(
+                dict_index_offset + idx_body as u64,
+                "fts dict_index crc mismatch",
+            ));
+        }
+
+        let mut blocks = Vec::with_capacity(dict_block_count);
+        let mut pos = 0usize;
+        for _ in 0..dict_block_count {
+            if pos + 2 > idx_body {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "truncated sparse term len",
+                ));
+            }
+            let tlen = u16::from_le_bytes(idx_raw[pos..pos + 2].try_into().expect("u16")) as usize;
+            pos += 2;
+            if pos + tlen + 12 > idx_body {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "truncated sparse index entry",
+                ));
+            }
+            let term = std::str::from_utf8(&idx_raw[pos..pos + tlen]).map_err(|_| {
+                corrupt(dict_index_offset + pos as u64, "invalid utf8 in dict_index")
+            })?;
+            pos += tlen;
+            let block_off = u64::from_le_bytes(idx_raw[pos..pos + 8].try_into().expect("u64"));
+            pos += 8;
+            let block_len = u32::from_le_bytes(idx_raw[pos..pos + 4].try_into().expect("u32"));
+            pos += 4;
+            if block_off + u64::from(block_len) > dict_index_offset {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "dict block offset out of bounds",
+                ));
+            }
+            blocks.push(SparseBlockRef {
+                first_term: term.into(),
+                block_off,
+                block_len,
+            });
+        }
+        if pos != idx_body {
+            return Err(corrupt(
+                dict_index_offset + pos as u64,
+                "trailing bytes in dict_index",
+            ));
+        }
+
+        let seg = Arc::new(DiskFtsSegment {
+            file_name: file.to_owned(),
+            reader,
+            file_len,
+            vocab_size,
+            blocks,
+            block_cache: Mutex::new(BoundedCache::new(
+                MAX_CACHED_DICT_BLOCKS,
+                MAX_CACHED_DICT_BLOCKS * 16 * 1024,
+            )),
+            posting_cache: Mutex::new(BoundedCache::new(
+                MAX_CACHED_POSTINGS,
+                MAX_CACHED_POSTING_BYTES,
+            )),
+        });
+
+        Ok((
+            persisted_ts,
+            Self {
+                base: Some(seg),
+                postings: BTreeMap::new(),
+                title_postings: BTreeMap::new(),
+                tombstones: RoaringBitmap::new(),
+                doc_lengths,
+                doc_count,
+                total_doc_len,
+            },
+        ))
+    }
+
+    /// Decodes a CRC32C-checked v3 (`RZFTS003`) buffer written by [`FtsIndex::encode_with_ts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageCorrupted`] on bad magic, unsupported version, checksum mismatch,
+    /// or truncated payload.
+    pub fn decode_with_ts(file: &str, bytes: &[u8]) -> Result<(u64, Self)> {
+        let reader: Box<dyn VfsReadFile> = Box::new(SliceReadFile(bytes.into()));
+        Self::open_reader(file, reader)
+    }
+
+    /// Resolves the live `(all_bitmap, optional_title_bitmap)` for one exact normalized `term`,
+    /// merging the lazy disk segment (minus tombstones) with the in-memory delta.
+    fn resolve_exact_term(
+        &self,
+        term: &str,
+    ) -> Option<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> {
+        let base_entry = self
+            .base
+            .as_deref()
+            .and_then(|seg| seg.lookup_entry(term).ok().flatten());
+        let delta_all = self.postings.get(term);
+        let delta_title = self.title_postings.get(term);
+
+        match (base_entry, delta_all) {
+            (None, None) => None,
+            (None, Some(ps)) => {
+                let all = Arc::new(ps.to_bitmap());
+                let title = delta_title.map(|tps| Arc::new(tps.to_bitmap()));
+                Some((all, title))
+            }
+            (Some(be), None) => {
+                let seg = self.base.as_deref()?;
+                let all_arc = seg.read_posting(be.all).ok()?;
+                let all = if self.tombstones.is_empty() {
+                    all_arc
+                } else {
+                    let mut bm = all_arc.as_ref().clone();
+                    bm -= &self.tombstones;
+                    if bm.is_empty() {
+                        return None;
+                    }
+                    Arc::new(bm)
+                };
+                let title = be.title.and_then(|tp| {
+                    let t_arc = seg.read_posting(tp).ok()?;
+                    if self.tombstones.is_empty() {
+                        Some(t_arc)
+                    } else {
+                        let mut bm = t_arc.as_ref().clone();
+                        bm -= &self.tombstones;
+                        (!bm.is_empty()).then(|| Arc::new(bm))
+                    }
+                });
+                Some((all, title))
+            }
+            (Some(be), Some(ps)) => {
+                let seg = self.base.as_deref()?;
+                let mut bm = seg.read_posting(be.all).ok()?.as_ref().clone();
+                if !self.tombstones.is_empty() {
+                    bm -= &self.tombstones;
+                }
+                ps.union_into(&mut bm);
+                if bm.is_empty() {
+                    return None;
+                }
+                let mut t_bm = be
+                    .title
+                    .and_then(|tp| seg.read_posting(tp).ok())
+                    .map(|arc| {
+                        let mut b = arc.as_ref().clone();
+                        if !self.tombstones.is_empty() {
+                            b -= &self.tombstones;
+                        }
+                        b
+                    })
+                    .unwrap_or_default();
+                if let Some(tps) = delta_title {
+                    tps.union_into(&mut t_bm);
+                }
+                let title = (!t_bm.is_empty()).then(|| Arc::new(t_bm));
+                Some((Arc::new(bm), title))
+            }
+        }
+    }
+
+    /// Collects up to `max` distinct normalized terms starting with `prefix` (optionally skipping
+    /// `prefix` itself) across both the lazy disk base and the live delta.
+    fn collect_prefix_terms(
+        &self,
+        prefix: &str,
+        max: usize,
+        skip_exact: bool,
+    ) -> Vec<(String, u64)> {
+        let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+
+        if let Some(seg) = self.base.as_deref()
+            && !seg.blocks.is_empty()
+        {
+            let mut bi = seg.first_block_for_prefix(prefix);
+            'blocks: while bi < seg.blocks.len() {
+                if bi > 0
+                    && !seg.blocks[bi].first_term.starts_with(prefix)
+                    && seg.blocks[bi].first_term.as_ref() > prefix
+                {
+                    break;
+                }
+                let Ok(block) = seg.read_dict_block(bi) else {
+                    break;
+                };
+                for e in block.iter() {
+                    let t = e.term.as_ref();
+                    if t < prefix {
+                        continue;
+                    }
+                    if !t.starts_with(prefix) {
+                        break 'blocks;
+                    }
+                    if skip_exact && t == prefix {
+                        continue;
+                    }
+                    seen.insert(t.to_owned(), e.all.df());
+                    if seen.len() >= max {
+                        break 'blocks;
+                    }
+                }
+                bi += 1;
+            }
+        }
+
+        for (term, ps) in self.postings.range::<str, _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !term.starts_with(prefix) {
+                break;
+            }
+            if skip_exact && term.as_ref() == prefix {
+                continue;
+            }
+            seen.entry(term.to_string())
+                .and_modify(|df| *df += ps.len())
+                .or_insert_with(|| ps.len());
+            if seen.len() >= max * 2 {
+                break;
+            }
+        }
+
+        seen.into_iter().take(max).collect()
+    }
+
+    /// Returns up to `limit` vocabulary terms starting with the normalized `prefix`, ordered by
+    /// descending document frequency.
+    pub fn suggest_terms(&self, prefix: &str, limit: usize) -> Vec<(String, u64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let tokens = tokenize(prefix, false);
+        let Some(last) = tokens.last() else {
+            return Vec::new();
+        };
+        let mut hits = self.collect_prefix_terms(last.as_str(), MAX_PREFIX_EXPANSIONS * 2, false);
+        hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Finds up to [`MAX_TYPO_EXPANSIONS`] terms within Damerau-Levenshtein distance 1 of `tok`
+    /// without scanning huge multi-million-term dictionaries.
+    fn collect_typo_matches(
+        &self,
+        tok: &str,
+    ) -> Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> {
+        let mut matches: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+
+        // Small dictionary path: direct scan of delta + blocks.
+        let use_candidate_probe = self
+            .base
+            .as_deref()
+            .is_some_and(|seg| seg.vocab_size > TYPO_SCAN_VOCAB_LIMIT);
+
+        if !use_candidate_probe {
+            if let Some(seg) = self.base.as_deref() {
+                for bi in 0..seg.blocks.len() {
+                    let Ok(block) = seg.read_dict_block(bi) else {
+                        break;
+                    };
+                    for e in block.iter() {
+                        if within_edit_distance_one(tok, e.term.as_ref())
+                            && visited.insert(e.term.to_string())
+                            && let Some(pair) = self.resolve_exact_term(e.term.as_ref())
+                        {
+                            matches.push(pair);
+                            if matches.len() >= MAX_TYPO_EXPANSIONS {
+                                return matches;
+                            }
+                        }
+                    }
+                }
+            }
+            for term in self.postings.keys() {
+                if within_edit_distance_one(tok, term.as_ref())
+                    && visited.insert(term.to_string())
+                    && let Some(pair) = self.resolve_exact_term(term.as_ref())
+                {
+                    matches.push(pair);
+                    if matches.len() >= MAX_TYPO_EXPANSIONS {
+                        return matches;
+                    }
+                }
+            }
+            return matches;
+        }
+
+        // Large vocabulary path: probe exact ASCII edit-distance-1 candidates against the
+        // sparse block index (same-first-char edits first for best block cache locality).
+        if tok.len() <= 24 {
+            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            let tb = tok.as_bytes();
+            let mut same_first: Vec<String> = Vec::new();
+            let mut diff_first: Vec<String> = Vec::new();
+            let mut push_cand = |s: String| {
+                if s.as_bytes().first() == tb.first() {
+                    same_first.push(s);
+                } else {
+                    diff_first.push(s);
+                }
+            };
+
+            // Deletions
+            for i in 0..tb.len() {
+                let mut s = String::with_capacity(tb.len() - 1);
+                s.push_str(&tok[..i]);
+                s.push_str(&tok[i + 1..]);
+                push_cand(s);
+            }
+            // Adjacent transpositions
+            for i in 0..tb.len().saturating_sub(1) {
+                if tb[i] != tb[i + 1] {
+                    let mut v = tb.to_vec();
+                    v.swap(i, i + 1);
+                    if let Ok(s) = String::from_utf8(v) {
+                        push_cand(s);
+                    }
+                }
+            }
+            // Substitutions
+            for i in 0..tb.len() {
+                for &ch in ALPHABET {
+                    if ch != tb[i] {
+                        let mut v = tb.to_vec();
+                        v[i] = ch;
+                        if let Ok(s) = String::from_utf8(v) {
+                            push_cand(s);
+                        }
+                    }
+                }
+            }
+            // Insertions
+            for i in 0..=tb.len() {
+                for &ch in ALPHABET {
+                    let mut v = Vec::with_capacity(tb.len() + 1);
+                    v.extend_from_slice(&tb[..i]);
+                    v.push(ch);
+                    v.extend_from_slice(&tb[i..]);
+                    if let Ok(s) = String::from_utf8(v) {
+                        push_cand(s);
+                    }
+                }
+            }
+
+            same_first.sort_unstable();
+            same_first.dedup();
+            diff_first.sort_unstable();
+            diff_first.dedup();
+
+            for cand in same_first.into_iter().chain(diff_first) {
+                if visited.insert(cand.clone())
+                    && let Some(pair) = self.resolve_exact_term(&cand)
+                {
+                    matches.push(pair);
+                    if matches.len() >= MAX_TYPO_EXPANSIONS {
+                        return matches;
+                    }
+                }
+            }
+        }
+
+        // Also check the small live delta in case a freshly inserted term matches.
+        for term in self.postings.keys() {
+            if within_edit_distance_one(tok, term.as_ref())
+                && visited.insert(term.to_string())
+                && let Some(pair) = self.resolve_exact_term(term.as_ref())
+            {
+                matches.push(pair);
+                if matches.len() >= MAX_TYPO_EXPANSIONS {
+                    return matches;
+                }
+            }
+        }
+        matches
+    }
+
+    /// Searches the index for `query`, optionally intersecting with a pre-computed `filter`
+    /// roaring bitmap, and returns both the exact `matched` bitmap and up to `limit`
+    /// BM25-ranked document IDs.
+    pub fn search(
+        &self,
+        query: &str,
+        filter: Option<&RoaringBitmap>,
+        limit: usize,
+    ) -> FtsSearchResult {
+        let tokens = tokenize(query, false);
+        if tokens.is_empty() || self.doc_count == 0 {
+            return FtsSearchResult {
+                total_hits: 0,
+                matched: RoaringBitmap::new(),
+                top_docs: Vec::new(),
+                used_typo_fallback: false,
+            };
+        }
+
+        struct ResolvedToken {
+            bitmap: RoaringBitmap,
+            exact: Option<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)>,
+            expanded: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>, f32)>,
+        }
+
+        let mut resolved: Vec<ResolvedToken> = Vec::with_capacity(tokens.len());
+        let mut used_typo_fallback = false;
+
+        for tok in &tokens {
+            let mut bm = RoaringBitmap::new();
+            let mut exact = None;
+            let mut expanded = Vec::new();
+
+            if let Some((exact_bm, title_bm)) = self.resolve_exact_term(tok.as_str()) {
+                bm |= exact_bm.as_ref();
+                exact = Some((exact_bm, title_bm));
+            }
+
+            // Prefix expansion across sorted disk blocks + live delta.
+            for (term, _) in self.collect_prefix_terms(tok.as_str(), MAX_PREFIX_EXPANSIONS, true) {
+                if let Some((post, title_post)) = self.resolve_exact_term(&term) {
+                    bm |= post.as_ref();
+                    expanded.push((post, title_post, 0.75));
+                }
+            }
+
+            // Typo fallback (Damerau-Levenshtein <= 1) if exact + prefix found nothing.
+            if bm.is_empty() && tok.len() >= 4 {
+                let typos = self.collect_typo_matches(tok.as_str());
+                if !typos.is_empty() {
+                    used_typo_fallback = true;
+                    for (post, title_post) in typos {
+                        bm |= post.as_ref();
+                        expanded.push((post, title_post, 0.55));
+                    }
+                }
+            }
+
+            if bm.is_empty() {
+                return FtsSearchResult {
+                    total_hits: 0,
+                    matched: RoaringBitmap::new(),
+                    top_docs: Vec::new(),
+                    used_typo_fallback,
+                };
+            }
+            resolved.push(ResolvedToken {
+                bitmap: bm,
+                exact,
+                expanded,
+            });
+        }
+
+        // Sort smallest posting list first for fastest AND intersection.
+        resolved.sort_by_key(|t| t.bitmap.len());
+
+        let mut matched = if let Some(f) = filter {
+            if f.is_empty() {
+                return FtsSearchResult {
+                    total_hits: 0,
+                    matched: RoaringBitmap::new(),
+                    top_docs: Vec::new(),
+                    used_typo_fallback,
+                };
+            }
+            &resolved[0].bitmap & f
+        } else {
+            resolved[0].bitmap.clone()
+        };
+        for rt in &resolved[1..] {
+            matched &= &rt.bitmap;
+            if matched.is_empty() {
+                return FtsSearchResult {
+                    total_hits: 0,
+                    matched,
+                    top_docs: Vec::new(),
+                    used_typo_fallback,
+                };
+            }
+        }
+
+        let total_hits = matched.len();
+        if limit == 0 {
+            return FtsSearchResult {
+                total_hits,
+                matched,
+                top_docs: Vec::new(),
+                used_typo_fallback,
+            };
+        }
+
+        // BM25 scoring with 2x title boost & exact-match boost.
+        let n_docs = self.doc_count as f32;
+        let avgdl = (self.total_doc_len as f32 / n_docs).max(1.0);
+        let k1 = 1.2_f32;
+        let b = 0.75_f32;
+
+        let idfs: Vec<f32> = resolved
+            .iter()
+            .map(|rt| {
+                let df = rt.bitmap.len() as f32;
+                ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1)
+            })
+            .collect();
+
+        let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+        for (seen, doc_id) in matched.iter().enumerate() {
+            if seen >= MAX_BM25_CANDIDATES {
+                break;
+            }
+            let dl = self
+                .doc_lengths
+                .get(doc_id as usize)
+                .copied()
+                .unwrap_or(1)
+                .max(1) as f32;
+            let norm = k1 * (1.0 - b + b * dl / avgdl);
+            let mut score = 0.0_f32;
+            for (rt, &idf) in resolved.iter().zip(&idfs) {
+                let mut tf_weight = 0.0_f32;
+                if let Some((exact_bm, title_bm)) = &rt.exact
+                    && exact_bm.contains(doc_id)
+                {
+                    let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
+                    tf_weight = if in_title { 2.4 } else { 1.2 };
+                } else {
+                    for (exp_bm, title_bm, mult) in &rt.expanded {
+                        if exp_bm.contains(doc_id) {
+                            let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
+                            let w = if in_title { *mult * 1.8 } else { *mult };
+                            if w > tf_weight {
+                                tf_weight = w;
+                            }
+                        }
+                    }
+                }
+                if tf_weight > 0.0 {
+                    score += idf * (tf_weight * (k1 + 1.0)) / (tf_weight + norm);
+                }
+            }
+            let item = ScoredDoc { score, doc_id };
+            if heap.len() < limit {
+                heap.push(item);
+            } else if let Some(top) = heap.peek()
+                && item < *top
+            {
+                // Min-heap: smaller `Ord` means HIGHER score.
+                heap.pop();
+                heap.push(item);
+            }
+        }
+
+        let mut top_docs: Vec<(u32, f32)> = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|d| (d.doc_id, d.score))
+            .collect();
+        // `into_sorted_vec` sorts ascending by `Ord`, which is descending by `score`!
+        top_docs.truncate(limit);
+
+        FtsSearchResult {
+            total_hits,
+            matched,
+            top_docs,
+            used_typo_fallback,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

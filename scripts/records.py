@@ -409,10 +409,11 @@ STRUCTURAL_HINTS = (
     "crates/rizzdb/src/lib.rs",
     "/codec.rs",
     "/format.rs",
-    "/fts.rs",
     "/manifest.rs",
     "/schema.rs",
     "/wire.rs",
+    "crates/rizzdb-index/src/fts/",
+    "crates/rizzdb-lsm/src/encoding/",
     "crates/rizzdb-query/src/sql/",
     ".github/workflows/",
 )
