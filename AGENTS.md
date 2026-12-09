@@ -3,7 +3,8 @@
 - **Project:** renamed from **nexdb** to **rizzdb** on 2026-11-30 (older logs and GCP bench
   resources in `docs/bench-gcp.md` still use `nexdb`). Architecture & status: [README.md](README.md).
 - **Process (single source of truth):** [docs/development-process.md](docs/development-process.md).
-  Strategy: [docs/roadmap.md](docs/roadmap.md). History (P0–P4, Phases 0–71, old reviews): `docs/archive/`.
+  Testing guide & budgets: [docs/testing.md](docs/testing.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
+  History (P0–P4, Phases 0–71, old reviews): `docs/archive/`.
 - **Records (`scripts/records.py`):** Milestones `MS-NNNN` (`docs/milestones/`), issues `ISS-XXXX`
   (`docs/issues/`, no GitHub Issues; Base32 IDs), decisions `ADR-NNNN` (`docs/adr/`). Run
   `scripts/records.py issue next` to pick work, `issue start ISS-XXXX` before the first commit,
@@ -50,7 +51,8 @@ not run").
 
 Integration tests live in grouped binaries (`tests/fast/main.rs`, `tests/diff/main.rs`,
 `tests/slow/main.rs`, `tests/suite/main.rs`; only custom-`#[global_allocator]` or standalone
-release differential binaries stay top-level) — add new modules to an existing binary.
+release differential binaries stay top-level) — add new modules to an existing binary and follow
+[docs/testing.md](docs/testing.md) for tier placement and per-test / closeout time budgets.
 
 Before every push (`scripts/check-closeout.py --pre-push`; CI `fast` also runs `clippy --lib --bins`,
 `cargo doc --workspace --no-deps`, uncached `xtask`, and `frontend` — run those locally too when

@@ -65,7 +65,44 @@ CI_NEXTEST_CMD = [
     "ci",
 ]
 
+# Fast push-gate sampling defaults (full/nightly runs stay uncapped); never override explicit
+# caller env vars (`PROPTEST_CASES`, `RIZZDB_SEED_CAP`).
+CI_NEXTEST_DEFAULTS: dict[str, str] = {
+    "PROPTEST_CASES": "32",
+    "RIZZDB_SEED_CAP": "1",
+}
+
 Step = tuple[str, list[str], dict[str, str]]
+
+
+def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
+    """Return fast-tier sampling defaults for `nextest (ci)` that are not already set."""
+    return {k: v for k, v in CI_NEXTEST_DEFAULTS.items() if k not in base_env}
+
+
+# Target wall-time budgets from docs/testing.md (2-vCPU cloud devbox with mold): (warm_s, cold_s).
+BUDGETS_SECONDS: dict[str, tuple[float, float]] = {
+    "pre-push": (75.0, 330.0),
+    "fast": (85.0, 390.0),
+}
+COLD_CLIPPY_THRESHOLD_SECONDS = 15.0
+
+
+def budget_warning(mode: str, total_s: float, step_times: Mapping[str, float]) -> str | None:
+    """Return a non-blocking budget-drift notice if `total_s` exceeds the mode's target."""
+    if mode not in BUDGETS_SECONDS:
+        return None
+    warm_limit, cold_limit = BUDGETS_SECONDS[mode]
+    is_cold = step_times.get("clippy (all targets)", 0.0) >= COLD_CLIPPY_THRESHOLD_SECONDS
+    kind, limit = ("cold", cold_limit) if is_cold else ("warm", warm_limit)
+    if total_s <= limit:
+        return None
+    slowest = sorted(step_times.items(), key=lambda kv: kv[1], reverse=True)[:2]
+    top = ", ".join(f"{name} {sec:.1f}s" for name, sec in slowest)
+    return (
+        f"note: --{mode} ({kind}) took {total_s:.1f}s (target <= {limit:.0f}s; slowest: {top}) "
+        "— see docs/testing.md and consider logging via scripts/records.py suggest"
+    )
 
 
 def detect_fast_linker_env(
@@ -148,8 +185,10 @@ def steps(
     fast: bool,
     differentials_only: bool = False,
     pre_push: bool = False,
+    base_env: Mapping[str, str] | None = None,
 ) -> list[Step]:
     """Return `(label, argv, extra_env)` tuples ordered fail-fast for the chosen mode."""
+    caller_env: Mapping[str, str] = {} if base_env is None else base_env
     if pre_push:
         return [
             ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
@@ -160,7 +199,7 @@ def steps(
                 ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
                 {},
             ),
-            ("nextest (ci)", list(CI_NEXTEST_CMD), {}),
+            ("nextest (ci)", list(CI_NEXTEST_CMD), ci_nextest_env(caller_env)),
         ]
 
     diff_step: Step = ("nextest (release differentials)", differentials_cmd(), {})
@@ -190,11 +229,17 @@ def steps(
             ["cargo", "check", "-p", "rizzdb", "--no-default-features", "--all-targets"],
             {},
         ),
-        ("doctests", ["cargo", "test", "--doc", "--workspace"], {}),
+        (
+            "doctests",
+            ["cargo", "test", "--doc", "--workspace", "--exclude", "rizzdb-bench"]
+            if fast
+            else ["cargo", "test", "--doc", "--workspace"],
+            {},
+        ),
     ]
 
     if fast:
-        plan.append(("nextest (ci)", list(CI_NEXTEST_CMD), {}))
+        plan.append(("nextest (ci)", list(CI_NEXTEST_CMD), ci_nextest_env(caller_env)))
         return plan
 
     for crate in PER_CRATE:
@@ -286,6 +331,7 @@ def main(argv: list[str]) -> int:
         args.fast,
         differentials_only=args.differentials,
         pre_push=args.pre_push,
+        base_env=os.environ,
     )
     try:
         plan = slice_from_step(plan, args.from_step)
@@ -308,6 +354,7 @@ def main(argv: list[str]) -> int:
         )
 
     total_start = time.monotonic()
+    step_times: dict[str, float] = {}
     for label, cmd, extra_env in plan:
         linker_env, _ = detect_fast_linker_env(os.environ, extra_env)
         effective_extra = {**linker_env, **extra_env}
@@ -324,9 +371,16 @@ def main(argv: list[str]) -> int:
         if res.returncode != 0:
             print(f"FAILED: {label} (exit {res.returncode}, {elapsed:.1f}s)", file=sys.stderr)
             return res.returncode
+        step_times[label] = elapsed
         print(f"OK: {label} ({elapsed:.1f}s)", flush=True)
 
-    print(f"All closeout checks passed in {time.monotonic() - total_start:.1f}s.")
+    total_elapsed = time.monotonic() - total_start
+    print(f"All closeout checks passed in {total_elapsed:.1f}s.")
+    if not args.dry_run and not args.from_step:
+        mode_name = "pre-push" if args.pre_push else "fast" if args.fast else "full"
+        warning = budget_warning(mode_name, total_elapsed, step_times)
+        if warning is not None:
+            print(warning, flush=True)
     return 0
 
 

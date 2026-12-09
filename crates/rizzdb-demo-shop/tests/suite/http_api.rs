@@ -83,7 +83,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     .unwrap();
 
     let (db, events) = crate::open_in_memory();
-    seed_database(&db, &events, Scale::Small).unwrap();
+    seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind_with_assets(
         "127.0.0.1:0",
@@ -123,8 +123,8 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     // 2. Health endpoint.
     let (st, v) = http_json(&mut reader, &mut writer, "GET", "/api/health", None);
     assert_eq!(st, 200);
-    assert_eq!(v["stats"]["products"], 1000);
-    assert_eq!(v["stats"]["orders"], 3000);
+    assert_eq!(v["stats"]["products"], 320);
+    assert_eq!(v["stats"]["orders"], 250);
 
     // 3. Categories endpoint: all 8 categories have 17 facets (>= 10) across mixed widget types.
     let (st, cats) = http_json(&mut reader, &mut writer, "GET", "/api/categories", None);
@@ -649,7 +649,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     );
     assert_eq!(st, 200);
     let new_order_id = v["order_id"].as_i64().unwrap();
-    assert!(new_order_id > 3000);
+    assert!(new_order_id > 250);
 
     let (st, v) = http_json(
         &mut reader,

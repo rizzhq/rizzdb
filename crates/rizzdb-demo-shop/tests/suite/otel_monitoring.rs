@@ -35,7 +35,7 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
     .expect("write otel js");
 
     let (db, events) = open_or_create(dir.path()).expect("open_or_create");
-    seed_database(&db, &events, Scale::Small).expect("seed small");
+    seed_database(&db, &events, Scale::Tiny).expect("seed tiny");
     let otel_cfg = rizzdb_otel::OtelConfig {
         data_dir: Some(dir.path().to_path_buf()),
         open_ms: Some(55.2),

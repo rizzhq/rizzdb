@@ -36,6 +36,7 @@ suggestions. The user decides, closes the milestone, and activates the next one.
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
+| Testing guide | `docs/testing.md` | Test tiers, signal-vs-cost placement rules, warm/cold closeout time budgets, and fast-test guidelines |
 | Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close or ≥ 5 open entries. An engine defect or idea is an issue instead |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
@@ -118,15 +119,14 @@ has all issues done.
 
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
-- **Tests:** new behaviour has a test; a defect's fix has a test in the same commit.
-  Randomized tests print their seed (`RIZZDB_SEED` reproduces it). Timing tests use the
-  simulated clock where they can. Add new integration tests as modules inside an existing
-  grouped binary (`tests/fast/main.rs`, `tests/diff/main.rs`, `tests/slow/main.rs`, or
-  `tests/suite/main.rs`) rather than creating new top-level `tests/*.rs` crates, unless the
-  test needs its own `#[global_allocator]` or standalone release differential binary. Keep
-  unit and `ci`-profile tests cheap: avoid seeding large demo/benchmark fixtures when an empty
-  schema or a few synthetic rows suffice, and place multi-second exhaustive/subprocess tests
-  in `tests/slow/` or `tests/diff/` (`default`/`differentials` profiles).
+- **Tests ([docs/testing.md](testing.md)):** new behaviour has a test; a defect's fix has a test in
+  the same commit. Follow [docs/testing.md](testing.md) for tier placement (`unit`/`fast`/`suite`/
+  `diff`/`slow`/`loom`), per-test budgets, and closeout time budgets (log budget drift via
+  `scripts/records.py suggest`). Randomized tests print their seed (`RIZZDB_SEED` reproduces it).
+  Timing tests use the simulated clock where they can. Add new integration tests as modules inside
+  an existing grouped binary (`tests/fast/main.rs`, `tests/diff/main.rs`, `tests/slow/main.rs`, or
+  `tests/suite/main.rs`) rather than creating new top-level `tests/*.rs` crates, unless the test
+  needs its own `#[global_allocator]` or standalone release differential binary.
 - **Review:** once per issue, by a fresh agent that has not seen the author's reasoning, and
   only over code that touches concurrency, durability or recovery. An issue without such code
   has no review.

@@ -1,0 +1,104 @@
+# Testing Guide & Verification Budgets
+
+RizzDB tests are organized by **signal-to-cost ratio**: fast deterministic checks run on every
+push, while heavy randomized oracles, exhaustive crash loops, concurrency stress, and multi-profile
+matrices run in the full closeout and nightly CI. Every new test must be written with its target
+tier's time budget in mind.
+
+## 1. Test Tiers & Placement Matrix
+
+Choose the cheapest tier that provides the needed confidence. Do not place multi-second sweeps in
+the fast tier when a small deterministic case gives the same fast regression signal and the heavy
+oracle belongs in `diff`/`slow`.
+
+| Tier | Where it lives | When it runs | Per-test budget | What belongs here |
+| --- | --- | --- | --- | --- |
+| **Unit** | `#[cfg(test)]` in `crates/*/src/` | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 50 ms`, soft cap `< 1 s` | Pure logic, codec/format round-trips, edge cases, error paths, parser/planner/kernel unit invariants |
+| **Fast integration** | `tests/fast/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 200 ms`, soft cap `< 1 s`, hard fail `15 s` | Subsystem integration over `SimVfs` + simulated clock, recovery rules, index/LSM contracts on small synthetic datasets |
+| **End-to-end suite** | `tests/suite/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 500 ms`, soft cap `< 1 s`, hard fail `15 s` | Public facade, SQL, pgwire, HTTP/demo/OTel/events lifecycles using minimal synthetic schemas/fixtures |
+| **Differential & oracle** | `tests/diff/` (grouped binary), `[profile.differentials]` | Full `check-closeout.py`, `nightly.yml` (`full` + `differentials`) | Multi-second OK | Multi-storage (`lsm`/`column`) randomized oracles, model-vs-engine equivalence sweeps, release differential checks |
+| **Slow / stress / exhaustive** | `tests/slow/`, `mod slow`, or `slow_` prefix | Full `check-closeout.py`, `nightly.yml` (`full`, `lsm-tiny`, `storage-column`) | Multi-second OK | Exhaustive crash-at-every-operation loops, full-buffer bit-flip proptests, high-thread OS races, large-scale/memory-bound checks |
+| **Loom** | `loom_*` unit tests (`--cfg loom --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Atomic publication, lock-free handoff, and reader-exclusion state-space models (`rizzdb-txn`, `rizzdb-lsm`, `rizzdb-index`) |
+| **Crash campaign** | `scripts/crash-campaign.py` | At issue close when touching durability/recovery, `crash-campaign.yml` | Minutes | Randomized multi-seed crash/restart/fault-injection campaigns |
+
+### Multi-storage oracle rule
+When a test checks the same randomized oracle across `reference`, `lsm`, and `column`:
+- Keep one fast deterministic or `reference`-storage case in the `ci` profile for immediate push
+  feedback.
+- Keep the expensive `lsm` and `column` sweeps in `tests/diff/` (covered by `default`,
+  `[profile.differentials]`, `RIZZDB_STORAGE=column`, and `nightly.yml`) rather than running all
+  three storages on every push.
+
+## 2. Target Time Budgets & Regression Guardrail
+
+Budgets are anchored to a **2-vCPU cloud devbox with `mold`** (faster on 4+ vCPU laptops and GitHub
+Actions runners with `rust-cache` + `mold`):
+
+| Gate | Command | Warm target | Cold target (2 vCPU) | What it verifies |
+| --- | --- | --- | --- | --- |
+| **Pre-push** | `scripts/check-closeout.py --pre-push` | **≤ 75 s** | **≤ 5.5 min** (`330 s`) | `fmt`, `records check`, cached `xtask`, `clippy --all-targets`, `nextest (ci)` |
+| **Fast closeout** | `scripts/check-closeout.py --fast` | **≤ 85 s** | **≤ 6.5 min** (`390 s`) | All CI `fast` Rust checks + `--no-default-features` + `doctests` + `nextest (ci)` |
+| **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` |
+| **Full closeout** | `scripts/check-closeout.py` / `nightly.yml` | No hard local cap | — | Full uncapped matrix: per-crate checks, `rustdoc --all-features`, `loom`, `check-bench-plain`, `clippy --release`, `nextest --workspace`, release differentials, `lsm-tiny`, `storage-column` |
+
+### Fast-tier randomized sampling vs. full sweeps
+- On the fast push gate (`scripts/check-closeout.py --pre-push` / `--fast` and `.github/workflows/ci.yml`),
+  `nextest (ci)` defaults to `PROPTEST_CASES=32` and `RIZZDB_SEED_CAP=1` (unless explicitly overridden
+  by the caller). Every property test and `rizzdb_seed::for_each_seed` / `history_seeds` test still
+  executes fresh randomized histories plus all `fixed_seeds`, without burning push latency on 256-case
+  repetitions.
+- Full `cargo nextest run --workspace`, full `scripts/check-closeout.py`, and `nightly.yml` run
+  **uncapped** (full 256 proptest cases, full seed counts, and every excluded `diff`/`slow` test).
+- `RIZZDB_SEED=<seed>` always takes precedence over `RIZZDB_SEED_CAP` for exact reproduction.
+
+### Drift & regression rule
+Verification times naturally creep upward as features and tests accumulate. **Treat budget drift as
+actionable friction:**
+- `scripts/check-closeout.py` emits a non-blocking budget note whenever `--pre-push` or `--fast`
+  exceeds its warm/cold target.
+- Whenever a local closeout run exceeds its target budget, `nextest (ci)` accumulates new tests
+  ≥ 1 s, or cold build time noticeably regresses, **log it right away via
+  `scripts/records.py suggest ISS-XXXX "..."`** (including the measured time and top culprit) so it
+  is triaged and tuned before feedback loops degrade.
+
+## 3. Writing Fast, High-Signal Tests
+
+1. **Use grouped integration binaries — never add top-level `tests/*.rs` files** unless the test
+   requires its own `#[global_allocator]` or standalone release differential binary. Each extra
+   top-level binary adds a full link unit to every `nextest` run.
+2. **Keep `[profile.dev]` and `[profile.test]` unified (`Cargo.toml`):** `[profile.dev]` sets
+   `debug = 0` (inherited by `[profile.test]`; panic/assert `file:line:col` still reports via
+   `#[track_caller]`, and `CARGO_PROFILE_DEV_DEBUG=line-tables-only` restores DWARF on demand),
+   leaves large cold-path dependencies at `opt-level = 0`, and keeps `opt-level = 2` only on the
+   small runtime/lexer hot crates (`roaring`, `crc-fast`, `rand_chacha`, `chacha20`, `serde_json`,
+   `proc-macro2`, `xtask`). Do not diverge `[profile.test]` from `[profile.dev]`, or cold runs
+   (`doctests` + `nextest`) will compile workspace crates twice.
+3. **Prefer `SimVfs` and simulated time over real disks and wall-clock sleeps:** deterministic
+   simulation runs in milliseconds and reproduces with `RIZZDB_SEED=<seed>`.
+4. **Right-size test inputs:** use small synthetic row counts, small memtable/segment sizes, and
+   minimal fixtures (`Scale::Tiny` in `rizzdb-demo-shop`) in unit/`fast`/`suite` tests. Never seed
+   a full demo or benchmark catalog inside a fast-tier test when a small fixture tests the same
+   code path.
+5. **Use `rizzdb_seed` helpers for randomized tests:** use `rizzdb_seed::for_each_seed` /
+   `history_seeds` and `rizzdb_seed::proptest_config()` so tests automatically respect
+   `RIZZDB_SEED` reproduction and fast-tier `RIZZDB_SEED_CAP` / `PROPTEST_CASES` sampling.
+6. **Check your test's runtime before pushing:** run the new test with `cargo nextest run <test>`
+   and verify it finishes well under `1 s` if it lands in the `ci` profile. If it legitimately
+   needs multi-second work, put it in `tests/diff/` or `tests/slow/` (or prefix `slow_` / `mod
+   slow`) from the start instead of letting it slow down every push.
+7. **Use a fast linker locally when available:** `scripts/check-closeout.py` automatically enables
+   `mold` or `lld` on Linux `x86_64` if installed and `RUSTFLAGS` is unset (never hardcode a linker
+   in `.cargo/config.toml`).
+
+## 4. Finding Slow Tests
+
+`nextest` prints per-test durations and writes `target/nextest/default/junit.xml` on default runs.
+To inspect the slowest tests in the `ci` profile:
+
+```bash
+PROPTEST_CASES=32 RIZZDB_SEED_CAP=1 cargo nextest run --workspace --exclude rizzdb-bench --profile ci --status-level slow
+```
+
+Look for any test consistently above `1 s` in `ci`: either tighten its fixture/iteration count
+without losing edge-case coverage, or move heavy randomized/exhaustive checks to `tests/diff/` or
+`tests/slow/` (so they stay covered by `default` and `nightly.yml`).
