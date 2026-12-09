@@ -21,7 +21,7 @@ fn invalid(msg: impl Into<String>) -> Error {
     }
 }
 
-fn value_data_type(v: &Value) -> Option<DataType> {
+pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
     }
 }
 
-fn expr_contains_agg(expr: &SqlExpr) -> bool {
+pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::Agg { .. } => true,
         SqlExpr::Column(_)
@@ -107,7 +107,10 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
             .any(|o| matches!(o.target, OrderTarget::Expr(_)))
 }
 
-fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<SqlExpr>)>) -> Result<()> {
+pub(super) fn collect_aggs(
+    expr: &SqlExpr,
+    out: &mut Vec<(AggFunc, Option<SqlExpr>)>,
+) -> Result<()> {
     match expr {
         SqlExpr::Agg { func, arg } => {
             if arg.as_deref().is_some_and(expr_contains_agg) {
@@ -217,7 +220,7 @@ pub(crate) fn eval_sql_expr(
     eval_sql_expr_with(expr, resolve_col, resolve_agg, &|_| None)
 }
 
-fn eval_sql_expr_with(
+pub(super) fn eval_sql_expr_with(
     expr: &SqlExpr,
     resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
     resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
@@ -661,6 +664,9 @@ pub(crate) fn exec_select_with_exprs(
     if select.from.is_none() {
         return exec_select_no_from(select);
     }
+    if let Some(rs) = super::fts_pushdown::try_exec_fts_select(reader, select)? {
+        return Ok(rs);
+    }
 
     let is_agg = !select.group_by.is_empty()
         || select.having.is_some()
@@ -928,7 +934,7 @@ fn exec_scan_with_exprs(
     Ok(rows_to_result_set(meta, out_rows))
 }
 
-enum ExprAggState {
+pub(super) enum ExprAggState {
     Count(i64),
     CountDistinct(HashSet<Value>),
     Sum {
@@ -951,7 +957,7 @@ enum ExprAggState {
 }
 
 impl ExprAggState {
-    fn new(func: AggFunc) -> Self {
+    pub(super) fn new(func: AggFunc) -> Self {
         match func {
             AggFunc::Count => Self::Count(0),
             AggFunc::CountDistinct => Self::CountDistinct(HashSet::new()),
@@ -992,13 +998,13 @@ impl ExprAggState {
         }
     }
 
-    fn push_star(&mut self) {
+    pub(super) fn push_star(&mut self) {
         if let Self::Count(n) = self {
             *n += 1;
         }
     }
 
-    fn push(&mut self, val: Value) -> Result<()> {
+    pub(super) fn push(&mut self, val: Value) -> Result<()> {
         if val == Value::Null {
             return Ok(());
         }
@@ -1102,7 +1108,7 @@ impl ExprAggState {
         Ok(())
     }
 
-    fn finish(self) -> Value {
+    pub(super) fn finish(self) -> Value {
         match self {
             Self::Count(n) => Value::Int64(n),
             Self::CountDistinct(set) => Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)),
@@ -1138,7 +1144,7 @@ impl ExprAggState {
     }
 }
 
-fn default_agg_type(func: AggFunc) -> DataType {
+pub(super) fn default_agg_type(func: AggFunc) -> DataType {
     match func {
         AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
         AggFunc::Avg | AggFunc::AvgDistinct => DataType::Float64,
@@ -2074,7 +2080,7 @@ fn collect_order_by_cols(select: &SelectStmt, out: &mut Vec<ColRef>) {
 
 /// Returns `(qualifier, column_name, data_type)` for every live column exposed by `FROM` and
 /// `INNER`/`LEFT` `JOIN`s in `SELECT *` order.
-fn build_scan_schema(
+pub(super) fn build_scan_schema(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Result<Vec<(String, String, DataType)>> {
@@ -2318,7 +2324,7 @@ pub(super) fn select_item_name(item: &SelectItem, idx: usize) -> String {
     }
 }
 
-fn infer_empty_meta(
+pub(super) fn infer_empty_meta(
     items: &[SelectItem],
     base_cols: &[(String, DataType)],
     quals: &[String],
@@ -2332,15 +2338,27 @@ fn infer_empty_meta(
                 let name = alias.clone().unwrap_or_else(|| base_cols[idx].0.clone());
                 meta.push((name, base_cols[idx].1));
             }
-            SelectItem::Agg { .. } | SelectItem::Expr { .. } => {
-                meta.push((select_item_name(item, i), DataType::Int64));
+            SelectItem::Agg { func, .. } => {
+                meta.push((select_item_name(item, i), default_agg_type(*func)));
+            }
+            SelectItem::Expr { expr, .. } => {
+                let dt = match expr {
+                    SqlExpr::Func { name, .. } if name == "BM25" => DataType::Float64,
+                    SqlExpr::Func { name, .. }
+                        if matches!(name.as_str(), "FTS_MATCH" | "FTS_MATCH_COLS") =>
+                    {
+                        DataType::Bool
+                    }
+                    _ => DataType::Int64,
+                };
+                meta.push((select_item_name(item, i), dt));
             }
         }
     }
     Ok(meta)
 }
 
-fn eval_row_order_keys(
+pub(super) fn eval_row_order_keys(
     order_by: &[OrderItem],
     out_row: &[Value],
     meta: &[(String, DataType)],
@@ -2412,7 +2430,7 @@ fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
     }
 }
 
-fn apply_post_ops_with_keys(
+pub(super) fn apply_post_ops_with_keys(
     rows: &mut Vec<Vec<Value>>,
     sort_keys: Option<Vec<Vec<Value>>>,
     meta: &[(String, DataType)],
@@ -2517,7 +2535,10 @@ fn apply_post_ops_with_keys(
     Ok(())
 }
 
-fn rows_to_result_set(meta: Vec<(String, DataType)>, rows: Vec<Vec<Value>>) -> ResultSet {
+pub(super) fn rows_to_result_set(
+    meta: Vec<(String, DataType)>,
+    rows: Vec<Vec<Value>>,
+) -> ResultSet {
     if rows.is_empty() {
         return ResultSet::new(meta, Vec::new());
     }

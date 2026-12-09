@@ -5,6 +5,7 @@
 pub(crate) mod binder;
 mod describe;
 mod expr_eval;
+mod fts_pushdown;
 mod json_pushdown;
 mod lexer;
 mod parser;
@@ -761,6 +762,9 @@ fn exec_explain(
             .unwrap_or_default();
         let rows = rs?.row_count();
         return Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")));
+    }
+    if let Some(plan) = fts_pushdown::explain_fts_select(reader, select)? {
+        return Ok(plan);
     }
     let logical = optimize(binder::bind_select(reader, select)?);
     if logical_only || contains_join(&logical) {

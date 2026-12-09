@@ -3,7 +3,7 @@ id: ADR-0046
 title: "Persistent full-text indexes and lazy disk format v3"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141]
+issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142]
 ---
 
 # ADR-0046 — Persistent full-text indexes and lazy disk format v3
@@ -80,3 +80,16 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
   up to `MAX_PREFIX_EXPANSIONS = 64` terms. `MAX_CACHED_DICT_BLOCKS` is raised from `64` to `256`
   (capped at `4 MiB`) and `limit == 0` queries skip loading title postings.
 
+### 2026-12-09, ISS-0142
+
+- **`.fts` disk format v4 (`RZFTS004`):** Each `SparseBlockRef` (128 front-coded terms) now embeds a
+  128-byte (1,024-bit, $k = 5$ double-hashed) `BlockBloom` filter (~1 byte/term, ~2.17% false
+  positive rate). `DiskFtsSegment::lookup_entry` checks `bloom_may_contain(term)` before touching
+  `block_cache` or `Vfs`, rejecting ~98% of absent-term probes without disk I/O. Older v3 files
+  rebuild automatically to v4 on `Engine::open`.
+- **Zero-dependency automaton-guided typo search (`crates/rizzdb-index/src/fts/automaton.rs`):**
+  Replaces the $O(|V|)$ vocabulary scan with `Lev1Automaton` (bit-parallel Damerau-Levenshtein-1
+  NFA) and stack-buffer edit-distance-1 neighborhood probing against per-block Bloom filters (each
+  surviving disk block is read at most once in lexicographic order) plus bounded `BTreeMap` delta
+  probing, eliminating heap allocations and keeping fuzzy latency sub-millisecond independent of
+  vocabulary size.

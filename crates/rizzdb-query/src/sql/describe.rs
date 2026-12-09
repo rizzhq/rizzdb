@@ -127,8 +127,8 @@ fn infer_expr_type(
             }),
         SqlExpr::Func { name, args } => match name.as_str() {
             "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
-            "JSON_FLOAT" => Some(DataType::Float64),
-            "JSON_BOOL" => Some(DataType::Bool),
+            "JSON_FLOAT" | "BM25" => Some(DataType::Float64),
+            "JSON_BOOL" | "FTS_MATCH" | "FTS_MATCH_COLS" => Some(DataType::Bool),
             "JSON_EXTRACT" => Some(DataType::Json),
             "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" => {
                 Some(DataType::Text)
@@ -245,6 +245,18 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
                 if let Some(SqlExpr::Param(idx)) = args.get(1) {
                     set_param(params, *idx, DataType::Text);
                 }
+            }
+            if matches!(name.as_str(), "FTS_MATCH" | "BM25") {
+                for a in args {
+                    if let SqlExpr::Param(idx) = a {
+                        set_param(params, *idx, DataType::Text);
+                    }
+                }
+            }
+            if name == "FTS_MATCH_COLS"
+                && let Some(SqlExpr::Param(idx)) = args.last()
+            {
+                set_param(params, *idx, DataType::Text);
             }
         }
         SqlExpr::Column(_)

@@ -298,6 +298,18 @@ pub fn run_fts_probe(dir: &Path, opts: &FtsProbeOpts) -> FtsProbeReport {
     });
     queries.push(("fts_plus_facets_counts", p50, hits));
 
+    let sql_fts = db
+        .prepare(
+            "SELECT id, title, bm25() AS score FROM products \
+             WHERE fts_match($1) ORDER BY bm25() DESC LIMIT 20",
+        )
+        .expect("prepare sql fts");
+    let sql_params = [Value::text("pro")];
+    let (p50, hits) = measure_p50(opts.reps, || {
+        sql_fts.query(&sql_params).expect("sql fts topk").len() as u64
+    });
+    queries.push(("sql_fts_topk_bm25", p50, hits));
+
     let updates = opts.updates.max(1);
     let t_upd = Instant::now();
     let mut sess = db.connect();

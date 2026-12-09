@@ -8,14 +8,18 @@ use rizzdb_core::{Error, Result};
 use rizzdb_log::VfsReadFile;
 use roaring::RoaringBitmap;
 
-use super::{FOOTER_LEN, FORMAT_VERSION, MAGIC_V3, PostingSet};
+use super::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
+use super::{FOOTER_LEN, FORMAT_VERSION, MAGIC_V4, PostingSet};
 
-/// Sparse index entry pointing to one 128-term front-coded dictionary block on disk.
+/// Sparse index entry pointing to one 128-term front-coded dictionary block on disk, paired with
+/// a 1024-bit Bloom filter (`BLOCK_BLOOM_BYTES` = 128 B) for O(1) negative lookups and typo
+/// pruning without touching disk or `block_cache`.
 #[derive(Clone, Debug)]
 pub(super) struct SparseBlockRef {
     pub(super) first_term: Box<str>,
     pub(super) block_off: u64,
     pub(super) block_len: u32,
+    pub(super) bloom: BlockBloom,
 }
 
 /// On-disk posting pointer inside a decoded dictionary entry.
@@ -136,7 +140,7 @@ impl DiskFtsSegment {
 
     /// Finds the index of the dictionary block that could contain `term` (or `None` if `term`
     /// sorts before the first term in the segment).
-    fn block_for_term(&self, term: &str) -> Option<usize> {
+    pub(super) fn block_for_term(&self, term: &str) -> Option<usize> {
         if self.blocks.is_empty() {
             return None;
         }
@@ -273,6 +277,9 @@ impl DiskFtsSegment {
         let Some(bi) = self.block_for_term(term) else {
             return Ok(None);
         };
+        if !self.blocks[bi].bloom.may_contain(term) {
+            return Ok(None);
+        }
         let block = self.read_dict_block(bi)?;
         match block.binary_search_by(|e| e.term.as_ref().cmp(term)) {
             Ok(i) => Ok(Some(block[i].clone())),
@@ -416,7 +423,7 @@ pub(super) fn write_v3_header_and_doc_lengths<F: FnMut(&[u8]) -> Result<()>>(
     doc_lengths: &[u16],
 ) -> Result<u64> {
     // 1. Fixed 12-byte file header.
-    w.write_all(MAGIC_V3)?;
+    w.write_all(MAGIC_V4)?;
     w.write_all(&FORMAT_VERSION.to_le_bytes())?;
 
     // 2. Dense doc_lengths section with CRC32C.
@@ -445,11 +452,13 @@ pub(super) fn flush_dict_block_entries<'a, F: FnMut(&[u8]) -> Result<()>>(
     blk.clear();
     blk.extend_from_slice(&(count as u16).to_le_bytes());
     let mut first_term: Option<Box<str>> = None;
+    let mut bloom = BlockBloom::default();
     let mut prev: &[u8] = &[];
     for (term, all, title) in entries {
         if first_term.is_none() {
             first_term = Some(Box::from(term));
         }
+        bloom.insert(term);
         let tb = term.as_bytes();
         let shared = prev
             .iter()
@@ -501,6 +510,7 @@ pub(super) fn flush_dict_block_entries<'a, F: FnMut(&[u8]) -> Result<()>>(
         first_term: first_term.expect("count > 0"),
         block_off,
         block_len,
+        bloom,
     });
     Ok(())
 }
@@ -599,14 +609,17 @@ pub(super) fn write_v3_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
         let tlen = (tb.len() as u16).to_le_bytes();
         let off = b.block_off.to_le_bytes();
         let len = b.block_len.to_le_bytes();
+        debug_assert_eq!(b.bloom.0.len(), BLOCK_BLOOM_BYTES);
         idx_crc = rizzdb_log::crc32c_append(idx_crc, &tlen);
         idx_crc = rizzdb_log::crc32c_append(idx_crc, tb);
         idx_crc = rizzdb_log::crc32c_append(idx_crc, &off);
         idx_crc = rizzdb_log::crc32c_append(idx_crc, &len);
+        idx_crc = rizzdb_log::crc32c_append(idx_crc, &b.bloom.0);
         w.write_all(&tlen)?;
         w.write_all(tb)?;
         w.write_all(&off)?;
         w.write_all(&len)?;
+        w.write_all(&b.bloom.0)?;
     }
     w.write_all(&idx_crc.to_le_bytes())?;
     let dict_index_len = (w.offset() - dict_index_offset) as u32;
@@ -622,7 +635,7 @@ pub(super) fn write_v3_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
     footer[40..44].copy_from_slice(&dict_block_count.to_le_bytes());
     footer[44..52].copy_from_slice(&dict_index_offset.to_le_bytes());
     footer[52..56].copy_from_slice(&dict_index_len.to_le_bytes());
-    footer[56..64].copy_from_slice(MAGIC_V3);
+    footer[56..64].copy_from_slice(MAGIC_V4);
     footer[64..68].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     // [68..72] reserved = 0
     let f_crc = rizzdb_log::crc32c(&footer[..72]);

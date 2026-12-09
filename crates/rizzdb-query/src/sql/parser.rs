@@ -1554,6 +1554,26 @@ impl Parser {
         if self.eat_kw("CASE") {
             return self.parse_case();
         }
+        if self.is_kw("MATCH") && self.peek_next() == Some(&Token::LParen) {
+            self.pos += 2; // consume MATCH and '('
+            let mut args = Vec::new();
+            loop {
+                args.push(SqlExpr::Column(self.parse_col_ref()?));
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            self.expect_kw("AGAINST")?;
+            self.expect(&Token::LParen)?;
+            let query_expr = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            args.push(query_expr);
+            return Ok(SqlExpr::Func {
+                name: "FTS_MATCH_COLS".to_owned(),
+                args,
+            });
+        }
         if self.is_kw("CAST") && self.peek_next() == Some(&Token::LParen) {
             self.pos += 2;
             let expr = self.parse_expr()?;
