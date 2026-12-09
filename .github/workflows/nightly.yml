@@ -35,6 +35,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --lib --bins -- -D warnings
       - run: cargo xtask check-disallowed
+        env:
+          XTASK_NO_CACHE: "1"
       - run: cargo nextest run --workspace
       - run: cargo test --doc --workspace
       - run: cargo clippy --workspace --all-targets --release -- -D warnings

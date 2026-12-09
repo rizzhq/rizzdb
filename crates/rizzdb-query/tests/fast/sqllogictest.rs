@@ -17,19 +17,19 @@ use rizzdb_txn::{Engine, EngineConfig, RowStorage};
 const CORPUS: &[(&str, &str)] = &[
     (
         "01_crud_and_ddl.slt",
-        include_str!("slt/01_crud_and_ddl.slt"),
+        include_str!("../slt/01_crud_and_ddl.slt"),
     ),
     (
         "02_predicates_and_3vl.slt",
-        include_str!("slt/02_predicates_and_3vl.slt"),
+        include_str!("../slt/02_predicates_and_3vl.slt"),
     ),
     (
         "03_joins_aggregates_and_having.slt",
-        include_str!("slt/03_joins_aggregates_and_having.slt"),
+        include_str!("../slt/03_joins_aggregates_and_having.slt"),
     ),
     (
         "04_expressions_ctes_and_subqueries.slt",
-        include_str!("slt/04_expressions_ctes_and_subqueries.slt"),
+        include_str!("../slt/04_expressions_ctes_and_subqueries.slt"),
     ),
 ];
 

@@ -7,8 +7,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-#[path = "../../rizzdb-txn/tests/common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::rc::Rc;

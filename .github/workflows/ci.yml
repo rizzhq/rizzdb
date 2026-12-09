@@ -68,8 +68,11 @@ jobs:
       # Phase 29a: builds no dev-dependency, so no `testing` feature.
       - run: cargo clippy --workspace --lib --bins -- -D warnings
       - run: cargo xtask check-disallowed
+        env:
+          XTASK_NO_CACHE: "1"
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - run: scripts/records.py check
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
-      # per-test slow-timeout guardrail (`.config/nextest.toml`).
-      - run: cargo nextest run --workspace --profile ci
+      # per-test slow-timeout guardrail (`.config/nextest.toml`). Excluding `rizzdb-bench`
+      # avoids compiling and linking bench binaries that the profile skips completely.
+      - run: cargo nextest run --workspace --exclude rizzdb-bench --profile ci

@@ -57,6 +57,10 @@ unwrap_used = "deny"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Optimize the workspace lint runner once so `cargo xtask check-disallowed` stays ~1-2 s.
+[profile.dev.package.xtask]
+opt-level = 2
+
 # Keep full file:line backtraces on test panics while cutting DWARF size and link time across
 # the workspace's integration test binaries.
 [profile.test]
