@@ -29,8 +29,14 @@ pushes that changed nothing it covers. Seen:
   (more than 1000 overlapping transactions, more than 100 conflicts within ten rounds),
   which depends on scheduling; a model mismatch would have failed inside a round, sooner.
 
-When the issue closes, each such test either does not depend on wall time (a simulated clock,
-an advance in a loop until the waiter finishes) or runs outside the parallel fast tier, and
-the 200-run load rule passes for each.
+- **Structural test-tier cleanup (`.config/nextest.toml`):** Retire the ~120-line hardcoded
+  individual-test exclusion list in `[profile.ci]` by placing heavy/oracle/exhaustive tests into
+  clean structural tiers (`tests/diff/`, `tests/slow/`, `mod slow`, or `slow_` prefix) so every
+  test's CI cadence is obvious from its location and cannot drift silently.
 
-From the suggestion box (2026-11-28, 2026-11-29).
+When the issue closes, each such test either does not depend on wall time (a simulated clock,
+an advance in a loop until the waiter finishes) or runs outside the parallel fast tier, the
+200-run load rule passes for each, and `[profile.ci]` relies on structural tier filters instead
+of a sprawling manual test-name allow/deny list.
+
+From the suggestion box (2026-11-28, 2026-11-29) and the 2026-12-09 testing architecture audit.

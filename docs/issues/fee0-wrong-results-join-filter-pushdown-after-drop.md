@@ -1,27 +1,35 @@
 ---
 id: ISS-fee0
-title: "Wrong results: join filter pushdown after DROP COLUMN, and JSON float text differing by physical representation"
+title: "Wrong results: join filter pushdown after DROP COLUMN, delete-only commit into dropped table, and 10x Decimal scale corruption in CASE/COALESCE"
 status: planned
 priority: P0
+milestone: MS-0019
 depends: []
 split-from: ISS-w2e6
 created: 2026-12-09
 ---
 
-# ISS-fee0 — Wrong results: join filter pushdown after DROP COLUMN, and JSON float text differing by physical representation
+# ISS-fee0 — Wrong results: join filter pushdown after DROP COLUMN, delete-only commit into dropped table, and 10x Decimal scale corruption in CASE/COALESCE
 
 ## Goal
 
-Two access paths return different rows for the same snapshot ([the review](../reviews/2026-12-09-fable.md), findings D1, B2, D2; all
-reproduced).
+Fix three reproduced P0 relational/type wrong-result defects from Fable
+([findings D1, D2](../reviews/2026-12-09-fable.md)) and Carbon
+([findings D4, D8.4](../reviews/2026-12-09-carbon.md)) (the JSON float-text parity finding B2
+moved to `ISS-zdnj` together with the other `JsonShredded`/`JsonBitmap` defects):
 
-- **D1:** after `ALTER TABLE … DROP COLUMN`, a single-table predicate of a join is pushed into
-  the scan with positional column numbers that the scan reads as storage slots: the filter is
-  applied to another column (`WHERE a.z = 5` returns the row with `y = 5`).
-- **B2:** a JSON float is rendered `10.0` from the memtable and `10` from a shredded chunk or
-  the JSON bitmap index: `JSON_TEXT(doc,'$.price') = '10.0'` counts 10,000 rows before a
-  compaction and 0 after.
-- **D2:** a delete-only transaction commits into a table dropped meanwhile.
+- **D1 / Carbon D4:** after `ALTER TABLE … DROP COLUMN`, `push_down_predicates` in
+  `crates/rizzdb-query/src/rewrite.rs` pushes join-output positional indices directly into
+  `TableScan.filters`, which reads them as physical `ColumnId` storage slots — filtering the wrong
+  column (`WHERE a.z = 5` returns the row with `y = 5`, or 0 rows).
+- **D2:** a delete-only transaction commits into a table dropped concurrently (`txn/commit.rs`
+  skips `Delete` in the catalog recheck).
+- **Carbon D8.4:** mixed-scale `Decimal` branches in `CASE` / `COALESCE` across both `vec_expr.rs`
+  and `expr_eval.rs` (e.g. `DECIMAL(10, 1) '1.5'` vs `DECIMAL(10, 2) '1.50'`) skip common-scale
+  coercion; in release builds `Column::push` silently reinterprets `units = 150` under `scale = 1`
+  as `15.0` (10× silent data corruption).
 
-When this closes: these queries return the scan's rows on every path, and the SQL
-differentials include `ALTER TABLE` and JSON floats across flush and compaction.
+When this closes: join predicates after `DROP COLUMN` remap live positions to physical `ColumnId`s,
+delete-only transactions conflict on a concurrently dropped table, `CASE`/`COALESCE` coerce or
+reject mixed-scale `Decimal`s safely in both debug and release builds, and fast-tier regression
+tests prove all three cases.

@@ -38,7 +38,8 @@
   - Performance questions: test the same query/data on a reference DB first ([docs/references.md](docs/references.md),
     `./scripts/fetch-refs.py`); measure on a dedicated bench host, never the production demo.
   - Mainline development: commit and push directly to `main`, also from cloud sessions (no feature
-    or session branches). All docs are in English.
+    or session branches; this rule overrides any default session branch named by the cloud harness).
+    All docs are in English.
 
 ## Commands
 

@@ -3,6 +3,7 @@ id: ISS-5w3w
 title: "Direct bulk_load is unsafe under concurrent writers: duplicate primary keys, lost commits after a crash"
 status: planned
 priority: P0
+milestone: MS-0019
 depends: []
 split-from: ISS-w2e6
 created: 2026-12-09

@@ -13,12 +13,20 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- *(No active milestone — pick the next one from `## Next` below.)*
+- [MS-0019 — Production hardening: correctness, resource bounds & architecture consolidation](milestones/0019-production-hardening-correctness-resource-bounds.md):
+  fix every P0/P1 defect from the three 2026-12-09 independent reviews (bulk load, `RowCache`,
+  `JsonShredded`/`JsonBitmap`, `.fts`/`.jbm` lifecycle & MVCC, SQL aborts/memory bounds,
+  `Database::close` & `pgwire`), consolidate SQL onto `LogicalPlan` + `rizzdb-sql`, extract
+  `rizzdb-server` and `rizzdb-http`, enforce full workspace DAG/lock lints, and speed up DX
+  tooling.
 
 ## Next
 
-- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md): crash
-  loops with concurrent writers, fuzzing, more loom models, fault injection.
+- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md):
+  structural test-tier cleanup & 100% green `nightly.yml`, multi-writer crash loops & extended
+  `tests/model` (`ISS-0017`), randomized SQL differential oracle (`ISS-a1d5`), decoder/protocol
+  fuzzing & scheduled `crash-campaign.yml` (`ISS-mgj2`), format/memory caps (`ISS-0043`),
+  backpressure/durability polish (`ISS-0051`), and SQL `CHECKPOINT`/`COMPACT` (`ISS-5we3`).
 
 ## Later
 

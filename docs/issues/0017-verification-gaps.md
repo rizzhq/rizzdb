@@ -11,13 +11,18 @@ depends: []
 
 ## Goal
 
-- Multi-writer crash loops (group commit with concurrent writers) and black-box concurrency
-  history checker.
-- Fuzzing of WAL, manifest and run decoders; Miri / sanitizer runs.
-- Additional loom models (backup vs. cleanup/close, block cache, real index build, registry
-  races).
+- Multi-writer crash loops (group commit with concurrent writers, `bulk_load`, `CREATE INDEX`,
+  and `checkpoint`) and black-box concurrency history checker.
+- Extend `tests/model` `Op` enum and crash loops to cover `BulkLoad`, `FtsIndex`,
+  `JsonBitmapIndex`, `JsonShredded`, and `CREATE`/`DROP`/`ALTER TABLE` (closing the Stratum-B
+  verification gap identified in the 2026-12-09 reviews).
+- Fuzzing of WAL, manifest and run decoders (coordinated with `ISS-mgj2`); Miri / sanitizer runs.
+- Additional loom models (backup vs. cleanup/close, block cache, real index build, `bulk_gate`,
+  registry races).
 - Stronger `SimVfs` fault injection (bit rot on synced data, persistent `ENOSPC`, errors on
-  create/rename/read); self-maintaining crash-loop seeds.
+  create/rename/read/open, and fixing `SimFile::name` across `wal-spare -> wal-` renames so
+  `fail_syncs_matching("wal-")` covers spare-rolled WAL segments); self-maintaining crash-loop
+  seeds.
 - From the suggestion box (2026-11-26 to 2026-11-29):
   - ADR-0011 decides a seeded deterministic executor for all simulation concurrency; none
     exists (tests call `Engine::maintain` or step manual executors): build it, or supersede

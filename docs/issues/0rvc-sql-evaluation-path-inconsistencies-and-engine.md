@@ -1,31 +1,42 @@
 ---
 id: ISS-0rvc
-title: "SQL evaluation-path inconsistencies and engine nits found by the 2026-12-09 review"
+title: "Unify SQL evaluation onto LogicalPlan, resolve SQL path inconsistencies, and extract rizzdb-sql crate"
 status: planned
 priority: P1
-depends: []
+milestone: MS-0019
+depends: [ISS-fee0, ISS-ky3t, ISS-6gqb]
 split-from: ISS-w2e6
 created: 2026-12-09
 ---
 
-# ISS-0rvc — SQL evaluation-path inconsistencies and engine nits found by the 2026-12-09 review
+# ISS-0rvc — Unify SQL evaluation onto LogicalPlan, resolve SQL path inconsistencies, and extract rizzdb-sql crate
 
 ## Goal
 
-Smaller defects from [the review](../reviews/2026-12-09-fable.md) (findings D3, D4, E1 to E5, F1 to F6), to be split when taken.
+Retire the fragmented 5-path SQL execution layer (`SelectFastPath`, `fts_pushdown`,
+`json_pushdown`, `vec_expr`, `expr_eval`) in `crates/rizzdb-query/src/sql/` by lowering scalar,
+JSON, and FTS expressions onto one typed `LogicalPlan` + vectorized batch executor, fixing every
+SQL evaluation-path discrepancy from Fable ([finding D3](../reviews/2026-12-09-fable.md)) and
+Carbon ([finding D10, P1 #3](../reviews/2026-12-09-carbon.md)), and locking the boundary in a
+dedicated `rizzdb-sql` crate (the non-SQL items originally bundled in `ISS-0rvc` were split into
+`ISS-8hv1`, `ISS-0cx5`, `ISS-6gqb`, and `ISS-mgeg`):
 
-- The vectorized path and the row interpreter disagree: `SUM` of a DECIMAL fails once the query
-  has a scalar function; `ORDER BY` a column outside the select list is refused on the plain
-  path; column-name case folding differs; `NATURAL JOIN` is parsed as an alias and a cross
-  join; `SUBSTR(s, 0, n)`.
-- Engine: transaction size is checked only inside the commit section; `DROP TABLE` reclaims
-  nothing and is not atomic; the row cache's empty-cache fast path can leave a stale entry
-  (from the code, not reproduced); `Database::close` returns `Ok` without closing while a
-  connection is alive.
-- Servers: unbounded `any_bucket` range in `rizzdb-events`; pgwire body reads without a
-  deadline before authentication; three hand-written HTTP parsers without a line cap or
-  `Transfer-Encoding` handling; the demo's unbounded unauthenticated writes and five routes
-  that panic on a short path; CI actions pinned by tag.
+- **Single evaluation & binding semantics:**
+  - Unify identifier case folding across binder and expression evaluation.
+  - Eliminate vectorized-vs-row divergence (`SUM(Decimal)` with scalar `WHERE` functions,
+    `ORDER BY` non-projected columns, `SUBSTR(s, 0, n)` PostgreSQL/SQLite parity, `NATURAL JOIN`
+    no longer parsed as alias + cross join).
+  - Fix spurious `division by zero` from CTE/derived-table `AND` flattening (safe filter ordering /
+    short-circuit evaluation) and single-ref vs. multi-ref FTS CTE inlining inconsistency.
+  - Apply `TableDef` column defaults on omitted columns in `INSERT` and coerce numeric literals
+    for `Decimal` columns; validate ungrouped columns even when `HAVING` yields 0 groups.
+  - Fix `i64::MIN` (`-9223372036854775808`) lexing, standard SQL `/* ... */` block comments, and
+    `CHAR_LENGTH` runtime support (already advertised in `describe.rs`).
+- **Architectural boundary (`rizzdb-sql` crate, `ADR-0041` amendment):**
+  - Extract the SQL frontend (`lexer`, `parser`, `binder`, `describe`, `LogicalPlan` lowering) into
+    `crates/rizzdb-sql` depending only on `rizzdb-core` (and plan IR) — never directly on
+    `TableReader` or sidecar index stores — so future SQL features cannot grow shadow evaluators.
 
-When this closes: each item is fixed with a test, or split into its own issue, or dropped
-with its reason.
+When this closes: all SQL statements lower through the unified `LogicalPlan` pipeline with zero
+vectorized-vs-row behavioral drift, `rizzdb-sql` is enforced in the `xtask` workspace DAG, and
+every SQL discrepancy above has a fast-tier regression test.
