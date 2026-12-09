@@ -597,3 +597,169 @@ fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
 
     srv.shutdown();
 }
+
+#[test]
+fn sql_pushed_overview_and_metrics_match_exact_reference() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db =
+        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let store = OtelStore::new(
+        db,
+        OtelConfig {
+            retention_secs: 0,
+            ..OtelConfig::default()
+        },
+    )
+    .expect("init OtelStore");
+
+    let now = now_unix_ns();
+    // Seed 2 services with root spans, external-parent SERVER spans, DB child spans, and errors
+    // spanning 0.5 ms to 500 ms.
+    let mut svc_a_spans = Vec::new();
+    let mut svc_b_spans = Vec::new();
+    let mut all_root_us = Vec::new();
+    let mut a_root_us = Vec::new();
+    let mut db_us_total = 0i64;
+    let mut db_count = 0u64;
+    let mut err_total = 0u64;
+
+    for i in 0..80u64 {
+        let trace_id = format!("{:032x}", i + 1);
+        let root_id = format!("{:016x}", i * 2 + 1);
+        let db_id = format!("{:016x}", i * 2 + 2);
+        let start = now - ((80 - i) as i64) * 5_000_000_000;
+        let dur_us = 500 + (i as i64) * 5_000; // 0.5 ms .. 395.5 ms
+        let is_err = i % 10 == 0;
+        if is_err {
+            err_total += 1;
+        }
+        let is_a = i % 2 == 0;
+        all_root_us.push(dur_us);
+        if is_a {
+            a_root_us.push(dur_us);
+        }
+        let route = if is_a { "/api/items" } else { "/api/checkout" };
+        let method = if is_a { "GET" } else { "POST" };
+        // Give every 4th span an external LB parentSpanId (kind=2 SERVER) to verify entry detection.
+        let parent = if i % 4 == 0 { "ffffffffffffffff" } else { "" };
+        let root_span = json!({
+            "traceId": trace_id,
+            "spanId": root_id,
+            "parentSpanId": parent,
+            "name": format!("{method} {route}"),
+            "kind": 2,
+            "startTimeUnixNano": start.to_string(),
+            "endTimeUnixNano": (start + dur_us * 1_000).to_string(),
+            "status": {"code": if is_err { 2 } else { 1 }},
+            "attributes": [
+                {"key": "http.request.method", "value": {"stringValue": method}},
+                {"key": "http.route", "value": {"stringValue": route}},
+                {"key": "http.response.status_code", "value": {"intValue": if is_err { "500" } else { "200" }}}
+            ]
+        });
+        let db_dur = 400 + (i as i64 % 5) * 200;
+        db_us_total += db_dur;
+        db_count += 1;
+        let db_span = json!({
+            "traceId": trace_id,
+            "spanId": db_id,
+            "parentSpanId": root_id,
+            "name": "rizzdb.query",
+            "kind": 3,
+            "startTimeUnixNano": (start + 50_000).to_string(),
+            "endTimeUnixNano": (start + 50_000 + db_dur * 1_000).to_string(),
+            "status": {"code": 1},
+            "attributes": [{"key": "db.system", "value": {"stringValue": "rizzdb"}}]
+        });
+        if is_a {
+            svc_a_spans.push(root_span);
+            svc_a_spans.push(db_span);
+        } else {
+            svc_b_spans.push(root_span);
+            svc_b_spans.push(db_span);
+        }
+    }
+    let traces_payload = json!({
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc-a"}}]},
+                "scopeSpans": [{"spans": svc_a_spans}]
+            },
+            {
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc-b"}}]},
+                "scopeSpans": [{"spans": svc_b_spans}]
+            }
+        ]
+    });
+    assert_eq!(
+        store.ingest_traces_json(&traces_payload).expect("ingest"),
+        160
+    );
+
+    let ov = store.overview(3600, None).expect("overview all");
+    assert_eq!(ov["kpis"]["total_spans"], 160);
+    assert_eq!(ov["kpis"]["total_requests"], 80);
+    assert_eq!(ov["kpis"]["error_requests"], err_total);
+    assert_eq!(ov["kpis"]["db_spans"], db_count);
+    let expected_avg_ms = (all_root_us.iter().sum::<i64>() as f64 / 1_000.0) / 80.0;
+    let got_avg_ms = ov["kpis"]["avg_ms"].as_f64().expect("avg_ms");
+    assert!(
+        (got_avg_ms - expected_avg_ms).abs() < 0.01,
+        "avg_ms mismatch: got {got_avg_ms}, expected {expected_avg_ms}"
+    );
+    let expected_db_ms = (db_us_total as f64 / 1_000.0) / db_count as f64;
+    let got_db_ms = ov["kpis"]["avg_db_ms"].as_f64().expect("avg_db_ms");
+    assert!(
+        (got_db_ms - expected_db_ms).abs() < 0.01,
+        "avg_db_ms mismatch: got {got_db_ms}, expected {expected_db_ms}"
+    );
+    // Quantile accuracy within 10% of exact sorted median and p95.
+    all_root_us.sort_unstable();
+    let exact_p50 = all_root_us[40] as f64 / 1_000.0;
+    let exact_p95 = all_root_us[75] as f64 / 1_000.0;
+    let got_p50 = ov["kpis"]["p50_ms"].as_f64().expect("p50_ms");
+    let got_p95 = ov["kpis"]["p95_ms"].as_f64().expect("p95_ms");
+    assert!(
+        (got_p50 - exact_p50).abs() / exact_p50 < 0.10,
+        "p50 out of tolerance: got {got_p50}, exact {exact_p50}"
+    );
+    assert!(
+        (got_p95 - exact_p95).abs() / exact_p95 < 0.10,
+        "p95 out of tolerance: got {got_p95}, exact {exact_p95}"
+    );
+    // Bucket totals must sum exactly to total_requests and error_requests.
+    let buckets = ov["buckets"].as_array().expect("buckets");
+    let b_reqs: u64 = buckets
+        .iter()
+        .map(|b| b["requests"].as_u64().unwrap_or(0))
+        .sum();
+    let b_errs: u64 = buckets
+        .iter()
+        .map(|b| b["errors"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(b_reqs, 80);
+    assert_eq!(b_errs, err_total);
+
+    // Filtered by service = "svc-a": exact 40 requests, 80 spans, 1 route.
+    let ov_a = store.overview(3600, Some("svc-a")).expect("overview svc-a");
+    assert_eq!(ov_a["kpis"]["total_spans"], 80);
+    assert_eq!(ov_a["kpis"]["total_requests"], 40);
+    assert_eq!(ov_a["routes"].as_array().expect("routes").len(), 1);
+    assert_eq!(ov_a["routes"][0]["route"], "GET /api/items");
+
+    // Error trace fast path returns exact error traces with their DB child spans attached.
+    let err_list = store
+        .list_traces(&rizzdb_otel::TraceFilter {
+            status: Some("error".to_owned()),
+            window_secs: 3600,
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("list error traces");
+    let err_traces = err_list["traces"].as_array().expect("traces");
+    assert_eq!(err_traces.len() as u64, err_total);
+    assert!(
+        err_traces.iter().all(|t| t["db_span_count"] == 1),
+        "each error trace must include its child DB span: {err_traces:?}"
+    );
+}

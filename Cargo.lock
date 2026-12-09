@@ -449,6 +449,7 @@ dependencies = [
  "rizzdb-events",
  "rizzdb-log",
  "rizzdb-lsm",
+ "rizzdb-otel",
  "rizzdb-query",
  "rizzdb-seed",
  "rizzdb-txn",

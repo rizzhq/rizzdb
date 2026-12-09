@@ -87,6 +87,14 @@ pub(super) enum CompiledExpr {
         entries: Vec<(Arc<str>, i64)>,
         else_val: Option<i64>,
     },
+    /// `CASE WHEN int_col < k0 THEN v0 WHEN int_col < k1 THEN v1 ... [ELSE ve] END` (and `<=`)
+    /// with strictly ascending thresholds `k0 < k1 < ...`, evaluated via binary search in one pass
+    /// without intermediate batch gathers.
+    CaseIntBands {
+        col: usize,
+        bands: Vec<(i64, bool, i64)>,
+        else_val: Option<i64>,
+    },
     /// Searched `CASE WHEN cond_i THEN then_i ... [ELSE else_expr] END`.
     CaseCond {
         branches: Vec<(CompiledExpr, CompiledExpr)>,
@@ -111,7 +119,7 @@ impl CompiledExpr {
             | Self::Neg { dt, .. }
             | Self::CaseCond { dt, .. }
             | Self::CaseSimple { dt, .. } => *dt,
-            Self::CaseTextToIntLut { .. } => DataType::Int64,
+            Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => DataType::Int64,
             Self::Cmp { .. }
             | Self::InTextLits { .. }
             | Self::InIntLits { .. }
@@ -136,7 +144,7 @@ impl CompiledExpr {
                 lhs.may_error() || rhs.may_error()
             }
             Self::Not(e) | Self::IsNull(e) | Self::LikeConst { expr: e, .. } => e.may_error(),
-            Self::CaseTextToIntLut { .. } => false,
+            Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => false,
             Self::CaseCond {
                 branches,
                 else_expr,
@@ -459,6 +467,80 @@ fn compile_case(
         }
     }
 
+    // Fast specialization: `CASE WHEN int_col < k0 THEN v0 WHEN int_col < k1 THEN v1 ... [ELSE ve] END`
+    // (also supports `<=` and `lit > int_col` / `lit >= int_col`) with strictly ascending `k_i`.
+    if operand.is_none() && branches.len() >= 2 {
+        let mut target_col: Option<usize> = None;
+        let mut bands: Vec<(i64, bool, i64)> = Vec::with_capacity(branches.len());
+        let mut ok = true;
+        for (w, t) in branches {
+            let SqlExpr::Literal(Value::Int64(res_v)) = t else {
+                ok = false;
+                break;
+            };
+            let SqlExpr::Cmp(op, a, b) = w else {
+                ok = false;
+                break;
+            };
+            let parsed = match (op, a.as_ref(), b.as_ref()) {
+                (CmpOp::Lt, SqlExpr::Column(c), SqlExpr::Literal(Value::Int64(k))) => {
+                    Some((c, *k, false))
+                }
+                (CmpOp::Le, SqlExpr::Column(c), SqlExpr::Literal(Value::Int64(k))) => {
+                    Some((c, *k, true))
+                }
+                (CmpOp::Gt, SqlExpr::Literal(Value::Int64(k)), SqlExpr::Column(c)) => {
+                    Some((c, *k, false))
+                }
+                (CmpOp::Ge, SqlExpr::Literal(Value::Int64(k)), SqlExpr::Column(c)) => {
+                    Some((c, *k, true))
+                }
+                _ => None,
+            };
+            let Some((c, k, inc)) = parsed else {
+                ok = false;
+                break;
+            };
+            let Ok(col) = resolve_col_in_meta(c, cols, quals) else {
+                ok = false;
+                break;
+            };
+            if cols[col].1 != DataType::Int64 {
+                ok = false;
+                break;
+            }
+            match target_col {
+                None => target_col = Some(col),
+                Some(prev) if prev == col => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            if let Some(&(prev_k, _, _)) = bands.last()
+                && k <= prev_k
+            {
+                ok = false;
+                break;
+            }
+            bands.push((k, inc, *res_v));
+        }
+        if ok && let Some(col) = target_col {
+            let else_ok = match else_expr {
+                None | Some(SqlExpr::Literal(Value::Null)) => Some(None),
+                Some(SqlExpr::Literal(Value::Int64(v))) => Some(Some(*v)),
+                _ => None,
+            };
+            if let Some(else_val) = else_ok {
+                return Some(CompiledExpr::CaseIntBands {
+                    col,
+                    bands,
+                    else_val,
+                });
+            }
+        }
+    }
+
     // Infer the result DataType across all non-NULL THEN and ELSE expressions.
     let mut res_dt: Option<DataType> = None;
     for (_, t) in branches {
@@ -585,6 +667,15 @@ pub(super) fn eval_column(expr: &CompiledExpr, batch: &ResultBatch) -> Result<Co
         } => Ok(eval_case_text_to_int_lut(
             &batch.columns()[*col],
             entries,
+            *else_val,
+        )),
+        CompiledExpr::CaseIntBands {
+            col,
+            bands,
+            else_val,
+        } => Ok(eval_case_int_bands(
+            &batch.columns()[*col],
+            bands,
             *else_val,
         )),
         CompiledExpr::CaseCond {
@@ -1185,6 +1276,46 @@ fn eval_case_text_to_int_lut(
     }
 }
 
+fn eval_case_int_bands(col: &Column, bands: &[(i64, bool, i64)], else_val: Option<i64>) -> Column {
+    let ColumnVec::Int64(vals) = col.data() else {
+        unreachable!("CaseIntBands requires Int64 column");
+    };
+    let n = vals.len();
+    let validity = col.validity();
+    let (default_v, default_valid) = match else_val {
+        Some(v) => (v, true),
+        None => (0, false),
+    };
+    let lookup = |x: i64| -> (i64, bool) {
+        let idx = bands.partition_point(|&(t, inc, _)| if inc { t < x } else { t <= x });
+        if idx < bands.len() {
+            (bands[idx].2, true)
+        } else {
+            (default_v, default_valid)
+        }
+    };
+    let mut out = Vec::with_capacity(n);
+    if crate::kernels::all_valid(validity) && default_valid {
+        for &x in vals {
+            out.push(lookup(x).0);
+        }
+        Column::typed(DataType::Int64, ColumnVec::Int64(out), vec![true; n])
+    } else {
+        let mut out_val = Vec::with_capacity(n);
+        for (&x, &ok) in vals.iter().zip(validity) {
+            if ok {
+                let (v, vok) = lookup(x);
+                out.push(v);
+                out_val.push(vok);
+            } else {
+                out.push(default_v);
+                out_val.push(default_valid);
+            }
+        }
+        Column::typed(DataType::Int64, ColumnVec::Int64(out), out_val)
+    }
+}
+
 fn gather_batch(batch: &ResultBatch, rows: &[usize]) -> ResultBatch {
     let cols = batch.columns().iter().map(|c| c.gather(rows)).collect();
     ResultBatch::new(cols)
@@ -1294,6 +1425,33 @@ fn eval_case_cond(
             }
             return Ok(Column::typed(DataType::Int64, ColumnVec::Int64(out), val));
         }
+    }
+
+    // Fast path for any 1-branch infallible `CASE WHEN cond THEN then_e [ELSE else_e] END` across
+    // all data types (Text, Float64, Bool, Int64, Bytes): avoids full-batch `gather_batch` copies.
+    if let [(cond, then_e)] = branches
+        && !then_e.may_error()
+        && else_expr.is_none_or(|e| !e.may_error())
+    {
+        let cond_col = eval_column(cond, batch)?;
+        let ColumnVec::Bool(cb) = cond_col.data() else {
+            unreachable!("checked Bool CASE condition");
+        };
+        let cv = cond_col.validity();
+        let then_col = eval_column(then_e, batch)?;
+        let else_col = match else_expr {
+            Some(e) => eval_column(e, batch)?,
+            None => null_column(dt, n),
+        };
+        let mut out = null_column(dt, n);
+        for i in 0..n {
+            if cv[i] && cb[i] {
+                out.set_from(i, &then_col, i);
+            } else {
+                out.set_from(i, &else_col, i);
+            }
+        }
+        return Ok(out);
     }
 
     // General multi-branch vectorized CASE with exact short-circuiting over remaining rows.

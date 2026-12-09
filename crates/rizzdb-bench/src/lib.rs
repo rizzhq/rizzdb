@@ -17,6 +17,7 @@ pub mod experiments;
 pub mod fts_probe;
 pub mod ltm;
 pub mod oltp_embedded;
+pub mod otel_probe;
 pub mod peak;
 pub mod recovery;
 #[cfg(feature = "verify")]

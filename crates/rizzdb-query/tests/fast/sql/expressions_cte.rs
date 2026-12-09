@@ -1553,3 +1553,65 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
         vec![vec![Value::Int64(2), Value::Int64(1399)]]
     );
 }
+
+#[test]
+fn case_int_bands_matches_general_case_and_handles_nulls() {
+    let engine = Engine::create(Arc::new(SimVfs::new(4499)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE samples (id INT PRIMARY KEY, v INT) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO samples VALUES
+            (1, -10), (2, 0), (3, 99), (4, 100), (5, 250), (6, 251), (7, 1000), (8, NULL)",
+    )
+    .unwrap();
+    engine.checkpoint().unwrap();
+
+    // Mixed `<`, `<=`, and flipped `lit > col` with ELSE literal.
+    let banded = query_rows(
+        &engine,
+        "SELECT id,
+                CASE
+                    WHEN v < 0 THEN 0
+                    WHEN v < 100 THEN 1
+                    WHEN v <= 250 THEN 2
+                    WHEN 1000 > v THEN 3
+                    ELSE 4
+                END AS b
+         FROM samples
+         ORDER BY id ASC",
+    );
+    assert_eq!(
+        banded,
+        vec![
+            vec![Value::Int64(1), Value::Int64(0)],
+            vec![Value::Int64(2), Value::Int64(1)],
+            vec![Value::Int64(3), Value::Int64(1)],
+            vec![Value::Int64(4), Value::Int64(2)],
+            vec![Value::Int64(5), Value::Int64(2)],
+            vec![Value::Int64(6), Value::Int64(3)],
+            vec![Value::Int64(7), Value::Int64(4)],
+            vec![Value::Int64(8), Value::Int64(4)], // NULL falls through to ELSE
+        ]
+    );
+
+    // Without ELSE -> out-of-range and NULL produce NULL; works in GROUP BY.
+    let no_else = query_rows(
+        &engine,
+        "SELECT CASE WHEN v < 100 THEN 10 WHEN v <= 250 THEN 20 END AS b, COUNT(*)
+         FROM samples
+         GROUP BY CASE WHEN v < 100 THEN 10 WHEN v <= 250 THEN 20 END
+         ORDER BY b ASC",
+    );
+    assert_eq!(
+        no_else,
+        vec![
+            vec![Value::Null, Value::Int64(3)],
+            vec![Value::Int64(10), Value::Int64(3)],
+            vec![Value::Int64(20), Value::Int64(2)],
+        ]
+    );
+}
