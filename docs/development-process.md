@@ -22,12 +22,11 @@ verdicts, what was cut or missed, anything the user should know, and a 1-line
 (or `none`). **Suggestion-box triage** runs at each milestone close or as soon as 5 or more open
 entries accumulate (whichever comes first): the coordinator proposes a disposition for each open
 entry (an issue, a process or tooling change, a merge, or a drop with its reason), the user
-decides, and one commit applies them. **A milestone close waits for the user:** the coordinator measures its exit criteria by its
-protocol, writes its outcome, triages open suggestions, and includes a brief **retro / cooldown
-check** (3–5 lines: did CI/DX slow down, did monoliths or ADR/doc debt accumulate, or has it been
-2–3 feature milestones since the last cooldown/review?) with a recommendation — go straight to the
-next feature milestone, add 1–2 hygiene issues, or schedule a short cooldown milestone. The user
-decides, closes the milestone, and activates the next one.
+decides, and one commit applies them. **A milestone close waits for the user:** the coordinator
+measures its exit criteria by its protocol, writes `## Outcome` and a brief `## Retrospective` in
+the milestone file (what worked, friction & lessons learned, DX/CI/monolith/ADR check, and
+recommendation: next feature milestone, 1–2 hygiene issues, or a short cooldown), and triages open
+suggestions. The user decides, closes the milestone, and activates the next one.
 
 ## Documents
 
