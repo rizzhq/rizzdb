@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rizzdb_core::{
     Column, ColumnVec, DataType, Error, F64, Json, JsonScalarRef, MAX_JSON_FLATTEN_DEPTH, Result,
-    Value, ValueRange, coerce_shredded_scalar, json_for_each_scalar,
+    Value, ValueRange, coerce_shredded_scalar,
 };
 use roaring::RoaringBitmap;
 
@@ -196,14 +196,22 @@ impl JsonBitmapIndex {
         let Some(j) = json else {
             return;
         };
-        let _ = json_for_each_scalar(j, MAX_JSON_FLATTEN_DEPTH, |path, sv| {
-            self.insert_scalar_ref(
-                doc_id,
-                path,
-                sv,
-                MAX_JSON_BITMAP_PATHS,
-                MAX_JSON_BITMAP_VALUES_PER_PATH,
-            );
+        let _ = rizzdb_core::json_for_each_indexable(j, MAX_JSON_FLATTEN_DEPTH, |ev| match ev {
+            rizzdb_core::JsonIndexEvent::Scalar(path, sv) => {
+                self.insert_scalar_ref(
+                    doc_id,
+                    path,
+                    sv,
+                    MAX_JSON_BITMAP_PATHS,
+                    MAX_JSON_BITMAP_VALUES_PER_PATH,
+                );
+            }
+            rizzdb_core::JsonIndexEvent::OverflowPath(path) => {
+                self.mark_path_overflow(doc_id, path, MAX_JSON_BITMAP_PATHS);
+            }
+            rizzdb_core::JsonIndexEvent::OverflowAny => {
+                self.overflow_path_docs.insert(doc_id);
+            }
         });
     }
 
@@ -222,14 +230,22 @@ impl JsonBitmapIndex {
     /// Indexes scalar fields from a residual [`Json`] document for an already-live `doc_id`
     /// during a bulk build over shredded chunks (`ADR-0049`).
     pub fn insert_residual_json(&mut self, doc_id: u32, json: &Json) {
-        let _ = json_for_each_scalar(json, MAX_JSON_FLATTEN_DEPTH, |path, sv| {
-            self.insert_scalar_ref(
-                doc_id,
-                path,
-                sv,
-                MAX_JSON_BITMAP_PATHS,
-                MAX_JSON_BITMAP_VALUES_PER_PATH,
-            );
+        let _ = rizzdb_core::json_for_each_indexable(json, MAX_JSON_FLATTEN_DEPTH, |ev| match ev {
+            rizzdb_core::JsonIndexEvent::Scalar(path, sv) => {
+                self.insert_scalar_ref(
+                    doc_id,
+                    path,
+                    sv,
+                    MAX_JSON_BITMAP_PATHS,
+                    MAX_JSON_BITMAP_VALUES_PER_PATH,
+                );
+            }
+            rizzdb_core::JsonIndexEvent::OverflowPath(path) => {
+                self.mark_path_overflow(doc_id, path, MAX_JSON_BITMAP_PATHS);
+            }
+            rizzdb_core::JsonIndexEvent::OverflowAny => {
+                self.overflow_path_docs.insert(doc_id);
+            }
         });
     }
 
@@ -264,6 +280,33 @@ impl JsonBitmapIndex {
         debug_assert_eq!(validity.len(), doc_ids.len());
         if doc_ids.is_empty() || !validity.iter().any(|&v| v) {
             return;
+        }
+        // Record every ancestor object path (`"a"`, `"a.b"` for `"a.b.c"`) in that ancestor's
+        // per-path overflow bitmap so queries on parent object paths recheck storage instead of
+        // producing false negatives (`ADR-0049`).
+        for (dot_pos, _) in path.match_indices('.') {
+            let parent = &path[..dot_pos];
+            if parent.is_empty()
+                || parent.len() > MAX_JSON_BITMAP_PATH_LEN
+                || (!self.paths.contains_key(parent) && self.paths.len() >= MAX_JSON_BITMAP_PATHS)
+            {
+                for (&doc_id, &valid) in doc_ids.iter().zip(validity.iter()) {
+                    if valid && !self.overflow_path_docs.push(doc_id) {
+                        self.overflow_path_docs.insert(doc_id);
+                    }
+                }
+            } else {
+                let pb = if let Some(pb) = self.paths.get_mut(parent) {
+                    pb
+                } else {
+                    self.paths.entry(parent.to_owned()).or_default()
+                };
+                for (&doc_id, &valid) in doc_ids.iter().zip(validity.iter()) {
+                    if valid && !pb.overflow_docs.push(doc_id) {
+                        pb.overflow_docs.insert(doc_id);
+                    }
+                }
+            }
         }
         if path.is_empty()
             || path.len() > MAX_JSON_BITMAP_PATH_LEN
@@ -427,6 +470,22 @@ impl JsonBitmapIndex {
             }
             _ => {}
         }
+    }
+
+    fn mark_path_overflow(&mut self, doc_id: u32, path: &str, max_paths: usize) {
+        if path.is_empty()
+            || path.len() > MAX_JSON_BITMAP_PATH_LEN
+            || (!self.paths.contains_key(path) && self.paths.len() >= max_paths)
+        {
+            self.overflow_path_docs.insert(doc_id);
+            return;
+        }
+        let pb = if let Some(pb) = self.paths.get_mut(path) {
+            pb
+        } else {
+            self.paths.entry(path.to_owned()).or_default()
+        };
+        pb.overflow_docs.insert(doc_id);
     }
 
     fn insert_scalar_ref(

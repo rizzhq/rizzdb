@@ -8,6 +8,21 @@ use rizzdb_core::{
 
 use super::{Data, ValueChunk};
 
+/// Whether any shredded subcolumn in the sorted slice `subcols` lies strictly under parent path
+/// `norm` (`"{norm}.*"`, or any subcolumn when `norm` is empty for root `"$"`).
+fn has_child_subcol(subcols: &[super::ShreddedSubcol], norm: &str) -> bool {
+    if norm.is_empty() {
+        return !subcols.is_empty();
+    }
+    let mut prefix = String::with_capacity(norm.len() + 1);
+    prefix.push_str(norm);
+    prefix.push('.');
+    let pos = subcols.partition_point(|sc| sc.path.as_ref().as_bytes() < prefix.as_bytes());
+    subcols
+        .get(pos)
+        .is_some_and(|sc| sc.path.as_ref().starts_with(prefix.as_str()))
+}
+
 impl ValueChunk {
     /// Whether a JSON path predicate (`path`, `target`, `range`) may match at least one put in
     /// this JSON chunk using shredded subcolumn zone maps (ADR-0049).
@@ -15,7 +30,8 @@ impl ValueChunk {
     /// Returns `false` when `self` is [`super::Encoding::JsonShredded`] and either:
     /// - `path` is a shredded subcolumn whose [`super::Zone`] excludes `range` (or whose scalar type
     ///   cannot produce a non-NULL value of `target`), or
-    /// - `path` is absent from `subcols` and `residual` is empty (guaranteed `NULL` in all rows).
+    /// - `path` is absent from `subcols`, has no shredded child subcolumns (or `target` cannot
+    ///   extract an object), and `residual` is empty (guaranteed `NULL` in all rows).
     #[must_use]
     pub fn json_subcolumn_may_match(
         &self,
@@ -33,7 +49,7 @@ impl ValueChunk {
                 if sc.data_type == target {
                     sc.zone.may_match(range)
                 } else if (sc.data_type == DataType::Int64 && target == DataType::Float64)
-                    || target == DataType::Text
+                    || matches!(target, DataType::Text | DataType::Json)
                 {
                     sc.zone.min.is_some() || range.matches(&Value::Null)
                 } else {
@@ -41,10 +57,13 @@ impl ValueChunk {
                 }
             }
             Err(_) => {
-                if residual.is_none() {
-                    range.matches(&Value::Null)
-                } else {
+                if residual.is_some()
+                    || (has_child_subcol(subcols, norm)
+                        && matches!(target, DataType::Text | DataType::Json))
+                {
                     true
+                } else {
+                    range.matches(&Value::Null)
                 }
             }
         }
@@ -105,7 +124,7 @@ impl ValueChunk {
                     }
                     return Ok(());
                 }
-                Err(_) => {
+                Err(_) if !has_child_subcol(subcols, norm) => {
                     let Some(res_chunk) = residual else {
                         for _ in r {
                             out.push(&Value::Null);
@@ -133,6 +152,9 @@ impl ValueChunk {
                     }
                     return Ok(());
                 }
+                // `norm` is a parent of one or more shredded subcolumns: fall through to full
+                // canonical JSON reconstruction so nested objects are extracted losslessly.
+                Err(_) => {}
             }
         }
         let mut raw = Column::with_capacity(DataType::Json, r.len());
@@ -192,7 +214,7 @@ impl ValueChunk {
                     }
                     return Ok(());
                 }
-                Err(_) => {
+                Err(_) if !has_child_subcol(subcols, norm) => {
                     let Some(res_chunk) = residual else {
                         for _ in sel {
                             out.push(&Value::Null);
@@ -216,6 +238,9 @@ impl ValueChunk {
                     }
                     return Ok(());
                 }
+                // `norm` is a parent of one or more shredded subcolumns: fall through to full
+                // canonical JSON reconstruction via `self.get(slot)`.
+                Err(_) => {}
             }
         }
         for &slot in sel {

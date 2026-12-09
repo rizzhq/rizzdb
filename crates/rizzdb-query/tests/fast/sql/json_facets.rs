@@ -1528,3 +1528,229 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         );
     }
 }
+
+/// Cross-representation parity test (row-primary, column-primary memtable, column-primary flushed
+/// and compacted, and JSON-bitmap indexed and reopened) covering `u64 > i64::MAX`, nested parent
+/// object paths (`$.gpu`), float-to-text formatting (`10.0` vs `10`), `-0.0`, JSON arrays, and
+/// deep (`> 8`) paths (`ADR-0049`).
+#[test]
+fn json_shredded_and_bitmap_parity_u64_nested_float_text_and_overflow() {
+    let deep_json = r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":"deep"}}}}}}}}}"#;
+    let inserts = [
+        // 1: pure nested object (100% shredded when flushed: residual == None on uniform chunk)
+        (
+            1,
+            r#"{"brand":"Kinetix","gpu":{"brand":"NVIDIA","vram":24},"price":10.0}"#,
+        ),
+        (
+            2,
+            r#"{"brand":"Solstice","gpu":{"brand":"AMD","vram":16},"price":10.0}"#,
+        ),
+        // 3: integer price `10` (must format as "10", NOT "10.0")
+        (
+            3,
+            r#"{"brand":"Kinetix","gpu":{"brand":"NVIDIA","vram":12},"price":10}"#,
+        ),
+        // 4: u64 > i64::MAX (must NOT be corrupted into 1e19 on column-primary shredding)
+        (4, r#"{"big":10000000000000000001,"brand":"BigInt"}"#),
+        // 5: negative zero `-0.0` and JSON array
+        (5, r#"{"brand":"Edge","neg":-0.0,"tags":["oled","pro"]}"#),
+        // 6: path deeper than MAX_JSON_FLATTEN_DEPTH (8)
+        (6, deep_json),
+    ];
+
+    let queries = [
+        "SELECT id, doc FROM items ORDER BY id ASC",
+        "SELECT id, JSON_TEXT(doc, '$.big') FROM items WHERE JSON_TEXT(doc, '$.big') = '10000000000000000001' ORDER BY id ASC",
+        "SELECT id, JSON_EXTRACT(doc, '$.gpu') FROM items ORDER BY id ASC",
+        "SELECT id, JSON_TEXT(doc, '$.gpu') FROM items WHERE JSON_TEXT(doc, '$.gpu') = '{\"brand\":\"NVIDIA\",\"vram\":24}' ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_EXTRACT(doc, '$.gpu') IS NOT NULL ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_EXTRACT(doc, '$.brand') IS NOT NULL ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_TEXT(doc, '$.gpu.brand') = 'NVIDIA' ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_TEXT(doc, '$.price') = '10.0' ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_TEXT(doc, '$.price') = '10' ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_FLOAT(doc, '$.neg') = 0.0 ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_TEXT(doc, '$.neg') = '-0.0' ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_TEXT(doc, '$.tags') = '[\"oled\",\"pro\"]' ORDER BY id ASC",
+        "SELECT id FROM items WHERE JSON_TEXT(doc, '$.a.b.c.d.e.f.g.h.i') = 'deep' ORDER BY id ASC",
+    ];
+
+    let run_all =
+        |e: &Engine| -> Vec<Vec<Vec<Value>>> { queries.iter().map(|q| query_rows(e, q)).collect() };
+
+    // 1. Reference baseline: Row-primary LSM table.
+    let row_engine = Engine::create(
+        Arc::new(SimVfs::new(801)),
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    execute_sql(
+        &row_engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, doc JSON)",
+    )
+    .unwrap();
+    for (id, j) in inserts {
+        execute_sql(
+            &row_engine,
+            &format!("INSERT INTO items VALUES ({id}, JSON '{j}')"),
+        )
+        .unwrap();
+    }
+    let baseline = run_all(&row_engine);
+
+    // Sanity-check key expectations on baseline itself so we cannot pass via mutual wrongness.
+    assert_eq!(
+        baseline[1],
+        vec![vec![Value::Int64(4), Value::text("10000000000000000001")]],
+        "u64 > i64::MAX must stay exact"
+    );
+    assert_eq!(
+        baseline[3],
+        vec![vec![
+            Value::Int64(1),
+            Value::text(r#"{"brand":"NVIDIA","vram":24}"#)
+        ]],
+        "nested parent path $.gpu must match"
+    );
+    assert_eq!(
+        baseline[7],
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+        "float 10.0 must match '10.0'"
+    );
+    assert_eq!(
+        baseline[8],
+        vec![vec![Value::Int64(3)]],
+        "int 10 must match '10' only"
+    );
+    assert_eq!(
+        baseline[9],
+        vec![vec![Value::Int64(5)]],
+        "-0.0 float == 0.0"
+    );
+    assert_eq!(
+        baseline[10],
+        vec![vec![Value::Int64(5)]],
+        "-0.0 text == '-0.0'"
+    );
+    assert_eq!(
+        baseline[11],
+        vec![vec![Value::Int64(5)]],
+        "array text match"
+    );
+    assert_eq!(
+        baseline[12],
+        vec![vec![Value::Int64(6)]],
+        "depth > 8 path match"
+    );
+
+    // 2. Column-primary: memtable, flushed (separate pure-nested chunk + edge-case chunk so the
+    //    pure-nested chunk has `residual == None`), compacted, JSON-bitmap indexed, and reopened!
+    let col_vfs = SimVfs::new(802);
+    let col_cfg = EngineConfig {
+        row_storage: rizzdb_txn::RowStorage::Column,
+        ..EngineConfig::default()
+    };
+    let col_engine = Engine::create(Arc::new(col_vfs.clone()), col_cfg.clone()).unwrap();
+    execute_sql(
+        &col_engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, doc JSON)",
+    )
+    .unwrap();
+    // Flush rows 1..=2 first into a 100%-shredded (`residual == None`) chunk with nested `gpu.*`
+    // and float `10.0`.
+    for (id, j) in &inserts[..2] {
+        execute_sql(
+            &col_engine,
+            &format!("INSERT INTO items VALUES ({id}, JSON '{j}')"),
+        )
+        .unwrap();
+    }
+    col_engine.checkpoint_flushing().unwrap();
+    // Insert rows 3..=6 into memtable -> test mixed flushed + memtable state.
+    for (id, j) in &inserts[2..] {
+        execute_sql(
+            &col_engine,
+            &format!("INSERT INTO items VALUES ({id}, JSON '{j}')"),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        run_all(&col_engine),
+        baseline,
+        "column-primary mixed flushed + memtable must match baseline"
+    );
+
+    // Flush remaining rows and compact all runs together.
+    col_engine.checkpoint_flushing().unwrap();
+    assert_eq!(
+        run_all(&col_engine),
+        baseline,
+        "column-primary fully flushed must match baseline"
+    );
+
+    // Build JSON bitmap index over flushed shredded chunks and verify parity.
+    execute_sql(
+        &col_engine,
+        "CREATE INDEX idx_items_doc ON items USING BITMAP (doc)",
+    )
+    .unwrap();
+    assert_eq!(
+        run_all(&col_engine),
+        baseline,
+        "column-primary + JsonBitmap (built from shredded runs) must match baseline"
+    );
+
+    // Persist index and reopen from disk, then verify parity again.
+    col_engine.checkpoint_flushing().unwrap();
+    drop(col_engine);
+    let reopened = Engine::open(Arc::new(col_vfs), col_cfg).unwrap();
+    assert_eq!(
+        run_all(&reopened),
+        baseline,
+        "column-primary + persisted JsonBitmap after reopen must match baseline"
+    );
+
+    // Also test a pure-nested table (residual == None across the entire table) for `$.gpu`
+    // both before and after creating a JSON bitmap index.
+    execute_sql(
+        &reopened,
+        "CREATE TABLE pure_nested (id INT PRIMARY KEY, doc JSON)",
+    )
+    .unwrap();
+    execute_sql(
+        &reopened,
+        r#"INSERT INTO pure_nested VALUES
+            (1, JSON '{"gpu":{"brand":"NVIDIA","vram":24}}'),
+            (2, JSON '{"gpu":{"brand":"AMD","vram":16}}')"#,
+    )
+    .unwrap();
+    reopened.checkpoint_flushing().unwrap();
+    let expected_gpu = vec![vec![
+        Value::Int64(1),
+        Value::text(r#"{"brand":"NVIDIA","vram":24}"#),
+    ]];
+    assert_eq!(
+        query_rows(
+            &reopened,
+            r#"SELECT id, JSON_TEXT(doc, '$.gpu') FROM pure_nested WHERE JSON_TEXT(doc, '$.gpu') = '{"brand":"NVIDIA","vram":24}'"#
+        ),
+        expected_gpu,
+        "pure-nested shredded chunk with residual=None must reconstruct $.gpu"
+    );
+    execute_sql(
+        &reopened,
+        "CREATE INDEX idx_pure_nested ON pure_nested USING BITMAP (doc)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &reopened,
+            r#"SELECT id, JSON_TEXT(doc, '$.gpu') FROM pure_nested WHERE JSON_TEXT(doc, '$.gpu') = '{"brand":"NVIDIA","vram":24}'"#
+        ),
+        expected_gpu,
+        "pure-nested JsonBitmap built from shredded runs must reconstruct $.gpu"
+    );
+}
