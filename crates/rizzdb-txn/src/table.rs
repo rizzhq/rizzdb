@@ -1246,6 +1246,11 @@ impl LsmStorage {
         self.0.open_bulk_runs(load_ts, built)
     }
 
+    /// Atomically reserves row sequences `0..count` for a direct-run bulk load if untouched.
+    pub(crate) fn try_claim_bulk_sequence(&self, count: u64) -> bool {
+        self.0.try_claim_bulk_sequence(count)
+    }
+
     /// Publishes an installed bulk load into the live LSM authority.
     pub(crate) fn install_bulk_load(
         &self,

@@ -3,7 +3,7 @@ id: ADR-0051
 title: "Direct-run bulk load and Executor-based parallel encoding and index builds"
 status: accepted
 created: 2026-12-09
-issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp]
+issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w]
 ---
 
 # ADR-0051 — Direct-run bulk load and Executor-based parallel encoding and index builds
@@ -57,3 +57,28 @@ concurrency through `Executor`).
 - Direct-run `bulk_load` is the sole WAL-bypassing write path in the engine; any feature assuming
   every state transition after an older manifest is WAL-replayed (specifically `ADR-0040` online
   backup) must coordinate with it (`ISS-q8k5`).
+
+## Amendments
+
+### 2026-12-09, ISS-5w3w
+
+Hardened direct-run `bulk_load` under concurrent writers and crashes:
+
+1. **Table-level conflict horizon:** direct install records `(table, load_ts)` in
+   `ConflictTable::record_bulk_load` (pruned via `Entry::BulkLoad(table)` at `conflict_horizon`),
+   causing any concurrent transaction with `read_ts < load_ts` that writes to `table` to abort with
+   `WriteConflict` instead of inserting duplicate primary keys.
+2. **Exact `replay_from == t0` precondition:** before emitting `RaiseReplayFrom { ts: load_ts }`
+   for other tables, both the pre-check and the exclusive `bulk_gate` + `manifest` check require
+   `previous.checkpoint_ts == t0` and every other table entry's `replay_from() == t0` (so no
+   WAL-only commit after an older freeze is ever skipped on crash recovery).
+3. **Atomic sequence reservation & ranked lock:** `CommitPipeline::bulk_gate` is ranked at
+   `locks::rank::BULK_GATE` (4, strictly between `MAINTENANCE` (3) and `COMMIT` (5) / `MANIFEST`
+   (6)), and direct install atomically CASes `next_sequence` (`0 -> count`) before installing the
+   manifest edit (`install_bulk_load` uses `fetch_max`), preventing `RowId` collisions with
+   lock-free `Txn::insert` allocations.
+4. **Transparent staged-run fallback:** if a concurrent commit, backup hold, lagging `replay_from`,
+   or sequence claim races during `bulk_load_write`, `bulk_load` releases the locks, streams the
+   already-validated rows out of the staged `Rows` runs into WAL-logged 5,000-row MVCC batches,
+   and retires the temporary files rather than failing with `WriteConflict` after consuming the
+   caller's iterator.

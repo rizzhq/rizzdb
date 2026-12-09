@@ -153,8 +153,12 @@ pub mod rank {
     pub const GC: u8 = 2;
     /// A representation's maintenance mutex (and the compaction and `flush` mutexes).
     pub const MAINTENANCE: u8 = 3;
+    /// The bulk-load gate (`CommitPipeline::bulk_gate`, ADR-0051): shared by commit sections,
+    /// exclusive while direct `bulk_load` installs its manifest edit and advances commit
+    /// watermarks.
+    pub const BULK_GATE: u8 = 4;
     /// The commit mutex.
-    pub const COMMIT: u8 = 4;
+    pub const COMMIT: u8 = 5;
     /// The manifest mutex (`EngineInner::manifest`): never taken while a commit or authority
     /// lock is held.
     pub const MANIFEST: u8 = 6;
@@ -876,7 +880,7 @@ mod tests {
     /// A lower rank after a higher one panics (debug builds).
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock of rank 2 taken while holding rank 4")]
+    #[should_panic(expected = "lock of rank 2 taken while holding rank 5")]
     fn a_lower_rank_after_a_higher_one_panics() {
         let _commit = ranked(rank::COMMIT);
         let _gc = ranked(rank::GC);
@@ -885,7 +889,7 @@ mod tests {
     /// An equal rank other than the gate, the authority and the leaves panics (debug builds).
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock of rank 4 taken while holding rank 4")]
+    #[should_panic(expected = "lock of rank 5 taken while holding rank 5")]
     fn an_equal_rank_elsewhere_panics() {
         let _a = ranked(rank::COMMIT);
         let _b = ranked(rank::COMMIT);
@@ -894,7 +898,7 @@ mod tests {
     /// `assert_not_held` panics while a listed rank is held (debug builds).
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "engine bug: the manifest while holding ranks [4]")]
+    #[should_panic(expected = "engine bug: the manifest while holding ranks [5]")]
     fn assert_not_held_panics_for_a_held_rank() {
         let _commit = ranked(rank::COMMIT);
         assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "the manifest");

@@ -2,6 +2,7 @@
 mod background_errors;
 mod backup;
 mod batch_stream;
+mod bulk_load;
 mod carry_forward;
 #[path = "../common/mod.rs"]
 mod common;

@@ -248,8 +248,7 @@ impl EngineInner {
                 maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
                 // lock: leaf (commit priority condvar)
                 priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
-                // lock: temporary unranked direct bulk_load gate (ADR-0051)
-                bulk_gate: std::sync::RwLock::new(()),
+                bulk_gate: RwLock::new(()),
                 // lock: rank::COMMIT (CommitSection)
                 section: std::sync::Mutex::new(CommitSection {
                     durable,
