@@ -371,6 +371,105 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "qdjz-bug.md", issue("qdjz"))
         self.assertEqual(records.check_commits(self.loaded(), commits), [])
 
+    def test_adr_new_defaults_accepted_and_placeholders_are_checked(self) -> None:
+        self.write(self.issues, "4k9m-a.md", issue("4k9m"))
+        accepted = records.new(
+            records.ADR, [], "Use thing", {"issue": "ISS-4k9m"}, self.adrs, "2026-12-09",
+            issues_records=records.load(records.ISSUE, self.issues),
+        )
+        self.assertIn("status: accepted\n", accepted.read_text(encoding="utf-8"))
+        self.assertEqual(len(records.check_adr_placeholders(self.loaded())), 1)
+
+        proposed = records.new(
+            records.ADR, records.load(records.ADR, self.adrs), "Draft idea", {"proposed": "1"},
+            self.adrs, "2026-12-09",
+        )
+        self.assertIn("status: proposed\n", proposed.read_text(encoding="utf-8"))
+        self.assertEqual(len(records.check_adr_placeholders(self.loaded())), 2)
+
+        for p in (accepted, proposed):
+            text = p.read_text(encoding="utf-8")
+            for ph in records.ADR_PLACEHOLDERS:
+                text = text.replace(ph, "Real content.")
+            p.write_text(text, encoding="utf-8")
+        self.assertEqual(records.check_adr_placeholders(self.loaded()), [])
+
+    def test_amend_adr_appends_section_and_cross_links(self) -> None:
+        self.write(self.issues, "4k9m-a.md", issue("4k9m"))
+        self.write(self.issues, "7p2c-b.md", issue("7p2c"))
+        self.write(self.adrs, "0001-a.md", adr(1))
+        path = records.amend_adr(
+            records.load(records.ADR, self.adrs),
+            "ADR-0001",
+            "ISS-4k9m",
+            records.load(records.ISSUE, self.issues),
+            today="2026-12-09",
+        )
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("issues: [ISS-4k9m]\n", text)
+        self.assertIn("## Amendments\n\n### 2026-12-09, ISS-4k9m\n", text)
+        self.assertIn("adrs: [ADR-0001]\n", (self.issues / "4k9m-a.md").read_text(encoding="utf-8"))
+        self.assertEqual(len(records.check_adr_placeholders(self.loaded())), 1)
+
+        # Second amendment reuses existing `## Amendments` heading rather than duplicating it.
+        records.amend_adr(
+            records.load(records.ADR, self.adrs),
+            "ADR-0001",
+            "ISS-7p2c",
+            records.load(records.ISSUE, self.issues),
+            today="2026-12-10",
+        )
+        text2 = path.read_text(encoding="utf-8")
+        self.assertEqual(text2.count("## Amendments"), 1)
+        self.assertIn("issues: [ISS-4k9m, ISS-7p2c]\n", text2)
+        self.assertIn("### 2026-12-10, ISS-7p2c\n", text2)
+        self.assertIn("adrs: [ADR-0001]\n", (self.issues / "7p2c-b.md").read_text(encoding="utf-8"))
+
+    def test_milestone_notes_detects_ready_active_and_done_planned(self) -> None:
+        self.write(self.ms, "0001-act.md", milestone(1, "active"))
+        self.write(self.ms, "0002-plan.md", milestone(2, "planned", sections="## Goal"))
+        self.write(self.issues, "0001-a.md",
+                   issue(1, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+        self.write(self.issues, "0002-b.md",
+                   issue(2, "done", priority="", extra="milestone: MS-0002\n", section="## Outcome"))
+        notes = records.milestone_notes(self.loaded())
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any("active milestone MS-0001 has 0 open issues" in n for n in notes))
+        self.assertTrue(any("planned milestone MS-0002 has all 1 issues done" in n for n in notes))
+
+        # Adding an open issue to MS-0001 clears its ready-to-close note.
+        self.write(self.issues, "0003-c.md", issue(3, "planned", extra="milestone: MS-0001\n"))
+        notes2 = records.milestone_notes(self.loaded())
+        self.assertEqual(len(notes2), 1)
+        self.assertIn("MS-0002", notes2[0])
+
+    def test_working_paths_ignores_pushed_head_and_structural_hints_match_dirs(self) -> None:
+        base = Path(self.tmp.name)
+        origin = base / "origin_wp"
+        clone = base / "clone_wp"
+        origin.mkdir()
+
+        def git(cwd: Path, *args: str) -> None:
+            subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+        git(origin, "init", "-b", "main")
+        git(origin, "config", "user.name", "Test")
+        git(origin, "config", "user.email", "test@example.com")
+        (origin / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        git(origin, "add", "Cargo.toml")
+        git(origin, "commit", "-m", "Touch Cargo.toml")
+        subprocess.run(["git", "clone", f"file://{origin}", str(clone)], check=True, capture_output=True)
+        # No unpushed commits and clean working tree -> must NOT report pushed HEAD's Cargo.toml.
+        self.assertEqual(records.working_paths(clone), [])
+        # Uncommitted change IS reported.
+        (clone / "README.md").write_text("hi\n", encoding="utf-8")
+        self.assertEqual(records.working_paths(clone), ["README.md"])
+
+        self.assertTrue(records._is_structural_path("crates/rizzdb/src/lib.rs"))
+        self.assertTrue(records._is_structural_path("crates/rizzdb-query/src/sql/plan.rs"))
+        self.assertTrue(records._is_structural_path(".github/workflows/ci.yml"))
+        self.assertFalse(records._is_structural_path("docs/issues/4k9m-a.md"))
+
 
 if __name__ == "__main__":
     unittest.main()

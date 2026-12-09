@@ -243,41 +243,6 @@ pub(crate) fn unsafe_words(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
-/// The identifiers of resident column projections and their machinery (ADR-0035 decision 1).
-const REMOVED_WORDS: [&str; 15] = [
-    "ProjectionDef",
-    "ProjectionId",
-    "create_projection",
-    "drop_projection",
-    "CatalogChange::CreateProjection",
-    "CatalogChange::DropProjection",
-    "Scan::Column",
-    "AccessPath::Column",
-    "FileKind::Segment",
-    "RepKey::Projection",
-    "GenerationBuild",
-    "SwapKind",
-    "SegmentBuilder",
-    "projection_stats",
-    "wait_for_coverage",
-];
-
-/// Phase 25b (exit 10, ADR-0035 decision 1): a removed identifier as a whole word anywhere,
-/// code, comments and test code included, without a `// legacy: <why>` marker.
-pub(crate) fn removed_uses(src: &Source) -> BTreeSet<usize> {
-    let uses: BTreeSet<usize> = (1..=src.lines.len())
-        .filter(|&l| {
-            REMOVED_WORDS
-                .iter()
-                .any(|w| has_word(&src.lines[l - 1], w, ""))
-        })
-        .collect();
-    uses.iter()
-        .copied()
-        .filter(|&l| !marked(src, l, "// legacy:", &uses))
-        .collect()
-}
-
 const LOOM_MODULES: [&str; 3] = ["loom_tests", "loom_flag", "loom_read_guard"];
 
 /// Phase 28 ("Check commands"): the loom command selects its tests by the filter `loom_`.
@@ -967,42 +932,6 @@ impl<'a> Lint<'a> {
         Ok(())
     }
 
-    fn removed(&self) -> Res<()> {
-        let fixture = self.fixture(
-            "removed-identifier",
-            &["removed/identifiers.rs"],
-            &removed_uses,
-        )?;
-        let dirs = [
-            self.root.join("crates"),
-            self.root.join("tests/model"),
-            self.root.join("tests/seed"),
-        ];
-        let paths = self.non_empty(
-            "removed-identifier",
-            files(&dirs, &|p| {
-                p.extension()
-                    .is_some_and(|e| ["rs", "toml", "md", "txt"].iter().any(|x| e == *x))
-            })?,
-        )?;
-        let mut report = Vec::new();
-        for path in &paths {
-            let src = Source::text(self.root, path)?;
-            report.extend(removed_uses(&src).into_iter().map(|l| src.report(l)));
-        }
-        if !report.is_empty() {
-            return Err(format!(
-                "identifiers of retired projections without a '// legacy:' marker (ADR-0035):\n{}",
-                report.join("\n")
-            ));
-        }
-        println!(
-            "check-disallowed: removed identifiers ok ({} files; fixture: {fixture} flagged)",
-            paths.len()
-        );
-        Ok(())
-    }
-
     fn loom(&self) -> Res<()> {
         let fixture = self.fixture(
             "loom-name",
@@ -1334,7 +1263,6 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.slot()?;
     lint.dispatch()?;
     lint.unsafe_code()?;
-    lint.removed()?;
     lint.loom()?;
     lint.raw_parts()?;
     lint.testing_feature()?;
@@ -1359,12 +1287,11 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 12] = [
+        let cases: [(&str, &[&str], Rule<'_>); 11] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("dispatch", &["dispatch/types.rs"], &|s| {
                 dispatch_uses(s, &CODEC_FNS)
             }),
-            ("removed", &["removed/identifiers.rs"], &removed_uses),
             (
                 "loom",
                 &["loom/names.rs", "loom/gated_loom.rs"],

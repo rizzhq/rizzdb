@@ -1,48 +1,29 @@
 #!/usr/bin/env python3
 """The project's records: milestones (`MS-NNNN`, docs/milestones/), issues (`ISS-XXXX`,
 docs/issues/) and decisions (`ADR-NNNN`, docs/adr/). One file per record, `<id>-<slug>.md`, with
-its state in a front matter; see the README of each directory. New issues get a random 4-character
-lowercase Crockford Base32 ID containing at least one letter so parallel sessions do not collide
-(historical issues remain 4-digit sequential). Milestones and ADRs remain
-4-digit sequential and check `origin/main` before allocating the next ID.
+its state in front matter; see `docs/development-process.md`.
 
 Usage:
-  scripts/records.py issue list [--milestone MS-NNNN|active] [--status S[,S]] [--priority P1]
-                                [--all]
-      Open issues (in progress, then planned) by priority, creation date and id; `--all` adds the
-      done ones; `--milestone active` is the active milestone's.
+  scripts/records.py issue list [--milestone MS-NNNN|active] [--status S[,S]] [--priority P1] [--all]
   scripts/records.py issue next
-      The issue to work on: the one in progress, else a planned P0 issue of any milestone or
-      none, else the highest priority (then oldest created, then lowest id) planned issue of the
-      active milestone; only an issue whose dependencies are done.
   scripts/records.py {milestone|adr} list [--status S[,S]] [--all]
   scripts/records.py {issue|milestone|adr} next-id
   scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends ISS-0044,...]
                      [--split-from ISS-0044]
-  scripts/records.py adr new TITLE [--issue ISS-XXXX[,...]]
-      Write the record with a free id and print its path. For an ADR, `--issue` sets
-      `issues: [...]` and appends the new ADR id to each named issue's `adrs:` front matter.
+  scripts/records.py adr new TITLE [--issue ISS-XXXX[,...]] [--proposed]
+      Write an accepted ADR (or `proposed` with `--proposed`) and link any `--issue` records.
+  scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX[,...]
+      Append a dated `### YYYY-MM-DD, ISS-XXXX` stub under `## Amendments` and cross-link front matter.
   scripts/records.py milestone new TITLE
-      Write the milestone record with the next free id and print its path.
   scripts/records.py issue start ISS-XXXX
-      Set a planned issue `in-progress` (commit it with the first work); names any other issue
-      already in progress, which another session may be working on.
   scripts/records.py issue close ISS-XXXX
-      Set an open issue `done` with today's `closed: YYYY-MM-DD` (requires `## Outcome`), and
-      print closeout reminders (ADR link check, open suggestion count) on stderr.
+      Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`) and print
+      non-blocking closeout reminders (ADR hints, open suggestions, milestone-drift notes).
   scripts/records.py suggest CONTEXT TEXT
-      Append `- YYYY-MM-DD (CONTEXT): TEXT` under `## Open` in docs/suggestions.md after
-      checking that every referenced record id exists.
   scripts/records.py check
-      Every record parses and has allowed values, its heading and sections; ids are unique and
-      match the file names; every reference in a front matter names a record of its kind that
-      exists; every ADR that amends another is listed in that ADR's `amended-by`; at most one
-      milestone is active; every entry of docs/suggestions.md's `## Open` has its form
-      (`- YYYY-MM-DD (context): text`) and names only records that exist. Prints the open
-      suggestion count alongside `ok`. Exit status 1 with the errors otherwise. Also: no open
-      issue's `## Goal` is still the text `issue new` writes, and no commit of `origin/main..HEAD`
-      (or HEAD alone) works on an issue (its subject ends `(ISS-XXXX)`) that is still `planned`
-      (`issue start` it).
+      Validate every record, cross-reference, template placeholder (open issues and ADRs),
+      unpushed commit status, and suggestion-box entry; print open suggestion count and any
+      non-blocking milestone-drift notes.
 """
 
 from __future__ import annotations
@@ -288,6 +269,11 @@ def check(records: list[Record]) -> list[str]:
 
 
 GOAL_TEMPLATE = "What is wrong or missing now, with the figure or case that shows it, and what"
+ADR_PLACEHOLDERS = (
+    "What problem forces a decision now? Which constraints apply?",
+    "The decision, stated so that an implementer can follow it.",
+    "Describe what changed and why.",
+)
 SUBJECT_ISSUE = re.compile(r"\((ISS-[0-9a-hjkmnp-tv-z]{4})\)\s*$")
 
 
@@ -298,6 +284,43 @@ def check_open_goals(records: list[Record]) -> list[str]:
         for r in records
         if r.kind is ISSUE and r.status != "done" and GOAL_TEMPLATE in r.body
     ]
+
+
+def check_adr_placeholders(records: list[Record]) -> list[str]:
+    """No ADR leaves template placeholder text unfilled."""
+    return [
+        f"adr/{r.path.name}: still contains template placeholder text"
+        for r in records
+        if r.kind is ADR and any(p in r.body for p in ADR_PLACEHOLDERS)
+    ]
+
+
+def milestone_notes(records: list[Record]) -> list[str]:
+    """Non-blocking hygiene notes when a milestone has drifted from its issues' state."""
+    issues_by_ms: dict[str, list[Record]] = {}
+    for r in records:
+        if r.kind is ISSUE:
+            ms = r.fields.get("milestone", "")
+            if ms:
+                issues_by_ms.setdefault(ms, []).append(r)
+    notes: list[str] = []
+    for r in records:
+        if r.kind is not MILESTONE:
+            continue
+        ms_issues = issues_by_ms.get(r.id, [])
+        if not ms_issues:
+            continue
+        open_count = sum(1 for i in ms_issues if i.status != "done")
+        if r.status == "active" and open_count == 0:
+            notes.append(
+                f"active milestone {r.id} has 0 open issues ({len(ms_issues)}/{len(ms_issues)} done)"
+                " — ready to close with the user"
+            )
+        elif r.status == "planned" and open_count == 0:
+            notes.append(
+                f"planned milestone {r.id} has all {len(ms_issues)} issues done — close or drop it"
+            )
+    return notes
 
 
 def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -> list[str]:
@@ -319,9 +342,9 @@ def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -
     return errors
 
 
-def unpushed_commits(root: Path = ROOT) -> list[tuple[str, list[str]]]:
-    """Subject and changed paths of each commit of `origin/main..HEAD`, or of HEAD alone where
-    that range is empty or unknown (a shallow CI checkout); none outside a git checkout.
+def unpushed_commits(root: Path = ROOT, fallback_head: bool = True) -> list[tuple[str, list[str]]]:
+    """Subject and changed paths of each commit of `origin/main..HEAD` (or of HEAD alone when
+    `fallback_head` is True and that range is empty or unknown, e.g. on a shallow CI checkout).
     Shallow-boundary commits (parent truncated by e.g. `fetch-depth: 1`) are skipped because
     `git show` diffs them against the empty tree and lists every file in the repository."""
     def git(*args: str) -> list[str] | None:
@@ -332,7 +355,10 @@ def unpushed_commits(root: Path = ROOT) -> list[tuple[str, list[str]]]:
     shallow_file = (root / shallow_lines[0]) if shallow_lines else None
     shallow = (set(shallow_file.read_text(encoding="utf-8").splitlines())
                if shallow_file and shallow_file.is_file() else set())
-    shas = git("rev-list", "origin/main..HEAD") or git("rev-parse", "HEAD") or []
+    shas = git("rev-list", "origin/main..HEAD")
+    if not shas and fallback_head:
+        shas = git("rev-parse", "HEAD")
+    shas = shas or []
     commits = []
     for sha in shas:
         if sha in shallow:
@@ -380,12 +406,26 @@ SUGGESTION_TRIAGE_THRESHOLD = 5
 STRUCTURAL_HINTS = (
     "Cargo.toml",
     "web/package.json",
+    "crates/rizzdb/src/lib.rs",
     "/codec.rs",
     "/format.rs",
     "/fts.rs",
+    "/manifest.rs",
     "/schema.rs",
     "/wire.rs",
+    "crates/rizzdb-query/src/sql/",
+    ".github/workflows/",
 )
+
+
+def _is_structural_path(path: str) -> bool:
+    for hint in STRUCTURAL_HINTS:
+        if hint.endswith("/"):
+            if path.startswith(hint) or f"/{hint}" in path:
+                return True
+        elif path == hint or path.endswith(hint):
+            return True
+    return False
 
 
 def _open_suggestion_lines(text: str) -> tuple[bool, list[str]]:
@@ -452,31 +492,77 @@ def add_suggestion(path: Path, context: str, text: str, ids: set[str],
     return entry
 
 
-def link_issue_adr(issue_path: Path, adr_id: str) -> bool:
-    """Add `adr_id` to an issue's `adrs: [...]` front matter; returns True if modified."""
-    text = issue_path.read_text(encoding="utf-8")
+def link_front_matter_list(path: Path, key: str, item_id: str) -> bool:
+    """Add `item_id` to a record's `<key>: [...]` front-matter list; returns True if modified."""
+    text = path.read_text(encoding="utf-8")
     m = re.match(r"(---\n)(.*?)(\n---\n.*)", text, re.DOTALL)
     if not m:
-        raise ValueError(f"{issue_path.name}: no front matter")
+        raise ValueError(f"{path.name}: no front matter")
     fm_lines = m.group(2).split("\n")
+    prefix = f"{key}:"
     for idx, line in enumerate(fm_lines):
-        if line.startswith("adrs:"):
+        if line.startswith(prefix):
             existing = REF.findall(line)
-            if adr_id in existing:
+            if item_id in existing:
                 return False
-            existing.append(adr_id)
-            fm_lines[idx] = "adrs: " + ref_list(existing)
-            issue_path.write_text(m.group(1) + "\n".join(fm_lines) + m.group(3), encoding="utf-8")
+            existing.append(item_id)
+            fm_lines[idx] = f"{key}: " + ref_list(existing)
+            path.write_text(m.group(1) + "\n".join(fm_lines) + m.group(3), encoding="utf-8")
             return True
-    fm_lines.append(f"adrs: [{adr_id}]")
-    issue_path.write_text(m.group(1) + "\n".join(fm_lines) + m.group(3), encoding="utf-8")
+    fm_lines.append(f"{key}: [{item_id}]")
+    path.write_text(m.group(1) + "\n".join(fm_lines) + m.group(3), encoding="utf-8")
     return True
 
 
-def working_paths() -> list[str]:
-    """Paths touched in unpushed commits or the current working tree (best effort)."""
-    paths: set[str] = {p for _, ps in unpushed_commits() for p in ps}
-    p = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
+def link_issue_adr(issue_path: Path, adr_id: str) -> bool:
+    """Add `adr_id` to an issue's `adrs: [...]` front matter; returns True if modified."""
+    return link_front_matter_list(issue_path, "adrs", adr_id)
+
+
+def _parse_issue_ids(raw: str, issues_records: list[Record] | None) -> tuple[list[str], list[Record]]:
+    issue_ids = REF.findall(raw)
+    leftover = REF.sub("", raw).replace(",", "").strip()
+    if not issue_ids or leftover or any(not i.startswith("ISS-") for i in issue_ids):
+        raise ValueError(f"--issue {raw!r} is not one or more ISS-XXXX")
+    linked: list[Record] = []
+    if issues_records is not None:
+        by_id = {r.id: r for r in issues_records if r.kind is ISSUE}
+        for iid in issue_ids:
+            if iid not in by_id:
+                raise ValueError(f"issue {iid!r} does not exist")
+            linked.append(by_id[iid])
+    return issue_ids, linked
+
+
+def amend_adr(records: list[Record], adr_id: str, raw_issues: str,
+              issues_records: list[Record], today: str | None = None) -> Path:
+    """Append a dated amendment stub to `adr_id` and cross-link the ADR and issue front matters."""
+    adr_rec = next((x for x in records if x.kind is ADR and x.id == adr_id), None)
+    if adr_rec is None:
+        raise ValueError(f"{adr_id} does not exist")
+    issue_ids, linked_issues = _parse_issue_ids(raw_issues, issues_records)
+    date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
+    for iid in issue_ids:
+        link_front_matter_list(adr_rec.path, "issues", iid)
+    text = adr_rec.path.read_text(encoding="utf-8").rstrip("\n")
+    heading = f"### {date}, {', '.join(issue_ids)}"
+    stub = f"\n\n{heading}\n\nDescribe what changed and why.\n"
+    if "\n## Amendments\n" in text or text.endswith("\n## Amendments"):
+        updated = text + stub
+    else:
+        updated = text + "\n\n## Amendments" + stub
+    adr_rec.path.write_text(updated, encoding="utf-8")
+    for issue_rec in linked_issues:
+        link_issue_adr(issue_rec.path, adr_id)
+    return adr_rec.path
+
+
+def working_paths(root: Path = ROOT) -> list[str]:
+    """Paths touched in unpushed commits (`origin/main..HEAD`) or the working tree (best effort).
+    Never falls back to `HEAD` when `origin/main..HEAD` is empty, avoiding false positives from
+    the previous commit."""
+    paths: set[str] = {p for _, ps in unpushed_commits(root, fallback_head=False) for p in ps}
+    p = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
                        capture_output=True, text=True, check=False)
     if p.returncode == 0:
         for line in p.stdout.splitlines():
@@ -486,19 +572,18 @@ def working_paths() -> list[str]:
 
 
 def close_reminders(record: Record, open_suggestions: int,
-                    paths: list[str] | None = None) -> list[str]:
-    """Non-blocking closeout reminders for ADR coverage and the suggestion box."""
+                    paths: list[str] | None = None,
+                    records: list[Record] | None = None) -> list[str]:
+    """Non-blocking closeout reminders for ADR coverage, suggestion box, and milestone hygiene."""
     notes: list[str] = []
     if not record.refs("adrs"):
-        touched = [
-            p for p in (paths or [])
-            if any(p == h or p.endswith(h) for h in STRUCTURAL_HINTS)
-        ]
+        touched = [p for p in (paths or []) if _is_structural_path(p)]
         if touched:
             sample = ", ".join(touched[:4]) + ("…" if len(touched) > 4 else "")
             notes.append(
                 f"no 'adrs:' linked and changes touch {sample} — check whether an ADR or "
-                f"amendment is needed (scripts/records.py adr new TITLE --issue {record.id})"
+                f"amendment is needed (scripts/records.py adr new TITLE --issue {record.id} "
+                f"or adr amend ADR-NNNN --issue {record.id})"
             )
         else:
             notes.append(
@@ -514,6 +599,8 @@ def close_reminders(record: Record, open_suggestions: int,
         f"suggestions box has {open_suggestions} open ({triage}); include "
         "'Friction / suggestions:' in the close report"
     )
+    if records is not None:
+        notes.extend(milestone_notes(records))
     return notes
 
 
@@ -670,19 +757,10 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
                   "## Goal", "", "Why this milestone, and what will be true at its end. Exit criteria",
                   "and a protocol are set with the user before it becomes active.", ""]
     else:
-        lines += ["status: proposed", f"created: {date}"]
+        adr_status = "proposed" if options.get("proposed") else "accepted"
+        lines += [f"status: {adr_status}", f"created: {date}"]
         if options.get("issue"):
-            raw = options["issue"]
-            issue_ids = REF.findall(raw)
-            leftover = REF.sub("", raw).replace(",", "").strip()
-            if not issue_ids or leftover or any(not i.startswith("ISS-") for i in issue_ids):
-                raise ValueError(f"--issue {raw!r} is not one or more ISS-XXXX")
-            if issues_records is not None:
-                by_id = {r.id: r for r in issues_records if r.kind is ISSUE}
-                for iid in issue_ids:
-                    if iid not in by_id:
-                        raise ValueError(f"issue {iid!r} does not exist")
-                    linked_issues.append(by_id[iid])
+            issue_ids, linked_issues = _parse_issue_ids(options["issue"], issues_records)
             lines.append("issues: " + ref_list(issue_ids))
         lines += ["---", "", f"# {rid} — {title}", ""]
         for section, text in [
@@ -730,7 +808,7 @@ def main(argv: list[str]) -> int:
     try:
         if argv[:1] == ["check"]:
             records = load_all()
-            errors = check(records) + check_open_goals(records)
+            errors = check(records) + check_open_goals(records) + check_adr_placeholders(records)
             errors += check_commits(records, unpushed_commits())
             suggestions = ROOT / "docs/suggestions.md"
             open_suggestions = 0
@@ -744,6 +822,8 @@ def main(argv: list[str]) -> int:
                 return 1
             suffix = " — triage due" if open_suggestions >= SUGGESTION_TRIAGE_THRESHOLD else ""
             print(f"records: {len(records)} ok (suggestions: {open_suggestions} open{suffix})")
+            for note in milestone_notes(records):
+                print(f"records: note: {note}", file=sys.stderr)
             return 0
         if argv[:1] == ["suggest"]:
             if len(argv) != 3:
@@ -794,13 +874,25 @@ def main(argv: list[str]) -> int:
                 if suggestions.exists()
                 else 0
             )
-            for note in close_reminders(closed_rec, open_suggestions, working_paths()):
+            all_records = load(ISSUE) + load(MILESTONE)
+            for note in close_reminders(
+                closed_rec, open_suggestions, working_paths(), records=all_records
+            ):
                 print(f"closeout: {note}", file=sys.stderr)
+        elif cmd == "amend" and kind is ADR:
+            raw_issue = option(args, "--issue")
+            if not raw_issue or len(args) != 1:
+                raise ValueError("amend takes ADR-NNNN --issue ISS-XXXX[,...]")
+            path = amend_adr(records, args[0], raw_issue, load(ISSUE))
+            print(path.relative_to(ROOT))
         elif cmd == "next-id":
             remote_names = _remote_names_for_alloc(kind, records)
             print(next_id(kind, records, extra_names=remote_names))
         elif cmd == "new":
             options = {}
+            if kind is ADR and "--proposed" in args:
+                args.remove("--proposed")
+                options["proposed"] = "1"
             for name in ("priority", "milestone", "depends", "split-from", "issue"):
                 value = option(args, f"--{name}")
                 if value is not None:

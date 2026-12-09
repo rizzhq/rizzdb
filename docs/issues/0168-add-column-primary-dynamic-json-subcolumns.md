@@ -6,6 +6,7 @@ priority: P1
 depends: [ISS-0167]
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0049]
 ---
 
 # ISS-0168 — Add column-primary dynamic JSON subcolumns (JsonShredded) and subcolumn pushdown

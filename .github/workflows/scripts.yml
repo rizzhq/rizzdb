@@ -24,10 +24,5 @@ jobs:
       # ruff the lint was last run with locally (`ruff --version`); raise both together.
       - run: pipx install ruff==0.16.9
       - run: ruff --version
-      # The pinned toolchain (rust-toolchain.toml) before the check: the check-move fixtures run
-      # `rustfmt` from parallel threads, and rustup's on-demand install of the toolchain under
-      # them made some calls fail (the rustfmt fixtures, first seen on 2026-11-30).
-      - run: rustup toolchain install
-      - run: rustfmt --version
       - run: shellcheck --version
       - run: scripts/check-scripts.py

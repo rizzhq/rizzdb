@@ -6,6 +6,7 @@ priority: P1
 depends: []
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0049]
 ---
 
 # ISS-0169 — Add dynamic JSON path bitmap index, JSON full-text indexing, and disjunctive JSON facets

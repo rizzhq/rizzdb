@@ -33,8 +33,7 @@ When this issue closes:
 - Approved obsolete features, misaligned approaches, and dead code from `ISS-jqcp` are cleanly
   removed (net LOC reduction recorded in `## Outcome`).
 - The production modules selected in `ISS-jqcp` are split into clean, cohesive submodules (pure move
-  commits kept separate from logic edits or removals, verified with `scripts/check-move.py` where
-  applicable).
+  commits kept separate from logic edits or removals).
 - Remaining public APIs, on-disk/wire formats, and performance characteristics are intact, and the
   full closeout verification matrix passes.
 

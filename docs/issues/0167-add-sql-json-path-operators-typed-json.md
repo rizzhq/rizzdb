@@ -6,6 +6,7 @@ priority: P1
 depends: []
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0049]
 ---
 
 # ISS-0167 — Add SQL JSON path operators, typed JSON extractors, and CAST

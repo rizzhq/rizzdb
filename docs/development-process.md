@@ -93,18 +93,21 @@ issues. Commits of an issue end their subject with its ID:
 ### ADR lifecycle
 
 Write a concise ADR (~30–60 lines, as in `ADR-0045`; `scripts/records.py adr new "Title" --issue
-ISS-XXXX`) or a dated amendment whenever a change makes or alters a significant architectural,
-design, contract, or stack decision — anything that shapes future work, crosses subsystem
-boundaries, commits to a persisted/wire/public contract, or deliberately rejects a major
-alternative (for example: on-disk or wire formats, crate/subsystem boundaries, public API or
-SQL/DDL semantics, concurrency/recovery/memory-budget mechanisms, toolchain/stack choices, or
-deliberate non-choices). Skip ADRs for local optimizations within an existing design, bug fixes,
-and UI polish.
+ISS-XXXX`, which defaults to `status: accepted` — pass `--proposed` for a draft) or a dated
+amendment (`scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX`) whenever a change makes or
+alters a significant architectural, design, contract, or stack decision — anything that shapes
+future work, crosses subsystem boundaries, commits to a persisted/wire/public contract, or
+deliberately rejects a major alternative (for example: on-disk or wire formats, crate/subsystem
+boundaries, public API or SQL/DDL semantics, concurrency/recovery/memory-budget mechanisms,
+toolchain/stack choices, or deliberate non-choices). Skip ADRs for local optimizations within an
+existing design, bug fixes, and UI polish.
 
 The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR
 (`superseded-by` in the old one's front matter); anything smaller is a dated amendment in the
 same commit as the change (`amended-by` when another ADR amends it). An ADR never promises what
-the code does not do.
+the code does not do. `scripts/records.py check` refuses ADRs with unfilled template placeholders
+and prints non-blocking notes when an active milestone has 0 open issues or a planned milestone
+has all issues done.
 
 ## Work
 
@@ -133,7 +136,8 @@ the code does not do.
   locally too when changing public docs/API or `#[cfg(feature = "testing")]` (CI `fast` always
   checks them).
 - **At issue close, once:** the full checks of `AGENTS.md` (`scripts/check-closeout.py` or
-  `nightly.yml`) and a crash campaign.
+  `nightly.yml`), plus a crash campaign (`scripts/crash-campaign.py`) when touching durability
+  or recovery.
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.

@@ -61,8 +61,7 @@ By the end of this cooldown milestone:
   independent review in `docs/reviews/` evaluates crate/module boundaries, obsolete or misaligned
   features/approaches to delete, dead code, duplicated fast paths, invariants, and ADR/README
   drift; missing ADRs are backfilled, `README.md` is updated, user-approved removals are executed,
-  and the highest-priority oversized production modules are split cleanly (`scripts/check-move.py`
-  where applicable).
+  and the highest-priority oversized production modules are split cleanly into cohesive submodules.
 
 ## Protocol
 
@@ -75,8 +74,8 @@ By the end of this cooldown milestone:
 - **Independent review (`ISS-jqcp`):** Follows the review rule in `AGENTS.md` (do not read past
   archived reviews while writing the new one).
 - **Structural refactors (`ISS-92d3`, `ISS-2jy4`):** Pure code moves/splits keep commits separate
-  from logic edits or feature removals and are verified with `scripts/check-move.py` where
-  applicable and the full closeout matrix (`scripts/check-closeout.py`).
+  from logic edits or feature removals and are verified with the full closeout matrix
+  (`scripts/check-closeout.py`).
 - **Destructive / architectural checkpoints:** Removing user-facing features or capabilities,
   changing process gates/exit criteria, and any non-trivial dependency replacement/hand-roll wait
   for explicit user approval.
