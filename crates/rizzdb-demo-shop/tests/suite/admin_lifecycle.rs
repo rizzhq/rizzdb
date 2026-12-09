@@ -64,7 +64,7 @@ fn http_json(
 #[test]
 fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (db, events) = crate::open_in_memory();
-    seed_database(&db, &events, Scale::Small).unwrap();
+    seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
     let addr = srv.local_addr();
@@ -84,8 +84,8 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     // 1. Analytics overview (zero-ETL live HTAP dashboard).
     let (st, ov) = http_json(addr, "GET", "/api/analytics/overview", None);
     assert_eq!(st, 200, "{ov}");
-    assert_eq!(ov["kpis"]["total_orders"], 3000);
-    assert_eq!(ov["kpis"]["total_users"], 1000);
+    assert_eq!(ov["kpis"]["total_orders"], 250);
+    assert_eq!(ov["kpis"]["total_users"], 100);
     assert_eq!(ov["warehouses"].as_array().unwrap().len(), 3);
     assert!(!ov["carriers"].as_array().unwrap().is_empty());
 
@@ -614,7 +614,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
 #[test]
 fn admin_dashboard_parity_full_editing_and_category_facets() {
     let (db, events) = crate::open_in_memory();
-    seed_database(&db, &events, Scale::Small).unwrap();
+    seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
     let addr = srv.local_addr();

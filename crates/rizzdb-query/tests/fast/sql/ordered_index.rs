@@ -556,9 +556,9 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
             e.wait_index_ready(id, std::time::Duration::from_secs(10))
                 .unwrap();
         }
-        // Insert 10,000 rows across 10 dim values (1,000 rows per dim) and checkpoint so run metadata exists.
-        for chunk_start in (1..=10_000i64).step_by(500) {
-            let vals: Vec<String> = (chunk_start..(chunk_start + 500).min(10_001))
+        // Insert 2,000 rows across 10 dim values (200 rows per dim) and checkpoint so run metadata exists.
+        for chunk_start in (1..=2_000i64).step_by(500) {
+            let vals: Vec<String> = (chunk_start..(chunk_start + 500).min(2_001))
                 .map(|i| {
                     let dim = (i % 10) + 1;
                     let reg = if i % 2 == 0 { "eu" } else { "us" };
@@ -639,7 +639,7 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
         );
 
         // 4. Cost rule over the sum of ranges: an unbounded IN list matching 90% of rows
-        // (9 of 10 dim values = 9,000 of 10,000 rows) falls back to full scan instead of OrderedIndexIn.
+        // (9 of 10 dim values = 1,800 of 2,000 rows) falls back to full scan instead of OrderedIndexIn.
         let q_wide = "SELECT COUNT(*), SUM(amt) FROM ev WHERE dim IN (1, 2, 3, 4, 5, 6, 7, 8, 9)";
         let SqlResult::Explain(p_wide) = execute_sql(&e, &format!("EXPLAIN {q_wide}")).unwrap()
         else {

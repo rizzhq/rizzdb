@@ -10,6 +10,11 @@ use proptest::test_runner::{Config, RngSeed};
 /// Environment variable holding a seed to reproduce.
 pub const SEED_VAR: &str = "RIZZDB_SEED";
 
+/// Optional cap on the number of random histories returned by [`history_seeds`] (e.g. `1` in
+/// the fast push-gate profile while `default` / nightly runs stay uncapped). Ignored when
+/// `RIZZDB_SEED` is set.
+pub const SEED_CAP_VAR: &str = "RIZZDB_SEED_CAP";
+
 /// SplitMix64 mixing function.
 pub fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -32,16 +37,35 @@ pub fn env_seed() -> Option<u64> {
     Some(parsed.unwrap_or_else(|_| panic!("{SEED_VAR}={raw:?} is not a u64")))
 }
 
+fn env_seed_cap() -> Option<usize> {
+    let raw = std::env::var(SEED_CAP_VAR).ok()?;
+    let cap: usize = raw
+        .parse()
+        .unwrap_or_else(|_| panic!("{SEED_CAP_VAR}={raw:?} is not a positive usize"));
+    assert!(cap > 0, "{SEED_CAP_VAR} must be >= 1");
+    Some(cap)
+}
+
+fn capped_count(count: usize, cap: Option<usize>) -> usize {
+    match cap {
+        Some(c) => count.min(c),
+        None => count,
+    }
+}
+
 /// Seeds for `count` histories: just the `RIZZDB_SEED` one if set, otherwise derived from a
-/// random master seed.
+/// random master seed (capped by `RIZZDB_SEED_CAP` when set).
 pub fn history_seeds(count: usize) -> Vec<u64> {
     if let Some(seed) = env_seed() {
         return vec![seed];
     }
+    let effective = capped_count(count, env_seed_cap());
     // The master seed is printed with every failure; OS randomness is the point here.
     #[allow(clippy::disallowed_methods)]
     let master: u64 = rand::random();
-    (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
+    (0..effective as u64)
+        .map(|i| splitmix64(master ^ i))
+        .collect()
 }
 
 /// `count` seeds derived from a fixed `master` as [`history_seeds`] derives them from a random
@@ -94,5 +118,13 @@ mod tests {
         assert_eq!(splitmix64(0), splitmix64(0));
         assert_ne!(splitmix64(0), splitmix64(1));
         assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
+    }
+
+    #[test]
+    fn seed_cap_bounds_history_count_without_inflating_zero() {
+        assert_eq!(capped_count(6, None), 6);
+        assert_eq!(capped_count(6, Some(1)), 1);
+        assert_eq!(capped_count(2, Some(5)), 2);
+        assert_eq!(capped_count(0, Some(1)), 0);
     }
 }

@@ -4,13 +4,14 @@
 [profile.default.junit]
 path = "junit.xml"
 
-# The `ci` profile is the fast tier (P2 decision log row 67): it runs on every code push and
-# enforces a per-test time budget (`slow-timeout`: warn at 5 s, fail at 15 s) so slow tests
-# cannot silently accumulate in `fast`.
+# The `ci` profile is the fast tier (see `docs/testing.md` for tier placement rules and budgets):
+# it runs on every code push and enforces a per-test time budget (`slow-timeout`: warn at 5 s,
+# fail at 15 s; soft target < 1 s per test) so heavy suites cannot silently accumulate in `fast`.
 #
-# When adding a new heavy test (stress, crash-loop, differential, large randomized history) that
-# exceeds the fast-tier budget, put it in a `mod slow` or prefix the test name with `slow_`. All
-# of those still run in the default profile (`full` CI, nightly schedule, and closeout checks).
+# When adding a new heavy test (stress, crash-loop, multi-storage oracle, large randomized
+# history) that exceeds the fast-tier budget, put it in `tests/diff/` or `tests/slow/` (or
+# `mod slow` / prefix `slow_`). All of those still run in the default profile (`full` CI,
+# `nightly.yml`, and full `scripts/check-closeout.py`).
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "5s", terminate-after = 3 }
@@ -23,34 +24,65 @@ not (
     (binary_id(rizzdb-txn::diff) & test(/^(conflicts|differential|index_differential|lsm_campaign|stress)::/)) |
     (binary_id(rizzdb-query::diff) & test(/^differential::/)) |
     (binary_id(rizzdb-lsm::diff) & test(/^(column_gather_equals_per_key|tree)::/)) |
+    test(=aggregate::kernel_tests::many_groups_a_batch_equal_the_groups_counted_by_hand) |
     test(=aggregate::kernel_tests::typed_kernel_equals_value_fold) |
     test(=backup::backup_equals_snapshot) |
+    test(=bitmap_planner::bitmap_plans_equal_the_row_path::column) |
+    test(=bitmap_planner::bitmap_plans_equal_the_row_path::lsm) |
     test(=checkpoint::edit_log_tests::crash_points::crash_recover_crash_keeps_acknowledged_installs) |
     test(=checkpoint::edit_log_tests::crash_points::random_crash_points_keep_acknowledged_installs) |
+    test(=chunk_charge_matches_its_allocation) |
+    test(=column_runs::column_runs_round_trip) |
     test(=column_runs::every_bit_flip_is_rejected) |
+    test(=components::tests::system_file_round_trip_truncation_and_bit_flips) |
     test(=components::tests::table_file_round_trip_truncation_and_bit_flips) |
     test(=crash::crash_recovery_matches_model) |
     test(=crash::injected_failures_then_restart_and_crash) |
+    test(=dir_lock::open_race_has_one_winner) |
     test(=encoding::tests::codes_decoded_by_blocks_equal_the_values) |
+    test(=encoding::tests::fused_select::select_i64_equals_decode_on_structural_chunks_of_every_width) |
     test(=engine::histories_match_the_model) |
     test(=facade_and_server::compact_table_rewrites_flushed_runs_into_larger_row_groups) |
     test(=facade_and_server::facet_rows_pages_from_the_row_set_equal_the_sorted_rows) |
     test(=facade_and_server::facet_rows_pages_of_a_column_table_equal_the_sorted_rows) |
     test(=facade_and_server::read_queries_fail_past_the_query_memory_limit) |
+    test(=facet_bands::band_queries_equal_the_oracle_on_every_path::column) |
+    test(=facet_bands::band_queries_equal_the_oracle_on_every_path::lsm) |
+    test(=facet_cross_check::a_banded_index_equals_single_indexes_over_derived_columns::column) |
+    test(=facet_cross_check::a_banded_index_equals_single_indexes_over_derived_columns::lsm) |
+    test(=facet_paths::facet_paths_equal_the_oracle::column) |
+    test(=facet_paths::facet_paths_equal_the_oracle::lsm) |
+    test(=facet_paths::wide_ranges::column) |
+    test(=facet_paths::wide_ranges::lsm) |
+    test(=facet_positions::reads_over_positions_equal_a_band_oracle::column) |
+    test(=facet_positions::reads_over_positions_equal_a_band_oracle::lsm) |
+    test(=facets::a_commit_between_per_index_captures_keeps_counts_exact::column) |
+    test(=facets::a_commit_between_per_index_captures_keeps_counts_exact::lsm) |
     test(=facets::bitmap_scans_and_candidates_equal_a_scan_oracle::column) |
     test(=facets::bitmap_scans_and_candidates_equal_a_scan_oracle::lsm) |
     test(=facets::filtered_counts_equal_a_scan_oracle::column) |
     test(=facets::filtered_counts_equal_a_scan_oracle::lsm) |
     test(=facets::filtered_counts_over_an_index_built_online::column) |
     test(=facets::filtered_counts_over_an_index_built_online::lsm) |
+    test(=files::tests::envelope_round_trip_truncation_and_bit_flips) |
+    test(=fts::tests::block_max_wand_matches_brute_force_exactly_beyond_40k_docs) |
     test(=history::random_histories_match_shadow) |
     test(=index::tests::faults_and_freshness::a_parked_reader_does_not_delay_commits_or_prunes) |
+    test(=index::tests::faults_and_freshness::prune_installs_under_saturation) |
     test(=index::tests::histories::dirty_on_change_by_band_matches_a_model_on_every_storage) |
     test(=index::tests::histories::dirty_on_change_matches_a_model_on_every_storage) |
-    test(=index::tests::prune::the_index_task_prunes_a_large_dirty_set_at_the_version_horizon) |
+    test(=index::tests::histories::prunes_run_per_position_with_their_own_trigger) |
     test(=index::tests::histories::two_positions_match_a_model_of_one_dirty_set_each) |
+    test(=index::tests::prune::hot_row_prune_installs_are_bounded_in_containers) |
+    test(=index::tests::prune::per_row_prune_matches_p0_dirty_set) |
+    test(=index::tests::prune::the_index_task_prunes_a_large_dirty_set_at_the_version_horizon) |
+    test(=index_file_engine_tests::index_files_round_trip) |
+    test(=index_file_engine_tests::replay_cases_are_not_vacuous) |
+    test(=index_file_engine_tests::replay_exact_then_settle_equals_a_fresh_build) |
+    test(=kernels::tests::typed_grouping_equals_generic_grouping) |
     test(=l0_policy::l0_cost_per_flushed_byte) |
     test(=lsm::tests::a_long_history_compacts_and_stays_equal) |
+    test(=lsm::tests::colscan_tests::a_chunk_of_codes_ends_at_its_group) |
     test(=lsm::tests::colscan_tests::column_fetch_equals_the_per_key_path) |
     test(=lsm::tests::colscan_tests::continued_sequence_is_merged_across_groups) |
     test(=lsm::tests::colscan_tests::dict_chunks_scan_as_dictionary_columns) |
@@ -58,28 +90,49 @@ not (
     test(=lsm::tests::column_authority_equals_the_reference) |
     test(=lsm::tests::lsm_authority_equals_the_reference) |
     test(=lsm_storage::a_column_spilling_recovery_crashed_at_every_operation) |
+    test(=lsm_storage::a_help_checkpoint_writes_no_representation_file) |
+    test(=lsm_storage::a_panicked_storage_task_makes_committers_help) |
     test(=lsm_storage::a_spilling_recovery_crashed_at_every_operation) |
+    test(=lsm_storage::the_lost_run_scenario_crashed_at_every_operation_of_the_naming_checkpoint) |
     test(=maintenance_driver::the_default_configuration_runs_unattended) |
     test(=manifest::tests::manifest_v2_round_trips) |
+    test(=manifest::tests::manifest_v2_truncations_and_bit_flips_are_rejected) |
     test(=manifest::tests::manifest_v2_with_large_keys_rejects_truncations_and_bit_flips) |
+    test(=manifest_log::flush_edit_bytes_ignore_other_runs) |
+    test(=manifest_log::installs_and_cleanups_list_nothing) |
+    test(=manifest_log::memory_equals_disk_after_every_step) |
+    test(=memtable::view::tests::delta_log_equals_the_oracle) |
+    test(=ordered_planner::leading_in_list_equals_the_row_store_on_every_storage) |
+    test(=parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors) |
     test(=pbitmap::tests::candidates_match_btreeset) |
     test(=pbitmap::tests::intersections_match) |
     test(=persisted_recovery::representations_load_across_reopens_like_a_rebuilt_engine) |
     test(=pmap::tests::fanout_edge_sizes) |
     test(=pmap::tests::grows_and_drains) |
+    test(=pmap::tests::matches_btreemap) |
     test(=query::two_sided_ranges_match_the_model_on_every_path) |
     test(=recovery_v2::engine_recovery_crash_at_every_operation) |
     test(=recovery_v2::engine_recovery_with_derived_components_crashed_at_every_operation) |
     test(=recovery_v2::recovery_matrix_crash_at_every_operation) |
+    test(=recovery_v2::stop_before_crash_at_every_operation_through_the_engine) |
     test(=row_groups::cold_column_table_fits_the_cache_at_encoded_size) |
+    test(=row_groups::estimate_closes_groups_deterministically) |
+    test(=row_read_cursor_holds_17_bytes_an_entry) |
     test(=run_format::every_bit_flip_is_rejected) |
     test(=run_format::key_runs_round_trip) |
     test(=run_format::row_runs_round_trip) |
     test(=scan_memory_is_bounded_with_deep_sources) |
+    test(=scan_memory_is_bounded_with_a_long_last_sequence) |
     test(=schema_evolution::ddl_crashed_at_every_operation) |
     test(=seed::tests::seed_small_and_reopen_idempotent) |
     test(=sql::aggregates::group_by_several_columns_with_many_groups_equals_the_groups_by_hand) |
-    test(=storage_policy::storage_bytes_ignore_the_clock)
+    test(=sql::joins::limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters) |
+    test(=sql::ordered_index::ordered_index_single_cursor_count_and_cost_crossover) |
+    test(=sql::pk_pushdown::in_lists_equal_the_rows_kept_by_hand) |
+    test(=storage_policy::delete_heavy_l0_terminates) |
+    test(=storage_policy::push_downs_are_not_per_flush) |
+    test(=storage_policy::storage_bytes_ignore_the_clock) |
+    test(=storage_policy::trickle_table_is_not_idle)
 )
 """
 

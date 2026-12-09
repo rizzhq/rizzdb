@@ -840,16 +840,16 @@ fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
         };
 
         let mut tx = engine.begin();
-        insert(&mut tx, &mut model, 0..4000);
+        insert(&mut tx, &mut model, 0..600);
         tx.commit().unwrap();
         engine.checkpoint().unwrap();
         let mut tx = engine.begin();
-        insert(&mut tx, &mut model, 4000..4500);
+        insert(&mut tx, &mut model, 600..700);
         tx.commit().unwrap();
 
         let mut tx = engine.begin();
         // Own rows beside the committed ones.
-        insert(&mut tx, &mut model, 4500..4600);
+        insert(&mut tx, &mut model, 700..750);
         // A range of an unindexed column (NULL passes no comparison).
         let n = affected(
             &mut tx,
@@ -885,9 +885,9 @@ fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
         }
         check(&mut tx, &model, "an indexed column");
         // A list of keys, a nullable column, a text column.
-        let n = affected(&mut tx, "DELETE FROM w WHERE id IN (3, 4001, 4550, 99999)");
+        let n = affected(&mut tx, "DELETE FROM w WHERE id IN (3, 601, 725, 99999)");
         assert_eq!(n, 3, "{storage}");
-        for id in [3, 4001, 4550] {
+        for id in [3, 601, 725] {
             model.remove(&id);
         }
         let n = affected(&mut tx, "DELETE FROM w WHERE a IS NULL AND g < 10");

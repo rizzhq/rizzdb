@@ -74,5 +74,10 @@ jobs:
       - run: scripts/records.py check
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`). Excluding `rizzdb-bench`
-      # avoids compiling and linking bench binaries that the profile skips completely.
+      # avoids compiling and linking bench binaries that the profile skips completely;
+      # `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized repetitions on push while
+      # `nightly.yml` runs uncapped (`docs/testing.md`).
       - run: cargo nextest run --workspace --exclude rizzdb-bench --profile ci
+        env:
+          PROPTEST_CASES: "32"
+          RIZZDB_SEED_CAP: "1"
