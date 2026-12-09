@@ -42,11 +42,11 @@ not (
     test(=facets::filtered_counts_equal_a_scan_oracle::column) |
     test(=facets::filtered_counts_equal_a_scan_oracle::lsm) |
     test(=history::random_histories_match_shadow) |
-    test(=index::tests::a_parked_reader_does_not_delay_commits_or_prunes) |
-    test(=index::tests::dirty_on_change_by_band_matches_a_model_on_every_storage) |
-    test(=index::tests::dirty_on_change_matches_a_model_on_every_storage) |
-    test(=index::tests::the_index_task_prunes_a_large_dirty_set_at_the_version_horizon) |
-    test(=index::tests::two_positions_match_a_model_of_one_dirty_set_each) |
+    test(=index::tests::faults_and_freshness::a_parked_reader_does_not_delay_commits_or_prunes) |
+    test(=index::tests::histories::dirty_on_change_by_band_matches_a_model_on_every_storage) |
+    test(=index::tests::histories::dirty_on_change_matches_a_model_on_every_storage) |
+    test(=index::tests::prune::the_index_task_prunes_a_large_dirty_set_at_the_version_horizon) |
+    test(=index::tests::histories::two_positions_match_a_model_of_one_dirty_set_each) |
     test(=l0_policy::l0_cost_per_flushed_byte) |
     test(=lsm::tests::a_long_history_compacts_and_stays_equal) |
     test(=lsm::tests::colscan_tests::column_fetch_equals_the_per_key_path) |
@@ -76,7 +76,7 @@ not (
     test(=scan_memory_is_bounded_with_deep_sources) |
     test(=schema_evolution::ddl_crashed_at_every_operation) |
     test(=seed::tests::seed_small_and_reopen_idempotent) |
-    test(=sql::group_by_several_columns_with_many_groups_equals_the_groups_by_hand) |
+    test(=sql::aggregates::group_by_several_columns_with_many_groups_equals_the_groups_by_hand) |
     test(=storage_policy::storage_bytes_ignore_the_clock)
 )
 """
@@ -87,7 +87,7 @@ not (
 # `scripts/check-closeout.py --differentials` (`AGENTS.md`, full checks; the Nightly
 # `differentials` job), which scopes compilation to the exact packages and test binaries below.
 # The selection: the colscan unit differentials and the LSM authorities against the reference,
-# `column_scan`, `column_tables`, `columnar`, `differential`, `index_differential`,
+# `column_scan`, `column_tables`, `differential`, `index_differential`,
 # `facet_cross_check`, the query differential, and the model differentials of the other modules
 # (Phase 30a log, item 14). Batch D review, finding 7: also the model differential of the commit's
 # conflict cross-check (`conflicts`), the LSM tree's long history against the reference, and the
@@ -99,7 +99,7 @@ default-filter = """
     (binary_id(rizzdb-txn) & test(/^lsm::tests::(colscan_tests::|lsm_authority_equals_the_reference$|column_authority_equals_the_reference$|a_long_history_compacts_and_stays_equal$)/))
   | binary_id(rizzdb-txn::column_scan)
   | (binary_id(rizzdb-txn::diff) & (
-        test(/^(column_tables|columnar|conflicts|differential|facet_cross_check|index_differential)::/)
+        test(/^(column_tables|conflicts|differential|facet_cross_check|index_differential)::/)
       | test(=engine::histories_match_the_model)
       | test(=stress::concurrent_transactions_match_the_model)
       | test(=lsm_campaign::mixed_databases_match_the_model_and_the_reference_engine)

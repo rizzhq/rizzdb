@@ -1,0 +1,929 @@
+use super::*;
+
+/// A DICT Text gather shares each entry among the slots that hold it (when the entries are few
+/// against the slots asked) and equals the per-slot values on both paths, NULLs included; a
+/// code ≥ k is G8 on the shared path too.
+#[test]
+fn dict_text_gather_shares_entries_and_checks_codes() {
+    let words = ["a0", "b1", "c2", "d3", "e4", "f5", "g6", "h7", "i8", "j9"];
+    let vals: Vec<Value> = (0..64)
+        .map(|n| {
+            if n % 7 == 0 {
+                Value::Null
+            } else {
+                Value::text(words[n % 10])
+            }
+        })
+        .collect();
+    let s = spec(DataType::Text, true);
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let c = ValueChunk::structural(bytes, s, 64).unwrap();
+    // k = 10: three slots or more take the shared path, one or two the per-slot one.
+    for sel in [
+        (0..64).collect::<Vec<u32>>(),
+        vec![1, 9, 33],
+        vec![7],
+        vec![3, 60],
+    ] {
+        let mut col = Column::with_capacity(DataType::Text, sel.len());
+        c.gather(&sel, &mut col).unwrap();
+        let got: Vec<Value> = (0..col.len()).map(|i| col.get(i)).collect();
+        let want: Vec<Value> = sel.iter().map(|i| vals[*i as usize].clone()).collect();
+        assert_eq!(got, want, "{sel:?}");
+    }
+    // Non-nullable: the last code byte holds four 2-bit codes; 0xFF makes them 3 (k = 3).
+    let s = spec(DataType::Text, false);
+    let vals: Vec<Value> = (0..8).map(|n| Value::text(words[n % 3])).collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let bad = resealed(&bytes, |b| {
+        let n = b.len();
+        b[n - 1] = 0xFF;
+    });
+    let c = ValueChunk::structural(bad, s, 8).unwrap();
+    let all: Vec<u32> = (0..8).collect();
+    let err = c
+        .gather(&all, &mut Column::with_capacity(DataType::Text, 8))
+        .unwrap_err();
+    assert!(err.starts_with("G8"), "{err}");
+}
+
+/// A DICT Int64 decode over at least as many slots as entries shares each entry; it equals the
+/// values on both sides of that cutoff, NULLs included; a code ≥ k is G8 there too.
+#[test]
+fn dict_i64_decode_shares_entries_and_checks_codes() {
+    let s = spec(DataType::Int64, true);
+    let vals: Vec<Value> = (0..64)
+        .map(|n| {
+            if n % 7 == 0 {
+                Value::Null
+            } else {
+                i((n % 10) * 1_000_000_007)
+            }
+        })
+        .collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let c = ValueChunk::structural(bytes, s, 64).unwrap();
+    // k = 10: ranges of ten slots or more take the shared path, shorter ones the per-slot one.
+    for r in [0..64, 3..13, 20..41, 5..9, 63..64, 7..7] {
+        let mut col = Column::with_capacity(DataType::Int64, r.len());
+        c.decode_range(r.clone(), &mut col, None).unwrap();
+        let got: Vec<Value> = (0..col.len()).map(|j| col.get(j)).collect();
+        assert_eq!(got, vals[r.clone()].to_vec(), "{r:?}");
+    }
+    // Non-nullable over {0, 1e9, 2e9}: 2-bit codes; 0xFF makes the last four 3 (k = 3).
+    let s = spec(DataType::Int64, false);
+    let vals: Vec<Value> = (0..8).map(|n| i((n % 3) * 1_000_000_000)).collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let bad = resealed(&bytes, |b| {
+        let n = b.len();
+        b[n - 1] = 0xFF;
+    });
+    let c = ValueChunk::structural(bad, s, 8).unwrap();
+    let err = c
+        .decode_range(0..8, &mut Column::with_capacity(DataType::Int64, 8), None)
+        .unwrap_err();
+    assert!(err.starts_with("G8"), "{err}");
+}
+
+/// A FOR gather without NULLs reads each slot word-wise where its 8-byte window fits and byte
+/// by byte at the tail and for widths above 56; it equals the values at every width.
+#[test]
+fn for_gather_equals_values_at_every_width() {
+    let s = spec(DataType::Int64, false);
+    let mut widths = std::collections::BTreeSet::new();
+    for spread in [1i64, 3, 1_000, 1 << 40, 1 << 57, i64::MAX] {
+        let vals: Vec<Value> = (0..300i64)
+            .map(|n| i(-7 + (n * 7_919 % 300) * (spread / 300).max(1) % spread))
+            .collect();
+        let (e, bytes) = encode(s, &vals);
+        if e != Encoding::For {
+            continue;
+        }
+        widths.insert(bytes[10]);
+        let c = ValueChunk::structural(bytes, s, 300).unwrap();
+        for sel in [
+            (0..300).collect::<Vec<u32>>(),
+            vec![0, 1, 298, 299],
+            (0..300).step_by(37).collect(),
+        ] {
+            let mut col = Column::with_capacity(DataType::Int64, sel.len());
+            c.gather(&sel, &mut col).unwrap();
+            let got: Vec<Value> = (0..col.len()).map(|j| col.get(j)).collect();
+            let want: Vec<Value> = sel.iter().map(|j| vals[*j as usize].clone()).collect();
+            assert_eq!(got, want, "spread {spread}, {sel:?}");
+        }
+    }
+    // Narrow, middle and above-56 widths were read.
+    assert!(
+        widths.len() >= 4 && widths.iter().any(|w| *w > 56),
+        "{widths:?}"
+    );
+}
+
+/// A fully checked chunk's FOR values are decoded without the tests its check made (the type's
+/// range, `base + delta`): the same values as the structurally checked chunk of the same
+/// bytes, over cuts anywhere, by `decode_range` and by `select_i64`, at every width.
+#[test]
+fn a_fully_checked_chunk_decodes_as_the_structural_one() {
+    use rand::{RngExt, SeedableRng};
+    let seed = rizzdb_seed::env_seed().unwrap_or(0x0117_C0DE);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let mut fors = 0;
+    for t in [DataType::Int64, DataType::Date] {
+        for bits in 0u32..=63 {
+            let n = rng.random_range(65..700usize);
+            let span = if t == DataType::Date {
+                bits.min(20)
+            } else {
+                bits
+            };
+            let base = if t == DataType::Date {
+                rng.random_range(-1000i64..1000)
+            } else if bits >= 62 {
+                i64::MIN
+            } else {
+                rng.random_range(-(1i64 << 61)..1 << 61)
+            };
+            let values: Vec<Value> = (0..n)
+                .map(|_| {
+                    let d = rng.random::<u64>() >> (63 - span) >> 1;
+                    Value::from_physical(t, Physical::I64(base.wrapping_add_unsigned(d)))
+                })
+                .collect();
+            let s = spec(t, false);
+            let (encoding, bytes) = encode(s, &values);
+            if encoding != Encoding::For {
+                continue;
+            }
+            fors += 1;
+            let puts = u32::try_from(n).unwrap();
+            let full = ValueChunk::full(bytes.clone(), s, puts).unwrap();
+            let structural = ValueChunk::structural(bytes, s, puts).unwrap();
+            assert_eq!(
+                (full.checked(), structural.checked()),
+                (Checked::Full, Checked::Structural)
+            );
+            let (a, b) = (rng.random_range(0..n), rng.random_range(0..n));
+            let (a, b) = (a.min(b), a.max(b));
+            for cuts in [
+                vec![0, n],
+                vec![0, a, b, n],
+                vec![0, 7, 64, 65, n],
+                vec![a, b],
+            ] {
+                let decode = |c: &ValueChunk| {
+                    let mut col = Column::empty(t);
+                    for w in cuts.windows(2) {
+                        c.decode_range(w[0]..w[1], &mut col, None).unwrap();
+                    }
+                    decoded_of(&col)
+                };
+                let at = format!("seed {seed} {t:?} bits {bits} {cuts:?}");
+                assert_eq!(decode(&full), decode(&structural), "{at}");
+                assert_eq!(
+                    decode(&full),
+                    values[cuts[0]..*cuts.last().unwrap()],
+                    "{at}"
+                );
+                // Bounds through the values.
+                let raw = |v: &Value| match v.physical() {
+                    Physical::I64(x) => x,
+                    other => panic!("{other:?}"),
+                };
+                let (x, y) = (raw(&values[a]), raw(&values[b]));
+                let bounds = (x.min(y), x.max(y));
+                let select = |c: &ValueChunk| {
+                    let mut col = Column::empty(t);
+                    let mut kept = Vec::new();
+                    for w in cuts.windows(2) {
+                        let mut part = Vec::new();
+                        c.select_i64(w[0]..w[1], bounds, None, &mut part, &mut col)
+                            .unwrap();
+                        kept.extend(part.iter().map(|k| k + w[0]));
+                    }
+                    (kept, decoded_of(&col))
+                };
+                assert_eq!(select(&full), select(&structural), "{at}");
+            }
+        }
+    }
+    assert!(fors > 100, "seed {seed}: {fors} FOR chunks");
+}
+
+/// Splitting a multibyte UTF-8 codepoint across PLAIN or DICT offsets is rejected (G12) even
+/// though the concatenated byte buffer is valid UTF-8.
+#[test]
+fn full_zoned_rejects_utf8_split_across_offsets() {
+    let s = spec(DataType::Text, false);
+    // "éa" = [0xC3, 0xA9, 0x61]; offsets [0, 1, 3] cut inside 'é' (0xA9 is a continuation byte).
+    let mut plain = vec![Encoding::Plain as u8, 0];
+    put_for_u64(&[0, 1, 3], &mut plain);
+    plain.extend_from_slice("éa".as_bytes());
+    let crc = rizzdb_log::crc32c(&plain);
+    plain.extend_from_slice(&crc.to_le_bytes());
+    let plain_bytes: Arc<[u8]> = plain.into();
+    let err = ValueChunk::full(plain_bytes.clone(), s, 2).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+    let err = ValueChunk::full_zoned(plain_bytes, s, 2, None).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+
+    // Same split inside a DICT Text chunk's 2-entry dictionary (entries [0..1] and [1..3]).
+    let mut dict = vec![Encoding::Dict as u8, 0];
+    dict.extend_from_slice(&2u32.to_le_bytes());
+    put_for_u64(&[0, 1, 3], &mut dict);
+    dict.extend_from_slice("éa".as_bytes());
+    dict.push(1); // code width = 1 bit
+    dict.push(0b10); // codes [0, 1]
+    let crc = rizzdb_log::crc32c(&dict);
+    dict.extend_from_slice(&crc.to_le_bytes());
+    let dict_bytes: Arc<[u8]> = dict.into();
+    let err = ValueChunk::full(dict_bytes.clone(), s, 2).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+    let err = ValueChunk::full_zoned(dict_bytes, s, 2, None).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+}
+
+/// `ValueChunk::get` decodes each encoding directly and matches `decode_range` for every slot,
+/// including NULLs, edge floats, extreme integers, and multibyte UTF-8.
+#[test]
+fn get_matches_decode_range_across_all_encodings() {
+    let cases: Vec<(DataType, bool, Vec<Value>)> = vec![
+        (
+            DataType::Int64,
+            true,
+            vec![
+                Value::Int64(i64::MIN),
+                Value::Null,
+                Value::Int64(0),
+                Value::Int64(42),
+                Value::Int64(i64::MAX),
+            ],
+        ),
+        (
+            DataType::Int64,
+            false,
+            (0..64)
+                .map(|i| Value::Int64(if i % 2 == 0 { -1_000_000 } else { 1_000_000 }))
+                .collect(),
+        ),
+        (
+            DataType::Float64,
+            true,
+            vec![
+                Value::Float64(F64::new(f64::NEG_INFINITY)),
+                Value::Null,
+                Value::Float64(F64::new(0.0)),
+                Value::Float64(F64::new(3.5)),
+                Value::Float64(F64::new(f64::INFINITY)),
+                Value::Float64(F64::new(f64::NAN)),
+            ],
+        ),
+        (
+            DataType::Bool,
+            true,
+            vec![
+                Value::Bool(false),
+                Value::Null,
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(true),
+            ],
+        ),
+        (
+            DataType::Text,
+            true,
+            (0..32)
+                .map(|i| match i % 4 {
+                    0 => Value::Null,
+                    1 => Value::text(""),
+                    2 => Value::text("café"),
+                    _ => Value::text("žluťoučký"),
+                })
+                .collect(),
+        ),
+        (
+            DataType::Text,
+            false,
+            (0..12)
+                .map(|i| Value::text(&format!("unique-{i}-čřšž")))
+                .collect(),
+        ),
+    ];
+    for (dt, nullable, vals) in cases {
+        let s = spec(dt, nullable);
+        let (_, bytes) = encode(s, &vals);
+        let refs: Vec<&Value> = vals.iter().filter(|v| !matches!(v, Value::Null)).collect();
+        let nulls = vals.iter().filter(|v| matches!(v, Value::Null)).count() as u32;
+        let zone = crate::colblock::zoned(dt).then(|| Zone::of(&refs, nulls));
+        let chunk = ValueChunk::full_zoned(bytes, s, vals.len() as u32, zone.as_ref()).unwrap();
+        let mut col = Column::with_capacity(dt, vals.len());
+        chunk.decode_range(0..vals.len(), &mut col, None).unwrap();
+        for (i, want) in vals.iter().enumerate() {
+            assert_eq!(chunk.get(i).unwrap(), *want, "{dt:?} slot {i}");
+            assert_eq!(col.get(i), *want, "{dt:?} decode_range slot {i}");
+        }
+    }
+}
+
+/// `ValueChunk::select_text` and `select_text_candidates` match decode-then-filter on both
+/// `PLAIN` and `DICT` text chunks (with and without NULLs, empty strings, multibyte UTF-8,
+/// boundary-straddling substrings, `LIKE` and `NOT LIKE`, subranges, and fused checks).
+#[test]
+fn select_text_equals_decode_then_filter() {
+    // Include adjacent rows whose concatenation forms "abcd" ("..ab" + "cd..") to verify
+    // whole-buffer search never matches across row boundaries.
+    let mut plain_vals: Vec<Value> = vec![
+        Value::text("xxab"),
+        Value::text("cdyy"),
+        Value::text(""),
+        Value::text("čřab_cdž"),
+    ];
+    for i in 0..90 {
+        plain_vals.push(if i % 9 == 0 {
+            Value::Null
+        } else if i % 13 == 0 {
+            Value::text("")
+        } else if i % 7 == 0 {
+            Value::text(&format!("row-{i}-kiba-end"))
+        } else if i % 5 == 0 {
+            Value::text(&format!("pref-čř-{i}"))
+        } else {
+            Value::text(&format!("other-{i}-tail"))
+        });
+    }
+    let dict_vals: Vec<Value> = (0..96)
+        .map(|i| match i % 6 {
+            0 => Value::Null,
+            1 => Value::text("alpha-kiba"),
+            2 => Value::text("beta-ab"),
+            3 => Value::text("cd-gamma"),
+            4 => Value::text("čř-delta"),
+            _ => Value::text(""),
+        })
+        .collect();
+    let plain_non_null: Vec<Value> = plain_vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Value::Null => Value::text(&format!("nonnull-{i}")),
+            other => other.clone(),
+        })
+        .collect();
+    let dict_non_null: Vec<Value> = dict_vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => Value::text("alpha-kiba"),
+            other => other.clone(),
+        })
+        .collect();
+
+    let patterns = [
+        ("%kiba%", false),
+        ("%kiba%", true),
+        ("%abcd%", false),
+        ("%abcd%", true),
+        ("%ab%", false),
+        ("%čř%", false),
+        ("pref-%", false),
+        ("%-end", false),
+        ("%row%end%", false),
+        ("____", false),
+        ("", false),
+        ("", true),
+        ("%%", false),
+        ("%%", true),
+    ];
+
+    // Short unique strings (< FSST_MIN_BYTES) exercise Plain; longer unique strings exercise Fsst;
+    // structured repeated strings exercise DictFsst; short repeated strings exercise Dict.
+    let short_plain_vals: Vec<Value> = (0..70)
+        .map(|k| match k {
+            0 | 18 | 66 => Value::Null,
+            1 => Value::text("kiba"),
+            2 => Value::text("čř1"),
+            3 => Value::text("pref-1"),
+            4 => Value::text("1-end"),
+            5 => Value::text("abcd"),
+            _ => Value::text(&format!("x{k}")),
+        })
+        .collect();
+    let short_plain_nn: Vec<Value> = short_plain_vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => Value::text("p0"),
+            other => other.clone(),
+        })
+        .collect();
+    let dict_fsst_vals: Vec<Value> = (0..800)
+        .map(|k| {
+            if k % 17 == 0 {
+                Value::Null
+            } else {
+                let b = k % 40;
+                let tag = match b % 5 {
+                    0 => "kiba",
+                    1 => "abcd",
+                    2 => "čř",
+                    3 => "row-end",
+                    _ => "plain",
+                };
+                Value::text(&format!(
+                    r#"{{"prefix":"pref-val","bucket":"b{:02}","marker":"{}","payload":"standard fulfillment text-end"}}"#,
+                    b, tag
+                ))
+            }
+        })
+        .collect();
+    let dict_fsst_nn: Vec<Value> = dict_fsst_vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => Value::text(
+                r#"{"prefix":"pref-val","bucket":"b99","marker":"kiba","payload":"standard fulfillment text-end"}"#,
+            ),
+            other => other.clone(),
+        })
+        .collect();
+
+    for (name, nullable, vals, want_enc) in [
+        ("plain-null", true, &short_plain_vals, Encoding::Plain),
+        ("plain-nn", false, &short_plain_nn, Encoding::Plain),
+        ("fsst-null", true, &plain_vals, Encoding::Fsst),
+        ("fsst-nn", false, &plain_non_null, Encoding::Fsst),
+        ("dict-null", true, &dict_vals, Encoding::Dict),
+        ("dict-nn", false, &dict_non_null, Encoding::Dict),
+        ("dict-fsst-null", true, &dict_fsst_vals, Encoding::DictFsst),
+        ("dict-fsst-nn", false, &dict_fsst_nn, Encoding::DictFsst),
+    ] {
+        let s = spec(DataType::Text, nullable);
+        let (enc, bytes) = encode(s, vals);
+        assert_eq!(enc, want_enc, "{name}");
+        let n = vals.len();
+        let structural = ValueChunk::structural(bytes.clone(), s, n as u32).unwrap();
+        let refs: Vec<&Value> = vals.iter().filter(|v| !matches!(v, Value::Null)).collect();
+        let nulls = vals.iter().filter(|v| matches!(v, Value::Null)).count() as u32;
+        let zone = Zone::of(&refs, nulls);
+        let full = ValueChunk::full_zoned(bytes, s, n as u32, Some(&zone)).unwrap();
+
+        for (pat, negated) in patterns {
+            let tf = TextFilter::like(rizzdb_core::ColumnId::ZERO, pat, negated);
+            let want_idx: Vec<usize> = vals
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| tf.matches(v).then_some(i))
+                .collect();
+            let want_vals: Vec<Value> = want_idx.iter().map(|&i| vals[i].clone()).collect();
+
+            for (mode, chunk) in [("structural", &structural), ("full", &full)] {
+                let mask = chunk.dict_text_matches(&tf).unwrap();
+                // Whole chunk with fused check + out = Some
+                let mut f = FusedCheck::new(chunk);
+                let mut kept = Vec::new();
+                let mut col = Column::empty(DataType::Text);
+                chunk
+                    .select_text(
+                        0..n,
+                        &tf,
+                        mask.as_deref(),
+                        Some(&mut f),
+                        &mut kept,
+                        Some(&mut col),
+                    )
+                    .unwrap();
+                f.finish(chunk, Some(&zone)).unwrap();
+                assert_eq!(kept, want_idx, "{name} {mode} {pat} neg={negated}");
+                assert_eq!(
+                    decoded_of(&col),
+                    want_vals,
+                    "{name} {mode} {pat} neg={negated}"
+                );
+
+                // Sliced across boundaries with out = None and fused check
+                let mut f2 = FusedCheck::new(chunk);
+                let mut kept_sliced = Vec::new();
+                for cut in [0..17, 17..65, 65..n] {
+                    let mut part = Vec::new();
+                    chunk
+                        .select_text(
+                            cut.clone(),
+                            &tf,
+                            mask.as_deref(),
+                            Some(&mut f2),
+                            &mut part,
+                            None,
+                        )
+                        .unwrap();
+                    kept_sliced.extend(part.into_iter().map(|x| x + cut.start));
+                }
+                f2.finish(chunk, Some(&zone)).unwrap();
+                assert_eq!(
+                    kept_sliced, want_idx,
+                    "sliced {name} {mode} {pat} neg={negated}"
+                );
+
+                // Candidate selection on every 3rd row
+                let sel: Vec<u32> = (0..n as u32).step_by(3).collect();
+                let want_cand_idx: Vec<usize> = sel
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(x, &slot)| tf.matches(&vals[slot as usize]).then_some(x))
+                    .collect();
+                let want_cand_vals: Vec<Value> = want_cand_idx
+                    .iter()
+                    .map(|&x| vals[sel[x] as usize].clone())
+                    .collect();
+                let mut cand_kept = Vec::new();
+                let mut cand_col = Column::empty(DataType::Text);
+                chunk
+                    .select_text_candidates(&sel, &tf, &mut cand_kept, Some(&mut cand_col))
+                    .unwrap();
+                assert_eq!(
+                    cand_kept, want_cand_idx,
+                    "cand {name} {mode} {pat} neg={negated}"
+                );
+                assert_eq!(
+                    decoded_of(&cand_col),
+                    want_cand_vals,
+                    "cand vals {name} {mode} {pat} neg={negated}"
+                );
+
+                // Dictionary-preserving code paths on DictText / DictFsst chunks
+                if let Some(dict) = chunk.text_dict().unwrap() {
+                    let mut dict_kept = Vec::new();
+                    let mut dict_col = dict.column(n);
+                    let mut f_dict = FusedCheck::new(chunk);
+                    chunk
+                        .select_text_codes(
+                            0..n,
+                            &tf,
+                            &dict,
+                            mask.as_deref(),
+                            Some(&mut f_dict),
+                            &mut dict_kept,
+                            &mut dict_col,
+                        )
+                        .unwrap();
+                    f_dict.finish(chunk, Some(&zone)).unwrap();
+                    assert!(matches!(dict_col.data(), ColumnVec::Dict(_)));
+                    assert_eq!(
+                        dict_kept, want_idx,
+                        "dict_codes {name} {mode} {pat} neg={negated}"
+                    );
+                    assert_eq!(
+                        decoded_of(&dict_col),
+                        want_vals,
+                        "dict_codes vals {name} {mode} {pat} neg={negated}"
+                    );
+
+                    let mut dict_cand_kept = Vec::new();
+                    let mut dict_cand_col = dict.column(sel.len());
+                    chunk
+                        .select_text_candidates_codes(
+                            &sel,
+                            &tf,
+                            &dict,
+                            mask.as_deref(),
+                            &mut dict_cand_kept,
+                            &mut dict_cand_col,
+                        )
+                        .unwrap();
+                    assert!(matches!(dict_cand_col.data(), ColumnVec::Dict(_)));
+                    assert_eq!(
+                        dict_cand_kept, want_cand_idx,
+                        "dict_cand {name} {mode} {pat} neg={negated}"
+                    );
+                    assert_eq!(
+                        decoded_of(&dict_cand_col),
+                        want_cand_vals,
+                        "dict_cand vals {name} {mode} {pat} neg={negated}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
+    // 1. RLE Int64: 10 runs of 400 values each across a wide range -> RLE beats FOR and DICT.
+    let i64_vals: Vec<Value> = (0..4_000)
+        .map(|k| i((k / 400) as i64 * 100_000_000))
+        .collect();
+    let s_i64 = spec(DataType::Int64, false);
+    let (e_i64, b_i64) = encode(s_i64, &i64_vals);
+    assert_eq!(e_i64, Encoding::Rle);
+    assert!(
+        b_i64.len() < 150,
+        "RLE i64 should be tiny, got {}",
+        b_i64.len()
+    );
+    let z_i64 = zone_of(DataType::Int64, &i64_vals);
+    let c_i64 = ValueChunk::full_zoned(b_i64, s_i64, 4_000, z_i64.as_ref()).unwrap();
+    for idx in [0, 399, 400, 1999, 3999] {
+        assert_eq!(c_i64.get(idx).unwrap(), i64_vals[idx]);
+    }
+
+    // 2. RLE Bool: alternating blocks of 500 -> RLE beats raw 500-byte bitmap by > 10x.
+    let bool_vals: Vec<Value> = (0..4_000)
+        .map(|k| Value::Bool((k / 500) % 2 == 1))
+        .collect();
+    let s_bool = spec(DataType::Bool, false);
+    let (e_bool, b_bool) = encode(s_bool, &bool_vals);
+    assert_eq!(e_bool, Encoding::Rle);
+    assert!(
+        b_bool.len() < 50,
+        "RLE bool should be tiny, got {}",
+        b_bool.len()
+    );
+    let z_bool = zone_of(DataType::Bool, &bool_vals);
+    let c_bool = ValueChunk::full_zoned(b_bool, s_bool, 4_000, z_bool.as_ref()).unwrap();
+    for idx in [0, 499, 500, 3999] {
+        assert_eq!(c_bool.get(idx).unwrap(), bool_vals[idx]);
+    }
+
+    // 3. RLE canonical rejections: adjacent equal runs, non-ascending ends, invalid bool first.
+    let mut bad_adj = vec![Encoding::Rle as u8, 0];
+    bad_adj.extend_from_slice(&2u32.to_le_bytes());
+    put_for_u64(&[2, 4], &mut bad_adj);
+    put_for_u64(&[bias(7), bias(7)], &mut bad_adj);
+    let len0 = bad_adj.len();
+    seal(&mut bad_adj, 0);
+    assert!(len0 > 0);
+    let err = ValueChunk::full(bad_adj.into(), s_i64, 4).unwrap_err();
+    assert!(err.starts_with("G7"), "adjacent equal RLE: {err}");
+
+    let mut bad_ends = vec![Encoding::Rle as u8, 0];
+    bad_ends.extend_from_slice(&2u32.to_le_bytes());
+    put_for_u64(&[4, 4], &mut bad_ends);
+    put_for_u64(&[bias(1), bias(2)], &mut bad_ends);
+    seal(&mut bad_ends, 0);
+    let err = ValueChunk::full(bad_ends.into(), s_i64, 4).unwrap_err();
+    assert!(err.starts_with("G7"), "non-ascending RLE ends: {err}");
+
+    let mut bad_bool = vec![Encoding::Rle as u8, 0];
+    bad_bool.extend_from_slice(&1u32.to_le_bytes());
+    put_for_u64(&[4], &mut bad_bool);
+    bad_bool.push(2); // invalid bool first byte
+    seal(&mut bad_bool, 0);
+    let err = ValueChunk::structural(bad_bool.into(), s_bool, 4).unwrap_err();
+    assert!(err.starts_with("G7"), "invalid RLE bool first: {err}");
+
+    // 4. FSST on unique structured JSON payloads: > 3x smaller than PLAIN.
+    let fsst_vals: Vec<Value> = (0..1_000)
+        .map(|k| {
+            Value::text(&format!(
+                r#"{{"event":"checkout","region":"eu-central","order_id":{k:08},"detail":"standard fulfillment payload"}}"#
+            ))
+        })
+        .collect();
+    let s_txt = spec(DataType::Text, false);
+    let (e_fsst, b_fsst) = encode(s_txt, &fsst_vals);
+    assert_eq!(e_fsst, Encoding::Fsst);
+    let raw_bytes: usize = fsst_vals
+        .iter()
+        .map(|v| match v {
+            Value::Text(s) => s.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        raw_bytes > b_fsst.len() * 3,
+        "expected >3x FSST compression: raw={raw_bytes}, enc={}",
+        b_fsst.len()
+    );
+    let z_fsst = zone_of(DataType::Text, &fsst_vals);
+    let c_fsst = ValueChunk::full_zoned(b_fsst, s_txt, 1_000, z_fsst.as_ref()).unwrap();
+    for idx in [0, 17, 500, 999] {
+        assert_eq!(c_fsst.get(idx).unwrap(), fsst_vals[idx]);
+    }
+
+    // 5. DictFsst on repeated structured payloads + text_dict_after reuse across two chunks.
+    let df_vals: Vec<Value> = (0..2_000)
+        .map(|k| {
+            Value::text(&format!(
+                r#"{{"event":"checkout","region":"eu-central","sku":"SKU-{:04}","note":"standard fulfillment payload"}}"#,
+                k % 150
+            ))
+        })
+        .collect();
+    let (e_df, b_df) = encode(s_txt, &df_vals);
+    assert_eq!(e_df, Encoding::DictFsst);
+    let z_df = zone_of(DataType::Text, &df_vals);
+    let c_df1 = ValueChunk::full_zoned(b_df.clone(), s_txt, 2_000, z_df.as_ref()).unwrap();
+    let c_df2 = ValueChunk::full_zoned(b_df, s_txt, 2_000, z_df.as_ref()).unwrap();
+    assert_eq!(c_df1.text_dict_entries(), Some(150));
+    let d1 = c_df1.text_dict().unwrap().expect("DictFsst text_dict");
+    let kept = d1.kept();
+    let d2 = c_df2
+        .text_dict_after(Some(&kept))
+        .unwrap()
+        .expect("DictFsst text_dict_after");
+    assert!(Arc::ptr_eq(d1.entries(), d2.entries()));
+    let mut code_col = d1.column(2_000);
+    c_df1
+        .decode_codes(0..2_000, &d1, &mut code_col, None)
+        .unwrap();
+    assert_eq!(decoded_of(&code_col), df_vals);
+}
+
+#[test]
+fn json_shredded_subcolumns_zone_pruning_and_corruption() {
+    use std::ops::Bound;
+
+    let s = spec(DataType::Json, true);
+    let cpus = ["Apple M3", "Apple M4", "Intel Core Ultra 7", "AMD Ryzen 9"];
+    // 1. Pure uniform JSON documents (residual_len == 0) + some outer NULLs.
+    let vals: Vec<Value> = (0..600usize)
+        .map(|i| {
+            if i % 41 == 0 {
+                Value::Null
+            } else {
+                Value::Json(
+                    Json::parse(&format!(
+                        r#"{{"cpu":"{}","model_id":{i},"ram":{},"screen":{},"weight":{:.2},"touch":{},"gpu":{{"vram":{}}}}}"#,
+                        cpus[i % cpus.len()],
+                        16 + ((i % 4) as i64) * 16,
+                        13 + (i % 4),
+                        1.15 + (i % 6) as f64 * 0.12,
+                        i % 3 == 0,
+                        8 + (i % 3) * 8,
+                    ))
+                    .unwrap(),
+                )
+            }
+        })
+        .collect();
+    let (enc, bytes) = encode(s, &vals);
+    assert_eq!(enc, Encoding::JsonShredded, "structured JSON should shred");
+    let c = ValueChunk::full(bytes.clone(), s, 600).unwrap();
+    assert!(c.extra_heap_bytes() > 0);
+
+    // Exact round-trip via get and decode_range.
+    for idx in [0, 1, 41, 250, 599] {
+        assert_eq!(c.get(idx).unwrap(), vals[idx]);
+    }
+    let mut full_col = Column::empty(DataType::Json);
+    c.decode_range(0..600, &mut full_col, None).unwrap();
+    assert_eq!(decoded_of(&full_col), vals);
+
+    // Zone pruning on shredded subcolumns: ram is in [16, 64].
+    let ram_ge_128 = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(128)),
+        upper: Bound::Unbounded,
+    };
+    let ram_ge_48 = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(48)),
+        upper: Bound::Unbounded,
+    };
+    assert!(!c.json_subcolumn_may_match("ram", DataType::Int64, &ram_ge_128));
+    assert!(c.json_subcolumn_may_match("ram", DataType::Int64, &ram_ge_48));
+    // Incompatible scalar type (cpu is Text, queried as Int64) is pruned.
+    assert!(!c.json_subcolumn_may_match("cpu", DataType::Int64, &ram_ge_48));
+    // Absent path on zero-residual chunk is pruned immediately.
+    let missing_eq = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::text("yes")),
+        upper: Bound::Included(Value::text("yes")),
+    };
+    assert!(!c.json_subcolumn_may_match("nonexistent", DataType::Text, &missing_eq));
+
+    // Direct decode_json_subcolumn, gather_json_subcolumn, and select_json_subcolumn match oracle.
+    for (path, target) in [
+        ("cpu", DataType::Text),
+        ("ram", DataType::Int64),
+        ("ram", DataType::Text),
+        ("ram", DataType::Float64),
+        ("gpu.vram", DataType::Int64),
+        ("touch", DataType::Bool),
+        ("nonexistent", DataType::Text),
+    ] {
+        let mut got = Column::empty(target);
+        c.decode_json_subcolumn(path, target, 0..600, &mut got)
+            .unwrap();
+        let want: Vec<Value> = vals
+            .iter()
+            .map(|v| match v {
+                Value::Json(j) => json_extract_typed(j, path, target).unwrap(),
+                _ => Value::Null,
+            })
+            .collect();
+        assert_eq!(decoded_of(&got), want, "decode {path} as {target:?}");
+
+        let sel: Vec<u32> = (0..600u32).step_by(7).collect();
+        let mut gathered = Column::empty(target);
+        c.gather_json_subcolumn(path, target, &sel, &mut gathered)
+            .unwrap();
+        let want_g: Vec<Value> = sel.iter().map(|&idx| want[idx as usize].clone()).collect();
+        assert_eq!(decoded_of(&gathered), want_g, "gather {path} as {target:?}");
+    }
+
+    let mut kept = Vec::new();
+    let mut out_ram = Column::empty(DataType::Int64);
+    c.select_json_subcolumn(
+        "ram",
+        DataType::Int64,
+        &ram_ge_48,
+        0..600,
+        &mut kept,
+        Some(&mut out_ram),
+    )
+    .unwrap();
+    let want_kept: Vec<usize> = vals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| match v {
+            Value::Json(j) => matches!(
+                json_extract_typed(j, "ram", DataType::Int64).unwrap(),
+                Value::Int64(n) if n >= 48
+            )
+            .then_some(idx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, want_kept);
+    assert_eq!(out_ram.len(), want_kept.len());
+
+    // 2. Planted corruption checks on JsonShredded bytes (CRC re-sealed).
+    let raw = bytes.as_ref();
+    let body_end = raw.len() - 4;
+    let validity_len = 600usize.div_ceil(8);
+    let data_start = 2 + validity_len;
+
+    // 2a. subcol_count = 0 -> G6.
+    let mut bad_zero = raw[..body_end].to_vec();
+    bad_zero[data_start..data_start + 2].copy_from_slice(&0u16.to_le_bytes());
+    seal(&mut bad_zero, 0);
+    let err = ValueChunk::structural(bad_zero.into(), s, 600).unwrap_err();
+    assert!(err.starts_with("G6"), "{err}");
+
+    // 2b. Truncated chunk -> G14.
+    let mut bad_trunc = raw[..body_end - 3].to_vec();
+    seal(&mut bad_trunc, 0);
+    let err = ValueChunk::structural(bad_trunc.into(), s, 600).unwrap_err();
+    assert!(err.starts_with("G14") || err.starts_with("G1"), "{err}");
+
+    // 2c. Corrupted subcolumn zone (increment first subcol's zone nulls byte) -> G13 in full().
+    let first_path_len =
+        u16::from_le_bytes(raw[data_start + 2..data_start + 4].try_into().unwrap()) as usize;
+    let zone_off = data_start + 4 + first_path_len + 1;
+    let mut bad_zone = raw[..body_end].to_vec();
+    let orig_nulls = u32::from_le_bytes(bad_zone[zone_off..zone_off + 4].try_into().unwrap());
+    bad_zone[zone_off..zone_off + 4].copy_from_slice(&(orig_nulls + 1).to_le_bytes());
+    seal(&mut bad_zone, 0);
+    let err = ValueChunk::full(bad_zone.into(), s, 600).unwrap_err();
+    assert!(err.starts_with("G13"), "{err}");
+}
+
+#[test]
+fn low_cardinality_text_and_shredded_json_skip_redundant_fsst() {
+    // Low-cardinality text (>= FSST_MIN_BYTES total): Dict beats the exact FSST payload lower
+    // bound so raw FSST is skipped and Dict is chosen.
+    let vals: Vec<Value> = (0..400)
+        .map(|i| Value::text(["M4 Pro", "M4 Max", "Core Ultra 9", "Ryzen AI 9"][i % 4]))
+        .collect();
+    let s_txt = spec(DataType::Text, false);
+    let col_txt = column(DataType::Text, &vals);
+    let lens = candidate_lengths(s_txt, &col_txt);
+    assert!(
+        !lens.iter().any(|(e, _)| *e == Encoding::Fsst),
+        "raw FSST should be skipped when Dict beats FSST lower bound: {lens:?}"
+    );
+    let (enc, bytes) = encode(s_txt, &vals);
+    assert_eq!(enc, Encoding::Dict);
+    let c = ValueChunk::full(bytes, s_txt, 400).unwrap();
+    assert_eq!(decoded(&c), vals);
+
+    // Structured JSON where JsonShredded achieves >= 2x compression over Plain skips raw FSST
+    // and raw Dict while round-tripping byte-identically.
+    let jvals: Vec<Value> = (0..400)
+        .map(|i| {
+            Value::Json(
+                Json::parse(&format!(
+                    r#"{{"brand":"{}","cpu":"{}","ram":"{}","touch":{},"weight":{}}}"#,
+                    ["NordTech", "Aether", "Kinetix"][i % 3],
+                    ["M4 Pro", "M4 Max", "Core Ultra 9"][i % 3],
+                    ["16 GB", "32 GB", "64 GB"][(i / 3) % 3],
+                    i % 2 == 0,
+                    1100 + (i % 5) * 100,
+                ))
+                .unwrap(),
+            )
+        })
+        .collect();
+    let s_json = spec(DataType::Json, false);
+    let col_json = column(DataType::Json, &jvals);
+    let jlens = candidate_lengths(s_json, &col_json);
+    assert!(
+        !jlens.iter().any(|(e, _)| *e == Encoding::Fsst),
+        "raw FSST should be skipped when JsonShredded compresses >= 2x: {jlens:?}"
+    );
+    let (jenc, jbytes) = encode(s_json, &jvals);
+    assert_eq!(jenc, Encoding::JsonShredded);
+    let jc = ValueChunk::full(jbytes, s_json, 400).unwrap();
+    assert_eq!(decoded(&jc), jvals);
+}

@@ -1,0 +1,1114 @@
+use std::sync::Arc;
+
+use rizzdb_core::{Error, Value};
+use rizzdb_log::SimVfs;
+use rizzdb_query::{
+    Order, Query, SqlResult, col, count_star, execute_sql, execute_sql_in_txn, execute_sql_query,
+    lit, parse_sql, sum,
+};
+use rizzdb_txn::{Engine, EngineConfig};
+
+use super::{query_rows, wait_ordered_indexes_ready};
+
+#[test]
+fn ddl_dml_transactions_and_typed_literals() {
+    let vfs = Arc::new(SimVfs::new(3401));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                name TEXT NOT NULL,
+                price DECIMAL(10, 2),
+                day DATE,
+                created TIMESTAMP,
+                active BOOL,
+                meta JSON
+            )"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_items_name ON items USING BITMAP (name)"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "CREATE UNIQUE INDEX idx_items_day ON items USING ORDERED (day)"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
+
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "INSERT INTO items VALUES
+                (1, 'book''s', DECIMAL '12.50', DATE '2024-10-04', TIMESTAMP '2024-10-04T12:00:00', TRUE, JSON '{\"k\":1}'),
+                (2, 'vinyl', DECIMAL '25.00', DATE '2024-10-05', TIMESTAMP '2024-10-05T08:30:00', FALSE, NULL)"
+        )
+        .unwrap(),
+        SqlResult::Affected(2)
+    );
+
+    // Partial column list insert (unspecified nullable columns default to NULL).
+    assert_eq!(
+        execute_sql(&engine, "INSERT INTO items (id, name) VALUES (3, 'poster')").unwrap(),
+        SqlResult::Affected(1)
+    );
+
+    // Typed literal filtering + IS NOT NULL + comments.
+    let rows = query_rows(
+        &engine,
+        "-- fetch expensive items with a date
+         SELECT id, name, price
+         FROM items
+         WHERE price >= DECIMAL '12.50' AND day IS NOT NULL
+         ORDER BY price DESC;",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Int64(2),
+                Value::text("vinyl"),
+                Value::decimal(2500, 2).unwrap()
+            ],
+            vec![
+                Value::Int64(1),
+                Value::text("book's"),
+                Value::decimal(1250, 2).unwrap()
+            ],
+        ]
+    );
+
+    // UPDATE and DELETE inside an explicit transaction (and aborted txn rolls back).
+    {
+        let mut tx = engine.begin();
+        assert_eq!(
+            execute_sql_in_txn(
+                &mut tx,
+                "UPDATE items SET price = DECIMAL '99.99' WHERE id = 1"
+            )
+            .unwrap(),
+            SqlResult::Affected(1)
+        );
+        // Drop without commit -> rolled back.
+    }
+    assert_eq!(
+        query_rows(&engine, "SELECT price FROM items WHERE id = 1"),
+        vec![vec![Value::decimal(1250, 2).unwrap()]]
+    );
+
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "UPDATE items SET active = TRUE WHERE active IS NULL"
+        )
+        .unwrap(),
+        SqlResult::Affected(1)
+    );
+    assert_eq!(
+        execute_sql(&engine, "DELETE FROM items WHERE id = 2").unwrap(),
+        SqlResult::Affected(1)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM items ORDER BY id ASC"),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+
+    // DROP INDEX works cleanly.
+    assert_eq!(
+        execute_sql(&engine, "DROP INDEX idx_items_name").unwrap(),
+        SqlResult::Ddl
+    );
+
+    // EXPLAIN and EXPLAIN LOGICAL.
+    let SqlResult::Explain(phys) =
+        execute_sql(&engine, "EXPLAIN SELECT id, name FROM items WHERE id = 1").unwrap()
+    else {
+        panic!("expected Explain");
+    };
+    assert!(phys.contains("RowPointLookup items key=1"), "{phys}");
+
+    let SqlResult::Explain(log) = execute_sql(
+        &engine,
+        "EXPLAIN LOGICAL SELECT id FROM items WHERE NOT (id < 2)",
+    )
+    .unwrap() else {
+        panic!("expected Explain");
+    };
+    assert!(log.contains("filters=[(id >= 2)]"), "{log}");
+}
+
+#[test]
+fn sql_matches_reference_model_and_enforces_safety_guards() {
+    let vfs = Arc::new(SimVfs::new(3403));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, v INT, f DOUBLE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t VALUES
+            (1, 'a', 10, 1.5),
+            (2, 'a', NULL, 2.5),
+            (3, 'b', -5, NULL),
+            (4, NULL, 7, 0.0)",
+    )
+    .unwrap();
+
+    // Differential against rizzdb-model via programmatic Query.
+    let ro = engine.begin_read_only();
+    let tid = ro.table("t").unwrap();
+    let def = ro.table_def(tid).unwrap();
+    let snap = ro.scan(tid).unwrap();
+
+    let sql_rs = execute_sql_query(
+        &ro,
+        "SELECT grp, COUNT(*), SUM(v) FROM t WHERE v >= -5 OR grp IS NULL GROUP BY grp ORDER BY grp ASC",
+    )
+    .unwrap();
+    let prog = Query::table("t")
+        .filter(col("v").ge(lit(-5)).or(col("grp").is_null()))
+        .group_by(["grp"])
+        .agg(count_star())
+        .agg(sum("v"))
+        .order_by("grp", Order::Asc);
+    let expected = rizzdb_model::query::evaluate(&prog.bind(&def).unwrap(), snap).unwrap();
+    rizzdb_model::query::matches(&expected, &sql_rs).unwrap();
+
+    // Recursion depth cap (> 64 nested parentheses is refused cleanly, no stack overflow).
+    let deep = format!(
+        "SELECT id FROM t WHERE {}id = 1{}",
+        "(".repeat(80),
+        ")".repeat(80)
+    );
+    let err = parse_sql(&deep).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidQuery { ref message } if message.contains("maximum depth")),
+        "unexpected error: {err:?}"
+    );
+
+    // Strict typing (no implicit Int64 <-> Float64 comparison).
+    let err = execute_sql(&engine, "SELECT id FROM t WHERE id = 1.0").unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+
+    // Ambiguous unqualified column in self-join is refused.
+    let err = execute_sql(&engine, "SELECT id FROM t a INNER JOIN t b ON a.id = b.id").unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidQuery { ref message } if message.contains("ambiguous")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn phase44_update_arithmetic_expressions() {
+    let vfs = Arc::new(SimVfs::new(4401));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE accounts (
+            id INT PRIMARY KEY,
+            balance INT,
+            bonus INT,
+            rate DOUBLE
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO accounts VALUES
+            (1, 100, 0, 1.5),
+            (2, 200, 5, 2.0),
+            (3, NULL, 10, NULL)",
+    )
+    .unwrap();
+
+    // Prepared UPDATE on PK fast path with $1, $2 parameters.
+    let transfer =
+        rizzdb_query::prepare_sql("UPDATE accounts SET balance = balance + $1 WHERE id = $2")
+            .unwrap();
+    assert_eq!(
+        transfer
+            .execute(&engine, &[Value::Int64(-25), Value::Int64(1)])
+            .unwrap(),
+        SqlResult::Affected(1)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT balance FROM accounts WHERE id = 1"),
+        vec![vec![Value::Int64(75)]]
+    );
+
+    // Operator precedence (* / before + -), parentheses, and cross-column reference.
+    // For id=1: balance = 75 -> (75 + 15) * 2 / 3 - 10 = 90 * 2 / 3 - 10 = 50; bonus reads original balance (75) / 5 = 15.
+    // For id=2: balance = 200 -> (200 + 15) * 2 / 3 - 10 = 430 / 3 - 10 = 133; bonus = 200 / 5 = 40.
+    // For id=3: NULL propagates -> balance = NULL, bonus = NULL.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "UPDATE accounts
+             SET balance = (balance + 15) * 2 / 3 - 10,
+                 bonus = balance / 5,
+                 rate = rate * 2.0 + 0.5"
+        )
+        .unwrap(),
+        SqlResult::Affected(3)
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, balance, bonus, rate FROM accounts ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(50),
+                Value::Int64(15),
+                Value::from(3.5_f64)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(133),
+                Value::Int64(40),
+                Value::from(4.5_f64)
+            ],
+            vec![Value::Int64(3), Value::Null, Value::Null, Value::Null],
+        ]
+    );
+
+    // Division by zero and integer overflow fail cleanly with Error::InvalidQuery.
+    let err = execute_sql(
+        &engine,
+        "UPDATE accounts SET balance = balance / 0 WHERE id = 1",
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+
+    execute_sql(
+        &engine,
+        &format!("UPDATE accounts SET balance = {} WHERE id = 1", i64::MAX),
+    )
+    .unwrap();
+    let err = execute_sql(
+        &engine,
+        "UPDATE accounts SET balance = balance + 1 WHERE id = 1",
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+}
+
+/// A scan of a row-primary table over several runs equals the rows kept by hand: rows
+/// written, checkpointed, then updated, deleted and added to in later runs and in the
+/// memtable, a column added with a default after the first run, read with a filter on an
+/// output column, on a column that is not output, and on the added column.
+#[test]
+fn a_row_table_scan_over_runs_equals_the_rows_by_hand() {
+    let vfs = Arc::new(SimVfs::new(4410));
+    let config = EngineConfig {
+        row_storage: rizzdb_txn::RowStorage::Lsm,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(vfs, config).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE r (id INT PRIMARY KEY, a INT, s TEXT, m7 INT, m10 INT, m50 INT, m33 INT)",
+    )
+    .unwrap();
+    // id -> (a, s, c); `c` is the column added later (default 7).
+    type Kept = (Option<i64>, String, i64);
+    type Keep = Box<dyn Fn(&Kept) -> bool>;
+    let mut rows: std::collections::BTreeMap<i64, Kept> = Default::default();
+    let insert = |engine: &Engine, ids: std::ops::Range<i64>, with_c: bool| {
+        let values: Vec<String> = ids
+            .map(|i| {
+                let a = if i % 11 == 0 {
+                    "NULL".to_owned()
+                } else {
+                    (i * 13 % 97).to_string()
+                };
+                let c = if with_c {
+                    format!(", {}", i % 5)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "({i}, {a}, 't{}', {}, {}, {}, {}{c})",
+                    i % 4,
+                    i % 7,
+                    i % 10,
+                    i % 50,
+                    i % 33
+                )
+            })
+            .collect();
+        for chunk in values.chunks(500) {
+            execute_sql(
+                engine,
+                &format!("INSERT INTO r VALUES {}", chunk.join(", ")),
+            )
+            .unwrap();
+        }
+    };
+    let a_of = |i: i64| (i % 11 != 0).then_some(i * 13 % 97);
+    insert(&engine, 0..3000, false);
+    for i in 0..3000 {
+        rows.insert(i, (a_of(i), format!("t{}", i % 4), 7));
+    }
+    engine.checkpoint().unwrap();
+    execute_sql(&engine, "ALTER TABLE r ADD COLUMN c INT NOT NULL DEFAULT 7").unwrap();
+    execute_sql(&engine, "UPDATE r SET a = 1000 WHERE m7 = 3").unwrap();
+    execute_sql(&engine, "DELETE FROM r WHERE m10 = 9").unwrap();
+    insert(&engine, 3000..4000, true);
+    for (i, row) in rows.iter_mut() {
+        if i % 7 == 3 {
+            row.0 = Some(1000);
+        }
+    }
+    rows.retain(|i, _| i % 10 != 9);
+    for i in 3000..4000 {
+        rows.insert(i, (a_of(i), format!("t{}", i % 4), i % 5));
+    }
+    engine.checkpoint().unwrap();
+    execute_sql(&engine, "UPDATE r SET s = 'late' WHERE m50 = 1").unwrap();
+    execute_sql(&engine, "DELETE FROM r WHERE m33 = 0").unwrap();
+    for (i, row) in rows.iter_mut() {
+        if i % 50 == 1 {
+            row.1 = "late".to_owned();
+        }
+    }
+    rows.retain(|i, _| i % 33 != 0);
+
+    let int = Value::Int64;
+    let count =
+        |keep: &dyn Fn(&Kept) -> bool| int(rows.values().filter(|r| keep(r)).count() as i64);
+    let sum_a = |keep: &dyn Fn(&Kept) -> bool| {
+        let kept: Vec<i64> = rows
+            .values()
+            .filter(|r| keep(r))
+            .filter_map(|r| r.0)
+            .collect();
+        if kept.is_empty() {
+            Value::Null
+        } else {
+            int(kept.iter().sum())
+        }
+    };
+    let cases: Vec<(&str, Keep)> = vec![
+        ("", Box::new(|_| true)),
+        (" WHERE a >= 50", Box::new(|r| r.0.is_some_and(|a| a >= 50))),
+        (" WHERE s = 'late'", Box::new(|r| r.1 == "late")),
+        (" WHERE c = 7", Box::new(|r| r.2 == 7)),
+        (
+            " WHERE c < 3 AND a < 40",
+            Box::new(|r| r.2 < 3 && r.0.is_some_and(|a| a < 40)),
+        ),
+        (" WHERE a > 5000", Box::new(|_| false)),
+    ];
+    for (filter, keep) in &cases {
+        assert_eq!(
+            query_rows(&engine, &format!("SELECT COUNT(*), SUM(a) FROM r{filter}")),
+            vec![vec![count(keep), sum_a(keep)]],
+            "{filter}"
+        );
+    }
+    let want: Vec<Vec<Value>> = rows
+        .iter()
+        .filter(|(_, r)| r.2 == 7 && r.1 == "late")
+        .map(|(i, r)| {
+            vec![
+                int(*i),
+                r.0.map_or(Value::Null, int),
+                Value::text(&r.1),
+                int(r.2),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, a, s, c FROM r WHERE c = 7 AND s = 'late' ORDER BY id"
+        ),
+        want
+    );
+}
+
+#[test]
+fn phase45_ddl_drop_alter_truncate() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4501));
+    let engine = Engine::create(Arc::clone(&vfs), EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_name ON items USING BITMAP (name)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'a', 10), (2, 'b', 20)",
+    )
+    .unwrap();
+
+    // ALTER TABLE ADD / RENAME / DROP COLUMN.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "ALTER TABLE items ADD COLUMN price INT NOT NULL DEFAULT 5"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, name, qty, price FROM items ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::text("a"),
+                Value::Int64(10),
+                Value::Int64(5)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::text("b"),
+                Value::Int64(20),
+                Value::Int64(5)
+            ],
+        ]
+    );
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "ALTER TABLE items RENAME COLUMN price TO unit_price"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id, unit_price FROM items ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(5)],
+            vec![Value::Int64(2), Value::Int64(5)],
+        ]
+    );
+    assert_eq!(
+        execute_sql(&engine, "ALTER TABLE items DROP COLUMN qty").unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT * FROM items ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::text("a"), Value::Int64(5)],
+            vec![Value::Int64(2), Value::text("b"), Value::Int64(5)],
+        ]
+    );
+
+    // TRUNCATE inside an aborted transaction rolls back; standalone TRUNCATE empties table.
+    {
+        let mut tx = engine.begin();
+        assert_eq!(
+            execute_sql_in_txn(&mut tx, "TRUNCATE TABLE items").unwrap(),
+            SqlResult::Affected(2)
+        );
+    }
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM items"),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        execute_sql(&engine, "TRUNCATE items").unwrap(),
+        SqlResult::Affected(2)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM items"),
+        vec![vec![Value::Int64(0)]]
+    );
+
+    // Re-insert a row, take an MVCC snapshot, then DROP TABLE (auto-drops idx_items_name).
+    execute_sql(&engine, "INSERT INTO items VALUES (10, 'old', 99)").unwrap();
+    let old_snap = engine.begin_read_only();
+
+    assert_eq!(
+        execute_sql(&engine, "DROP TABLE items").unwrap(),
+        SqlResult::Ddl
+    );
+    // Older snapshot still sees the dropped table.
+    assert_eq!(
+        execute_sql_query(&old_snap, "SELECT id, name FROM items")
+            .unwrap()
+            .to_rows(),
+        vec![vec![Value::Int64(10), Value::text("old")]]
+    );
+    drop(old_snap);
+
+    // New queries see UnknownTableName; DROP TABLE IF EXISTS succeeds.
+    assert!(matches!(
+        execute_sql(&engine, "SELECT * FROM items"),
+        Err(Error::UnknownTableName { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, "DROP TABLE items"),
+        Err(Error::UnknownTableName { .. })
+    ));
+    assert_eq!(
+        execute_sql(&engine, "DROP TABLE IF EXISTS items").unwrap(),
+        SqlResult::Ddl
+    );
+
+    // Table name can be reused with a fresh schema and survives engine reopen.
+    execute_sql(&engine, "CREATE TABLE items (k INT PRIMARY KEY, v TEXT)").unwrap();
+    execute_sql(&engine, "INSERT INTO items VALUES (42, 'reborn')").unwrap();
+    engine.close().unwrap();
+
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    assert_eq!(
+        query_rows(&reopened, "SELECT k, v FROM items"),
+        vec![vec![Value::Int64(42), Value::text("reborn")]]
+    );
+}
+
+#[test]
+fn per_table_storage_ddl_htap_and_reopen() {
+    let vfs = Arc::new(SimVfs::new(5401));
+    let cfg = EngineConfig::default();
+
+    // Open persistent LSM-default engine, create a column-primary table alongside a row-primary table.
+    {
+        let engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+        assert_eq!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE products (
+                    id INT PRIMARY KEY,
+                    brand TEXT NOT NULL,
+                    price INT NOT NULL
+                ) WITH (storage = 'column')"
+            )
+            .unwrap(),
+            SqlResult::Ddl
+        );
+        assert_eq!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE orders (
+                    id INT PRIMARY KEY,
+                    product_id INT NOT NULL,
+                    qty INT NOT NULL
+                ) WITH (storage = 'row')"
+            )
+            .unwrap(),
+            SqlResult::Ddl
+        );
+
+        // Verify catalog recorded distinct per-table storage backends.
+        {
+            let r = engine.begin();
+            let prod_def = r.table_def(r.table("products").unwrap()).unwrap();
+            let ord_def = r.table_def(r.table("orders").unwrap()).unwrap();
+            assert_eq!(prod_def.storage, rizzdb_core::TableStorage::Column);
+            assert_eq!(ord_def.storage, rizzdb_core::TableStorage::Lsm);
+        }
+
+        // Invalid options / values are rejected.
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad1 (id INT PRIMARY KEY) WITH (storage = 'parquet')"
+            ),
+            Err(Error::InvalidQuery { .. })
+        ));
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad2 (id INT PRIMARY KEY) WITH (compression = 'zstd')"
+            ),
+            Err(Error::InvalidQuery { .. })
+        ));
+
+        // Insert into both tables, create secondary index on column-primary table, and join across them.
+        execute_sql(
+            &engine,
+            "INSERT INTO products VALUES (1, 'Acme', 100), (2, 'Beta', 250), (3, 'Acme', 180)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO orders VALUES (10, 1, 2), (11, 3, 4)").unwrap();
+        execute_sql(&engine, "CREATE INDEX idx_brand ON products (brand)").unwrap();
+        wait_ordered_indexes_ready(&engine, "products");
+
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT p.brand, SUM(o.qty) AS total_qty
+                 FROM orders o
+                 JOIN products p ON o.product_id = p.id
+                 GROUP BY p.brand"
+            ),
+            vec![vec![Value::text("Acme"), Value::Int64(6)]]
+        );
+        engine.close().unwrap();
+    }
+
+    // Reopen and verify per-table storage metadata, data, and index queries survive restart.
+    {
+        let engine = Engine::open(vfs, cfg).unwrap();
+        {
+            let r = engine.begin();
+            assert_eq!(
+                r.table_def(r.table("products").unwrap()).unwrap().storage,
+                rizzdb_core::TableStorage::Column
+            );
+            assert_eq!(
+                r.table_def(r.table("orders").unwrap()).unwrap().storage,
+                rizzdb_core::TableStorage::Lsm
+            );
+        }
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM products WHERE brand = 'Acme' ORDER BY id ASC"
+            ),
+            vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT p.id, o.qty FROM orders o JOIN products p ON o.product_id = p.id ORDER BY p.id ASC"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(2)],
+                vec![Value::Int64(3), Value::Int64(4)],
+            ]
+        );
+    }
+}
+
+/// ADR-0044: `BANDS (...)` on a bitmap index's column creates a banded position with those
+/// bounds (one column alone, or among others); bounds that are not ascending values of the
+/// column's type, and `BANDS` on an ordered index, are refused.
+#[test]
+fn create_index_with_bands() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4502));
+    let engine = Engine::create(Arc::clone(&vfs), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, price INT NOT NULL, \
+         made DATE NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_price ON items USING BITMAP (price BANDS (100, 200, 500))",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_facets ON items USING BITMAP \
+         (cat, made BANDS (DATE '2026-01-01', DATE '2026-07-01'))",
+    )
+    .unwrap();
+    let tx = engine.begin_read_only();
+    let t = tx.table("items").unwrap();
+    let positions = |name: &str| -> Vec<(u16, Option<Vec<Value>>)> {
+        let index = tx
+            .indexes_of(t)
+            .into_iter()
+            .find(|i| i.name == name)
+            .unwrap();
+        index
+            .bitmap_positions()
+            .iter()
+            .map(|p| {
+                (
+                    p.column.get(),
+                    p.bands.as_ref().map(|b| b.bounds().to_vec()),
+                )
+            })
+            .collect()
+    };
+    let ints = |v: &[i64]| v.iter().map(|x| Value::Int64(*x)).collect::<Vec<_>>();
+    assert_eq!(
+        positions("idx_items_price"),
+        vec![(2, Some(ints(&[100, 200, 500])))]
+    );
+    let days = |d: &str| rizzdb_core::DataType::Date.parse_value(d).unwrap();
+    assert_eq!(
+        positions("idx_items_facets"),
+        vec![
+            (1, None),
+            (3, Some(vec![days("2026-01-01"), days("2026-07-01")]))
+        ]
+    );
+    for bad in [
+        "CREATE INDEX b1 ON items USING BITMAP (price BANDS (200, 100))",
+        "CREATE INDEX b2 ON items USING BITMAP (price BANDS ('x'))",
+        "CREATE INDEX b3 ON items USING BITMAP (made BANDS (5))",
+        "CREATE INDEX b4 ON items USING ORDERED (price BANDS (100))",
+        "CREATE INDEX b5 ON items USING BITMAP (price BANDS ())",
+    ] {
+        assert!(execute_sql(&engine, bad).is_err(), "{bad}");
+    }
+}
+
+/// `UPDATE` and `DELETE` by a predicate change the rows a `SELECT` with that filter returns,
+/// on a row-primary and a column-primary table, with rows in runs, in the memtable and in the
+/// transaction's own writes: by a range of an unindexed column, by an indexed column, by a
+/// list, by a predicate over a nullable column, twice over the same rows in one transaction,
+/// and without a filter. The rows equal a model's after every statement.
+#[test]
+fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
+    use std::collections::BTreeMap;
+    for storage in ["row", "column"] {
+        let config = EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(12201)), config).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE w (id INT PRIMARY KEY, g INT NOT NULL, a INT, s TEXT NOT NULL) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX w_g ON w (g, id)").unwrap();
+        wait_ordered_indexes_ready(&engine, "w");
+        // id -> (g, a, s)
+        let mut model: BTreeMap<i64, (i64, Option<i64>, String)> = BTreeMap::new();
+        let a_of = |i: i64| (i % 9 != 0).then_some(i * 31 % 1000);
+        let insert = |tx: &mut rizzdb_txn::Txn<'_>,
+                      model: &mut BTreeMap<i64, (i64, Option<i64>, String)>,
+                      ids: std::ops::Range<i64>| {
+            let values: Vec<String> = ids
+                .clone()
+                .map(|i| {
+                    let a = a_of(i).map_or("NULL".to_owned(), |a| a.to_string());
+                    format!("({i}, {}, {a}, 's{}')", i % 20, i % 3)
+                })
+                .collect();
+            execute_sql_in_txn(tx, &format!("INSERT INTO w VALUES {}", values.join(", "))).unwrap();
+            for i in ids {
+                model.insert(i, (i % 20, a_of(i), format!("s{}", i % 3)));
+            }
+        };
+        let check = |tx: &mut rizzdb_txn::Txn<'_>,
+                     model: &BTreeMap<i64, (i64, Option<i64>, String)>,
+                     at: &str| {
+            let SqlResult::Query(rs) =
+                execute_sql_in_txn(tx, "SELECT id, g, a, s FROM w ORDER BY id").unwrap()
+            else {
+                panic!("a query");
+            };
+            let expected: Vec<Vec<Value>> = model
+                .iter()
+                .map(|(id, (g, a, s))| {
+                    vec![
+                        Value::Int64(*id),
+                        Value::Int64(*g),
+                        a.map_or(Value::Null, Value::Int64),
+                        Value::text(s),
+                    ]
+                })
+                .collect();
+            assert_eq!(rs.to_rows(), expected, "{storage}: {at}");
+        };
+        let affected = |tx: &mut rizzdb_txn::Txn<'_>, sql: &str| match execute_sql_in_txn(tx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        {
+            SqlResult::Affected(n) => n,
+            other => panic!("{sql}: {other:?}"),
+        };
+
+        let mut tx = engine.begin();
+        insert(&mut tx, &mut model, 0..4000);
+        tx.commit().unwrap();
+        engine.checkpoint().unwrap();
+        let mut tx = engine.begin();
+        insert(&mut tx, &mut model, 4000..4500);
+        tx.commit().unwrap();
+
+        let mut tx = engine.begin();
+        // Own rows beside the committed ones.
+        insert(&mut tx, &mut model, 4500..4600);
+        // A range of an unindexed column (NULL passes no comparison).
+        let n = affected(
+            &mut tx,
+            "UPDATE w SET a = a + 1000 WHERE a >= 100 AND a < 300",
+        );
+        let mut hit = 0;
+        for row in model.values_mut() {
+            if row.1.is_some_and(|a| (100..300).contains(&a)) {
+                row.1 = row.1.map(|a| a + 1000);
+                hit += 1;
+            }
+        }
+        assert_eq!(n, hit, "{storage}");
+        check(&mut tx, &model, "a range");
+        // The same rows again, now own writes; then an indexed column.
+        let n = affected(
+            &mut tx,
+            "UPDATE w SET s = 'twice' WHERE a >= 1100 AND a < 1300",
+        );
+        assert_eq!(n, hit, "{storage}");
+        for row in model.values_mut() {
+            if row.1.is_some_and(|a| (1100..1300).contains(&a)) {
+                row.2 = "twice".to_owned();
+            }
+        }
+        check(&mut tx, &model, "the same rows again");
+        let n = affected(&mut tx, "UPDATE w SET a = 5 WHERE g = 7");
+        assert_eq!(n, model.values().filter(|r| r.0 == 7).count(), "{storage}");
+        for row in model.values_mut() {
+            if row.0 == 7 {
+                row.1 = Some(5);
+            }
+        }
+        check(&mut tx, &model, "an indexed column");
+        // A list of keys, a nullable column, a text column.
+        let n = affected(&mut tx, "DELETE FROM w WHERE id IN (3, 4001, 4550, 99999)");
+        assert_eq!(n, 3, "{storage}");
+        for id in [3, 4001, 4550] {
+            model.remove(&id);
+        }
+        let n = affected(&mut tx, "DELETE FROM w WHERE a IS NULL AND g < 10");
+        let before = model.len();
+        model.retain(|_, r| !(r.1.is_none() && r.0 < 10));
+        assert_eq!(n, before - model.len(), "{storage}");
+        let n = affected(&mut tx, "DELETE FROM w WHERE s = 'twice' OR g = 19");
+        let before = model.len();
+        model.retain(|_, r| !(r.2 == "twice" || r.0 == 19));
+        assert_eq!(n, before - model.len(), "{storage}");
+        check(&mut tx, &model, "deletes");
+        // No row passes; an unknown column is an error and changes nothing.
+        assert_eq!(affected(&mut tx, "UPDATE w SET a = 1 WHERE a < 0"), 0);
+        assert!(execute_sql_in_txn(&mut tx, "DELETE FROM w WHERE nope = 1").is_err());
+        check(&mut tx, &model, "nothing");
+        tx.commit().unwrap();
+
+        // Committed, and autocommitted statements without a filter.
+        let mut tx = engine.begin();
+        check(&mut tx, &model, "after the commit");
+        drop(tx);
+        let SqlResult::Affected(n) = execute_sql(&engine, "UPDATE w SET g = g + 1").unwrap() else {
+            panic!("an update");
+        };
+        assert_eq!(n, model.len(), "{storage}");
+        for row in model.values_mut() {
+            row.0 += 1;
+        }
+        let mut tx = engine.begin();
+        check(&mut tx, &model, "every row updated");
+        drop(tx);
+        let SqlResult::Affected(n) = execute_sql(&engine, "DELETE FROM w").unwrap() else {
+            panic!("a delete");
+        };
+        assert_eq!(n, model.len(), "{storage}");
+        assert!(
+            query_rows(&engine, "SELECT id FROM w").is_empty(),
+            "{storage}"
+        );
+    }
+}
+
+#[test]
+fn predicate_update_and_delete_across_row_and_column_storage_with_indexes_and_overlay() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(1250));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, code INT NOT NULL, qty INT NOT NULL, note TEXT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX items_grp ON items (grp)").unwrap();
+        execute_sql(&engine, "CREATE UNIQUE INDEX items_code ON items (code)").unwrap();
+        assert!(engine.settle(std::time::Duration::from_secs(5)).unwrap());
+
+        let mut tx = engine.begin();
+        for i in 1..=60i64 {
+            execute_sql_in_txn(
+                &mut tx,
+                &format!(
+                    "INSERT INTO items VALUES ({i}, {}, {}, {}, 'row-{i}')",
+                    i % 5,
+                    i * 10,
+                    i
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        // 1. Predicate UPDATE touching a non-indexed column (writes WAL Patch) and a second
+        //    statement in the same transaction touching an indexed column + own-write overlay.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO items VALUES (101, 2, 1010, 5, 'own-101')",
+        )
+        .unwrap();
+        let SqlResult::Affected(n) = execute_sql_in_txn(
+            &mut tx,
+            "UPDATE items SET qty = qty + 10, note = 'patched' WHERE qty <= 15",
+        )
+        .unwrap() else {
+            panic!("expected affected");
+        };
+        assert_eq!(n, 16, "{storage}: 15 committed + 1 own insert");
+
+        // Follow-up UPDATE on an indexed column of already-patched rows must keep index entries exact.
+        let SqlResult::Affected(n2) = execute_sql_in_txn(
+            &mut tx,
+            "UPDATE items SET grp = 9 WHERE note = 'patched' AND qty >= 20 AND qty <= 25",
+        )
+        .unwrap() else {
+            panic!("expected affected");
+        };
+        assert_eq!(n2, 6, "{storage}: ids 10..=15");
+
+        // Predicate DELETE covering both committed rows, previously patched rows, and own insert.
+        let SqlResult::Affected(del_n) =
+            execute_sql_in_txn(&mut tx, "DELETE FROM items WHERE grp = 9 OR id = 101").unwrap()
+        else {
+            panic!("expected affected");
+        };
+        assert_eq!(del_n, 7, "{storage}: 6 moved to grp=9 + own insert 101");
+        tx.commit().unwrap();
+
+        // Verify via table scan, index scan, and after reopen (WAL Patch + Delete replay).
+        drop(engine);
+        let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+        let SqlResult::Query(rs) = execute_sql(
+            &reopened,
+            "SELECT COUNT(*), SUM(qty) FROM items WHERE note = 'patched'",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        // ids 1..=9 remain patched (ids 10..=15 and 101 were deleted): sum(11..=19) = 135.
+        assert_eq!(
+            rs.to_rows(),
+            vec![vec![Value::Int64(9), Value::Int64(135)]],
+            "{storage}: reopened patched rows"
+        );
+        let SqlResult::Query(ix_rs) =
+            execute_sql(&reopened, "SELECT COUNT(*) FROM items WHERE grp = 9").unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(ix_rs.to_rows(), vec![vec![Value::Int64(0)]], "{storage}");
+
+        // Unique violation within one predicate UPDATE batch is rejected cleanly.
+        let err = execute_sql(&reopened, "UPDATE items SET code = 9999 WHERE id <= 3");
+        assert!(
+            matches!(err, Err(Error::UniqueViolation { .. })),
+            "{storage}: expected UniqueViolation, got {err:?}"
+        );
+
+        // Primary key unchanged succeeds, primary key changed fails.
+        let SqlResult::Affected(same_pk) =
+            execute_sql(&reopened, "UPDATE items SET id = id WHERE id = 1").unwrap()
+        else {
+            panic!("expected affected");
+        };
+        assert_eq!(same_pk, 1, "{storage}");
+        let pk_err = execute_sql(&reopened, "UPDATE items SET id = id + 1000 WHERE id = 1");
+        assert!(
+            matches!(pk_err, Err(Error::PrimaryKeyChanged { .. })),
+            "{storage}: expected PrimaryKeyChanged, got {pk_err:?}"
+        );
+
+        // Indexed predicate DELETE (empty column projection on OrderedIndex scan).
+        let SqlResult::Affected(idx_del) =
+            execute_sql(&reopened, "DELETE FROM items WHERE grp = 1").unwrap()
+        else {
+            panic!("expected affected");
+        };
+        assert!(idx_del > 0, "{storage}");
+        let SqlResult::Query(after_idx_del) =
+            execute_sql(&reopened, "SELECT COUNT(*) FROM items WHERE grp = 1").unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            after_idx_del.to_rows(),
+            vec![vec![Value::Int64(0)]],
+            "{storage}"
+        );
+    }
+}
+
+#[test]
+fn create_table_and_index_if_not_exists() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7301)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY, cat TEXT NOT NULL, code INT NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'books', 10, 'hello world')",
+    )
+    .unwrap();
+
+    // Idempotent second CREATE TABLE IF NOT EXISTS preserves existing rows.
+    execute_sql(
+        &engine,
+        "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY, cat TEXT NOT NULL, code INT NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    let SqlResult::Query(rs) = execute_sql(&engine, "SELECT COUNT(*) FROM items").unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(1)]]);
+
+    // Plain CREATE TABLE still errors with TableExists.
+    let err = execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, x INT NOT NULL)",
+    );
+    assert!(matches!(err, Err(Error::TableExists { .. })), "{err:?}");
+
+    // Ordered, unique, bitmap, and fulltext CREATE INDEX IF NOT EXISTS are all idempotent.
+    for ddl in [
+        "CREATE INDEX IF NOT EXISTS idx_cat ON items (cat)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_code ON items (code)",
+        "CREATE INDEX IF NOT EXISTS idx_cat_bm ON items USING BITMAP (cat)",
+        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_body_ft ON items (body)",
+    ] {
+        execute_sql(&engine, ddl).unwrap();
+        execute_sql(&engine, ddl).unwrap();
+    }
+
+    // Plain CREATE INDEX still fails with TableExists.
+    let idx_err = execute_sql(&engine, "CREATE INDEX idx_cat ON items (cat)");
+    assert!(
+        matches!(idx_err, Err(Error::TableExists { .. })),
+        "{idx_err:?}"
+    );
+}

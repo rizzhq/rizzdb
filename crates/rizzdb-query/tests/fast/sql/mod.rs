@@ -1,0 +1,43 @@
+//! `sqllogictest`-style SQL frontend corpus: DDL, DML, transactions, 3VL predicates,
+//! typed literals (`DECIMAL`, `DATE`, `TIMESTAMP`, `JSON`), aggregates, `ORDER BY`/`LIMIT`,
+//! `EXPLAIN [LOGICAL]`, all four `JOIN` kinds, 3-way e-shop analytical queries, recursion-depth
+//! and type-error guards, and differential checks against `rizzdb-model`.
+
+use rizzdb_core::Value;
+use rizzdb_query::{SqlResult, execute_sql};
+use rizzdb_txn::Engine;
+
+mod aggregates;
+mod ddl_dml;
+mod expressions_cte;
+mod joins;
+mod json_facets;
+mod ordered_index;
+mod pk_pushdown;
+
+fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
+    match execute_sql(engine, sql).unwrap_or_else(|e| panic!("SQL failed: {sql}\nerror: {e}")) {
+        SqlResult::Query(rs) => rs.to_rows(),
+        other => panic!("expected Query for {sql}, got {other:?}"),
+    }
+}
+
+/// Waits until every ordered index on `table` has completed its async background build (`IndexReady`).
+fn wait_ordered_indexes_ready(engine: &Engine, table: &str) {
+    let ro = engine.begin_read_only();
+    let tid = ro
+        .table(table)
+        .unwrap_or_else(|e| panic!("unknown table {table:?}: {e}"));
+    let ids: Vec<_> = ro
+        .indexes_of(tid)
+        .into_iter()
+        .filter(|i| i.is_ordered())
+        .map(|i| i.id)
+        .collect();
+    drop(ro);
+    for id in ids {
+        engine
+            .wait_index_ready(id, std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("index {id:?} on {table:?} failed to become ready: {e}"));
+    }
+}
