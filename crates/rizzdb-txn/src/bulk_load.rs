@@ -86,10 +86,6 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let (t0, load_ts, history, next_txn_id, still_ok) = {
-            let (derived_empty, backup_held) = {
-                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
-                (m.current().derived.is_empty(), m.has_active_holds())
-            };
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
             };
@@ -100,15 +96,36 @@ impl EngineInner {
             let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
             let cur_def_matches = meta.tables.get(&table).is_some_and(|m| m.def == def)
                 && !meta.lifecycle.table_dropped.contains_key(&table);
-            // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
-            // manifest; fall back to WAL-logged `bulk_load_batched` instead.
-            let ok = derived_empty
-                && !backup_held
-                && !has_index
-                && cur_def_matches
-                && lsm.can_bulk_load();
             let t0 = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
-            (t0, t0.next(), section.history.clone(), meta.next_txn_id, ok)
+            let live_other_tables: Vec<TableId> = meta
+                .tables
+                .keys()
+                .copied()
+                .filter(|&id| id != table)
+                .collect();
+            let history = section.history.clone();
+            let next_txn_id = meta.next_txn_id;
+            // Release `COMMIT` (rank 5) before acquiring `MANIFEST` (rank 6).
+            drop(section);
+            let manifest_ok = {
+                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                let cur = m.current();
+                cur.checkpoint_ts == t0
+                    && cur.derived.is_empty()
+                    && !m.has_active_holds()
+                    && cur
+                        .tables
+                        .iter()
+                        .all(|(&id, comp)| id == table || comp.replay_from() == t0)
+                    && live_other_tables
+                        .iter()
+                        .all(|id| cur.tables.contains_key(id))
+            };
+            // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
+            // manifest or any other table lags `t0` in the manifest (raising its `replay_from`
+            // would skip WAL-only commits); fall back to WAL-logged `bulk_load_batched` instead.
+            let ok = manifest_ok && !has_index && cur_def_matches && lsm.can_bulk_load();
+            (t0, t0.next(), history, next_txn_id, ok)
         };
         if !still_ok {
             drop(_run);
@@ -150,134 +167,172 @@ impl EngineInner {
         self.vfs.sync_dir()?;
         let (entry, version) = lsm.open_bulk_runs(load_ts, &built)?;
 
-        // Hold `bulk_gate` exclusively across manifest install (rank 6) and commit watermark
-        // advancement (rank 4) so no commit can interleave at `load_ts` or `load_ts + 1`, while
-        // never holding `COMMIT` across `MANIFEST`.
-        let _bulk_write = self
-            .commit
-            .bulk_gate
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.commit.assigned_ts.load(Ordering::Acquire) != t0.get()
-            || self.commit.visible_ts.load(Ordering::Acquire) != t0.get()
-            || !lsm.can_bulk_load()
-        {
-            return Err(Error::WriteConflict {
-                table,
-                target: rizzdb_core::ConflictTarget::Row(rizzdb_core::RowId::new(0)),
-            });
-        }
-
+        // Hold `bulk_gate` exclusively (rank 4) across manifest install (rank 6) and commit
+        // watermark advancement (rank 5) so no commit can interleave at `load_ts` or
+        // `load_ts + 1`, while never holding `COMMIT` across `MANIFEST`.
         let installed_entry = {
-            let (mut manifest, _mrank) = lock_manifest(&self.checkpoint.manifest);
-            let previous = manifest.current();
-            // Re-check active backup holds under the manifest mutex (strictly ordered with
-            // `Checkpointer::hold`, ADR-0040 / ADR-0051).
-            if previous.checkpoint_ts != t0
-                || !previous.derived.is_empty()
-                || manifest.has_active_holds()
-            {
-                return Err(Error::WriteConflict {
-                    table,
-                    target: rizzdb_core::ConflictTarget::Row(rizzdb_core::RowId::new(0)),
-                });
-            }
-            let mut ops = vec![EditOp::Checkpoint {
-                checkpoint_ts: load_ts,
-                system,
-            }];
-            if previous.tables.contains_key(&table) {
-                ops.push(EditOp::Table {
-                    table,
-                    edit: ComponentEdit::AddL0Runs {
-                        runs: Vec::new(),
-                        indexes: Vec::new(),
-                        ts: load_ts,
-                        next_sequence: built.count,
-                        live_bytes: built.live_bytes,
-                    },
-                });
-                ops.push(EditOp::Table {
-                    table,
-                    edit: ComponentEdit::ApplyLevelEdit {
-                        tree: rizzdb_log::manifest::LsmTreeKind::Rows,
-                        removed: Vec::new(),
-                        level: rizzdb_lsm::LEVELS - 1,
-                        added: built.rows.clone(),
-                    },
-                });
-                ops.push(EditOp::Table {
-                    table,
-                    edit: ComponentEdit::ApplyLevelEdit {
-                        tree: rizzdb_log::manifest::LsmTreeKind::Keys,
-                        removed: Vec::new(),
-                        level: rizzdb_lsm::LEVELS - 1,
-                        added: built.keys.clone(),
-                    },
-                });
+            let _bulk_rank = ranked(locks::rank::BULK_GATE);
+            let _bulk_write = rizzdb_base::sync::write(&self.commit.bulk_gate);
+            let direct_ok = self.commit.assigned_ts.load(Ordering::Acquire) == t0.get()
+                && self.commit.visible_ts.load(Ordering::Acquire) == t0.get()
+                && lsm.can_bulk_load();
+
+            let installed = if direct_ok {
+                let (mut manifest, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                let previous = manifest.current();
+                // Re-check every direct-install invariant under both `bulk_gate` and `manifest`
+                // (strictly ordered with `Checkpointer::hold`, commits, and other tables'
+                // `replay_from`, ADR-0040 / ADR-0051). Claim sequences `0..built.count`
+                // atomically before installing so no concurrent `Txn::insert` can collide.
+                let manifest_ready = previous.checkpoint_ts == t0
+                    && previous.derived.is_empty()
+                    && !manifest.has_active_holds()
+                    && previous
+                        .tables
+                        .iter()
+                        .all(|(&id, comp)| id == table || comp.replay_from() == t0)
+                    && lsm.try_claim_bulk_sequence(built.count);
+                if manifest_ready {
+                    let mut ops = vec![EditOp::Checkpoint {
+                        checkpoint_ts: load_ts,
+                        system,
+                    }];
+                    if previous.tables.contains_key(&table) {
+                        ops.push(EditOp::Table {
+                            table,
+                            edit: ComponentEdit::AddL0Runs {
+                                runs: Vec::new(),
+                                indexes: Vec::new(),
+                                ts: load_ts,
+                                next_sequence: built.count,
+                                live_bytes: built.live_bytes,
+                            },
+                        });
+                        ops.push(EditOp::Table {
+                            table,
+                            edit: ComponentEdit::ApplyLevelEdit {
+                                tree: rizzdb_log::manifest::LsmTreeKind::Rows,
+                                removed: Vec::new(),
+                                level: rizzdb_lsm::LEVELS - 1,
+                                added: built.rows.clone(),
+                            },
+                        });
+                        ops.push(EditOp::Table {
+                            table,
+                            edit: ComponentEdit::ApplyLevelEdit {
+                                tree: rizzdb_log::manifest::LsmTreeKind::Keys,
+                                removed: Vec::new(),
+                                level: rizzdb_lsm::LEVELS - 1,
+                                added: built.keys.clone(),
+                            },
+                        });
+                    } else {
+                        ops.push(EditOp::Table {
+                            table,
+                            edit: ComponentEdit::Replace(TableComponent::Lsm(entry.clone())),
+                        });
+                    }
+                    for (&other_id, comp) in &previous.tables {
+                        if other_id == table {
+                            continue;
+                        }
+                        let next_seq = match comp {
+                            TableComponent::Lsm(e) => e.next_sequence,
+                            TableComponent::FullState(e) => e.next_sequence,
+                        };
+                        ops.push(EditOp::Table {
+                            table: other_id,
+                            edit: ComponentEdit::RaiseReplayFrom {
+                                ts: load_ts,
+                                next_sequence: next_seq,
+                            },
+                        });
+                    }
+                    manifest.install_edit(&ManifestEdit::new(ops))?;
+                    guard.installed = true;
+                    let snap = self.catalog_snapshot();
+                    for (&other_id, t) in &snap.tables {
+                        if other_id != table
+                            && let Some(comp) = manifest.current().tables.get(&other_id)
+                        {
+                            t.durable.installed(comp);
+                            t.durable.checkpoint_installed(load_ts);
+                        }
+                    }
+                    Some(match manifest.current().tables.get(&table) {
+                        Some(TableComponent::Lsm(e)) => e.clone(),
+                        _ => entry,
+                    })
+                } else {
+                    None
+                }
             } else {
-                ops.push(EditOp::Table {
-                    table,
-                    edit: ComponentEdit::Replace(TableComponent::Lsm(entry.clone())),
-                });
-            }
-            for (&other_id, comp) in &previous.tables {
-                if other_id == table {
-                    continue;
-                }
-                let next_seq = match comp {
-                    TableComponent::Lsm(e) => e.next_sequence,
-                    TableComponent::FullState(e) => e.next_sequence,
+                None
+            };
+
+            if let Some(installed_entry) = installed {
+                let Some(mut section) = self.commit_section_under_bulk_gate() else {
+                    self.poison();
+                    return Err(Error::CommitOutcomeUnknown);
                 };
-                ops.push(EditOp::Table {
-                    table: other_id,
-                    edit: ComponentEdit::RaiseReplayFrom {
-                        ts: load_ts,
-                        next_sequence: next_seq,
-                    },
-                });
-            }
-            manifest.install_edit(&ManifestEdit::new(ops))?;
-            guard.installed = true;
-            let snap = self.catalog_snapshot();
-            for (&other_id, t) in &snap.tables {
-                if other_id != table
-                    && let Some(comp) = manifest.current().tables.get(&other_id)
+                let wal_now = self
+                    .commit
+                    .wal_appended
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if let Err(e) = section
+                    .durable
+                    .advance_for_bulk_load(table, load_ts, built.count)
                 {
-                    t.durable.installed(comp);
-                    t.durable.checkpoint_installed(load_ts);
+                    self.poison();
+                    return Err(e);
                 }
+                // Record a table-level conflict horizon so any transaction that began before
+                // `load_ts` and writes to `table` fails with `WriteConflict` instead of inserting
+                // a duplicate primary key (ADR-0051).
+                section.conflicts.record_bulk_load(table, load_ts);
+                lsm.install_bulk_load(installed_entry, version, load_ts, wal_now);
+                self.note_durable_append(&section, load_ts);
+                self.commit
+                    .visible_ts
+                    .store(load_ts.get(), Ordering::Release);
+                return Ok(usize::try_from(built.count).expect("row count fits usize"));
             }
-            match manifest.current().tables.get(&table) {
-                Some(TableComponent::Lsm(e)) => e.clone(),
-                _ => entry,
-            }
+            // Fall through with `version` intact to replay the already-validated rows through
+            // WAL-logged batched transactions (ADR-0051).
+            version
         };
 
-        {
-            let Some(mut section) = self.commit_section_under_bulk_gate() else {
-                self.poison();
-                return Err(Error::CommitOutcomeUnknown);
-            };
-            let wal_now = self
-                .commit
-                .wal_appended
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if let Err(e) = section
-                .durable
-                .advance_for_bulk_load(table, load_ts, built.count)
-            {
-                self.poison();
-                return Err(e);
-            }
-            lsm.install_bulk_load(installed_entry, version, load_ts, wal_now);
-            self.note_durable_append(&section, load_ts);
-            self.commit
-                .visible_ts
-                .store(load_ts.get(), Ordering::Release);
-        }
+        // Direct install raced with a concurrent commit, backup hold, or sequence allocation:
+        // release the checkpoint lock, stream the staged runs into normal MVCC batches, then
+        // retire the unused temporary files on drop of `guard`.
+        drop(_run);
+        drop(_rank);
+        let loaded = self.bulk_load_batched_from_version(table, &installed_entry, load_ts);
+        drop(installed_entry);
+        drop(guard);
+        drop(gate);
+        loaded
+    }
 
-        Ok(usize::try_from(built.count).expect("row count fits usize"))
+    fn bulk_load_batched_from_version(
+        &self,
+        table: TableId,
+        version: &rizzdb_lsm::Version,
+        load_ts: Timestamp,
+    ) -> Result<usize> {
+        const BATCH: usize = 5_000;
+        let mut total = 0usize;
+        crate::lsm::LsmAuthority::read_bulk_rows(version, load_ts, BATCH, |batch| {
+            let n = batch.len();
+            let mut tx = self.begin();
+            for row in batch {
+                tx.insert(table, row)?;
+            }
+            tx.commit()?;
+            total += n;
+            Ok(())
+        })?;
+        Ok(total)
     }
 
     fn bulk_load_batched(

@@ -1094,6 +1094,43 @@ impl LsmAuthority {
         Ok((entry, version))
     }
 
+    /// Atomically reserves row sequences `0..count` for a direct-run bulk load if no concurrent
+    /// transaction has allocated a sequence on this empty table yet (ADR-0051).
+    pub(crate) fn try_claim_bulk_sequence(&self, count: u64) -> bool {
+        self.next_sequence
+            .compare_exchange(0, count, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Streams every row out of a staged direct-run bulk load `version` in batches of at most
+    /// `batch_size`, used to fall back transparently to WAL-logged batched transactions if a
+    /// concurrent commit or backup hold raced during `bulk_load_write` (ADR-0051).
+    pub(crate) fn read_bulk_rows(
+        version: &Version,
+        load_ts: Timestamp,
+        batch_size: usize,
+        mut on_batch: impl FnMut(Vec<rizzdb_core::Row>) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor =
+            rizzdb_lsm::MergeCursor::new(&[], version.rows(), std::ops::Bound::Unbounded)?;
+        let mut batch = Vec::with_capacity(batch_size);
+        while let Some(kv) = cursor.next_key(load_ts)? {
+            if let Some(rizzdb_lsm::RunValue::Row(row)) = kv.visible() {
+                batch.push(row.clone());
+                if batch.len() >= batch_size {
+                    on_batch(std::mem::replace(
+                        &mut batch,
+                        Vec::with_capacity(batch_size),
+                    ))?;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            on_batch(batch)?;
+        }
+        Ok(())
+    }
+
     /// Publishes an already manifest-installed bulk load into the live in-memory authority.
     pub(crate) fn install_bulk_load(
         &self,
@@ -1105,9 +1142,9 @@ impl LsmAuthority {
         self.write_gen.fetch_add(1, Ordering::SeqCst);
         self.row_cache.clear();
         self.next_sequence
-            .store(entry.next_sequence, Ordering::Relaxed);
+            .fetch_max(entry.next_sequence, Ordering::AcqRel);
         self.committed_next
-            .store(entry.next_sequence, Ordering::Relaxed);
+            .fetch_max(entry.next_sequence, Ordering::AcqRel);
         self.live_bytes.store(entry.live_bytes, Ordering::Relaxed);
         self.durable_through
             .fetch_max(load_ts.get(), Ordering::AcqRel);

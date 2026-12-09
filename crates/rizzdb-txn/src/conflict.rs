@@ -25,6 +25,8 @@ pub(crate) enum KeySpace {
 enum Entry {
     Row(TableId, RowId),
     Key((TableId, KeySpace), Key),
+    /// Table-level conflict horizon installed by a direct-run `bulk_load` (ADR-0051).
+    BulkLoad(TableId),
 }
 
 /// Last commit timestamp per row and per key since the conflict horizon. Owned by the commit
@@ -37,6 +39,9 @@ pub(crate) struct ConflictTable {
     /// key space (looked up by reference; a recorded key shares the commit's allocation,
     /// ADR-0025).
     keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
+    /// Last direct-run `bulk_load` timestamp per table (ADR-0051): any transaction with
+    /// `read_ts < load_ts` writing to that table aborts with `WriteConflict`.
+    bulk_loaded: HashMap<TableId, Timestamp>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
     /// Entries recorded and not yet pruned: `record` adds what it pushed, `prune` subtracts
@@ -86,6 +91,24 @@ impl ConflictTable {
         }
     }
 
+    /// Records a direct-run `bulk_load` on `table` at `load_ts` (ADR-0051) so any concurrent
+    /// transaction with `read_ts < load_ts` that writes to `table` conflicts under FCW.
+    pub fn record_bulk_load(&mut self, table: TableId, load_ts: Timestamp) {
+        debug_assert!(
+            self.by_ts.back().is_none_or(|(ts, _)| *ts < load_ts),
+            "commits and bulk loads are recorded in order"
+        );
+        self.bulk_loaded.insert(table, load_ts);
+        self.owed += 1;
+        self.by_ts
+            .push_back((load_ts, vec![Entry::BulkLoad(table)]));
+    }
+
+    /// Whether `table` had a direct-run `bulk_load` after `read_ts`.
+    pub fn table_bulk_loaded_after(&self, table: TableId, read_ts: Timestamp) -> bool {
+        self.bulk_loaded.get(&table).is_some_and(|ts| *ts > read_ts)
+    }
+
     /// The entries [`ConflictTable::record`] pushes for a commit of `writes` writes that takes
     /// or frees `tuples` unique-index tuples: a row and a key per write, one per tuple.
     pub fn entries_of(writes: usize, tuples: usize) -> usize {
@@ -105,12 +128,14 @@ impl ConflictTable {
     /// missing entry means no change after the horizon, and every transaction that can still
     /// commit has `read_ts` at or above it.
     pub fn row_changed_after(&self, table: TableId, row: RowId, read_ts: Timestamp) -> bool {
-        self.rows.get(&(table, row)).is_some_and(|ts| *ts > read_ts)
+        self.table_bulk_loaded_after(table, read_ts)
+            || self.rows.get(&(table, row)).is_some_and(|ts| *ts > read_ts)
     }
 
     /// Whether any row holding `key` changed after `read_ts` (an insert of it conflicts).
     pub fn key_changed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
-        self.space_changed_after((table, KeySpace::Primary), key, read_ts)
+        self.table_bulk_loaded_after(table, read_ts)
+            || self.space_changed_after((table, KeySpace::Primary), key, read_ts)
     }
 
     /// Whether any row holding tuple `key` (an encoded prefix) of unique index `index` took or
@@ -122,7 +147,8 @@ impl ConflictTable {
         key: &Key,
         read_ts: Timestamp,
     ) -> bool {
-        self.space_changed_after((table, KeySpace::Index(index)), key, read_ts)
+        self.table_bulk_loaded_after(table, read_ts)
+            || self.space_changed_after((table, KeySpace::Index(index)), key, read_ts)
     }
 
     fn space_changed_after(
@@ -175,6 +201,11 @@ impl ConflictTable {
                             if keys.is_empty() {
                                 self.keys.remove(&space);
                             }
+                        }
+                    }
+                    Entry::BulkLoad(t) => {
+                        if self.bulk_loaded.get(&t) == Some(&ts) {
+                            self.bulk_loaded.remove(&t);
                         }
                     }
                 }
@@ -334,5 +365,31 @@ mod tests {
         assert_eq!(ConflictTable::entries_of(3, 5), 11);
         assert_eq!(ConflictTable::prune_budget(4, 11), 22);
         assert_eq!(ConflictTable::prune_budget(PRUNE_BATCH, 11), PRUNE_BATCH);
+    }
+
+    #[test]
+    fn direct_bulk_load_horizon_and_prune() {
+        let _section = rizzdb_base::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let other = TableId::new(2);
+        let idx = IndexId::new(1);
+        c.record_bulk_load(T, ts(5));
+        assert!(c.table_bulk_loaded_after(T, ts(4)));
+        assert!(!c.table_bulk_loaded_after(T, ts(5)));
+        assert!(!c.table_bulk_loaded_after(other, ts(0)));
+        assert!(c.row_changed_after(T, r(0), ts(4)));
+        assert!(c.key_changed_after(T, &key(1), ts(4)));
+        assert!(c.index_changed_after(T, idx, &key(1), ts(4)));
+        assert!(!c.row_changed_after(T, r(0), ts(5)));
+        assert!(!c.key_changed_after(T, &key(1), ts(5)));
+        assert!(!c.index_changed_after(T, idx, &key(1), ts(5)));
+
+        // Pruning up to ts(4) keeps the ts(5) bulk-load horizon.
+        assert_eq!(c.prune(ts(4), 10), 0);
+        assert!(c.table_bulk_loaded_after(T, ts(4)));
+
+        // Pruning up to ts(5) removes it cleanly.
+        assert_eq!(c.prune(ts(5), 10), 1);
+        assert!(!c.table_bulk_loaded_after(T, ts(0)));
     }
 }

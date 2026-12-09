@@ -200,7 +200,8 @@ pub(crate) struct CommitGuard<'a> {
     anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
     /// Shared read lock held while in the commit section so direct-run bulk loads can install
     /// a manifest edit atomically without racing commits (dropped after the commit mutex).
-    _bulk: Option<std::sync::RwLockReadGuard<'a, ()>>,
+    _bulk: Option<rizzdb_base::sync::RwLockReadGuard<'a, ()>>,
+    _bulk_rank: Option<rizzdb_base::locks::RankGuard>,
 }
 
 impl CommitGuard<'_> {
@@ -261,6 +262,8 @@ impl Drop for CommitGuard<'_> {
             .map(|(recorder, stats)| (recorder.finish(), stats));
         drop(self.timed.take());
         drop(self.flag.take());
+        drop(self._bulk.take());
+        drop(self._bulk_rank.take());
         if let Some((anatomy, stats)) = anatomy {
             stats.record(&anatomy);
         }
@@ -521,9 +524,8 @@ struct CommitPipeline {
     /// Notified when a waiting maintenance install got the commit mutex.
     priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
-    /// manifest edit and advances the commit watermarks atomically.
-    // lock: temporary unranked direct bulk_load gate (ADR-0051)
-    pub(crate) bulk_gate: std::sync::RwLock<()>,
+    /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, ADR-0051).
+    pub(crate) bulk_gate: rizzdb_base::sync::RwLock<()>,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) section: std::sync::Mutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
@@ -762,15 +764,12 @@ impl EngineInner {
     }
 
     fn lock_section_mode(&self, take_bulk_read: bool) -> Option<CommitGuard<'_>> {
-        let _bulk = if take_bulk_read {
-            Some(
-                self.commit
-                    .bulk_gate
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
+        let (_bulk_rank, _bulk) = if take_bulk_read {
+            let r = rizzdb_base::locks::ranked(locks::rank::BULK_GATE);
+            let g = rizzdb_base::sync::read(&self.commit.bulk_gate);
+            (Some(r), Some(g))
         } else {
-            None
+            (None, None)
         };
         let flag = rizzdb_base::locks::enter_commit_section();
         let timed = self
@@ -786,6 +785,7 @@ impl EngineInner {
             maintenance: None,
             anatomy,
             _bulk,
+            _bulk_rank,
         })
     }
 

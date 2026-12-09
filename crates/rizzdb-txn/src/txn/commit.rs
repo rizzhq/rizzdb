@@ -485,6 +485,11 @@ impl<'e> Txn<'e> {
             if self
                 .find_conflict(&section.conflicts, keys, trace.visible)
                 .is_some()
+                || self.writes.keys().any(|(t, _)| {
+                    section
+                        .conflicts
+                        .table_bulk_loaded_after(*t, self.snapshot.read_ts)
+                })
             {
                 verdict.p0 = None;
             }
