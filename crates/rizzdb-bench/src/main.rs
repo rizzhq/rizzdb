@@ -542,6 +542,16 @@ fn main() {
             let report = rizzdb_bench::events_cohort::run_events_cohort(&opts);
             print!("{}", report.render(&opts));
         }
+        Some("fts-probe") => {
+            let dir = str_arg("--dir").expect("--dir <directory for fts-probe>");
+            let opts = rizzdb_bench::fts_probe::FtsProbeOpts {
+                rows: usize::try_from(arg("--rows", 200_000)).expect("rows"),
+                reps: usize::try_from(arg("--reps", 25)).expect("reps"),
+                updates: usize::try_from(arg("--updates", 100)).expect("updates"),
+            };
+            let report = rizzdb_bench::fts_probe::run_fts_probe(std::path::Path::new(&dir), &opts);
+            print!("{}", report.render());
+        }
         Some("recovery") => recovery(),
         _ => {
             eprintln!(

@@ -19,10 +19,15 @@
 //!   boost, bounded over top candidates so broad queries stay sub-5 ms even at 1M documents.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc as StdArc;
 
 use rizzdb_base::sync::{Arc, Mutex};
 use rizzdb_core::{Error, Result};
+
+/// Immutable shared term key for in-memory FTS deltas and their per-doc forward index.
+/// Uses `std::sync::Arc` rather than the loom shim because term slices are immutable once created.
+pub(super) type TermKey = StdArc<str>;
 use rizzdb_log::VfsReadFile;
 use roaring::RoaringBitmap;
 
@@ -234,9 +239,13 @@ pub struct FtsIndex {
     /// Immutable lazy disk-backed segment (populated on `open_reader` / after `persist_one`).
     base: Option<Arc<DiskFtsSegment>>,
     /// In-memory delta: term -> posting set of documents added/updated since `base`.
-    postings: BTreeMap<Box<str>, PostingSet>,
+    postings: BTreeMap<TermKey, PostingSet>,
     /// In-memory delta: term -> title-field posting set since `base`.
-    title_postings: BTreeMap<Box<str>, PostingSet>,
+    title_postings: BTreeMap<TermKey, PostingSet>,
+    /// Forward index for documents currently present in `postings` / `title_postings`: maps
+    /// `doc_id -> (all_terms, title_term_count)` where `&all_terms[..title_term_count]` are in
+    /// `title_postings` and all entries are in `postings`. Empty after lazy `open_reader`.
+    delta_docs: HashMap<u32, (Box<[TermKey]>, u32)>,
     /// Document IDs deleted or replaced since `base` (subtracted from `base` postings on read).
     tombstones: RoaringBitmap,
     /// Dense document token lengths indexed by `doc_id` (`0` = absent/removed).
@@ -272,6 +281,24 @@ impl FtsIndex {
         }
     }
 
+    /// Inserts `doc_id` into `self.postings` for `tok`, returning a shared [`TermKey`] that
+    /// reuses the existing key allocation whenever `tok` is already present in the delta.
+    #[inline]
+    fn insert_delta_posting(&mut self, tok: &str, doc_id: u32) -> TermKey {
+        if let Some((existing_key, _)) = self.postings.get_key_value(tok) {
+            let key = StdArc::clone(existing_key);
+            if let Some(ps) = self.postings.get_mut(tok) {
+                ps.insert(doc_id);
+            }
+            key
+        } else {
+            let key: TermKey = StdArc::from(tok);
+            self.postings
+                .insert(StdArc::clone(&key), PostingSet::One(doc_id));
+            key
+        }
+    }
+
     /// Inserts or replaces document `doc_id` with `title` (2× BM25 boost) and `body` text.
     pub fn insert_doc(&mut self, doc_id: u32, title: &str, body: &str) {
         let idx = doc_id as usize;
@@ -282,35 +309,33 @@ impl FtsIndex {
         let body_tokens = tokenize(body, true);
         let mut seen_all: HashSet<&str> =
             HashSet::with_capacity(title_tokens.len() + body_tokens.len());
-        let mut seen_title: HashSet<&str> = HashSet::with_capacity(title_tokens.len());
+        let mut doc_terms: Vec<TermKey> =
+            Vec::with_capacity(title_tokens.len() + body_tokens.len());
 
         for tok in &title_tokens {
-            if seen_title.insert(tok.as_str()) {
+            if seen_all.insert(tok.as_str()) {
+                let key = self.insert_delta_posting(tok.as_str(), doc_id);
                 if let Some(ps) = self.title_postings.get_mut(tok.as_str()) {
                     ps.insert(doc_id);
                 } else {
                     self.title_postings
-                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
+                        .insert(StdArc::clone(&key), PostingSet::One(doc_id));
                 }
-            }
-            if seen_all.insert(tok.as_str()) {
-                if let Some(ps) = self.postings.get_mut(tok.as_str()) {
-                    ps.insert(doc_id);
-                } else {
-                    self.postings
-                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
-                }
+                doc_terms.push(key);
             }
         }
+        let title_count = u32::try_from(doc_terms.len()).unwrap_or(u32::MAX);
+
         for tok in &body_tokens {
             if seen_all.insert(tok.as_str()) {
-                if let Some(ps) = self.postings.get_mut(tok.as_str()) {
-                    ps.insert(doc_id);
-                } else {
-                    self.postings
-                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
-                }
+                let key = self.insert_delta_posting(tok.as_str(), doc_id);
+                doc_terms.push(key);
             }
+        }
+
+        if !doc_terms.is_empty() {
+            self.delta_docs
+                .insert(doc_id, (doc_terms.into_boxed_slice(), title_count));
         }
 
         let dl = (seen_all.len().max(1)).min(u16::MAX as usize) as u16;
@@ -322,7 +347,8 @@ impl FtsIndex {
         self.total_doc_len += u64::from(dl);
     }
 
-    /// Removes `doc_id` from the index (if present).
+    /// Removes `doc_id` from the index (if present) in $O(\text{terms in doc})$ time for
+    /// in-memory delta docs and $O(1)$ tombstone insertion for disk-base docs.
     pub fn remove_doc(&mut self, doc_id: u32) {
         let idx = doc_id as usize;
         if idx >= self.doc_lengths.len() || self.doc_lengths[idx] == 0 {
@@ -335,11 +361,26 @@ impl FtsIndex {
         if self.base.is_some() {
             self.tombstones.insert(doc_id);
         }
-        if !self.postings.is_empty() {
-            self.postings.retain(|_, ps| ps.remove(doc_id));
-        }
-        if !self.title_postings.is_empty() {
-            self.title_postings.retain(|_, ps| ps.remove(doc_id));
+        if let Some((terms, title_count)) = self.delta_docs.remove(&doc_id) {
+            let t_end = (title_count as usize).min(terms.len());
+            for term in &terms[..t_end] {
+                let empty = self
+                    .title_postings
+                    .get_mut(term.as_ref())
+                    .is_some_and(|ps| !ps.remove(doc_id));
+                if empty {
+                    self.title_postings.remove(term.as_ref());
+                }
+            }
+            for term in terms.iter() {
+                let empty = self
+                    .postings
+                    .get_mut(term.as_ref())
+                    .is_some_and(|ps| !ps.remove(doc_id));
+                if empty {
+                    self.postings.remove(term.as_ref());
+                }
+            }
         }
     }
 
@@ -350,15 +391,21 @@ impl FtsIndex {
 
     /// Approximate heap memory footprint in bytes (including sparse index and bounded caches).
     pub fn memory_bytes(&self) -> usize {
-        let map_bytes = |m: &BTreeMap<Box<str>, PostingSet>| -> usize {
+        let map_bytes = |m: &BTreeMap<TermKey, PostingSet>| -> usize {
             m.iter()
-                .map(|(k, ps)| k.len() + 32 + ps.approx_bytes())
+                .map(|(k, ps)| k.len() + 48 + ps.approx_bytes())
                 .sum()
         };
+        let forward_bytes: usize = self
+            .delta_docs
+            .values()
+            .map(|(ts, _)| 32 + ts.len() * std::mem::size_of::<TermKey>())
+            .sum();
         let base_bytes = self.base.as_ref().map_or(0, |s| s.memory_bytes());
         base_bytes
             + map_bytes(&self.postings)
             + map_bytes(&self.title_postings)
+            + forward_bytes
             + self.tombstones.serialized_size()
             + self.doc_lengths.capacity() * std::mem::size_of::<u16>()
     }
@@ -416,7 +463,7 @@ impl FtsIndex {
                             None => None,
                         };
                         Some(DictEntry {
-                            term: term.clone(),
+                            term: Box::from(term.as_ref()),
                             all: all_ref,
                             title: title_ref,
                         })
@@ -482,7 +529,7 @@ impl FtsIndex {
                         }
                         let title_ref = write_posting_bm(&mut w, &t_bm)?;
                         Some(DictEntry {
-                            term: term.clone(),
+                            term: Box::from(term.as_ref()),
                             all: all_ref,
                             title: title_ref,
                         })
@@ -692,6 +739,7 @@ impl FtsIndex {
                 base: Some(seg),
                 postings: BTreeMap::new(),
                 title_postings: BTreeMap::new(),
+                delta_docs: HashMap::new(),
                 tombstones: RoaringBitmap::new(),
                 doc_lengths,
                 doc_count,

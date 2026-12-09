@@ -336,3 +336,123 @@ fn bulk_builder_produces_byte_identical_v3_and_search_results() {
         );
     }
 }
+
+#[test]
+fn incremental_updates_deletes_and_reinserts_match_fresh_rebuild() {
+    let mut live: std::collections::BTreeMap<u32, (String, String)> =
+        std::collections::BTreeMap::new();
+    let mut mem = FtsIndex::new();
+    for id in 1..=200u32 {
+        let title = format!("SKU-{id:04} Brand{} Laptop", id % 7);
+        let body = format!("usb-c oled gen{} battery", id % 11);
+        mem.insert_doc(id, &title, &body);
+        live.insert(id, (title, body));
+    }
+    let disk_bytes = mem.encode_with_ts(10);
+    let (_, mut disk) = FtsIndex::decode_with_ts("inc.fts", &disk_bytes).unwrap();
+    let mut bulk_mem = {
+        let mut b = FtsBulkBuilder::new();
+        for (&id, (t, body)) in &live {
+            b.add_doc(id, t, body);
+        }
+        b.into_index()
+    };
+
+    // Exercise: update existing base doc once, update same doc again in delta, delete base doc,
+    // delete delta-updated doc, re-insert deleted doc with same & different terms, insert empty
+    // doc, replace empty doc, and delete empty doc.
+    let ops: &[(u32, Option<(&str, &str)>)] = &[
+        (5, Some(("SKU-0005 Quantum Keyboard", "hall effect qmk"))),
+        (5, Some(("SKU-0005 Optical Mouse", "8khz wireless"))),
+        (10, None),
+        (
+            10,
+            Some(("SKU-0010 Brand3 Laptop", "usb-c oled gen10 battery")),
+        ),
+        (15, Some(("SKU-0015 Temp", "ephemeral"))),
+        (15, None),
+        (20, Some(("", ""))),
+        (20, Some(("SKU-0020 Revived", "planar magnetic"))),
+        (21, Some(("", ""))),
+        (21, None),
+        (201, Some(("SKU-0201 Fresh Monitor", "qd-oled 240hz"))),
+        (201, Some(("SKU-0201 Updated Monitor", "mini-led 144hz"))),
+        (999, None), // deleting absent doc is a no-op
+    ];
+
+    for &(id, next) in ops {
+        match next {
+            Some((t, b)) => {
+                mem.insert_doc(id, t, b);
+                disk.insert_doc(id, t, b);
+                bulk_mem.insert_doc(id, t, b);
+                live.insert(id, (t.to_owned(), b.to_owned()));
+            }
+            None => {
+                mem.remove_doc(id);
+                disk.remove_doc(id);
+                bulk_mem.remove_doc(id);
+                live.remove(&id);
+            }
+        }
+    }
+
+    let mut expected = FtsIndex::new();
+    for (&id, (t, b)) in &live {
+        expected.insert_doc(id, t, b);
+    }
+
+    for (label, candidate) in [
+        ("mem", &mem),
+        ("disk+delta", &disk),
+        ("bulk_mem", &bulk_mem),
+    ] {
+        assert_eq!(
+            candidate.doc_count(),
+            expected.doc_count(),
+            "{label} doc_count"
+        );
+        assert_eq!(
+            candidate.total_doc_len, expected.total_doc_len,
+            "{label} total_doc_len"
+        );
+        for q in [
+            "laptop",
+            "quantum",
+            "optical",
+            "ephemeral",
+            "planar",
+            "mini",
+            "qdoled",
+            "sku0005",
+            "sku0010",
+            "sku0015",
+            "sku0201",
+            "oled",
+        ] {
+            let got = candidate.search(q, None, 20);
+            let exp = expected.search(q, None, 20);
+            assert_eq!(
+                got.total_hits, exp.total_hits,
+                "{label} total_hits for {q:?}"
+            );
+            assert_eq!(got.matched, exp.matched, "{label} matched for {q:?}");
+            assert_eq!(got.top_docs, exp.top_docs, "{label} top_docs for {q:?}");
+        }
+    }
+
+    // Streaming checkpoint merge of disk+delta must produce byte-identical v3 bytes to fresh rebuild.
+    assert_eq!(disk.encode_with_ts(20), expected.encode_with_ts(20));
+    assert_eq!(mem.encode_with_ts(20), expected.encode_with_ts(20));
+    assert_eq!(bulk_mem.encode_with_ts(20), expected.encode_with_ts(20));
+
+    // Deleting every doc from in-memory index must leave zero orphaned delta terms.
+    for &id in live.keys() {
+        mem.remove_doc(id);
+    }
+    assert_eq!(mem.doc_count(), 0);
+    assert_eq!(mem.total_doc_len, 0);
+    assert!(mem.postings.is_empty());
+    assert!(mem.title_postings.is_empty());
+    assert!(mem.delta_docs.is_empty());
+}

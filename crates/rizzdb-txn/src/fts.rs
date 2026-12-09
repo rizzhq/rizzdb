@@ -225,6 +225,11 @@ impl FtsStore {
                 continue;
             };
             for live in indexes {
+                if let MutationOp::Patch { slots, .. } = &m.op
+                    && !slots.iter().any(|(c, _)| live.columns.contains(c))
+                {
+                    continue;
+                }
                 let mut fts = write(&live.inner);
                 match &m.op {
                     MutationOp::Delete => {

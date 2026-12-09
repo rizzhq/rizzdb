@@ -692,32 +692,103 @@ impl FtsBulkBuilder {
     pub fn into_index(self) -> FtsIndex {
         let mut postings = BTreeMap::new();
         let mut title_postings = BTreeMap::new();
+        let mut doc_title: std::collections::HashMap<u32, Vec<super::TermKey>> =
+            std::collections::HashMap::new();
+        let mut doc_body: std::collections::HashMap<u32, Vec<super::TermKey>> =
+            std::collections::HashMap::new();
         let arena = &self.terms.arena;
         for entry in self.terms.entries {
-            let term: Box<str> =
-                Box::from(&arena[entry.off as usize..entry.off as usize + entry.len as usize]);
+            let term: super::TermKey = std::sync::Arc::from(
+                &arena[entry.off as usize..entry.off as usize + entry.len as usize],
+            );
             match entry.postings {
                 BulkPostings::Empty => {}
                 BulkPostings::BothOne(id) => {
-                    title_postings.insert(term.clone(), PostingSet::One(id));
+                    doc_title
+                        .entry(id)
+                        .or_default()
+                        .push(std::sync::Arc::clone(&term));
+                    title_postings.insert(std::sync::Arc::clone(&term), PostingSet::One(id));
                     postings.insert(term, PostingSet::One(id));
                 }
                 BulkPostings::BodyOne(id) => {
+                    doc_body
+                        .entry(id)
+                        .or_default()
+                        .push(std::sync::Arc::clone(&term));
                     postings.insert(term, PostingSet::One(id));
                 }
                 BulkPostings::General(pair) => {
                     let (all_ps, title_ps) = *pair;
+                    if let Some(ref tps) = title_ps {
+                        match tps {
+                            PostingSet::One(id) => {
+                                doc_title
+                                    .entry(*id)
+                                    .or_default()
+                                    .push(std::sync::Arc::clone(&term));
+                            }
+                            PostingSet::Many(bm) => {
+                                for id in bm.iter() {
+                                    doc_title
+                                        .entry(id)
+                                        .or_default()
+                                        .push(std::sync::Arc::clone(&term));
+                                }
+                            }
+                        }
+                    }
+                    let is_in_title = |id: u32| -> bool {
+                        match &title_ps {
+                            None => false,
+                            Some(PostingSet::One(tid)) => *tid == id,
+                            Some(PostingSet::Many(tbm)) => tbm.contains(id),
+                        }
+                    };
+                    match &all_ps {
+                        PostingSet::One(id) => {
+                            if !is_in_title(*id) {
+                                doc_body
+                                    .entry(*id)
+                                    .or_default()
+                                    .push(std::sync::Arc::clone(&term));
+                            }
+                        }
+                        PostingSet::Many(bm) => {
+                            for id in bm.iter() {
+                                if !is_in_title(id) {
+                                    doc_body
+                                        .entry(id)
+                                        .or_default()
+                                        .push(std::sync::Arc::clone(&term));
+                                }
+                            }
+                        }
+                    }
                     if let Some(tps) = title_ps {
-                        title_postings.insert(term.clone(), tps);
+                        title_postings.insert(std::sync::Arc::clone(&term), tps);
                     }
                     postings.insert(term, all_ps);
                 }
             }
         }
+        let mut delta_docs =
+            std::collections::HashMap::with_capacity(doc_title.len().max(doc_body.len()));
+        for (doc_id, mut terms) in doc_title {
+            let title_count = u32::try_from(terms.len()).unwrap_or(u32::MAX);
+            if let Some(body) = doc_body.remove(&doc_id) {
+                terms.extend(body);
+            }
+            delta_docs.insert(doc_id, (terms.into_boxed_slice(), title_count));
+        }
+        for (doc_id, body) in doc_body {
+            delta_docs.insert(doc_id, (body.into_boxed_slice(), 0));
+        }
         FtsIndex {
             base: None,
             postings,
             title_postings,
+            delta_docs,
             tombstones: RoaringBitmap::new(),
             doc_lengths: self.doc_lengths,
             doc_count: self.doc_count,
