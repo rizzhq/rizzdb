@@ -525,15 +525,107 @@ impl Candidates {
     }
 
     /// The set of `ids` (a full-text match's document ids, row sequences below 2^32).
+    ///
+    /// Splits `ids` directly at Roaring 64k-container granularity (bulk copying raw Array,
+    /// Bitmap, and Run containers with `key = 0`) instead of iterating individual document IDs.
     pub fn from_u32(ids: &RoaringBitmap) -> Self {
+        use std::io::Read as _;
+
+        const SERIAL_COOKIE_NO_RUN: u32 = 12346;
+        const SERIAL_COOKIE_RUN: u16 = 12347;
+        const NO_OFFSET_THRESHOLD: usize = 4;
+        const ARRAY_LIMIT: usize = 4096;
+        const BITMAP_BYTES: usize = 8192;
+
         let mut chunks: std::collections::BTreeMap<u64, RoaringBitmap> =
             std::collections::BTreeMap::new();
-        let (Some(min), Some(max)) = (ids.min(), ids.max()) else {
+        let Some(max_id) = ids.max() else {
             return Self { chunks };
         };
-        // Each chunk is built at once from its ascending ids (a per-id map lookup and
-        // push cost ~10 ms for a 170k-row match).
-        for hi in (min >> 16)..=(max >> 16) {
+        if max_id < 65_536 {
+            chunks.insert(0, ids.clone());
+            return Self { chunks };
+        }
+
+        // Fast path: serialize `ids` once (bulk memcpy per container on little-endian) and
+        // re-wrap each container as a single-container RoaringBitmap with key 0 (`id & 0xFFFF`).
+        let mut buf = Vec::with_capacity(ids.serialized_size());
+        if ids.serialize_into(&mut buf).is_ok()
+            && buf.len() >= 8
+            && let Some(parsed) = (|| -> Option<std::collections::BTreeMap<u64, RoaringBitmap>> {
+                let cookie = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+                let (size, has_offsets, has_runs, mut pos) = if cookie == SERIAL_COOKIE_NO_RUN {
+                    let sz = u32::from_le_bytes(buf[4..8].try_into().ok()?) as usize;
+                    (sz, true, false, 8usize)
+                } else if (cookie as u16) == SERIAL_COOKIE_RUN {
+                    let sz = ((cookie >> 16) + 1) as usize;
+                    (sz, sz >= NO_OFFSET_THRESHOLD, true, 4usize)
+                } else {
+                    return None;
+                };
+                let run_bits = if has_runs {
+                    let n = size.div_ceil(8);
+                    let end = pos.checked_add(n)?;
+                    let slice = buf.get(pos..end)?;
+                    pos = end;
+                    Some(slice)
+                } else {
+                    None
+                };
+                let desc_end = pos.checked_add(size.checked_mul(4)?)?;
+                let desc = buf.get(pos..desc_end)?;
+                pos = desc_end;
+                if has_offsets {
+                    pos = pos.checked_add(size.checked_mul(4)?)?;
+                }
+                let mut out = std::collections::BTreeMap::new();
+                for i in 0..size {
+                    let key_hi = u16::from_le_bytes(desc[i * 4..i * 4 + 2].try_into().ok()?);
+                    let card_m1 = u16::from_le_bytes(desc[i * 4 + 2..i * 4 + 4].try_into().ok()?);
+                    let is_run = run_bits.is_some_and(|rb| (rb[i / 8] & (1 << (i % 8))) != 0);
+                    let payload_len = if is_run {
+                        let n_runs =
+                            u16::from_le_bytes(buf.get(pos..pos + 2)?.try_into().ok()?) as usize;
+                        2 + n_runs * 4
+                    } else if usize::from(card_m1) + 1 <= ARRAY_LIMIT {
+                        (usize::from(card_m1) + 1) * 2
+                    } else {
+                        BITMAP_BYTES
+                    };
+                    let payload = buf.get(pos..pos + payload_len)?;
+                    pos += payload_len;
+                    let chunk = if is_run {
+                        // Single run container: cookie=12347 | (0 << 16), run_bitmap=[1], key=0,
+                        // card_m1 (size < 4 => no offset table).
+                        let mut hdr = [0u8; 9];
+                        hdr[0..4].copy_from_slice(&u32::from(SERIAL_COOKIE_RUN).to_le_bytes());
+                        hdr[4] = 1;
+                        hdr[5..7].copy_from_slice(&0u16.to_le_bytes());
+                        hdr[7..9].copy_from_slice(&card_m1.to_le_bytes());
+                        RoaringBitmap::deserialize_unchecked_from(hdr.as_slice().chain(payload))
+                            .ok()?
+                    } else {
+                        // Single non-run container: cookie=12346, size=1, key=0, card_m1, off=16.
+                        let mut hdr = [0u8; 16];
+                        hdr[0..4].copy_from_slice(&SERIAL_COOKIE_NO_RUN.to_le_bytes());
+                        hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+                        hdr[8..10].copy_from_slice(&0u16.to_le_bytes());
+                        hdr[10..12].copy_from_slice(&card_m1.to_le_bytes());
+                        hdr[12..16].copy_from_slice(&16u32.to_le_bytes());
+                        RoaringBitmap::deserialize_unchecked_from(hdr.as_slice().chain(payload))
+                            .ok()?
+                    };
+                    out.insert(u64::from(key_hi), chunk);
+                }
+                Some(out)
+            })()
+        {
+            return Self { chunks: parsed };
+        }
+
+        // Fallback (never reached for valid RoaringBitmap).
+        let min = ids.min().unwrap_or(0);
+        for hi in (min >> 16)..=(max_id >> 16) {
             let base = hi << 16;
             let los = ids.range(base..=base | 0xFFFF).map(|id| id & 0xFFFF);
             let chunk = RoaringBitmap::from_sorted_iter(los).expect("ascending ids");
@@ -1061,5 +1153,39 @@ mod tests {
             assert_eq!(e.and_len(&b), want);
             assert_eq!(dense.and_len(&b), want, "step {step}");
         }
+    }
+
+    #[test]
+    fn candidates_from_u32_handles_array_bitmap_and_run_containers() {
+        // Empty
+        assert!(Candidates::from_u32(&RoaringBitmap::new()).is_empty());
+
+        // Single container (hi == 0)
+        let single: RoaringBitmap = [1u32, 42, 65_535].into_iter().collect();
+        let c_single = Candidates::from_u32(&single);
+        assert!(c_single.iter().eq(single.iter().map(u64::from)));
+
+        // Multi-container mixing Array (hi=0), Bitmap (hi=1), Run (hi=2), and sparse Array (hi=5).
+        let mut mixed = RoaringBitmap::new();
+        for x in (0..500u32).step_by(3) {
+            mixed.insert(x);
+        }
+        for x in ((1 << 16)..((1 << 16) + 25_000)).step_by(2) {
+            mixed.insert(x);
+        }
+        mixed.insert_range((2 << 16) + 100..=(2 << 16) + 20_000);
+        mixed.insert((5 << 16) + 777);
+        mixed.insert((5 << 16) + 65_535);
+
+        let c_unopt = Candidates::from_u32(&mixed);
+        assert_eq!(c_unopt.len(), mixed.len());
+        assert!(c_unopt.iter().eq(mixed.iter().map(u64::from)));
+
+        let mut small_range = RoaringBitmap::new();
+        small_range.insert_range(10..=5_000);
+        small_range.insert_range((2 << 16) + 50..=(2 << 16) + 9_000);
+        let c_small = Candidates::from_u32(&small_range);
+        assert_eq!(c_small.len(), small_range.len());
+        assert!(c_small.iter().eq(small_range.iter().map(u64::from)));
     }
 }

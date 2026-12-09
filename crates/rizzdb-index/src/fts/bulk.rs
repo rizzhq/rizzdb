@@ -784,6 +784,7 @@ impl FtsBulkBuilder {
         for (doc_id, body) in doc_body {
             delta_docs.insert(doc_id, (body.into_boxed_slice(), 0));
         }
+        let (block_min_dl, global_min_dl) = super::wand::rebuild_block_min_dl(&self.doc_lengths);
         FtsIndex {
             base: None,
             postings,
@@ -791,6 +792,8 @@ impl FtsBulkBuilder {
             delta_docs,
             tombstones: RoaringBitmap::new(),
             doc_lengths: self.doc_lengths,
+            block_min_dl,
+            global_min_dl,
             doc_count: self.doc_count,
             total_doc_len: self.total_doc_len,
         }
