@@ -5,8 +5,8 @@
 path = "junit.xml"
 
 # The `ci` profile is the fast tier (see `docs/testing.md` for tier placement rules and budgets):
-# it runs on every code push and enforces a per-test time budget (`slow-timeout`: warn at 5 s,
-# fail at 15 s; soft target < 1 s per test) so heavy suites cannot silently accumulate in `fast`.
+# it runs on every code push and enforces a per-test time budget (`slow-timeout`: warn at 1 s,
+# fail at 5 s; target < 1 s per test) so heavy suites cannot silently accumulate in `fast`.
 #
 # When adding a new heavy test (stress, crash-loop, multi-storage oracle, large randomized
 # history) that exceeds the fast-tier budget, put it in `tests/diff/` or `tests/slow/` (or
@@ -14,7 +14,7 @@ path = "junit.xml"
 # `nightly.yml`, and full `scripts/check-closeout.py`).
 [profile.ci]
 fail-fast = false
-slow-timeout = { period = "5s", terminate-after = 3 }
+slow-timeout = { period = "1s", terminate-after = 5 }
 default-filter = """
 not (
     test(/(^|::)slow_/) |
@@ -140,6 +140,9 @@ not (
     test(=storage_policy::trickle_table_is_not_idle)
 )
 """
+
+[profile.ci.junit]
+path = "junit.xml"
 
 # Phase 30a item 14 (P3 criterion 4): the differentials in `release`. The column scan's
 # cross-checks (`check_skipped`, `check_excluded`, the shape assertions) and the commit's conflict

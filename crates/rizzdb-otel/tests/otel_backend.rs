@@ -104,7 +104,7 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
             .expect("write js");
         }
         let db = Arc::new(
-            Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"),
+            Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("open db"),
         );
         let store = Arc::new(
             OtelStore::new(
@@ -365,7 +365,7 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
 
     // 10. Reopen database and verify persisted telemetry + non-colliding IDs.
     let db2 = Arc::new(
-        Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("reopen db"),
+        Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("reopen db"),
     );
     let store2 = OtelStore::new(db2, OtelConfig::default()).expect("reopen store");
     let wf2 = store2.get_trace(trace_ok).expect("get persisted trace");
@@ -390,8 +390,9 @@ fn external_parent_span_id_is_detected_as_entry_point_root() {
     let http_span = "aaaa1111bbbb2222";
     let db_span = "cccc3333dddd4444";
 
-    let db =
-        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let db = Arc::new(
+        Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("open db"),
+    );
     let store = OtelStore::new(db, OtelConfig::default()).expect("init OtelStore");
 
     let payload = json!({
@@ -477,8 +478,9 @@ fn external_parent_span_id_is_detected_as_entry_point_root() {
 #[test]
 fn filtered_trace_search_matches_overview_route_across_full_scan_window() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db =
-        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let db = Arc::new(
+        Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("open db"),
+    );
     let store = OtelStore::new(
         db,
         OtelConfig {
@@ -565,8 +567,9 @@ fn filtered_trace_search_matches_overview_route_across_full_scan_window() {
 fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
     let dir = tempfile::tempdir().expect("tempdir");
     let missing_assets = dir.path().join("nonexistent-assets");
-    let db =
-        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let db = Arc::new(
+        Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("open db"),
+    );
     let store = Arc::new(
         OtelStore::new(
             db,
@@ -601,8 +604,9 @@ fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
 #[test]
 fn sql_pushed_overview_and_metrics_match_exact_reference() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db =
-        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let db = Arc::new(
+        Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("open db"),
+    );
     let store = OtelStore::new(
         db,
         OtelConfig {

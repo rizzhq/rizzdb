@@ -7,12 +7,16 @@ no runs, a run list that is not the gateway's JSON, and the line check. Run by
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
-import subprocess
+import io
+import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "bench" / "manifest.py"
@@ -49,10 +53,14 @@ class Manifest(unittest.TestCase):
         self._tmp.cleanup()
 
     def cli(self, gw):
-        return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), str(self.out)],
-            capture_output=True, text=True, env=gw.gateway_env(), timeout=60,
-        check=False)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, gw.gateway_env(), clear=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = manifest.main([str(self.out)])
+        return types.SimpleNamespace(returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
 
     def test_writes_sorted_manifest(self):
         ok = (200, runs_body(["r1", "r2"], [VM_DONE]))

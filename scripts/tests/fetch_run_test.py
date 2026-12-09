@@ -7,11 +7,15 @@ header, a bad run or file name, `.part` cleanup and no DEST before the listing i
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +28,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchgw
 from fake_gateway import FakeGateway, run_listing
 
+_SPEC = importlib.util.spec_from_file_location("fetch_run_cli", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+_FETCH_RUN = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_FETCH_RUN)
+
 
 class FetchRun(unittest.TestCase):
     def setUp(self):
@@ -34,10 +43,14 @@ class FetchRun(unittest.TestCase):
         self._tmp.cleanup()
 
     def cli(self, gw, *args, **env):
-        return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), *args],
-            capture_output=True, text=True, env=gw.gateway_env(**env), timeout=60,
-        check=False)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, gw.gateway_env(**env), clear=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = _FETCH_RUN.main(list(args))
+        return types.SimpleNamespace(returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
 
     def parts(self):
         return list(self.tmp.rglob("*.part"))

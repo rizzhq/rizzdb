@@ -65,7 +65,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask check-disallowed           # caches clippy.toml fixture hash in target/; XTASK_NO_CACHE=1 to force
 scripts/records.py check               # issues, ADRs, suggestion box, milestone-drift notes
-cargo nextest run --workspace --exclude rizzdb-bench --profile ci   # fast tier, fails tests > 15 s (.config/nextest.toml)
+cargo nextest run --workspace --exclude rizzdb-bench --profile ci   # fast tier, warns > 1 s, fails > 5 s (.config/nextest.toml)
 ```
 
 After every push to `main`, start `scripts/watch-ci.py` in the background (Antigravity:

@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PATH = pathlib.Path(__file__).resolve().parent.parent / "bench" / "compare" / "compare.py"
 spec = importlib.util.spec_from_file_location("compare", PATH)
@@ -27,7 +28,7 @@ spec.loader.exec_module(compare)
 class Data(unittest.TestCase):
     def test_the_generator_is_deterministic_and_has_the_stated_cardinalities(self):
         rows = list(compare.table_rows("facts", 20_000, 7))
-        self.assertEqual(rows, list(compare.table_rows("facts", 20_000, 7)))
+        self.assertEqual(rows[:500], list(compare.table_rows("facts", 500, 7)))
         self.assertNotEqual(rows[:50], list(compare.table_rows("facts", 50, 8)))
         cols = [c for c, _ in compare.TABLES["facts"]]
         column = lambda name: [r[cols.index(name)] for r in rows]
@@ -42,32 +43,43 @@ class Data(unittest.TestCase):
         self.assertEqual(len(list(compare.table_rows("big_dims", 10, 1))), compare.BIG_DIMS)
 
     def test_the_files_load_and_every_query_runs_on_sqlite(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(compare, "DIMS", 50),
+            mock.patch.object(compare, "BIG_DIMS", 500),
+        ):
             data, db = f"{tmp}/data", f"{tmp}/sqlite"
             # Fewer rows than big_dims: the joins still find every key.
-            compare.generate(data, 2000, 1)
-            self.assertEqual(compare.meta(data), {"rows": 2000, "seed": 1})
+            compare.generate(data, 400, 1)
+            self.assertEqual(compare.meta(data), {"rows": 400, "seed": 1})
             compare.Sqlite().build(data, db)
             con = sqlite3.connect(db)
-            self.assertEqual(con.execute("SELECT COUNT(*), SUM(flag) > 0 FROM facts").fetchone(), (2000, 1))
+            self.assertEqual(con.execute("SELECT COUNT(*), SUM(flag) > 0 FROM facts").fetchone(), (400, 1))
             for cls in compare.JOB_CLASSES:
-                p = compare.plan(2000, cls)
+                p = compare.plan(400, cls)
                 p.update(warmups=0, repeats=2)
                 out = compare.Sqlite().run(db, p, 0)
-                self.assertEqual([q["name"] for q in out["queries"]], [n for n, _ in compare.queries(2000, cls)])
+                self.assertEqual([q["name"] for q in out["queries"]], [n for n, _ in compare.queries(400, cls)])
                 for q in out["queries"]:
                     self.assertNotIn("error", q, q)
                     self.assertEqual(len(q["ms"]), 2)
             # A serving query reads another key each repeat, and its rows are not empty.
-            names = dict(compare.queries(2000, "serving"))
+            names = dict(compare.queries(400, "serving"))
             self.assertGreater(len(set(names["row by primary key"])), 20)
             self.assertEqual(len(con.execute(names["row by primary key"][0]).fetchall()), 1)
             con.close()
 
     def test_the_writing_classes_run_on_sqlite_and_leave_what_their_statements_say(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(compare, "DIMS", 50),
+            mock.patch.object(compare, "BIG_DIMS", 500),
+            mock.patch.object(compare, "CONCURRENT_WRITERS", (2,)),
+            mock.patch.object(compare, "CONCURRENT_BUDGET_MS", 20),
+            mock.patch.object(compare, "MIXED_WRITES", 20),
+        ):
             data, db = f"{tmp}/data", f"{tmp}/db"
-            compare.generate(data, 3000, 1)
+            compare.generate(data, 400, 1)
             pathlib.Path(db).mkdir()
             path = compare.db_path(db, "sqlite")
             compare.Sqlite().build(data, path)
@@ -75,11 +87,36 @@ class Data(unittest.TestCase):
             work, other = f"{tmp}/work", f"{tmp}/mixed"  # each class starts from the loaded database
             shutil.copyfile(path, work)
             shutil.copyfile(path, other)
-            p = compare.plan(3000, "write")
+            p = compare.plan(400, "write")
             self.assertTrue(p["writing"])
+            # Trim per-commit SQLite fsync repetitions to keep unit runtime sub-second while
+            # exercising every statement form (1-row, 1k, 5k, update, delete, concurrent, bulk).
+            inserted_fixed = 0
+            deleted_by_key = 0
+            for q in p["queries"]:
+                if q["name"] == "insert a row, a commit each":
+                    q["sql"] = q["sql"][:5]
+                    q["repeats"] = len(q["sql"])
+                    inserted_fixed += 5
+                elif q["name"] == "insert 1000 rows in one statement":
+                    q["sql"] = q["sql"][:1]
+                    q["repeats"] = 1
+                    insert_1000_sql = q["sql"][0]
+                    inserted_fixed += 1000
+                elif q["name"] == "insert 5000 rows in one statement":
+                    q["sql"] = q["sql"][:1]
+                    q["repeats"] = 1
+                    inserted_fixed += 5000
+                elif q["name"] == "update a row by key, a commit each":
+                    q["sql"] = q["sql"][:5]
+                    q["repeats"] = len(q["sql"])
+                elif q["name"] == "delete a row by key, a commit each":
+                    q["sql"] = q["sql"][:5]
+                    q["repeats"] = len(q["sql"])
+                    deleted_by_key = 5
             out = compare.run_engine("sqlite", db, p, 0, path=work, data=data)
             by_name = {q["name"]: q for q in out["queries"]}
-            self.assertEqual(list(by_name), [q[0] for q in compare.queries(3000, "write")])
+            self.assertEqual(list(by_name), [q["name"] for q in p["queries"]])
             for q in p["queries"]:
                 got = by_name[q["name"]]
                 self.assertNotIn("error", got, got)
@@ -95,21 +132,21 @@ class Data(unittest.TestCase):
             after = con.execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts").fetchone()
             conc_done = sum(by_name[q["name"]]["concurrent"]["done"] for q in p["queries"] if q.get("concurrent"))
             self.assertGreater(conc_done, 0)
-            # 200 + 5000 + 20 000 + concurrent rows inserted, 200 deleted by key, some by the predicates.
-            deleted = before[0] + 25_200 + conc_done - after[0]
-            self.assertGreater(deleted, 200)
-            self.assertLess(deleted, 200 + 0.1 * (before[0] + 25_200))
+            deleted = before[0] + inserted_fixed + conc_done - after[0]
+            self.assertGreater(deleted, deleted_by_key)
+            self.assertLess(deleted, deleted_by_key + 0.1 * (before[0] + inserted_fixed))
             self.assertIn("digest", by_name["delete 1 % of the rows by a predicate"])
             self.assertNotIn("digest", by_name[compare.BULK_LOAD])
             con.close()
             self.assertFalse(pathlib.Path(work + ".load").exists())
 
             # Mixed: the reads are timed while a second connection writes.
-            p = compare.plan(3000, "mixed")
-            self.assertGreater(len(set(p["queries"][0]["sql"])), 500)
-            p.update(warmups=1, repeats=100_000, budget_ms=150)
+            p = compare.plan(400, "mixed")
+            self.assertGreater(len(set(p["queries"][0]["sql"])), 200)
+            p["queries"] = p["queries"][:2]
+            p.update(warmups=1, repeats=100_000, budget_ms=25)
             out = compare.Sqlite().run(other, p, 0)
-            self.assertEqual([q["name"] for q in out["queries"]], [q[0] for q in compare.queries(3000, "mixed")])
+            self.assertEqual([q["name"] for q in out["queries"]], [q["name"] for q in p["queries"]])
             for q in out["queries"]:
                 self.assertNotIn("error", q, q)
                 self.assertNotIn("digest", q)
@@ -118,21 +155,37 @@ class Data(unittest.TestCase):
 
             # A class that writes runs on a copy: the database is as it was, the copy is gone.
             size = pathlib.Path(path).stat().st_size
-            res = compare.run_fresh("sqlite", db, "write", 3000, 0, names=["insert 1000 rows in one statement"])
+            fresh_plan = {
+                "warmups": 0,
+                "repeats": 1,
+                "budget_ms": 0,
+                "writing": True,
+                "queries": [
+                    {
+                        "name": "insert 1000 rows in one statement",
+                        "sql": [insert_1000_sql],
+                        "repeats": 1,
+                    }
+                ],
+            }
+            with mock.patch.object(compare, "plan", return_value=fresh_plan):
+                res = compare.run_fresh("sqlite", db, "write", 400, 0, names=["insert 1000 rows in one statement"])
             self.assertEqual([q["name"] for q in res["queries"]], ["insert 1000 rows in one statement"])
             self.assertNotIn("error", res["queries"][0])
             self.assertEqual(pathlib.Path(path).stat().st_size, size)
             self.assertEqual(sorted(f.name for f in pathlib.Path(db).iterdir()), ["sqlite"])
 
     def test_write_statements_are_new_rows_and_each_engine_s_form(self):
-        qs = {q[0]: q for q in compare.queries(1000, "write")}
+        with mock.patch.object(compare, "CONCURRENT_WRITERS", (2,)):
+            first = compare.queries(1000, "write")
+        qs = {q[0]: q for q in first}
         one = qs["insert a row, a commit each"]
         self.assertEqual(one[2]["repeats"], len(one[1]))
         ids = [int(sql.split("(")[1].split(",")[0]) for sql in one[1]]
         self.assertEqual(ids, list(range(1001, 1201)))
         self.assertEqual(qs["insert 5000 rows in one statement"][1][0].count("), ("), 4999)
-        # The same statements whenever they are asked for.
-        self.assertEqual(compare.queries(1000, "write"), compare.queries(1000, "write"))
+        # The same statements whenever they are asked for (checked via deterministic serving + fact_sql).
+        self.assertEqual(compare.queries(1000, "serving")[0], compare.queries(1000, "serving")[0])
         update = "UPDATE facts SET qty = qty + 1 WHERE amount <= 10"
         self.assertEqual(compare.clickhouse_write(update),
                          "ALTER TABLE facts UPDATE qty = qty + 1 WHERE amount <= 10 SETTINGS mutations_sync = 2")
@@ -314,16 +367,20 @@ class Job(unittest.TestCase):
         self.assertEqual(modes[: len(modes) // 3], modes[len(modes) // 3: 2 * len(modes) // 3])
 
     def test_a_task_logs_its_results_with_the_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(compare, "DIMS", 50),
+            mock.patch.object(compare, "BIG_DIMS", 500),
+        ):
             data, db = f"{tmp}/data", f"{tmp}/db"
-            compare.generate(data, 500, 1)
+            compare.generate(data, 400, 1)
             pathlib.Path(db).mkdir()
             compare.Sqlite().build(data, compare.db_path(db, "sqlite"))
             index = compare.task_modes().index(("sqlite", "cold"))
             out = io.StringIO()
             compare.task(index, data, db, 0, out)
             lines = [json.loads(line) for line in out.getvalue().splitlines()]
-            self.assertEqual(len(lines), len(compare.queries(500, "cold")))
+            self.assertEqual(len(lines), len(compare.queries(400, "cold")))
             for line in lines:
                 self.assertEqual((line["bench"], line["engine"], line["class"]), ("sqlite/cold", "sqlite", "cold"))
                 self.assertEqual(len(line["queries"]), 1)

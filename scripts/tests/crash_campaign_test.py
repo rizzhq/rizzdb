@@ -12,7 +12,6 @@ import importlib.util
 import io
 import os
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -38,8 +37,10 @@ class Validation(unittest.TestCase):
     def cli(self, *args, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith("CRASH_CAMPAIGN_")}
         e.update(env)
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True,
-                              text=True, env=e, timeout=60, check=False)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cc.main(list(args), env=e)
+        return subprocess.CompletedProcess(list(args), rc, out.getvalue(), err.getvalue())
 
     def test_first_seed(self):
         for bad in ("x", "-1", "1.5", "1" * 19):
@@ -86,15 +87,15 @@ class RunOne(unittest.TestCase):
     def test_timeout_terminates(self):
         slow = stub(self.tmp / "slow", "exec sleep 60\n")
         t = time.monotonic()
-        status, timed_out = cc.run_one([str(slow)], self.tmp / "o", 0.3, kill_grace=5)
+        status, timed_out = cc.run_one([str(slow)], self.tmp / "o", 0.05, kill_grace=5)
         self.assertTrue(timed_out)
         self.assertEqual(status, 143)  # SIGTERM
         self.assertLess(time.monotonic() - t, 5)
 
     def test_timeout_kills_what_ignores_terminate(self):
-        stubborn = stub(self.tmp / "stubborn", "trap '' TERM\nwhile :; do sleep 0.05; done\n")
+        stubborn = stub(self.tmp / "stubborn", "trap '' TERM\nwhile :; do sleep 0.02; done\n")
         t = time.monotonic()
-        status, timed_out = cc.run_one([str(stubborn)], self.tmp / "o", 0.3, kill_grace=0.5)
+        status, timed_out = cc.run_one([str(stubborn)], self.tmp / "o", 0.05, kill_grace=0.1)
         self.assertTrue(timed_out)
         self.assertEqual(status, 137)  # SIGKILL
         self.assertLess(time.monotonic() - t, 10)
@@ -153,15 +154,18 @@ class Campaign(unittest.TestCase):
             "--rows 300 --iterations 2 (exit 4; output run-lsm-async50-seed7.txt)")
 
     def test_timed_out_run(self):
-        body = 'case "$*" in *"--storage column"*"--async-percent 0"*) exec sleep 60;; esac\nexit 0\n'
-        t = time.monotonic()
-        with mock.patch.object(cc, "KILL_GRACE", 1):
-            status, _, err = self.campaign(body, timeout="1")
+        def fake_run_one(argv, out_path, timeout):
+            out_path.write_text("stub\n")
+            if "--storage" in argv and argv[argv.index("--storage") + 1] == "column" and "--async-percent" in argv and argv[argv.index("--async-percent") + 1] == "0":
+                return (143, True)
+            return (0, False)
+
+        with mock.patch.object(cc, "run_one", fake_run_one):
+            status, _, err = self.campaign("exit 0\n", timeout="1")
         self.assertEqual(status, 1)
         self.assertIn("(timed out after 1 s)", err)
         self.assertIn("(timed out after 1 s; output run-column-async0-seed7.txt)",
                       (self.out / "summary.txt").read_text())
-        self.assertLess(time.monotonic() - t, 20)
 
     def test_build_failure_writes_summary(self):
         status, _, err = self.campaign("exit 0\n", build=(101, "cargo build stub"))

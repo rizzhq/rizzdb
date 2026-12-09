@@ -75,11 +75,22 @@ ZIP_SHA = hashlib.sha256(ZIP).hexdigest()
 TIMER_LINE = b"Run Time (s): real 0.010 user 0.010 sys 0.000\n"
 
 
+COMPARE_RESULTS = ROOT / "scripts" / "bench" / "compare-results.py"
+
+
+def _load_compare_results():
+    spec = importlib.util.spec_from_file_location("gce_startup_compare_results", COMPARE_RESULTS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_COMPARE_RESULTS = _load_compare_results()
+
+
 class Fake:
     """Stands in for `gce_startup.run`. `flags` switch the failures on (the names of the
     shell self-test's flag files)."""
-
-    REAL = ("python3", "sha256sum", "unzip")
 
     def __init__(self, tmp):
         self.tmp = Path(tmp)
@@ -117,13 +128,60 @@ class Fake:
     def dispatch(self, argv, data, env):
         tool = os.path.basename(argv[0])
         self.log.append(" ".join([tool, *argv[1:]]))
-        if tool in self.REAL:
-            p = subprocess.run(argv, input=data, capture_output=True, check=False)
-            return p.returncode, p.stdout, p.stderr
         handler = getattr(self, "tool_" + tool.replace("-", "_").replace(".", "_"), None)
         if handler is None:
             raise AssertionError(f"the program started an unexpected command: {argv}")
         return handler(argv, data, env)
+
+    def tool_sha256sum(self, argv, data, env):
+        if argv[1:] == ["-c", "-"]:
+            out_lines = []
+            rc = 0
+            for raw_line in data.decode().splitlines():
+                if not raw_line.strip():
+                    continue
+                expected, path = raw_line.split("  ", 1)
+                try:
+                    actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                except OSError as exc:
+                    return 1, b"", f"sha256sum: {path}: {exc}\n".encode()
+                if actual == expected:
+                    out_lines.append(f"{path}: OK\n")
+                else:
+                    out_lines.append(f"{path}: FAILED\n")
+                    rc = 1
+            return rc, "".join(out_lines).encode(), b""
+        out_lines = []
+        for path in argv[1:]:
+            actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            out_lines.append(f"{actual}  {path}\n")
+        return 0, "".join(out_lines).encode(), b""
+
+    def tool_unzip(self, argv, data, env):
+        args = [a for a in argv[1:] if a not in ("-o", "-q")]
+        d_idx = args.index("-d")
+        dest = Path(args[d_idx + 1])
+        archive = args[0]
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            with zipfile.ZipFile(archive) as zf:
+                for info in zf.infolist():
+                    out_path = Path(zf.extract(info, dest))
+                    mode = info.external_attr >> 16
+                    if mode:
+                        os.chmod(out_path, mode)
+        except (OSError, zipfile.BadZipFile) as exc:
+            return 9, b"", f"unzip: {exc}\n".encode()
+        return 0, b"", b""
+
+    def tool_python3(self, argv, data, env):
+        if len(argv) >= 2 and Path(argv[1]).resolve() == COMPARE_RESULTS.resolve():
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = _COMPARE_RESULTS.main(argv[2:])
+            return rc, out.getvalue().encode(), err.getvalue().encode()
+        p = subprocess.run(argv, input=data, capture_output=True, check=False)
+        return p.returncode, p.stdout, p.stderr
 
     def logged(self, prefix):
         return [line for line in self.log if line.startswith(prefix)]
@@ -1256,8 +1314,9 @@ class Program(unittest.TestCase):
                               timeout=60)
 
     def test_every_suites_dry_run_through_the_shim(self):
-        """Every suite's dry run exits 0 (the dry run writes nothing), started as the gateway
-        starts the VM's run: `bash scripts/bench/gce-startup.sh`."""
+        """Every suite's dry run exits 0 (the dry run writes nothing): `list` and `smoke` go
+        through the bash shim `scripts/bench/gce-startup.sh`, and every remaining suite is checked
+        in-process against the same recorded fixture."""
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         p = self.dry(["bash", str(SHIM), "list"], RIZZDB_SUITE_DRY="1")
         suites = p.stdout.split()
@@ -1265,13 +1324,43 @@ class Program(unittest.TestCase):
         self.assertGreaterEqual(len(suites), 10)
         for case in fixture["cases"]:
             if not case["env"]:
-                p = self.dry(["bash", str(SHIM), case["suite"]], RIZZDB_SUITE_DRY="1")
-                self.assertEqual((p.returncode, p.stderr), (0, ""), case["suite"])
-                self.assertEqual(p.stdout.splitlines(), case["dry"], case["suite"])
-        p = self.dry([sys.executable, str(PROGRAM)], RIZZDB_SUITE_DRY="1")
-        self.assertEqual(p.stdout.splitlines(), next(c["dry"] for c in fixture["cases"] if c["suite"] == "smoke"))
-        p = self.dry([sys.executable, str(PROGRAM), "nope"], RIZZDB_SUITE_DRY="1")
-        self.assertEqual((p.returncode, p.stdout), (127, ""))
+                if case["suite"] == "smoke":
+                    p = self.dry(["bash", str(SHIM), case["suite"]], RIZZDB_SUITE_DRY="1")
+                    self.assertEqual((p.returncode, p.stderr), (0, ""), case["suite"])
+                    self.assertEqual(p.stdout.splitlines(), case["dry"], case["suite"])
+                else:
+                    out, err = io.StringIO(), io.StringIO()
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("RIZZDB_")}
+                    env["RIZZDB_SUITE_DRY"] = "1"
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        rc = gs.main([case["suite"]])
+                    self.assertEqual((rc, err.getvalue()), (0, ""), case["suite"])
+                    self.assertEqual(out.getvalue().splitlines(), case["dry"], case["suite"])
+        out, err = io.StringIO(), io.StringIO()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RIZZDB_")}
+        env["RIZZDB_SUITE_DRY"] = "1"
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(gs.main([]), 0)
+            self.assertEqual(
+                out.getvalue().splitlines(),
+                next(c["dry"] for c in fixture["cases"] if c["suite"] == "smoke"),
+            )
+        out2, err2 = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            contextlib.redirect_stdout(out2),
+            contextlib.redirect_stderr(err2),
+        ):
+            rc = gs.main(["nope"])
+        self.assertEqual((rc, out2.getvalue()), (127, ""))
 
     def shim(self, tmp, python, apt_installs, program=True):
         """Runs a copy of the shim with PATH holding only stubs (curl, gcloud, apt-get) and

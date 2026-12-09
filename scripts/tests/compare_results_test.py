@@ -10,6 +10,9 @@ startup script does. Run by `scripts/check-scripts.py`; alone:
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import subprocess
 import sys
 import tempfile
@@ -18,8 +21,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "bench" / "compare-results.py"
+_SPEC = importlib.util.spec_from_file_location("compare_results", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+_MOD = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_MOD)
 
 Q2 = "category,sum\n-1,5\n0,100\n1,250\n2,7\n"
+
+
+def run_cli(*args: str) -> tuple[int, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        try:
+            rc = _MOD.main(list(args))
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+    return rc, buf.getvalue()
 
 
 class CompareResults(unittest.TestCase):
@@ -34,13 +51,7 @@ class CompareResults(unittest.TestCase):
         a, b = self.tmp / "left.csv", self.tmp / "right.csv"
         a.write_text(left, encoding="utf-8")
         b.write_text(right, encoding="utf-8")
-        p = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), *flags, str(a), str(b)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return p.returncode, p.stdout + p.stderr
+        return run_cli(*flags, str(a), str(b))
 
     def assert_result(self, left, right, code, needle, *flags):
         rc, out = self.run_on(left, right, *flags)
@@ -206,13 +217,8 @@ class CompareResults(unittest.TestCase):
     def test_missing_file_is_an_error(self):
         a = self.tmp / "left.csv"
         a.write_text(Q2, encoding="utf-8")
-        p = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), str(a), str(self.tmp / "absent.csv")],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        rc, out = run_cli(str(a), str(self.tmp / "absent.csv"))
+        self.assertEqual(rc, 2, out)
 
     def test_empty_file_is_an_error(self):
         rc, out = self.run_on("", Q2)
@@ -229,10 +235,9 @@ class CompareResults(unittest.TestCase):
         a.write_bytes(b"x\n\xff\xfe\n")
         b = self.tmp / "right.csv"
         b.write_text("x\n1\n", encoding="utf-8")
-        p = subprocess.run([sys.executable, "-I", str(SCRIPT), str(a), str(b)],
-                           capture_output=True, text=True, check=False)
-        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
-        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        rc, out = run_cli(str(a), str(b))
+        self.assertEqual(rc, 2, out)
+        self.assertNotIn("Traceback", out)
 
     def test_help_exits_0(self):
         p = subprocess.run([sys.executable, "-I", str(SCRIPT), "--help"],
@@ -241,13 +246,8 @@ class CompareResults(unittest.TestCase):
         self.assertIn("--min-rows", p.stdout)
 
     def test_usage_error(self):
-        p = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "only-one.csv"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        rc, out = run_cli("only-one.csv")
+        self.assertEqual(rc, 2, out)
 
 
 if __name__ == "__main__":

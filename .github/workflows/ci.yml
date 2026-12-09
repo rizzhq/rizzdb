@@ -81,3 +81,5 @@ jobs:
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
+      - name: Check CI test timing budgets
+        run: python3 scripts/check-closeout.py --check-junit --warn-seconds 1.0 --soft-cpu-seconds 110 --hard-cpu-seconds 160

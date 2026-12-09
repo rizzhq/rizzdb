@@ -8,10 +8,12 @@ scripts print on stderr (prefixed `fetch-run:`, as the shell version did).
 
 from __future__ import annotations
 
+import functools
 import http.client
 import json
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -46,9 +48,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@functools.lru_cache(maxsize=1)
+def _ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
 def _opener() -> urllib.request.OpenerDirector:
-    # The default handlers: HTTPS_PROXY / NO_PROXY from the environment, the system CA bundle.
-    return urllib.request.build_opener(_NoRedirect)
+    # The default handlers: HTTPS_PROXY / NO_PROXY from the environment, reusing the loaded CA bundle.
+    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_ssl_context()))
 
 
 def _request(url: str) -> urllib.request.Request:
