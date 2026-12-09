@@ -26,8 +26,8 @@ through `psql`, or by programs over `rizzdb::Database`; the programs are in the 
 appendix), the rest marked as read from the code only. No engine code was changed.
 
 - **Gate the claims rest on:** local runs only. Fast tier (`--profile ci`): 1524 of 1524
-  passed. Full default profile: 1,305 of 1,760 passed and none failed when the review was
-  committed; the run was still in progress.
+  passed. Full default profile (`cargo nextest run --workspace`): 1,760 of 1,760 passed,
+  1 skipped.
 - **Follow-ups filed:** ISS-5w3w, ISS-ky3t, ISS-6gqb, ISS-fee0 (P0: data safety, liveness,
   resource bounds), ISS-zmzj, ISS-0rvc (P1). Four P0 issues at once is at the edge of "a
   handful": the user may lower or merge them.
