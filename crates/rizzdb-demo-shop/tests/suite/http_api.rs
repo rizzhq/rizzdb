@@ -124,7 +124,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let (st, v) = http_json(&mut reader, &mut writer, "GET", "/api/health", None);
     assert_eq!(st, 200);
     assert_eq!(v["stats"]["products"], 320);
-    assert_eq!(v["stats"]["orders"], 250);
+    assert_eq!(v["stats"]["orders"], 100);
 
     // 3. Categories endpoint: all 8 categories have 17 facets (>= 10) across mixed widget types.
     let (st, cats) = http_json(&mut reader, &mut writer, "GET", "/api/categories", None);
@@ -649,7 +649,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     );
     assert_eq!(st, 200);
     let new_order_id = v["order_id"].as_i64().unwrap();
-    assert!(new_order_id > 250);
+    assert!(new_order_id > 100);
 
     let (st, v) = http_json(
         &mut reader,

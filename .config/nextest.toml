@@ -27,6 +27,7 @@ not (
     test(=aggregate::kernel_tests::many_groups_a_batch_equal_the_groups_counted_by_hand) |
     test(=aggregate::kernel_tests::typed_kernel_equals_value_fold) |
     test(=backup::backup_equals_snapshot) |
+    test(=bitmap_planner::an_unbounded_ordered_range_competes_on_cost) |
     test(=bitmap_planner::bitmap_plans_equal_the_row_path::column) |
     test(=bitmap_planner::bitmap_plans_equal_the_row_path::lsm) |
     test(=checkpoint::edit_log_tests::crash_points::crash_recover_crash_keeps_acknowledged_installs) |
@@ -40,6 +41,7 @@ not (
     test(=crash::injected_failures_then_restart_and_crash) |
     test(=dir_lock::open_race_has_one_winner) |
     test(=encoding::tests::codes_decoded_by_blocks_equal_the_values) |
+    test(=encoding::tests::fused_select::fused_check_folds_contiguous_slices) |
     test(=encoding::tests::fused_select::select_i64_equals_decode_on_structural_chunks_of_every_width) |
     test(=engine::histories_match_the_model) |
     test(=facade_and_server::compact_table_rewrites_flushed_runs_into_larger_row_groups) |
@@ -98,6 +100,7 @@ not (
     test(=manifest::tests::manifest_v2_round_trips) |
     test(=manifest::tests::manifest_v2_truncations_and_bit_flips_are_rejected) |
     test(=manifest::tests::manifest_v2_with_large_keys_rejects_truncations_and_bit_flips) |
+    test(=manifest::tests::oversized_manifest_is_corruption_unread) |
     test(=manifest_log::flush_edit_bytes_ignore_other_runs) |
     test(=manifest_log::installs_and_cleanups_list_nothing) |
     test(=manifest_log::memory_equals_disk_after_every_step) |
@@ -114,10 +117,12 @@ not (
     test(=recovery_v2::engine_recovery_crash_at_every_operation) |
     test(=recovery_v2::engine_recovery_with_derived_components_crashed_at_every_operation) |
     test(=recovery_v2::recovery_matrix_crash_at_every_operation) |
+    test(=recovery_v2::stop_before_crash_at_every_operation) |
     test(=recovery_v2::stop_before_crash_at_every_operation_through_the_engine) |
     test(=row_groups::cold_column_table_fits_the_cache_at_encoded_size) |
     test(=row_groups::estimate_closes_groups_deterministically) |
     test(=row_read_cursor_holds_17_bytes_an_entry) |
+    test(=run_cursor_holds_one_group) |
     test(=run_format::every_bit_flip_is_rejected) |
     test(=run_format::key_runs_round_trip) |
     test(=run_format::row_runs_round_trip) |

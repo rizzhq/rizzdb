@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Run the pre-push, fast closeout, or full verification matrix from AGENTS.md in one command.
+"""Run the changed-only, pre-push, fast closeout, or full verification matrix from AGENTS.md.
 
 Usage:
-    scripts/check-closeout.py [--pre-push | --fast | --differentials] [--from STEP] [--dry-run]
+    scripts/check-closeout.py [--changed [--base REF] | --pre-push | --fast | --differentials] [--from STEP] [--dry-run]
 
 Modes (ordered fail-fast from quickest static/lint checks to heaviest test suites):
+- `--changed`: fast local affected-crate gate against `origin/main` (or `--base REF`, plus working
+  tree): maps changed files through `cargo metadata` reverse dependencies and runs `fmt`, `records`,
+  cached `xtask`, `clippy`, and `nextest --profile ci` only for affected crates (plus
+  `scripts/check-scripts.py` when `scripts/` changed, and automatic full-workspace fallback when
+  root config files such as `Cargo.toml` or `.config/nextest.toml` change).
 - `--pre-push`: fast local pre-push gate: `fmt`, `records check`, cached `xtask`,
   `clippy --all-targets`, and `nextest --exclude rizzdb-bench --profile ci`.
 - `--fast`: fast local issue-close gate (dev profile only — no cold `--release` builds):
@@ -29,6 +34,8 @@ failure without re-running earlier steps, and `--dry-run` to print the plan with
 from __future__ import annotations
 
 import argparse
+import collections
+import json
 import os
 import platform
 import re
@@ -36,12 +43,24 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
 LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+
+WORKSPACE_WIDE_FILES = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "clippy.toml",
+        ".config/nextest.toml",
+        ".github/workflows/ci.yml",
+    }
+)
 
 PER_CRATE = (
     "rizzdb-base",
@@ -300,9 +319,176 @@ def slice_from_step(plan: list[Step], from_step: str | None) -> list[Step]:
     raise ValueError(f"--from {from_step!r} did not match any step (available: {available})")
 
 
+def load_workspace_graph(
+    root: Path = ROOT,
+) -> tuple[dict[str, Path], dict[str, set[str]], dict[str, set[str]]]:
+    """Return `(pkg_dirs, normal_rdeps, dev_rdeps)` from `cargo metadata --no-deps`."""
+    raw = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=root,
+        text=True,
+    )
+    meta = json.loads(raw)
+    root_resolved = root.resolve()
+    ws_names = {pkg["name"] for pkg in meta["packages"]}
+    pkg_dirs: dict[str, Path] = {}
+    normal_rdeps: dict[str, set[str]] = collections.defaultdict(set)
+    dev_rdeps: dict[str, set[str]] = collections.defaultdict(set)
+
+    for pkg in meta["packages"]:
+        name = pkg["name"]
+        manifest_dir = Path(pkg["manifest_path"]).resolve().parent
+        pkg_dirs[name] = manifest_dir.relative_to(root_resolved)
+        for dep in pkg["dependencies"]:
+            dep_name = dep["name"]
+            if dep_name not in ws_names or dep_name == name:
+                continue
+            if dep.get("kind") == "dev":
+                dev_rdeps[dep_name].add(name)
+            else:
+                normal_rdeps[dep_name].add(name)
+
+    return pkg_dirs, dict(normal_rdeps), dict(dev_rdeps)
+
+
+def affected_packages(
+    changed_files: Iterable[str],
+    pkg_dirs: Mapping[str, Path],
+    normal_rdeps: Mapping[str, set[str]],
+    dev_rdeps: Mapping[str, set[str]],
+) -> tuple[list[str] | None, bool]:
+    """Compute `(affected_crates_or_None_for_full_workspace, scripts_changed)` for `changed_files`.
+
+    Normal/build reverse dependencies propagate transitively; direct `dev-dependencies` include
+    the dependent crate's tests without propagating further through its library. `rizzdb-bench`
+    is excluded unless directly changed (matching `--pre-push`).
+    """
+    normalized = [f.replace("\\", "/").lstrip("./") for f in changed_files if f.strip()]
+    scripts_changed = any(f == "scripts" or f.startswith("scripts/") for f in normalized)
+    if any(f in WORKSPACE_WIDE_FILES for f in normalized):
+        return None, scripts_changed
+
+    # Match longest package directory prefix first so nested crates bind accurately.
+    dir_entries = sorted(
+        ((pkg, path.as_posix().rstrip("/")) for pkg, path in pkg_dirs.items()),
+        key=lambda item: len(item[1]),
+        reverse=True,
+    )
+    direct: set[str] = set()
+    for rel in normalized:
+        for pkg, prefix in dir_entries:
+            if not prefix or rel == prefix or rel.startswith(f"{prefix}/"):
+                direct.add(pkg)
+                break
+
+    if not direct:
+        return [], scripts_changed
+
+    include_bench = "rizzdb-bench" in direct
+    normal_closure: set[str] = set()
+    queue = collections.deque(direct)
+    while queue:
+        cur = queue.popleft()
+        if cur in normal_closure:
+            continue
+        if cur == "rizzdb-bench" and not include_bench:
+            continue
+        normal_closure.add(cur)
+        for nxt in normal_rdeps.get(cur, ()):
+            if nxt not in normal_closure:
+                queue.append(nxt)
+
+    affected = set(normal_closure)
+    for pkg in normal_closure:
+        for dev_user in dev_rdeps.get(pkg, ()):
+            if dev_user == "rizzdb-bench" and not include_bench:
+                continue
+            affected.add(dev_user)
+
+    return sorted(affected), scripts_changed
+
+
+def git_changed_files(base_ref: str | None = None, root: Path = ROOT) -> tuple[str, list[str]]:
+    """Return `(resolved_base_ref, changed_and_untracked_files)` relative to `root`."""
+    resolved = base_ref
+    if resolved is None:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "origin/main"],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        resolved = "origin/main" if probe.returncode == 0 else "HEAD~1"
+
+    diff_out = subprocess.check_output(
+        ["git", "diff", "--name-only", resolved],
+        cwd=root,
+        text=True,
+    )
+    untracked_out = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=root,
+        text=True,
+    )
+    files = sorted({line.strip() for line in (diff_out + "\n" + untracked_out).splitlines() if line.strip()})
+    return resolved, files
+
+
+def changed_steps(
+    affected: list[str] | None,
+    scripts_changed: bool,
+    base_env: Mapping[str, str] | None = None,
+) -> list[Step]:
+    """Build the fail-fast step plan for `--changed` given affected crates and `scripts_changed`."""
+    caller_env: Mapping[str, str] = {} if base_env is None else base_env
+    if affected is None:
+        plan = steps(fast=False, pre_push=True, base_env=caller_env)
+        if scripts_changed:
+            plan.append(("scripts check", [sys.executable, "scripts/check-scripts.py"], {}))
+        return plan
+
+    if not affected:
+        plan: list[Step] = [("records check", [sys.executable, "scripts/records.py", "check"], {})]
+        if scripts_changed:
+            plan.append(("scripts check", [sys.executable, "scripts/check-scripts.py"], {}))
+        return plan
+
+    clippy_cmd = ["cargo", "clippy"]
+    for pkg in affected:
+        clippy_cmd.extend(["-p", pkg])
+    clippy_cmd.extend(["--all-targets", "--", "-D", "warnings"])
+
+    plan = [
+        ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
+        ("records check", [sys.executable, "scripts/records.py", "check"], {}),
+        ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {}),
+        ("clippy (affected)", clippy_cmd, {}),
+    ]
+
+    # `[profile.ci]` filters out `package(rizzdb-bench)`; keep clippy on bench if changed, and run
+    # nextest on all other affected crates.
+    test_pkgs = [pkg for pkg in affected if pkg != "rizzdb-bench"]
+    if test_pkgs:
+        nextest_cmd = ["cargo", "nextest", "run"]
+        for pkg in test_pkgs:
+            nextest_cmd.extend(["-p", pkg])
+        nextest_cmd.extend(["--profile", "ci"])
+        plan.append(("nextest (affected ci)", nextest_cmd, ci_nextest_env(caller_env)))
+
+    if scripts_changed:
+        plan.append(("scripts check", [sys.executable, "scripts/check-scripts.py"], {}))
+    return plan
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--changed",
+        action="store_true",
+        help="run affected-crate fmt/records/xtask/clippy/ci-nextest against --base (default origin/main)",
+    )
     mode.add_argument(
         "--pre-push",
         action="store_true",
@@ -319,6 +505,11 @@ def main(argv: list[str]) -> int:
         help="run only the scoped release differentials step",
     )
     parser.add_argument(
+        "--base",
+        metavar="REF",
+        help="git ref to diff against in --changed mode (defaults to origin/main, else HEAD~1)",
+    )
+    parser.add_argument(
         "--from",
         dest="from_step",
         metavar="STEP",
@@ -326,13 +517,36 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="print commands without executing them")
     args = parser.parse_args(argv)
+    if args.base and not args.changed:
+        parser.error("--base requires --changed")
 
-    plan = steps(
-        args.fast,
-        differentials_only=args.differentials,
-        pre_push=args.pre_push,
-        base_env=os.environ,
-    )
+    if args.changed:
+        base_ref, changed_files = git_changed_files(args.base)
+        pkg_dirs, normal_rdeps, dev_rdeps = load_workspace_graph()
+        affected, scripts_changed = affected_packages(changed_files, pkg_dirs, normal_rdeps, dev_rdeps)
+        if affected is None:
+            print(
+                f"note: --changed vs {base_ref} ({len(changed_files)} file(s)): workspace-wide trigger -> full pre-push",
+                flush=True,
+            )
+        elif not affected:
+            print(
+                f"note: --changed vs {base_ref} ({len(changed_files)} file(s)): no Rust crates affected",
+                flush=True,
+            )
+        else:
+            print(
+                f"note: --changed vs {base_ref} ({len(changed_files)} file(s)): {len(affected)} crate(s) ({', '.join(affected)})",
+                flush=True,
+            )
+        plan = changed_steps(affected, scripts_changed, base_env=os.environ)
+    else:
+        plan = steps(
+            args.fast,
+            differentials_only=args.differentials,
+            pre_push=args.pre_push,
+            base_env=os.environ,
+        )
     try:
         plan = slice_from_step(plan, args.from_step)
     except ValueError as exc:
@@ -376,7 +590,7 @@ def main(argv: list[str]) -> int:
 
     total_elapsed = time.monotonic() - total_start
     print(f"All closeout checks passed in {total_elapsed:.1f}s.")
-    if not args.dry_run and not args.from_step:
+    if not args.dry_run and not args.from_step and not args.changed:
         mode_name = "pre-push" if args.pre_push else "fast" if args.fast else "full"
         warning = budget_warning(mode_name, total_elapsed, step_times)
         if warning is not None:

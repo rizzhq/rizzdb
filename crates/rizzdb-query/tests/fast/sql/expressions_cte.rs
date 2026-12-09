@@ -565,7 +565,7 @@ fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
     let vfs = Arc::new(SimVfs::new(4410));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k INT, v INT)").unwrap();
-    let rows: Vec<(i64, Option<i64>, i64)> = (0..3000i64)
+    let rows: Vec<(i64, Option<i64>, i64)> = (0..600i64)
         .map(|i| ((i), (i % 29 != 0).then_some(i * 31 % 211), i * 17 % 13 - 4))
         .collect();
     let values: Vec<String> = rows

@@ -15,7 +15,7 @@ pub use rizzdb_seed as seed;
 
 pub use model::{Model, ModelTxn};
 pub use rizzdb_core::TableDefInput;
-pub use rizzdb_query::{
+pub use rizzdb_core::ast::{
     Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, Order, Query, avg, col, count,
     count_star, lit, max, min, sum,
 };

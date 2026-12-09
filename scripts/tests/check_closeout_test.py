@@ -210,6 +210,90 @@ class CloseoutPlanTest(unittest.TestCase):
         self.assertTrue(include_lib)
         self.assertEqual(tests, ["column_scan", "correctness", "diff"])
 
+    def test_affected_packages_and_changed_steps(self) -> None:
+        pkg_dirs = {
+            "rizzdb-core": pathlib.Path("crates/rizzdb-core"),
+            "rizzdb-log": pathlib.Path("crates/rizzdb-log"),
+            "rizzdb-txn": pathlib.Path("crates/rizzdb-txn"),
+            "rizzdb-query": pathlib.Path("crates/rizzdb-query"),
+            "rizzdb": pathlib.Path("crates/rizzdb"),
+            "rizzdb-otel": pathlib.Path("crates/rizzdb-otel"),
+            "rizzdb-demo-shop": pathlib.Path("crates/rizzdb-demo-shop"),
+            "rizzdb-model": pathlib.Path("tests/model"),
+            "rizzdb-bench": pathlib.Path("crates/rizzdb-bench"),
+        }
+        normal_rdeps = {
+            "rizzdb-core": {"rizzdb-log", "rizzdb-txn", "rizzdb-query", "rizzdb-model", "rizzdb"},
+            "rizzdb-log": {"rizzdb-txn", "rizzdb"},
+            "rizzdb-txn": {"rizzdb-query", "rizzdb", "rizzdb-bench"},
+            "rizzdb-query": {"rizzdb", "rizzdb-bench"},
+            "rizzdb": {"rizzdb-otel", "rizzdb-demo-shop", "rizzdb-bench"},
+            "rizzdb-otel": {"rizzdb-demo-shop"},
+        }
+        dev_rdeps = {
+            "rizzdb-model": {"rizzdb-log", "rizzdb-txn", "rizzdb-query"},
+        }
+
+        # Docs-only change skips Rust compilation/tests completely.
+        affected, scripts = mod.affected_packages(["docs/testing.md"], pkg_dirs, normal_rdeps, dev_rdeps)
+        self.assertEqual(affected, [])
+        self.assertFalse(scripts)
+        self.assertEqual(
+            [lbl for lbl, _, _ in mod.changed_steps(affected, scripts)],
+            ["records check"],
+        )
+
+        # Scripts-only change runs records + check-scripts without Rust.
+        affected, scripts = mod.affected_packages(["scripts/records.py"], pkg_dirs, normal_rdeps, dev_rdeps)
+        self.assertEqual(affected, [])
+        self.assertTrue(scripts)
+        self.assertEqual(
+            [lbl for lbl, _, _ in mod.changed_steps(affected, scripts)],
+            ["records check", "scripts check"],
+        )
+
+        # Query edit affects query + downstream facade/otel/demo-shop, NOT log/txn/model/bench.
+        affected, scripts = mod.affected_packages(
+            ["crates/rizzdb-query/src/plan/mod.rs"], pkg_dirs, normal_rdeps, dev_rdeps
+        )
+        self.assertEqual(affected, ["rizzdb", "rizzdb-demo-shop", "rizzdb-otel", "rizzdb-query"])
+        self.assertFalse(scripts)
+        plan = mod.changed_steps(affected, scripts, base_env={})
+        self.assertEqual(
+            [lbl for lbl, _, _ in plan],
+            ["fmt", "records check", "xtask check-disallowed", "clippy (affected)", "nextest (affected ci)"],
+        )
+        self.assertEqual(plan[-1][2], {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
+
+        # Dev-dep edit (rizzdb-model) includes its direct dev-dependents without cascading through
+        # their libraries into unrelated crates.
+        affected, _ = mod.affected_packages(["tests/model/src/query.rs"], pkg_dirs, normal_rdeps, dev_rdeps)
+        self.assertEqual(affected, ["rizzdb-log", "rizzdb-model", "rizzdb-query", "rizzdb-txn"])
+
+        # Workspace-wide config edit falls back to full pre-push.
+        affected, scripts = mod.affected_packages(
+            ["Cargo.toml", "scripts/check-closeout.py"], pkg_dirs, normal_rdeps, dev_rdeps
+        )
+        self.assertIsNone(affected)
+        self.assertTrue(scripts)
+        full_labels = [lbl for lbl, _, _ in mod.changed_steps(affected, scripts)]
+        self.assertIn("nextest (ci)", full_labels)
+        self.assertIn("scripts check", full_labels)
+
+    def test_real_workspace_graph_keeps_model_and_query_decoupled(self) -> None:
+        pkg_dirs, normal_rdeps, dev_rdeps = mod.load_workspace_graph()
+        # `rizzdb-model` depends only on `rizzdb-core` + `rizzdb-seed`, never on `rizzdb-query`,
+        # so edits to `rizzdb-query` do not force recompiling `rizzdb-log` or `rizzdb-txn` tests.
+        self.assertNotIn("rizzdb-model", normal_rdeps.get("rizzdb-query", set()))
+        affected, _ = mod.affected_packages(
+            ["crates/rizzdb-query/src/lib.rs"], pkg_dirs, normal_rdeps, dev_rdeps
+        )
+        self.assertEqual(affected, ["rizzdb", "rizzdb-demo-shop", "rizzdb-otel", "rizzdb-query"])
+        affected_demo, _ = mod.affected_packages(
+            ["crates/rizzdb-demo-shop/src/seed.rs"], pkg_dirs, normal_rdeps, dev_rdeps
+        )
+        self.assertEqual(affected_demo, ["rizzdb-demo-shop"])
+
     def test_workflows_stay_aligned_with_closeout_script(self) -> None:
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/check-closeout.py --differentials", nightly)

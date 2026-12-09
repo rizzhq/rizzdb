@@ -10,7 +10,6 @@ repository.workspace = true
 
 [dependencies]
 rizzdb-core.workspace = true
-rizzdb-query.workspace = true
 rizzdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true

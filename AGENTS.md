@@ -59,7 +59,8 @@ Before every push (`scripts/check-closeout.py --pre-push`; CI `fast` also runs `
 touching public docs/API or `#[cfg(feature = "testing")]`):
 
 ```bash
-scripts/check-closeout.py --pre-push   # runs the 5 fast checks below
+scripts/check-closeout.py --changed    # fast affected-crate loop vs origin/main (--base REF)
+scripts/check-closeout.py --pre-push   # runs the 5 fast workspace checks below
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask check-disallowed           # caches clippy.toml fixture hash in target/; XTASK_NO_CACHE=1 to force

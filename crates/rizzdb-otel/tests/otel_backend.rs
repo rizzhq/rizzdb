@@ -768,7 +768,9 @@ fn sql_pushed_overview_and_metrics_match_exact_reference() {
 fn otlp_ingest_supports_both_sync_and_async_durability() {
     for durability in [rizzdb::Durability::Sync, rizzdb::Durability::Async] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = Arc::new(Database::create(dir.path()).expect("create"));
+        let db = Arc::new(
+            Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("create"),
+        );
         let store = OtelStore::new(
             Arc::clone(&db),
             OtelConfig {
@@ -829,7 +831,9 @@ fn otlp_ingest_supports_both_sync_and_async_durability() {
             .close()
             .expect("close");
 
-        let reopened = Arc::new(Database::open(dir.path()).expect("reopen"));
+        let reopened = Arc::new(
+            Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("reopen"),
+        );
         let store2 = OtelStore::new(
             Arc::clone(&reopened),
             OtelConfig {

@@ -1,17 +1,15 @@
-//! Logical queries: the query AST, its builder, and its
-//! binding against a table with the ADR-0010 typing rules. The result types (ADR-0021) and
-//! `AccessPath` live in `rizzdb-core` and are re-exported here. Planning and execution are this
-//! crate's `plan` and `exec` modules; the reference evaluator is the model's
-//! (`rizzdb_model::query`), so the two evaluations stay independent.
+//! Logical queries: the query AST, its builder, and its binding against a table with the
+//! ADR-0010 typing rules. Planning and execution live in `rizzdb-query`; the reference evaluator
+//! lives in `rizzdb-model`, so the two evaluations stay independent without a circular dependency.
 
-use rizzdb_core::error::{Error, Result};
-use rizzdb_core::ids::ColumnId;
-use rizzdb_core::schema::{DataType, TableDef};
-use rizzdb_core::types::TypeKind;
-use rizzdb_core::value::Value;
+use crate::error::{Error, Result};
+use crate::ids::ColumnId;
+use crate::schema::{DataType, TableDef};
+use crate::types::TypeKind;
+use crate::value::Value;
 
-pub use rizzdb_core::error::AccessPath;
-pub use rizzdb_core::result::{ResultSet, RowView, Rows};
+pub use crate::error::AccessPath;
+pub use crate::result::{ResultSet, RowView, Rows};
 
 /// A comparison operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +172,7 @@ pub enum AggFunc {
 
 impl AggFunc {
     /// The function's name in an output column, without its argument's parenthesis.
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Count | Self::CountDistinct => "count",
             Self::Sum | Self::SumDistinct => "sum",
@@ -207,14 +205,14 @@ impl AggFunc {
     }
 
     /// An output column's default name: `count(distinct x)`, `sum(x)`, `count(*)`.
-    pub(crate) fn output_name(self, column: Option<&str>) -> String {
+    pub fn output_name(self, column: Option<&str>) -> String {
         let distinct = if self.plain().1 { "distinct " } else { "" };
         format!("{}({distinct}{})", self.name(), column.unwrap_or("*"))
     }
 
     /// The result type over an input of type `input` (ADR-0026 decision 5), `None` when the
     /// function does not take the type.
-    pub(crate) fn output_type(self, input: DataType) -> Option<DataType> {
+    pub fn output_type(self, input: DataType) -> Option<DataType> {
         match self.plain().0 {
             Self::Sum => input.sum_type(),
             Self::Avg => input.avg_type(),
@@ -594,7 +592,7 @@ impl PartialEq for InList {
 
 impl InList {
     /// The values a printed list shows before their count.
-    pub(crate) const SHOWN: usize = 8;
+    pub const SHOWN: usize = 8;
 
     /// The list over `column` of type `data_type`: `values` are literals the type admits
     /// (the caller's rule), in any order and with repeats; NULLs among them set
@@ -615,7 +613,7 @@ impl InList {
     }
 
     /// The values, for a longer list.
-    pub(crate) fn into_values(self) -> Vec<Value> {
+    pub fn into_values(self) -> Vec<Value> {
         self.values
     }
 
@@ -640,14 +638,14 @@ impl InList {
     }
 
     /// The set of the values' integers, when every value is stored as one.
-    pub(crate) fn ints(&self) -> Option<&IntSet> {
+    pub fn ints(&self) -> Option<&IntSet> {
         self.ints
             .get_or_init(|| {
                 let ints: Option<Vec<i64>> = self
                     .values
                     .iter()
                     .map(|v| match v.physical() {
-                        rizzdb_core::Physical::I64(x) => Some(x),
+                        crate::Physical::I64(x) => Some(x),
                         _ => None,
                     })
                     .collect();
@@ -657,7 +655,7 @@ impl InList {
     }
 
     /// The same list over another column.
-    pub(crate) fn on(&self, column: ColumnId) -> Self {
+    pub fn on(&self, column: ColumnId) -> Self {
         Self {
             column,
             ..self.clone()
@@ -666,7 +664,7 @@ impl InList {
 
     /// The answer for a value in the list (`found`) or not, for a non-NULL value.
     #[inline]
-    pub(crate) fn answer(&self, found: bool) -> Option<bool> {
+    pub fn answer(&self, found: bool) -> Option<bool> {
         if found {
             Some(true)
         } else if self.has_null {
@@ -689,15 +687,25 @@ impl InList {
 /// A set of integers built once and probed per row: a bitmap over the range when the range
 /// is at most [`IntSet::BITS_PER_VALUE`] bits per value, else an open-addressing table.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum IntSet {
+#[doc(hidden)]
+pub enum IntSet {
     /// Bit `x - lo` is set for each value `x`.
-    Bits { lo: i64, bits: Vec<u64> },
+    Bits {
+        /// Lowest value in the bitmap.
+        lo: i64,
+        /// Packed membership bits.
+        bits: Vec<u64>,
+    },
     /// Slots of `mask + 1` (a power of two, at least twice the values): `vacant` marks an
     /// empty slot and is itself in the set when `holds_vacant`.
     Table {
+        /// Open-addressing hash slots.
         slots: Vec<i64>,
+        /// Bitmask (`slots.len() - 1`).
         mask: usize,
+        /// Sentinel marking empty slots.
         vacant: i64,
+        /// Whether `vacant` itself is a member.
         holds_vacant: bool,
     },
 }
@@ -748,7 +756,7 @@ impl IntSet {
 
     /// Whether `x` is in the set.
     #[inline]
-    pub(crate) fn contains(&self, x: i64) -> bool {
+    pub fn contains(&self, x: i64) -> bool {
         match self {
             Self::Bits { lo, bits } => {
                 let at = x.wrapping_sub(*lo) as u64;
@@ -782,17 +790,17 @@ impl IntSet {
     }
 }
 
-pub(crate) use rizzdb_core::LikePattern;
+pub use crate::LikePattern;
 
 /// SQL `LIKE` of one text and one pattern ([`LikePattern`]).
-pub(crate) fn sql_like_match(text: &str, pattern: &str) -> bool {
+pub fn sql_like_match(text: &str, pattern: &str) -> bool {
     LikePattern::new(pattern).matches(text)
 }
 
 /// The matcher before [`LikePattern`] (non-recursive, O(N×M), a buffer of characters per
 /// call): the reference of its tests.
 #[cfg(test)]
-pub(crate) fn like_reference(text: &str, pattern: &str) -> bool {
+fn like_reference(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
@@ -821,7 +829,7 @@ pub(crate) fn like_reference(text: &str, pattern: &str) -> bool {
 }
 
 /// 3-valued SQL `[NOT] LIKE` evaluation over `Value`s.
-pub(crate) fn eval_like(val: &Value, pat: &Value, negated: bool) -> Value {
+pub fn eval_like(val: &Value, pat: &Value, negated: bool) -> Value {
     match (val, pat) {
         (Value::Text(s), Value::Text(p)) => {
             let matched = sql_like_match(s, p);
@@ -1064,8 +1072,8 @@ mod tests {
             }
         }
     }
-    use rizzdb_core::ids::TableId;
-    use rizzdb_core::schema::ColumnDef;
+    use crate::ids::TableId;
+    use crate::schema::ColumnDef;
 
     fn items() -> TableDef {
         let c = |name: &str, data_type, nullable| ColumnDef {
@@ -1141,8 +1149,8 @@ mod tests {
     /// `items`, then add `n`, rename `category` to `cat`, drop it, add `cat` again).
     #[test]
     fn names_bind_to_live_slots() {
-        use rizzdb_core::ids::Timestamp;
-        use rizzdb_core::schema::SchemaChange;
+        use crate::ids::Timestamp;
+        use crate::schema::SchemaChange;
         let c = |name: &str, data_type, nullable| ColumnDef {
             name: name.to_owned(),
             data_type,

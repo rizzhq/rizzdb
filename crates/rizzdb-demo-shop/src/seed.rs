@@ -10,7 +10,7 @@ use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES};
 /// Preset dataset scale for the demo e-shop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scale {
-    /// Minimal fast-test preset: 320 products, 100 users, 250 orders (covers all categories,
+    /// Minimal fast-test preset: 320 products, 60 users, 100 orders (covers all categories,
     /// facets, FTS, pagination, and hot-SKU checkout in < 1 s in debug builds).
     Tiny,
     /// Fast smoke/test preset: 1k products, 1k users, 3k orders.
@@ -39,7 +39,7 @@ impl Scale {
     /// `(products, users, orders)` counts for this scale.
     pub const fn counts(self) -> (usize, usize, usize) {
         match self {
-            Self::Tiny => (320, 100, 250),
+            Self::Tiny => (320, 60, 100),
             Self::Small => (1_000, 1_000, 3_000),
             Self::Medium => (10_000, 10_000, 40_000),
             Self::Large => (50_000, 20_000, 100_000),

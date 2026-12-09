@@ -36,6 +36,7 @@ Actions runners with `rust-cache` + `mold`):
 
 | Gate | Command | Warm target | Cold target (2 vCPU) | What it verifies |
 | --- | --- | --- | --- | --- |
+| **Changed-only (local)** | `scripts/check-closeout.py --changed` | **1–30 s** (crate-dependent) | — | Affected crates vs `origin/main` (`--base REF`) via `cargo metadata` reverse-deps (`fmt`, `records`, cached `xtask`, scoped `clippy` + `nextest (ci)`, plus `check-scripts.py` if `scripts/` changed; falls back to full `--pre-push` on root config edits) |
 | **Pre-push** | `scripts/check-closeout.py --pre-push` | **≤ 75 s** | **≤ 5.5 min** (`330 s`) | `fmt`, `records check`, cached `xtask`, `clippy --all-targets`, `nextest (ci)` |
 | **Fast closeout** | `scripts/check-closeout.py --fast` | **≤ 85 s** | **≤ 6.5 min** (`390 s`) | All CI `fast` Rust checks + `--no-default-features` + `doctests` + `nextest (ci)` |
 | **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` |
