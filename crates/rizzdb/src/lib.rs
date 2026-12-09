@@ -85,6 +85,9 @@ pub struct DatabaseConfig {
     /// [`server::Server`] may hold at once, together ([`QueryMemoryPool`]); a query that would
     /// take more fails with `MemoryBudgetExceeded`. `None`: no limit.
     pub query_memory_limit: Option<usize>,
+    /// Optional cooperative statement timeout for queries executed through [`Database`],
+    /// [`Connection`], [`PreparedStatement`], or [`server::Server`]. `None`: no timeout.
+    pub statement_timeout: Option<Duration>,
 }
 
 impl Default for DatabaseConfig {
@@ -96,6 +99,7 @@ impl Default for DatabaseConfig {
             row_cache_bytes: None,
             wal_segment_size: None,
             query_memory_limit: None,
+            statement_timeout: None,
         }
     }
 }
@@ -111,6 +115,7 @@ impl DatabaseConfig {
             row_cache_bytes: None,
             wal_segment_size: Some(1024 * 1024),
             query_memory_limit: None,
+            statement_timeout: None,
         }
     }
 
@@ -150,6 +155,8 @@ pub struct Database {
     engine: Arc<Engine>,
     /// The read queries' memory pool (`DatabaseConfig::query_memory_limit`).
     query_pool: Option<Arc<QueryMemoryPool>>,
+    /// Cooperative per-statement deadline (`DatabaseConfig::statement_timeout`).
+    statement_timeout: Option<Duration>,
 }
 
 impl Database {
@@ -237,15 +244,26 @@ impl Database {
         Self {
             engine: Arc::new(engine),
             query_pool: config.query_memory_limit.map(QueryMemoryPool::new),
+            statement_timeout: config.statement_timeout,
         }
     }
 
-    /// Runs `f` under the query memory pool, if any.
+    /// Runs `f` under the query memory pool and cooperative statement deadline, if configured.
+    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
     fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        match &self.query_pool {
+        let deadline = self
+            .statement_timeout
+            .map(|d| std::time::Instant::now() + d);
+        let run = || match &self.query_pool {
             Some(pool) => pool.run(f),
             None => f(),
-        }
+        };
+        rizzdb_query::with_query_control(deadline, None, run)
+    }
+
+    /// The configured statement timeout, if any.
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.statement_timeout
     }
 
     /// The read queries' memory pool, if the database has a limit.
@@ -329,6 +347,7 @@ impl Database {
         Ok(PreparedStatement {
             engine: Arc::clone(&self.engine),
             query_pool: self.query_pool.clone(),
+            statement_timeout: self.statement_timeout,
             inner: rizzdb_query::prepare_sql(sql)?,
         })
     }
@@ -338,6 +357,7 @@ impl Database {
         Connection {
             engine: Arc::clone(&self.engine),
             query_pool: self.query_pool.clone(),
+            statement_timeout: self.statement_timeout,
             session: self.engine.session(),
             txn: None,
         }
@@ -680,15 +700,21 @@ impl Database {
 pub struct PreparedStatement {
     engine: Arc<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
+    statement_timeout: Option<Duration>,
     inner: rizzdb_query::PreparedSql,
 }
 
 impl PreparedStatement {
+    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
     fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        match &self.query_pool {
+        let deadline = self
+            .statement_timeout
+            .map(|d| std::time::Instant::now() + d);
+        let run = || match &self.query_pool {
             Some(pool) => pool.run(f),
             None => f(),
-        }
+        };
+        rizzdb_query::with_query_control(deadline, None, run)
     }
 
     /// Number of positional parameters (`$1..=$N`) referenced by this statement.
@@ -716,11 +742,26 @@ impl PreparedStatement {
 pub struct Connection {
     engine: Arc<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
+    statement_timeout: Option<Duration>,
     session: Session,
     txn: Option<OwnedTxn>,
 }
 
 impl Connection {
+    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
+    fn run_metered<T>(
+        pool: &Option<Arc<QueryMemoryPool>>,
+        timeout: Option<Duration>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        let run = || match pool {
+            Some(p) => p.run(f),
+            None => f(),
+        };
+        rizzdb_query::with_query_control(deadline, None, run)
+    }
+
     /// Whether an explicit transaction is currently open on this connection.
     pub fn in_transaction(&self) -> bool {
         self.txn.is_some()
@@ -775,12 +816,9 @@ impl Connection {
     /// connection's [`Session::read_at`].
     pub fn read_at(&self, ts: Timestamp, sql: &str) -> Result<QueryRows> {
         let ro = self.session.read_at(ts)?;
-        let pool = self.query_pool.clone();
-        let run = || rizzdb_query::execute_sql_query(&ro, sql);
-        let rs = match &pool {
-            Some(p) => p.run(run)?,
-            None => run()?,
-        };
+        let rs = Self::run_metered(&self.query_pool, self.statement_timeout, || {
+            rizzdb_query::execute_sql_query(&ro, sql)
+        })?;
         Ok(QueryRows::from_result_set(rs))
     }
 
@@ -804,6 +842,7 @@ impl Connection {
         Ok(PreparedStatement {
             engine: Arc::clone(&self.engine),
             query_pool: self.query_pool.clone(),
+            statement_timeout: self.statement_timeout,
             inner: rizzdb_query::prepare_sql(sql)?,
         })
     }
@@ -814,17 +853,14 @@ impl Connection {
     /// statement auto-commits. DDL statements are rejected while inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         let pool = self.query_pool.clone();
-        let mut run = || {
+        let timeout = self.statement_timeout;
+        Self::run_metered(&pool, timeout, || {
             if let Some(tx) = self.txn.as_mut() {
                 rizzdb_query::execute_sql_in_txn(tx, sql)
             } else {
                 rizzdb_query::execute_sql(&self.engine, sql)
             }
-        };
-        match &pool {
-            Some(p) => p.run(run),
-            None => run(),
-        }
+        })
     }
 
     /// Executes a [`PreparedStatement`] with `params` on this connection (inside the active
@@ -835,17 +871,14 @@ impl Connection {
         params: &[Value],
     ) -> Result<SqlResult> {
         let pool = self.query_pool.clone();
-        let mut run = || {
+        let timeout = self.statement_timeout;
+        Self::run_metered(&pool, timeout, || {
             if let Some(tx) = self.txn.as_mut() {
                 stmt.inner.execute_in_txn(tx, params)
             } else {
                 stmt.inner.execute(&self.engine, params)
             }
-        };
-        match &pool {
-            Some(p) => p.run(run),
-            None => run(),
-        }
+        })
     }
 
     /// Executes a SQL `SELECT` on this connection and returns [`QueryRows`].

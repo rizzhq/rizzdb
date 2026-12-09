@@ -106,6 +106,11 @@ pub struct Txn<'e> {
     pub(crate) snapshot: Snapshot,
     txn_id: TxnId,
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
+    /// Conservative lower bound on the encoded WAL commit-record payload size of `writes`
+    /// (initialized to the 31-byte commit record header; checked against `MAX_RECORD` before
+    /// buffering a write so oversized transactions fail immediately instead of exhausting RAM
+    /// or waiting until `CommitSection`).
+    pub(crate) writes_bytes: usize,
     /// Primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
     /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
@@ -231,6 +236,7 @@ impl<'e> Txn<'e> {
             },
             txn_id,
             writes: BTreeMap::new(),
+            writes_bytes: 31,
             own_keys: HashMap::new(),
             durability: Durability::default(),
             catalog,

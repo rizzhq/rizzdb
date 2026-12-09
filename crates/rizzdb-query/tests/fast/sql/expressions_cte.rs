@@ -1716,3 +1716,180 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
         "expected InvalidValue on 18-digit decimal rescale overflow, got {overflow:?}"
     );
 }
+
+#[test]
+fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct() {
+    let engine = Engine::create(Arc::new(SimVfs::new(6601)), EngineConfig::default()).unwrap();
+
+    // 1. Parameter index cap ($N > 32,767 rejected cleanly without OOM).
+    assert!(matches!(
+        rizzdb_query::prepare_sql("SELECT $2000000000"),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+    assert!(matches!(
+        rizzdb_query::prepare_sql("SELECT $32768"),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+    assert!(rizzdb_query::prepare_sql("SELECT $32767").is_ok());
+
+    // 2. Type-mismatched NULLIF, simple CASE, and fallback MIN/MAX return InvalidQuery (no panic).
+    assert!(matches!(
+        execute_sql(&engine, "SELECT NULLIF(1, 'a')"),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, "SELECT CASE 1 WHEN 'a' THEN 10 ELSE 20 END"),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE mixed_t (id INT PRIMARY KEY, v INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO mixed_t VALUES (1, 10), (2, 20)").unwrap();
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT MIN(CASE WHEN id = 1 THEN 1 ELSE 'a' END) FROM mixed_t"
+        ),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+
+    // 3. Large IN (SELECT ...) compiles to hashed set (no stack overflow at 20,000 rows),
+    //    and empty IN subquery still validates the LHS column / expression!
+    execute_sql(
+        &engine,
+        "CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL)",
+    )
+    .unwrap();
+    let tid = engine.begin_read_only().table("big").unwrap();
+    let mut tx = engine.begin();
+    let rows: Vec<rizzdb_core::Row> = (0..5_000i64)
+        .map(|i| rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(i)]))
+        .collect();
+    tx.insert_batch(tid, rows).unwrap();
+    tx.commit().unwrap();
+
+    // Column LHS IN (5,000 rows)
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM big WHERE v IN (SELECT id FROM big WHERE id < 5000)"
+        ),
+        vec![vec![Value::Int64(5_000)]]
+    );
+    // Computed expression LHS IN (5,000 rows) via expr_eval InSet
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM big WHERE v + 1 IN (SELECT id FROM big WHERE id < 3000)"
+        ),
+        vec![vec![Value::Int64(2_999)]]
+    );
+    // Empty subquery MUST still bind and reject unknown LHS columns!
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT id FROM big WHERE nonexistent_col IN (SELECT id FROM big WHERE id < 0)"
+        ),
+        Err(rizzdb_core::Error::UnknownColumnName { .. })
+    ));
+    // Type mismatch on IN subquery returns InvalidQuery cleanly.
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT id FROM big WHERE 'text' IN (SELECT id FROM big WHERE id < 5)"
+        ),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+
+    // 4. Fallback SELECT DISTINCT over 5,000 computed rows runs in O(N) time (no O(N^2) stall).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT id + 0 AS k FROM big) x"
+        ),
+        vec![vec![Value::Int64(5_000)]]
+    );
+}
+
+#[test]
+fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation() {
+    let engine = Engine::create(Arc::new(SimVfs::new(6602)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nums (id INT PRIMARY KEY, txt TEXT NOT NULL)",
+    )
+    .unwrap();
+    let tid = engine.begin_read_only().table("nums").unwrap();
+    let mut tx = engine.begin();
+    let payload = "quantum ".repeat(32);
+    let rows: Vec<rizzdb_core::Row> = (0..1_000i64)
+        .map(|i| rizzdb_core::Row::new(vec![Value::Int64(i), Value::text(&payload)]))
+        .collect();
+    tx.insert_batch(tid, rows).unwrap();
+    tx.commit().unwrap();
+    execute_sql(&engine, "CREATE FULLTEXT INDEX idx_nums_fts ON nums (txt)").unwrap();
+
+    // 1. Cross-join output is charged incrementally to QueryMemoryPool (not bypassed!).
+    let small_pool = rizzdb_query::QueryMemoryPool::new(512 * 1024);
+    let err = small_pool
+        .run(|| {
+            let ro = engine.begin_read_only();
+            rizzdb_query::execute_sql_query(
+                &ro,
+                "SELECT a.id, b.id FROM nums a CROSS JOIN nums b WHERE a.id < 500 AND b.id < 500",
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded on cross-join, got {err:?}"
+    );
+    assert_eq!(small_pool.used(), 0, "pool charges refunded on error");
+
+    // 2. FTS pushdown (OR/NOT full scan path) is metered by QueryMemoryPool.
+    let tiny_pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
+    let err = tiny_pool
+        .run(|| {
+            let ro = engine.begin_read_only();
+            rizzdb_query::execute_sql_query(
+                &ro,
+                "SELECT id, txt FROM nums WHERE fts_match('quantum') OR id >= 0",
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded on FTS pushdown, got {err:?}"
+    );
+    assert_eq!(tiny_pool.used(), 0);
+
+    // 3. PkRangeFastPath is metered by QueryMemoryPool.
+    let prep =
+        rizzdb_query::prepare_sql("SELECT id, txt FROM nums WHERE id >= $1 AND id <= $2").unwrap();
+    let err = tiny_pool
+        .run(|| {
+            let ro = engine.begin_read_only();
+            prep.query(&ro, &[Value::Int64(0), Value::Int64(999)])
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded on PkRangeFastPath, got {err:?}"
+    );
+    assert_eq!(tiny_pool.used(), 0);
+
+    // 4. Cooperative cancellation token aborts a heavy cross-join immediately with QueryCancelled.
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let err = rizzdb_query::with_query_control(None, Some(cancelled), || {
+        let ro = engine.begin_read_only();
+        rizzdb_query::execute_sql_query(&ro, "SELECT COUNT(*) FROM nums a CROSS JOIN nums b")
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+}

@@ -204,11 +204,11 @@ fn transaction_too_large_does_not_poison() {
     let vfs = SimVfs::new(1);
     let (e, t) = engine(&vfs);
     let mut tx = e.begin();
-    tx.insert(t, row(1, &"x".repeat(17 * 1024 * 1024))).unwrap();
     assert!(matches!(
-        tx.commit(),
+        tx.insert(t, row(1, &"x".repeat(17 * 1024 * 1024))),
         Err(Error::TransactionTooLarge { .. })
     ));
+    assert_eq!(tx.commit(), Ok(None));
     assert!(!e.poisoned());
     assert_eq!(e.visible_ts(), Timestamp::new(1));
     let mut tx = e.begin();

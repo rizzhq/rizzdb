@@ -62,6 +62,7 @@ fn expr_has_fts(expr: &SqlExpr) -> bool {
                     .any(|(w, t)| expr_has_fts(w) || expr_has_fts(t))
                 || else_expr.as_deref().is_some_and(expr_has_fts)
         }
+        SqlExpr::InSet { expr, .. } => expr_has_fts(expr),
         SqlExpr::Column(_)
         | SqlExpr::Literal(_)
         | SqlExpr::Param(_)
@@ -369,6 +370,9 @@ fn collect_expr_fts_specs(
                 collect_expr_fts_specs(el, def, indexes, default_spec, match_specs, bm25_specs)?;
             }
         }
+        SqlExpr::InSet { expr, .. } => {
+            collect_expr_fts_specs(expr, def, indexes, default_spec, match_specs, bm25_specs)?;
+        }
         SqlExpr::Column(_)
         | SqlExpr::Literal(_)
         | SqlExpr::Param(_)
@@ -399,9 +403,11 @@ fn collect_non_fts_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
             collect_non_fts_cols(a, out);
             collect_non_fts_cols(b, out);
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            collect_non_fts_cols(a, out)
-        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => collect_non_fts_cols(a, out),
         SqlExpr::Like { expr, pattern, .. } => {
             collect_non_fts_cols(expr, out);
             collect_non_fts_cols(pattern, out);
@@ -970,8 +976,10 @@ pub(super) fn try_exec_fts_select(
         Some(acc)
     };
 
+    let mut fts_guard = crate::budget::BudgetGuard::new();
     let mut bm25_maps: HashMap<FtsSpec, HashMap<RowId, f32>> = HashMap::new();
     for spec in &plan.all_bm25_specs {
+        crate::budget::check_cancel()?;
         let within = where_matched.as_ref();
         let limit = match within {
             Some(bm) => bm.len() as usize,
@@ -981,48 +989,68 @@ pub(super) fn try_exec_fts_select(
             bm25_maps.insert(spec.clone(), HashMap::new());
         } else {
             let scored = reader.fts_rank_scored(&spec.index_name, &spec.query, within, limit)?;
+            if crate::budget::metered() {
+                fts_guard.reserve(scored.len() * 32)?;
+            }
             bm25_maps.insert(spec.clone(), scored.into_iter().collect());
         }
     }
 
     // Stream either matched RowIds in 4096-row chunks (when WHERE has an FTS conjunct) or
     // table_columns (when FTS appears only in SELECT / OR / NOT).
+    let mut batch_guard = crate::budget::BudgetGuard::new();
     let batches: Vec<rizzdb_core::Batch> = if let Some(ref matched) = where_matched {
         let mut out = Vec::new();
         let mut chunk_ids: Vec<RowId> = Vec::with_capacity(4096);
         for doc_id in matched.iter() {
             chunk_ids.push(RowId::new(u64::from(doc_id)));
             if chunk_ids.len() >= 4096 {
-                out.push(reader.fetch_rows_columns(
-                    plan.table_id,
-                    &chunk_ids,
-                    &plan.needed_cols,
-                )?);
+                crate::budget::check_cancel()?;
+                let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
+                if crate::budget::metered() {
+                    batch_guard
+                        .reserve(crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8)?;
+                }
+                out.push(b);
                 chunk_ids.clear();
             }
         }
         if !chunk_ids.is_empty() {
-            out.push(reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?);
+            crate::budget::check_cancel()?;
+            let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
+            if crate::budget::metered() {
+                batch_guard
+                    .reserve(crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8)?;
+            }
+            out.push(b);
         }
         out
     } else {
         let mut out = Vec::new();
         for b in reader.table_columns(plan.table_id, &plan.needed_cols, &[])? {
-            out.push(b?);
+            crate::budget::check_cancel()?;
+            let b = b?;
+            if crate::budget::metered() {
+                batch_guard
+                    .reserve(crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8)?;
+            }
+            out.push(b);
         }
         out
     };
 
     if plan.is_agg {
-        return exec_fts_agg_from_batches(
+        let res = exec_fts_agg_from_batches(
             reader,
             select,
             &plan,
             &match_sets,
             &bm25_maps,
             batches.into_iter(),
-        )
-        .map(Some);
+        )?;
+        drop(batch_guard);
+        drop(fts_guard);
+        return Ok(Some(res));
     }
 
     let eval_order_keys = !select.order_by.is_empty();
@@ -1037,10 +1065,16 @@ pub(super) fn try_exec_fts_select(
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
+    let metered = crate::budget::metered();
+    let mut pending_bytes = 0usize;
 
     if early_stop_at != Some(0) {
         'batches: for batch in &batches {
+            crate::budget::check_cancel()?;
             for ri in 0..batch.len() {
+                if ri & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 let row_id = batch.row_ids[ri];
                 let resolve_col = |c: &ColRef| -> Result<Value> {
                     let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
@@ -1097,14 +1131,30 @@ pub(super) fn try_exec_fts_select(
                 }
                 if eval_order_keys {
                     let cur_meta = out_meta.as_deref().unwrap_or(&[]);
-                    sort_keys.push(eval_row_order_keys(
+                    let keys = eval_row_order_keys(
                         &select.order_by,
                         &out_row,
                         cur_meta,
                         &resolve_col,
                         &no_agg,
                         &resolve_fts,
-                    )?);
+                    )?;
+                    if metered {
+                        pending_bytes += std::mem::size_of::<Vec<Value>>()
+                            + keys.iter().map(crate::budget::value_bytes).sum::<usize>();
+                    }
+                    sort_keys.push(keys);
+                }
+                if metered {
+                    pending_bytes += std::mem::size_of::<Vec<Value>>()
+                        + out_row
+                            .iter()
+                            .map(crate::budget::value_bytes)
+                            .sum::<usize>();
+                    if pending_bytes >= 64 * 1024 {
+                        crate::budget::charge_checked(pending_bytes)?;
+                        pending_bytes = 0;
+                    }
                 }
                 out_rows.push(out_row);
                 if early_stop_at.is_some_and(|stop| out_rows.len() >= stop) {
@@ -1113,6 +1163,13 @@ pub(super) fn try_exec_fts_select(
             }
         }
     }
+    if metered && pending_bytes > 0 {
+        crate::budget::charge_checked(pending_bytes)?;
+    }
+    drop(batches);
+    drop(batch_guard);
+    drop(bm25_maps);
+    drop(fts_guard);
 
     let mut meta = match out_meta {
         Some(mut m) => {
@@ -1188,9 +1245,16 @@ fn exec_fts_agg_from_batches(
     let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
     let mut key_buf: Vec<Value> = Vec::with_capacity(effective_group_by.len());
+    let metered = crate::budget::metered();
+    let mut agg_guard = crate::budget::BudgetGuard::new();
+    let mut pending_bytes = 0usize;
 
     for batch in batches {
+        crate::budget::check_cancel()?;
         for ri in 0..batch.len() {
+            if ri & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
             let row_id = batch.row_ids[ri];
             let resolve_col = |c: &ColRef| -> Result<Value> {
                 let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
@@ -1217,6 +1281,14 @@ fn exec_fts_agg_from_batches(
                     let id = groups.len();
                     let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
                     let owned = key_buf.clone();
+                    if metered {
+                        let kb: usize = owned.iter().map(crate::budget::value_bytes).sum();
+                        pending_bytes += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
+                        if pending_bytes >= 64 * 1024 {
+                            agg_guard.reserve(pending_bytes)?;
+                            pending_bytes = 0;
+                        }
+                    }
                     group_map.insert(owned.clone(), id);
                     groups.push((owned, states));
                     id
@@ -1233,6 +1305,9 @@ fn exec_fts_agg_from_batches(
                 }
             }
         }
+    }
+    if metered && pending_bytes > 0 {
+        agg_guard.reserve(pending_bytes)?;
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {

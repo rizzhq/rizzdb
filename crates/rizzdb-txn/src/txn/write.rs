@@ -23,7 +23,64 @@ struct BatchUpdatePlan<'a> {
     skip_index: bool,
 }
 
+/// Conservative lower bound on the WAL commit-record bytes contributed by a single buffered
+/// [`WriteOp`] (uses [`rizzdb_core::Value::physical`] per ADR-0026).
+fn estimate_write_op_bytes(op: &WriteOp) -> usize {
+    use rizzdb_core::Physical;
+    let value_bytes = |v: &Value| -> usize {
+        match v.physical() {
+            Physical::Null => 1,
+            Physical::Bool(_) => 2,
+            Physical::I64(_) | Physical::F64(_) => 9,
+            Physical::Text(s) => 5 + s.len(),
+            Physical::Json(j) => 5 + j.as_str().len(),
+            Physical::Bytes(b) => 5 + b.len(),
+        }
+    };
+    // 4 (table_id) + 8 (row_id) + 1 (op tag) = 13 bytes per mutation header.
+    const MUTATION_HEADER: usize = 13;
+    match op {
+        WriteOp::Delete(..) => MUTATION_HEADER,
+        WriteOp::Insert(row) | WriteOp::Update(row, _) => {
+            MUTATION_HEADER + 4 + row.values().iter().map(value_bytes).sum::<usize>()
+        }
+        WriteOp::Patch(row, changed, ..) => {
+            MUTATION_HEADER
+                + 12
+                + changed
+                    .iter()
+                    .map(|c| 2 + row.get(*c).map_or(1, value_bytes))
+                    .sum::<usize>()
+        }
+    }
+}
+
 impl<'e> Txn<'e> {
+    /// Checks that inserting/replacing `(t, id) -> op` stays within the 16 MiB WAL record limit
+    /// (`ADR-0002`), then stores `op` in `self.writes` and updates `self.writes_bytes`.
+    fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<Option<WriteOp>> {
+        let new_op = estimate_write_op_bytes(&op);
+        let old_op = self.writes.get(&(t, id)).map_or(0, estimate_write_op_bytes);
+        let next_bytes = self
+            .writes_bytes
+            .saturating_sub(old_op)
+            .saturating_add(new_op);
+        if next_bytes > rizzdb_log::wal::MAX_RECORD {
+            return Err(Error::TransactionTooLarge { size: next_bytes });
+        }
+        self.writes_bytes = next_bytes;
+        Ok(self.writes.insert((t, id), op))
+    }
+
+    /// Removes `(t, id)` from `self.writes` and refunds its estimated bytes from `self.writes_bytes`.
+    fn remove_write(&mut self, t: TableId, id: RowId) -> Option<WriteOp> {
+        let removed = self.writes.remove(&(t, id))?;
+        self.writes_bytes = self
+            .writes_bytes
+            .saturating_sub(estimate_write_op_bytes(&removed));
+        Some(removed)
+    }
+
     /// Inserts a row, allocating a new `RowId` once every check passed.
     pub fn insert(&mut self, t: TableId, row: Row) -> Result<RowId> {
         self.writable()?;
@@ -31,8 +88,16 @@ impl<'e> Txn<'e> {
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let (indexed, key) = checked?;
+        let op = WriteOp::Insert(row);
+        let next_bytes = self
+            .writes_bytes
+            .saturating_add(estimate_write_op_bytes(&op));
+        if next_bytes > rizzdb_log::wal::MAX_RECORD {
+            return Err(Error::TransactionTooLarge { size: next_bytes });
+        }
         let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
-        self.writes.insert((t, id), WriteOp::Insert(row));
+        self.writes_bytes = next_bytes;
+        self.writes.insert((t, id), op);
         self.add_own_key(t, key, id);
         self.indexes.record(t, id, indexed);
         Ok(id)
@@ -87,12 +152,27 @@ impl<'e> Txn<'e> {
                 let indexed =
                     self.index_check_with(t, None, None, false, Some(&row), &authority, &ixs)?;
                 self.pin.check_live()?;
+                let op = WriteOp::Insert(row);
+                let next_bytes = self
+                    .writes_bytes
+                    .saturating_add(estimate_write_op_bytes(&op));
+                if next_bytes > rizzdb_log::wal::MAX_RECORD {
+                    return Err(Error::TransactionTooLarge { size: next_bytes });
+                }
                 let id = RowId::new(authority.sink.allocate_sequence());
-                self.writes.insert((t, id), WriteOp::Insert(row));
+                self.writes_bytes = next_bytes;
+                self.writes.insert((t, id), op);
                 self.add_own_key(t, key, id);
                 self.indexes.record(t, id, indexed);
             } else {
                 use std::collections::hash_map::Entry;
+                let op = WriteOp::Insert(row);
+                let next_bytes = self
+                    .writes_bytes
+                    .saturating_add(estimate_write_op_bytes(&op));
+                if next_bytes > rizzdb_log::wal::MAX_RECORD {
+                    return Err(Error::TransactionTooLarge { size: next_bytes });
+                }
                 let own_table = self.own_keys.entry(t).or_default();
                 let entry = own_table.entry(key);
                 if matches!(entry, Entry::Occupied(_)) {
@@ -102,7 +182,8 @@ impl<'e> Txn<'e> {
                 self.pin.check_live()?;
                 let id = RowId::new(authority.sink.allocate_sequence());
                 entry.or_insert((1, id));
-                self.writes.insert((t, id), WriteOp::Insert(row));
+                self.writes_bytes = next_bytes;
+                self.writes.insert((t, id), op);
             }
             count += 1;
         }
@@ -200,7 +281,7 @@ impl<'e> Txn<'e> {
             Some(len) => WriteOp::Update(row, len),
         };
         // A visible row's write is no `Delete`: a row without one enters the key count.
-        if self.writes.insert((t, id), op).is_none() {
+        if self.insert_write(t, id, op)?.is_none() {
             self.add_own_key(t, key, id);
         }
         self.indexes.record(t, id, indexed);
@@ -246,7 +327,7 @@ impl<'e> Txn<'e> {
             (None, Some(len), Some(base)) => WriteOp::Patch(after, changed, len, base),
             (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
         };
-        self.writes.insert((t, id), op);
+        self.insert_write(t, id, op)?;
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
@@ -465,7 +546,7 @@ impl<'e> Txn<'e> {
             }
             (op, _, _) => unreachable!("engine bug: batch column update over {op:?}"),
         };
-        self.writes.insert((plan.t, id), op);
+        self.insert_write(plan.t, id, op)?;
         if let Some(key) = key {
             self.add_own_key(plan.t, key, id);
         }
@@ -485,11 +566,11 @@ impl<'e> Txn<'e> {
         prev_len: Option<u32>,
         def: &rizzdb_core::TableDef,
         ixs: &[OrderedIx],
-    ) {
+    ) -> Result<()> {
         let key = def.key_of(current);
         match prev_len {
             None => {
-                if self.writes.remove(&(t, id)).is_some() {
+                if self.remove_write(t, id).is_some() {
                     self.remove_own_key(t, &key, id);
                 }
                 self.indexes.forget(t, id);
@@ -504,8 +585,7 @@ impl<'e> Txn<'e> {
                     IndexWrite::default()
                 };
                 if self
-                    .writes
-                    .insert((t, id), WriteOp::Delete(key.clone(), len))
+                    .insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     .is_some()
                 {
                     self.remove_own_key(t, &key, id);
@@ -513,6 +593,7 @@ impl<'e> Txn<'e> {
                 self.indexes.record(t, id, indexed);
             }
         }
+        Ok(())
     }
 
     /// Updates each visible row in `ids` by replacing `changed` columns with the values written
@@ -663,7 +744,7 @@ impl<'e> Txn<'e> {
                         (conform.row(raw), Some(len))
                     }
                 };
-                self.apply_row_delete(t, id, &current, prev_len, &def, &ixs);
+                self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
                 affected += 1;
             }
         }
@@ -823,7 +904,7 @@ impl<'e> Txn<'e> {
                     unsupported(&*authority.sink, t, "delete")?;
                     write_checked = true;
                 }
-                self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs);
+                self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs)?;
                 affected += 1;
             }
             if !chunk.more {
@@ -848,7 +929,7 @@ impl<'e> Txn<'e> {
                 unsupported(&*authority.sink, t, "delete")?;
                 write_checked = true;
             }
-            self.apply_row_delete(t, id, &current, prev_len, &def, &ixs);
+            self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
             affected += 1;
         }
         Ok(affected)
@@ -894,7 +975,7 @@ impl<'e> Txn<'e> {
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
             (key, None, _) => {
-                if self.writes.remove(&(t, id)).is_some() {
+                if self.remove_write(t, id).is_some() {
                     self.remove_own_key(t, &key, id);
                 }
                 self.indexes.forget(t, id);
@@ -902,8 +983,7 @@ impl<'e> Txn<'e> {
             (key, Some(len), indexed) => {
                 // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
                 if self
-                    .writes
-                    .insert((t, id), WriteOp::Delete(key.clone(), len))
+                    .insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     .is_some()
                 {
                     self.remove_own_key(t, &key, id);

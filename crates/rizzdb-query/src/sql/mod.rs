@@ -530,10 +530,11 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             Ok(SqlResult::Ddl)
         }
         Statement::Truncate { table } => {
-            let mut tx = engine.begin();
-            let res = exec_delete(&mut tx, table, None)?;
-            tx.commit()?;
-            Ok(res)
+            let table_id = engine.begin_read_only().table(table)?;
+            let (_, removed, _) = engine.truncate_table(table_id)?;
+            Ok(SqlResult::Affected(
+                usize::try_from(removed).unwrap_or(usize::MAX),
+            ))
         }
     }
 }
@@ -1699,7 +1700,27 @@ fn try_exec_pk_range(
     if range.is_empty() {
         return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
+    crate::budget::check_cancel()?;
     let rows = reader.scan_range(table_id, &range)?;
+    let mut scan_guard = crate::budget::BudgetGuard::new();
+    if crate::budget::metered() && !rows.is_empty() {
+        let mut scan_bytes = rows.len() * (std::mem::size_of::<rizzdb_core::RowId>() + 32);
+        for (i, (_, row)) in rows.iter().enumerate() {
+            if i & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
+            for v in row.values() {
+                scan_bytes += crate::budget::value_bytes(v);
+            }
+            if scan_bytes >= 64 * 1024 {
+                scan_guard.reserve(scan_bytes)?;
+                scan_bytes = 0;
+            }
+        }
+        if scan_bytes > 0 {
+            scan_guard.reserve(scan_bytes)?;
+        }
+    }
     if fp.offset >= rows.len() {
         return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
@@ -1718,15 +1739,20 @@ fn try_exec_pk_range(
         .iter()
         .map(|(_, _, dt)| rizzdb_core::Column::with_capacity(*dt, slice.len()))
         .collect();
-    for (_, row) in slice {
+    for (i, (_, row)) in slice.iter().enumerate() {
+        if i & 0x3ff == 0 {
+            crate::budget::check_cancel()?;
+        }
         for (col, (id, _, _)) in cols.iter_mut().zip(&out_cols) {
             col.push(row.slot(&def, *id));
         }
     }
-    Ok(Some(ResultSet::new(
-        meta,
-        vec![rizzdb_core::ResultBatch::new(cols)],
-    )))
+    let batch = rizzdb_core::ResultBatch::new(cols);
+    drop(rows);
+    drop(scan_guard);
+    crate::budget::charge_result(&batch);
+    crate::budget::check()?;
+    Ok(Some(ResultSet::new(meta, vec![batch])))
 }
 
 fn resolve_fast_path_columns(
@@ -1800,6 +1826,7 @@ fn max_param_in_expr(expr: &SqlExpr) -> usize {
         SqlExpr::InSubquery { expr, subquery, .. } => {
             max_param_in_expr(expr).max(max_param_in_select(subquery))
         }
+        SqlExpr::InSet { expr, .. } => max_param_in_expr(expr),
         SqlExpr::Exists { subquery, .. } | SqlExpr::ScalarSubquery(subquery) => {
             max_param_in_select(subquery)
         }
@@ -1959,6 +1986,15 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
         } => SqlExpr::InSubquery {
             expr: Box::new(subst_expr(expr, params)?),
             subquery: Box::new(subst_select(subquery, params)?),
+            negated: *negated,
+        },
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::InSet {
+            expr: Box::new(subst_expr(expr, params)?),
+            values: std::sync::Arc::clone(values),
             negated: *negated,
         },
         SqlExpr::Exists { subquery, negated } => SqlExpr::Exists {
@@ -2218,6 +2254,15 @@ pub(super) fn rewrite_json_dot_paths(
             SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
                 expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
                 data_type: *data_type,
+            },
+            SqlExpr::InSet {
+                expr,
+                values,
+                negated,
+            } => SqlExpr::InSet {
+                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
+                values: std::sync::Arc::clone(values),
+                negated: *negated,
             },
             SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
                 expr.clone()

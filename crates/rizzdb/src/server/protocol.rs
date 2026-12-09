@@ -88,6 +88,14 @@ struct SessionState {
     skip_until_sync: bool,
     /// Inside a `BEGIN` block where a statement failed: reject everything until `ROLLBACK`/`COMMIT`.
     txn_aborted: bool,
+    /// Per-connection cancellation flag set by PostgreSQL `CancelRequest`.
+    cancel_flag: Arc<AtomicBool>,
+    /// Server shutdown flag.
+    shutdown: Arc<AtomicBool>,
+    /// Cooperative per-statement timeout.
+    statement_timeout: Option<Duration>,
+    /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
+    disconnect_tcp: Option<TcpStream>,
 }
 
 impl SessionState {
@@ -151,7 +159,18 @@ pub(super) fn handle_client(
                     stream.flush()?;
                 }
             }
-            Ok(StartupPacket::CancelRequest) | Ok(StartupPacket::Closed) => return Ok(()),
+            Ok(StartupPacket::CancelRequest {
+                pid: target_pid,
+                secret_key: target_key,
+            }) => {
+                if let Ok(map) = runtime.active_cancels.lock()
+                    && let Some(flag) = map.get(&(target_pid, target_key))
+                {
+                    flag.store(true, Ordering::Release);
+                }
+                return Ok(());
+            }
+            Ok(StartupPacket::Closed) => return Ok(()),
             Ok(StartupPacket::Startup { params }) => break params,
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 runtime
@@ -193,6 +212,27 @@ pub(super) fn handle_client(
     }
 
     // 3. Startup completion.
+    let secret_key = 0x52_49_5A_5A_u32 ^ pid.wrapping_mul(0x9E37_79B9);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = runtime.active_cancels.lock() {
+        map.insert((pid, secret_key), Arc::clone(&cancel_flag));
+    }
+    struct CancelRegGuard {
+        runtime: Arc<ServerRuntime>,
+        key: (u32, u32),
+    }
+    impl Drop for CancelRegGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = self.runtime.active_cancels.lock() {
+                map.remove(&self.key);
+            }
+        }
+    }
+    let _cancel_guard = CancelRegGuard {
+        runtime: Arc::clone(&runtime),
+        key: (pid, secret_key),
+    };
+
     write_auth_ok(&mut stream)?;
     write_param_status(&mut stream, "server_version", "15.0 (RizzDB)")?;
     write_param_status(&mut stream, "server_encoding", "UTF8")?;
@@ -201,15 +241,17 @@ pub(super) fn handle_client(
     write_param_status(&mut stream, "DateStyle", "ISO, MDY")?;
     write_param_status(&mut stream, "integer_datetimes", "on")?;
     write_param_status(&mut stream, "TimeZone", "UTC")?;
-    write_backend_key(&mut stream, pid, 0x52_49_5A_5A)?;
+    write_backend_key(&mut stream, pid, secret_key)?;
     write_ready(&mut stream, b'I')?;
     stream.flush()?;
 
+    let disconnect_tcp = stream.try_clone_tcp();
     let mut state = SessionState {
         conn: Connection {
             session: runtime.engine.session(),
             engine: Arc::clone(&runtime.engine),
             query_pool: runtime.query_pool.clone(),
+            statement_timeout: runtime.statement_timeout,
             txn: None,
         },
         statements: HashMap::new(),
@@ -217,6 +259,10 @@ pub(super) fn handle_client(
         row_scratch: Vec::with_capacity(256),
         skip_until_sync: false,
         txn_aborted: false,
+        cancel_flag,
+        shutdown: Arc::clone(&runtime.shutdown),
+        statement_timeout: runtime.statement_timeout,
+        disconnect_tcp,
     };
 
     let mut last_activity = Instant::now();
@@ -286,64 +332,105 @@ pub(super) fn handle_client(
             continue;
         }
 
-        match tag {
+        // Clear any stale cancel flag from a previous statement before dispatching the next one.
+        state.cancel_flag.store(false, Ordering::Release);
+
+        let panicked = match tag {
             b'Q' => {
                 let sql = match body.iter().position(|&b| b == 0) {
                     Some(end) => String::from_utf8_lossy(&body[..end]).into_owned(),
                     None => String::from_utf8_lossy(&body).into_owned(),
                 };
-                handle_simple_query(&mut stream, &mut state, &runtime, &sql)?;
-                write_ready(&mut stream, state.ready_status())?;
-                stream.flush()?;
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_simple_query(&mut stream, &mut state, &runtime, &sql)
+                })) {
+                    Ok(res) => {
+                        res?;
+                        write_ready(&mut stream, state.ready_status())?;
+                        stream.flush()?;
+                        false
+                    }
+                    Err(_) => true,
+                }
             }
-            b'P' => {
-                if let Err(err) = handle_parse(&mut state, &body) {
-                    state.mark_error();
-                    state.skip_until_sync = true;
-                    write_error(&mut stream, sqlstate(&err), &err.to_string())?;
-                } else {
+            b'P' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_parse(&mut state, &body)
+            })) {
+                Ok(Ok(())) => {
                     write_parse_complete(&mut stream)?;
+                    false
                 }
-            }
-            b'B' => {
-                if let Err(err) = handle_bind(&mut state, &body) {
+                Ok(Err(err)) => {
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(&mut stream, sqlstate(&err), &err.to_string())?;
-                } else {
+                    false
+                }
+                Err(_) => true,
+            },
+            b'B' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_bind(&mut state, &body)
+            })) {
+                Ok(Ok(())) => {
                     write_bind_complete(&mut stream)?;
+                    false
                 }
-            }
-            b'D' => {
-                if let Err(err) = handle_describe(&mut stream, &mut state, &body) {
+                Ok(Err(err)) => {
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(&mut stream, sqlstate(&err), &err.to_string())?;
+                    false
                 }
-            }
-            b'E' => {
-                if let Err(err) = handle_execute(&mut stream, &mut state, &runtime, &body) {
+                Err(_) => true,
+            },
+            b'D' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_describe(&mut stream, &mut state, &body)
+            })) {
+                Ok(Ok(())) => false,
+                Ok(Err(err)) => {
+                    state.mark_error();
+                    state.skip_until_sync = true;
+                    write_error(&mut stream, sqlstate(&err), &err.to_string())?;
+                    false
+                }
+                Err(_) => true,
+            },
+            b'E' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_execute(&mut stream, &mut state, &runtime, &body)
+            })) {
+                Ok(Ok(())) => false,
+                Ok(Err(err)) => {
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(&mut stream, code, &err.to_string())?;
+                    false
                 }
-            }
-            b'C' => {
-                if let Err(err) = handle_close(&mut state, &body) {
+                Err(_) => true,
+            },
+            b'C' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_close(&mut state, &body)
+            })) {
+                Ok(Ok(())) => {
+                    write_close_complete(&mut stream)?;
+                    false
+                }
+                Ok(Err(err)) => {
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(&mut stream, sqlstate(&err), &err.to_string())?;
-                } else {
-                    write_close_complete(&mut stream)?;
+                    false
                 }
-            }
+                Err(_) => true,
+            },
             b'H' => {
                 stream.flush()?;
+                false
             }
             b'S' => {
                 write_ready(&mut stream, state.ready_status())?;
                 stream.flush()?;
+                false
             }
             other => {
                 write_error(
@@ -353,6 +440,21 @@ pub(super) fn handle_client(
                 )?;
                 write_ready(&mut stream, state.ready_status())?;
                 stream.flush()?;
+                false
+            }
+        };
+        if panicked {
+            state.mark_error();
+            write_error(
+                &mut stream,
+                "XX000",
+                "internal error during statement execution",
+            )?;
+            if tag == b'Q' {
+                write_ready(&mut stream, state.ready_status())?;
+                stream.flush()?;
+            } else {
+                state.skip_until_sync = true;
             }
         }
     }
@@ -699,6 +801,7 @@ fn execute_simple_statement(
         .map_err(|e| super::io_err("pgwire_write", e))
 }
 
+#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
 fn execute_prepared_sql(
     state: &mut SessionState,
     prepared: &PreparedSql,
@@ -707,17 +810,52 @@ fn execute_prepared_sql(
 ) -> Result<PortalResult> {
     check_not_aborted(state, false)?;
     let pool = state.conn.query_pool.clone();
-    let mut run = || {
-        if let Some(tx) = state.conn.txn.as_mut() {
-            prepared.execute_in_txn(tx, params)
-        } else {
-            prepared.execute(&state.conn.engine, params)
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let shutdown = Arc::clone(&state.shutdown);
+    let disconnect_tcp = state
+        .disconnect_tcp
+        .as_ref()
+        .and_then(|s| s.try_clone().ok());
+    let disconnect_hook: Option<Box<dyn Fn() -> bool>> = Some(Box::new(move || {
+        if shutdown.load(Ordering::Relaxed) {
+            return true;
+        }
+        if let Some(ref tcp) = disconnect_tcp {
+            let mut buf = [0u8; 1];
+            match tcp.peek(&mut buf) {
+                Ok(0) => return true,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::NotConnected
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }));
+    let run = || {
+        let mut exec = || {
+            if let Some(tx) = state.conn.txn.as_mut() {
+                prepared.execute_in_txn(tx, params)
+            } else {
+                prepared.execute(&state.conn.engine, params)
+            }
+        };
+        match &pool {
+            Some(p) => p.run(exec),
+            None => exec(),
         }
     };
-    let sql_res = match &pool {
-        Some(p) => p.run(run)?,
-        None => run()?,
-    };
+    let sql_res =
+        rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)?;
     Ok(match sql_res {
         SqlResult::Query(rs) => {
             let fmts = resolve_result_formats(rs.columns(), result_formats);

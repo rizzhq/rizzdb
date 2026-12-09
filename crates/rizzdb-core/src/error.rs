@@ -275,6 +275,12 @@ pub enum Error {
         /// The panic's message.
         message: String,
     },
+    /// A query was cancelled because its statement deadline expired, the client disconnected,
+    /// or an explicit cancellation request was received.
+    QueryCancelled {
+        /// Why the query was cancelled.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -402,6 +408,7 @@ impl std::fmt::Display for Error {
                 write!(f, "column {column} of table {table} is used by an index")
             }
             Self::TaskPanicked { message } => write!(f, "a background task panicked: {message}"),
+            Self::QueryCancelled { reason } => write!(f, "query cancelled: {reason}"),
         }
     }
 }

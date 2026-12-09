@@ -14,7 +14,8 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use rizzdb_core::{Batch, Column, ColumnVec, Error, Result, ResultBatch};
 
@@ -30,8 +31,20 @@ struct Meter {
     pool: Arc<QueryMemoryPool>,
     /// What is left of the query's [`FREE_BYTES`].
     free: usize,
+    /// Pool bytes currently held by this query (reduced by [`release`] when stages drop).
     charged: usize,
+    /// Peak pool bytes held simultaneously by this query (for `Counter::MemoryBytes`).
+    peak_charged: usize,
     exceeded: Option<usize>,
+}
+
+/// Cooperative statement deadline and cancellation state for the query running on this thread.
+struct QueryControl {
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+    disconnect_check: Option<Box<dyn Fn() -> bool>>,
+    /// Check counter so `Instant::now()` and socket `peek` are sampled at most every 256 ticks.
+    ticks: u32,
 }
 
 /// The first bytes of every query are not charged to the pool: a point read, a checkout's
@@ -41,6 +54,7 @@ pub(crate) const FREE_BYTES: usize = 256 * 1024;
 
 thread_local! {
     static CURRENT: RefCell<Option<Meter>> = const { RefCell::new(None) };
+    static CONTROL: RefCell<Option<QueryControl>> = const { RefCell::new(None) };
 }
 
 /// Ends the metered query: returns its charges to the pool, even on a panic.
@@ -49,13 +63,140 @@ struct Release;
 impl Drop for Release {
     fn drop(&mut self) {
         if let Some(m) = CURRENT.with(|c| c.borrow_mut().take()) {
-            m.pool.used.fetch_sub(m.charged, Ordering::Relaxed);
+            if m.charged > 0 {
+                m.pool.used.fetch_sub(m.charged, Ordering::Relaxed);
+            }
             rizzdb_core::profile::count(
                 rizzdb_core::profile::Counter::MemoryBytes,
-                (m.charged + FREE_BYTES - m.free) as u64,
+                (m.peak_charged + FREE_BYTES - m.free) as u64,
             );
         }
     }
+}
+
+/// Restores any outer [`QueryControl`] when a nested scope exits (even on panic).
+struct ControlGuard {
+    prev: Option<QueryControl>,
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        CONTROL.with(|c| {
+            *c.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Runs `f` with a cooperative statement `deadline` and/or atomic `cancelled` flag.
+///
+/// Operators poll `check_cancel` across scan/join/sort/expression loops and return
+/// [`Error::QueryCancelled`] promptly if the deadline expires or `cancelled` becomes `true`.
+pub fn with_query_control<T>(
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_query_control_hook(deadline, cancelled, None, f)
+}
+
+/// Like [`with_query_control`], also accepting an optional periodic `disconnect_check` callback
+/// (returns `true` if the client connection was closed/reset).
+pub fn with_query_control_hook<T>(
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+    disconnect_check: Option<Box<dyn Fn() -> bool>>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if deadline.is_none() && cancelled.is_none() && disconnect_check.is_none() {
+        return f();
+    }
+    let prev = CONTROL.with(|c| {
+        c.borrow_mut().replace(QueryControl {
+            deadline,
+            cancelled,
+            disconnect_check,
+            ticks: 0,
+        })
+    });
+    let _guard = ControlGuard { prev };
+    check_cancel_now()?;
+    f()
+}
+
+/// Checks whether the current query's cancellation flag, statement deadline, or disconnect
+/// hook has fired. Cheap in tight loops: samples wall-clock deadline and disconnect hook every
+/// 256 calls while checking the atomic flag on every call.
+#[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
+pub(crate) fn check_cancel() -> Result<()> {
+    CONTROL.with(|c| {
+        let mut borrow = c.borrow_mut();
+        let Some(ctrl) = borrow.as_mut() else {
+            return Ok(());
+        };
+        if ctrl
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(Error::QueryCancelled {
+                reason: "statement cancelled".to_owned(),
+            });
+        }
+        let tick = ctrl.ticks;
+        ctrl.ticks = ctrl.ticks.wrapping_add(1);
+        if tick & 0xff == 0 {
+            if let Some(deadline) = ctrl.deadline
+                && Instant::now() >= deadline
+            {
+                return Err(Error::QueryCancelled {
+                    reason: "statement timeout exceeded".to_owned(),
+                });
+            }
+            if let Some(ref check_disc) = ctrl.disconnect_check
+                && check_disc()
+            {
+                return Err(Error::QueryCancelled {
+                    reason: "client disconnected".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Immediate unthrottled cancellation/deadline check (called at query start and major stage boundaries).
+#[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
+pub(crate) fn check_cancel_now() -> Result<()> {
+    CONTROL.with(|c| {
+        let borrow = c.borrow();
+        let Some(ctrl) = borrow.as_ref() else {
+            return Ok(());
+        };
+        if ctrl
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(Error::QueryCancelled {
+                reason: "statement cancelled".to_owned(),
+            });
+        }
+        if let Some(deadline) = ctrl.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(Error::QueryCancelled {
+                reason: "statement timeout exceeded".to_owned(),
+            });
+        }
+        if let Some(ref check_disc) = ctrl.disconnect_check
+            && check_disc()
+        {
+            return Err(Error::QueryCancelled {
+                reason: "client disconnected".to_owned(),
+            });
+        }
+        Ok(())
+    })
 }
 
 impl QueryMemoryPool {
@@ -92,6 +233,7 @@ impl QueryMemoryPool {
                 pool: Arc::clone(self),
                 free: FREE_BYTES,
                 charged: 0,
+                peak_charged: 0,
                 exceeded: None,
             });
         });
@@ -136,6 +278,7 @@ pub(crate) fn charge(bytes: usize) {
                 ) {
                     Ok(_) => {
                         m.charged += bytes;
+                        m.peak_charged = m.peak_charged.max(m.charged);
                         return;
                     }
                     Err(actual) => cur = actual,
@@ -145,12 +288,72 @@ pub(crate) fn charge(bytes: usize) {
     });
 }
 
-/// `MemoryBudgetExceeded` when a charge of the running query took its pool past the limit.
+/// Refunds `bytes` previously charged by a stage whose intermediate buffers have been dropped.
+/// Reduces live pool usage (clamped to the query's currently charged pool bytes) without
+/// reducing `peak_charged`, so multi-stage queries with small live working sets do not falsely
+/// exhaust the pool.
+pub(crate) fn release(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    CURRENT.with(|c| {
+        if let Some(m) = c.borrow_mut().as_mut() {
+            let refund = bytes.min(m.charged);
+            if refund > 0 {
+                m.charged -= refund;
+                m.pool.used.fetch_sub(refund, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// RAII memory reservation for an operator's transient working buffer (hash-join build side,
+/// sort input, materialized CTE, etc.). Automatically refunds its bytes when dropped.
+#[derive(Default)]
+pub(crate) struct BudgetGuard {
+    reserved: usize,
+}
+
+impl BudgetGuard {
+    pub(crate) fn new() -> Self {
+        Self { reserved: 0 }
+    }
+
+    /// Charges `bytes` and checks the pool + cancellation; tracks `bytes` for refund on drop.
+    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
+        if bytes > 0 {
+            charge(bytes);
+            check()?;
+            self.reserved = self.reserved.saturating_add(bytes);
+        } else {
+            check_cancel()?;
+        }
+        Ok(())
+    }
+
+    /// Releases all currently reserved bytes immediately.
+    pub(crate) fn clear(&mut self) {
+        if self.reserved > 0 {
+            release(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// `MemoryBudgetExceeded` when a charge of the running query took its pool past the limit,
+/// or `QueryCancelled` when the statement deadline/cancellation fired.
 ///
 /// # Errors
 ///
 /// As above.
 pub(crate) fn check() -> Result<()> {
+    check_cancel()?;
     CURRENT.with(|c| match c.borrow().as_ref() {
         Some(Meter {
             pool,

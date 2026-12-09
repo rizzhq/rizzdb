@@ -135,6 +135,7 @@ fn main() {
         idle_in_transaction_timeout,
         metrics_addr,
         max_connections,
+        ..Default::default()
     };
     let handle = match Server::start(db, server_cfg) {
         Ok(h) => h,
