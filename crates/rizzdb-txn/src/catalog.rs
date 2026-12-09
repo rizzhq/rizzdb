@@ -193,7 +193,6 @@ impl Catalog {
 
     /// The commit timestamp at which ordered index `index` became readable, if it did at or
     /// below `version`.
-    #[allow(dead_code)] // Used by index reads to check readiness.
     pub fn index_ready(&self, version: CatalogVersion, index: IndexId) -> Option<Timestamp> {
         self.happened(version, Lifecycle::IndexReady(index))
             .map(|e| e.commit_ts)

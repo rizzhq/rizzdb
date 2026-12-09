@@ -615,11 +615,12 @@ fn the_lost_run_scenario_end_to_end() {
 fn a_flush_waits_for_installed_and_its_run_is_never_lost() {
     type Parked = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
     let vfs = SimVfs::new(3);
-    let mut cfg = config(RowStorage::Lsm, 1 << 20);
-    cfg.test.columnar_tables = vec!["c".to_owned()];
+    let cfg = config(RowStorage::Lsm, 1 << 20);
     let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
     let (t, _) = e.create_table(table("t")).unwrap();
-    let (c, _) = e.create_table(table("c")).unwrap();
+    let (c, _) = e
+        .create_table_with_storage(table("c"), Some(rizzdb_core::TableStorage::Reference))
+        .unwrap();
     insert(&e, t, 0..5);
     insert(&e, c, 0..3);
     // The flush hook parks a flush once armed: it reports, then waits for the release.
@@ -757,11 +758,12 @@ fn table_with_an_uninstalled_run(e: &EngineInner, t: TableId) {
 #[test]
 fn a_checkpoint_after_a_flush_and_a_compaction_of_its_runs_installs() {
     let vfs = SimVfs::new(6);
-    let mut cfg = config(RowStorage::Lsm, 1 << 20);
-    cfg.test.columnar_tables = vec!["c".to_owned()];
+    let cfg = config(RowStorage::Lsm, 1 << 20);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
-    let (c, _) = e.create_table(table("c")).unwrap();
+    let (c, _) = e
+        .create_table_with_storage(table("c"), Some(rizzdb_core::TableStorage::Reference))
+        .unwrap();
     table_with_an_uninstalled_run(&e, t);
     insert(&e, c, 0..3);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

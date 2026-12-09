@@ -12,7 +12,7 @@ use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, TableStorage, Value,
 };
 use rizzdb_log::{SimVfs, Vfs};
-use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks};
+use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage};
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
@@ -124,16 +124,14 @@ fn column_primary_tables_mix_with_lsm_and_reference_tables() {
     let vfs = SimVfs::new(2);
     let cfg = EngineConfig {
         column_primary_tables: vec!["col".to_owned()],
-        test: TestHooks {
-            columnar_tables: vec!["test_authority".to_owned()],
-            ..config(RowStorage::Lsm).test
-        },
         ..config(RowStorage::Lsm)
     };
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (c, _) = e.create_table(table("col")).unwrap();
     let (l, _) = e.create_table(table("lsm")).unwrap();
-    let (r, _) = e.create_table(table("test_authority")).unwrap();
+    let (r, _) = e
+        .create_table_with_storage(table("ref_tbl"), Some(TableStorage::Reference))
+        .unwrap();
     assert_eq!(storage_of(&e, c), TableStorage::Column);
     assert_eq!(storage_of(&e, l), TableStorage::Lsm);
     assert_eq!(storage_of(&e, r), TableStorage::Reference);

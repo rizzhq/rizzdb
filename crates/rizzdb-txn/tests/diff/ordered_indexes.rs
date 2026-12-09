@@ -339,21 +339,6 @@ fn the_empty_create_checks() {
         e.create_ordered_index_empty("i", u, vec![ColumnId::ZERO], false),
         Err(Error::InvalidSchema { .. })
     ));
-    // The insert-only columnar test authority has no ordered indexes.
-    let mut cfg = EngineConfig {
-        row_storage: RowStorage::Reference,
-        maintenance: rizzdb_txn::Maintenance::Manual,
-        ..EngineConfig::default()
-    };
-    cfg.test.columnar_tables = vec!["people".to_owned()];
-    let col = Engine::create(Arc::new(SimVfs::new(7)), cfg).unwrap();
-    let (l, _) = col.create_table(people()).unwrap();
-    assert!(matches!(
-        col.create_ordered_index_empty("i", l, vec![EMAIL], false),
-        Err(Error::Unsupported { .. })
-    ));
-    // Nothing was written: the next DDL gets the next catalog version without a gap.
-    col.create_index("b", l, TEAM).unwrap();
 }
 
 /// Composite unique index with a nullable `Float64`: NaN duplicates NaN, NULL never does.

@@ -15,7 +15,6 @@ pub mod eshop;
 pub mod events_cohort;
 pub mod experiments;
 pub mod ltm;
-pub mod manifest_install;
 pub mod oltp_embedded;
 pub mod peak;
 pub mod recovery;

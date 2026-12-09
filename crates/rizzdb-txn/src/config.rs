@@ -231,8 +231,8 @@ pub struct EngineConfig {
     /// (ADR-0042 decision 5); default [`StderrSink`](crate::StderrSink), one line each.
     pub events: std::sync::Arc<dyn crate::EventSink>,
     /// Names of tables created column-primary under `RowStorage::Lsm` (mixed databases);
-    /// `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables` wins.
-    /// Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
+    /// `Unsupported` under `RowStorage::Reference`. Persisted in the catalog: reopening needs no
+    /// list.
     pub column_primary_tables: Vec<String>,
     /// Records lock wait and hold times per lock class (ADR-0019; measurement only). Off by
     /// default: recording costs about 9 % of saturated commit throughput; the bench turns it
@@ -287,10 +287,6 @@ pub struct EngineConfig {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct TestHooks {
-    /// **Test only:** names of tables whose authority is the append-only columnar test
-    /// authority, which supports inserts only. Not persisted: reopening a database must pass
-    /// the same list.
-    pub columnar_tables: Vec<String>,
     /// **Test only:** the recent-change table's minimum prune budget per commit (default
     /// 1 024, ADR-0019; a commit prunes up to `max(batch, 2 × the entries it records)`); tests
     /// lower it so prunes stop inside a commit's entries.
@@ -345,7 +341,6 @@ pub struct TestHooks {
 impl Default for TestHooks {
     fn default() -> Self {
         Self {
-            columnar_tables: Vec::new(),
             conflict_prune_batch: conflict::PRUNE_BATCH,
             work_batch: locks::WORK_BOUND,
             break_uniqueness: false,
@@ -364,7 +359,6 @@ impl Default for TestHooks {
 impl std::fmt::Debug for TestHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TestHooks")
-            .field("columnar_tables", &self.columnar_tables)
             .field("conflict_prune_batch", &self.conflict_prune_batch)
             .field("work_batch", &self.work_batch)
             .field("break_uniqueness", &self.break_uniqueness)

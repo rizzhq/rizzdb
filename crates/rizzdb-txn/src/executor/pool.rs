@@ -67,9 +67,6 @@ enum Status {
 
 /// One live task.
 struct Entry {
-    /// Kept for statistics and debugging.
-    #[allow(dead_code)]
-    name: TaskName,
     /// `None` while it runs.
     task: Option<Task>,
     status: Status,
@@ -143,7 +140,7 @@ impl Shared {
     }
 
     /// Adds a ready task; `None` after the shutdown (the task is dropped, with no lock held).
-    pub(super) fn add(&self, name: TaskName, task: Task) -> Option<TaskId> {
+    pub(super) fn add(&self, _name: TaskName, task: Task) -> Option<TaskId> {
         let mut state = lock(&self.state);
         if state.shutdown {
             drop(state);
@@ -155,7 +152,6 @@ impl Shared {
         state.tasks.insert(
             id,
             Entry {
-                name,
                 task: Some(task),
                 status: Status::Ready,
                 woken: false,

@@ -4757,7 +4757,8 @@ fn fsst_encode_slice(values: &[&[u8]]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------
 // The writer
 
-/// The candidates of one slot: `(encoding, data bytes)`.
+/// The candidates of one slot: `(encoding, data bytes)` (test oracle for `choose_best_encoding`).
+#[cfg(test)]
 fn candidates(
     t: PhysicalType,
     values: &Column,
@@ -4952,7 +4953,7 @@ fn offsets_and_bytes_len(values: &[&[u8]]) -> usize {
 /// DuckDB-style Analyze-then-Encode selector for [`encode_slot_inner`]: computes exact encoded
 /// sizes (and strict FSST lower bounds) before allocating or encoding buffers so losing codecs
 /// are never materialized, while guaranteeing the exact same `(length, rank)` winner as
-/// [`candidates`].
+/// `candidates`.
 #[allow(clippy::too_many_lines)]
 fn choose_best_encoding(
     t: PhysicalType,
@@ -5243,6 +5244,7 @@ fn choose_best_encoding(
     }
 }
 
+#[cfg(test)]
 fn json_shredded_candidate(strings: &[Value]) -> Option<Vec<u8>> {
     let docs: Vec<&Json> = strings
         .iter()
@@ -5313,6 +5315,7 @@ fn json_shredded_candidate_docs(docs: &[&Json]) -> Option<Vec<u8>> {
     Some(data)
 }
 
+#[cfg(test)]
 fn text_bytes(v: &Value) -> &[u8] {
     match v {
         Value::Text(s) => s.as_bytes(),
@@ -5380,6 +5383,7 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
 
 /// The encoded length of every admissible encoding of `values` (the writer's choice; test
 /// support for `writer_chooses_the_smallest_encoding`), data bytes only.
+#[cfg(test)]
 pub fn candidate_lengths(spec: ColumnSpec, values: &Column) -> Vec<(Encoding, usize)> {
     candidates(spec.data_type.physical(), values, true)
         .into_iter()

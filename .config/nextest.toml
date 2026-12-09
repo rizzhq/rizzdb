@@ -28,7 +28,6 @@ not (
     test(=checkpoint::edit_log_tests::crash_points::crash_recover_crash_keeps_acknowledged_installs) |
     test(=checkpoint::edit_log_tests::crash_points::random_crash_points_keep_acknowledged_installs) |
     test(=column_runs::every_bit_flip_is_rejected) |
-    test(=columnar::columnar_and_reference_authorities_match_the_model_on_insert_only_histories) |
     test(=components::tests::table_file_round_trip_truncation_and_bit_flips) |
     test(=crash::crash_recovery_matches_model) |
     test(=crash::injected_failures_then_restart_and_crash) |
