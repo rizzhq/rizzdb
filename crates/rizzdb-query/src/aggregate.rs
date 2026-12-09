@@ -174,20 +174,24 @@ enum SparseGroups {
     Zero {
         slots: Vec<SparseSlot0>,
         len: usize,
+        charged: usize,
     },
     One {
         slots: Vec<SparseSlot1>,
         len: usize,
+        charged: usize,
     },
     Two {
         slots: Vec<SparseSlot2>,
         len: usize,
+        charged: usize,
     },
     Many {
         slot_of: std::collections::HashMap<i64, u32, std::hash::BuildHasherDefault<KeyHasher>>,
         keys: Vec<i64>,
         rows: Vec<u64>,
         sums: Vec<Vec<i128>>,
+        charged: usize,
     },
 }
 
@@ -210,8 +214,38 @@ impl std::hash::Hasher for KeyHasher {
 }
 
 impl SparseGroups {
-    fn grow_zero(slots: &mut Vec<SparseSlot0>) {
+    /// Bytes already charged to `crate::budget` by this sparse table.
+    fn charged(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Zero { charged, .. }
+            | Self::One { charged, .. }
+            | Self::Two { charged, .. }
+            | Self::Many { charged, .. } => *charged,
+        }
+    }
+
+    /// Raises `*charged` to at least `target` via `crate::budget::charge`; returns `false` if the
+    /// query's memory pool has been exceeded so callers stop allocating immediately.
+    #[inline]
+    fn charge_to(charged: &mut usize, target: usize) -> bool {
+        if target > *charged {
+            let delta = target - *charged;
+            crate::budget::charge(delta);
+            *charged = target;
+            return crate::budget::check().is_ok();
+        }
+        true
+    }
+
+    fn grow_zero(slots: &mut Vec<SparseSlot0>, charged: &mut usize) -> bool {
         let cap = (slots.len() * 2).max(1024);
+        if !Self::charge_to(
+            charged,
+            cap.saturating_mul(std::mem::size_of::<SparseSlot0>()),
+        ) {
+            return false;
+        }
         let mask = cap - 1;
         let mut next = vec![SparseSlot0::default(); cap];
         for s in slots.iter() {
@@ -225,10 +259,17 @@ impl SparseGroups {
             next[idx] = *s;
         }
         *slots = next;
+        true
     }
 
-    fn grow_one(slots: &mut Vec<SparseSlot1>) {
+    fn grow_one(slots: &mut Vec<SparseSlot1>, charged: &mut usize) -> bool {
         let cap = (slots.len() * 2).max(1024);
+        if !Self::charge_to(
+            charged,
+            cap.saturating_mul(std::mem::size_of::<SparseSlot1>()),
+        ) {
+            return false;
+        }
         let mask = cap - 1;
         let mut next = vec![SparseSlot1::default(); cap];
         for s in slots.iter() {
@@ -242,10 +283,17 @@ impl SparseGroups {
             next[idx] = *s;
         }
         *slots = next;
+        true
     }
 
-    fn grow_two(slots: &mut Vec<SparseSlot2>) {
+    fn grow_two(slots: &mut Vec<SparseSlot2>, charged: &mut usize) -> bool {
         let cap = (slots.len() * 2).max(1024);
+        if !Self::charge_to(
+            charged,
+            cap.saturating_mul(std::mem::size_of::<SparseSlot2>()),
+        ) {
+            return false;
+        }
         let mask = cap - 1;
         let mut next = vec![SparseSlot2::default(); cap];
         for s in slots.iter() {
@@ -259,11 +307,18 @@ impl SparseGroups {
             next[idx] = *s;
         }
         *slots = next;
+        true
     }
 
-    fn merge_zero(slots: &mut Vec<SparseSlot0>, len: &mut usize, key: i64, rows: u64) {
-        if (*len + 1) * 2 >= slots.len() {
-            Self::grow_zero(slots);
+    fn merge_zero(
+        slots: &mut Vec<SparseSlot0>,
+        len: &mut usize,
+        charged: &mut usize,
+        key: i64,
+        rows: u64,
+    ) -> bool {
+        if (*len + 1) * 2 >= slots.len() && !Self::grow_zero(slots, charged) {
+            return false;
         }
         let mask = slots.len() - 1;
         let mut idx = sparse_hash(key) & mask;
@@ -273,19 +328,26 @@ impl SparseGroups {
                 s.key = key;
                 s.rows = rows;
                 *len += 1;
-                return;
+                return Self::charge_to(charged, (*len).saturating_mul(crate::budget::GROUP_BYTES));
             }
             if s.key == key {
                 s.rows += rows;
-                return;
+                return true;
             }
             idx = (idx + 1) & mask;
         }
     }
 
-    fn merge_one(slots: &mut Vec<SparseSlot1>, len: &mut usize, key: i64, rows: u64, sum: i128) {
-        if (*len + 1) * 2 >= slots.len() {
-            Self::grow_one(slots);
+    fn merge_one(
+        slots: &mut Vec<SparseSlot1>,
+        len: &mut usize,
+        charged: &mut usize,
+        key: i64,
+        rows: u64,
+        sum: i128,
+    ) -> bool {
+        if (*len + 1) * 2 >= slots.len() && !Self::grow_one(slots, charged) {
+            return false;
         }
         let mask = slots.len() - 1;
         let mut idx = sparse_hash(key) & mask;
@@ -296,12 +358,12 @@ impl SparseGroups {
                 s.rows = rows;
                 s.sum = sum;
                 *len += 1;
-                return;
+                return Self::charge_to(charged, (*len).saturating_mul(crate::budget::GROUP_BYTES));
             }
             if s.key == key {
                 s.rows += rows;
                 s.sum += sum;
-                return;
+                return true;
             }
             idx = (idx + 1) & mask;
         }
@@ -310,13 +372,14 @@ impl SparseGroups {
     fn merge_two(
         slots: &mut Vec<SparseSlot2>,
         len: &mut usize,
+        charged: &mut usize,
         key: i64,
         rows: u64,
         sum0: i128,
         sum1: i128,
-    ) {
-        if (*len + 1) * 2 >= slots.len() {
-            Self::grow_two(slots);
+    ) -> bool {
+        if (*len + 1) * 2 >= slots.len() && !Self::grow_two(slots, charged) {
+            return false;
         }
         let mask = slots.len() - 1;
         let mut idx = sparse_hash(key) & mask;
@@ -327,13 +390,13 @@ impl SparseGroups {
                 s.rows = rows;
                 s.sums = [sum0, sum1];
                 *len += 1;
-                return;
+                return Self::charge_to(charged, (*len).saturating_mul(crate::budget::GROUP_BYTES));
             }
             if s.key == key {
                 s.rows += rows;
                 s.sums[0] += sum0;
                 s.sums[1] += sum1;
-                return;
+                return true;
             }
             idx = (idx + 1) & mask;
         }
@@ -347,33 +410,59 @@ impl SparseGroups {
         }
         if matches!(self, Self::Empty) {
             *self = match inputs.len() {
-                0 => Self::Zero {
-                    slots: vec![SparseSlot0::default(); 1024],
-                    len: 0,
-                },
-                1 => Self::One {
-                    slots: vec![SparseSlot1::default(); 1024],
-                    len: 0,
-                },
-                2 => Self::Two {
-                    slots: vec![SparseSlot2::default(); 1024],
-                    len: 0,
-                },
+                0 => {
+                    let mut charged = 0;
+                    if !Self::charge_to(&mut charged, 1024 * std::mem::size_of::<SparseSlot0>()) {
+                        return;
+                    }
+                    Self::Zero {
+                        slots: vec![SparseSlot0::default(); 1024],
+                        len: 0,
+                        charged,
+                    }
+                }
+                1 => {
+                    let mut charged = 0;
+                    if !Self::charge_to(&mut charged, 1024 * std::mem::size_of::<SparseSlot1>()) {
+                        return;
+                    }
+                    Self::One {
+                        slots: vec![SparseSlot1::default(); 1024],
+                        len: 0,
+                        charged,
+                    }
+                }
+                2 => {
+                    let mut charged = 0;
+                    if !Self::charge_to(&mut charged, 1024 * std::mem::size_of::<SparseSlot2>()) {
+                        return;
+                    }
+                    Self::Two {
+                        slots: vec![SparseSlot2::default(); 1024],
+                        len: 0,
+                        charged,
+                    }
+                }
                 k => Self::Many {
                     slot_of: Default::default(),
                     keys: Vec::new(),
                     rows: Vec::new(),
                     sums: vec![Vec::new(); k],
+                    charged: 0,
                 },
             };
         }
         match self {
             Self::Empty => unreachable!(),
-            Self::Zero { slots, len } => {
+            Self::Zero {
+                slots,
+                len,
+                charged,
+            } => {
                 let mut hashes = [0usize; 64];
                 for chunk in tail.chunks(64) {
-                    if (*len + chunk.len()) * 2 >= slots.len() {
-                        Self::grow_zero(slots);
+                    if (*len + chunk.len()) * 2 >= slots.len() && !Self::grow_zero(slots, charged) {
+                        return;
                     }
                     let mask = slots.len() - 1;
                     for (h, &key) in hashes.iter_mut().zip(chunk) {
@@ -403,14 +492,22 @@ impl SparseGroups {
                             idx = (idx + 1) & mask;
                         }
                     }
+                    if !Self::charge_to(charged, (*len).saturating_mul(crate::budget::GROUP_BYTES))
+                    {
+                        return;
+                    }
                 }
             }
-            Self::One { slots, len } => {
+            Self::One {
+                slots,
+                len,
+                charged,
+            } => {
                 let vals = &inputs[0][from..];
                 let mut hashes = [0usize; 64];
                 for (kchunk, vchunk) in tail.chunks(64).zip(vals.chunks(64)) {
-                    if (*len + kchunk.len()) * 2 >= slots.len() {
-                        Self::grow_one(slots);
+                    if (*len + kchunk.len()) * 2 >= slots.len() && !Self::grow_one(slots, charged) {
+                        return;
                     }
                     let mask = slots.len() - 1;
                     for (h, &key) in hashes.iter_mut().zip(kchunk) {
@@ -443,17 +540,25 @@ impl SparseGroups {
                             idx = (idx + 1) & mask;
                         }
                     }
+                    if !Self::charge_to(charged, (*len).saturating_mul(crate::budget::GROUP_BYTES))
+                    {
+                        return;
+                    }
                 }
             }
-            Self::Two { slots, len } => {
+            Self::Two {
+                slots,
+                len,
+                charged,
+            } => {
                 let vals0 = &inputs[0][from..];
                 let vals1 = &inputs[1][from..];
                 let mut hashes = [0usize; 64];
                 for ((kchunk, v0chunk), v1chunk) in
                     tail.chunks(64).zip(vals0.chunks(64)).zip(vals1.chunks(64))
                 {
-                    if (*len + kchunk.len()) * 2 >= slots.len() {
-                        Self::grow_two(slots);
+                    if (*len + kchunk.len()) * 2 >= slots.len() && !Self::grow_two(slots, charged) {
+                        return;
                     }
                     let mask = slots.len() - 1;
                     for (h, &key) in hashes.iter_mut().zip(kchunk) {
@@ -491,6 +596,10 @@ impl SparseGroups {
                             idx = (idx + 1) & mask;
                         }
                     }
+                    if !Self::charge_to(charged, (*len).saturating_mul(crate::budget::GROUP_BYTES))
+                    {
+                        return;
+                    }
                 }
             }
             Self::Many {
@@ -498,18 +607,28 @@ impl SparseGroups {
                 keys: gkeys,
                 rows,
                 sums,
+                charged,
             } => {
                 sums.resize_with(inputs.len(), Vec::new);
+                let per_group = crate::budget::GROUP_BYTES
+                    .max(32usize.saturating_add(sums.len().saturating_mul(16)));
                 for (j, &key) in tail.iter().enumerate() {
-                    let next = u32::try_from(gkeys.len()).expect("groups fit in u32");
-                    let slot = *slot_of.entry(key).or_insert(next) as usize;
-                    if slot == gkeys.len() {
+                    let slot = if let Some(&existing) = slot_of.get(&key) {
+                        existing as usize
+                    } else {
+                        let next_len = gkeys.len() + 1;
+                        if !Self::charge_to(charged, next_len.saturating_mul(per_group)) {
+                            return;
+                        }
+                        let next = u32::try_from(gkeys.len()).expect("groups fit in u32");
+                        slot_of.insert(key, next);
                         gkeys.push(key);
                         rows.push(0);
                         for s in sums.iter_mut() {
                             s.push(0);
                         }
-                    }
+                        next as usize
+                    };
                     rows[slot] += 1;
                     for (s, v) in sums.iter_mut().zip(inputs) {
                         s[slot] += i128::from(v[from + j]);
@@ -523,7 +642,7 @@ impl SparseGroups {
     fn totals(self) -> Vec<SlotTotals> {
         match self {
             Self::Empty => Vec::new(),
-            Self::Zero { slots, len } => {
+            Self::Zero { slots, len, .. } => {
                 let mut out = Vec::with_capacity(len);
                 for s in slots {
                     if s.rows > 0 {
@@ -536,7 +655,7 @@ impl SparseGroups {
                 }
                 out
             }
-            Self::One { slots, len } => {
+            Self::One { slots, len, .. } => {
                 let mut out = Vec::with_capacity(len);
                 for s in slots {
                     if s.rows > 0 {
@@ -549,7 +668,7 @@ impl SparseGroups {
                 }
                 out
             }
-            Self::Two { slots, len } => {
+            Self::Two { slots, len, .. } => {
                 let mut out = Vec::with_capacity(len);
                 for s in slots {
                     if s.rows > 0 {
@@ -771,8 +890,22 @@ impl<'q> Aggregator<'q> {
     /// The group whose key the caller has just pushed onto the key columns.
     fn new_group(&mut self, hash: u64) -> u32 {
         let g = u32::try_from(self.counts.len()).expect("groups fit in u32");
+        let gi = g as usize;
+        let mut key_bytes = 0usize;
+        for col in &self.keys {
+            if col.validity()[gi] {
+                match col.data() {
+                    ColumnVec::Text(v) => key_bytes = key_bytes.saturating_add(v[gi].len()),
+                    ColumnVec::Json(v) => {
+                        key_bytes = key_bytes.saturating_add(v[gi].as_str().len());
+                    }
+                    ColumnVec::Bytes(v) => key_bytes = key_bytes.saturating_add(v[gi].len()),
+                    _ => {}
+                }
+            }
+        }
         crate::kernels::count_group_keys(1);
-        crate::budget::charge(crate::budget::GROUP_BYTES);
+        crate::budget::charge(crate::budget::GROUP_BYTES.saturating_add(key_bytes));
         let made = self.table.insert(hash);
         debug_assert_eq!(made, g);
         self.counts.push(0);
@@ -1662,8 +1795,13 @@ impl<'q> Aggregator<'q> {
             | SparseGroups::Two { len, .. } => *len,
             SparseGroups::Many { keys, .. } => keys.len(),
         };
+        let sparse_charged = sparse.charged();
         let n = kernel.len() + sparse_len;
-        crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+        let target = n.saturating_mul(crate::budget::GROUP_BYTES);
+        crate::budget::charge(target.saturating_sub(sparse_charged));
+        if crate::budget::check().is_err() {
+            return;
+        }
         if n > 0 {
             self.keys[0] = Column::with_capacity(self.q.output[0].1, n);
             self.counts.reserve(n);
@@ -1808,15 +1946,23 @@ impl<'q> Aggregator<'q> {
         };
         let sparse = std::mem::take(&mut self.sparse);
         match sparse {
-            SparseGroups::Zero { mut slots, mut len } => {
+            SparseGroups::Zero {
+                mut slots,
+                mut len,
+                mut charged,
+            } => {
                 for t in kernel {
-                    SparseGroups::merge_zero(&mut slots, &mut len, t.key, t.rows);
+                    if !SparseGroups::merge_zero(&mut slots, &mut len, &mut charged, t.key, t.rows)
+                    {
+                        crate::budget::check()?;
+                    }
                 }
                 slots.retain(|s| s.rows > 0);
                 let n = slots.len();
                 debug_assert_eq!(n, len);
                 crate::kernels::count_group_keys(n);
-                crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+                SparseGroups::charge_to(&mut charged, n.saturating_mul(crate::budget::GROUP_BYTES));
+                crate::budget::check()?;
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
@@ -1837,15 +1983,29 @@ impl<'q> Aggregator<'q> {
                 }
                 Ok((columns, n))
             }
-            SparseGroups::One { mut slots, mut len } => {
+            SparseGroups::One {
+                mut slots,
+                mut len,
+                mut charged,
+            } => {
                 for t in kernel {
-                    SparseGroups::merge_one(&mut slots, &mut len, t.key, t.rows, t.sums[0]);
+                    if !SparseGroups::merge_one(
+                        &mut slots,
+                        &mut len,
+                        &mut charged,
+                        t.key,
+                        t.rows,
+                        t.sums[0],
+                    ) {
+                        crate::budget::check()?;
+                    }
                 }
                 slots.retain(|s| s.rows > 0);
                 let n = slots.len();
                 debug_assert_eq!(n, len);
                 crate::kernels::count_group_keys(n);
-                crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+                SparseGroups::charge_to(&mut charged, n.saturating_mul(crate::budget::GROUP_BYTES));
+                crate::budget::check()?;
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
@@ -1890,17 +2050,30 @@ impl<'q> Aggregator<'q> {
                 }
                 Ok((columns, n))
             }
-            SparseGroups::Two { mut slots, mut len } => {
+            SparseGroups::Two {
+                mut slots,
+                mut len,
+                mut charged,
+            } => {
                 for t in kernel {
-                    SparseGroups::merge_two(
-                        &mut slots, &mut len, t.key, t.rows, t.sums[0], t.sums[1],
-                    );
+                    if !SparseGroups::merge_two(
+                        &mut slots,
+                        &mut len,
+                        &mut charged,
+                        t.key,
+                        t.rows,
+                        t.sums[0],
+                        t.sums[1],
+                    ) {
+                        crate::budget::check()?;
+                    }
                 }
                 slots.retain(|s| s.rows > 0);
                 let n = slots.len();
                 debug_assert_eq!(n, len);
                 crate::kernels::count_group_keys(n);
-                crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+                SparseGroups::charge_to(&mut charged, n.saturating_mul(crate::budget::GROUP_BYTES));
+                crate::budget::check()?;
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for s in &slots {
@@ -1961,17 +2134,30 @@ impl<'q> Aggregator<'q> {
                 mut keys,
                 mut rows,
                 mut sums,
+                mut charged,
             } => {
+                let per_group = crate::budget::GROUP_BYTES
+                    .max(32usize.saturating_add(sums.len().saturating_mul(16)));
                 for t in kernel {
-                    let next = u32::try_from(keys.len()).expect("groups fit in u32");
-                    let slot = *slot_of.entry(t.key).or_insert(next) as usize;
-                    if slot == keys.len() {
+                    let slot = if let Some(&existing) = slot_of.get(&t.key) {
+                        existing as usize
+                    } else {
+                        let next_len = keys.len() + 1;
+                        if !SparseGroups::charge_to(
+                            &mut charged,
+                            next_len.saturating_mul(per_group),
+                        ) {
+                            crate::budget::check()?;
+                        }
+                        let next = u32::try_from(keys.len()).expect("groups fit in u32");
+                        slot_of.insert(t.key, next);
                         keys.push(t.key);
                         rows.push(0);
                         for s in sums.iter_mut() {
                             s.push(0);
                         }
-                    }
+                        next as usize
+                    };
                     rows[slot] += t.rows;
                     for (s, &v) in sums.iter_mut().zip(&t.sums) {
                         s[slot] += v;
@@ -1980,7 +2166,8 @@ impl<'q> Aggregator<'q> {
                 drop(slot_of);
                 let n = keys.len();
                 crate::kernels::count_group_keys(n);
-                crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+                SparseGroups::charge_to(&mut charged, n.saturating_mul(crate::budget::GROUP_BYTES));
+                crate::budget::check()?;
                 let mut columns = Vec::with_capacity(q.output.len());
                 let mut key_col = Column::with_capacity(q.output[0].1, n);
                 for &k in &keys {
@@ -2042,6 +2229,7 @@ impl<'q> Aggregator<'q> {
 
     /// The output: groups in key order, then `ORDER BY` and `LIMIT`; one slot per group.
     pub(crate) fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
+        crate::budget::check()?;
         let q = self.q;
         let (columns, n) = if self.counts.is_empty()
             && !q.group_by.is_empty()
@@ -2050,6 +2238,7 @@ impl<'q> Aggregator<'q> {
             self.finish_sparse_columns()?
         } else {
             self.merge_kernel();
+            crate::budget::check()?;
             let n = self.counts.len();
             // Output columns in output order: group keys (per group, not per row), then aggregates.
             let mut columns: Vec<Column> = Vec::with_capacity(q.output.len());
