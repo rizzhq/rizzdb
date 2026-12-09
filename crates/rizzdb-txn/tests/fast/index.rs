@@ -745,3 +745,128 @@ fn indexes_on_date_and_decimal_columns() {
     .unwrap();
     same(&e);
 }
+
+#[test]
+fn fts_and_jbm_open_rejects_future_persisted_ts_and_rebuilds() {
+    use rizzdb_core::Json;
+    use rizzdb_index::fts::FtsIndex;
+    use rizzdb_index::json_bitmap::JsonBitmapIndex;
+    use rizzdb_log::Vfs;
+    use rizzdb_txn::JsonBitmapPred;
+
+    let vfs = Arc::new(SimVfs::new(9191));
+    let (fts_id, jbm_id) = {
+        let e = Engine::create(
+            vfs.clone(),
+            EngineConfig {
+                maintenance: rizzdb_txn::Maintenance::Manual,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "docs".into(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "title".into(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "attrs".into(),
+                        data_type: DataType::Json,
+                        nullable: true,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (fts_id, _) = e
+            .create_fulltext_index("idx_fts", t, vec![ColumnId::new(1)])
+            .unwrap();
+        let (jbm_id, _) = e
+            .create_json_bitmap_index("idx_jbm", t, ColumnId::new(2))
+            .unwrap();
+        let mut tx = e.begin();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::text("Titanium Laptop"),
+                Value::Json(Json::parse(r#"{"brand":"nord"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        e.checkpoint().unwrap();
+        (fts_id, jbm_id)
+    };
+
+    // Overwrite both sidecars with valid CRC32C files stamped with `persisted_ts > visible_ts`
+    // containing a ghost document (simulating a crash where sidecars outran WAL durability).
+    let fts_name = format!("fts-{:08}.fts", fts_id.get());
+    let jbm_name = format!("jbm-{:08}.jbm", jbm_id.get());
+    let mut ghost_fts = FtsIndex::new();
+    ghost_fts.insert_doc(999, "GhostPhantom", "ghost");
+    let _ = vfs.remove(&fts_name);
+    {
+        let mut f = vfs.create(&fts_name).unwrap();
+        f.append(&ghost_fts.encode_with_ts(999_999)).unwrap();
+        f.sync().unwrap();
+    }
+    let mut ghost_jbm = JsonBitmapIndex::new();
+    ghost_jbm.insert_doc_json(999, Some(&Json::parse(r#"{"brand":"ghost"}"#).unwrap()));
+    let _ = vfs.remove(&jbm_name);
+    {
+        let mut f = vfs.create(&jbm_name).unwrap();
+        f.append(&ghost_jbm.encode_with_ts(999_999).unwrap())
+            .unwrap();
+        f.sync().unwrap();
+    }
+    vfs.sync_dir().unwrap();
+
+    // Reopen MUST reject `persisted_ts > visible_ts` and rebuild from the recovered table.
+    let e = Engine::open(
+        vfs,
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        e.fts_search("idx_fts", "ghostphantom", 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    assert_eq!(e.fts_search("idx_fts", "laptop", 10).unwrap().total_hits, 1);
+
+    let ro = e.begin_read_only();
+    let ghost_hits = ro
+        .json_bitmap_eval(
+            jbm_id,
+            &[JsonBitmapPred::Values {
+                path: "brand",
+                values: &[Value::text("ghost")],
+            }],
+        )
+        .unwrap();
+    assert!(ghost_hits.is_empty());
+    let real_hits = ro
+        .json_bitmap_eval(
+            jbm_id,
+            &[JsonBitmapPred::Values {
+                path: "brand",
+                values: &[Value::text("nord")],
+            }],
+        )
+        .unwrap();
+    assert_eq!(real_hits.len(), 1);
+}

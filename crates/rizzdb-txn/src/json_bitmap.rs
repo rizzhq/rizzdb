@@ -2,22 +2,23 @@
 //!
 //! Each `IndexKind::JsonBitmap` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
 //! `DELETE` commits, persisted as a CRC32C-checked `jbm-{id:08}.jbm` file via the engine's
-//! [`Vfs`] on `CREATE INDEX`, `checkpoint()`, and `close()`, and loaded directly from disk on
-//! `Engine::open()` when `persisted_ts >= visible_ts` (falling back to a full rebuild from the
-//! recovered table if missing, stale after a crash, or corrupted).
+//! [`Vfs`] on `CREATE INDEX`, `checkpoint()`, and `close()` (only after WAL durability reaches
+//! `persisted_ts`), and loaded directly from disk on `Engine::open()` when
+//! `persisted_ts == visible_ts` (falling back to a full rebuild from the recovered table if
+//! missing, stale, ahead of `visible_ts`, or corrupted).
 //!
 //! MVCC snapshot isolation and uncommitted write overlays are exact: `LiveJsonBitmap` records the
 //! row IDs mutated by each recent commit, so a query at `snapshot.read_ts` excludes rows mutated
 //! after `read_ts`, uncommitted own writes, and cardinality-overflow rows from bitmap math and
 //! rechecks only those rows against the snapshot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
 use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, lock, read, write};
 use rizzdb_core::{
-    ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableId, Timestamp, Value,
-    ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
+    ColumnId, DataType, Error, IndexDef, IndexId, Json, Result, Row, RowId, TableId, Timestamp,
+    Value, ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
 };
 use rizzdb_index::RoaringBitmap;
 use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
@@ -25,6 +26,7 @@ use rizzdb_index::pbitmap::Candidates;
 use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, Vfs};
 
 use crate::catalog::IndexEntry;
+use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
 use crate::table::{Projection, RowIdRange};
 use crate::txn::WriteOp;
 use crate::{Engine, EngineInner, anatomy};
@@ -71,23 +73,49 @@ pub struct JsonFacetResult {
     pub rows_fetched: usize,
 }
 
+enum BufferedJbmOp {
+    Delete(u32),
+    Put { doc_id: u32, json: Option<Json> },
+}
+
 /// Internal state of a [`LiveJsonBitmap`] guarded by its `RwLock`.
 struct LiveJsonBitmapState {
     index: JsonBitmapIndex,
+    /// `Some(buf)` while `CREATE INDEX ... USING BITMAP (json_col)` is scanning the table outside
+    /// `CommitSection`: concurrent commits append here and queries receive `NotCovered`.
+    build_buffer: Option<Vec<(u64, Vec<BufferedJbmOp>)>>,
     /// Minimum snapshot `read_ts` covered by `recent_commits` (all commits with `ts > read_ts`
     /// are still present in `recent_commits`).
     min_covered_ts: u64,
     /// Commit timestamp -> doc IDs mutated by that commit.
     recent_commits: BTreeMap<u64, Vec<u32>>,
+    /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
+    has_u64_row_ids: bool,
 }
 
 impl LiveJsonBitmapState {
-    fn new(index: JsonBitmapIndex, min_covered_ts: u64) -> Self {
+    fn new(index: JsonBitmapIndex, min_covered_ts: u64, has_u64_row_ids: bool) -> Self {
         Self {
             index,
+            build_buffer: None,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
+            has_u64_row_ids,
         }
+    }
+
+    fn building(min_covered_ts: u64) -> Self {
+        Self {
+            index: JsonBitmapIndex::new(),
+            build_buffer: Some(Vec::new()),
+            min_covered_ts,
+            recent_commits: BTreeMap::new(),
+            has_u64_row_ids: false,
+        }
+    }
+
+    fn is_building(&self) -> bool {
+        self.build_buffer.is_some()
     }
 
     fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
@@ -129,6 +157,7 @@ pub(crate) struct LiveJsonBitmap {
     pub(crate) column: ColumnId,
     inner: RwLock<LiveJsonBitmapState>,
     pub(crate) dirty: AtomicBool,
+    pub(crate) dropped: AtomicBool,
     pub(crate) last_ts: AtomicU64,
     pub(crate) persist_lock: Mutex<()>,
 }
@@ -156,26 +185,9 @@ impl JsonBitmapStore {
         }
     }
 
-    pub(crate) fn register(
-        &self,
-        def: &IndexDef,
-        column: ColumnId,
-        index: JsonBitmapIndex,
-        dirty: bool,
-        ts: Timestamp,
-        min_covered_ts: Timestamp,
-    ) -> Arc<LiveJsonBitmap> {
-        let id = def.id;
-        let table = def.table;
-        let live = Arc::new(LiveJsonBitmap {
-            id,
-            table,
-            column,
-            inner: RwLock::new(LiveJsonBitmapState::new(index, min_covered_ts.get())),
-            dirty: AtomicBool::new(dirty),
-            last_ts: AtomicU64::new(ts.get()),
-            persist_lock: Mutex::new(()),
-        });
+    fn insert_live(&self, live: Arc<LiveJsonBitmap>) -> Arc<LiveJsonBitmap> {
+        let id = live.id;
+        let table = live.table;
         {
             let mut map = write(&self.by_index);
             map.insert(id, Arc::clone(&live));
@@ -190,6 +202,56 @@ impl JsonBitmapStore {
         live
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register(
+        &self,
+        def: &IndexDef,
+        column: ColumnId,
+        index: JsonBitmapIndex,
+        dirty: bool,
+        ts: Timestamp,
+        min_covered_ts: Timestamp,
+        has_u64_row_ids: bool,
+    ) -> Arc<LiveJsonBitmap> {
+        let live = Arc::new(LiveJsonBitmap {
+            id: def.id,
+            table: def.table,
+            column,
+            inner: RwLock::new(LiveJsonBitmapState::new(
+                index,
+                min_covered_ts.get(),
+                has_u64_row_ids,
+            )),
+            dirty: AtomicBool::new(dirty),
+            dropped: AtomicBool::new(false),
+            last_ts: AtomicU64::new(ts.get()),
+            persist_lock: Mutex::new(()),
+        });
+        self.insert_live(live)
+    }
+
+    /// Registers a newly created JSON bitmap index in `Building` state *before* leaving
+    /// `CommitSection`, so concurrent commits are buffered and replayed once the backfill
+    /// finishes (mirroring `ADR-0030`).
+    pub(crate) fn register_building(
+        &self,
+        def: &IndexDef,
+        column: ColumnId,
+        build_ts: Timestamp,
+    ) -> Arc<LiveJsonBitmap> {
+        let live = Arc::new(LiveJsonBitmap {
+            id: def.id,
+            table: def.table,
+            column,
+            inner: RwLock::new(LiveJsonBitmapState::building(build_ts.get())),
+            dirty: AtomicBool::new(true),
+            dropped: AtomicBool::new(false),
+            last_ts: AtomicU64::new(build_ts.get()),
+            persist_lock: Mutex::new(()),
+        });
+        self.insert_live(live)
+    }
+
     pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveJsonBitmap>> {
         read(&self.by_index).get(&id).cloned()
     }
@@ -202,6 +264,7 @@ impl JsonBitmapStore {
             r
         };
         if let Some(live) = removed {
+            live.dropped.store(true, Ordering::Release);
             let mut by_t = write(&self.by_table);
             if let Some(list) = by_t.get_mut(&live.table) {
                 list.retain(|x| x.id != id);
@@ -209,9 +272,12 @@ impl JsonBitmapStore {
                     by_t.remove(&live.table);
                 }
             }
-            let name = jbm_filename(id);
-            let _ = vfs.remove(&name);
         }
+        let name = jbm_filename(id);
+        let tmp_name = format!("{name}.tmp");
+        let _ = vfs.remove(&name);
+        let _ = vfs.remove(&tmp_name);
+        let _ = vfs.sync_dir();
     }
 
     /// Applies committed row mutations to any JSON bitmap indexes on the touched tables.
@@ -223,15 +289,42 @@ impl JsonBitmapStore {
         if by_t.is_empty() {
             return;
         }
+        let commit_ts = commit.commit_ts.get();
         for (m, img) in commit.mutations.iter().zip(images.iter()) {
             let Some(indexes) = by_t.get(&m.table) else {
                 continue;
             };
-            let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                continue;
-            };
             for live in indexes {
                 let mut state = write(&live.inner);
+                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                    state.has_u64_row_ids = true;
+                    continue;
+                };
+                if let Some(buf) = state.build_buffer.as_mut() {
+                    let op = match &m.op {
+                        MutationOp::Delete => Some(BufferedJbmOp::Delete(doc_id)),
+                        MutationOp::Put(row) => {
+                            let json = match row.get(live.column) {
+                                Some(Value::Json(j)) => Some(j.clone()),
+                                _ => None,
+                            };
+                            Some(BufferedJbmOp::Put { doc_id, json })
+                        }
+                        MutationOp::Patch { .. } => img.as_ref().map(|row| {
+                            let json = match row.get(live.column) {
+                                Some(Value::Json(j)) => Some(j.clone()),
+                                _ => None,
+                            };
+                            BufferedJbmOp::Put { doc_id, json }
+                        }),
+                    };
+                    if let Some(op) = op {
+                        buf.push((commit_ts, vec![op]));
+                        live.dirty.store(true, Ordering::Release);
+                        live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                    }
+                    continue;
+                }
                 match &m.op {
                     MutationOp::Delete => {
                         state.index.remove_doc(doc_id);
@@ -253,27 +346,42 @@ impl JsonBitmapStore {
                         }
                     }
                 }
-                state.record_commit(commit.commit_ts.get(), vec![doc_id]);
+                state.record_commit(commit_ts, vec![doc_id]);
                 live.dirty.store(true, Ordering::Release);
-                live.last_ts
-                    .fetch_max(commit.commit_ts.get(), Ordering::AcqRel);
+                live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
             }
         }
     }
 
-    /// Atomically persists a single [`LiveJsonBitmap`] to `jbm-{id:08}.jbm` via `vfs`.
+    /// Atomically persists a single [`LiveJsonBitmap`] to `jbm-{id:08}.jbm` via `vfs` outside the
+    /// index lock, after ensuring WAL durability up to the stamped timestamp.
     pub(crate) fn persist_one(
         live: &LiveJsonBitmap,
         vfs: &dyn Vfs,
         through_ts: Timestamp,
+        make_durable: impl Fn(Timestamp) -> Result<()>,
     ) -> Result<()> {
         let _persist_guard = lock(&live.persist_lock);
-        let snap_ts = live.last_ts.load(Ordering::Acquire);
-        let ts = through_ts.get().max(snap_ts);
-        let bytes = {
+        if live.dropped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Snapshot the index and capture `snap_ts` under a brief read lock, then release the lock
+        // before WAL sync, serialization, and disk I/O so concurrent commits never stall.
+        let (snap, snap_ts) = {
             let state = read(&live.inner);
-            state.index.encode_with_ts(ts)?
+            if state.is_building() {
+                return Ok(());
+            }
+            (state.index.clone(), live.last_ts.load(Ordering::Acquire))
         };
+        let ts = through_ts.get().max(snap_ts);
+        make_durable(Timestamp::new(ts))?;
+        if live.dropped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let bytes = snap.encode_with_ts(ts)?;
+        drop(snap);
         let final_name = jbm_filename(live.id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = vfs.remove(&tmp_name);
@@ -282,8 +390,17 @@ impl JsonBitmapStore {
             f.append(&bytes)?;
             f.sync()?;
         }
+        if live.dropped.load(Ordering::Acquire) {
+            let _ = vfs.remove(&tmp_name);
+            return Ok(());
+        }
         vfs.rename(&tmp_name, &final_name)?;
         vfs.sync_dir()?;
+        if live.dropped.load(Ordering::Acquire) {
+            let _ = vfs.remove(&final_name);
+            let _ = vfs.sync_dir();
+            return Ok(());
+        }
         if live.last_ts.load(Ordering::Acquire) == snap_ts {
             live.dirty.store(false, Ordering::Release);
         }
@@ -293,16 +410,24 @@ impl JsonBitmapStore {
 
     /// Persists all dirty (or behind-`through_ts`) JSON bitmap indexes to disk (called on
     /// `checkpoint()` and `close()`).
-    pub(crate) fn persist_dirty(&self, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+    pub(crate) fn persist_dirty(
+        &self,
+        vfs: &dyn Vfs,
+        through_ts: Timestamp,
+        make_durable: impl Fn(Timestamp) -> Result<()>,
+    ) -> Result<()> {
         if self.count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
         let all: Vec<Arc<LiveJsonBitmap>> = read(&self.by_index).values().cloned().collect();
         for live in all {
+            if live.dropped.load(Ordering::Acquire) {
+                continue;
+            }
             if live.dirty.load(Ordering::Acquire)
                 || live.last_ts.load(Ordering::Acquire) < through_ts.get()
             {
-                Self::persist_one(&live, vfs, through_ts)?;
+                Self::persist_one(&live, vfs, through_ts, &make_durable)?;
             }
         }
         Ok(())
@@ -398,7 +523,7 @@ impl EngineInner {
         table: TableId,
         column: ColumnId,
         ts: Timestamp,
-    ) -> Result<JsonBitmapIndex> {
+    ) -> Result<(JsonBitmapIndex, bool)> {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
@@ -410,6 +535,9 @@ impl EngineInner {
         if let Some(lsm) = tbl.storage()
             && let Some(runs) = lsm.clean_column_runs_at(ts, &[slot])
             && let Ok(slot_u16) = u16::try_from(slot)
+            && runs
+                .iter()
+                .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
         {
             let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
             for run in runs {
@@ -436,12 +564,13 @@ impl EngineInner {
                 for shard in iter {
                     merged.merge_disjoint(shard);
                 }
-                return Ok(merged);
+                return Ok((merged, false));
             }
-            return build_json_bitmap_from_groups(&all_groups, slot_u16);
+            return Ok((build_json_bitmap_from_groups(&all_groups, slot_u16)?, false));
         }
 
         let mut idx = JsonBitmapIndex::new();
+        let mut saw_u64 = false;
         let cols = [column];
         let mut cursor = reader.scan(
             ts,
@@ -466,6 +595,8 @@ impl EngineInner {
                         if let Ok(doc_id) = u32::try_from(row_id.sequence) {
                             let json = validity[j].then_some(&v[j]);
                             idx.insert_doc_json(doc_id, json);
+                        } else {
+                            saw_u64 = true;
                         }
                     }
                 }
@@ -473,6 +604,8 @@ impl EngineInner {
                     for row_id in &batch.row_ids {
                         if let Ok(doc_id) = u32::try_from(row_id.sequence) {
                             idx.insert_doc_json(doc_id, None);
+                        } else {
+                            saw_u64 = true;
                         }
                     }
                 }
@@ -481,23 +614,45 @@ impl EngineInner {
                 break;
             }
         }
-        Ok(idx)
+        Ok((idx, saw_u64))
     }
 
-    /// Called on `Engine::open()`: loads every live [`rizzdb_core::IndexKind::JsonBitmap`] index directly from
-    /// its persisted `jbm-{id:08}.jbm` file if present, CRC-valid, and `persisted_ts >= visible_ts`;
-    /// otherwise rebuilds it from the recovered table and persists it.
+    /// Called on `Engine::open()`: sweeps orphaned `jbm-*.jbm` / `jbm-*.jbm.tmp` files not
+    /// belonging to a live JSON bitmap index in the recovered catalog, then loads every live
+    /// [`rizzdb_core::IndexKind::JsonBitmap`] index directly from its persisted `jbm-{id:08}.jbm`
+    /// file if present, CRC-valid, and `persisted_ts == visible_ts`; otherwise rebuilds it from
+    /// the recovered table and persists it.
     pub(crate) fn load_or_rebuild_json_bitmaps(&self) -> Result<()> {
         let cat = self.catalog_snapshot();
         let latest = cat.catalog.latest_catalog_version();
         let visible_ts = self.visible_ts();
         let mut defs: Vec<IndexDef> = Vec::new();
         for entry in &cat.catalog.indexes {
-            if entry.def.is_json_bitmap() && !cat.catalog.index_dropped(latest, entry.def.id) {
+            if entry.def.is_json_bitmap()
+                && !cat.catalog.index_dropped(latest, entry.def.id)
+                && cat.catalog.table_def(latest, entry.def.table).is_ok()
+            {
                 defs.push(entry.def.clone());
             }
         }
         drop(cat);
+
+        // Sweep orphan `.jbm` and `.jbm.tmp` files left behind by a crash during CREATE/DROP.
+        let live_names: HashSet<String> = defs.iter().map(|d| jbm_filename(d.id)).collect();
+        let mut removed_any = false;
+        if let Ok(entries) = self.vfs.list() {
+            for name in entries {
+                let is_jbm_artifact = name.starts_with("jbm-")
+                    && (name.ends_with(".jbm") || name.ends_with(".jbm.tmp"));
+                if is_jbm_artifact && !live_names.contains(&name) {
+                    let _ = self.vfs.remove(&name);
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            let _ = self.vfs.sync_dir();
+        }
 
         for def in defs {
             let Some(col) = def.json_bitmap_column() else {
@@ -505,6 +660,8 @@ impl EngineInner {
             };
             let file_name = jbm_filename(def.id);
             let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
+                // Exact equality `persisted_ts == visible_ts` rejects both stale sidecars and
+                // future/uncommitted sidecars from a crash before WAL durability.
                 self.vfs
                     .open_read(&file_name)
                     .ok()
@@ -513,7 +670,7 @@ impl EngineInner {
                         rf.read_at(0, len).ok()
                     })
                     .and_then(|bytes| JsonBitmapIndex::decode_with_ts(&bytes).ok())
-                    .filter(|(persisted_ts, _)| *persisted_ts >= visible_ts.get())
+                    .filter(|(persisted_ts, _)| *persisted_ts == visible_ts.get())
             } else {
                 None
             };
@@ -525,21 +682,27 @@ impl EngineInner {
                     idx,
                     false,
                     Timestamp::new(persisted_ts),
-                    Timestamp::ZERO,
+                    visible_ts,
+                    false,
                 );
             } else {
-                let idx = self.build_json_bitmap_from_table(def.id, def.table, col, visible_ts)?;
-                let live =
-                    self.json_bitmaps
-                        .register(&def, col, idx, true, visible_ts, Timestamp::ZERO);
-                JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), visible_ts)?;
+                let (idx, saw_u64) =
+                    self.build_json_bitmap_from_table(def.id, def.table, col, visible_ts)?;
+                let live = self
+                    .json_bitmaps
+                    .register(&def, col, idx, true, visible_ts, visible_ts, saw_u64);
+                JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), visible_ts, |t| {
+                    self.lsm_env.make_durable(t)
+                })?;
             }
         }
         Ok(())
     }
 
-    /// Commits `CREATE INDEX ... USING BITMAP (json_col)`, builds the dynamic JSON path bitmap
-    /// index over existing rows, and persists `jbm-{id:08}.jbm` to disk.
+    /// Commits `CREATE INDEX ... USING BITMAP (json_col)`, pins `commit_ts` and registers a
+    /// `Building` commit buffer *before* dropping `CommitSection`, builds the dynamic JSON path
+    /// bitmap index over existing rows at `commit_ts`, replays all concurrent commits that landed
+    /// during the scan, and persists `jbm-{id:08}.jbm` to disk.
     pub(crate) fn create_json_bitmap_index_inner(
         &self,
         name: &str,
@@ -597,14 +760,66 @@ impl EngineInner {
             },
             |section| section.publish(&create, &[]),
         );
+        // Pin `commit_ts` and register the `Building` buffer while still holding `CommitSection`
+        // so GC cannot prune `commit_ts` and no concurrent commit can slip past the backfill.
+        let pin = SnapshotRegistry::pin_current(
+            &self.snapshots.registry,
+            &self.commit.visible_ts,
+            PinKind::Maintenance(MaintenancePurpose::Build),
+            &*self.config.clock,
+        );
+        debug_assert_eq!(pin.ts(), commit_ts, "published under CommitSection");
+        let live = self.json_bitmaps.register_building(&def, column, commit_ts);
         drop(section);
         drop(previous);
 
-        let idx = self.build_json_bitmap_from_table(def.id, table, column, commit_ts)?;
-        let live = self
-            .json_bitmaps
-            .register(&def, column, idx, true, commit_ts, commit_ts);
-        JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), commit_ts)?;
+        let built = self.build_json_bitmap_from_table(def.id, table, column, commit_ts);
+        drop(pin);
+        let (idx, saw_u64) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                self.json_bitmaps.remove_index(def.id, self.vfs.as_ref());
+                return Err(e);
+            }
+        };
+
+        {
+            let mut state = write(&live.inner);
+            if live.dropped.load(Ordering::Acquire) {
+                return Ok((def.id, commit_ts));
+            }
+            state.index = idx;
+            state.has_u64_row_ids |= saw_u64;
+            let buffered = state.build_buffer.take().unwrap_or_default();
+            for (op_ts, ops) in buffered {
+                if op_ts <= commit_ts.get() {
+                    continue;
+                }
+                let mut touched_docs = Vec::with_capacity(ops.len());
+                for op in ops {
+                    match op {
+                        BufferedJbmOp::Delete(doc_id) => {
+                            state.index.remove_doc(doc_id);
+                            touched_docs.push(doc_id);
+                        }
+                        BufferedJbmOp::Put { doc_id, json } => {
+                            state.index.insert_doc_json(doc_id, json.as_ref());
+                            touched_docs.push(doc_id);
+                        }
+                    }
+                }
+                if !touched_docs.is_empty() {
+                    state.record_commit(op_ts, touched_docs);
+                }
+            }
+            live.dirty.store(true, Ordering::Release);
+        }
+
+        if !live.dropped.load(Ordering::Acquire) {
+            JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), self.visible_ts(), |t| {
+                self.lsm_env.make_durable(t)
+            })?;
+        }
         Ok((def.id, commit_ts))
     }
 }
@@ -709,13 +924,14 @@ fn match_json_range_row(
 }
 
 impl crate::Txn<'_> {
-    /// Collects own-write `(doc_id, Option<&Value>)` entries for `(table, column)`.
+    /// Collects own-write `(doc_id_bm, has_u64_row_ids, Option<Value>)` entries for `(table, column)`.
     fn own_json_writes(
         &self,
         table: TableId,
         column: ColumnId,
-    ) -> (RoaringBitmap, HashMap<u32, Option<Value>>) {
+    ) -> (RoaringBitmap, bool, HashMap<u32, Option<Value>>) {
         let mut bm = RoaringBitmap::new();
+        let mut has_u64 = false;
         let mut map = HashMap::new();
         for ((_, id), op) in self
             .writes
@@ -736,9 +952,11 @@ impl crate::Txn<'_> {
                     WriteOp::Delete(..) => None,
                 };
                 map.insert(doc_id, val);
+            } else {
+                has_u64 = true;
             }
         }
-        (bm, map)
+        (bm, has_u64, map)
     }
 
     /// Evaluates a conjunction of [`JsonBitmapPred`]s on `index` at the transaction's snapshot
@@ -774,8 +992,23 @@ impl crate::Txn<'_> {
                     requested: read_ts,
                     coverage: None,
                 })?;
+            let (own_bm, own_has_u64, own_map) = self.own_json_writes(table, col);
+            if own_has_u64 {
+                return Err(Error::NotCovered {
+                    table,
+                    requested: read_ts,
+                    coverage: None,
+                });
+            }
             let (mut hits, uncertain, dirty) = {
                 let state = read(&live.inner);
+                if state.is_building() || state.has_u64_row_ids {
+                    return Err(Error::NotCovered {
+                        table,
+                        requested: read_ts,
+                        coverage: None,
+                    });
+                }
                 let Some(dirty) = state.dirty_after(read_ts.get()) else {
                     return Err(Error::NotCovered {
                         table,
@@ -806,7 +1039,6 @@ impl crate::Txn<'_> {
                 (hits, unc, dirty)
             };
 
-            let (own_bm, own_map) = self.own_json_writes(table, col);
             let mut recheck = dirty;
             recheck |= &own_bm;
             recheck |= &uncertain;
@@ -912,12 +1144,26 @@ impl crate::Txn<'_> {
                     requested: read_ts,
                     coverage: None,
                 })?;
-            let (own_bm, own_map) = self.own_json_writes(table, col);
+            let (own_bm, own_has_u64, own_map) = self.own_json_writes(table, col);
+            if own_has_u64 {
+                return Err(Error::NotCovered {
+                    table,
+                    requested: read_ts,
+                    coverage: None,
+                });
+            }
             let base_u32 = base.map(Candidates::to_u32);
             let not_u32 = base_not.map(Candidates::to_u32);
 
             let (mut matched, mut count_maps, recheck) = {
                 let state = read(&live.inner);
+                if state.is_building() || state.has_u64_row_ids {
+                    return Err(Error::NotCovered {
+                        table,
+                        requested: read_ts,
+                        coverage: None,
+                    });
+                }
                 let Some(dirty) = state.dirty_after(read_ts.get()) else {
                     return Err(Error::NotCovered {
                         table,

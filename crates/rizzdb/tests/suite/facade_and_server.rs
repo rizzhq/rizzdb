@@ -2153,3 +2153,197 @@ fn insert_rows_batches_with_live_columns_atomicity_and_durability() {
     assert_eq!(all.row(3).get_str("tag").unwrap(), Some("gamma"));
     reopened.close().unwrap();
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // inspects and corrupts persisted .fts/.jbm files on disk
+fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_propagates_corruption()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        db.execute(
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                obsolete TEXT,
+                title TEXT NOT NULL,
+                attrs JSON
+            )",
+        )
+        .unwrap();
+        db.execute("CREATE FULLTEXT INDEX idx_items_fts ON items (title)")
+            .unwrap();
+        db.execute("CREATE INDEX idx_items_json ON items USING BITMAP (attrs)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO items VALUES (1, 'old', 'Titanium Laptop', JSON '{\"brand\":\"nord\"}')",
+        )
+        .unwrap();
+        db.execute("ALTER TABLE items DROP COLUMN obsolete")
+            .unwrap();
+        db.execute("ALTER TABLE items ADD COLUMN tier TEXT DEFAULT 'standard'")
+            .unwrap();
+        db.execute(
+            "INSERT INTO items VALUES (2, 'Carbon Laptop', JSON '{\"brand\":\"aether\"}', 'pro')",
+        )
+        .unwrap();
+
+        // 1. Database::fts_search must project only live_columns() and conform added-column defaults.
+        let res = db.fts_search("idx_items_fts", "laptop", 10).unwrap();
+        assert_eq!(res.total_hits, 2);
+        let col_names: Vec<&str> = res.rows.columns().iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(col_names, vec!["id", "title", "attrs", "tier"]);
+        let mut by_id = std::collections::HashMap::new();
+        for i in 0..res.rows.len() {
+            let r = res.rows.row(i);
+            let id = r.get_i64("id").unwrap().unwrap();
+            let tier = r.get_str("tier").unwrap().unwrap().to_owned();
+            by_id.insert(id, tier);
+        }
+        assert_eq!(by_id.get(&1).map(String::as_str), Some("standard"));
+        assert_eq!(by_id.get(&2).map(String::as_str), Some("pro"));
+        db.close().unwrap();
+    }
+
+    // 2. Plant orphan .fts/.jbm/.tmp files.
+    let fts_path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("fts"))
+        .expect("persisted .fts file");
+    let orphans = [
+        dir.path().join("fts-00000099.fts"),
+        dir.path().join("fts-00000099.fts.tmp"),
+        dir.path().join("jbm-00000099.jbm"),
+        dir.path().join("jbm-00000099.jbm.tmp"),
+    ];
+    for p in &orphans {
+        std::fs::write(p, b"orphan").unwrap();
+    }
+
+    // Reopen must sweep all orphans and serve live data cleanly.
+    {
+        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        for p in &orphans {
+            assert!(!p.exists(), "orphan file must be swept on open: {p:?}");
+        }
+        assert_eq!(
+            db.fts_search("idx_items_fts", "laptop", 10)
+                .unwrap()
+                .total_hits,
+            2
+        );
+        let real_q = db
+            .query("SELECT id FROM items WHERE attrs->>'brand' = 'nord'")
+            .unwrap();
+        assert_eq!(real_q.len(), 1);
+        db.close().unwrap();
+    }
+
+    // 3. Corrupt an uncached dictionary block on disk (header + footer + sparse index stay valid)
+    //    -> lazy search must return StorageCorrupted instead of silently returning 0 hits!
+    {
+        let mut raw = std::fs::read(&fts_path).unwrap();
+        let footer_off = raw.len() - 76;
+        let dict_idx_off =
+            u64::from_le_bytes(raw[footer_off + 44..footer_off + 52].try_into().unwrap()) as usize;
+        let corrupt_at = dict_idx_off - 6;
+        raw[corrupt_at] ^= 0xff;
+        std::fs::write(&fts_path, &raw).unwrap();
+    }
+    {
+        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let err = db.fts_search("idx_items_fts", "laptop", 10).unwrap_err();
+        assert!(
+            matches!(err, rizzdb::Error::StorageCorrupted { .. }),
+            "corrupted dict block must return StorageCorrupted, got {err:?}"
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // spawns concurrent writer thread against Database facade
+fn online_fts_and_json_bitmap_builds_catch_up_concurrent_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        std::sync::Arc::new(Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap());
+    db.execute(
+        "CREATE TABLE catalog (
+            id INT PRIMARY KEY,
+            title TEXT NOT NULL,
+            meta JSON NOT NULL
+        )",
+    )
+    .unwrap();
+
+    // Seed 2,000 initial rows so the backfill scan runs long enough to overlap concurrent commits.
+    let mut seed_rows = Vec::with_capacity(2_000);
+    for i in 1..=2_000i64 {
+        let title = format!("Baseline Product {i} Ultrabook");
+        seed_rows.push(vec![
+            Value::Int64(i),
+            Value::text(&title),
+            Value::Json(
+                rizzdb_core::Json::parse(&format!(r#"{{"batch":"seed","tier":{}}}"#, i % 5))
+                    .unwrap(),
+            ),
+        ]);
+    }
+    db.insert_rows("catalog", seed_rows).unwrap();
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committed = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let db_w = std::sync::Arc::clone(&db);
+    let stop_w = std::sync::Arc::clone(&stop);
+    let committed_w = std::sync::Arc::clone(&committed);
+
+    let writer = std::thread::spawn(move || {
+        let mut next_id = 10_000i64;
+        while !stop_w.load(std::sync::atomic::Ordering::Acquire) || next_id < 10_040 {
+            let sql = format!(
+                "INSERT INTO catalog VALUES ({next_id}, 'ConcurrentToken{next_id} Quantum', JSON '{{\"batch\":\"live\",\"seq\":{next_id}}}')"
+            );
+            db_w.execute(&sql).unwrap();
+            next_id += 1;
+            committed_w.store(next_id - 10_000, std::sync::atomic::Ordering::Release);
+            if next_id >= 10_200 {
+                break;
+            }
+        }
+    });
+
+    // Build BOTH FTS and JSON bitmap indexes while the writer is actively committing.
+    db.execute("CREATE FULLTEXT INDEX idx_cat_fts ON catalog (title)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_cat_jbm ON catalog USING BITMAP (meta)")
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    writer.join().unwrap();
+
+    let n_live = committed.load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        n_live >= 40,
+        "expected >= 40 concurrent commits, got {n_live}"
+    );
+
+    // Every single concurrently committed row must be indexed in both FTS and JSON bitmap!
+    let fts_hits = db.fts_search("idx_cat_fts", "quantum", 500).unwrap();
+    assert_eq!(
+        fts_hits.total_hits, n_live as u64,
+        "FTS index lost concurrent commits during online build"
+    );
+    let jbm_rows = db
+        .query("SELECT id FROM catalog WHERE meta->>'batch' = 'live'")
+        .unwrap();
+    assert_eq!(
+        jbm_rows.len(),
+        n_live as usize,
+        "JSON bitmap index lost concurrent commits during online build"
+    );
+    let table_total = db.query("SELECT COUNT(*) AS cnt FROM catalog").unwrap();
+    assert_eq!(
+        table_total.row(0).get_i64("cnt").unwrap(),
+        Some(2_000 + n_live)
+    );
+}

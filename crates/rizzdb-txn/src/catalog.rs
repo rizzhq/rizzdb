@@ -211,7 +211,7 @@ impl Catalog {
         self.indexes
             .iter()
             .take_while(|e| e.version <= version)
-            .find(|e| e.def.name == name)
+            .find(|e| e.def.name == name && !self.index_dropped(version, e.def.id))
             .map(|e| e.def.id)
     }
 

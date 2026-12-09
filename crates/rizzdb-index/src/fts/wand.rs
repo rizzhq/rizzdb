@@ -799,18 +799,18 @@ pub(super) fn score_top_k(
     }
 }
 
-/// Brute-force full-corpus BM25 reference scorer used by differential unit tests to prove
-/// [`score_top_k`] is bit-exact without any candidate cap.
-#[cfg(test)]
-pub(super) fn score_top_k_brute_force(
+/// Scores `matched` documents with exact BM25 using a custom document-length lookup (used for
+/// MVCC / uncommitted-write overlays and sparse `doc_id >= MAX_DENSE_DOC_LENGTHS` indexes).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn score_top_k_with_dl_fn(
     matched: &RoaringBitmap,
     resolved: &[ResolvedToken],
     doc_count: u64,
     total_doc_len: u64,
-    doc_lengths: &[u16],
+    doc_len: impl Fn(u32) -> u16,
     limit: usize,
 ) -> Vec<(u32, f32)> {
-    if limit == 0 || matched.is_empty() || resolved.is_empty() {
+    if limit == 0 || matched.is_empty() || resolved.is_empty() || doc_count == 0 {
         return Vec::new();
     }
     let n_docs = doc_count as f32;
@@ -824,7 +824,7 @@ pub(super) fn score_top_k_brute_force(
         .collect();
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     for doc_id in matched.iter() {
-        let dl = doc_len_of(doc_lengths, doc_id);
+        let dl = doc_len(doc_id).max(1);
         let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * f32::from(dl) / avgdl);
         let mut score = 0.0_f32;
         for (rt, &idf) in resolved.iter().zip(&idfs) {
@@ -852,4 +852,25 @@ pub(super) fn score_top_k_brute_force(
         heap_push_top_k(&mut heap, limit, ScoredDoc { score, doc_id });
     }
     finish_heap(heap, limit)
+}
+
+/// Brute-force full-corpus BM25 reference scorer used by differential unit tests to prove
+/// [`score_top_k`] is bit-exact without any candidate cap.
+#[cfg(test)]
+pub(super) fn score_top_k_brute_force(
+    matched: &RoaringBitmap,
+    resolved: &[ResolvedToken],
+    doc_count: u64,
+    total_doc_len: u64,
+    doc_lengths: &[u16],
+    limit: usize,
+) -> Vec<(u32, f32)> {
+    score_top_k_with_dl_fn(
+        matched,
+        resolved,
+        doc_count,
+        total_doc_len,
+        |doc_id| doc_len_of(doc_lengths, doc_id),
+        limit,
+    )
 }

@@ -312,3 +312,177 @@ fn sql_fts_prepared_params_describe_and_errors() {
     );
     assert_eq!(by_cols, by_name);
 }
+
+#[test]
+fn sql_fts_topk_projected_boolean_and_mvcc_own_writes() {
+    use rizzdb_core::{Error, Row};
+    use rizzdb_query::execute_sql_in_txn;
+    use std::time::Duration;
+
+    let engine = setup_docs();
+
+    // 1. Top-K fast path with a second projected fts_match() predicate must NOT flip true -> false.
+    let projected = query_rows(
+        &engine,
+        "SELECT id, fts_match('oled') AS has_oled
+         FROM docs
+         WHERE fts_match('laptop')
+         ORDER BY bm25() DESC
+         LIMIT 3",
+    );
+    assert_eq!(projected.len(), 3);
+    let row1 = projected
+        .iter()
+        .find(|r| r[0] == Value::Int64(1))
+        .expect("doc 1 (NordTech OLED Ultrabook) must be in laptop hits");
+    assert_eq!(
+        row1[1],
+        Value::Bool(true),
+        "projected fts_match('oled') must be true for doc 1"
+    );
+    let row2 = projected
+        .iter()
+        .find(|r| r[0] == Value::Int64(2))
+        .expect("doc 2 must be in laptop hits");
+    assert_eq!(row2[1], Value::Bool(false));
+
+    // Also test LIMIT 1 when the top-ranked laptop doc itself matches 'oled'.
+    execute_sql(
+        &engine,
+        "UPDATE docs SET title = 'Laptop OLED' WHERE id = 1",
+    )
+    .unwrap();
+    let top1 = query_rows(
+        &engine,
+        "SELECT id, fts_match('oled') AS has_oled
+         FROM docs
+         WHERE fts_match('laptop')
+         ORDER BY bm25() DESC
+         LIMIT 1",
+    );
+    assert_eq!(top1, vec![vec![Value::Int64(1), Value::Bool(true)]]);
+
+    // 2. Snapshot isolation: capture baseline BM25 scores and membership inside an open txn,
+    //    then mutate the table concurrently from outside.
+    let mut tx = engine.begin();
+    let baseline = tx.fts_search("idx_docs_fts", "laptop", None, 2).unwrap();
+    let baseline_scores: Vec<(i64, f32)> = baseline
+        .rows
+        .iter()
+        .map(|(s, r)| {
+            let id = match r.values()[0] {
+                Value::Int64(v) => v,
+                _ => panic!("expected Int64"),
+            };
+            (id, *s)
+        })
+        .collect();
+    assert_eq!(baseline.total_hits, 3);
+    assert_eq!(baseline_scores.len(), 2);
+    assert_eq!(baseline_scores[0].0, 1);
+
+    // Concurrent commits AFTER `tx`'s snapshot: delete top doc (#1), update #2, insert #7.
+    execute_sql(&engine, "DELETE FROM docs WHERE id = 1").unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE docs SET title = 'Desktop Tower', body = 'desktop only' WHERE id = 2",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO docs VALUES (7, 'laptop', 2000, 'Laptop', 'laptop')",
+    )
+    .unwrap();
+
+    // `tx` must still see the exact pre-mutation total_hits, matched docs, and bit-exact BM25 scores!
+    let snap_again = tx.fts_search("idx_docs_fts", "laptop", None, 2).unwrap();
+    assert_eq!(snap_again.total_hits, 3);
+    let snap_scores: Vec<(i64, f32)> = snap_again
+        .rows
+        .iter()
+        .map(|(s, r)| {
+            let id = match r.values()[0] {
+                Value::Int64(v) => v,
+                _ => panic!("expected Int64"),
+            };
+            (id, *s)
+        })
+        .collect();
+    assert_eq!(
+        snap_scores, baseline_scores,
+        "snapshot BM25 scores and ranking must be unaffected by post-snapshot commits"
+    );
+    let snap_sql = match execute_sql_in_txn(
+        &mut tx,
+        "SELECT id FROM docs WHERE fts_match('laptop') ORDER BY bm25() DESC LIMIT 3",
+    )
+    .unwrap()
+    {
+        SqlResult::Query(rs) => rs.to_rows(),
+        other => panic!("expected Query, got {other:?}"),
+    };
+    assert_eq!(snap_sql.len(), 3);
+    assert_eq!(snap_sql[0][0], Value::Int64(1));
+
+    // 3. Uncommitted own writes: insert a new doc, delete doc #1, update doc #3 -> verify own-write
+    //    visibility AND top-K refill inside `tx`!
+    let tbl = tx.table("docs").unwrap();
+    let doc1_row_id = baseline.ids[0];
+    tx.delete(tbl, doc1_row_id).unwrap();
+    tx.insert(
+        tbl,
+        Row::new(vec![
+            Value::Int64(99),
+            Value::text("laptop"),
+            Value::Int64(1500),
+            Value::text("Quantum Laptop"),
+            Value::text("quantum ultrabook"),
+        ]),
+    )
+    .unwrap();
+    let after_own = tx.fts_search("idx_docs_fts", "laptop", None, 2).unwrap();
+    // Original 3 minus deleted #1 plus inserted #99 = 3 hits; top-K=2 refills with #99 and #2/#5!
+    assert_eq!(after_own.total_hits, 3);
+    assert_eq!(after_own.rows.len(), 2);
+    let own_ids: Vec<i64> = after_own
+        .rows
+        .iter()
+        .map(|(_, r)| match r.values()[0] {
+            Value::Int64(v) => v,
+            _ => panic!("expected Int64"),
+        })
+        .collect();
+    assert!(!own_ids.contains(&1), "uncommitted delete must be excluded");
+    assert!(own_ids.contains(&99), "uncommitted insert must be visible");
+    let quantum = tx.fts_search("idx_docs_fts", "quantum", None, 5).unwrap();
+    assert_eq!(quantum.total_hits, 1);
+    assert_eq!(quantum.rows[0].1.values()[0], Value::Int64(99));
+    drop(tx);
+
+    // 4. SnapshotTooOld enforcement through Txn::guarded on fts_search & fts_rank_scored.
+    let clock = rizzdb_txn::SimClock::new();
+    let cfg = EngineConfig {
+        clock: clock.clone(),
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let aged_engine = Engine::create(Arc::new(SimVfs::new(4202)), cfg).unwrap();
+    execute_sql(
+        &aged_engine,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&aged_engine, "CREATE FULLTEXT INDEX idx_t ON t (body)").unwrap();
+    execute_sql(&aged_engine, "INSERT INTO t VALUES (1, 'hello world')").unwrap();
+    let expired = aged_engine.begin();
+    clock.advance(Duration::from_secs(16 * 60));
+    aged_engine.gc();
+    assert!(matches!(
+        expired.fts_search("idx_t", "hello", None, 5),
+        Err(Error::SnapshotTooOld { .. })
+    ));
+    assert!(matches!(
+        expired.fts_rank_scored("idx_t", "hello", None, 5),
+        Err(Error::SnapshotTooOld { .. })
+    ));
+}
