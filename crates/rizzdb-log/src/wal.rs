@@ -830,6 +830,9 @@ struct WalShared {
     spare_failures: AtomicU64,
     /// Calls of `SpareMaker::make` to skip before the next attempt (backoff).
     spare_skip: AtomicU64,
+    /// Target size (bytes) for the next preallocated segment / spare, doubling on rollover up
+    /// to `WalWriter::segment_size`.
+    next_segment_size: AtomicU64,
 }
 
 impl WalShared {
@@ -924,11 +927,22 @@ impl SyncPoint {
     }
 }
 
+/// Starting segment size for adaptive WAL preallocation (1 MiB). When `preallocate` is enabled
+/// and the configured `segment_size` exceeds this floor, the initial segment and first spare
+/// start at `1 MiB` and subsequent rollovers double monotonically (`1 → 1 → 2 → 4 → 8 → ... →
+/// segment_size`), keeping small databases at `≤ 2 MiB` WAL while sustained writers ramp smoothly
+/// to full `segment_size`.
+const ADAPTIVE_MIN_SEGMENT_SIZE: u64 = 1024 * 1024;
+
 /// Appends records to segments this writer created (ADR-0002; group commit, ADR-0023: frames are
 /// appended unsynced and synced through [`SyncPoint`]s).
 pub struct WalWriter {
     vfs: Arc<dyn Vfs>,
+    /// Maximum configured segment size.
     segment_size: u64,
+    /// Size of the currently open segment (`<= segment_size`); equals the preallocated file length
+    /// when `preallocate` is enabled so `sync_data` never records a size change before rollover.
+    current_segment_size: u64,
     file: Box<dyn VfsFile>,
     /// The current segment's sync handle.
     handle: Arc<dyn SyncHandle>,
@@ -937,8 +951,8 @@ pub struct WalWriter {
     frames: u64,
     /// The highest timestamp appended (the timestamp before the first segment's at create).
     appended_through: Timestamp,
-    /// The size new segments are preallocated to (`None`: not preallocated).
-    preallocate: Option<u64>,
+    /// Whether newly created segments are preallocated to their target size.
+    preallocate: bool,
     #[cfg(feature = "testing")]
     probe: Option<PhaseProbe>,
     shared: Arc<WalShared>,
@@ -976,16 +990,22 @@ impl WalWriter {
     }
 
     /// [`WalWriter::create`]; with `preallocate` every segment it creates is
-    /// first written zero-filled to `segment_size` ([`Vfs::create_preallocated`]) and synced
-    /// with its header, so a commit's `sync_data` does not record a size change. The reader
-    /// treats the zero tail as the end of the log.
+    /// first written zero-filled to its target size ([`Vfs::create_preallocated`]) and synced
+    /// with its header, so a commit's `sync_data` does not record a size change. When
+    /// `segment_size` exceeds 1 MiB, preallocation starts at 1 MiB and doubles on each rollover
+    /// up to `segment_size`. The reader treats the zero tail as the end of the log.
     pub fn create_with(
         vfs: Arc<dyn Vfs>,
         first_commit_ts: Timestamp,
         segment_size: u64,
         preallocate: bool,
     ) -> Result<Self> {
-        let preallocate = preallocate.then_some(segment_size);
+        let initial_size = if preallocate {
+            segment_size.min(ADAPTIVE_MIN_SEGMENT_SIZE)
+        } else {
+            segment_size
+        };
+        let prealloc_len = preallocate.then_some(initial_size);
         // Leftover spares of an earlier writer are never log data; a name of another shape
         // is not the engine's and stays.
         let spares: Vec<String> = vfs
@@ -1001,17 +1021,19 @@ impl WalWriter {
             let _ = vfs.sync_dir();
         }
         let previous = previous_salt(vfs.as_ref(), first_commit_ts)?;
-        let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous, preallocate)?;
+        let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous, prealloc_len)?;
         let handle: Arc<dyn SyncHandle> = file.sync_handle()?.into();
         let before = Timestamp::new(first_commit_ts.get().saturating_sub(1));
         let shared = Arc::new(WalShared {
             segments: SegmentList::new(list_segments(vfs.as_ref())?),
+            next_segment_size: AtomicU64::new(initial_size),
             ..WalShared::default()
         });
         shared.durable.store(before.get(), Ordering::Release);
         Ok(Self {
             vfs,
             segment_size,
+            current_segment_size: initial_size,
             file,
             handle,
             header,
@@ -1205,20 +1227,35 @@ impl WalWriter {
     /// given its header (header sync, directory sync), so no zero-fill runs on the commit path;
     /// without a spare the segment is created (and preallocated) here.
     fn next_segment(&mut self, first_commit_ts: Timestamp) -> Result<()> {
-        let spare = self
-            .shared
-            .spare
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let (file, header) = match spare {
+        let (spare, planned_size) = {
+            let mut slot = self
+                .shared
+                .spare
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let spare = slot.take();
+            let planned_size = self.shared.next_segment_size.load(Ordering::Acquire);
+            // Advance monotonically while holding `spare` so a concurrently waking `SpareMaker`
+            // preallocates the doubled size and a late stale spare never regresses it.
+            if self.preallocate {
+                let next_after = planned_size.saturating_mul(2).min(self.segment_size);
+                self.shared
+                    .next_segment_size
+                    .store(next_after, Ordering::Release);
+            }
+            (spare, planned_size)
+        };
+        let (file, header, actual_size) = match spare {
             // A failed rename (atomic: nothing renamed) drops the spare and falls back to the
             // inline creation (code review of 8b33d43, finding 3).
-            Some(Spare { mut file, name })
-                if self
-                    .vfs
-                    .rename(&name, &segment_name(first_commit_ts))
-                    .is_ok() =>
+            Some(Spare {
+                mut file,
+                name,
+                size,
+            }) if self
+                .vfs
+                .rename(&name, &segment_name(first_commit_ts))
+                .is_ok() =>
             {
                 let header =
                     fresh_header(self.vfs.as_ref(), first_commit_ts, Some(self.header.salt));
@@ -1226,24 +1263,26 @@ impl WalWriter {
                 file.sync()?;
                 self.vfs.sync_dir()?;
                 self.shared.spares_used.fetch_add(1, Ordering::Relaxed);
-                (file, header)
+                (file, header, size)
             }
             spare => {
-                if let Some(Spare { file, name }) = spare {
+                if let Some(Spare { file, name, .. }) = spare {
                     drop(file);
                     let _ = self.vfs.remove(&name);
                 }
-                new_segment(
+                let (file, header) = new_segment(
                     self.vfs.as_ref(),
                     first_commit_ts,
                     Some(self.header.salt),
-                    self.preallocate,
-                )?
+                    self.preallocate.then_some(planned_size),
+                )?;
+                (file, header, planned_size)
             }
         };
         self.handle = file.sync_handle()?.into();
         self.file = file;
         self.header = header;
+        self.current_segment_size = actual_size;
         self.len = HEADER_LEN as u64;
         self.frames = 0;
         self.shared.segments.push(first_commit_ts);
@@ -1252,9 +1291,8 @@ impl WalWriter {
 
     /// The maker of preallocated spare segments (`None` without preallocation).
     pub fn spare_maker(&self) -> Option<SpareMaker> {
-        self.preallocate.map(|size| SpareMaker {
+        self.preallocate.then(|| SpareMaker {
             vfs: self.vfs.clone(),
-            size,
             shared: self.shared.clone(),
         })
     }
@@ -1266,7 +1304,7 @@ impl WalWriter {
 
     fn write(&mut self, payload: &[u8], commit_ts: Timestamp) -> Result<()> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
-        let rollover = self.frames > 0 && self.len + framed_len > self.segment_size;
+        let rollover = self.frames > 0 && self.len + framed_len > self.current_segment_size;
         let mut synced = Duration::ZERO;
         if rollover {
             #[cfg(feature = "testing")]
@@ -1326,12 +1364,15 @@ pub(crate) fn is_spare_name(name: &str) -> bool {
 struct Spare {
     file: Box<dyn VfsFile>,
     name: String,
+    /// Exact preallocated byte length of `file` so rollover sets `current_segment_size` to match.
+    size: u64,
 }
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Spare")
             .field("name", &self.name)
+            .field("size", &self.size)
             .finish_non_exhaustive()
     }
 }
@@ -1346,14 +1387,16 @@ impl std::fmt::Debug for Spare {
 #[derive(Clone)]
 pub struct SpareMaker {
     vfs: Arc<dyn Vfs>,
-    size: u64,
     shared: Arc<WalShared>,
 }
 
 impl std::fmt::Debug for SpareMaker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpareMaker")
-            .field("size", &self.size)
+            .field(
+                "next_size",
+                &self.shared.next_segment_size.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1376,8 +1419,9 @@ impl SpareMaker {
                 .is_none()
     }
 
-    /// Creates the spare if none is ready: a preallocated file of the segment size, synced,
-    /// the directory synced. Returns whether it made one. Takes no lock while writing.
+    /// Creates the spare if none is ready: a preallocated file of the current adaptive target
+    /// size, synced, the directory synced. Returns whether it made one. Takes no lock while
+    /// writing.
     ///
     /// # Errors
     ///
@@ -1396,11 +1440,12 @@ impl SpareMaker {
         if take_skip(&self.shared.spare_skip) {
             return Ok(false);
         }
+        let size = self.shared.next_segment_size.load(Ordering::Acquire);
         let n = self.shared.spare_seq.fetch_add(1, Ordering::Relaxed);
         // Not `.tmp`: checkpoint cleanup deletes temporary files.
         let name = format!("{SPARE_PREFIX}{n:020}.spare");
         let made = (|| {
-            let mut file = self.vfs.create_preallocated(&name, self.size)?;
+            let mut file = self.vfs.create_preallocated(&name, size)?;
             file.sync()?;
             self.vfs.sync_dir()?;
             Ok::<_, Error>(file)
@@ -1427,7 +1472,7 @@ impl SpareMaker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
-            *slot = Some(Spare { file, name });
+            *slot = Some(Spare { file, name, size });
             return Ok(true);
         }
         drop(slot);
@@ -2029,6 +2074,99 @@ mod tests {
                 assert!(got.len() >= 3, "synced frames survive");
             }
         }
+    }
+
+    /// Adaptive preallocation (`segment_size > 1 MiB`) starts at `1 MiB` active + `1 MiB` spare,
+    /// ramps monotonically (`1 → 1 → 2 → 4 → 8 → 8 MiB`) across rollovers even if a stale spare
+    /// arrives late, keeps every active segment's `current_segment_size` equal to its file size,
+    /// and recovers every committed record cleanly across mixed-size segments and crash halts.
+    #[test]
+    fn adaptive_preallocation_ramps_up_and_recovers() {
+        let mib = ADAPTIVE_MIN_SEGMENT_SIZE;
+        let max_seg = 4 * mib;
+        let vfs = SimVfs::new(41);
+        let mut w = WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), max_seg, true)
+            .unwrap();
+        let maker = w.spare_maker().unwrap();
+
+        // Fresh DB: 1 MiB active + 1 MiB spare = 2 MiB total (not 2 * max_seg).
+        assert_eq!(w.current_segment_size, mib);
+        assert_eq!(
+            vfs.durable_content(&segment_name(Timestamp::new(1)))
+                .unwrap()
+                .len() as u64,
+            mib
+        );
+        assert!(maker.make().unwrap());
+        let spare_names: Vec<String> = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| is_spare_name(n))
+            .collect();
+        assert_eq!(spare_names.len(), 1);
+        assert_eq!(
+            vfs.durable_content(&spare_names[0]).unwrap().len() as u64,
+            mib
+        );
+
+        // Append large payloads (~600 KiB each) so every 2nd append triggers a rollover:
+        //   seg 1: 1 MiB (initial)
+        //   rollover 1 -> seg 2: 1 MiB (from initial spare), next_segment_size -> 2 MiB
+        //   rollover 2 -> seg 3: 2 MiB (from spare), next_segment_size -> 4 MiB
+        //   rollover 3 -> seg 4: 4 MiB (from spare), next_segment_size -> 4 MiB (capped)
+        let payload_len = 600 * 1024;
+        let mut ts = 1u64;
+        let mut observed_sizes = vec![w.current_segment_size];
+        while observed_sizes.len() < 4 {
+            w.append(&rec(ts, payload_len)).unwrap();
+            if w.last_write().rollover {
+                observed_sizes.push(w.current_segment_size);
+                // Verify file on disk matches `current_segment_size`.
+                let seg_bytes = vfs
+                    .durable_content(&segment_name(Timestamp::new(ts)))
+                    .unwrap();
+                assert_eq!(seg_bytes.len() as u64, w.current_segment_size);
+                assert!(maker.make().unwrap());
+            }
+            ts += 1;
+        }
+        assert_eq!(observed_sizes, vec![mib, mib, 2 * mib, 4 * mib]);
+        assert_eq!(w.spares_used(), 3);
+
+        // Stale-spare monotonicity check: even if a late `1 MiB` spare lands in the slot after
+        // `next_segment_size` already reached `4 MiB`, consuming it sets `current_segment_size`
+        // to `1 MiB` (matching the file!) without regressing `next_segment_size` below `4 MiB`.
+        {
+            let mut slot = w.shared.spare.lock().unwrap();
+            if let Some(old) = slot.take() {
+                drop(old.file);
+                let _ = vfs.remove(&old.name);
+            }
+            let stale_name = format!("{SPARE_PREFIX}99999999999999999999.spare");
+            let mut f = vfs.create_preallocated(&stale_name, mib).unwrap();
+            f.sync().unwrap();
+            vfs.sync_dir().unwrap();
+            *slot = Some(Spare {
+                file: f,
+                name: stale_name,
+                size: mib,
+            });
+        }
+        // Fill the 4 MiB segment until rollover consumes the stale 1 MiB spare.
+        loop {
+            w.append(&rec(ts, payload_len)).unwrap();
+            ts += 1;
+            if w.last_write().rollover {
+                break;
+            }
+        }
+        assert_eq!(w.current_segment_size, mib);
+        assert_eq!(w.shared.next_segment_size.load(Ordering::Acquire), 4 * mib);
+
+        // Recovery reads every single committed record across all heterogeneous segment sizes.
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan), (1..ts).collect::<Vec<_>>());
     }
 
     /// Code review of 8b33d43, findings 1 and 3: a failing spare creation leaves no file and

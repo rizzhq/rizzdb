@@ -6,6 +6,7 @@ created: 2026-11-02
 superseded-in-part-by: [ADR-0023, ADR-0036]
 amended-by: [ADR-0029, ADR-0035, ADR-0038]
 note: "amended in Phase 29a (one format check)"
+issues: [ISS-0144]
 ---
 
 # ADR-0018 — WAL format 2, manifest v2 and storage I/O
@@ -272,3 +273,19 @@ spec](../archive/phases/phase-29a-deletion.md), "Format check"; `wal::classify`,
   `Unsupported`). The frame pre-filter no longer filters on the payload format, so a CRC-valid
   frame of any payload format holds data.
 - WAL formats 1–5 and payload formats 1–5 have no constant, encoder or reason string left.
+
+### 2026-12-09, ISS-0144
+
+WAL segment preallocation (`DurableConfig::preallocate = true`) now sizes segments adaptively when
+`segment_size > 1 MiB` (`ADAPTIVE_MIN_SEGMENT_SIZE = 1024 * 1024`):
+
+- **Ramp-up schedule.** A newly opened `WalWriter` preallocates its initial active segment and
+  first spare at `1 MiB` (`2 MiB` total WAL instead of `2 × segment_size`, cutting fresh small-DB
+  default WAL footprint from `32 MiB` to `2 MiB`). Each rollover promotes the next segment (using
+  the promoted spare's actual file length for `current_segment_size`) and monotonically doubles
+  `next_segment_size` (`1 → 2 → 4 → 8 → ... → segment_size`, capped at `segment_size`).
+- **Invariants preserved.** Every preallocated segment is still zero-filled and synced before use
+  (zero commit-path size-growth `sync_data`), `WalReader` already accepts heterogeneous segment
+  lengths, and configurations with `preallocate == false` or `segment_size <= 1 MiB` keep exact
+  fixed sizing.
+

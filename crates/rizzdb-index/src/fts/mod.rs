@@ -82,7 +82,7 @@ use disk::{
     StreamWriter, flush_dict_block, write_posting_bm, write_posting_set,
     write_v4_header_and_doc_lengths, write_v4_sparse_and_footer,
 };
-use tokenize::tokenize_query;
+use tokenize::{TokenizeScratch, tokenize_query};
 use wand::{
     ResolvedToken, TokenBitmap, WAND_BLOCK_SHIFT, rebuild_block_min_dl, recompute_global_min,
     recompute_single_block_min, score_top_k,
@@ -232,6 +232,14 @@ pub struct FtsIndex {
     total_doc_len: u64,
 }
 
+/// Reusable scratch buffers for [`FtsIndex::insert_doc_with_scratch`], amortizing tokenization
+/// and term-list allocations across batched commits.
+#[derive(Default)]
+pub struct FtsInsertScratch {
+    tok: TokenizeScratch,
+    doc_terms: Vec<TermKey>,
+}
+
 impl FtsIndex {
     /// Creates an empty full-text index.
     pub fn new() -> Self {
@@ -266,55 +274,84 @@ impl FtsIndex {
             if let Some(ps) = self.postings.get_mut(tok) {
                 ps.insert(doc_id);
             }
-            key
-        } else {
-            let key: TermKey = StdArc::from(tok);
-            self.postings
-                .insert(StdArc::clone(&key), PostingSet::One(doc_id));
-            key
+            return key;
         }
+        let key: TermKey = StdArc::from(tok);
+        self.postings
+            .insert(StdArc::clone(&key), PostingSet::One(doc_id));
+        key
     }
 
     /// Inserts or replaces document `doc_id` with `title` (2× BM25 boost) and `body` text.
     pub fn insert_doc(&mut self, doc_id: u32, title: &str, body: &str) {
+        let mut scratch = FtsInsertScratch::default();
+        self.insert_doc_with_scratch(doc_id, title, body, &mut scratch);
+    }
+
+    /// Inserts or replaces document `doc_id` reusing caller-owned tokenization buffers across
+    /// batched commits.
+    pub fn insert_doc_with_scratch(
+        &mut self,
+        doc_id: u32,
+        title: &str,
+        body: &str,
+        scratch: &mut FtsInsertScratch,
+    ) {
         let idx = doc_id as usize;
         if idx < self.doc_lengths.len() && self.doc_lengths[idx] > 0 {
             self.remove_doc(doc_id);
         }
-        let title_tokens = tokenize(title, true);
-        let body_tokens = tokenize(body, true);
-        let mut seen_all: HashSet<&str> =
-            HashSet::with_capacity(title_tokens.len() + body_tokens.len());
-        let mut doc_terms: Vec<TermKey> =
-            Vec::with_capacity(title_tokens.len() + body_tokens.len());
+        scratch.tok.clear();
+        scratch.tok.tokenize_field(title, true);
+        scratch.tok.tokenize_field(body, false);
 
-        for tok in &title_tokens {
-            if seen_all.insert(tok.as_str()) {
-                let key = self.insert_delta_posting(tok.as_str(), doc_id);
-                if let Some(ps) = self.title_postings.get_mut(tok.as_str()) {
-                    ps.insert(doc_id);
-                } else {
-                    self.title_postings
-                        .insert(StdArc::clone(&key), PostingSet::One(doc_id));
-                }
-                doc_terms.push(key);
+        let tok_buf = scratch.tok.tok_buf.as_str();
+        scratch.tok.doc_tokens.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    tok_buf[a.1 as usize..a.2 as usize].cmp(&tok_buf[b.1 as usize..b.2 as usize])
+                })
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        scratch.tok.doc_tokens.dedup_by(|a, b| {
+            a.0 == b.0 && tok_buf[a.1 as usize..a.2 as usize] == tok_buf[b.1 as usize..b.2 as usize]
+        });
+
+        scratch.doc_terms.clear();
+        scratch.doc_terms.reserve(scratch.tok.doc_tokens.len());
+
+        for &(_, start, end, is_title) in &scratch.tok.doc_tokens {
+            if !is_title {
+                continue;
             }
-        }
-        let title_count = u32::try_from(doc_terms.len()).unwrap_or(u32::MAX);
-
-        for tok in &body_tokens {
-            if seen_all.insert(tok.as_str()) {
-                let key = self.insert_delta_posting(tok.as_str(), doc_id);
-                doc_terms.push(key);
+            let tok = &scratch.tok.tok_buf[start as usize..end as usize];
+            let key = self.insert_delta_posting(tok, doc_id);
+            if let Some(ps) = self.title_postings.get_mut(tok) {
+                ps.insert(doc_id);
+            } else {
+                self.title_postings
+                    .insert(StdArc::clone(&key), PostingSet::One(doc_id));
             }
+            scratch.doc_terms.push(key);
+        }
+        let title_count = u32::try_from(scratch.doc_terms.len()).unwrap_or(u32::MAX);
+
+        for &(_, start, end, is_title) in &scratch.tok.doc_tokens {
+            if is_title {
+                continue;
+            }
+            let tok = &scratch.tok.tok_buf[start as usize..end as usize];
+            let key = self.insert_delta_posting(tok, doc_id);
+            scratch.doc_terms.push(key);
         }
 
-        if !doc_terms.is_empty() {
-            self.delta_docs
-                .insert(doc_id, (doc_terms.into_boxed_slice(), title_count));
+        let unique_count = scratch.doc_terms.len();
+        if !scratch.doc_terms.is_empty() {
+            let boxed: Box<[TermKey]> = scratch.doc_terms.drain(..).collect();
+            self.delta_docs.insert(doc_id, (boxed, title_count));
         }
 
-        let dl = (seen_all.len().max(1)).min(u16::MAX as usize) as u16;
+        let dl = (unique_count.max(1)).min(u16::MAX as usize) as u16;
         if idx >= self.doc_lengths.len() {
             self.doc_lengths.resize(idx + 1, 0);
         }

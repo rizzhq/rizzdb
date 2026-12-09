@@ -105,17 +105,17 @@ fn append_col_text(row: &Row, c: ColumnId, out: &mut String) {
     }
 }
 
-/// Extracts `(title, body)` text from `row` for `columns` (`columns[0]` = title, `columns[1..]` = body).
-fn extract_title_body(row: &Row, columns: &[ColumnId]) -> (String, String) {
-    let mut title = String::new();
+/// Extracts `(title, body)` text from `row` into reusable `title` and `body` buffers
+/// (`columns[0]` = title, `columns[1..]` = body).
+fn extract_title_body_into(row: &Row, columns: &[ColumnId], title: &mut String, body: &mut String) {
+    title.clear();
+    body.clear();
     if let Some(&c) = columns.first() {
-        append_col_text(row, c, &mut title);
+        append_col_text(row, c, title);
     }
-    let mut body = String::new();
     for &c in columns.iter().skip(1) {
-        append_col_text(row, c, &mut body);
+        append_col_text(row, c, body);
     }
-    (title, body)
 }
 
 /// One live full-text index managed by the engine.
@@ -210,13 +210,62 @@ impl FtsStore {
 
     /// Applies committed row mutations to any fulltext indexes on the touched tables.
     pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if self.count.load(Ordering::Acquire) == 0 || commit.mutations.is_empty() {
             return;
         }
         let by_t = read(&self.by_table);
         if by_t.is_empty() {
             return;
         }
+        let mut title = String::new();
+        let mut body = String::new();
+        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+        let commit_ts = commit.commit_ts.get();
+
+        // Common fast path: all mutations in the commit target a single table (e.g. batched
+        // inserts), so lock each live full-text index once for the entire commit.
+        let first_table = commit.mutations[0].table;
+        if commit.mutations.iter().all(|m| m.table == first_table) {
+            let Some(indexes) = by_t.get(&first_table) else {
+                return;
+            };
+            for live in indexes {
+                let mut fts = write(&live.inner);
+                let mut touched = false;
+                for (m, img) in commit.mutations.iter().zip(images.iter()) {
+                    let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                        continue;
+                    };
+                    if let MutationOp::Patch { slots, .. } = &m.op
+                        && !slots.iter().any(|(c, _)| live.columns.contains(c))
+                    {
+                        continue;
+                    }
+                    match &m.op {
+                        MutationOp::Delete => {
+                            fts.remove_doc(doc_id);
+                        }
+                        MutationOp::Put(row) => {
+                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                            fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                        }
+                        MutationOp::Patch { .. } => {
+                            if let Some(row) = img {
+                                extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                                fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                            }
+                        }
+                    }
+                    touched = true;
+                }
+                if touched {
+                    live.dirty.store(true, Ordering::Release);
+                    live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                }
+            }
+            return;
+        }
+
         for (m, img) in commit.mutations.iter().zip(images.iter()) {
             let Some(indexes) = by_t.get(&m.table) else {
                 continue;
@@ -236,19 +285,18 @@ impl FtsStore {
                         fts.remove_doc(doc_id);
                     }
                     MutationOp::Put(row) => {
-                        let (title, body) = extract_title_body(row, &live.columns);
-                        fts.insert_doc(doc_id, &title, &body);
+                        extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                        fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                     }
                     MutationOp::Patch { .. } => {
                         if let Some(row) = img {
-                            let (title, body) = extract_title_body(row, &live.columns);
-                            fts.insert_doc(doc_id, &title, &body);
+                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                            fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                         }
                     }
                 }
                 live.dirty.store(true, Ordering::Release);
-                live.last_ts
-                    .fetch_max(commit.commit_ts.get(), Ordering::AcqRel);
+                live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
             }
         }
     }

@@ -2089,3 +2089,67 @@ fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
     );
     assert!(err.is_err());
 }
+
+#[test]
+fn insert_rows_batches_with_live_columns_atomicity_and_durability() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.execute(
+        "CREATE TABLE events (id INT PRIMARY KEY, obsolete TEXT, tag TEXT NOT NULL, score INT NOT NULL)",
+    )
+    .unwrap();
+    db.execute("CREATE INDEX idx_events_tag ON events USING ORDERED (tag, id)")
+        .unwrap();
+    db.execute("ALTER TABLE events DROP COLUMN obsolete")
+        .unwrap();
+
+    // 1. Sync batched insert maps live columns cleanly after DROP COLUMN.
+    let n = db
+        .insert_rows(
+            "events",
+            vec![
+                vec![Value::Int64(1), Value::text("alpha"), Value::Int64(10)],
+                vec![Value::Int64(2), Value::text("beta"), Value::Int64(20)],
+            ],
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+
+    // 2. Duplicate key inside batch rolls back the entire batch atomically.
+    let dup = db.insert_rows(
+        "events",
+        vec![
+            vec![Value::Int64(3), Value::text("gamma"), Value::Int64(30)],
+            vec![Value::Int64(2), Value::text("dup"), Value::Int64(99)],
+        ],
+    );
+    assert!(dup.is_err(), "duplicate key must fail batch");
+    let rows = db.query("SELECT id FROM events ORDER BY id").unwrap();
+    assert_eq!(rows.len(), 2, "failed batch must leave no partial inserts");
+
+    // 3. Async batched insert is immediately visible via secondary index and survives close/reopen.
+    let n2 = db
+        .insert_rows_with_durability(
+            "events",
+            vec![
+                vec![Value::Int64(3), Value::text("alpha"), Value::Int64(30)],
+                vec![Value::Int64(4), Value::text("gamma"), Value::Int64(40)],
+            ],
+            rizzdb::Durability::Async,
+        )
+        .unwrap();
+    assert_eq!(n2, 2);
+    let alpha = db
+        .query("SELECT id FROM events WHERE tag = 'alpha' ORDER BY id")
+        .unwrap();
+    assert_eq!(alpha.len(), 2);
+    db.close().unwrap();
+
+    let reopened = Database::open(dir.path()).unwrap();
+    let all = reopened
+        .query("SELECT id, tag, score FROM events ORDER BY id")
+        .unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.row(3).get_str("tag").unwrap(), Some("gamma"));
+    reopened.close().unwrap();
+}
