@@ -133,6 +133,7 @@ pub struct IndexBuildState {
 impl EngineInner {
     /// Registers the build of index `def` (created at `t0` over `table`) and spawns its task.
     pub(crate) fn register_build(&self, def: &IndexDef, table: &TableDef, t0: Timestamp) {
+        // lock: rank::MAINTENANCE (per-index online build job)
         let job = Arc::new(std::sync::Mutex::new(BuildJob::new(def, table, t0)));
         self.builds
             .builds

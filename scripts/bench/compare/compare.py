@@ -194,8 +194,8 @@ def queries(rows, cls):
         keys = rng.sample(range(1, rows + 1), 400)
         each = lambda sql: {"repeats": len(sql), "check": check}
         one = [insert(1) for _ in range(200)]
-        thousand = [insert(1000) for _ in range(5)]
-        five = [insert(5000) for _ in range(4)]
+        thousand = [insert(1000) for _ in range(WRITE_BATCH_1K_REPEATS)]
+        five = [insert(5000) for _ in range(WRITE_BATCH_5K_REPEATS)]
         update = [f"UPDATE facts SET amount = amount + 1 WHERE id = {k}" for k in keys[:200]]
         update_many = [f"UPDATE facts SET qty = qty + 1 WHERE amount <= {sel(0.01)}"] * 3
         delete = [f"DELETE FROM facts WHERE id = {k}" for k in keys[200:]]
@@ -242,6 +242,8 @@ def queries(rows, cls):
 
 
 BULK_LOAD = "bulk load of the three tables"
+WRITE_BATCH_1K_REPEATS = 5
+WRITE_BATCH_5K_REPEATS = 4
 # Concurrent single-row commits in the write class: 2, 8 and 32 connections at once, stopped
 # after `CONCURRENT_BUDGET_MS` so slow engines still report a steady rate and tail latency.
 CONCURRENT_WRITERS = (2, 8, 32)

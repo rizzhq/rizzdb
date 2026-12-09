@@ -221,6 +221,7 @@ impl SegmentList {
     /// A list holding `segments` (sorted here).
     pub fn new(mut segments: Vec<(Timestamp, String)>) -> Self {
         segments.sort();
+        // lock: leaf (WAL segment reader cache)
         Self(Arc::new(Mutex::new(segments)))
     }
 

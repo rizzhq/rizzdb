@@ -31,8 +31,8 @@ rand_chacha = "0.10"
 proptest = { version = "1", default-features = false, features = ["std"] }
 loom = "0.7"
 roaring = "0.10"
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 stats_alloc = "0.1"

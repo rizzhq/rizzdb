@@ -1,9 +1,8 @@
-Fixture of `cargo xtask check-disallowed` (Phase 29c, ADR-0041 decision 2): direct dependency
-edges of workspace members, as the script prints them from `cargo metadata` (`FROM -> TO
-(KIND)`). Only `rizzdb-txn` depends on `rizzdb-index`, and only `rizzdb-index` and `rizzdb-txn` on
-`rizzdb-base`; a crate's dev edge to itself is excepted; the two crates' own edges are
-allow-listed (review of items 4-5, finding 4). The script expects exactly the lines that end
-with a VIOLATION comment to be reported.
+Fixture of `cargo xtask check-disallowed` (ADR-0041): direct dependency edges of workspace
+members, as `cargo metadata` prints them (`FROM -> TO (KIND)`). Every workspace-to-workspace
+edge is allow-listed by layer, a crate's dev edge to itself is excepted, and `rizzdb-base` and
+`rizzdb-index` also allow-list their external dependencies. The check expects exactly the lines
+that end with a VIOLATION comment to be reported.
 rizzdb-txn -> rizzdb-base (normal)
 rizzdb-txn -> rizzdb-index (normal)
 rizzdb-txn -> rizzdb-txn (dev)
@@ -33,3 +32,17 @@ rizzdb-index -> proptest (normal) // VIOLATION: a test crate as a normal depende
 rizzdb-index -> serde_json (normal) // VIOLATION: a crate not on the list
 rizzdb-base -> roaring (normal) // VIOLATION: the foundation's list is shorter
 rizzdb-base -> proptest (dev) // VIOLATION: the foundation has no dev list
+rizzdb-core -> rizzdb-seed (dev)
+rizzdb-core -> rizzdb-log (normal) // VIOLATION: core has no normal workspace deps
+rizzdb-lsm -> rizzdb-core (normal)
+rizzdb-lsm -> rizzdb-txn (normal) // VIOLATION: lsm sits below txn
+rizzdb-query -> rizzdb-lsm (normal) // VIOLATION: query goes through txn, not lsm directly
+rizzdb-model -> rizzdb-query (normal) // VIOLATION: model must stay below log/txn/query
+rizzdb-otel -> rizzdb (normal)
+rizzdb-otel -> rizzdb-txn (normal) // VIOLATION: otel uses the public rizzdb facade
+rizzdb-demo-shop -> rizzdb (normal)
+rizzdb-demo-shop -> rizzdb-otel (normal)
+rizzdb-demo-shop -> rizzdb-txn (normal) // VIOLATION: demo-shop uses rizzdb and rizzdb-otel
+rizzdb-events -> rizzdb-txn (normal)
+rizzdb-events -> rizzdb-query (normal) // VIOLATION: events does not depend on query
+xtask -> rizzdb-core (normal) // VIOLATION: xtask has no workspace deps

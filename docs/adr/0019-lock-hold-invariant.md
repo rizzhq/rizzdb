@@ -5,6 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0034, ADR-0035, ADR-0041]
 note: "(Phase 10); (Phase 29c: the lock classes and the commit-section flag in `rizzdb-base`)"
+issues: [ISS-qxqz]
 ---
 
 # ADR-0019 — Lock-hold invariant
@@ -153,3 +154,13 @@ inside the commit section. The dependency lint of ADR-0041 decisions 2 and 7
 (`scripts/check-disallowed.sh`) keeps those crates to `rizzdb-index` and `rizzdb-txn`, and
 `rizzdb_txn::locks` re-exports only `BUCKETS`, `LockClass`, `LockStats`, `LockStatsSnapshot`,
 `WORK_BOUND` and `rank`, so the engine's API does not carry the flag's functions.
+
+### 2026-12-09, ISS-qxqz
+
+Added the token-level `std_locks` rule to `cargo xtask check-disallowed`
+(`tools/xtask/src/lint.rs`, proven by `tests/fixtures/locks/std_locks.rs`): every raw
+`std::sync::{Mutex, RwLock}` constructor and every `std::sync::RwLock` type in production code of
+engine crates (`rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-index`, `rizzdb-txn`,
+`rizzdb-query`) must either use `rizzdb_base::sync` or carry an explicit `// lock: <rank or leaf
+justification>` marker on the line itself or the line above. Existing engine locks were audited
+and annotated (flagging `bulk_gate` explicitly as a temporary unranked gate under `ADR-0051`).

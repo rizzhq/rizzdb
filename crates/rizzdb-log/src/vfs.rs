@@ -45,6 +45,7 @@ pub trait Vfs: Send + Sync {
     /// The default serializes the reads of one handle through a mutex over [`Vfs::open`];
     /// [`StdVfs`] and [`crate::SimVfs`] return lock-free shared handles.
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        // lock: leaf (serializes default VfsFile read_at fallback)
         Ok(Box::new(LockedRead(std::sync::Mutex::new(
             self.open(name)?,
         ))))
@@ -304,6 +305,7 @@ pub struct StdVfs {
 /// where `flock` is emulated by POSIX locks that do not exclude within one process (Linux NFS).
 #[cfg(unix)]
 static HELD_LOCKS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    // lock: leaf (process-wide HELD_LOCKS table)
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(unix)]
@@ -318,6 +320,7 @@ fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Pat
 /// creator, and did not get to sync. A later call syncs those among its path's ancestors.
 #[cfg(unix)]
 static OWED_SYNCS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    // lock: leaf (process-wide OWED_SYNCS table)
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(unix)]
@@ -759,6 +762,7 @@ struct ReadPool {
 impl ReadPool {
     fn new() -> Self {
         let queue: Arc<(Mutex<VecDeque<Arc<ReadBatch>>>, Condvar)> =
+            // lock: leaf (read_many worker queue)
             Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         for i in 0..READ_POOL_WORKERS {
             let queue = Arc::clone(&queue);
@@ -795,12 +799,14 @@ impl ReadPool {
 
     fn execute_work(&self, work: ReadWork) -> Result<Vec<Vec<u8>>> {
         let total = work.len();
+        // lock: leaf (read_many per-slot results)
         let results = (0..total).map(|_| Mutex::new(None)).collect();
         let batch = Arc::new(ReadBatch {
             work,
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             results,
+            // lock: leaf (read_many completion condvar)
             finished: (Mutex::new(false), Condvar::new()),
         });
         {

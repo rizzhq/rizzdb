@@ -522,6 +522,7 @@ struct CommitPipeline {
     priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
     /// manifest edit and advances the commit watermarks atomically.
+    // lock: temporary unranked direct bulk_load gate (ADR-0051)
     pub(crate) bulk_gate: std::sync::RwLock<()>,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) section: std::sync::Mutex<CommitSection>,

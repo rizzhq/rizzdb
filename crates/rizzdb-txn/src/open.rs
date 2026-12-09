@@ -220,8 +220,10 @@ impl EngineInner {
                 executor,
                 owned_executor,
                 weak: std::sync::Weak::new(),
+                // lock: leaf (background tasks map)
                 tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
                 background,
+                // lock: leaf (per-table storage tasks map)
                 storage_tasks: std::sync::Arc::new(std::sync::Mutex::new(Some(
                     std::collections::BTreeMap::new(),
                 ))),
@@ -234,6 +236,7 @@ impl EngineInner {
                 settle: crate::settle::SettleState::default(),
             },
             reps: crate::Representations {
+                // lock: leaf (representation maintenance mutex map)
                 maintenance: std::sync::Mutex::new(maintenance),
                 indexes: RwLock::new(indexes),
                 index_stats,
@@ -243,8 +246,11 @@ impl EngineInner {
                 anatomy: anatomy::AnatomyStats::default(),
                 commit_times: anatomy::CommitTimes::default(),
                 maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
+                // lock: leaf (commit priority condvar)
                 priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+                // lock: temporary unranked direct bulk_load gate (ADR-0051)
                 bulk_gate: std::sync::RwLock::new(()),
+                // lock: rank::COMMIT (CommitSection)
                 section: std::sync::Mutex::new(CommitSection {
                     durable,
                     conflicts: conflict::ConflictTable::default(),
@@ -264,7 +270,9 @@ impl EngineInner {
                 wal_segments,
             },
             checkpoint: crate::Checkpoints {
+                // lock: rank::CHECKPOINT_RUN
                 checkpoint_run: std::sync::Mutex::new(()),
+                // lock: rank::MANIFEST
                 manifest: std::sync::Mutex::new(checkpointer),
                 checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "testing")]
@@ -287,6 +295,7 @@ impl EngineInner {
                 conflict_horizon: AtomicU64::new(0),
                 version_horizon: AtomicU64::new(0),
                 registry: SnapshotRegistry::with_locks(locks.clone()),
+                // lock: rank::GC
                 gc: std::sync::Mutex::new(()),
                 retention: RetentionCounters::default(),
                 next_txn_id: AtomicU64::new(next_txn),
@@ -296,7 +305,9 @@ impl EngineInner {
             recovery,
             lsm_env,
             builds: crate::IndexBuilds {
+                // lock: leaf (active index builds map)
                 builds: std::sync::Mutex::default(),
+                // lock: leaf (failed index builds map)
                 build_failures: std::sync::Mutex::default(),
             },
             fts: crate::fts::FtsStore::new(),

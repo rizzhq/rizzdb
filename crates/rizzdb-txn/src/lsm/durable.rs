@@ -107,6 +107,7 @@ impl LsmAuthority {
         };
         Self {
             def,
+            // lock: leaf (LSM schema snapshot)
             schema: std::sync::Mutex::new(schema),
             // The definition a table opens with is the catalog's at `checkpoint_ts`: its drops
             // are in a durable system file (code review of items 2b and 3, finding 3).
@@ -125,11 +126,14 @@ impl LsmAuthority {
             publisher: Publisher::new(root),
             writer: Mutex::new(writer),
             retained: Mutex::new(RetainedLog::new(RETAINED_CAP)),
+            // lock: leaf (LSM durability watermarks)
             durability: std::sync::Mutex::new(Durability {
                 component,
                 ..Durability::default()
             }),
+            // lock: rank::MAINTENANCE (LSM flush serializer)
             flush: std::sync::Mutex::new(FlushState::default()),
+            // lock: leaf (per-tree compaction mutex map)
             compaction: std::sync::Mutex::default(),
             next_token: AtomicU64::new(1),
             replay_wal: AtomicU64::new(0),
@@ -141,10 +145,14 @@ impl LsmAuthority {
             install_hook: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             flush_hook: std::sync::Mutex::new(None),
+            // lock: leaf (per-tree corruption map)
             corrupt: std::sync::Mutex::default(),
+            // lock: leaf (index tree states map)
             index_states: std::sync::Mutex::new(index_states),
+            // lock: leaf (completed index tree set)
             complete: std::sync::Mutex::default(),
             any_corrupt: AtomicBool::new(false),
+            // lock: leaf (idle flush marks)
             flush_marks: std::sync::Mutex::default(),
             task_dead: AtomicBool::new(false),
             storage_news: AtomicBool::new(false),
@@ -922,6 +930,7 @@ impl LsmAuthority {
                         )?;
                     } else {
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        // lock: leaf (bulk_load work-stealing fallback slot)
                         let fallback = std::sync::Arc::new(std::sync::Mutex::new(Some(full_gb)));
                         let worker_slot = std::sync::Arc::clone(&fallback);
                         let _handle = exec.spawn(

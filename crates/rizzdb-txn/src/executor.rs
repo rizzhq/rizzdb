@@ -196,6 +196,7 @@ where
     let mut pending = Vec::with_capacity(iter.len());
     for f in iter {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // lock: leaf (one-shot task closure slot)
         let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
         let worker_slot = std::sync::Arc::clone(&slot);
         let _handle = executor.spawn(

@@ -84,6 +84,7 @@ impl SeededExecutor {
     pub fn new(seed: u64, clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::new(Shared {
+                // lock: leaf (seeded executor state)
                 state: Mutex::new(State {
                     tasks: BTreeMap::new(),
                     next_id: 0,

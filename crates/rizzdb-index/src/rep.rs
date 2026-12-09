@@ -150,6 +150,7 @@ impl RepControl {
             epoch: AtomicU64::new(0),
             rebuilds: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
+            // lock: leaf (representation lifecycle condvar)
             changed: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             persist: std::sync::Arc::default(),
         }

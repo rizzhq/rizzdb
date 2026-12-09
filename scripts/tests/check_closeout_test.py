@@ -263,6 +263,16 @@ class CloseoutPlanTest(unittest.TestCase):
             [lbl for lbl, _, _ in plan],
             ["fmt", "records check", "xtask check-disallowed", "clippy (affected)", "nextest (affected ci)"],
         )
+        clippy_cmd = plan[3][1]
+        self.assertIn("--workspace", clippy_cmd)
+        self.assertIn("rizzdb-bench", clippy_cmd)
+        nextest_cmd = plan[4][1]
+        self.assertIn("--workspace", nextest_cmd)
+        self.assertIn("-E", nextest_cmd)
+        self.assertEqual(
+            nextest_cmd[nextest_cmd.index("-E") + 1],
+            "package(rizzdb) | package(rizzdb-demo-shop) | package(rizzdb-otel) | package(rizzdb-query)",
+        )
         self.assertEqual(plan[-1][2], {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
 
         # Dev-dep edit (rizzdb-model) includes its direct dev-dependents without cascading through
