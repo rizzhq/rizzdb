@@ -479,3 +479,233 @@ fn ordered_index_strips_answered_prefix_and_range_residuals() {
         .to_rows();
     assert_eq!(got, expected);
 }
+
+struct WideGroupReader {
+    def: TableDef,
+    rows: usize,
+    batch: usize,
+    /// Modulo for distinct keys (`0` means every row has a distinct key).
+    distinct: usize,
+    text_len: usize,
+    pulled: Cell<usize>,
+}
+
+impl WideGroupReader {
+    fn new(rows: usize, batch: usize, distinct: usize, text_len: usize) -> Self {
+        let c = |name: &str, data_type| ColumnDef {
+            name: name.to_owned(),
+            data_type,
+            nullable: false,
+        };
+        Self {
+            def: TableDef {
+                id: TableId::ZERO,
+                name: "w".to_owned(),
+                columns: vec![
+                    c("k", DataType::Int64),
+                    c("t", DataType::Text),
+                    c("v1", DataType::Int64),
+                    c("v2", DataType::Int64),
+                    c("v3", DataType::Int64),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+                storage: Default::default(),
+                evolution: Default::default(),
+            },
+            rows,
+            batch,
+            distinct,
+            text_len,
+            pulled: Cell::new(0),
+        }
+    }
+
+    fn stream<'r>(&'r self, columns: Vec<ColumnId>) -> Batches<'r> {
+        let mut next = 0;
+        Box::new(std::iter::from_fn(move || {
+            if next >= self.rows {
+                return None;
+            }
+            self.pulled.set(self.pulled.get() + 1);
+            let to = (next + self.batch).min(self.rows);
+            let n = to - next;
+            let batch = Batch {
+                row_ids: (next..to).map(|i| RowId::new(i as u64)).collect(),
+                columns: columns
+                    .iter()
+                    .map(|c| match c.index() {
+                        // Wide stride (1_000_000) forces SparseGroups beyond MAX_SPAN = 65_536.
+                        0 => Column::new(
+                            ColumnVec::Int64(
+                                (next..to)
+                                    .map(|i| {
+                                        let g = if self.distinct == 0 {
+                                            i
+                                        } else {
+                                            i % self.distinct
+                                        };
+                                        i64::try_from(g).unwrap() * 1_000_000
+                                    })
+                                    .collect(),
+                            ),
+                            vec![true; n],
+                        ),
+                        1 => Column::new(
+                            ColumnVec::Text(
+                                (next..to)
+                                    .map(|i| {
+                                        let g = if self.distinct == 0 {
+                                            i
+                                        } else {
+                                            i % self.distinct
+                                        };
+                                        let mut s = format!("k{g:08}_");
+                                        if self.text_len > s.len() {
+                                            s.extend(std::iter::repeat_n(
+                                                'x',
+                                                self.text_len - s.len(),
+                                            ));
+                                        }
+                                        Arc::<str>::from(s)
+                                    })
+                                    .collect(),
+                            ),
+                            vec![true; n],
+                        ),
+                        _ => Column::new(
+                            ColumnVec::Int64((next..to).map(|i| (i % 100) as i64).collect()),
+                            vec![true; n],
+                        ),
+                    })
+                    .collect(),
+            };
+            next = to;
+            Some(Ok(batch))
+        }))
+    }
+}
+
+impl Reader for WideGroupReader {
+    fn table_id(&self, _name: &str) -> Result<TableId> {
+        Ok(TableId::ZERO)
+    }
+    fn table_def(&self, _t: TableId) -> Result<TableDef> {
+        Ok(self.def.clone())
+    }
+    fn indexes_of(&self, _t: TableId) -> Vec<IndexDef> {
+        Vec::new()
+    }
+    fn scan(&self, _t: TableId) -> Result<Vec<(RowId, Row)>> {
+        unsupported()
+    }
+    fn get_by_pk(&self, _t: TableId, _key: &[Value]) -> Result<Option<(RowId, Row)>> {
+        unsupported()
+    }
+    fn scan_range(&self, _t: TableId, _range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        unsupported()
+    }
+    fn table_columns<'r>(
+        &'r self,
+        _t: TableId,
+        columns: &'r [ColumnId],
+        _filter: &'r [ValueRange],
+    ) -> Result<Batches<'r>> {
+        Ok(self.stream(columns.to_vec()))
+    }
+    fn rows<'r>(&'r self, _t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        Ok(self.stream(columns.to_vec()))
+    }
+}
+
+/// Wide-span `Int64` `GROUP BY` (`SparseGroups::Zero`, `One`, `Two`, and `Many`) must charge
+/// `QueryMemoryPool` incrementally during `fold` so an over-budget query aborts mid-scan rather
+/// than scanning the entire table first.
+#[test]
+fn sparse_int64_group_by_enforces_memory_budget_mid_scan() {
+    use rizzdb_query::{QueryMemoryPool, execute};
+
+    let pool = QueryMemoryPool::new(128 * 1024);
+    let queries = [
+        ("Zero", Query::table("w").group_by(["k"]).agg(count_star())),
+        (
+            "One",
+            Query::table("w")
+                .group_by(["k"])
+                .agg(count_star())
+                .agg(sum("v1")),
+        ),
+        (
+            "Two",
+            Query::table("w")
+                .group_by(["k"])
+                .agg(sum("v1"))
+                .agg(sum("v2")),
+        ),
+        (
+            "Many",
+            Query::table("w")
+                .group_by(["k"])
+                .agg(sum("v1"))
+                .agg(sum("v2"))
+                .agg(sum("v3")),
+        ),
+    ];
+
+    for (variant, q) in &queries {
+        // 50,000 distinct wide-span keys across 50 batches of 1,000 rows.
+        // Total allowance is 256 KiB (free) + 128 KiB (pool) = 384 KiB (~2,450 groups), so the
+        // query must fail within the first few batches instead of pulling all 50.
+        let r = WideGroupReader::new(50_000, 1_000, 0, 0);
+        let err = pool
+            .run(|| execute(&r, q))
+            .expect_err("over-budget wide-span GROUP BY must fail");
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "{variant}: expected MemoryBudgetExceeded, got {err:?}"
+        );
+        assert!(
+            r.pulled.get() <= 5,
+            "{variant}: expected early mid-scan abort (<= 5 batches), pulled {}",
+            r.pulled.get()
+        );
+        assert_eq!(pool.used(), 0, "{variant}: pool must release on error");
+    }
+
+    // Under-budget wide-span GROUP BY (500 distinct keys across 5,000 rows) must succeed with
+    // exact results across all four SparseGroups variants.
+    for (variant, q) in &queries {
+        let r = WideGroupReader::new(5_000, 1_000, 500, 0);
+        let rs = pool
+            .run(|| execute(&r, q))
+            .unwrap_or_else(|e| panic!("{variant}: under-budget query failed: {e:?}"));
+        assert_eq!(rs.row_count(), 500, "{variant}");
+        assert_eq!(r.pulled.get(), 5, "{variant}");
+        assert_eq!(pool.used(), 0, "{variant}");
+    }
+}
+
+/// Long `Text` group keys must charge their string payload bytes to `QueryMemoryPool` in
+/// `Aggregator::new_group`, aborting early mid-scan when over budget.
+#[test]
+fn long_text_group_by_enforces_memory_budget_mid_scan() {
+    use rizzdb_query::{QueryMemoryPool, execute};
+
+    // 2,000 distinct 4 KiB strings across 200 batches of 10 rows = 8 MiB of key payloads.
+    // Without payload charging, 2,000 * 160 B = 320 KiB < 384 KiB would pass the 128 KiB pool.
+    let pool = QueryMemoryPool::new(128 * 1024);
+    let r = WideGroupReader::new(2_000, 10, 0, 4_096);
+    let q = Query::table("w").group_by(["t"]).agg(count_star());
+    let err = pool
+        .run(|| execute(&r, &q))
+        .expect_err("long-Text GROUP BY must exceed 128 KiB pool");
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+    assert!(
+        r.pulled.get() <= 20,
+        "expected early mid-scan abort (<= 20 batches), pulled {}",
+        r.pulled.get()
+    );
+    assert_eq!(pool.used(), 0);
+}
