@@ -14,6 +14,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("demo_measure", ROOT / "scripts" / "demo-measure.py")
@@ -150,7 +151,10 @@ class Server(ThreadingHTTPServer):
 class Run(unittest.TestCase):
     def setUp(self):
         self.srv = Server(("127.0.0.1", 0), FakeDemo)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=lambda: self.srv.serve_forever(poll_interval=0.005),
+            daemon=True,
+        ).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -166,17 +170,19 @@ class Run(unittest.TestCase):
 
     def test_e3_e4_e5_against_a_running_instance(self):
         path = self.tmp / "r.json"
-        rc, text = self.run_main("run", "--target", "url", "--base", self.base,
-                                 "--only", "E3,E4,E5", "--out", str(path))
+        with mock.patch.object(dm, "BURSTS", 1), mock.patch.object(dm, "SAMPLE_S", 0.01):
+            rc, text = self.run_main("run", "--target", "url", "--base", self.base,
+                                     "--only", "E3,E4,E5", "--out", str(path))
+            expected_bursts = dm.BURSTS
         self.assertEqual(rc, 0)
         res = json.loads(path.read_text())
         self.assertEqual(set(res["E4"]), {r.name for r in dm.REQUESTS})
         self.assertEqual([x["engine_ms"] for x in res["E4"]["home"]], [5.0] * 5)
         self.assertEqual([x["engine_ms"] for x in res["E4"]["preset-top-cities"]], [6.0] * 5)
         self.assertEqual(set(res["E3"]), {r.name for r in dm.REQUESTS if r.kind == "preset"})
-        self.assertEqual(len(res["E5"]["requests"]), 26 * dm.BURSTS)
+        self.assertEqual(len(res["E5"]["requests"]), 26 * expected_bursts)
         refused = [r for r in res["E5"]["requests"] if r["status"] == 503]
-        self.assertEqual(len(refused), 2 * dm.BURSTS)
+        self.assertEqual(len(refused), 2 * expected_bursts)
         self.assertTrue(all(r["ok"] for r in res["E5"]["requests"]))
         # The memory is sampled during the bursts; the peak's sample is kept.
         self.assertGreater(len(res["E5"]["samples"]), 0)

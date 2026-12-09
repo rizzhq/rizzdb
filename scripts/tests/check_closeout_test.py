@@ -294,6 +294,58 @@ class CloseoutPlanTest(unittest.TestCase):
         )
         self.assertEqual(affected_demo, ["rizzdb-demo-shop"])
 
+    def test_junit_slow_test_report_and_hard_budget(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<testsuites>\n"
+            '  <testsuite name="rizzdb-demo-shop::suite">\n'
+            '    <testcase classname="rizzdb-demo-shop::suite" name="fast_case" time="0.12" />\n'
+            '    <testcase classname="rizzdb-demo-shop::suite" name="slow_case" time="1.75" />\n'
+            '    <testcase classname="rizzdb-txn::fast" name="mid_case" time="0.80" />\n'
+            "  </testsuite>\n"
+            "</testsuites>\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = pathlib.Path(tmp) / "junit.xml"
+            jpath.write_text(xml, encoding="utf-8")
+            summary = pathlib.Path(tmp) / "summary.md"
+
+            report, count, total_cpu, timings = mod.format_slow_tests_report(jpath, warn_s=1.0)
+            self.assertEqual(count, 3)
+            self.assertAlmostEqual(total_cpu, 2.67, places=2)
+            self.assertEqual(timings[0][2], "slow_case")
+            assert report is not None
+            self.assertIn("1 test(s) in [profile.ci] took >= 1.0s", report)
+            self.assertIn("slow_case", report)
+            self.assertNotIn("fast_case", report)
+
+            # Passes under hard ceiling and writes GitHub Step Summary table.
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = mod.check_junit(
+                    jpath,
+                    warn_s=1.0,
+                    soft_cpu_s=2.0,
+                    hard_cpu_s=5.0,
+                    env={"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary)},
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("::warning::", out.getvalue())
+            md = summary.read_text(encoding="utf-8")
+            self.assertIn("slow_case", md)
+            self.assertIn("`1.75s`", md)
+
+            # Fails (exit 1) when total CPU-slot sum exceeds hard ceiling.
+            out2, err2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                rc = mod.check_junit(jpath, warn_s=1.0, hard_cpu_s=2.0, env={})
+            self.assertEqual(rc, 1)
+            self.assertIn("exceeded hard budget", err2.getvalue())
+
     def test_workflows_stay_aligned_with_closeout_script(self) -> None:
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/check-closeout.py --differentials", nightly)
@@ -302,6 +354,7 @@ class CloseoutPlanTest(unittest.TestCase):
         self.assertIn("--exclude rizzdb-bench --profile ci", ci)
         self.assertIn('PROPTEST_CASES: "32"', ci)
         self.assertIn('RIZZDB_SEED_CAP: "1"', ci)
+        self.assertIn("scripts/check-closeout.py --check-junit", ci)
 
 
 if __name__ == "__main__":

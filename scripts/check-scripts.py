@@ -13,12 +13,14 @@ such a run says "shellcheck not run".
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import py_compile
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +34,7 @@ SHELL_SHIMS = {
     ".claude/hooks/gcp-bench-allow.sh",
 }
 SHIM_MAX_LINES = 40
+SLOW_SCRIPT_TEST_SECONDS = 1.0
 
 
 def need(tool: str, install: str = INSTALL) -> None:
@@ -110,15 +113,35 @@ def main() -> int:
 
         env = {**os.environ, "PYTHONPYCACHEPREFIX": cache}
 
-        def run_py(script: Path, *args: str) -> bool:
-            return subprocess.run([py, str(script), *args], env=env, check=False).returncode == 0
+        def run_test(script: Path) -> tuple[Path, int, float, str, str]:
+            t0 = time.monotonic()
+            proc = subprocess.run([py, str(script)], env=env, capture_output=True, text=True, check=False)
+            return script, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
 
-        tests = ROOT / "scripts" / "tests"
-        for t in sorted(tests.glob("*_test.py")):
-            if not run_py(t):
-                print(f"check-scripts: {t.name} failed", file=sys.stderr)
+        test_files = sorted((ROOT / "scripts" / "tests").glob("*_test.py"))
+        workers = max(1, min(len(test_files), os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run_test, test_files))
+
+        slow: list[tuple[str, float]] = []
+        for script, rc, elapsed, out, err in results:
+            if rc != 0:
+                if out:
+                    sys.stdout.write(out)
+                if err:
+                    sys.stderr.write(err)
+                print(f"check-scripts: {script.name} failed ({elapsed:.2f}s)", file=sys.stderr)
                 failed = True
-            print(f"check-scripts: {t.name} run")
+            else:
+                print(f"check-scripts: {script.name} ok ({elapsed:.2f}s)")
+                if elapsed >= SLOW_SCRIPT_TEST_SECONDS:
+                    slow.append((script.name, elapsed))
+        if slow:
+            items = ", ".join(f"{name} {sec:.2f}s" for name, sec in sorted(slow, key=lambda x: x[1], reverse=True))
+            print(
+                f"check-scripts: note: slow script test module(s) >= {SLOW_SCRIPT_TEST_SECONDS:.1f}s "
+                f"({items}) — prefer in-process unit tests (docs/testing.md)"
+            )
 
     if skip_shellcheck:
         if failed:

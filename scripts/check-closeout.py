@@ -2,7 +2,7 @@
 """Run the changed-only, pre-push, fast closeout, or full verification matrix from AGENTS.md.
 
 Usage:
-    scripts/check-closeout.py [--changed [--base REF] | --pre-push | --fast | --differentials] [--from STEP] [--dry-run]
+    scripts/check-closeout.py [--changed [--base REF] | --pre-push | --fast | --differentials | --check-junit] [--from STEP] [--dry-run]
 
 Modes (ordered fail-fast from quickest static/lint checks to heaviest test suites):
 - `--changed`: fast local affected-crate gate against `origin/main` (or `--base REF`, plus working
@@ -23,6 +23,9 @@ Modes (ordered fail-fast from quickest static/lint checks to heaviest test suite
   scoped release differentials, `RIZZDB_LSM_TINY=1`, and `RIZZDB_STORAGE=column`.
 - `--differentials`: only the scoped release differentials command selected by
   `[profile.differentials]` in `.config/nextest.toml`.
+- `--check-junit`: inspect `target/nextest/ci/junit.xml`, print an actionable slow-test report
+  (`>= --warn-seconds`, default `1.0 s`), optionally append a GitHub Step Summary table, and fail
+  if total CPU-slot seconds exceed `--hard-cpu-seconds`.
 
 On Linux `x86_64`, when neither `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` nor `RUSTFLAGS`
 is set, the script automatically enables `-C link-arg=-fuse-ld=mold` (or `lld`) if installed.
@@ -43,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
@@ -481,6 +485,129 @@ def changed_steps(
     return plan
 
 
+SLOW_TEST_WARN_SECONDS = 1.0
+
+
+def ci_junit_path(base_env: Mapping[str, str], root: Path = ROOT) -> Path:
+    """Return the path where `[profile.ci.junit]` writes `junit.xml`."""
+    target = base_env.get("CARGO_TARGET_DIR")
+    if target:
+        base = Path(target)
+        if not base.is_absolute():
+            base = root / base
+    else:
+        base = root / "target"
+    return base / "nextest" / "ci" / "junit.xml"
+
+
+def parse_junit_timings(junit_path: Path) -> tuple[int, float, list[tuple[float, str, str]]]:
+    """Parse nextest JUnit XML and return `(test_count, total_cpu_s, sorted_desc_timings)`."""
+    tree = ET.parse(junit_path)
+    root = tree.getroot()
+    timings: list[tuple[float, str, str]] = []
+    for case in root.iter("testcase"):
+        sec = float(case.attrib.get("time", "0") or 0.0)
+        classname = case.attrib.get("classname", "")
+        name = case.attrib.get("name", "")
+        timings.append((sec, classname, name))
+    timings.sort(key=lambda item: item[0], reverse=True)
+    return len(timings), sum(sec for sec, _, _ in timings), timings
+
+
+def format_slow_tests_report(
+    junit_path: Path,
+    *,
+    warn_s: float = SLOW_TEST_WARN_SECONDS,
+    limit: int = 10,
+) -> tuple[str | None, int, float, list[tuple[float, str, str]]]:
+    """Return `(actionable_report_or_None, count, total_cpu_s, all_timings)` for `junit_path`."""
+    if not junit_path.is_file():
+        return None, 0, 0.0, []
+    count, total_cpu_s, timings = parse_junit_timings(junit_path)
+    slow = [item for item in timings if item[0] >= warn_s]
+    if not slow:
+        return None, count, total_cpu_s, timings
+    lines = [
+        (
+            f"note: {len(slow)} test(s) in [profile.ci] took >= {warn_s:.1f}s "
+            f"(target < {warn_s:.1f}s, fail at 5s; total CPU-slot {total_cpu_s:.1f}s across {count} tests) "
+            "— optimize fixtures, split, or move heavy oracle/stress checks to tests/diff or tests/slow (docs/testing.md):"
+        )
+    ]
+    for sec, classname, name in slow[:limit]:
+        label = f"{classname} {name}".strip()
+        lines.append(f"  - {sec:5.2f}s  {label}")
+    if len(slow) > limit:
+        lines.append(f"  ... and {len(slow) - limit} more >= {warn_s:.1f}s")
+    return "\n".join(lines), count, total_cpu_s, timings
+
+
+def check_junit(
+    junit_path: Path,
+    *,
+    warn_s: float = SLOW_TEST_WARN_SECONDS,
+    soft_cpu_s: float | None = None,
+    hard_cpu_s: float | None = None,
+    env: Mapping[str, str] = os.environ,
+) -> int:
+    """Print CI timing summary, optional GitHub Step Summary table, and enforce hard CPU budget."""
+    if not junit_path.is_file():
+        print(f"error: JUnit file not found: {junit_path}", file=sys.stderr)
+        return 2
+    report, count, total_cpu_s, timings = format_slow_tests_report(junit_path, warn_s=warn_s)
+    slow_count = sum(1 for sec, _, _ in timings if sec >= warn_s)
+    print(
+        f"ci-timings: {count} tests, total CPU-slot {total_cpu_s:.1f}s, "
+        f"{slow_count} test(s) >= {warn_s:.1f}s",
+        flush=True,
+    )
+    if report is not None:
+        print(report, flush=True)
+
+    is_gha = env.get("GITHUB_ACTIONS") == "true"
+    if soft_cpu_s is not None and total_cpu_s > soft_cpu_s:
+        msg = (
+            f"[profile.ci] CPU-slot sum {total_cpu_s:.1f}s exceeded soft target {soft_cpu_s:.0f}s "
+            "(see docs/testing.md and consider filing a suggestion)"
+        )
+        print(f"::warning::{msg}" if is_gha else f"note: {msg}", flush=True)
+    elif is_gha and slow_count > 0:
+        top_sec, top_cls, top_name = timings[0]
+        print(
+            f"::warning::{slow_count} [profile.ci] test(s) took >= {warn_s:.1f}s "
+            f"(slowest: {top_sec:.2f}s {top_cls} {top_name}) — optimize or move to tests/diff or tests/slow",
+            flush=True,
+        )
+
+    summary_path = env.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        md = [
+            "### CI Fast-Tier Test Timings (`[profile.ci]`)",
+            "",
+            f"- **Tests run:** {count}",
+            f"- **Total CPU-slot time:** `{total_cpu_s:.1f}s`"
+            + (f" (soft `<= {soft_cpu_s:.0f}s`, hard `<= {hard_cpu_s:.0f}s`)" if soft_cpu_s and hard_cpu_s else ""),
+            f"- **Tests `>= {warn_s:.1f}s`:** {slow_count}",
+            "",
+            "| Duration | Test |",
+            "| ---: | --- |",
+        ]
+        for sec, classname, name in timings[:10]:
+            md.append(f"| `{sec:.2f}s` | `{classname} {name}` |")
+        md.append("")
+        with Path(summary_path).open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(md) + "\n")
+
+    if hard_cpu_s is not None and total_cpu_s > hard_cpu_s:
+        msg = (
+            f"[profile.ci] CPU-slot sum {total_cpu_s:.1f}s exceeded hard budget {hard_cpu_s:.0f}s — "
+            "optimize slow tests or move heavy checks to tests/diff or tests/slow (docs/testing.md)"
+        )
+        print(f"::error::{msg}" if is_gha else f"error: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
@@ -504,10 +631,36 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="run only the scoped release differentials step",
     )
+    mode.add_argument(
+        "--check-junit",
+        action="store_true",
+        help="inspect target/nextest/ci/junit.xml, report tests >= --warn-seconds, and enforce --hard-cpu-seconds",
+    )
     parser.add_argument(
         "--base",
         metavar="REF",
         help="git ref to diff against in --changed mode (defaults to origin/main, else HEAD~1)",
+    )
+    parser.add_argument(
+        "--junit",
+        type=Path,
+        help="path to nextest JUnit XML for --check-junit (defaults to target/nextest/ci/junit.xml)",
+    )
+    parser.add_argument(
+        "--warn-seconds",
+        type=float,
+        default=SLOW_TEST_WARN_SECONDS,
+        help=f"per-test slow warning threshold in seconds (default {SLOW_TEST_WARN_SECONDS:.1f})",
+    )
+    parser.add_argument(
+        "--soft-cpu-seconds",
+        type=float,
+        help="soft CPU-slot sum warning ceiling in seconds for --check-junit",
+    )
+    parser.add_argument(
+        "--hard-cpu-seconds",
+        type=float,
+        help="hard CPU-slot sum failure ceiling in seconds for --check-junit",
     )
     parser.add_argument(
         "--from",
@@ -519,6 +672,16 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.base and not args.changed:
         parser.error("--base requires --changed")
+
+    if args.check_junit:
+        jpath = args.junit if args.junit is not None else ci_junit_path(os.environ)
+        return check_junit(
+            jpath,
+            warn_s=args.warn_seconds,
+            soft_cpu_s=args.soft_cpu_seconds,
+            hard_cpu_s=args.hard_cpu_seconds,
+            env=os.environ,
+        )
 
     if args.changed:
         base_ref, changed_files = git_changed_files(args.base)
@@ -569,6 +732,7 @@ def main(argv: list[str]) -> int:
 
     total_start = time.monotonic()
     step_times: dict[str, float] = {}
+    ran_ci_nextest = False
     for label, cmd, extra_env in plan:
         linker_env, _ = detect_fast_linker_env(os.environ, extra_env)
         effective_extra = {**linker_env, **extra_env}
@@ -587,9 +751,18 @@ def main(argv: list[str]) -> int:
             return res.returncode
         step_times[label] = elapsed
         print(f"OK: {label} ({elapsed:.1f}s)", flush=True)
+        if label in {"nextest (ci)", "nextest (affected ci)"}:
+            ran_ci_nextest = True
 
     total_elapsed = time.monotonic() - total_start
     print(f"All closeout checks passed in {total_elapsed:.1f}s.")
+    if not args.dry_run and ran_ci_nextest:
+        slow_report, _, _, _ = format_slow_tests_report(
+            ci_junit_path(os.environ),
+            warn_s=args.warn_seconds,
+        )
+        if slow_report is not None:
+            print(slow_report, flush=True)
     if not args.dry_run and not args.from_step and not args.changed:
         mode_name = "pre-push" if args.pre_push else "fast" if args.fast else "full"
         warning = budget_warning(mode_name, total_elapsed, step_times)

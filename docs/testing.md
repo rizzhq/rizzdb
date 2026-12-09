@@ -14,8 +14,8 @@ oracle belongs in `diff`/`slow`.
 | Tier | Where it lives | When it runs | Per-test budget | What belongs here |
 | --- | --- | --- | --- | --- |
 | **Unit** | `#[cfg(test)]` in `crates/*/src/` | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 50 ms`, soft cap `< 1 s` | Pure logic, codec/format round-trips, edge cases, error paths, parser/planner/kernel unit invariants |
-| **Fast integration** | `tests/fast/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 200 ms`, soft cap `< 1 s`, hard fail `15 s` | Subsystem integration over `SimVfs` + simulated clock, recovery rules, index/LSM contracts on small synthetic datasets |
-| **End-to-end suite** | `tests/suite/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 500 ms`, soft cap `< 1 s`, hard fail `15 s` | Public facade, SQL, pgwire, HTTP/demo/OTel/events lifecycles using minimal synthetic schemas/fixtures |
+| **Fast integration** | `tests/fast/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 200 ms`, warn `1 s`, hard fail `5 s` | Subsystem integration over `SimVfs` + simulated clock, recovery rules, index/LSM contracts on small synthetic datasets |
+| **End-to-end suite** | `tests/suite/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 500 ms`, warn `1 s`, hard fail `5 s` | Public facade, SQL, pgwire, HTTP/demo/OTel/events lifecycles using minimal synthetic schemas/fixtures |
 | **Differential & oracle** | `tests/diff/` (grouped binary), `[profile.differentials]` | Full `check-closeout.py`, `nightly.yml` (`full` + `differentials`) | Multi-second OK | Multi-storage (`lsm`/`column`) randomized oracles, model-vs-engine equivalence sweeps, release differential checks |
 | **Slow / stress / exhaustive** | `tests/slow/`, `mod slow`, or `slow_` prefix | Full `check-closeout.py`, `nightly.yml` (`full`, `lsm-tiny`, `storage-column`) | Multi-second OK | Exhaustive crash-at-every-operation loops, full-buffer bit-flip proptests, high-thread OS races, large-scale/memory-bound checks |
 | **Loom** | `loom_*` unit tests (`--cfg loom --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Atomic publication, lock-free handoff, and reader-exclusion state-space models (`rizzdb-txn`, `rizzdb-lsm`, `rizzdb-index`) |
@@ -39,7 +39,7 @@ Actions runners with `rust-cache` + `mold`):
 | **Changed-only (local)** | `scripts/check-closeout.py --changed` | **1–30 s** (crate-dependent) | — | Affected crates vs `origin/main` (`--base REF`) via `cargo metadata` reverse-deps (`fmt`, `records`, cached `xtask`, scoped `clippy` + `nextest (ci)`, plus `check-scripts.py` if `scripts/` changed; falls back to full `--pre-push` on root config edits) |
 | **Pre-push** | `scripts/check-closeout.py --pre-push` | **≤ 75 s** | **≤ 5.5 min** (`330 s`) | `fmt`, `records check`, cached `xtask`, `clippy --all-targets`, `nextest (ci)` |
 | **Fast closeout** | `scripts/check-closeout.py --fast` | **≤ 85 s** | **≤ 6.5 min** (`390 s`) | All CI `fast` Rust checks + `--no-default-features` + `doctests` + `nextest (ci)` |
-| **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` |
+| **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` + JUnit timing budget check |
 | **Full closeout** | `scripts/check-closeout.py` / `nightly.yml` | No hard local cap | — | Full uncapped matrix: per-crate checks, `rustdoc --all-features`, `loom`, `check-bench-plain`, `clippy --release`, `nextest --workspace`, release differentials, `lsm-tiny`, `storage-column` |
 
 ### Fast-tier randomized sampling vs. full sweeps
@@ -52,15 +52,23 @@ Actions runners with `rust-cache` + `mold`):
   **uncapped** (full 256 proptest cases, full seed counts, and every excluded `diff`/`slow` test).
 - `RIZZDB_SEED=<seed>` always takes precedence over `RIZZDB_SEED_CAP` for exact reproduction.
 
-### Drift & regression rule
-Verification times naturally creep upward as features and tests accumulate. **Treat budget drift as
-actionable friction:**
-- `scripts/check-closeout.py` emits a non-blocking budget note whenever `--pre-push` or `--fast`
-  exceeds its warm/cold target.
-- Whenever a local closeout run exceeds its target budget, `nextest (ci)` accumulates new tests
-  ≥ 1 s, or cold build time noticeably regresses, **log it right away via
-  `scripts/records.py suggest ISS-XXXX "..."`** (including the measured time and top culprit) so it
-  is triaged and tuned before feedback loops degrade.
+### Automated guardrails & drift rule
+Verification times naturally creep upward as features and tests accumulate. Three automated layers
+prevent silent drift:
+1. **Per-test hard brake (`.config/nextest.toml` `[profile.ci]`):** `slow-timeout` warns at **`1 s`**
+   and terminates/fails any test at **`5 s`**, writing `target/nextest/ci/junit.xml` on every run.
+2. **Actionable post-run report (`scripts/check-closeout.py`):** after every `--changed`,
+   `--pre-push`, or `--fast` run, `check-closeout.py` reads `target/nextest/ci/junit.xml` and lists
+   every test `>= 1.0 s` with actionable next steps (optimize fixture, split, or move to
+   `tests/diff` / `tests/slow`), alongside the warm/cold total wall-time budget notice.
+3. **CI aggregate guardrail (`.github/workflows/ci.yml`):** `scripts/check-closeout.py --check-junit`
+   posts the Top 10 slowest tests to `$GITHUB_STEP_SUMMARY`, emits `::warning::` on tests `>= 1.0 s`
+   or CPU-slot sum `> 110 s`, and **fails CI** if total CPU-slot sum exceeds `160 s`.
+
+**Treat budget drift as actionable friction:** whenever a local closeout run exceeds its target
+budget, new tests `>= 1.0 s` appear in `ci`, or cold build time noticeably regresses, fix them if
+they came from your change, or **log existing drift via `scripts/records.py suggest ISS-XXXX "..."`**
+(with measured time and top culprit).
 
 ## 3. Writing Fast, High-Signal Tests
 
@@ -75,7 +83,9 @@ actionable friction:**
    `proc-macro2`, `xtask`). Do not diverge `[profile.test]` from `[profile.dev]`, or cold runs
    (`doctests` + `nextest`) will compile workspace crates twice.
 3. **Prefer `SimVfs` and simulated time over real disks and wall-clock sleeps:** deterministic
-   simulation runs in milliseconds and reproduces with `RIZZDB_SEED=<seed>`.
+   simulation runs in milliseconds and reproduces with `RIZZDB_SEED=<seed>`. When a test must use
+   real disk (`StdVfs`), pass `DatabaseConfig::embedded()` instead of `DatabaseConfig::default()`
+   to avoid 64 MiB WAL preallocation.
 4. **Right-size test inputs:** use small synthetic row counts, small memtable/segment sizes, and
    minimal fixtures (`Scale::Tiny` in `rizzdb-demo-shop`) in unit/`fast`/`suite` tests. Never seed
    a full demo or benchmark catalog inside a fast-tier test when a small fixture tests the same
@@ -83,21 +93,26 @@ actionable friction:**
 5. **Use `rizzdb_seed` helpers for randomized tests:** use `rizzdb_seed::for_each_seed` /
    `history_seeds` and `rizzdb_seed::proptest_config()` so tests automatically respect
    `RIZZDB_SEED` reproduction and fast-tier `RIZZDB_SEED_CAP` / `PROPTEST_CASES` sampling.
-6. **Check your test's runtime before pushing:** run the new test with `cargo nextest run <test>`
+6. **Keep Python script tests (`scripts/tests/`) fast and in-process:** call `module.main(argv)`
+   in-process with `unittest.mock` / `redirect_stdout` instead of spawning Python subprocesses per
+   case, and keep subprocess/HTTP integration checks to the minimal smoke case (using
+   `poll_interval=0.005` on test HTTP servers). `scripts/check-scripts.py` flags modules `>= 1.0 s`.
+7. **Check your test's runtime before pushing:** run the new test with `cargo nextest run <test>`
    and verify it finishes well under `1 s` if it lands in the `ci` profile. If it legitimately
    needs multi-second work, put it in `tests/diff/` or `tests/slow/` (or prefix `slow_` / `mod
    slow`) from the start instead of letting it slow down every push.
-7. **Use a fast linker locally when available:** `scripts/check-closeout.py` automatically enables
+8. **Use a fast linker locally when available:** `scripts/check-closeout.py` automatically enables
    `mold` or `lld` on Linux `x86_64` if installed and `RUSTFLAGS` is unset (never hardcode a linker
    in `.cargo/config.toml`).
 
 ## 4. Finding Slow Tests
 
-`nextest` prints per-test durations and writes `target/nextest/default/junit.xml` on default runs.
+Both `default` and `ci` profiles write JUnit timing files (`target/nextest/<profile>/junit.xml`).
 To inspect the slowest tests in the `ci` profile:
 
 ```bash
 PROPTEST_CASES=32 RIZZDB_SEED_CAP=1 cargo nextest run --workspace --exclude rizzdb-bench --profile ci --status-level slow
+scripts/check-closeout.py --check-junit
 ```
 
 Look for any test consistently above `1 s` in `ci`: either tighten its fixture/iteration count
