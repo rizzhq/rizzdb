@@ -555,20 +555,8 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                         }
                     }
 
-                    let left = match combine_conjuncts(left_preds) {
-                        Some(p) => push_down_predicates(LogicalPlan::Filter {
-                            predicate: p,
-                            input: left,
-                        }),
-                        None => *left,
-                    };
-                    let right = match combine_conjuncts(right_preds) {
-                        Some(p) => push_down_predicates(LogicalPlan::Filter {
-                            predicate: p,
-                            input: right,
-                        }),
-                        None => *right,
-                    };
+                    let left = push_positional_predicates(*left, left_preds);
+                    let right = push_positional_predicates(*right, right_preds);
 
                     let join = LogicalPlan::Join {
                         kind,
@@ -650,20 +638,8 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                     }
                 }
             }
-            let left = match combine_conjuncts(left_preds) {
-                Some(p) => push_down_predicates(LogicalPlan::Filter {
-                    predicate: p,
-                    input: left,
-                }),
-                None => push_down_predicates(*left),
-            };
-            let right = match combine_conjuncts(right_preds) {
-                Some(p) => push_down_predicates(LogicalPlan::Filter {
-                    predicate: p,
-                    input: right,
-                }),
-                None => push_down_predicates(*right),
-            };
+            let left = push_positional_predicates(push_down_predicates(*left), left_preds);
+            let right = push_positional_predicates(push_down_predicates(*right), right_preds);
             LogicalPlan::Join {
                 kind,
                 left: Box::new(left),
@@ -677,45 +653,92 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
-/// Shifts column indices down by `offset` (for predicates pushed to the right side of a join).
-fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
-    match expr {
-        BoundExpr::Column(c, t) => {
-            let shifted = u16::try_from(c.index() - offset).expect("valid right column index");
-            BoundExpr::Column(ColumnId::new(shifted), *t)
+/// Pushes join-derived predicates (carrying 0-based positions into `plan.schema()`) into a join
+/// child. When the child is a `TableScan`, positional indices are remapped to the table's
+/// physical `ColumnId`s (accounting for `projection` and dropped columns); when the child is
+/// another `Join`, predicates continue down through `push_down_predicates` in positional space.
+fn push_positional_predicates(plan: LogicalPlan, preds: Vec<BoundExpr>) -> LogicalPlan {
+    if preds.is_empty() {
+        return plan;
+    }
+    match plan {
+        LogicalPlan::TableScan {
+            table,
+            def,
+            projection,
+            mut filters,
+            force,
+        } => {
+            let pos_to_col: Vec<ColumnId> = match &projection {
+                Some(cols) => cols.clone(),
+                None => def.live_columns().map(|(id, _)| id).collect(),
+            };
+            for pred in preds {
+                let remapped = remap_columns(&pred, &|c| pos_to_col[c.index()]);
+                let mut conjuncts = Vec::new();
+                remapped.push_conjuncts(&mut conjuncts);
+                filters.extend(conjuncts.into_iter().cloned());
+            }
+            LogicalPlan::TableScan {
+                table,
+                def,
+                projection,
+                filters,
+                force,
+            }
         }
+        other => match combine_conjuncts(preds) {
+            Some(p) => push_down_predicates(LogicalPlan::Filter {
+                predicate: p,
+                input: Box::new(other),
+            }),
+            None => other,
+        },
+    }
+}
+
+/// Remaps every column reference inside `expr` via `map`.
+fn remap_columns(expr: &BoundExpr, map: &impl Fn(ColumnId) -> ColumnId) -> BoundExpr {
+    match expr {
+        BoundExpr::Column(c, t) => BoundExpr::Column(map(*c), *t),
         BoundExpr::Literal(v) => BoundExpr::Literal(v.clone()),
         BoundExpr::Cmp(op, a, b) => BoundExpr::Cmp(
             *op,
-            Box::new(shift_columns(a, offset)),
-            Box::new(shift_columns(b, offset)),
+            Box::new(remap_columns(a, map)),
+            Box::new(remap_columns(b, map)),
         ),
         BoundExpr::And(a, b) => BoundExpr::And(
-            Box::new(shift_columns(a, offset)),
-            Box::new(shift_columns(b, offset)),
+            Box::new(remap_columns(a, map)),
+            Box::new(remap_columns(b, map)),
         ),
         BoundExpr::Or(a, b) => BoundExpr::Or(
-            Box::new(shift_columns(a, offset)),
-            Box::new(shift_columns(b, offset)),
+            Box::new(remap_columns(a, map)),
+            Box::new(remap_columns(b, map)),
         ),
-        BoundExpr::Not(a) => BoundExpr::Not(Box::new(shift_columns(a, offset))),
+        BoundExpr::Not(a) => BoundExpr::Not(Box::new(remap_columns(a, map))),
         BoundExpr::InList(list) => {
-            let shifted =
-                u16::try_from(list.column().index() - offset).expect("valid right column index");
-            let column = ColumnId::new(shifted);
+            let column = map(list.column());
             BoundExpr::InList(std::sync::Arc::new(list.on(column)))
         }
-        BoundExpr::IsNull(a) => BoundExpr::IsNull(Box::new(shift_columns(a, offset))),
+        BoundExpr::IsNull(a) => BoundExpr::IsNull(Box::new(remap_columns(a, map))),
         BoundExpr::Like {
             expr,
             pattern,
             negated,
         } => BoundExpr::Like {
-            expr: Box::new(shift_columns(expr, offset)),
-            pattern: Box::new(shift_columns(pattern, offset)),
+            expr: Box::new(remap_columns(expr, map)),
+            pattern: Box::new(remap_columns(pattern, map)),
             negated: *negated,
         },
     }
+}
+
+/// Shifts column indices down by `offset` (for predicates pushed to the right side of a join).
+fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
+    remap_columns(expr, &|c| {
+        let shifted = u16::try_from(c.index() - offset).expect("valid right column index");
+        ColumnId::new(shifted)
+    })
 }
 
 /// Pass 3: top-down projection pruning, populating `TableScan.projection` with the minimal

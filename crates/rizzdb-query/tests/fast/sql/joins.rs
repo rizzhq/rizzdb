@@ -928,3 +928,106 @@ fn limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
         );
     }
 }
+
+/// Join predicates pushed down across 2-way, 3-way, INNER, and LEFT joins after `DROP COLUMN`
+/// must remap positional join columns to physical `ColumnId`s instead of filtering dropped slots.
+#[test]
+fn join_filter_pushdown_after_drop_column() {
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(711)),
+            EngineConfig {
+                row_storage: storage,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE a (id INT PRIMARY KEY, y INT NOT NULL, z INT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE b (id INT PRIMARY KEY, drop_me INT NOT NULL, tag TEXT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE c (id INT PRIMARY KEY, pad1 INT NOT NULL, pad2 INT NOT NULL, score INT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO a VALUES (1, 5, 99), (2, 10, 5)").unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO b VALUES (1, 100, 'alpha'), (2, 200, 'beta')",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO c VALUES (1, 1, 2, 10), (2, 3, 4, 20)").unwrap();
+
+        execute_sql(&engine, "ALTER TABLE a DROP COLUMN y").unwrap();
+        execute_sql(&engine, "ALTER TABLE b DROP COLUMN drop_me").unwrap();
+        execute_sql(&engine, "ALTER TABLE c DROP COLUMN pad1").unwrap();
+        execute_sql(&engine, "ALTER TABLE c DROP COLUMN pad2").unwrap();
+
+        // 1. WHERE filter on left table's post-drop column `a.z = 5` must match id=2 (not id=1
+        //    whose dropped slot `y` held 5).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a.id, a.z, b.tag FROM a JOIN b ON a.id = b.id WHERE a.z = 5"
+            ),
+            vec![vec![Value::Int64(2), Value::Int64(5), Value::text("beta")]],
+            "[{storage:?}] INNER JOIN WHERE a.z = 5"
+        );
+
+        // 2. WHERE filter on right table's post-drop column `b.tag = 'alpha'`.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a.id, a.z, b.tag FROM a JOIN b ON a.id = b.id WHERE b.tag = 'alpha'"
+            ),
+            vec![vec![
+                Value::Int64(1),
+                Value::Int64(99),
+                Value::text("alpha")
+            ]],
+            "[{storage:?}] INNER JOIN WHERE b.tag = 'alpha'"
+        );
+
+        // 3. LEFT JOIN with extra ON predicate on right table (`b.tag = 'beta'`) and WHERE on
+        //    left table (`a.z >= 5`).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a.id, b.tag \
+                 FROM a LEFT JOIN b ON a.id = b.id AND b.tag = 'beta' \
+                 WHERE a.z >= 5 \
+                 ORDER BY a.id ASC"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Null],
+                vec![Value::Int64(2), Value::text("beta")],
+            ],
+            "[{storage:?}] LEFT JOIN ON/WHERE pushdown after DROP COLUMN"
+        );
+
+        // 4. 3-way JOIN pushing predicates across two Join nodes onto tables with 1 and 2 dropped
+        //    columns respectively.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a.id, a.z, b.tag, c.score \
+                 FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id \
+                 WHERE a.z = 5 AND c.score = 20"
+            ),
+            vec![vec![
+                Value::Int64(2),
+                Value::Int64(5),
+                Value::text("beta"),
+                Value::Int64(20),
+            ]],
+            "[{storage:?}] 3-way JOIN filter pushdown after DROP COLUMN"
+        );
+    }
+}

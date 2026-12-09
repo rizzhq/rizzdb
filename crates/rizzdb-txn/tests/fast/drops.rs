@@ -285,3 +285,36 @@ fn a_flush_after_a_drop_reopens() {
         }
     }
 }
+
+/// A delete-only transaction whose snapshot predates `DROP TABLE` must fail at commit with
+/// `UnknownTable` instead of writing tombstones into a dropped table.
+#[test]
+fn delete_only_txn_into_concurrently_dropped_table_fails() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(42);
+        let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 5);
+
+        let mut tx = e.begin();
+        let rows = tx.scan(t).unwrap();
+        assert_eq!(rows.len(), 5);
+        tx.delete(t, rows[0].0).unwrap();
+
+        // Concurrently drop the table before the delete-only transaction commits.
+        e.drop_table(t).unwrap();
+
+        assert!(
+            matches!(tx.commit(), Err(Error::UnknownTable { .. })),
+            "delete-only commit into dropped table must fail with UnknownTable ({storage:?})"
+        );
+
+        // Reopen recovers cleanly with the table dropped.
+        drop(e);
+        let reopened = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+        assert!(matches!(
+            reopened.begin_read_only().scan(t),
+            Err(Error::UnknownTable { .. })
+        ));
+    }
+}

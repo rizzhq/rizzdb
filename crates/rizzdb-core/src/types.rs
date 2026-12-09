@@ -277,6 +277,32 @@ impl Decimal {
         }
         Decimal::new(self.units.checked_add(o.units)?, self.scale).ok()
     }
+
+    /// Widens this decimal to `target_scale` without loss of precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidValue` if `target_scale < self.scale`, `target_scale > 18`, or scaling
+    /// overflows 18 decimal digits.
+    pub fn rescale(self, target_scale: u8) -> Result<Decimal> {
+        if target_scale == self.scale {
+            return Ok(self);
+        }
+        if target_scale < self.scale || target_scale > MAX_DECIMAL_PRECISION {
+            return Err(invalid_value(format!(
+                "cannot rescale decimal {self} from scale {} to scale {target_scale}",
+                self.scale
+            )));
+        }
+        let delta = usize::from(target_scale - self.scale);
+        let factor = POW10[delta];
+        let units = self.units.checked_mul(factor).ok_or_else(|| {
+            invalid_value(format!(
+                "decimal {self} overflows 18 digits when rescaled to scale {target_scale}"
+            ))
+        })?;
+        Decimal::new(units, target_scale)
+    }
 }
 
 impl fmt::Display for Decimal {
@@ -589,6 +615,36 @@ impl DataType {
         match (a, b) {
             (DataType::Decimal { scale: x, .. }, DataType::Decimal { scale: y, .. }) => x == y,
             _ => a.kind() == b.kind(),
+        }
+    }
+
+    /// Common output type for two expression branches (e.g. `CASE` / `COALESCE`, ADR-0026):
+    /// exact equality for non-decimals, or a decimal at the wider scale for two decimals
+    /// (`precision = max(p1, p2)` when scales match, `MAX_DECIMAL_PRECISION` when rescaling).
+    /// Returns `None` for incompatible types.
+    pub fn common_type(self, other: DataType) -> Option<DataType> {
+        if self == other {
+            return Some(self);
+        }
+        match (self, other) {
+            (
+                DataType::Decimal {
+                    precision: p1,
+                    scale: s1,
+                },
+                DataType::Decimal {
+                    precision: p2,
+                    scale: s2,
+                },
+            ) => Some(DataType::Decimal {
+                precision: if s1 == s2 {
+                    p1.max(p2)
+                } else {
+                    MAX_DECIMAL_PRECISION
+                },
+                scale: s1.max(s2),
+            }),
+            _ => None,
         }
     }
 
@@ -1150,6 +1206,32 @@ impl Value {
     /// `InvalidValue` above 18 digits or for a scale above 18.
     pub fn decimal(units: i64, scale: u8) -> Result<Value> {
         Decimal::new(units, scale).map(Value::Decimal)
+    }
+
+    /// Coerces `self` losslessly to `target` (ADR-0026): `Value::Null` and already-admitted
+    /// values pass through unchanged; `Value::Decimal` widens its scale via [`Decimal::rescale`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidValue` if `self` cannot be represented as `target` without loss or
+    /// overflow.
+    pub fn coerce_to_type(self, target: DataType) -> Result<Value> {
+        if self == Value::Null || target.admits(&self) {
+            return Ok(self);
+        }
+        match (self, target) {
+            (Value::Decimal(d), DataType::Decimal { scale, .. }) => {
+                let rescaled = Value::Decimal(d.rescale(scale)?);
+                if target.admits(&rescaled) {
+                    Ok(rescaled)
+                } else {
+                    Err(invalid_value(format!("decimal {d} overflows {target:?}")))
+                }
+            }
+            (other, target) => Err(invalid_value(format!(
+                "cannot coerce {other:?} to {target:?}"
+            ))),
+        }
     }
 
     /// The date value `y-m-d`.
