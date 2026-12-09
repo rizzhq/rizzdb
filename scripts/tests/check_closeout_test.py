@@ -15,34 +15,60 @@ SPEC.loader.exec_module(mod)
 
 
 class CloseoutPlanTest(unittest.TestCase):
-    def test_full_and_fast_plans_contain_expected_steps(self) -> None:
+    def test_full_and_fast_plans_are_fail_fast_and_complete(self) -> None:
         full = mod.steps(fast=False)
         fast = mod.steps(fast=True)
         full_labels = [label for label, _, _ in full]
         fast_labels = [label for label, _, _ in fast]
 
-        self.assertEqual(len(full) - len(fast), 2)
-        self.assertIn("loom tests", full_labels)
-        self.assertIn("rustdoc (all features)", full_labels)
-        self.assertIn("nextest (release differentials)", full_labels)
-        self.assertIn("cargo check -p rizzdb --no-default-features", full_labels)
-        self.assertIn("nextest (RIZZDB_LSM_TINY=1)", full_labels)
-        self.assertIn("nextest (RIZZDB_STORAGE=column)", full_labels)
-        self.assertNotIn("nextest (RIZZDB_LSM_TINY=1)", fast_labels)
-        self.assertNotIn("nextest (RIZZDB_STORAGE=column)", fast_labels)
+        # Fail-fast ordering: cheap static lints run before clippy/release/test matrices.
+        self.assertEqual(fast_labels[:3], ["fmt", "records check", "xtask check-disallowed"])
+        self.assertEqual(full_labels[:3], ["fmt", "records check", "xtask check-disallowed"])
+        self.assertLess(fast_labels.index("xtask check-disallowed"), fast_labels.index("clippy (release)"))
+        self.assertLess(
+            fast_labels.index("cargo check -p rizzdb --no-default-features"),
+            fast_labels.index("nextest (ci)"),
+        )
+        self.assertLess(full_labels.index("loom tests"), full_labels.index("nextest (workspace)"))
+
+        # `--fast` keeps all fast static/feature/doc/loom/plain/release-clippy gates + `ci` nextest,
+        # skipping only the heavy Nightly test matrices.
+        self.assertIn("loom tests", fast_labels)
+        self.assertIn("check-bench-plain", fast_labels)
+        self.assertIn("rustdoc (all features)", fast_labels)
+        self.assertIn("clippy (release)", fast_labels)
+        self.assertIn("cargo check -p rizzdb --no-default-features", fast_labels)
+        self.assertIn("nextest (ci)", fast_labels)
         for crate in mod.PER_CRATE:
             self.assertIn(f"cargo check -p {crate}", fast_labels)
+        for heavy in (
+            "nextest (workspace)",
+            "nextest (release differentials)",
+            "nextest (RIZZDB_LSM_TINY=1)",
+            "nextest (RIZZDB_STORAGE=column)",
+        ):
+            self.assertNotIn(heavy, fast_labels)
+            self.assertIn(heavy, full_labels)
 
-    def test_pre_push_plan_is_streamlined(self) -> None:
+    def test_pre_push_plan_is_streamlined_and_fail_fast(self) -> None:
         pre = mod.steps(fast=False, pre_push=True)
         labels = [label for label, _, _ in pre]
         self.assertEqual(
             labels,
-            ["fmt", "clippy (all targets)", "xtask check-disallowed", "records check", "nextest (ci)"],
+            ["fmt", "records check", "xtask check-disallowed", "clippy (all targets)", "nextest (ci)"],
         )
         _, ci_cmd, _ = pre[-1]
         self.assertIn("--exclude", ci_cmd)
         self.assertIn("rizzdb-bench", ci_cmd)
+
+    def test_slice_from_step_resumes_and_rejects_unknown(self) -> None:
+        plan = mod.steps(fast=True)
+        resumed = mod.slice_from_step(plan, "LOOM")
+        self.assertEqual(resumed[0][0], "loom tests")
+        self.assertEqual(resumed[-1][0], "nextest (ci)")
+        self.assertEqual(mod.slice_from_step(plan, None), plan)
+        with self.assertRaises(ValueError):
+            mod.slice_from_step(plan, "nonexistent-step")
 
     def test_differentials_only_scopes_exact_targets_from_nextest_toml(self) -> None:
         only = mod.steps(fast=False, differentials_only=True)
