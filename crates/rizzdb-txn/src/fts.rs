@@ -1,24 +1,39 @@
-//! Engine-managed persistent Full-Text Search indexes.
+//! Engine-managed persistent Full-Text Search indexes (`ADR-0046`).
 //!
 //! Each `IndexKind::Fulltext` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
 //! `DELETE` commits, persisted as a CRC32C-checked `fts-{id:08}.fts` file via the engine's
-//! [`Vfs`] on `CREATE FULLTEXT INDEX`, `checkpoint()`, and `close()`, and loaded directly from
-//! disk on `Engine::open()` when `persisted_ts >= visible_ts` (falling back to a full rebuild
-//! from the recovered table if missing, stale after a crash, or corrupted).
+//! [`Vfs`] on `CREATE FULLTEXT INDEX`, `checkpoint()`, and `close()` (only after WAL durability
+//! reaches `persisted_ts`), and loaded directly from disk on `Engine::open()` when
+//! `persisted_ts == visible_ts` (falling back to a full rebuild from the recovered table if
+//! missing, stale, ahead of `visible_ts`, or corrupted).
+//!
+//! MVCC snapshot isolation and uncommitted write overlays are exact: `LiveFts` records the
+//! row IDs mutated by each recent commit, so a query at `snapshot.read_ts` overlays rows mutated
+//! after `read_ts` and uncommitted own writes (adjusting membership, `df`, `doc_count`,
+//! `total_doc_len`, and top-K refill) and falls back to an exact snapshot scan while an index
+//! build is in progress or for snapshots older than the retained commit history.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, lock, read, write};
 use rizzdb_core::{
     Column, ColumnId, ColumnVec, Error, IndexDef, IndexId, IndexKind, Json, Result, Row, RowId,
     TableDef, TableId, Timestamp, Value,
 };
+use rizzdb_index::RoaringBitmap;
 use rizzdb_index::fts::{FtsBulkBuilder, FtsIndex};
 use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, Vfs};
 
 use crate::catalog::IndexEntry;
+use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
 use crate::table::{Projection, RowIdRange};
+use crate::txn::WriteOp;
 use crate::{Engine, EngineInner, anatomy};
+
+/// Maximum number of recent commit entries retained per [`LiveFts`] for MVCC overlay reads.
+/// Snapshots older than the oldest retained commit fall back to an exact snapshot scan.
+const MAX_RECENT_COMMITS: usize = 4_096;
 
 /// Summary statistics for a live [`IndexKind::Fulltext`] index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,7 +49,7 @@ pub struct FtsStats {
 /// Result of [`Engine::fts_search`]: BM25-ranked visible rows at the read snapshot.
 #[derive(Clone, Debug)]
 pub struct FtsHits {
-    /// Total matching documents in the inverted roaring bitmap.
+    /// Total matching documents at the read snapshot (including uncommitted own writes).
     pub total_hits: u64,
     /// Whether any query token used edit-distance-1 typo fallback.
     pub used_typo_fallback: bool,
@@ -42,8 +57,8 @@ pub struct FtsHits {
     pub table_def: TableDef,
     /// Up to `limit` visible `(bm25_score, row)` pairs in descending score order.
     pub rows: Vec<(f32, Row)>,
-    /// Every matching document (row sequence), exact (latest committed state).
-    pub matched: rizzdb_index::RoaringBitmap,
+    /// Every matching document (row sequence), exact at the read snapshot.
+    pub matched: RoaringBitmap,
     /// The row of each of `rows`, in the same order.
     pub ids: Vec<RowId>,
 }
@@ -118,13 +133,94 @@ fn extract_title_body_into(row: &Row, columns: &[ColumnId], title: &mut String, 
     }
 }
 
+enum BufferedFtsOp {
+    Delete(u32),
+    Put {
+        doc_id: u32,
+        title: String,
+        body: String,
+    },
+}
+
+struct LiveFtsState {
+    index: FtsIndex,
+    /// `Some(buf)` while `CREATE FULLTEXT INDEX` is scanning the table outside `CommitSection`:
+    /// concurrent commits append here and readers fall back to an exact snapshot scan until the
+    /// build installs and replays `buf`.
+    build_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
+    /// Minimum snapshot `read_ts` covered by `recent_commits`.
+    min_covered_ts: u64,
+    /// Commit timestamp -> doc IDs mutated by that commit.
+    recent_commits: BTreeMap<u64, Vec<u32>>,
+    /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
+    has_u64_row_ids: bool,
+}
+
+impl LiveFtsState {
+    fn ready(index: FtsIndex, min_covered_ts: u64, has_u64_row_ids: bool) -> Self {
+        Self {
+            index,
+            build_buffer: None,
+            min_covered_ts,
+            recent_commits: BTreeMap::new(),
+            has_u64_row_ids,
+        }
+    }
+
+    fn building(min_covered_ts: u64) -> Self {
+        Self {
+            index: FtsIndex::new(),
+            build_buffer: Some(Vec::new()),
+            min_covered_ts,
+            recent_commits: BTreeMap::new(),
+            has_u64_row_ids: false,
+        }
+    }
+
+    fn is_building(&self) -> bool {
+        self.build_buffer.is_some()
+    }
+
+    fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
+        if read_ts < self.min_covered_ts {
+            return None;
+        }
+        let mut dirty = RoaringBitmap::new();
+        for (_, docs) in self
+            .recent_commits
+            .range((Bound::Excluded(read_ts), Bound::Unbounded))
+        {
+            for &doc in docs {
+                dirty.insert(doc);
+            }
+        }
+        Some(dirty)
+    }
+
+    fn record_commit(&mut self, commit_ts: u64, docs: Vec<u32>) {
+        if docs.is_empty() {
+            return;
+        }
+        self.recent_commits
+            .entry(commit_ts)
+            .or_default()
+            .extend(docs);
+        while self.recent_commits.len() > MAX_RECENT_COMMITS {
+            if let Some((oldest_ts, _)) = self.recent_commits.pop_first() {
+                self.min_covered_ts = self.min_covered_ts.max(oldest_ts);
+            }
+        }
+    }
+}
+
 /// One live full-text index managed by the engine.
 pub(crate) struct LiveFts {
     pub(crate) id: IndexId,
     pub(crate) table: TableId,
     pub(crate) columns: Vec<ColumnId>,
-    pub(crate) inner: RwLock<FtsIndex>,
+    inner: RwLock<LiveFtsState>,
     pub(crate) dirty: AtomicBool,
+    pub(crate) dropped: AtomicBool,
     pub(crate) last_ts: AtomicU64,
     pub(crate) persist_lock: Mutex<()>,
 }
@@ -152,24 +248,9 @@ impl FtsStore {
         }
     }
 
-    pub(crate) fn register(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: Vec<ColumnId>,
-        index: FtsIndex,
-        dirty: bool,
-        ts: Timestamp,
-    ) -> Arc<LiveFts> {
-        let live = Arc::new(LiveFts {
-            id,
-            table,
-            columns,
-            inner: RwLock::new(index),
-            dirty: AtomicBool::new(dirty),
-            last_ts: AtomicU64::new(ts.get()),
-            persist_lock: Mutex::new(()),
-        });
+    fn insert_live(&self, live: Arc<LiveFts>) -> Arc<LiveFts> {
+        let id = live.id;
+        let table = live.table;
         {
             let mut map = write(&self.by_index);
             map.insert(id, Arc::clone(&live));
@@ -184,6 +265,58 @@ impl FtsStore {
         live
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register(
+        &self,
+        id: IndexId,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        index: FtsIndex,
+        dirty: bool,
+        ts: Timestamp,
+        min_covered_ts: Timestamp,
+        has_u64_row_ids: bool,
+    ) -> Arc<LiveFts> {
+        let live = Arc::new(LiveFts {
+            id,
+            table,
+            columns,
+            inner: RwLock::new(LiveFtsState::ready(
+                index,
+                min_covered_ts.get(),
+                has_u64_row_ids,
+            )),
+            dirty: AtomicBool::new(dirty),
+            dropped: AtomicBool::new(false),
+            last_ts: AtomicU64::new(ts.get()),
+            persist_lock: Mutex::new(()),
+        });
+        self.insert_live(live)
+    }
+
+    /// Registers a newly created fulltext index in `Building` state *before* leaving
+    /// `CommitSection`, so every subsequent commit is buffered and replayed once the backfill
+    /// finishes (mirroring `ADR-0030`).
+    pub(crate) fn register_building(
+        &self,
+        id: IndexId,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        build_ts: Timestamp,
+    ) -> Arc<LiveFts> {
+        let live = Arc::new(LiveFts {
+            id,
+            table,
+            columns,
+            inner: RwLock::new(LiveFtsState::building(build_ts.get())),
+            dirty: AtomicBool::new(true),
+            dropped: AtomicBool::new(false),
+            last_ts: AtomicU64::new(build_ts.get()),
+            persist_lock: Mutex::new(()),
+        });
+        self.insert_live(live)
+    }
+
     pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveFts>> {
         read(&self.by_index).get(&id).cloned()
     }
@@ -196,6 +329,7 @@ impl FtsStore {
             r
         };
         if let Some(live) = removed {
+            live.dropped.store(true, Ordering::Release);
             let mut by_t = write(&self.by_table);
             if let Some(list) = by_t.get_mut(&live.table) {
                 list.retain(|x| x.id != id);
@@ -205,7 +339,10 @@ impl FtsStore {
             }
         }
         let name = fts_filename(id);
+        let tmp_name = format!("{name}.tmp");
         let _ = vfs.remove(&name);
+        let _ = vfs.remove(&tmp_name);
+        let _ = vfs.sync_dir();
     }
 
     /// Applies committed row mutations to any fulltext indexes on the touched tables.
@@ -230,10 +367,62 @@ impl FtsStore {
                 return;
             };
             for live in indexes {
-                let mut fts = write(&live.inner);
-                let mut touched = false;
+                let mut state = write(&live.inner);
+                if let Some(buf) = state.build_buffer.as_mut() {
+                    let mut ops = Vec::new();
+                    let mut saw_u64 = false;
+                    for (m, img) in commit.mutations.iter().zip(images.iter()) {
+                        let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                            saw_u64 = true;
+                            continue;
+                        };
+                        if let MutationOp::Patch { slots, .. } = &m.op
+                            && !slots.iter().any(|(c, _)| live.columns.contains(c))
+                        {
+                            continue;
+                        }
+                        match &m.op {
+                            MutationOp::Delete => ops.push(BufferedFtsOp::Delete(doc_id)),
+                            MutationOp::Put(row) => {
+                                extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                                ops.push(BufferedFtsOp::Put {
+                                    doc_id,
+                                    title: std::mem::take(&mut title),
+                                    body: std::mem::take(&mut body),
+                                });
+                            }
+                            MutationOp::Patch { .. } => {
+                                if let Some(row) = img {
+                                    extract_title_body_into(
+                                        row,
+                                        &live.columns,
+                                        &mut title,
+                                        &mut body,
+                                    );
+                                    ops.push(BufferedFtsOp::Put {
+                                        doc_id,
+                                        title: std::mem::take(&mut title),
+                                        body: std::mem::take(&mut body),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !ops.is_empty() {
+                        buf.push((commit_ts, ops));
+                        live.dirty.store(true, Ordering::Release);
+                        live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                    }
+                    if saw_u64 {
+                        state.has_u64_row_ids = true;
+                    }
+                    continue;
+                }
+
+                let mut touched_docs = Vec::new();
                 for (m, img) in commit.mutations.iter().zip(images.iter()) {
                     let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                        state.has_u64_row_ids = true;
                         continue;
                     };
                     if let MutationOp::Patch { slots, .. } = &m.op
@@ -243,22 +432,33 @@ impl FtsStore {
                     }
                     match &m.op {
                         MutationOp::Delete => {
-                            fts.remove_doc(doc_id);
+                            state.index.remove_doc(doc_id);
                         }
                         MutationOp::Put(row) => {
                             extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                            fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                            state.index.insert_doc_with_scratch(
+                                doc_id,
+                                &title,
+                                &body,
+                                &mut scratch,
+                            );
                         }
                         MutationOp::Patch { .. } => {
                             if let Some(row) = img {
                                 extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                                fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                                state.index.insert_doc_with_scratch(
+                                    doc_id,
+                                    &title,
+                                    &body,
+                                    &mut scratch,
+                                );
                             }
                         }
                     }
-                    touched = true;
+                    touched_docs.push(doc_id);
                 }
-                if touched {
+                if !touched_docs.is_empty() {
+                    state.record_commit(commit_ts, touched_docs);
                     live.dirty.store(true, Ordering::Release);
                     live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
                 }
@@ -270,31 +470,67 @@ impl FtsStore {
             let Some(indexes) = by_t.get(&m.table) else {
                 continue;
             };
-            let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                continue;
-            };
             for live in indexes {
+                let mut state = write(&live.inner);
+                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                    state.has_u64_row_ids = true;
+                    continue;
+                };
                 if let MutationOp::Patch { slots, .. } = &m.op
                     && !slots.iter().any(|(c, _)| live.columns.contains(c))
                 {
                     continue;
                 }
-                let mut fts = write(&live.inner);
+                if let Some(buf) = state.build_buffer.as_mut() {
+                    let op = match &m.op {
+                        MutationOp::Delete => Some(BufferedFtsOp::Delete(doc_id)),
+                        MutationOp::Put(row) => {
+                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                            Some(BufferedFtsOp::Put {
+                                doc_id,
+                                title: std::mem::take(&mut title),
+                                body: std::mem::take(&mut body),
+                            })
+                        }
+                        MutationOp::Patch { .. } => img.as_ref().map(|row| {
+                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
+                            BufferedFtsOp::Put {
+                                doc_id,
+                                title: std::mem::take(&mut title),
+                                body: std::mem::take(&mut body),
+                            }
+                        }),
+                    };
+                    if let Some(op) = op {
+                        buf.push((commit_ts, vec![op]));
+                        live.dirty.store(true, Ordering::Release);
+                        live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                    }
+                    continue;
+                }
                 match &m.op {
                     MutationOp::Delete => {
-                        fts.remove_doc(doc_id);
+                        state.index.remove_doc(doc_id);
                     }
                     MutationOp::Put(row) => {
                         extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                        fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                        state
+                            .index
+                            .insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                     }
                     MutationOp::Patch { .. } => {
                         if let Some(row) = img {
                             extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                            fts.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                            state.index.insert_doc_with_scratch(
+                                doc_id,
+                                &title,
+                                &body,
+                                &mut scratch,
+                            );
                         }
                     }
                 }
+                state.record_commit(commit_ts, vec![doc_id]);
                 live.dirty.store(true, Ordering::Release);
                 live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
             }
@@ -302,37 +538,75 @@ impl FtsStore {
     }
 
     /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs` using a streaming
-    /// single-pass write (no giant intermediate buffer), then swaps the live index to a lazy
-    /// disk-backed segment if no new commits landed concurrently.
-    pub(crate) fn persist_one(live: &LiveFts, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+    /// single-pass write outside the index lock, after ensuring WAL durability up to the stamped
+    /// timestamp, then swaps the live index to a lazy disk-backed segment if no new commits landed
+    /// concurrently.
+    pub(crate) fn persist_one(
+        live: &LiveFts,
+        vfs: &dyn Vfs,
+        through_ts: Timestamp,
+        make_durable: impl Fn(Timestamp) -> Result<()>,
+    ) -> Result<()> {
         let _persist_guard = lock(&live.persist_lock);
-        let snap_ts = live.last_ts.load(Ordering::Acquire);
+        if live.dropped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Snapshot the index and capture `snap_ts` under a brief read lock, then release the lock
+        // before WAL sync and disk streaming so concurrent commits never stall on disk I/O.
+        let (snap, snap_ts) = {
+            let state = read(&live.inner);
+            if state.is_building() {
+                return Ok(());
+            }
+            (
+                state.index.snapshot_for_persist(),
+                live.last_ts.load(Ordering::Acquire),
+            )
+        };
         let ts = through_ts.get().max(snap_ts);
+        // Ensure WAL commits up to `ts` are durable before stamping `persisted_ts = ts` on disk.
+        make_durable(Timestamp::new(ts))?;
+        if live.dropped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
         let final_name = fts_filename(live.id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = vfs.remove(&tmp_name);
         {
             let mut f = vfs.create(&tmp_name)?;
-            {
-                let fts = read(&live.inner);
-                fts.write_with_ts(ts, |chunk| f.append(chunk))?;
-            }
+            snap.write_with_ts(ts, |chunk| f.append(chunk))?;
             f.sync()?;
+        }
+        drop(snap);
+        if live.dropped.load(Ordering::Acquire) {
+            let _ = vfs.remove(&tmp_name);
+            return Ok(());
         }
         vfs.rename(&tmp_name, &final_name)?;
         vfs.sync_dir()?;
 
         // Swap the live in-memory build/delta to the freshly persisted lazy disk-backed segment
         // so heap memory is released immediately after CREATE FULLTEXT INDEX / checkpoint.
+        if live.dropped.load(Ordering::Acquire) {
+            let _ = vfs.remove(&final_name);
+            let _ = vfs.sync_dir();
+            return Ok(());
+        }
         if let Ok(rf) = vfs.open_read(&final_name)
             && let Ok((_, disk_fts)) = FtsIndex::open_reader(&final_name, rf)
         {
-            let mut fts = write(&live.inner);
-            if live.last_ts.load(Ordering::Acquire) == snap_ts {
-                *fts = disk_fts;
+            let mut state = write(&live.inner);
+            if !live.dropped.load(Ordering::Acquire)
+                && !state.is_building()
+                && live.last_ts.load(Ordering::Acquire) == snap_ts
+            {
+                state.index = disk_fts;
                 live.dirty.store(false, Ordering::Release);
             }
-        } else if live.last_ts.load(Ordering::Acquire) == snap_ts {
+        } else if !live.dropped.load(Ordering::Acquire)
+            && live.last_ts.load(Ordering::Acquire) == snap_ts
+        {
             live.dirty.store(false, Ordering::Release);
         }
         live.last_ts.fetch_max(ts, Ordering::AcqRel);
@@ -341,16 +615,24 @@ impl FtsStore {
 
     /// Persists all dirty (or behind-`through_ts`) fulltext indexes to disk (called on
     /// `checkpoint()` and `close()`), so clean reopens always hit the O(1) `.fts` fast path.
-    pub(crate) fn persist_dirty(&self, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+    pub(crate) fn persist_dirty(
+        &self,
+        vfs: &dyn Vfs,
+        through_ts: Timestamp,
+        make_durable: impl Fn(Timestamp) -> Result<()>,
+    ) -> Result<()> {
         if self.count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
         let all: Vec<Arc<LiveFts>> = read(&self.by_index).values().cloned().collect();
         for live in all {
+            if live.dropped.load(Ordering::Acquire) {
+                continue;
+            }
             if live.dirty.load(Ordering::Acquire)
                 || live.last_ts.load(Ordering::Acquire) < through_ts.get()
             {
-                Self::persist_one(&live, vfs, through_ts)?;
+                Self::persist_one(&live, vfs, through_ts, &make_durable)?;
             }
         }
         Ok(())
@@ -590,13 +872,14 @@ impl EngineInner {
     /// Builds one or more disjoint-document [`rizzdb_index::fts::SortedFtsShard`]s by scanning
     /// only the indexed columns of `table` at `ts`, parallelizing across the engine's
     /// [`crate::Executor`] when clean column runs and background workers are available (ADR-0011).
+    /// Also returns whether any row with `row_id.sequence > u32::MAX` was encountered.
     fn build_fts_shards_from_table(
         &self,
         id: IndexId,
         table: TableId,
         columns: &[ColumnId],
         ts: Timestamp,
-    ) -> Result<Vec<rizzdb_index::fts::SortedFtsShard>> {
+    ) -> Result<(Vec<rizzdb_index::fts::SortedFtsShard>, bool)> {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
@@ -604,21 +887,14 @@ impl EngineInner {
         let reader = tbl.reader.clone();
         drop(cat);
 
-        let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(columns.len());
-        let mut pos_to_col: Vec<usize> = Vec::with_capacity(columns.len());
-        for &c in columns {
-            if let Some(idx) = unique_cols.iter().position(|&u| u == c) {
-                pos_to_col.push(idx);
-            } else {
-                pos_to_col.push(unique_cols.len());
-                unique_cols.push(c);
-            }
-        }
-
+        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
         let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
         if let Some(lsm) = tbl.storage()
             && let Some(runs) = lsm.clean_column_runs_at(ts, &unique_slots)
             && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
+            && runs
+                .iter()
+                .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
         {
             let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
             for run in runs {
@@ -640,16 +916,22 @@ impl EngineInner {
                     let p2c = pos_to_col.clone();
                     tasks.push(move || build_fts_shard_from_groups(&slice, &slots, &p2c));
                 }
-                return crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks);
+                let shards =
+                    crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks)?;
+                return Ok((shards, false));
             }
-            return Ok(vec![build_fts_shard_from_groups(
-                &all_groups,
-                &unique_slots,
-                &pos_to_col,
-            )?]);
+            return Ok((
+                vec![build_fts_shard_from_groups(
+                    &all_groups,
+                    &unique_slots,
+                    &pos_to_col,
+                )?],
+                false,
+            ));
         }
 
         let mut builder = FtsBulkBuilder::new();
+        let mut saw_u64 = false;
         let mut cursor = reader.scan(
             ts,
             RowIdRange::all(),
@@ -678,26 +960,30 @@ impl EngineInner {
                         append_column_text(&batch.columns[col_idx], j, &mut body);
                     }
                     builder.add_doc(doc_id, &title, &body);
+                } else {
+                    saw_u64 = true;
                 }
             }
             if !chunk.more {
                 break;
             }
         }
-        Ok(vec![builder.into_sorted_shard()])
+        Ok((vec![builder.into_sorted_shard()], saw_u64))
     }
 
-    /// Bulk-builds a fulltext index at `ts`, streams it directly to `fts-{id:08}.fts` via
-    /// [`FtsBulkBuilder::write_merged_with_ts`] (freeing staging memory before reopening), and
-    /// returns the lazy disk-backed [`FtsIndex`].
+    /// Bulk-builds a fulltext index at `ts`, ensures WAL durability up to `ts`, streams it
+    /// directly to `fts-{id:08}.fts` via [`FtsBulkBuilder::write_merged_with_ts`] (freeing staging
+    /// memory before reopening), and returns the lazy disk-backed [`FtsIndex`] plus whether any
+    /// `RowId.sequence > u32::MAX` was encountered.
     fn build_and_persist_fts_from_table(
         &self,
         id: IndexId,
         table: TableId,
         columns: &[ColumnId],
         ts: Timestamp,
-    ) -> Result<FtsIndex> {
-        let shards = self.build_fts_shards_from_table(id, table, columns, ts)?;
+    ) -> Result<(FtsIndex, bool)> {
+        let (shards, saw_u64) = self.build_fts_shards_from_table(id, table, columns, ts)?;
+        self.lsm_env.make_durable(ts)?;
         let final_name = fts_filename(id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = self.vfs.remove(&tmp_name);
@@ -710,23 +996,46 @@ impl EngineInner {
         self.vfs.sync_dir()?;
         let rf = self.vfs.open_read(&final_name)?;
         let (_, disk_fts) = FtsIndex::open_reader(&final_name, rf)?;
-        Ok(disk_fts)
+        Ok((disk_fts, saw_u64))
     }
 
-    /// Called on `Engine::open()`: loads every live [`IndexKind::Fulltext`] index directly from
-    /// its persisted `fts-{id:08}.fts` file if present, CRC-valid, and `persisted_ts >= visible_ts`;
-    /// otherwise rebuilds it from the recovered table and persists it.
+    /// Called on `Engine::open()`: sweeps orphaned `fts-*.fts` / `fts-*.fts.tmp` files not
+    /// belonging to a live fulltext index in the recovered catalog, then loads every live
+    /// [`IndexKind::Fulltext`] index directly from its persisted `fts-{id:08}.fts` file if
+    /// present, CRC-valid, and `persisted_ts == visible_ts`; otherwise rebuilds it from the
+    /// recovered table and persists it.
     pub(crate) fn load_or_rebuild_fts(&self) -> Result<()> {
         let cat = self.catalog_snapshot();
         let latest = cat.catalog.latest_catalog_version();
         let visible_ts = self.visible_ts();
         let mut fulltext_defs: Vec<IndexDef> = Vec::new();
         for entry in &cat.catalog.indexes {
-            if entry.def.is_fulltext() && !cat.catalog.index_dropped(latest, entry.def.id) {
+            if entry.def.is_fulltext()
+                && !cat.catalog.index_dropped(latest, entry.def.id)
+                && cat.catalog.table_def(latest, entry.def.table).is_ok()
+            {
                 fulltext_defs.push(entry.def.clone());
             }
         }
         drop(cat);
+
+        // Sweep orphan `.fts` and `.fts.tmp` files left behind by a crash during CREATE/DROP.
+        let live_names: HashSet<String> =
+            fulltext_defs.iter().map(|d| fts_filename(d.id)).collect();
+        let mut removed_any = false;
+        if let Ok(entries) = self.vfs.list() {
+            for name in entries {
+                let is_fts_artifact = name.starts_with("fts-")
+                    && (name.ends_with(".fts") || name.ends_with(".fts.tmp"));
+                if is_fts_artifact && !live_names.contains(&name) {
+                    let _ = self.vfs.remove(&name);
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            let _ = self.vfs.sync_dir();
+        }
 
         for def in fulltext_defs {
             let cols = def.fulltext_columns().to_vec();
@@ -734,11 +1043,13 @@ impl EngineInner {
             let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
                 // Lazy open: reads only header + footer + doc_lengths + sparse dict index;
                 // dictionary blocks and posting bitmaps stay on disk until queried.
+                // Exact equality `persisted_ts == visible_ts` rejects both stale sidecars and
+                // future/uncommitted sidecars from a crash before WAL durability.
                 self.vfs
                     .open_read(&file_name)
                     .ok()
                     .and_then(|rf| FtsIndex::open_reader(&file_name, rf).ok())
-                    .filter(|(persisted_ts, _)| *persisted_ts >= visible_ts.get())
+                    .filter(|(persisted_ts, _)| *persisted_ts == visible_ts.get())
             } else {
                 None
             };
@@ -751,19 +1062,24 @@ impl EngineInner {
                     fts,
                     false,
                     Timestamp::new(persisted_ts),
+                    visible_ts,
+                    false,
                 );
             } else {
-                let fts =
+                let (fts, saw_u64) =
                     self.build_and_persist_fts_from_table(def.id, def.table, &cols, visible_ts)?;
-                self.fts
-                    .register(def.id, def.table, cols, fts, false, visible_ts);
+                self.fts.register(
+                    def.id, def.table, cols, fts, false, visible_ts, visible_ts, saw_u64,
+                );
             }
         }
         Ok(())
     }
 
-    /// Commits `CREATE FULLTEXT INDEX`, builds the inverted roaring-bitmap index over existing
-    /// rows, and persists `fts-{id:08}.fts` to disk.
+    /// Commits `CREATE FULLTEXT INDEX`, pins `commit_ts` and registers a `Building` commit buffer
+    /// *before* dropping `CommitSection`, builds the inverted roaring-bitmap index over existing
+    /// rows at `commit_ts`, replays all concurrent commits that landed during the scan, and
+    /// persists `fts-{id:08}.fts` to disk.
     pub(crate) fn create_fulltext_index_inner(
         &self,
         name: &str,
@@ -828,14 +1144,87 @@ impl EngineInner {
             },
             |section| section.publish(&create, &[]),
         );
+        // Pin `commit_ts` and register the `Building` buffer while still holding `CommitSection`
+        // so GC cannot prune `commit_ts` and no concurrent commit can slip past the backfill.
+        let pin = SnapshotRegistry::pin_current(
+            &self.snapshots.registry,
+            &self.commit.visible_ts,
+            PinKind::Maintenance(MaintenancePurpose::Build),
+            &*self.config.clock,
+        );
+        debug_assert_eq!(pin.ts(), commit_ts, "published under CommitSection");
+        let live = self
+            .fts
+            .register_building(def.id, table, columns.clone(), commit_ts);
         drop(section);
         drop(previous);
 
-        // Bulk-build over existing rows at `commit_ts`, stream directly to disk, and register
-        // the lazy disk-backed index.
-        let fts = self.build_and_persist_fts_from_table(def.id, table, &columns, commit_ts)?;
-        self.fts
-            .register(def.id, table, columns, fts, false, commit_ts);
+        // Bulk-build over existing rows at `commit_ts` outside `CommitSection`.
+        let built = self.build_and_persist_fts_from_table(def.id, table, &columns, commit_ts);
+        drop(pin);
+        let (disk_fts, saw_u64) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                self.fts.remove_index(def.id, self.vfs.as_ref());
+                return Err(e);
+            }
+        };
+
+        // Install the built base and catch up every concurrent commit buffered during the scan.
+        let replayed = {
+            let mut state = write(&live.inner);
+            if live.dropped.load(Ordering::Acquire) {
+                drop(state);
+                let name = fts_filename(def.id);
+                let _ = self.vfs.remove(&name);
+                let _ = self.vfs.sync_dir();
+                return Ok((def.id, commit_ts));
+            }
+            state.index = disk_fts;
+            state.has_u64_row_ids |= saw_u64;
+            let buffered = state.build_buffer.take().unwrap_or_default();
+            let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+            let mut replayed_count = 0usize;
+            for (op_ts, ops) in buffered {
+                if op_ts <= commit_ts.get() {
+                    continue;
+                }
+                let mut touched_docs = Vec::with_capacity(ops.len());
+                for op in ops {
+                    match op {
+                        BufferedFtsOp::Delete(doc_id) => {
+                            state.index.remove_doc(doc_id);
+                            touched_docs.push(doc_id);
+                        }
+                        BufferedFtsOp::Put {
+                            doc_id,
+                            title,
+                            body,
+                        } => {
+                            state.index.insert_doc_with_scratch(
+                                doc_id,
+                                &title,
+                                &body,
+                                &mut scratch,
+                            );
+                            touched_docs.push(doc_id);
+                        }
+                    }
+                }
+                if !touched_docs.is_empty() {
+                    state.record_commit(op_ts, touched_docs);
+                    replayed_count += 1;
+                }
+            }
+            live.dirty.store(replayed_count > 0, Ordering::Release);
+            replayed_count
+        };
+
+        if replayed > 0 && !live.dropped.load(Ordering::Acquire) {
+            FtsStore::persist_one(&live, self.vfs.as_ref(), self.visible_ts(), |t| {
+                self.lsm_env.make_durable(t)
+            })?;
+        }
         Ok((def.id, commit_ts))
     }
 }
@@ -882,33 +1271,437 @@ impl Engine {
             .fts
             .get(idx_id)
             .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let fts = read(&live.inner);
+        let state = read(&live.inner);
         Ok(FtsStats {
-            doc_count: fts.doc_count(),
-            vocab_size: fts.vocab_size(),
-            memory_bytes: fts.memory_bytes(),
+            doc_count: state.index.doc_count(),
+            vocab_size: state.index.vocab_size(),
+            memory_bytes: state.index.memory_bytes(),
         })
     }
 }
 
+/// Deduplicates indexed column IDs into `(unique_cols, pos_to_col)`.
+fn dedup_fts_columns(columns: &[ColumnId]) -> (Vec<ColumnId>, Vec<usize>) {
+    let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(columns.len());
+    let mut pos_to_col: Vec<usize> = Vec::with_capacity(columns.len());
+    for &c in columns {
+        if let Some(idx) = unique_cols.iter().position(|&u| u == c) {
+            pos_to_col.push(idx);
+        } else {
+            pos_to_col.push(unique_cols.len());
+            unique_cols.push(c);
+        }
+    }
+    (unique_cols, pos_to_col)
+}
+
+type FtsExecOutput = (u64, RoaringBitmap, Vec<(RowId, f32)>, bool);
+
 impl crate::Txn<'_> {
+    /// Collects own-write `(doc_id_bm, has_u64_row_ids, u32_write_map)` for `table`.
+    fn own_fts_writes(&self, table: TableId) -> (RoaringBitmap, bool, HashMap<u32, Option<&Row>>) {
+        let mut bm = RoaringBitmap::new();
+        let mut has_u64 = false;
+        let mut map = HashMap::new();
+        for ((_, id), op) in self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+        {
+            let row = match op {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
+                WriteOp::Delete(..) => None,
+            };
+            if let Ok(doc_id) = u32::try_from(id.sequence) {
+                bm.insert(doc_id);
+                map.insert(doc_id, row);
+            } else {
+                has_u64 = true;
+            }
+        }
+        (bm, has_u64, map)
+    }
+
+    /// Evaluates an FTS query by scanning `table` at `self.snapshot.read_ts` with `self.writes`
+    /// overlaid into an ephemeral [`FtsIndex`]. Used while an index build is in progress, for
+    /// snapshots older than `LiveFts`'s commit history, or when rows exceed `u32::MAX`.
+    #[allow(clippy::too_many_arguments)]
+    fn fts_scan_fallback(
+        &self,
+        table: TableId,
+        table_def: &TableDef,
+        columns: &[ColumnId],
+        query: &str,
+        within: Option<&RoaringBitmap>,
+        limit: usize,
+        need_matched: bool,
+    ) -> Result<FtsExecOutput> {
+        let read_ts = self.snapshot.read_ts;
+        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
+        let mut eph = FtsIndex::new();
+        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+        let mut title = String::new();
+        let mut body = String::new();
+
+        let reader = self.reader_of(table);
+        let mut cursor = reader.scan(
+            read_ts,
+            RowIdRange::all(),
+            Projection::Columns {
+                def: table_def,
+                columns: &unique_cols,
+            },
+            &[],
+        )?;
+        loop {
+            let chunk = cursor.next_chunk(4_096)?;
+            let batch = chunk
+                .fetched
+                .into_batch()
+                .expect("a projected read gives a batch");
+            for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                if self.writes.contains_key(&(table, row_id)) {
+                    continue;
+                }
+                let Ok(doc_id) = u32::try_from(row_id.sequence) else {
+                    return self
+                        .fts_scan_fallback_u64(table, table_def, columns, query, within, limit);
+                };
+                title.clear();
+                body.clear();
+                if let Some(&col_idx) = pos_to_col.first() {
+                    append_column_text(&batch.columns[col_idx], j, &mut title);
+                }
+                for &col_idx in pos_to_col.iter().skip(1) {
+                    append_column_text(&batch.columns[col_idx], j, &mut body);
+                }
+                eph.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        for ((_, id), op) in self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+        {
+            let row = match op {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
+                WriteOp::Delete(..) => continue,
+            };
+            let Ok(doc_id) = u32::try_from(id.sequence) else {
+                return self.fts_scan_fallback_u64(table, table_def, columns, query, within, limit);
+            };
+            extract_title_body_into(row, columns, &mut title, &mut body);
+            eph.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+        }
+
+        if need_matched {
+            let res = eph.search(query, within, limit)?;
+            let top = res
+                .top_docs
+                .into_iter()
+                .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                .collect();
+            Ok((res.total_hits, res.matched, top, res.used_typo_fallback))
+        } else {
+            let (total, top_docs, typo) = eph.search_top_k(query, within, limit)?;
+            let top = top_docs
+                .into_iter()
+                .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                .collect();
+            Ok((total, RoaringBitmap::new(), top, typo))
+        }
+    }
+
+    /// Snapshot-scan fallback supporting arbitrary 64-bit [`RowId`] sequences (`> u32::MAX`) via
+    /// dense local document IDs.
+    fn fts_scan_fallback_u64(
+        &self,
+        table: TableId,
+        table_def: &TableDef,
+        columns: &[ColumnId],
+        query: &str,
+        within: Option<&RoaringBitmap>,
+        limit: usize,
+    ) -> Result<FtsExecOutput> {
+        let read_ts = self.snapshot.read_ts;
+        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
+        let mut eph = FtsIndex::new();
+        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+        let mut title = String::new();
+        let mut body = String::new();
+        let mut local_to_row: Vec<RowId> = Vec::new();
+        let mut local_filter = within.map(|_| RoaringBitmap::new());
+
+        let mut push_doc = |row_id: RowId, t: &str, b: &str| -> Result<()> {
+            let local_id = u32::try_from(local_to_row.len()).map_err(|_| Error::InvalidQuery {
+                message: "snapshot FTS scan exceeded u32::MAX rows".to_owned(),
+            })?;
+            local_to_row.push(row_id);
+            eph.insert_doc_with_scratch(local_id, t, b, &mut scratch);
+            if let (Some(orig_within), Some(lf)) = (within, local_filter.as_mut())
+                && let Ok(seq32) = u32::try_from(row_id.sequence)
+                && orig_within.contains(seq32)
+            {
+                lf.insert(local_id);
+            }
+            Ok(())
+        };
+
+        let reader = self.reader_of(table);
+        let mut cursor = reader.scan(
+            read_ts,
+            RowIdRange::all(),
+            Projection::Columns {
+                def: table_def,
+                columns: &unique_cols,
+            },
+            &[],
+        )?;
+        loop {
+            let chunk = cursor.next_chunk(4_096)?;
+            let batch = chunk
+                .fetched
+                .into_batch()
+                .expect("a projected read gives a batch");
+            for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                if self.writes.contains_key(&(table, row_id)) {
+                    continue;
+                }
+                title.clear();
+                body.clear();
+                if let Some(&col_idx) = pos_to_col.first() {
+                    append_column_text(&batch.columns[col_idx], j, &mut title);
+                }
+                for &col_idx in pos_to_col.iter().skip(1) {
+                    append_column_text(&batch.columns[col_idx], j, &mut body);
+                }
+                push_doc(row_id, &title, &body)?;
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        for ((_, row_id), op) in self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+        {
+            let row = match op {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
+                WriteOp::Delete(..) => continue,
+            };
+            extract_title_body_into(row, columns, &mut title, &mut body);
+            push_doc(*row_id, &title, &body)?;
+        }
+
+        let res = eph.search(query, local_filter.as_ref(), limit)?;
+        let mut matched = RoaringBitmap::new();
+        for local_id in res.matched.iter() {
+            if let Ok(seq32) = u32::try_from(local_to_row[local_id as usize].sequence) {
+                matched.insert(seq32);
+            }
+        }
+        let top = res
+            .top_docs
+            .into_iter()
+            .map(|(local_id, s)| (local_to_row[local_id as usize], s))
+            .collect();
+        Ok((res.total_hits, matched, top, res.used_typo_fallback))
+    }
+
+    /// Executes an exact MVCC + own-writes FTS query against `live` (using the fast path when no
+    /// commits landed after `read_ts` and no own writes exist, the incremental overlay when recent
+    /// commits or own writes exist, or the snapshot-scan fallback while building / for ancient
+    /// snapshots / > `u32::MAX` row IDs).
+    #[allow(clippy::too_many_arguments)]
+    fn fts_exec_snapshot(
+        &self,
+        live: Option<&Arc<LiveFts>>,
+        table: TableId,
+        table_def: &TableDef,
+        columns: &[ColumnId],
+        query: &str,
+        within: Option<&RoaringBitmap>,
+        limit: usize,
+        need_matched: bool,
+    ) -> Result<FtsExecOutput> {
+        let Some(live) = live else {
+            return self.fts_scan_fallback(
+                table,
+                table_def,
+                columns,
+                query,
+                within,
+                limit,
+                need_matched,
+            );
+        };
+        let read_ts = self.snapshot.read_ts;
+        let (own_bm, own_has_u64, own_map) = self.own_fts_writes(table);
+        if own_has_u64 {
+            return self.fts_scan_fallback(
+                table,
+                table_def,
+                columns,
+                query,
+                within,
+                limit,
+                need_matched,
+            );
+        }
+
+        let mut affected = RoaringBitmap::new();
+        let mut overlay = FtsIndex::new();
+        let mut own_inserted = false;
+        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
+        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+        let mut title = String::new();
+        let mut body = String::new();
+
+        loop {
+            let missing_dirty = {
+                let state = read(&live.inner);
+                if state.is_building() || state.has_u64_row_ids {
+                    drop(state);
+                    return self.fts_scan_fallback(
+                        table,
+                        table_def,
+                        columns,
+                        query,
+                        within,
+                        limit,
+                        need_matched,
+                    );
+                }
+                let Some(dirty) = state.dirty_after(read_ts.get()) else {
+                    drop(state);
+                    return self.fts_scan_fallback(
+                        table,
+                        table_def,
+                        columns,
+                        query,
+                        within,
+                        limit,
+                        need_matched,
+                    );
+                };
+
+                // Fast path: clean index with zero commits after `read_ts` and zero own writes.
+                if dirty.is_empty() && own_bm.is_empty() {
+                    if need_matched {
+                        let res = state.index.search(query, within, limit)?;
+                        let top = res
+                            .top_docs
+                            .into_iter()
+                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                            .collect();
+                        return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
+                    } else {
+                        let (total, top_docs, typo) =
+                            state.index.search_top_k(query, within, limit)?;
+                        let top = top_docs
+                            .into_iter()
+                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                            .collect();
+                        return Ok((total, RoaringBitmap::new(), top, typo));
+                    }
+                }
+
+                // Check if all dirty docs and own writes are already materialized in `overlay`.
+                let mut needed = dirty;
+                needed |= &own_bm;
+                if own_inserted && needed.is_subset(&affected) {
+                    if need_matched {
+                        let res = state
+                            .index
+                            .search_with_overlay(query, within, limit, &affected, &overlay)?;
+                        let top = res
+                            .top_docs
+                            .into_iter()
+                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                            .collect();
+                        return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
+                    } else {
+                        let (total, top_docs, typo) = state
+                            .index
+                            .search_top_k_with_overlay(query, within, limit, &affected, &overlay)?;
+                        let top = top_docs
+                            .into_iter()
+                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                            .collect();
+                        return Ok((total, RoaringBitmap::new(), top, typo));
+                    }
+                }
+
+                // Compute newly dirty committed docs to fetch outside `live.inner` lock.
+                let mut to_fetch_bm = &needed - &affected;
+                to_fetch_bm -= &own_bm;
+                affected |= &needed;
+                to_fetch_bm
+            };
+
+            if !own_inserted {
+                for (&doc_id, opt_row) in &own_map {
+                    if let Some(row) = opt_row {
+                        extract_title_body_into(row, columns, &mut title, &mut body);
+                        overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                    }
+                }
+                own_inserted = true;
+            }
+
+            if !missing_dirty.is_empty() {
+                let to_fetch: Vec<RowId> = missing_dirty
+                    .iter()
+                    .map(|d| RowId::new(u64::from(d)))
+                    .collect();
+                let batch = self
+                    .reader_of(table)
+                    .multi_get(
+                        read_ts,
+                        &to_fetch,
+                        Projection::Columns {
+                            def: table_def,
+                            columns: &unique_cols,
+                        },
+                    )?
+                    .into_batch()
+                    .expect("projected multi_get");
+                for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                    if let Ok(doc_id) = u32::try_from(row_id.sequence) {
+                        title.clear();
+                        body.clear();
+                        if let Some(&col_idx) = pos_to_col.first() {
+                            append_column_text(&batch.columns[col_idx], j, &mut title);
+                        }
+                        for &col_idx in pos_to_col.iter().skip(1) {
+                            append_column_text(&batch.columns[col_idx], j, &mut body);
+                        }
+                        overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                    }
+                }
+            }
+        }
+    }
+
     /// Searches the `FULLTEXT` index `index_name` from a transaction: returns the exact match
-    /// set and up to `limit` BM25-ranked rows visible at the snapshot. With `within`, only
-    /// those documents (row sequences) match: ranked search inside a facet query's rows.
-    ///
-    /// The index holds the latest committed state, not the snapshot's: `matched` and
-    /// `total_hits` may include a row committed after the snapshot or miss one deleted after
-    /// it; the returned rows are read at the snapshot. The write set is not searched.
+    /// set and up to `limit` BM25-ranked rows visible at the snapshot (with uncommitted own
+    /// writes overlaid and rows conformed to the snapshot's schema). With `within`, only those
+    /// documents (row sequences) match: ranked search inside a facet query's rows.
     ///
     /// # Errors
     ///
     /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
-    /// index, and the read's errors.
+    /// index, `SnapshotTooOld` if the snapshot expired, `StorageCorrupted` if the persisted `.fts`
+    /// segment is corrupted, and storage read errors.
     pub fn fts_search(
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&rizzdb_index::RoaringBitmap>,
+        within: Option<&RoaringBitmap>,
         limit: usize,
     ) -> Result<FtsHits> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
@@ -924,68 +1717,88 @@ impl crate::Txn<'_> {
                 message: format!("index {index_name:?} is not a fulltext index"),
             });
         }
-        let table_def = self.table_def(def.table)?;
-        let live = self
-            .engine
-            .fts
-            .get(idx_id)
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let search_res = {
-            let fts = read(&live.inner);
-            fts.search(query, within, limit)
-        };
-        let mut hits = FtsHits {
-            total_hits: search_res.total_hits,
-            used_typo_fallback: search_res.used_typo_fallback,
-            table_def,
-            rows: Vec::new(),
-            matched: search_res.matched,
-            ids: Vec::new(),
-        };
-        if search_res.top_docs.is_empty() {
-            return Ok(hits);
-        }
-        // Batched sorted multi_get for exact MVCC snapshot visibility.
-        let mut sorted_ids: Vec<RowId> = search_res
-            .top_docs
-            .iter()
-            .map(|(doc_id, _)| RowId::new(u64::from(*doc_id)))
-            .collect();
-        sorted_ids.sort_unstable();
-        sorted_ids.dedup();
-        let fetched = self.reader_of(def.table).multi_get(
-            self.snapshot().read_ts,
-            &sorted_ids,
-            Projection::Rows,
-        )?;
-        let by_id: HashMap<RowId, Row> = fetched
-            .into_rows()
-            .into_iter()
-            .map(|(id, _ts, row)| (id, row))
-            .collect();
-        for (doc_id, score) in search_res.top_docs {
-            let id = RowId::new(u64::from(doc_id));
-            if let Some(row) = by_id.get(&id) {
-                hits.rows.push((score, row.clone()));
-                hits.ids.push(id);
+        let table = def.table;
+        let columns = def.fulltext_columns().to_vec();
+        self.guarded(Some(table), || {
+            let table_def = self.table_def_unguarded(table)?;
+            let live = self.engine.fts.get(idx_id);
+            let (total_hits, matched, top_docs, used_typo_fallback) = self.fts_exec_snapshot(
+                live.as_ref(),
+                table,
+                &table_def,
+                &columns,
+                query,
+                within,
+                limit,
+                true,
+            )?;
+
+            let mut hits = FtsHits {
+                total_hits,
+                used_typo_fallback,
+                table_def,
+                rows: Vec::new(),
+                matched,
+                ids: Vec::new(),
+            };
+            if top_docs.is_empty() {
+                return Ok(hits);
             }
-        }
-        Ok(hits)
+
+            // Hydrate top-K rows: prefer uncommitted own writes, batch-fetch committed rows and
+            // conform them to the snapshot's schema (ADD/DROP COLUMN defaults).
+            let mut sorted_ids: Vec<RowId> = top_docs
+                .iter()
+                .filter_map(|&(id, _)| (!self.writes.contains_key(&(table, id))).then_some(id))
+                .collect();
+            sorted_ids.sort_unstable();
+            sorted_ids.dedup();
+            let by_id: HashMap<RowId, Row> = if sorted_ids.is_empty() {
+                HashMap::new()
+            } else {
+                let conform = self.conformer(table)?;
+                self.reader_of(table)
+                    .multi_get(self.snapshot().read_ts, &sorted_ids, Projection::Rows)?
+                    .into_rows()
+                    .into_iter()
+                    .map(|(id, _ts, row)| (id, conform.row(row)))
+                    .collect()
+            };
+            for (id, score) in top_docs {
+                if let Some(op) = self.writes.get(&(table, id)) {
+                    match op {
+                        WriteOp::Insert(row)
+                        | WriteOp::Update(row, _)
+                        | WriteOp::Patch(row, ..) => {
+                            hits.rows.push((score, row.clone()));
+                            hits.ids.push(id);
+                        }
+                        WriteOp::Delete(..) => {}
+                    }
+                } else if let Some(row) = by_id.get(&id) {
+                    hits.rows.push((score, row.clone()));
+                    hits.ids.push(id);
+                }
+            }
+            Ok(hits)
+        })
     }
 
     /// Returns up to `limit` BM25-ranked `(RowId, score)` pairs from the `FULLTEXT` index
-    /// `index_name` restricted to `within`, without fetching row payloads from table storage or
-    /// cloning the full match bitmap.
+    /// `index_name` restricted to `within` at the transaction's snapshot (with uncommitted own
+    /// writes overlaid), without fetching row payloads from table storage or cloning the full
+    /// match bitmap on the clean path.
     ///
     /// # Errors
     ///
-    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext index,
-    /// and catalog lookup errors.
+    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
+    /// index, `SnapshotTooOld` if the snapshot expired, `StorageCorrupted` on corrupt `.fts`, and
+    /// catalog/storage errors.
     pub fn fts_rank_scored(
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&rizzdb_index::RoaringBitmap>,
+        within: Option<&RoaringBitmap>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
@@ -1001,36 +1814,37 @@ impl crate::Txn<'_> {
                 message: format!("index {index_name:?} is not a fulltext index"),
             });
         }
-        let live = self
-            .engine
-            .fts
-            .get(idx_id)
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let (_, top_docs, _) = {
-            let fts = read(&live.inner);
-            fts.search_top_k(query, within, limit)
-        };
-        Ok(top_docs
-            .into_iter()
-            .map(|(doc_id, score)| (RowId::new(u64::from(doc_id)), score))
-            .collect())
+        let table = def.table;
+        let columns = def.fulltext_columns().to_vec();
+        self.guarded(Some(table), || {
+            let table_def = self.table_def_unguarded(table)?;
+            let live = self.engine.fts.get(idx_id);
+            let (_, _, top_docs, _) = self.fts_exec_snapshot(
+                live.as_ref(),
+                table,
+                &table_def,
+                &columns,
+                query,
+                within,
+                limit,
+                false,
+            )?;
+            Ok(top_docs)
+        })
     }
 
     /// Returns up to `limit` BM25-ranked [`RowId`]s from the `FULLTEXT` index `index_name`
     /// restricted to `within`, without fetching row payloads from table storage.
     ///
-    /// Callers that already filtered `within` to visible snapshot rows (e.g. `facet_rows`) can
-    /// fetch only the projected page columns directly instead of decoding full `Projection::Rows`.
-    ///
     /// # Errors
     ///
-    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext index,
-    /// and catalog lookup errors.
+    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
+    /// index, `SnapshotTooOld`, and catalog/storage errors.
     pub fn fts_rank(
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&rizzdb_index::RoaringBitmap>,
+        within: Option<&RoaringBitmap>,
         limit: usize,
     ) -> Result<Vec<RowId>> {
         Ok(self

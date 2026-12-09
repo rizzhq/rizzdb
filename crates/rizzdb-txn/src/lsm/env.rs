@@ -111,7 +111,7 @@ impl LsmEnv {
 
     /// Makes every commit up to `ts` durable before something persisted covers it
     /// ([`LsmEnv::durable`]).
-    pub(super) fn make_durable(&self, ts: Timestamp) -> Result<()> {
+    pub(crate) fn make_durable(&self, ts: Timestamp) -> Result<()> {
         self.durable.get().map_or(Ok(()), |hook| hook(ts))
     }
 

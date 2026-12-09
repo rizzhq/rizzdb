@@ -866,6 +866,13 @@ pub(super) fn try_exec_fts_select(
             score_map.insert(id, score);
         }
         match_sets.insert(spec.clone(), page_bm);
+        for extra in &plan.all_match_specs {
+            if extra != spec {
+                let within = match_sets.get(spec);
+                let hits = reader.fts_search(&extra.index_name, &extra.query, within, 0)?;
+                match_sets.insert(extra.clone(), hits.matched);
+            }
+        }
         let mut bm25_maps = HashMap::new();
         bm25_maps.insert(spec.clone(), score_map);
         for extra in &plan.all_bm25_specs {

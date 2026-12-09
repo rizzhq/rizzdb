@@ -64,8 +64,8 @@ fn plurals_stem_to_their_singular_on_both_sides() {
     }
     let mut idx = FtsIndex::default();
     idx.insert_doc(7, "Kinetix Apex Book", "laptops notebook");
-    assert_eq!(idx.search("laptop", None, 10).total_hits, 1);
-    assert_eq!(idx.search("Notebooks", None, 10).total_hits, 1);
+    assert_eq!(idx.search("laptop", None, 10).unwrap().total_hits, 1);
+    assert_eq!(idx.search("Notebooks", None, 10).unwrap().total_hits, 1);
 }
 
 #[test]
@@ -93,44 +93,44 @@ fn fts_matches_hyphenated_prefix_typo_and_ranks_title_first() {
     idx.insert_doc(4, "Apple MacBook Pro 16", "M4 Max 64GB OLED laptop");
 
     // 1. "wifi" matches BOTH "Wi-Fi 7" docs, ranking title hit (#2) above body hit (#1).
-    let r = idx.search("wifi", None, 10);
+    let r = idx.search("wifi", None, 10).unwrap();
     assert_eq!(r.total_hits, 2);
     assert_eq!(r.top_docs[0].0, 2);
     assert_eq!(r.top_docs[1].0, 1);
     assert!(!r.used_typo_fallback);
 
     // 2. "usbc" matches both "USB-C" docs.
-    let r_usb = idx.search("usbc", None, 10);
+    let r_usb = idx.search("usbc", None, 10).unwrap();
     assert_eq!(r_usb.total_hits, 2);
     assert!(r_usb.matched.contains(1));
     assert!(r_usb.matched.contains(3));
 
     // 3. Prefix matching ("sam" -> "samsung").
-    let r_pre = idx.search("sam", None, 10);
+    let r_pre = idx.search("sam", None, 10).unwrap();
     assert_eq!(r_pre.total_hits, 1);
     assert_eq!(r_pre.top_docs[0].0, 3);
 
     // 4. Typo tolerance ("samsng" -> "samsung", "macbok" -> "macbook").
-    let r_typo = idx.search("samsng", None, 10);
+    let r_typo = idx.search("samsng", None, 10).unwrap();
     assert_eq!(r_typo.total_hits, 1);
     assert_eq!(r_typo.top_docs[0].0, 3);
     assert!(r_typo.used_typo_fallback);
 
-    let r_trans = idx.search("samsugn", None, 10);
+    let r_trans = idx.search("samsugn", None, 10).unwrap();
     assert_eq!(r_trans.total_hits, 1);
     assert_eq!(r_trans.top_docs[0].0, 3);
 
     // 5. Filter bitmap intersection.
     let mut filter = RoaringBitmap::new();
     filter.insert(1);
-    let r_filt = idx.search("wifi", Some(&filter), 10);
+    let r_filt = idx.search("wifi", Some(&filter), 10).unwrap();
     assert_eq!(r_filt.total_hits, 1);
     assert_eq!(r_filt.top_docs[0].0, 1);
 
     // 6. Remove doc.
     idx.remove_doc(2);
     assert_eq!(idx.doc_count(), 3);
-    let r_after = idx.search("wifi", None, 10);
+    let r_after = idx.search("wifi", None, 10).unwrap();
     assert_eq!(r_after.total_hits, 1);
     assert_eq!(r_after.top_docs[0].0, 1);
 }
@@ -149,8 +149,8 @@ fn fts_binary_roundtrip_and_corruption_detection() {
     let (ts, decoded) = FtsIndex::decode_with_ts("test.fts", &bytes).unwrap();
     assert_eq!(ts, 42);
     assert_eq!(decoded.doc_count(), 2);
-    assert_eq!(decoded.search("wifi", None, 10).total_hits, 1);
-    assert_eq!(decoded.search("usbc", None, 10).total_hits, 1);
+    assert_eq!(decoded.search("wifi", None, 10).unwrap().total_hits, 1);
+    assert_eq!(decoded.search("usbc", None, 10).unwrap().total_hits, 1);
 
     // Pre-unification magic (`RZFTS004`) is rejected so open rebuilds the derived index.
     let mut legacy = bytes.clone();
@@ -212,14 +212,14 @@ fn lazy_disk_fts_opens_without_reading_blocks_handles_high_cardinality_skus_and_
     );
 
     // Exact SKU lookup (inline singleton -> zero posting-section seek!).
-    let r_sku = lazy.search("RZ-01-004242", None, 5);
+    let r_sku = lazy.search("RZ-01-004242", None, 5).unwrap();
     assert_eq!(r_sku.total_hits, 1);
     assert_eq!(r_sku.top_docs[0].0, 4242);
 
     // Prefix + BM25 + typo fallback on >4,096-term disk dictionary.
-    let r_oled = lazy.search("oled", None, 10);
+    let r_oled = lazy.search("oled", None, 10).unwrap();
     assert_eq!(r_oled.total_hits, 600);
-    let r_typo = lazy.search("ultrabok", None, 10);
+    let r_typo = lazy.search("ultrabok", None, 10).unwrap();
     assert_eq!(r_typo.total_hits, 600);
     assert!(r_typo.used_typo_fallback);
 
@@ -228,19 +228,34 @@ fn lazy_disk_fts_opens_without_reading_blocks_handles_high_cardinality_skus_and_
     lazy.remove_doc(10);
     lazy.insert_doc(6001, "RZ-09-006001 Quantum Mouse", "Optical 8K");
 
-    assert_eq!(lazy.search("quantum", None, 10).total_hits, 2);
-    assert_eq!(lazy.search("oled", None, 10).total_hits, 599);
-    assert!(!lazy.search("aether", None, 10).matched.contains(4242));
+    assert_eq!(lazy.search("quantum", None, 10).unwrap().total_hits, 2);
+    assert_eq!(lazy.search("oled", None, 10).unwrap().total_hits, 599);
+    assert!(
+        !lazy
+            .search("aether", None, 10)
+            .unwrap()
+            .matched
+            .contains(4242)
+    );
 
     // Stream-merge base + delta + tombstones into a fresh v3 file and reopen cleanly.
     let merged_bytes = lazy.encode_with_ts(200);
     let (ts2, reopened) = FtsIndex::decode_with_ts("merged.fts", &merged_bytes).unwrap();
     assert_eq!(ts2, 200);
     assert_eq!(reopened.doc_count(), 6_000);
-    assert_eq!(reopened.search("quantum", None, 10).total_hits, 2);
-    assert_eq!(reopened.search("oled", None, 10).total_hits, 599);
-    assert!(!reopened.search("aether", None, 10).matched.contains(4242));
-    assert_eq!(reopened.search("RZ-09-006001", None, 5).total_hits, 1);
+    assert_eq!(reopened.search("quantum", None, 10).unwrap().total_hits, 2);
+    assert_eq!(reopened.search("oled", None, 10).unwrap().total_hits, 599);
+    assert!(
+        !reopened
+            .search("aether", None, 10)
+            .unwrap()
+            .matched
+            .contains(4242)
+    );
+    assert_eq!(
+        reopened.search("RZ-09-006001", None, 5).unwrap().total_hits,
+        1
+    );
 }
 
 #[test]
@@ -443,8 +458,8 @@ fn incremental_updates_deletes_and_reinserts_match_fresh_rebuild() {
             "sku0201",
             "oled",
         ] {
-            let got = candidate.search(q, None, 20);
-            let exp = expected.search(q, None, 20);
+            let got = candidate.search(q, None, 20).unwrap();
+            let exp = expected.search(q, None, 20).unwrap();
             assert_eq!(
                 got.total_hits, exp.total_hits,
                 "{label} total_hits for {q:?}"
@@ -520,8 +535,8 @@ fn block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
     ];
 
     for (q, filt, limit) in queries {
-        let got = idx.search(q, filt, limit);
-        let (top_k_hits, top_k_docs, top_k_typo) = idx.search_top_k(q, filt, limit);
+        let got = idx.search(q, filt, limit).unwrap();
+        let (top_k_hits, top_k_docs, top_k_typo) = idx.search_top_k(q, filt, limit).unwrap();
         assert_eq!(
             top_k_hits, got.total_hits,
             "search_top_k total_hits for {q:?}"
@@ -532,7 +547,10 @@ fn block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
             "search_top_k typo for {q:?}"
         );
 
-        let (resolved, _) = idx.resolve_query_tokens(q, true).expect("resolved");
+        let (resolved, _) = idx
+            .resolve_query_tokens(q, true)
+            .unwrap()
+            .expect("resolved");
         let brute = wand::score_top_k_brute_force(
             &got.matched,
             &resolved,
@@ -548,7 +566,7 @@ fn block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
     }
 
     // Verify high-doc_id shortest title hits (> 49_990) actually dominate top-K for `"pro"`!
-    let r_pro = idx.search("pro", None, 10);
+    let r_pro = idx.search("pro", None, 10).unwrap();
     assert_eq!(r_pro.total_hits, 49_999);
     assert!(
         r_pro.top_docs[0].0 >= 49_990,
@@ -556,8 +574,8 @@ fn block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
         r_pro.top_docs[0]
     );
     // Explicit `*` expands exact + prefix (`pro` + `prograde`, `processor`, `projector`, `protective`).
-    let r_exact = idx.search("pro", None, 0);
-    let r_star = idx.search("pro*", None, 0);
+    let r_exact = idx.search("pro", None, 0).unwrap();
+    let r_star = idx.search("pro*", None, 0).unwrap();
     assert!(r_star.total_hits >= r_exact.total_hits);
 }
 
@@ -569,17 +587,17 @@ fn explicit_prefix_star_vs_exact_match() {
     idx.insert_doc(3, "4K Projector", "cinema");
 
     // Exact `"pro"` matches only doc 1 (no spurious prefix pollution).
-    let r_exact = idx.search("pro", None, 10);
+    let r_exact = idx.search("pro", None, 10).unwrap();
     assert_eq!(r_exact.total_hits, 1);
     assert_eq!(r_exact.top_docs[0].0, 1);
 
     // Explicit `"pro*"` matches exact + prefix terms (docs 1, 2, 3), ranking exact doc 1 first.
-    let r_star = idx.search("pro*", None, 10);
+    let r_star = idx.search("pro*", None, 10).unwrap();
     assert_eq!(r_star.total_hits, 3);
     assert_eq!(r_star.top_docs[0].0, 1);
 
     // Partial word `"proj"` (no exact match) still auto-expands to `"projector"`.
-    let r_partial = idx.search("proj", None, 10);
+    let r_partial = idx.search("proj", None, 10).unwrap();
     assert_eq!(r_partial.total_hits, 1);
     assert_eq!(r_partial.top_docs[0].0, 3);
 }
@@ -658,7 +676,7 @@ fn block_filter_automaton_typo_reads_minimal_disk_blocks() {
         "lutrabook",
         "xultrabook",
     ] {
-        let r = lazy.search(q, None, 10);
+        let r = lazy.search(q, None, 10).unwrap();
         assert_eq!(r.total_hits, 300, "typo query {q:?}");
         assert!(r.used_typo_fallback, "expected typo fallback for {q:?}");
     }
@@ -670,8 +688,108 @@ fn block_filter_automaton_typo_reads_minimal_disk_blocks() {
 
     // Live delta typo match on top of disk base.
     lazy.insert_doc(6_001, "Quantum Mechanical Keyboard", "qmk");
-    let r_delta = lazy.search("quantm", None, 5);
+    let r_delta = lazy.search("quantm", None, 5).unwrap();
     assert_eq!(r_delta.total_hits, 1);
     assert_eq!(r_delta.top_docs[0].0, 6_001);
     assert!(r_delta.used_typo_fallback);
+}
+
+#[test]
+fn lazy_disk_corruption_returns_storage_corrupted_instead_of_empty() {
+    let mut idx = FtsIndex::new();
+    idx.insert_doc(1, "Laptop OLED", "ultrabook wifi");
+    idx.insert_doc(2, "Laptop LCD", "ultrabook ethernet");
+    let mut bytes = idx.encode_with_ts(10);
+    let (_, clean) = FtsIndex::decode_with_ts("corrupt.fts", &bytes).unwrap();
+    let seg = clean.base.as_deref().unwrap();
+    let dict_off = seg.blocks[0].block_off as usize;
+
+    // Flip a byte inside the first dictionary block (header + footer + sparse index stay valid).
+    bytes[dict_off + 2] ^= 0xff;
+    let (_, broken) = FtsIndex::decode_with_ts("corrupt.fts", &bytes).unwrap();
+    assert!(matches!(
+        broken.search("laptop", None, 10),
+        Err(Error::StorageCorrupted { .. })
+    ));
+    assert!(matches!(
+        broken.search_top_k("laptop", None, 10),
+        Err(Error::StorageCorrupted { .. })
+    ));
+    assert!(matches!(
+        broken.search("lap*", None, 10),
+        Err(Error::StorageCorrupted { .. })
+    ));
+    assert!(matches!(
+        broken.search("laptp", None, 10),
+        Err(Error::StorageCorrupted { .. })
+    ));
+}
+
+#[test]
+fn sparse_high_doc_ids_stay_bounded_and_roundtrip() {
+    let high_id: u32 = 1_000_000_000;
+    let mut idx = FtsIndex::new();
+    idx.insert_doc(1, "Alpha", "laptop");
+    idx.insert_doc(high_id, "Omega", "laptop oled");
+    assert!(
+        idx.memory_bytes() < 64 * 1024,
+        "sparse doc_id allocated too much memory: {}",
+        idx.memory_bytes()
+    );
+    let bytes = idx.encode_with_ts(7);
+    let (ts, decoded) = FtsIndex::decode_with_ts("sparse.fts", &bytes).unwrap();
+    assert_eq!(ts, 7);
+    assert_eq!(decoded.doc_count(), 2);
+    let r = decoded.search("laptop", None, 10).unwrap();
+    assert_eq!(r.total_hits, 2);
+    assert!(r.matched.contains(1));
+    assert!(r.matched.contains(high_id));
+    assert_eq!(
+        decoded.search("omega", None, 10).unwrap().top_docs[0].0,
+        high_id
+    );
+}
+
+#[test]
+fn overlay_search_matches_rebuilt_snapshot_corpus_exactly() {
+    // Live index has docs 1..=5, where doc 2 was updated after snapshot, doc 5 was inserted after
+    // snapshot, doc 3 was deleted in our txn, and doc 6 was inserted in our txn.
+    let mut live = FtsIndex::new();
+    live.insert_doc(1, "Laptop Pro", "oled");
+    live.insert_doc(2, "Tablet Mini", "lcd"); // was "Laptop Air" at snapshot
+    live.insert_doc(3, "Laptop Studio", "oled"); // deleted in our txn
+    live.insert_doc(4, "Monitor 4K", "ips");
+    live.insert_doc(5, "Laptop Ultra", "oled"); // inserted after snapshot
+
+    let mut affected = RoaringBitmap::new();
+    affected.extend([2, 3, 5, 6]);
+    let mut overlay = FtsIndex::new();
+    overlay.insert_doc(2, "Laptop Air", "oled");
+    overlay.insert_doc(6, "Laptop Gaming", "rtx oled");
+
+    let mut expected = FtsIndex::new();
+    expected.insert_doc(1, "Laptop Pro", "oled");
+    expected.insert_doc(2, "Laptop Air", "oled");
+    expected.insert_doc(4, "Monitor 4K", "ips");
+    expected.insert_doc(6, "Laptop Gaming", "rtx oled");
+
+    for q in ["laptop", "oled", "tablet", "lapt*", "monitr", "gamin"] {
+        let got = live
+            .search_with_overlay(q, None, 2, &affected, &overlay)
+            .unwrap();
+        let exp = expected.search(q, None, 2).unwrap();
+        assert_eq!(got.total_hits, exp.total_hits, "total_hits for {q:?}");
+        assert_eq!(got.matched, exp.matched, "matched for {q:?}");
+        assert_eq!(got.top_docs, exp.top_docs, "top_docs for {q:?}");
+        assert_eq!(
+            got.used_typo_fallback, exp.used_typo_fallback,
+            "typo for {q:?}"
+        );
+        let (tk_hits, tk_docs, tk_typo) = live
+            .search_top_k_with_overlay(q, None, 2, &affected, &overlay)
+            .unwrap();
+        assert_eq!(tk_hits, exp.total_hits);
+        assert_eq!(tk_docs, exp.top_docs);
+        assert_eq!(tk_typo, exp.used_typo_fallback);
+    }
 }

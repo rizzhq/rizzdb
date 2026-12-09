@@ -2,6 +2,22 @@
 
 use super::bulk::hash_term32;
 
+/// Maximum byte length of a single normalized FTS token (guarantees all terms fit comfortably
+/// inside the on-disk `u16` length fields of `.fts` dictionary blocks and sparse indexes).
+pub(super) const MAX_TOKEN_BYTES: usize = 1024;
+
+#[inline]
+fn truncate_token(buf: &mut String, start: usize) {
+    let max_end = start.saturating_add(MAX_TOKEN_BYTES);
+    if buf.len() > max_end {
+        let mut end = max_end;
+        while end > start && !buf.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.truncate(end);
+    }
+}
+
 /// Folds common Latin characters with diacritics to their ASCII base (lowercased).
 #[inline]
 fn fold_char(c: char) -> Option<char> {
@@ -91,6 +107,7 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
     }
     flush(&mut out, &mut compound, &mut parts, &mut cur);
     for t in &mut out {
+        truncate_token(t, 0);
         stem(t);
     }
     out
@@ -141,6 +158,7 @@ pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
     }
     flush(&mut out, &mut compound, &mut parts, &mut cur, false);
     for (t, _) in &mut out {
+        truncate_token(t, 0);
         stem(t);
     }
     out
@@ -253,6 +271,7 @@ impl TokenizeScratch {
 
     #[inline]
     fn push_stemmed(&mut self, start: usize, is_title: bool) {
+        truncate_token(&mut self.tok_buf, start);
         stem_tail(&mut self.tok_buf, start);
         let end = self.tok_buf.len();
         let h = hash_term32(&self.tok_buf.as_bytes()[start..end]);

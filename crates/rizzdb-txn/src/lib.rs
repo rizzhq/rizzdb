@@ -1074,10 +1074,17 @@ impl EngineInner {
         }
         // (4)
         let close_ts = self.visible_ts();
-        if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts) {
+        if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts, |t| {
+            self.lsm_env.make_durable(t)
+        }) {
             first.get_or_insert(e);
         }
-        if let Err(e) = self.json_bitmaps.persist_dirty(self.vfs.as_ref(), close_ts) {
+        if let Err(e) = self
+            .json_bitmaps
+            .persist_dirty(self.vfs.as_ref(), close_ts, |t| {
+                self.lsm_env.make_durable(t)
+            })
+        {
             first.get_or_insert(e);
         }
         if let Err(e) = self.seal_on_close() {

@@ -3,7 +3,7 @@ id: ADR-0046
 title: "Persistent full-text indexes and lazy disk format v3"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142]
+issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142, ISS-ky3t]
 ---
 
 # ADR-0046 — Persistent full-text indexes and lazy disk format v3
@@ -93,3 +93,27 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
   surviving disk block is read at most once in lexicographic order) plus bounded `BTreeMap` delta
   probing, eliminating heap allocations and keeping fuzzy latency sub-millisecond independent of
   vocabulary size.
+
+### 2026-12-09, ISS-ky3t
+
+- **Online build, lock-free persist, and WAL-first durability (`.fts` & `.jbm`):**
+  `CREATE FULLTEXT INDEX` and `CREATE INDEX ... USING BITMAP (json_col)` now pin `commit_ts`
+  (`MaintenancePurpose::Build`) and register a `Building` commit buffer *before* dropping
+  `CommitSection`, backfill concurrently outside `CommitSection`, and atomically install the base
+  plus replay all buffered concurrent commits under the index write lock (discarding cleanly if
+  dropped concurrently). `persist_one` snapshots under a brief read lock (`FtsIndex::snapshot_for_persist` /
+  `JsonBitmapIndex::clone`), releases the lock before calling `make_durable(ts)` and writing to
+  disk, and `Engine::open()` requires strict `persisted_ts == visible_ts` (rejecting both stale and
+  post-crash future sidecars) while sweeping orphan `fts-*.fts(.tmp)` / `jbm-*.jbm(.tmp)` files.
+- **Exact MVCC & own-write FTS reads (`Txn::fts_search`, `Txn::fts_rank_scored`):** Both entry
+  points now run inside `self.guarded(...)`, track recent commits (`MAX_RECENT_COMMITS = 4_096`)
+  and `RowId.sequence > u32::MAX`, overlay post-snapshot commits and uncommitted writes via
+  `FtsIndex::search_with_overlay` / `search_top_k_with_overlay` (exact membership, `df`,
+  `doc_count`, `total_doc_len`, and top-K refill), conform hydrated rows to `live_columns()`, and
+  fall back to an exact snapshot scan while building or for older snapshots.
+- **Error propagation & decoder bounds:** Lazy dictionary and posting reads now return `Result`
+  (no `.ok()` swallowing of `StorageCorrupted` or VFS I/O errors). On-disk decoding validates all
+  offsets, lengths, and entry/block counts before allocation, normalizes tokens to at most 1,024
+  bytes (`u16`-safe), and caps dense `doc_lengths` at `MAX_DENSE_DOC_LENGTHS = 4_194_304` (8 MiB)
+  with an optional CRC32C-checked sparse `(doc_id, dl)` overflow section (count in footer
+  bytes `[68..72]`, zero overhead when absent).

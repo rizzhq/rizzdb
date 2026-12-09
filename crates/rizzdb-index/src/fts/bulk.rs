@@ -1,6 +1,6 @@
 //! Arena-based parallel bulk FTS builder (`FtsBulkBuilder` and `SortedFtsShard`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rizzdb_core::Result;
 use roaring::RoaringBitmap;
@@ -10,7 +10,7 @@ use super::disk::{
     write_v4_header_and_doc_lengths, write_v4_sparse_and_footer,
 };
 use super::tokenize::TokenizeScratch;
-use super::{DICT_BLOCK_TERMS, FtsIndex, PostingSet};
+use super::{DICT_BLOCK_TERMS, FtsIndex, MAX_DENSE_DOC_LENGTHS, PostingSet};
 
 /// Fast deterministic 32-bit hash with full avalanche (including on sequential ASCII suffixes
 /// such as `sku-00000001`).
@@ -268,6 +268,7 @@ pub struct SortedFtsShard {
     entries: Vec<TermEntry>,
     order: Vec<(u64, u32)>,
     doc_lengths: Vec<u16>,
+    sparse_doc_lengths: HashMap<u32, u16>,
     doc_count: u64,
     total_doc_len: u64,
 }
@@ -318,6 +319,7 @@ fn write_bulk_postings<F: FnMut(&[u8]) -> Result<()>>(
 pub struct FtsBulkBuilder {
     terms: BulkTermTable,
     doc_lengths: Vec<u16>,
+    sparse_doc_lengths: HashMap<u32, u16>,
     doc_count: u64,
     total_doc_len: u64,
     scratch: TokenizeScratch,
@@ -329,6 +331,21 @@ impl FtsBulkBuilder {
     /// Creates an empty bulk builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn record_doc_len(&mut self, doc_id: u32, dl: u16) {
+        let idx = doc_id as usize;
+        if idx < MAX_DENSE_DOC_LENGTHS {
+            if idx >= self.doc_lengths.len() {
+                self.doc_lengths.resize(idx + 1, 0);
+            }
+            self.doc_lengths[idx] = dl;
+        } else {
+            self.sparse_doc_lengths.insert(doc_id, dl);
+        }
+        self.doc_count += 1;
+        self.total_doc_len += u64::from(dl);
     }
 
     /// Starts accumulating fields for the next unique snapshot document.
@@ -390,13 +407,7 @@ impl FtsBulkBuilder {
                 .add(doc_id, is_title);
         }
         let dl = (self.doc_term_ids.len().max(1)).min(u16::MAX as usize) as u16;
-        let idx = doc_id as usize;
-        if idx >= self.doc_lengths.len() {
-            self.doc_lengths.resize(idx + 1, 0);
-        }
-        self.doc_lengths[idx] = dl;
-        self.doc_count += 1;
-        self.total_doc_len += u64::from(dl);
+        self.record_doc_len(doc_id, dl);
     }
 
     /// Indexes one unique snapshot document `doc_id` with `title` (2× BM25 boost) and `body`.
@@ -428,13 +439,7 @@ impl FtsBulkBuilder {
         }
 
         let dl = (self.scratch.doc_tokens.len().max(1)).min(u16::MAX as usize) as u16;
-        let idx = doc_id as usize;
-        if idx >= self.doc_lengths.len() {
-            self.doc_lengths.resize(idx + 1, 0);
-        }
-        self.doc_lengths[idx] = dl;
-        self.doc_count += 1;
-        self.total_doc_len += u64::from(dl);
+        self.record_doc_len(doc_id, dl);
     }
 
     /// Finalizes this shard by dropping hash tables and sorting its term vocabulary
@@ -474,6 +479,7 @@ impl FtsBulkBuilder {
             entries,
             order,
             doc_lengths: self.doc_lengths,
+            sparse_doc_lengths: self.sparse_doc_lengths,
             doc_count: self.doc_count,
             total_doc_len: self.total_doc_len,
         }
@@ -495,6 +501,7 @@ impl FtsBulkBuilder {
         F: FnMut(&[u8]) -> Result<()>,
     {
         let mut doc_lengths: Vec<u16> = Vec::new();
+        let mut sparse_doc_lengths: HashMap<u32, u16> = HashMap::new();
         let mut doc_count: u64 = 0;
         let mut total_doc_len: u64 = 0;
         for shard in &mut shards {
@@ -513,12 +520,17 @@ impl FtsBulkBuilder {
                 }
                 shard.doc_lengths = Vec::new();
             }
+            if !shard.sparse_doc_lengths.is_empty() {
+                sparse_doc_lengths.extend(shard.sparse_doc_lengths.drain());
+            }
         }
 
         let mut w = StreamWriter::new(&mut sink);
-        let doc_lengths_offset = write_v4_header_and_doc_lengths(&mut w, &doc_lengths)?;
+        let (doc_lengths_offset, sparse_doc_lengths_count) =
+            write_v4_header_and_doc_lengths(&mut w, &doc_lengths, &sparse_doc_lengths)?;
         let doc_lengths_len = doc_lengths.len() as u32;
         drop(doc_lengths);
+        drop(sparse_doc_lengths);
 
         let mut vocab_size: u32 = 0;
         let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
@@ -659,6 +671,7 @@ impl FtsBulkBuilder {
             total_doc_len,
             doc_lengths_len,
             doc_lengths_offset,
+            sparse_doc_lengths_count,
             vocab_size,
             &sparse_index,
         )
@@ -792,6 +805,7 @@ impl FtsBulkBuilder {
             delta_docs,
             tombstones: RoaringBitmap::new(),
             doc_lengths: self.doc_lengths,
+            sparse_doc_lengths: self.sparse_doc_lengths,
             block_min_dl,
             global_min_dl,
             doc_count: self.doc_count,

@@ -527,17 +527,22 @@ impl Database {
     /// BM25-ranked visible rows at a consistent MVCC snapshot.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsRows> {
         let hits = self.engine.fts_search(index_name, query, limit)?;
-        let columns: Vec<(String, DataType)> = hits
+        let live: Vec<(usize, (String, DataType))> = hits
             .table_def
-            .columns
-            .iter()
-            .map(|c| (c.name.clone(), c.data_type))
+            .live_columns()
+            .map(|(cid, col)| (cid.index(), (col.name.clone(), col.data_type)))
             .collect();
+        let columns: Vec<(String, DataType)> = live.iter().map(|(_, meta)| meta.clone()).collect();
         let mut scores = Vec::with_capacity(hits.rows.len());
         let mut raw_rows = Vec::with_capacity(hits.rows.len());
         for (score, row) in hits.rows {
             scores.push(score);
-            raw_rows.push(row.values().to_vec());
+            let vals = row.values();
+            let projected = live
+                .iter()
+                .map(|&(slot, _)| vals.get(slot).cloned().unwrap_or(Value::Null))
+                .collect();
+            raw_rows.push(projected);
         }
         Ok(FtsRows {
             total_hits: hits.total_hits,
