@@ -1,7 +1,7 @@
 ---
 id: MS-0019
 title: "Production hardening: correctness, resource bounds & architecture consolidation"
-status: active
+status: in-review
 created: 2026-12-09
 ---
 
