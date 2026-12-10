@@ -10,6 +10,7 @@ mod common;
 mod dir_lock;
 mod drops;
 mod engine_close;
+mod fuzz_corpus;
 mod horizons;
 mod index;
 mod index_build;

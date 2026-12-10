@@ -1,0 +1,1 @@
+EXPLAIN SELECT id, BM25(cat, 'wifi router') AS rank FROM items WHERE MATCH(cat) AGAINST ('wifi router') AND id IN (SELECT item_id FROM orders WHERE total > 12.50) AND EXISTS (SELECT 1 FROM orders o WHERE o.item_id = items.id) ORDER BY rank DESC LIMIT 5

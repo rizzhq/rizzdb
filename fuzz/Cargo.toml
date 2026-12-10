@@ -1,0 +1,78 @@
+[package]
+name = "rizzdb-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rizzdb-http = { path = "../crates/rizzdb-http" }
+rizzdb-server = { path = "../crates/rizzdb-server" }
+rizzdb-sql = { path = "../crates/rizzdb-sql" }
+rizzdb-txn = { path = "../crates/rizzdb-txn", features = ["testing"] }
+
+[[bin]]
+name = "sql_frontend"
+path = "fuzz_targets/sql_frontend.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pgwire_protocol"
+path = "fuzz_targets/pgwire_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsm_run"
+path = "fuzz_targets/lsm_run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fts_decoder"
+path = "fuzz_targets/fts_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jbm_decoder"
+path = "fuzz_targets/jbm_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idx_decoder"
+path = "fuzz_targets/idx_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_decoder"
+path = "fuzz_targets/wal_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_decoder"
+path = "fuzz_targets/manifest_decoder.rs"
+test = false
+doc = false
+bench = false

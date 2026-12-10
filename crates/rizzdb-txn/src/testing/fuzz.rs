@@ -1,0 +1,1656 @@
+//! Deterministic decoder fuzzing entrypoints and baseline seed-corpus builders for on-disk
+//! storage, sidecar index, WAL, and manifest formats (ADR-0014, ADR-0018, ADR-0034, ADR-0036,
+//! ADR-0046, ADR-0049, ADR-0053).
+//!
+//! Shared between fast deterministic corpus replay in crate `tests/fast` binaries, time-bounded
+//! `nightly.yml` fuzz smoke (`scripts/fuzz-smoke.py`), and `fuzz/fuzz_targets/*.rs` (`cargo-fuzz`).
+//! Every entrypoint exercises **both** raw input bytes (testing magic/length/CRC gates) **and**
+//! CRC32C-recomputed copies of the input so byte-level mutations reach deep structural decoders
+//! instead of stopping at outer checksums.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use rizzdb_core::schema::{BitmapColumn, ColumnDef, TableDefInput, TableStorage};
+use rizzdb_core::{
+    Bands, Column, ColumnId, DataType, F64, IndexDef, IndexId, IndexKind, Json, PhysicalType, Row,
+    TableDef, TableId, TextFilter, Timestamp, Value, ValueRange,
+};
+use rizzdb_index::file::{IndexFileExpect, IndexFileHeader, read_index_file, write_index_file};
+use rizzdb_index::fts::FtsIndex;
+use rizzdb_index::json_bitmap::JsonBitmapIndex;
+use rizzdb_index::shared::{IndexShared, IndexStats};
+use rizzdb_index::writer::{IndexWriter, LoadedIndexWriter};
+use rizzdb_log::codec::{Reader, decode_record, encode_record};
+use rizzdb_log::files::{
+    FileId, FileKind, FileRef, HEADER_LEN as SMALL_HEADER_LEN, SMALL_FOOTER_LEN,
+    SMALL_FOOTER_MAGIC, SmallFooter, encode_header, file_name,
+};
+use rizzdb_log::manifest::{
+    DerivedEntry, DerivedState, EDIT_HEADER_LEN, EditOp, LsmEntry, LsmTree, MANIFEST_V9_MAGIC,
+    ManifestDecode, ManifestEdit, ManifestV2, RepKey, RunRef, SystemEntry, TableComponent,
+};
+use rizzdb_log::wal::{
+    HEADER_LEN as WAL_HEADER_LEN, SEGMENT_FORMAT, SEGMENT_MAGIC, SegmentHeader, frames_end,
+    read_wal, segment_name,
+};
+use rizzdb_log::{
+    CatalogChange, CatalogRecord, CommitRecord, DurableMeta, MutationOp, Record, RowMutation,
+    SimVfs, Vfs, crc32c, crc32c_append,
+};
+use rizzdb_lsm::colblock::{BlockFormat, ColumnSpec};
+use rizzdb_lsm::encoding::{Encoding, FusedCheck, PackedU64, ValueChunk, encode_slot};
+use rizzdb_lsm::fsst::FsstTable;
+use rizzdb_lsm::group::{CheckedGroup, ChunkId, decode_directory};
+use rizzdb_lsm::lz4::decompress_block;
+use rizzdb_lsm::run::format4_header_crc;
+use rizzdb_lsm::{Block, BloomFilter, RunCursor, RunHandle, RunProps, Seek, Tree, key_hash};
+
+use crate::{Engine, EngineConfig, Maintenance, RowStorage};
+
+/// Cap on single decoder fuzz input size (`256 KiB`) so per-input execution remains bounded.
+const MAX_FUZZ_DECODER_BYTES: usize = 256 * 1024;
+
+/// 2-byte prefix marking a standalone `ValueChunk` corpus seed:
+/// `[b'V', b'C', spec_code, puts_lo, puts_hi, chunk_bytes...]`.
+pub const VALUE_CHUNK_SEED_MAGIC: [u8; 2] = *b"VC";
+
+fn write_sim_file(vfs: &SimVfs, name: &str, bytes: &[u8]) -> Result<(), rizzdb_core::Error> {
+    let mut f = vfs.create(name)?;
+    f.append(bytes)?;
+    f.sync()?;
+    vfs.sync_dir()
+}
+
+fn patch_trailing_crc32c(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut out = bytes.to_vec();
+    let body_len = out.len() - 4;
+    let crc = crc32c(&out[..body_len]);
+    out[body_len..].copy_from_slice(&crc.to_le_bytes());
+    Some(out)
+}
+
+fn unbounded_range() -> ValueRange {
+    ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Unbounded,
+        upper: Bound::Unbounded,
+    }
+}
+
+fn inclusive_range(lo: Value, hi: Value) -> ValueRange {
+    ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(lo),
+        upper: Bound::Included(hi),
+    }
+}
+
+fn spec_from_code(code: u8) -> ColumnSpec {
+    let nullable = (code & 0x80) != 0;
+    let data_type = match code & 0x07 {
+        0 => DataType::Int64,
+        1 => DataType::Float64,
+        2 => DataType::Bool,
+        3 => DataType::Text,
+        4 => DataType::Json,
+        5 => DataType::Bytes,
+        6 => DataType::decimal(10, 2).expect("valid decimal"),
+        _ => DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP"),
+    };
+    ColumnSpec {
+        data_type,
+        nullable,
+    }
+}
+
+fn code_from_spec(spec: ColumnSpec) -> u8 {
+    let dec10_2 = DataType::decimal(10, 2).expect("valid decimal");
+    let base = if spec.data_type == DataType::Int64 {
+        0
+    } else if spec.data_type == DataType::Float64 {
+        1
+    } else if spec.data_type == DataType::Bool {
+        2
+    } else if spec.data_type == DataType::Text {
+        3
+    } else if spec.data_type == DataType::Json {
+        4
+    } else if spec.data_type == DataType::Bytes {
+        5
+    } else if spec.data_type == dec10_2 {
+        6
+    } else {
+        7
+    };
+    if spec.nullable { base | 0x80 } else { base }
+}
+
+fn fuzz_column_specs() -> Arc<[ColumnSpec]> {
+    Arc::from([
+        ColumnSpec {
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        ColumnSpec {
+            data_type: DataType::Text,
+            nullable: true,
+        },
+        ColumnSpec {
+            data_type: DataType::Float64,
+            nullable: true,
+        },
+        ColumnSpec {
+            data_type: DataType::Json,
+            nullable: true,
+        },
+        ColumnSpec {
+            data_type: DataType::Bool,
+            nullable: false,
+        },
+    ])
+}
+
+/// Decodes a `VC`-prefixed `ValueChunk` seed and exercises full column materialization, returning
+/// its [`Encoding`] so tests can verify that all 11 encodings remain live in the corpus.
+pub fn decode_tagged_value_chunk_seed(data: &[u8]) -> std::result::Result<Encoding, String> {
+    if !data.starts_with(&VALUE_CHUNK_SEED_MAGIC) || data.len() < 5 {
+        return Err("missing VC seed header".to_owned());
+    }
+    let spec = spec_from_code(data[2]);
+    let puts = u16::from_le_bytes([data[3], data[4]]) as u32;
+    let raw: Arc<[u8]> = Arc::from(&data[5..]);
+    let full = ValueChunk::full(Arc::clone(&raw), spec, puts)?;
+    let col = full.decode_all_column()?;
+    if col.len() != puts as usize {
+        return Err(format!("decoded {} rows, expected {puts}", col.len()));
+    }
+    exercise_decoded_value_chunk(&full);
+    let structural = ValueChunk::structural(raw, spec, puts)?;
+    exercise_decoded_value_chunk(&structural);
+    Ok(full.encoding())
+}
+
+fn exercise_decoded_value_chunk(chunk: &ValueChunk) {
+    let len = chunk.len();
+    let _ = chunk.decode_all_column();
+    if len > 0 {
+        let _ = chunk.get(0);
+        let _ = chunk.get(len / 2);
+        let _ = chunk.get(len - 1);
+
+        let dt = chunk.spec().data_type;
+        let mut out = Column::with_capacity(dt, len);
+        let mut check = FusedCheck::new(chunk);
+        if chunk
+            .decode_range(0..len, &mut out, Some(&mut check))
+            .is_ok()
+        {
+            let _ = check.finish(chunk, None);
+        }
+
+        let sel: [u32; 3] = [0, (len / 2) as u32, (len - 1) as u32];
+        let mut gathered = Column::with_capacity(dt, 3);
+        let _ = chunk.gather(&sel, &mut gathered);
+
+        let range = match dt.physical() {
+            PhysicalType::I64 => {
+                if chunk.selects_i64() && dt == DataType::Int64 {
+                    let mut i64_keep = Vec::new();
+                    let mut i64_out = Column::with_capacity(dt, len);
+                    let mut c2 = FusedCheck::new(chunk);
+                    let _ = chunk.select_i64(
+                        0..len,
+                        (-100, 10_000),
+                        Some(&mut c2),
+                        &mut i64_keep,
+                        &mut i64_out,
+                    );
+                }
+                if dt == DataType::Int64 {
+                    inclusive_range(Value::Int64(0), Value::Int64(1_000))
+                } else {
+                    unbounded_range()
+                }
+            }
+            PhysicalType::F64 => inclusive_range(Value::float(-10.0), Value::float(1_000.0)),
+            PhysicalType::Bool => inclusive_range(Value::Bool(true), Value::Bool(true)),
+            PhysicalType::Text => {
+                let tf = TextFilter::like(ColumnId::ZERO, "%a%", false);
+                let mut tk = Vec::new();
+                let mut tout = Column::with_capacity(DataType::Text, len);
+                let mut c2 = FusedCheck::new(chunk);
+                let _ =
+                    chunk.select_text(0..len, &tf, None, Some(&mut c2), &mut tk, Some(&mut tout));
+                let _ = chunk.text_dict();
+                inclusive_range(Value::text("a"), Value::text("z"))
+            }
+            _ => unbounded_range(),
+        };
+        let mut sel_u32 = Vec::new();
+        let mut c3 = FusedCheck::new(chunk);
+        let _ = chunk.select(&range, 0..len, &mut sel_u32, Some(&mut c3));
+
+        if let Some((subcols, _)) = chunk.shredded_parts() {
+            let all = unbounded_range();
+            for sc in subcols.iter().take(4) {
+                let mut sub_out = Column::with_capacity(sc.data_type, len);
+                let _ = chunk.decode_json_subcolumn(sc.path, sc.data_type, 0..len, &mut sub_out);
+                let mut sub_keep = Vec::new();
+                let _ = chunk.select_json_subcolumn(
+                    sc.path,
+                    sc.data_type,
+                    &all,
+                    0..len,
+                    &mut sub_keep,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+fn exercise_value_chunk_bytes(bytes: &[u8], spec: ColumnSpec, puts: u32) {
+    let raw: Arc<[u8]> = Arc::from(bytes);
+    if let Ok(c) = ValueChunk::structural(Arc::clone(&raw), spec, puts) {
+        exercise_decoded_value_chunk(&c);
+    }
+    let _ = ValueChunk::full(raw, spec, puts);
+
+    if let Some(patched) = patch_trailing_crc32c(bytes) {
+        let arc: Arc<[u8]> = Arc::from(patched);
+        if let Ok(c) = ValueChunk::structural(Arc::clone(&arc), spec, puts) {
+            exercise_decoded_value_chunk(&c);
+        }
+        let _ = ValueChunk::full(arc, spec, puts);
+    }
+}
+
+/// Extracts `(last_seq_or_zero, offset, len)` entries from an LSM `.run` index block slice when
+/// structurally within bounds.
+fn parse_run_index_entries(idx_slice: &[u8]) -> Vec<(u64, usize, usize)> {
+    let mut out = Vec::new();
+    if idx_slice.len() < 4 {
+        return out;
+    }
+    let count = u32::from_le_bytes(idx_slice[0..4].try_into().expect("4")) as usize;
+    let table_end = 4usize.saturating_add(count.saturating_mul(4));
+    if count > 4096 || table_end > idx_slice.len() {
+        return out;
+    }
+    for i in 0..count {
+        let entry_rel =
+            u32::from_le_bytes(idx_slice[4 + i * 4..8 + i * 4].try_into().expect("4")) as usize;
+        let Some(rest) = idx_slice.get(entry_rel..) else {
+            break;
+        };
+        if rest.len() < 4 {
+            break;
+        }
+        let klen = u32::from_le_bytes(rest[0..4].try_into().expect("4")) as usize;
+        let Some(key_bytes) = rest.get(4..4usize.saturating_add(klen)) else {
+            break;
+        };
+        let last_seq = if key_bytes.len() == 8 {
+            u64::from_be_bytes(key_bytes.try_into().expect("8"))
+        } else {
+            i as u64
+        };
+        let meta_pos = 4 + klen;
+        let Some(tail) = rest.get(meta_pos..meta_pos.saturating_add(20)) else {
+            break;
+        };
+        let boff = u64::from_le_bytes(tail[8..16].try_into().expect("8"));
+        let blen = u32::from_le_bytes(tail[16..20].try_into().expect("4"));
+        let (Ok(bo), Ok(bl)) = (usize::try_from(boff), usize::try_from(blen)) else {
+            break;
+        };
+        out.push((last_seq, bo, bl));
+    }
+    out
+}
+
+fn patch_lsm_run_bytes(data: &[u8], specs: &[ColumnSpec]) -> Option<Vec<u8>> {
+    const RUN_HEADER_LEN: usize = 32;
+    const RUN_FOOTER_LEN: usize = 64;
+    if data.len() < RUN_HEADER_LEN + RUN_FOOTER_LEN {
+        return None;
+    }
+    let mut out = data.to_vec();
+    out[0..8].copy_from_slice(&FileKind::Run.magic());
+    out[8..16].copy_from_slice(&1u64.to_le_bytes());
+    out[18..20].copy_from_slice(&[0, 0]);
+    if out[17] == 4 {
+        let hcrc = format4_header_crc(&out[..28]);
+        out[28..32].copy_from_slice(&hcrc);
+    } else {
+        out[28..32].copy_from_slice(&[0; 4]);
+    }
+
+    let footer_at = out.len() - RUN_FOOTER_LEN;
+    let index_off =
+        u64::from_le_bytes(out[footer_at..footer_at + 8].try_into().expect("8")) as usize;
+    let index_len =
+        u32::from_le_bytes(out[footer_at + 8..footer_at + 12].try_into().expect("4")) as usize;
+    let filter_len =
+        u32::from_le_bytes(out[footer_at + 20..footer_at + 24].try_into().expect("4")) as usize;
+    let zones_len =
+        u32::from_le_bytes(out[footer_at + 24..footer_at + 28].try_into().expect("4")) as usize;
+    let props_len =
+        u32::from_le_bytes(out[footer_at + 36..footer_at + 40].try_into().expect("4")) as usize;
+
+    if index_off >= RUN_HEADER_LEN
+        && index_off
+            .checked_add(index_len)
+            .and_then(|x| x.checked_add(filter_len))
+            .and_then(|x| x.checked_add(props_len))
+            .and_then(|x| x.checked_add(zones_len))
+            == Some(footer_at)
+    {
+        let idx_entries = parse_run_index_entries(&out[index_off..index_off + index_len]);
+        if zones_len == 0 {
+            for (_, bo, bl) in idx_entries {
+                if bl >= 8
+                    && bo >= RUN_HEADER_LEN
+                    && bo.checked_add(bl).is_some_and(|end| end <= index_off)
+                {
+                    let crc = crc32c(&out[bo..bo + bl - 4]);
+                    out[bo + bl - 4..bo + bl].copy_from_slice(&crc.to_le_bytes());
+                }
+            }
+        } else {
+            let props_off = index_off + index_len + filter_len;
+            let dir_start = footer_at - zones_len;
+            if let Ok(props) = RunProps::decode(&out[props_off..props_off + props_len]) {
+                let last_seqs: Vec<u64> = idx_entries.iter().map(|e| e.0).collect();
+                let group_lens: Vec<u32> = idx_entries.iter().map(|e| e.2 as u32).collect();
+                if let Ok(groups) = decode_directory(
+                    &out[dir_start..footer_at],
+                    specs,
+                    &last_seqs,
+                    &group_lens,
+                    props.entries,
+                    props.distinct_keys,
+                ) {
+                    for (g_idx, g) in groups.iter().enumerate() {
+                        let base = idx_entries[g_idx].1;
+                        let fixed = [ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
+                        let slots = (0..g.slots).map(ChunkId::Slot);
+                        for cid in fixed.into_iter().chain(slots) {
+                            let r = g.chunk_range(cid);
+                            if r.end > r.start
+                                && r.end - r.start >= 4
+                                && base.checked_add(r.end).is_some_and(|e| e <= index_off)
+                            {
+                                let s = base + r.start;
+                                let e = base + r.end;
+                                let crc = crc32c(&out[s..e - 4]);
+                                out[e - 4..e].copy_from_slice(&crc.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let meta_crc = crc32c(&out[index_off..footer_at]);
+        out[footer_at + 40..footer_at + 44].copy_from_slice(&meta_crc.to_le_bytes());
+    }
+
+    out[footer_at + 48..footer_at + 56].copy_from_slice(&1u64.to_le_bytes());
+    out[footer_at + 56..footer_at + 60].copy_from_slice(b"RZRF");
+    let fcrc = crc32c(&out[footer_at..footer_at + 60]);
+    out[footer_at + 60..footer_at + 64].copy_from_slice(&fcrc.to_le_bytes());
+    Some(out)
+}
+
+fn try_open_and_scan_run(bytes: &[u8], specs: &Arc<[ColumnSpec]>) {
+    if bytes.len() < 96 {
+        return;
+    }
+    let footer_crc = u32::from_le_bytes(
+        bytes[bytes.len() - 4..]
+            .try_into()
+            .expect("4-byte footer crc"),
+    );
+    let table_id = TableId::new(u32::from_le_bytes(
+        bytes[20..24].try_into().unwrap_or([1, 0, 0, 0]),
+    ));
+    let idx_id = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or([1, 0, 0, 0]));
+    let tree = match bytes[16] {
+        2 => Tree::Keys,
+        3 => Tree::Index(IndexId::new(idx_id.max(1))),
+        _ => Tree::Rows,
+    };
+    let format = if bytes[17] == 2 && matches!(tree, Tree::Rows) {
+        BlockFormat::Columns(Arc::clone(specs))
+    } else {
+        BlockFormat::Entries
+    };
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::Run);
+    if write_sim_file(&vfs, &name, bytes).is_err() {
+        return;
+    }
+    let run_ref = RunRef {
+        file: FileRef {
+            id: FileId(1),
+            len: bytes.len() as u64,
+            footer_crc,
+        },
+        entries: 1,
+        data_bytes: 0,
+        min_ts: Timestamp::new(1),
+        max_ts: Timestamp::new(100),
+        min_key: Box::from([0u8; 0]),
+        max_key: Box::from([0xFFu8; 8]),
+    };
+    if let Ok(handle) = RunHandle::open_format(&vfs, &run_ref, tree, table_id, &format) {
+        let handle = Arc::new(handle);
+        let probe_key = [0u8, 0, 0, 0, 0, 0, 0, 1];
+        let _ = handle.may_contain(&probe_key, key_hash(&probe_key));
+        let _ = handle.get(&probe_key, key_hash(&probe_key), Timestamp::new(50));
+        match handle.format() {
+            BlockFormat::Entries => {
+                for i in 0..handle.block_count().min(32) {
+                    if let Ok(blk) = handle.read_block(i) {
+                        for j in 0..blk.len().min(16) {
+                            let _ = blk.build_row(j);
+                        }
+                    }
+                }
+                if let Ok(mut cur) = RunCursor::seek(Arc::clone(&handle), Seek::First) {
+                    for _ in 0..64 {
+                        if cur.entry().is_none() || cur.advance().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            BlockFormat::Columns(col_specs) => {
+                for g in 0..handle.groups().len().min(16) {
+                    if let Ok(raw) = handle.read_raw(g) {
+                        let _ = CheckedGroup::check(
+                            Arc::clone(raw.bytes()),
+                            col_specs,
+                            &handle.groups()[g],
+                        );
+                    }
+                    let _ = handle.chunk(g, ChunkId::Sequences);
+                    let _ = handle.chunk(g, ChunkId::Timestamps);
+                    let _ = handle.chunk(g, ChunkId::Kinds);
+                    for s in 0..handle.groups()[g].slots {
+                        let _ = handle.chunk(g, ChunkId::Slot(s));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fuzzes LSM `.run` files, all 11 `ValueChunk` column encodings (`For`, `Float`, `Bool`, `Dict`,
+/// `Plain`, `Rle`, `Fsst`, `DictFsst`, `JsonShredded`, `Delta2`, `FloatXor`), `LZ4` block
+/// decompression, `FsstTable`, `PackedU64`, `BloomFilter`, `RunProps`, `Block` (formats 0/3/4),
+/// and `decode_directory` over both raw and CRC32C-recomputed inputs.
+pub fn fuzz_lsm_run_bytes(data: &[u8]) {
+    if data.is_empty() || data.len() > MAX_FUZZ_DECODER_BYTES {
+        return;
+    }
+
+    // 1. Tagged `VC` ValueChunk seed path.
+    if data.starts_with(&VALUE_CHUNK_SEED_MAGIC) && data.len() >= 5 {
+        let spec = spec_from_code(data[2]);
+        let puts = (u16::from_le_bytes([data[3], data[4]]) as u32).min(1024);
+        exercise_value_chunk_bytes(&data[5..], spec, puts);
+    }
+
+    // 2. Arbitrary ValueChunk + PackedU64 + LZ4 + FSST + Bloom + RunProps + Block fuzzing.
+    if data.len() >= 4 {
+        let spec = spec_from_code(data[0]);
+        let puts = u32::from(data[1]);
+        exercise_value_chunk_bytes(&data[2..], spec, puts);
+
+        let n_u64 = usize::from(data[1]).min(256);
+        let raw_arc: Arc<[u8]> = Arc::from(&data[2..]);
+        if let Ok(p) = PackedU64::structural(Arc::clone(&raw_arc), n_u64) {
+            let _ = p.to_vec();
+            if n_u64 > 0 {
+                let _ = p.gallop(0, 42);
+            }
+        }
+        let _ = PackedU64::full(raw_arc, n_u64);
+        if let Some(patched) = patch_trailing_crc32c(&data[2..]) {
+            let p_arc: Arc<[u8]> = Arc::from(patched);
+            if let Ok(p) = PackedU64::structural(Arc::clone(&p_arc), n_u64) {
+                let _ = p.to_vec();
+                if n_u64 > 0 {
+                    let _ = p.gallop(0, 42);
+                }
+            }
+            let _ = PackedU64::full(p_arc, n_u64);
+        }
+
+        let out_cap = (usize::from(u16::from_le_bytes([data[0], data[1]]))) & 0x3FFF;
+        let mut lz4_out = Vec::new();
+        let _ = decompress_block(&data[2..], out_cap, &mut lz4_out);
+
+        let mut at = 0usize;
+        if let Ok(tbl) = FsstTable::parse(data, &mut at, "fuzz") {
+            let mut decomp = Vec::new();
+            let _ = tbl.decompress_into(&data[at..], &mut decomp);
+        }
+    }
+
+    let _ = BloomFilter::decode(data);
+    let _ = RunProps::decode(data);
+
+    let tree = match data[0] % 3 {
+        1 => Tree::Keys,
+        2 => Tree::Index(IndexId::new(1)),
+        _ => Tree::Rows,
+    };
+    let _ = Block::decode(data, tree);
+    let _ = Block::decode_v3_owned(data.to_vec(), tree);
+    if tree.is_key_form() {
+        let _ = Block::decode_v4_owned(data.to_vec(), tree);
+    }
+    if let Some(patched_blk) = patch_trailing_crc32c(data) {
+        if let Ok(b) = Block::decode(&patched_blk, tree) {
+            for i in 0..b.len().min(16) {
+                let _ = b.build_row(i);
+            }
+        }
+        if let Ok(b) = Block::decode_v3_owned(patched_blk.clone(), tree) {
+            for i in 0..b.len().min(16) {
+                let _ = b.build_row(i);
+            }
+        }
+        if tree.is_key_form()
+            && let Ok(b) = Block::decode_v4_owned(patched_blk, tree)
+        {
+            for i in 0..b.len().min(16) {
+                let _ = b.build_row(i);
+            }
+        }
+    }
+
+    let specs = fuzz_column_specs();
+    let _ = decode_directory(data, &specs, &[8], &[1024], 8, 8);
+
+    // 3. Full `.run` open + scan (raw and CRC-patched).
+    try_open_and_scan_run(data, &specs);
+    if let Some(patched_run) = patch_lsm_run_bytes(data, &specs) {
+        try_open_and_scan_run(&patched_run, &specs);
+    }
+}
+
+fn patch_fts_v4_crcs(data: &[u8]) -> Option<Vec<u8>> {
+    const HEADER_LEN: usize = 12;
+    const FOOTER_LEN: usize = 76;
+    const MAGIC_V4: &[u8; 8] = b"RZFTS\0\0\x04";
+    const BLOCK_BLOOM_BYTES: usize = 128;
+
+    if data.len() < HEADER_LEN + FOOTER_LEN {
+        return None;
+    }
+    let mut out = data.to_vec();
+    out[0..8].copy_from_slice(MAGIC_V4);
+    out[8..12].copy_from_slice(&4u32.to_le_bytes());
+
+    let f_off = out.len() - FOOTER_LEN;
+    out[f_off + 56..f_off + 64].copy_from_slice(MAGIC_V4);
+    out[f_off + 64..f_off + 68].copy_from_slice(&4u32.to_le_bytes());
+
+    let dl_len = u32::from_le_bytes(out[f_off + 24..f_off + 28].try_into().expect("4")) as usize;
+    let dl_off = u64::from_le_bytes(out[f_off + 28..f_off + 36].try_into().expect("8")) as usize;
+    let dict_blocks =
+        u32::from_le_bytes(out[f_off + 40..f_off + 44].try_into().expect("4")) as usize;
+    let idx_off = u64::from_le_bytes(out[f_off + 44..f_off + 52].try_into().expect("8")) as usize;
+    let idx_len = u32::from_le_bytes(out[f_off + 52..f_off + 56].try_into().expect("4")) as usize;
+    let sparse_dl = u32::from_le_bytes(out[f_off + 68..f_off + 72].try_into().expect("4")) as usize;
+
+    // Patch dense doc_lengths CRC.
+    if let Some(dl_bytes) = dl_len.checked_mul(2).and_then(|n| n.checked_add(4))
+        && dl_off >= HEADER_LEN
+        && dl_off.checked_add(dl_bytes).is_some_and(|end| end <= f_off)
+    {
+        let body_end = dl_off + dl_bytes - 4;
+        let crc = crc32c(&out[dl_off..body_end]);
+        out[body_end..dl_off + dl_bytes].copy_from_slice(&crc.to_le_bytes());
+
+        // Patch optional sparse doc_lengths CRC.
+        if sparse_dl > 0
+            && let Some(sp_bytes) = sparse_dl.checked_mul(6).and_then(|n| n.checked_add(4))
+        {
+            let sp_off = dl_off + dl_bytes;
+            if sp_off.checked_add(sp_bytes).is_some_and(|end| end <= f_off) {
+                let sp_end = sp_off + sp_bytes - 4;
+                let sp_crc = crc32c(&out[sp_off..sp_end]);
+                out[sp_end..sp_off + sp_bytes].copy_from_slice(&sp_crc.to_le_bytes());
+            }
+        }
+    }
+
+    // Patch dictionary blocks + sparse index CRC.
+    if idx_len >= 4 && idx_off >= HEADER_LEN && idx_off.checked_add(idx_len) == Some(f_off) {
+        let idx_body = idx_len - 4;
+        let mut pos = 0usize;
+        let mut block_spans = Vec::new();
+        for _ in 0..dict_blocks.min(1024) {
+            let Some(tlen_slice) = out.get(idx_off + pos..idx_off + pos + 2) else {
+                break;
+            };
+            if pos + 2 > idx_body {
+                break;
+            }
+            let tlen = u16::from_le_bytes([tlen_slice[0], tlen_slice[1]]) as usize;
+            pos += 2;
+            let Some(entry_end) = pos
+                .checked_add(tlen)
+                .and_then(|p| p.checked_add(12 + BLOCK_BLOOM_BYTES))
+            else {
+                break;
+            };
+            if entry_end > idx_body {
+                break;
+            }
+            let meta_at = idx_off + pos + tlen;
+            let b_off =
+                u64::from_le_bytes(out[meta_at..meta_at + 8].try_into().expect("8")) as usize;
+            let b_len =
+                u32::from_le_bytes(out[meta_at + 8..meta_at + 12].try_into().expect("4")) as usize;
+            block_spans.push((b_off, b_len));
+            pos = entry_end;
+        }
+        for (b_off, b_len) in block_spans {
+            if b_len >= 6
+                && b_off >= HEADER_LEN
+                && b_off.checked_add(b_len).is_some_and(|end| end <= idx_off)
+            {
+                let b_end = b_off + b_len - 4;
+                let bcrc = crc32c(&out[b_off..b_end]);
+                out[b_end..b_off + b_len].copy_from_slice(&bcrc.to_le_bytes());
+            }
+        }
+        let icrc = crc32c(&out[idx_off..idx_off + idx_body]);
+        out[idx_off + idx_body..f_off].copy_from_slice(&icrc.to_le_bytes());
+    }
+
+    let fcrc = crc32c(&out[f_off..f_off + 72]);
+    out[f_off + 72..f_off + 76].copy_from_slice(&fcrc.to_le_bytes());
+    Some(out)
+}
+
+fn exercise_fts_index(idx: &FtsIndex) {
+    let _ = idx.doc_count();
+    let _ = idx.vocab_size();
+    let _ = idx.doc_len(0);
+    let _ = idx.doc_len(1);
+    let _ = idx.search("alpha", None, 5);
+    let _ = idx.search("wi*", None, 5);
+    let _ = idx.search("alphz", None, 5);
+    let _ = idx.search_top_k("alpha beta", None, 3);
+    let _ = idx.suggest_terms("a", 5);
+}
+
+/// Fuzzes `.fts` v4 (`RZFTS\0\0\x04`) segment decoding plus lazy dictionary block, posting bitmap,
+/// prefix, Levenshtein-1 typo automaton, and Block-Max WAND BM25 evaluation over raw and
+/// CRC32C-recomputed inputs.
+pub fn fuzz_fts_bytes(data: &[u8]) {
+    if data.len() > MAX_FUZZ_DECODER_BYTES {
+        return;
+    }
+    if let Ok((_, idx)) = FtsIndex::decode_with_ts("fuzz.fts", data) {
+        exercise_fts_index(&idx);
+    }
+    if let Some(patched) = patch_fts_v4_crcs(data)
+        && let Ok((_, idx)) = FtsIndex::decode_with_ts("fuzz.fts", &patched)
+    {
+        exercise_fts_index(&idx);
+    }
+}
+
+fn exercise_jbm_index(idx: &JsonBitmapIndex) {
+    let all = unbounded_range();
+    let _ = idx.stats();
+    let _ = idx.match_values(
+        "brand",
+        &[Value::text("acme"), Value::Int64(1), Value::float(1.0)],
+    );
+    let _ = idx.match_range("price", DataType::Int64, &all);
+    let _ = idx.match_range("tags", DataType::Text, &all);
+    let _ = idx.count_path("brand", idx.live_docs());
+}
+
+/// Fuzzes `.jbm` v1 (`RZJBM\0\0\x01`) dynamic JSON roaring-bitmap decoding and path/range/facet
+/// queries over raw and CRC32C-recomputed inputs.
+pub fn fuzz_jbm_bytes(data: &[u8]) {
+    if data.len() > MAX_FUZZ_DECODER_BYTES {
+        return;
+    }
+    if let Ok((_, idx)) = JsonBitmapIndex::decode_with_ts(data) {
+        exercise_jbm_index(&idx);
+    }
+    if data.len() >= 12 {
+        let mut patched = data.to_vec();
+        patched[0..8].copy_from_slice(b"RZJBM\0\0\x01");
+        let body_len = patched.len() - 4;
+        let crc = crc32c(&patched[..body_len]);
+        patched[body_len..].copy_from_slice(&crc.to_le_bytes());
+        if let Ok((_, idx)) = JsonBitmapIndex::decode_with_ts(&patched) {
+            exercise_jbm_index(&idx);
+        }
+    }
+}
+
+fn idx_expects() -> [IndexFileExpect; 2] {
+    let unbanded_def = IndexDef {
+        id: IndexId::new(1),
+        name: "idx_cat_active".to_owned(),
+        table: TableId::new(1),
+        kind: IndexKind::Bitmap {
+            columns: vec![
+                BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: None,
+                },
+                BitmapColumn {
+                    column: ColumnId::new(2),
+                    bands: None,
+                },
+            ],
+        },
+    };
+    let bands = Bands::new(
+        DataType::Int64,
+        vec![Value::Int64(10), Value::Int64(50), Value::Int64(100)],
+    )
+    .expect("valid bands");
+    let banded_def = IndexDef {
+        id: IndexId::new(2),
+        name: "idx_qty_bands".to_owned(),
+        table: TableId::new(1),
+        kind: IndexKind::Bitmap {
+            columns: vec![BitmapColumn {
+                column: ColumnId::new(3),
+                bands: Some(bands),
+            }],
+        },
+    };
+    [
+        IndexFileExpect {
+            def: unbanded_def,
+            data_types: vec![DataType::Text, DataType::Bool],
+            column_slots: 6,
+            replay_from: Timestamp::new(1_000),
+            max_codes: 1_024,
+        },
+        IndexFileExpect {
+            def: banded_def,
+            data_types: vec![DataType::Int64],
+            column_slots: 6,
+            replay_from: Timestamp::new(1_000),
+            max_codes: 1_024,
+        },
+    ]
+}
+
+fn try_decode_idx(bytes: &[u8], expects: &[IndexFileExpect]) -> bool {
+    if bytes.len() < SMALL_HEADER_LEN + SMALL_FOOTER_LEN {
+        return false;
+    }
+    let footer_crc = u32::from_le_bytes(
+        bytes[bytes.len() - 4..]
+            .try_into()
+            .expect("4-byte footer crc"),
+    );
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::Index);
+    if write_sim_file(&vfs, &name, bytes).is_err() {
+        return false;
+    }
+    let names = vec![name];
+    let fref = FileRef {
+        id: FileId(1),
+        len: bytes.len() as u64,
+        footer_crc,
+    };
+    let mut any_ok = false;
+    for expect in expects {
+        if read_index_file(&vfs, &names, &fref, expect).is_ok() {
+            let defaults = vec![Value::Null; expect.data_types.len()];
+            let shared =
+                rizzdb_base::sync::Arc::new(IndexShared::new(expect.def.clone(), defaults));
+            let stats = Arc::new(IndexStats::default());
+            if let Ok((writer, _)) =
+                LoadedIndexWriter::from_file(shared, stats, &vfs, &names, &fref, expect)
+            {
+                let _ = writer.root();
+                any_ok = true;
+            }
+        }
+    }
+    any_ok
+}
+
+fn patch_idx_small_file_crcs(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < SMALL_HEADER_LEN + SMALL_FOOTER_LEN {
+        return None;
+    }
+    let mut out = data.to_vec();
+    let hdr = encode_header(FileKind::Index, FileId(1));
+    out[..SMALL_HEADER_LEN].copy_from_slice(&hdr);
+
+    let f_at = out.len() - SMALL_FOOTER_LEN;
+    let body_len = (f_at - SMALL_HEADER_LEN) as u64;
+    let count = u64::from_le_bytes(out[f_at + 8..f_at + 16].try_into().expect("8"));
+    let body_crc = crc32c(&out[..f_at]);
+    let footer = SmallFooter {
+        body_len,
+        count,
+        body_crc,
+    };
+    out[f_at..].copy_from_slice(&footer.encode());
+    debug_assert_eq!(&out[f_at + 24..f_at + 28], &SMALL_FOOTER_MAGIC);
+    Some(out)
+}
+
+/// Fuzzes `.idx` v2 (`RZIDX\0\0\x02`) small-file envelope and body decoding (rules X1–X11 plus
+/// `LoadedIndexWriter` inversion) over raw and `SmallFooter`-CRC32C-recomputed inputs.
+pub fn fuzz_idx_bytes(data: &[u8]) {
+    if data.len() > MAX_FUZZ_DECODER_BYTES {
+        return;
+    }
+    let expects = idx_expects();
+    let _ = try_decode_idx(data, &expects);
+    if let Some(patched) = patch_idx_small_file_crcs(data) {
+        let _ = try_decode_idx(&patched, &expects);
+    }
+}
+
+fn patch_wal_segment_crcs(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < WAL_HEADER_LEN {
+        return None;
+    }
+    let mut out = data.to_vec();
+    out[0..7].copy_from_slice(&SEGMENT_MAGIC);
+    out[7] = SEGMENT_FORMAT;
+    out[8..16].copy_from_slice(&1u64.to_le_bytes());
+    let salt = u64::from_le_bytes(out[16..24].try_into().expect("8"));
+    let hcrc = crc32c(&out[..24]);
+    out[24..28].copy_from_slice(&hcrc.to_le_bytes());
+
+    let salt_seed = crc32c(&salt.to_le_bytes());
+    let mut at = WAL_HEADER_LEN;
+    while at + 16 <= out.len() {
+        let rem = out.len() - (at + 16);
+        let raw_len = u32::from_le_bytes(out[at..at + 4].try_into().expect("4")) as usize;
+        let plen = if raw_len <= rem { raw_len } else { rem };
+        out[at..at + 4].copy_from_slice(&(plen as u32).to_le_bytes());
+        let len_le: [u8; 4] = out[at..at + 4].try_into().expect("4");
+        let synced_le: [u8; 8] = out[at + 8..at + 16].try_into().expect("8");
+        let payload_end = at + 16 + plen;
+        let c1 = crc32c_append(crc32c_append(salt_seed, &len_le), &synced_le);
+        let fcrc = crc32c_append(c1, &out[at + 16..payload_end]);
+        out[at + 4..at + 8].copy_from_slice(&fcrc.to_le_bytes());
+        at = payload_end;
+        if plen == 0 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn try_scan_wal_segment(bytes: &[u8]) -> usize {
+    let vfs = SimVfs::new(1);
+    let name = segment_name(Timestamp::new(1));
+    if write_sim_file(&vfs, &name, bytes).is_err() {
+        return 0;
+    }
+    let _ = frames_end(&vfs, &name);
+    let Ok(scan) = read_wal(&vfs, Timestamp::ZERO) else {
+        return 0;
+    };
+    let mut meta = DurableMeta::default();
+    let records = scan.entries.len();
+    for entry in &scan.entries {
+        if meta.validate(&entry.record).is_ok() {
+            meta.apply(&entry.record);
+        }
+    }
+    records
+}
+
+/// Fuzzes WAL record decoding (`decode_record`), segment header classification, and multi-frame
+/// salted WAL segment scanning (`read_wal`, `frames_end`, `DurableMeta::validate`) over raw and
+/// CRC32C-recomputed inputs.
+pub fn fuzz_wal_bytes(data: &[u8]) {
+    if data.len() > MAX_FUZZ_DECODER_BYTES {
+        return;
+    }
+    if let Ok(rec) = decode_record(data) {
+        let meta = DurableMeta::default();
+        let _ = meta.validate(&rec);
+    }
+    let _ = SegmentHeader::parse(data);
+    let _ = try_scan_wal_segment(data);
+    if let Some(patched) = patch_wal_segment_crcs(data) {
+        let _ = SegmentHeader::parse(&patched);
+        let _ = try_scan_wal_segment(&patched);
+    }
+}
+
+fn patch_manifest_v9_crcs(data: &[u8]) -> Option<Vec<u8>> {
+    const FIXED_NO_CRC: usize = 8 + 8 + 8 + 8 + 8 + 4;
+    if data.len() < FIXED_NO_CRC + 4 {
+        return None;
+    }
+    let mut out = data.to_vec();
+    out[0..8].copy_from_slice(&MANIFEST_V9_MAGIC);
+    let salt = u64::from_le_bytes(out[8..16].try_into().expect("8"));
+    out[16..24].copy_from_slice(&1u64.to_le_bytes());
+
+    let snap_end = {
+        let mut r = Reader::new(&out);
+        let _ = r.bytes(FIXED_NO_CRC - 4).ok()?;
+        let count = r.count(6).ok()?;
+        for _ in 0..count {
+            let _ = r.bytes(2).ok()?;
+            let len = r.u32().ok()? as usize;
+            let _ = r.bytes(len).ok()?;
+        }
+        let _ = r.bytes(4).ok()?;
+        out.len() - r.remaining()
+    };
+    let scrc = crc32c(&out[..snap_end - 4]);
+    out[snap_end - 4..snap_end].copy_from_slice(&scrc.to_le_bytes());
+
+    let mut at = snap_end;
+    let mut seq = 1u64;
+    while at + EDIT_HEADER_LEN <= out.len() {
+        let rem = out.len() - (at + EDIT_HEADER_LEN);
+        out[at..at + 8].copy_from_slice(&salt.to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&seq.to_le_bytes());
+        let raw_len = u32::from_le_bytes(out[at + 16..at + 20].try_into().expect("4")) as usize;
+        let plen = if raw_len <= rem { raw_len } else { rem };
+        out[at + 16..at + 20].copy_from_slice(&(plen as u32).to_le_bytes());
+        let mut digest = crc32c(&out[at..at + 20]);
+        let end = at + EDIT_HEADER_LEN + plen;
+        digest = crc32c_append(digest, &out[at + EDIT_HEADER_LEN..end]);
+        out[at + 20..at + 24].copy_from_slice(&digest.to_le_bytes());
+        at = end;
+        seq += 1;
+        if plen == 0 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Fuzzes `ManifestV2` (`RZMAN\0\0\x09` snapshot + salted `ManifestEdit` frames) over raw and
+/// CRC32C-recomputed inputs.
+pub fn fuzz_manifest_bytes(data: &[u8]) {
+    if data.len() > MAX_FUZZ_DECODER_BYTES {
+        return;
+    }
+    let name = "MANIFEST-00000000000000000001";
+    let _ = ManifestEdit::decode(data);
+    if let ManifestDecode::Valid(m) = ManifestV2::decode_outcome(name, data) {
+        let _ = m.check();
+        let _ = m.min_replay_from();
+    }
+    if let Some(patched) = patch_manifest_v9_crcs(data)
+        && let ManifestDecode::Valid(m) = ManifestV2::decode_outcome(name, &patched)
+    {
+        let _ = m.check();
+        let _ = m.min_replay_from();
+        let _ = m.encode(7);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic baseline seed-corpus generators (used to generate & verify `fuzz/corpus/*`)
+// ---------------------------------------------------------------------------------------------
+
+fn make_vc_seed(spec: ColumnSpec, values: &[Value]) -> (Encoding, Vec<u8>) {
+    let mut col = Column::with_capacity(spec.data_type, values.len());
+    for v in values {
+        col.push(v);
+    }
+    let mut chunk_bytes = Vec::new();
+    let enc = encode_slot(spec, &col, &mut chunk_bytes);
+    let puts = u16::try_from(values.len()).expect("seed puts fits u16");
+    let mut out = Vec::with_capacity(5 + chunk_bytes.len());
+    out.extend_from_slice(&VALUE_CHUNK_SEED_MAGIC);
+    out.push(code_from_spec(spec));
+    out.extend_from_slice(&puts.to_le_bytes());
+    out.extend_from_slice(&chunk_bytes);
+    (enc, out)
+}
+
+/// Builds valid baseline seeds for `lsm_run`, covering all 11 `ValueChunk` [`Encoding`] variants
+/// plus real engine-written Format-3/LZ4 row/key/ordered-index runs and Format-2 column-group runs.
+pub fn seed_corpus_lsm_run() -> Vec<(&'static str, Vec<u8>)> {
+    let mut seeds = Vec::new();
+
+    // 1. All 11 ValueChunk encodings.
+    let (_, for_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Int64,
+            nullable: true,
+        },
+        &[
+            Value::Int64(19),
+            Value::Null,
+            Value::Int64(-5),
+            Value::Int64(104),
+            Value::Int64(42),
+            Value::Int64(7),
+            Value::Int64(88),
+            Value::Int64(3),
+        ],
+    );
+    seeds.push(("vc_for", for_seed));
+
+    let (_, float_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Float64,
+            nullable: true,
+        },
+        &[
+            Value::Float64(F64::new(std::f64::consts::PI)),
+            Value::Null,
+            Value::Float64(F64::new(-1e12)),
+        ],
+    );
+    seeds.push(("vc_float", float_seed));
+
+    let (_, bool_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Bool,
+            nullable: false,
+        },
+        &[
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+        ],
+    );
+    seeds.push(("vc_bool", bool_seed));
+
+    let dict_vals: Vec<Value> = (0..40)
+        .map(|i| match i % 3 {
+            0 => Value::text("north"),
+            1 => Value::text("south"),
+            _ => Value::text("west"),
+        })
+        .collect();
+    let (_, dict_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Text,
+            nullable: false,
+        },
+        &dict_vals,
+    );
+    seeds.push(("vc_dict", dict_seed));
+
+    let (_, plain_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Text,
+            nullable: true,
+        },
+        &[
+            Value::text("alpha-1"),
+            Value::Null,
+            Value::text("bravo-2"),
+            Value::text("charlie-3"),
+        ],
+    );
+    seeds.push(("vc_plain", plain_seed));
+
+    let rle_bool_vals: Vec<Value> = (0..256).map(|i| Value::Bool(i < 128)).collect();
+    let (rle_bool_enc, rle_bool_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Bool,
+            nullable: false,
+        },
+        &rle_bool_vals,
+    );
+    assert_eq!(rle_bool_enc, Encoding::Rle);
+    seeds.push(("vc_rle", rle_bool_seed));
+
+    let rle_i64_vals: Vec<Value> = (0..256)
+        .map(|i| match i / 64 {
+            0 => Value::Int64(1_000),
+            1 => Value::Int64(-50_000),
+            2 => Value::Int64(999_999),
+            _ => Value::Int64(42),
+        })
+        .collect();
+    let (_, rle_i64_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        &rle_i64_vals,
+    );
+    seeds.push(("vc_rle_i64", rle_i64_seed));
+
+    let fsst_vals: Vec<Value> = (0..28)
+        .map(|i| {
+            let s =
+                format!("https://shop.rizzdb.dev/api/v2/catalog/products/sku-unique-{i:04}-detail");
+            Value::text(&s)
+        })
+        .collect();
+    let (_, fsst_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Text,
+            nullable: false,
+        },
+        &fsst_vals,
+    );
+    seeds.push(("vc_fsst", fsst_seed));
+
+    let dict_fsst_vals: Vec<Value> = (0..96)
+        .map(|i| {
+            let bucket = i % 16;
+            let s = format!(
+                "https://shop.rizzdb.dev/departments/electronics-category-segment-{bucket:02}"
+            );
+            Value::text(&s)
+        })
+        .collect();
+    let (_, dict_fsst_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Text,
+            nullable: false,
+        },
+        &dict_fsst_vals,
+    );
+    seeds.push(("vc_dict_fsst", dict_fsst_seed));
+
+    let json_vals: Vec<Value> = (0..16)
+        .map(|i| {
+            let s = format!(
+                r#"{{"brand":"acme","price":{},"active":{},"tier":"t{}"}}"#,
+                100 + i * 5,
+                i % 2 == 0,
+                i % 3
+            );
+            Value::Json(Json::parse(&s).expect("valid json"))
+        })
+        .collect();
+    let (_, json_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Json,
+            nullable: false,
+        },
+        &json_vals,
+    );
+    seeds.push(("vc_json_shredded", json_seed));
+
+    let ts_dt = DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP");
+    let delta2_vals: Vec<Value> = (0..64)
+        .map(|i| {
+            Value::timestamp_micros(1_700_000_000_000_000 + i * 1_000_000 + (i % 2))
+                .expect("valid micros")
+        })
+        .collect();
+    let (_, delta2_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: ts_dt,
+            nullable: false,
+        },
+        &delta2_vals,
+    );
+    seeds.push(("vc_delta2", delta2_seed));
+
+    let float_xor_vals: Vec<Value> = (0..64)
+        .map(|i| Value::float(21.5 + (i as f64) * 0.125))
+        .collect();
+    let (_, float_xor_seed) = make_vc_seed(
+        ColumnSpec {
+            data_type: DataType::Float64,
+            nullable: false,
+        },
+        &float_xor_vals,
+    );
+    seeds.push(("vc_float_xor", float_xor_seed));
+
+    // 2. Engine-generated `.run` files (Format-3/4 entries + ordered index + Format-2 column run).
+    for (label, row_storage) in [
+        ("engine_entries", RowStorage::Lsm),
+        ("engine_columns", RowStorage::Column),
+    ] {
+        let vfs = Arc::new(SimVfs::new(11));
+        let engine = Engine::create(
+            vfs.clone(),
+            EngineConfig {
+                row_storage,
+                maintenance: Maintenance::Manual,
+                ..EngineConfig::default()
+            },
+        )
+        .expect("create engine");
+        let (tid, _) = engine
+            .create_table(TableDefInput {
+                name: "items".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: true,
+                    },
+                    ColumnDef {
+                        name: "score".to_owned(),
+                        data_type: DataType::Float64,
+                        nullable: true,
+                    },
+                    ColumnDef {
+                        name: "doc".to_owned(),
+                        data_type: DataType::Json,
+                        nullable: true,
+                    },
+                    ColumnDef {
+                        name: "flag".to_owned(),
+                        data_type: DataType::Bool,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .expect("create table");
+        let _ = engine
+            .create_ordered_index("idx_ord", tid, vec![ColumnId::new(1)], false)
+            .expect("ordered index");
+        let mut tx = engine.begin();
+        for i in 0..24 {
+            let j = Json::parse(&format!(r#"{{"k":{i},"tag":"g{}"}}"#, i % 4)).expect("json");
+            let cat = format!("category-{}", i % 4);
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&cat),
+                    Value::float(i as f64 * 1.5),
+                    Value::Json(j),
+                    Value::Bool(i % 2 == 0),
+                ]),
+            )
+            .expect("insert");
+        }
+        tx.commit().expect("commit");
+        engine.checkpoint().expect("checkpoint");
+        let mut run_files: Vec<String> = vfs
+            .list()
+            .expect("list")
+            .into_iter()
+            .filter(|n| {
+                std::path::Path::new(n)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("run"))
+            })
+            .collect();
+        run_files.sort();
+        for (idx, rf) in run_files.iter().take(3).enumerate() {
+            let bytes = vfs.open_read(rf).expect("open").read_all().expect("read");
+            let tag: &'static str = match (label, idx) {
+                ("engine_entries", 0) => "run_entries_rows",
+                ("engine_entries", 1) => "run_entries_keys",
+                ("engine_entries", _) => "run_entries_ord_idx",
+                ("engine_columns", 0) => "run_columns_rows",
+                ("engine_columns", 1) => "run_columns_keys",
+                _ => "run_columns_ord_idx",
+            };
+            seeds.push((tag, bytes));
+        }
+        engine.close().expect("close");
+    }
+
+    seeds
+}
+
+/// Builds valid baseline `.fts` v4 (`RZFTS\0\0\x04`) seeds (empty, singleton/multi-doc postings,
+/// and multi-block front-coded dictionary).
+pub fn seed_corpus_fts() -> Vec<(&'static str, Vec<u8>)> {
+    let empty = FtsIndex::new();
+    let mut multi = FtsIndex::new();
+    multi.insert_doc(
+        0,
+        "Alpha Wi-Fi 7 Router",
+        "fast wireless mesh network alpha",
+    );
+    multi.insert_doc(1, "Alpha USB-C Dock", "thunderbolt dock alpha beta");
+    multi.insert_doc(2, "Gamma Mechanical Keyboard", "tactile switches beta");
+
+    let mut multiblock = FtsIndex::new();
+    for i in 0..160u32 {
+        multiblock.insert_doc(
+            i,
+            &format!("Product term_{i:04} common"),
+            &format!("body vocabulary token_{i:04} shared_{}", i % 5),
+        );
+    }
+
+    vec![
+        ("fts_empty", empty.encode_with_ts(1)),
+        ("fts_multi_postings", multi.encode_with_ts(42)),
+        ("fts_multiblock_dict", multiblock.encode_with_ts(99)),
+    ]
+}
+
+/// Builds valid baseline `.jbm` v1 (`RZJBM\0\0\x01`) seeds (empty, mixed scalar types, and
+/// path/value cardinality-cap overflow bitmaps).
+pub fn seed_corpus_jbm() -> Vec<(&'static str, Vec<u8>)> {
+    let empty = JsonBitmapIndex::new();
+    let mut typed = JsonBitmapIndex::new();
+    for (id, raw) in [
+        (
+            0u32,
+            r#"{"brand":"acme","price":120,"active":true,"rating":4.5}"#,
+        ),
+        (
+            1u32,
+            r#"{"brand":"globex","price":80,"active":false,"tags":["a","b"]}"#,
+        ),
+        (
+            2u32,
+            r#"{"brand":"acme","price":120.0,"nested":{"tier":"gold"}}"#,
+        ),
+    ] {
+        let j = Json::parse(raw).expect("json");
+        typed.insert_doc_json(id, Some(&j));
+    }
+    typed.insert_doc_json(3, None);
+
+    let mut overflow = JsonBitmapIndex::new();
+    overflow.insert_doc_pairs_with_caps(
+        0,
+        vec![
+            ("brand".to_owned(), Value::text("v1")),
+            ("extra1".to_owned(), Value::Int64(1)),
+            ("extra2".to_owned(), Value::Int64(2)),
+        ],
+        2,
+        1,
+    );
+    overflow.insert_doc_pairs_with_caps(1, vec![("brand".to_owned(), Value::text("v2"))], 2, 1);
+
+    vec![
+        ("jbm_empty", empty.encode_with_ts(1).expect("encode empty")),
+        ("jbm_typed", typed.encode_with_ts(25).expect("encode typed")),
+        (
+            "jbm_overflow",
+            overflow.encode_with_ts(50).expect("encode overflow"),
+        ),
+    ]
+}
+
+/// Builds valid baseline `.idx` v2 (`RZIDX\0\0\x02`) seeds matching both composite unbanded and
+/// banded `IndexFileExpect` definitions.
+pub fn seed_corpus_idx() -> Vec<(&'static str, Vec<u8>)> {
+    let expects = idx_expects();
+    let table_def = TableDef {
+        id: TableId::new(1),
+        name: "items".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "cat".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "active".to_owned(),
+                data_type: DataType::Bool,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "qty".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+        storage: TableStorage::Lsm,
+        evolution: Default::default(),
+    };
+    let rows = [
+        Row::new(vec![
+            Value::Int64(1),
+            Value::text("books"),
+            Value::Bool(true),
+            Value::Int64(5),
+        ]),
+        Row::new(vec![
+            Value::Int64(2),
+            Value::text("games"),
+            Value::Bool(false),
+            Value::Int64(35),
+        ]),
+        Row::new(vec![
+            Value::Int64(3),
+            Value::text("books"),
+            Value::Bool(true),
+            Value::Int64(250),
+        ]),
+    ];
+
+    let mut out = Vec::new();
+    for (tag, exp) in [
+        ("idx_composite_unbanded", &expects[0]),
+        ("idx_banded", &expects[1]),
+    ] {
+        let defaults = vec![Value::Null; exp.data_types.len()];
+        let shared = rizzdb_base::sync::Arc::new(IndexShared::new(exp.def.clone(), defaults));
+        let stats = Arc::new(IndexStats::default());
+        let mut writer = IndexWriter::for_tests(
+            shared,
+            stats,
+            TableId::new(1),
+            exp.max_codes,
+            Timestamp::new(1),
+        );
+        for (seq, row) in rows.iter().enumerate() {
+            writer.load(seq as u64, row);
+        }
+        let header = IndexFileHeader {
+            written_at: Timestamp::new(10),
+            index: exp.def.id,
+            table: TableId::new(1),
+            next_sequence: rows.len() as u64,
+            positions: IndexFileHeader::positions_of(&exp.def, &table_def),
+            schema_columns: 4,
+        };
+        let vfs = SimVfs::new(7);
+        let fref = write_index_file(&vfs, FileId(1), &header, writer.root()).expect("write idx");
+        let name = file_name(fref.id, FileKind::Index);
+        let bytes = vfs
+            .open_read(&name)
+            .expect("open")
+            .read_all()
+            .expect("read");
+        out.push((tag, bytes));
+    }
+    out
+}
+
+/// Builds valid baseline WAL segment & standalone record seeds (`RZWAL\0\0\x07`).
+pub fn seed_corpus_wal() -> Vec<(&'static str, Vec<u8>)> {
+    let tdef = TableDef {
+        id: TableId::new(1),
+        name: "items".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "name".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+        storage: TableStorage::Lsm,
+        evolution: Default::default(),
+    };
+    let cat_rec = Record::Catalog(CatalogRecord {
+        commit_ts: Timestamp::new(1),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        change: CatalogChange::CreateTable(tdef),
+    });
+    let commit_rec = Record::Commit(CommitRecord {
+        txn_id: rizzdb_core::TxnId::new(1),
+        commit_ts: Timestamp::new(2),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        mutations: vec![
+            RowMutation {
+                table: TableId::new(1),
+                row_id: rizzdb_core::RowId { sequence: 0 },
+                op: MutationOp::Put(Row::new(vec![Value::Int64(1), Value::text("one")])),
+            },
+            RowMutation {
+                table: TableId::new(1),
+                row_id: rizzdb_core::RowId { sequence: 0 },
+                op: MutationOp::Delete,
+            },
+        ],
+    });
+    let p1 = encode_record(&cat_rec);
+    let p2 = encode_record(&commit_rec);
+
+    let hdr = SegmentHeader::new(Timestamp::new(1), 0x5249_5A5A_CAFE_BEEF);
+    let mut seg = hdr.encode();
+    seg.extend_from_slice(&hdr.frame(&p1, Timestamp::ZERO));
+    seg.extend_from_slice(&hdr.frame(&p2, Timestamp::new(1)));
+
+    vec![
+        ("wal_segment_ddl_dml", seg),
+        ("wal_raw_catalog_record", p1),
+        ("wal_raw_commit_record", p2),
+    ]
+}
+
+/// Builds valid baseline `ManifestV2` (`RZMAN\0\0\x09`) snapshot and snapshot+edit-log seeds.
+pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
+    let salt = 0x1234_5678_9ABC_DEF0u64;
+    let sys_file = FileRef {
+        id: FileId(1),
+        len: 128,
+        footer_crc: 0xAABB_CCDD,
+    };
+    let run_file = FileRef {
+        id: FileId(2),
+        len: 512,
+        footer_crc: 0x1122_3344,
+    };
+    let key_file = FileRef {
+        id: FileId(3),
+        len: 256,
+        footer_crc: 0x5566_7788,
+    };
+    let idx_file = FileRef {
+        id: FileId(4),
+        len: 320,
+        footer_crc: 0x99AA_BBCC,
+    };
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        TableId::new(1),
+        TableComponent::Lsm(LsmEntry {
+            table: TableId::new(1),
+            replay_from: Timestamp::new(10),
+            next_sequence: 5,
+            live_bytes: 200,
+            rows: LsmTree {
+                levels: vec![vec![RunRef {
+                    file: run_file,
+                    entries: 5,
+                    data_bytes: 200,
+                    min_ts: Timestamp::new(1),
+                    max_ts: Timestamp::new(10),
+                    min_key: Box::from([0, 0, 0, 0, 0, 0, 0, 0]),
+                    max_key: Box::from([0, 0, 0, 0, 0, 0, 0, 4]),
+                }]],
+            },
+            keys: LsmTree {
+                levels: vec![vec![RunRef {
+                    file: key_file,
+                    entries: 5,
+                    data_bytes: 40,
+                    min_ts: Timestamp::new(1),
+                    max_ts: Timestamp::new(10),
+                    min_key: Box::from([1u8]),
+                    max_key: Box::from([9u8]),
+                }]],
+            },
+            indexes: Vec::new(),
+        }),
+    );
+    let mut derived = BTreeMap::new();
+    derived.insert(
+        RepKey::Index(IndexId::new(1)),
+        DerivedState::Persisted(DerivedEntry {
+            replay_from: Timestamp::new(10),
+            file: idx_file,
+        }),
+    );
+    let m = ManifestV2 {
+        n: 1,
+        checkpoint_ts: Timestamp::new(10),
+        next_file_id: FileId(64),
+        system: SystemEntry {
+            replay_from: Timestamp::new(10),
+            file: Some(sys_file),
+        },
+        tables,
+        derived,
+    };
+    let snap = m.encode(salt).expect("valid snapshot");
+
+    let edit = ManifestEdit::new(vec![EditOp::Checkpoint {
+        checkpoint_ts: Timestamp::new(15),
+        system: FileRef {
+            id: FileId(5),
+            len: 160,
+            footer_crc: 0xDEAD_BEEF,
+        },
+    }]);
+    let edit_payload = edit.encode();
+    let mut with_edit = snap.clone();
+    let mut ehdr = [0u8; EDIT_HEADER_LEN];
+    ehdr[0..8].copy_from_slice(&salt.to_le_bytes());
+    ehdr[8..16].copy_from_slice(&1u64.to_le_bytes());
+    ehdr[16..20].copy_from_slice(&(edit_payload.len() as u32).to_le_bytes());
+    let mut digest = crc32c(&ehdr[..20]);
+    digest = crc32c_append(digest, &edit_payload);
+    ehdr[20..24].copy_from_slice(&digest.to_le_bytes());
+    with_edit.extend_from_slice(&ehdr);
+    with_edit.extend_from_slice(&edit_payload);
+
+    vec![
+        ("manifest_v9_snapshot", snap),
+        ("manifest_v9_with_edit", with_edit),
+        ("manifest_raw_edit_payload", edit_payload),
+    ]
+}

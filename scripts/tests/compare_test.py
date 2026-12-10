@@ -394,7 +394,27 @@ class Job(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 compare.task(10_000, data, db, 0, out)
 
+    def test_rizz_run_forwards_memory_mb_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = f"{tmp}/rizz"
+            plan = {"warmups": 0, "repeats": 1, "queries": [{"name": "q", "sql": ["SELECT 1"]}]}
+            fake_out = json.dumps({"open_ms": 1.0}) + "\n" + json.dumps({"name": "q", "ms": [0.2], "rows": [[1]]}) + "\n"
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return mock.Mock(stdout=fake_out)
+
+            with mock.patch.object(compare.subprocess, "run", side_effect=fake_run):
+                compare.Rizz("column").run(db, plan, 300)
+                compare.Rizz("row").run(db, plan, 0)
+
+            self.assertIn("--memory-mb", calls[0])
+            self.assertEqual(calls[0][calls[0].index("--memory-mb") + 1], "300")
+            self.assertNotIn("--memory-mb", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

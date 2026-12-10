@@ -91,3 +91,242 @@ pub fn expr_text(def: &TableDef, e: &BoundExpr) -> String {
         }
     }
 }
+
+/// Baseline SQL frontend corpus seeds covering DDL, DML, joins, CTEs, subqueries, aggregates,
+/// mixed-scale decimals, JSON dot-path rewrites, FTS `MATCH` / `BM25`, and maintenance commands.
+#[doc(hidden)]
+pub fn seed_corpus_sql() -> Vec<(&'static str, Vec<u8>)> {
+    let queries: &[(&str, &str)] = &[
+        (
+            "select_join_cte",
+            "WITH top_orders AS (SELECT item_id, SUM(total) AS s FROM orders WHERE org = $1 GROUP BY item_id HAVING COUNT(*) >= 1) \
+             SELECT i.id, i.cat, COALESCE(i.price, i.tax, 0.00), CASE WHEN i.active THEN t.s ELSE NULLIF(i.qty, 0) END \
+             FROM items i LEFT JOIN top_orders t ON i.id = t.item_id WHERE i.payload.brand = 'acme' ORDER BY 1 DESC LIMIT 10 OFFSET 2",
+        ),
+        (
+            "select_subqueries_fts",
+            "EXPLAIN SELECT id, BM25(cat, 'wifi router') AS rank FROM items \
+             WHERE MATCH(cat) AGAINST ('wifi router') AND id IN (SELECT item_id FROM orders WHERE total > 12.50) \
+             AND EXISTS (SELECT 1 FROM orders o WHERE o.item_id = items.id) ORDER BY rank DESC LIMIT 5",
+        ),
+        (
+            "ddl_create_alter",
+            "CREATE TABLE metrics (ts TIMESTAMP NOT NULL, host TEXT NOT NULL, val FLOAT64, doc JSON, raw BYTES, d DATE, PRIMARY KEY (host, ts))",
+        ),
+        (
+            "dml_insert_params",
+            "INSERT INTO items (id, cat, qty, price, active, bonus, payload) VALUES ($1, 'books', 4, 19.95, TRUE, 1, '{\"k\":1}'), (2, NULL, 0, NULL, FALSE, 0, NULL)",
+        ),
+        (
+            "dml_update_delete",
+            "UPDATE items SET qty = qty + $1, price = 42.50, cat = 'updated' WHERE id = $2 AND active = TRUE",
+        ),
+        (
+            "maintenance_and_index",
+            "CREATE INDEX idx_qty_bands ON items USING BITMAP (qty BANDS (10, 50, 100))",
+        ),
+        ("checkpoint_stmt", "CHECKPOINT"),
+        ("compact_table_stmt", "COMPACT TABLE items"),
+    ];
+    queries
+        .iter()
+        .map(|(name, sql)| (*name, sql.as_bytes().to_vec()))
+        .collect()
+}
+
+/// Deterministic in-memory SQL frontend fuzz harness exercising the lexer, parser, metadata
+/// describer, JSON dot-path rewriter, binder, and [`LogicalPlan`] formatter over arbitrary bytes.
+#[doc(hidden)]
+pub fn fuzz_sql_bytes(data: &[u8]) {
+    const MAX_FUZZ_SQL_BYTES: usize = 64 * 1024;
+    if data.len() > MAX_FUZZ_SQL_BYTES {
+        return;
+    }
+    match std::str::from_utf8(data) {
+        Ok(sql) => fuzz_sql_str(sql),
+        Err(_) if data.len() <= 4096 => fuzz_sql_str(&String::from_utf8_lossy(data)),
+        Err(_) => {}
+    }
+}
+
+fn fuzz_sql_str(sql: &str) {
+    use std::sync::OnceLock;
+
+    use rizzdb_core::schema::{ColumnDef, Evolution, TableStorage};
+    use rizzdb_core::{ColumnId, DataType, Error, Timestamp};
+
+    struct FuzzCatalog {
+        items: TableDef,
+        orders: TableDef,
+    }
+
+    impl CatalogLookup for FuzzCatalog {
+        fn table_id(&self, name: &str) -> Result<TableId> {
+            if name.eq_ignore_ascii_case("items") {
+                Ok(self.items.id)
+            } else if name.eq_ignore_ascii_case("orders") {
+                Ok(self.orders.id)
+            } else {
+                Err(Error::UnknownTableName {
+                    name: name.to_owned(),
+                })
+            }
+        }
+
+        fn table_def(&self, table: TableId) -> Result<TableDef> {
+            if table == self.items.id {
+                Ok(self.items.clone())
+            } else if table == self.orders.id {
+                Ok(self.orders.clone())
+            } else {
+                Err(Error::UnknownTable { table })
+            }
+        }
+    }
+
+    static CATALOG: OnceLock<FuzzCatalog> = OnceLock::new();
+    let cat = CATALOG.get_or_init(|| {
+        let mut items_evo = Evolution::default();
+        items_evo
+            .dropped
+            .insert(ColumnId::new(4), Timestamp::new(5));
+        items_evo
+            .defaults
+            .insert(ColumnId::new(11), Value::Int64(0));
+        let items = TableDef {
+            id: TableId::new(1),
+            name: "items".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "cat".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "qty".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "price".to_owned(),
+                    data_type: DataType::decimal(10, 2).expect("valid decimal"),
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "legacy_drop".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "tax".to_owned(),
+                    data_type: DataType::decimal(12, 4).expect("valid decimal"),
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "score".to_owned(),
+                    data_type: DataType::Float64,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "active".to_owned(),
+                    data_type: DataType::Bool,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "raw".to_owned(),
+                    data_type: DataType::Bytes,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "created".to_owned(),
+                    data_type: DataType::from_sql_name("DATE").expect("DATE"),
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "bonus".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "updated".to_owned(),
+                    data_type: DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP"),
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            storage: TableStorage::Lsm,
+            evolution: items_evo,
+        };
+        let orders = TableDef {
+            id: TableId::new(2),
+            name: "orders".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "org".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "oid".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "item_id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "note".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "total".to_owned(),
+                    data_type: DataType::decimal(14, 3).expect("valid decimal"),
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0), ColumnId::new(1)],
+            storage: TableStorage::Lsm,
+            evolution: Evolution::default(),
+        };
+        FuzzCatalog { items, orders }
+    });
+
+    if let Ok(stmt) = parse_sql(sql) {
+        let _ = describe_stmt(cat, &stmt, 0);
+        let _ = describe_stmt(cat, &stmt, 8);
+        let select_opt = match &stmt {
+            Statement::Select(sel) => Some(sel),
+            Statement::Explain { query, .. } => Some(query),
+            _ => None,
+        };
+        if let Some(sel) = select_opt {
+            if let Ok(plan) = bind_select(cat, sel) {
+                let _ = plan.to_string();
+            }
+            if let Some(rewritten) = rewrite_json_dot_paths(cat, sel) {
+                let _ = describe_stmt(cat, &Statement::Select(rewritten.clone()), 8);
+                if let Ok(plan) = bind_select(cat, &rewritten) {
+                    let _ = plan.to_string();
+                }
+            }
+        }
+    }
+}

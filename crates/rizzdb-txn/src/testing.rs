@@ -1,5 +1,8 @@
 //! Test and bench support. Not used by the engine itself.
 
+pub mod fuzz;
+pub use fuzz::*;
+
 use std::collections::BTreeMap;
 
 use rizzdb_core::{Error, Result, Row, RowId, TableId, Timestamp};

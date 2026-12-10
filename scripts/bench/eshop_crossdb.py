@@ -431,7 +431,7 @@ def seed_eshop(
 
 
 def compute_fingerprint(db: EngineClient) -> dict[str, Any]:
-    """Read-only deterministic fingerprint verified across all engines."""
+    """Read-only deterministic fingerprint verified across all engines (both post-seed and post-workload)."""
     bool_true = "1" if db.dialect == "sqlite" else "true"
     cat_page = db.query(
         f"SELECT id, price_cents, rating_tenths FROM products "
@@ -448,11 +448,26 @@ def compute_fingerprint(db: EngineClient) -> dict[str, Any]:
         "GROUP BY c.id, c.name ORDER BY c.id ASC"
     )
     low_stock = db.query("SELECT COUNT(*) AS c FROM products WHERE stock <= 10")
+    shipments = db.query(
+        "SELECT carrier, status, COUNT(*) AS cnt FROM shipments "
+        "GROUP BY carrier, status ORDER BY carrier ASC, status ASC"
+    )
+    events = db.query("SELECT COUNT(*) AS cnt FROM order_events")
+    movements = db.query(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(delta_qty), 0) AS net FROM inventory_movements"
+    )
+    reviews = db.query(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(rating), 0) AS tot FROM reviews"
+    )
     return {
         "catalog_top10_ids": [int(r[0]) for r in cat_page],
         "orders_by_status": [(str(r[0]), int(r[1]), int(r[2])) for r in by_status],
         "revenue_by_category": [(int(r[0]), str(r[1]), int(r[2]), int(r[3])) for r in by_cat],
         "low_stock_count": int(low_stock[0][0]),
+        "shipments_by_carrier": [(str(r[0]), str(r[1]), int(r[2])) for r in shipments],
+        "order_events_count": int(events[0][0]),
+        "inventory_movements": (int(movements[0][0]), int(movements[0][1])),
+        "reviews_agg": (int(reviews[0][0]), int(reviews[0][1])),
     }
 
 
@@ -806,6 +821,17 @@ def format_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def fingerprints_agree(fps: dict[str, dict[str, Any]]) -> bool:
+    if len(fps) < 2:
+        return True
+    vals = list(fps.values())
+    return all(v == vals[0] for v in vals[1:])
+
+
+def _fp_hash(fp: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(fp, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -839,6 +865,7 @@ def main() -> int:
         "results_agree": True,
     }
     fingerprints: dict[str, dict[str, Any]] = {}
+    post_fingerprints: dict[str, dict[str, Any]] = {}
 
     for eng in engine_list:
         if eng == "sqlite":
@@ -856,13 +883,14 @@ def main() -> int:
                 fp = compute_fingerprint(client)
                 fingerprints[eng] = fp
                 scenarios = run_workload(client, args.products, args.users, counters, args.ops)
+                post_fp = compute_fingerprint(client)
+                post_fingerprints[eng] = post_fp
                 client.close()
                 report["engines"][eng] = {
                     "version": f"SQLite {sqlite3.sqlite_version} (WAL, synchronous=FULL)",
                     "seed_ms": seed_ms,
-                    "fingerprint_sha256": hashlib.sha256(
-                        json.dumps(fp, sort_keys=True).encode()
-                    ).hexdigest()[:16],
+                    "fingerprint_sha256": _fp_hash(fp),
+                    "post_fingerprint_sha256": _fp_hash(post_fp),
                     "scenarios": scenarios,
                 }
         elif eng == "rizzdb-pgwire":
@@ -892,14 +920,15 @@ def main() -> int:
                     fp = compute_fingerprint(client)
                     fingerprints[eng] = fp
                     scenarios = run_workload(client, args.products, args.users, counters, args.ops)
+                    post_fp = compute_fingerprint(client)
+                    post_fingerprints[eng] = post_fp
                     client.close()
                     driver_lbl = "pure-pgwire" if isinstance(conn, PurePgWireClient) else "psycopg3"
                     report["engines"][eng] = {
                         "version": f"RizzDB pgwire ({driver_lbl}, Sync WAL)",
                         "seed_ms": seed_ms,
-                        "fingerprint_sha256": hashlib.sha256(
-                            json.dumps(fp, sort_keys=True).encode()
-                        ).hexdigest()[:16],
+                        "fingerprint_sha256": _fp_hash(fp),
+                        "post_fingerprint_sha256": _fp_hash(post_fp),
                         "scenarios": scenarios,
                     }
                 finally:
@@ -937,23 +966,26 @@ def main() -> int:
             fp = compute_fingerprint(client)
             fingerprints[eng] = fp
             scenarios = run_workload(client, args.products, args.users, counters, args.ops)
+            post_fp = compute_fingerprint(client)
+            post_fingerprints[eng] = post_fp
             client.close()
             report["engines"][eng] = {
                 "version": f"PostgreSQL {pg_ver} (synchronous_commit=on)",
                 "seed_ms": seed_ms,
-                "fingerprint_sha256": hashlib.sha256(
-                    json.dumps(fp, sort_keys=True).encode()
-                ).hexdigest()[:16],
+                "fingerprint_sha256": _fp_hash(fp),
+                "post_fingerprint_sha256": _fp_hash(post_fp),
                 "scenarios": scenarios,
             }
         else:
             raise ValueError(f"unsupported engine: {eng}")
 
-    if len(fingerprints) >= 2:
-        vals = list(fingerprints.values())
-        report["results_agree"] = all(v == vals[0] for v in vals[1:])
-        if not report["results_agree"]:
-            report["fingerprint_diff"] = fingerprints
+    seed_agree = fingerprints_agree(fingerprints)
+    post_agree = fingerprints_agree(post_fingerprints)
+    report["results_agree"] = seed_agree and post_agree
+    if not seed_agree:
+        report["fingerprint_diff"] = fingerprints
+    if not post_agree:
+        report["post_fingerprint_diff"] = post_fingerprints
 
     if args.otlp_endpoint:
         export_otlp(args.otlp_endpoint, report)

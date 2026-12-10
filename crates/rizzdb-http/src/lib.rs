@@ -287,8 +287,8 @@ enum LineError {
 
 /// Reads a single LF-terminated line up to `max_bytes` using buffered slices — never allocates
 /// unbounded memory even if a peer sends megabytes without a newline.
-fn read_bounded_line(
-    reader: &mut BufReader<TcpStream>,
+fn read_bounded_line<R: Read>(
+    reader: &mut BufReader<R>,
     out: &mut Vec<u8>,
     max_bytes: usize,
     deadline: Instant,
@@ -332,8 +332,8 @@ fn read_bounded_line(
     }
 }
 
-fn read_exact_with_deadline(
-    reader: &mut BufReader<TcpStream>,
+fn read_exact_with_deadline<R: Read>(
+    reader: &mut BufReader<R>,
     buf: &mut [u8],
     deadline: Instant,
     stop: &AtomicBool,
@@ -359,7 +359,7 @@ fn read_exact_with_deadline(
     Ok(())
 }
 
-fn send_error_and_close(writer: &mut TcpStream, status: u16, reason: &'static str, msg: &str) {
+fn send_error_and_close<W: Write>(writer: &mut W, status: u16, reason: &'static str, msg: &str) {
     let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"");
     let resp = HttpResponse::json(status, reason, format!(r#"{{"error":"{escaped}"}}"#));
     let _ = write_response(writer, &resp, true);
@@ -383,7 +383,20 @@ fn handle_connection<F>(
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::with_capacity(16 * 1024, stream);
+    let reader = BufReader::with_capacity(16 * 1024, stream);
+    serve_stream(reader, &mut writer, config, handler, stop);
+}
+
+#[allow(clippy::disallowed_methods)]
+fn serve_stream<R: Read, W: Write, F>(
+    mut reader: BufReader<R>,
+    writer: &mut W,
+    config: &HttpServerConfig,
+    handler: &F,
+    stop: &AtomicBool,
+) where
+    F: Fn(&HttpRequest) -> HttpResponse,
+{
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
 
     while !stop.load(Ordering::Acquire) {
@@ -397,14 +410,14 @@ fn handle_connection<F>(
         ) {
             Ok(()) => {}
             Err(LineError::TooLong) => {
-                send_error_and_close(&mut writer, 414, "URI Too Long", "request line exceeds cap");
+                send_error_and_close(writer, 414, "URI Too Long", "request line exceeds cap");
                 break;
             }
             Err(LineError::Eof | LineError::TimedOut | LineError::Io) => break,
         }
 
         let Ok(req_line_str) = std::str::from_utf8(&line_buf) else {
-            send_error_and_close(&mut writer, 400, "Bad Request", "non-UTF-8 request line");
+            send_error_and_close(writer, 400, "Bad Request", "non-UTF-8 request line");
             break;
         };
         let req_line = req_line_str.trim_end_matches(['\r', '\n']);
@@ -413,7 +426,7 @@ fn handle_connection<F>(
         }
         let mut parts = req_line.split_whitespace();
         let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-            send_error_and_close(&mut writer, 400, "Bad Request", "malformed request line");
+            send_error_and_close(writer, 400, "Bad Request", "malformed request line");
             break;
         };
         let version = parts.next().unwrap_or("HTTP/1.1");
@@ -421,7 +434,7 @@ fn handle_connection<F>(
             || !(version.eq_ignore_ascii_case("HTTP/1.1")
                 || version.eq_ignore_ascii_case("HTTP/1.0"))
         {
-            send_error_and_close(&mut writer, 400, "Bad Request", "unsupported HTTP version");
+            send_error_and_close(writer, 400, "Bad Request", "unsupported HTTP version");
             break;
         }
         let method = method.to_owned();
@@ -536,7 +549,7 @@ fn handle_connection<F>(
         }
 
         if let Some((status, reason, msg)) = proto_error {
-            send_error_and_close(&mut writer, status, reason, msg);
+            send_error_and_close(writer, status, reason, msg);
             break;
         }
 
@@ -547,7 +560,7 @@ fn handle_connection<F>(
                 Ok(()) => {}
                 Err(LineError::TimedOut) => {
                     send_error_and_close(
-                        &mut writer,
+                        writer,
                         408,
                         "Request Timeout",
                         "timed out reading request body",
@@ -571,7 +584,7 @@ fn handle_connection<F>(
             body,
         };
         let resp = handler(&req);
-        if write_response(&mut writer, &resp, close_conn).is_err() {
+        if write_response(writer, &resp, close_conn).is_err() {
             break;
         }
         if close_conn {
@@ -580,7 +593,74 @@ fn handle_connection<F>(
     }
 }
 
-fn write_response(w: &mut TcpStream, resp: &HttpResponse, close: bool) -> io::Result<()> {
+/// Baseline HTTP/1.1 & HTTP/1.0 request seeds covering pipelined keep-alive requests, percent-encoded
+/// query strings, JSON bodies, chunked `Transfer-Encoding` rejection (`501`), and conflicting
+/// duplicate `Content-Length` rejection (`400`).
+#[doc(hidden)]
+pub fn seed_corpus_http() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "keepalive_pipeline",
+            b"GET /api/items?cat=books+ai&tag=%2Fusb%2Dc HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nPOST /api/orders?dry=1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"qty\":3,\"ok\":1}".to_vec(),
+        ),
+        (
+            "http10_get",
+            b"GET /healthz?probe=true&empty HTTP/1.0\r\nUser-Agent: rizz-fuzz\r\n\r\n".to_vec(),
+        ),
+        (
+            "smuggling_chunked_501",
+            b"POST /ingest HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n".to_vec(),
+        ),
+        (
+            "duplicate_cl_400",
+            b"POST /ingest HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\ntest".to_vec(),
+        ),
+    ]
+}
+
+/// Deterministic in-memory fuzz harness exercising keep-alive HTTP/1.1 & HTTP/1.0 request framing,
+/// header/body caps, smuggling guards, query percent-decoding, and response serialization.
+#[doc(hidden)]
+pub fn fuzz_http_bytes(data: &[u8]) -> Vec<u8> {
+    let config = HttpServerConfig {
+        max_body_bytes: 4096,
+        max_request_line_bytes: 512,
+        max_header_line_bytes: 512,
+        max_header_count: 16,
+        max_header_bytes: 4096,
+        max_connections: 4,
+        keep_alive_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(1),
+    };
+    let stop = AtomicBool::new(false);
+    let reader = BufReader::with_capacity(256, io::Cursor::new(data));
+    let mut out = Vec::new();
+    serve_stream(
+        reader,
+        &mut out,
+        &config,
+        &|req| {
+            let host = req.header("host").unwrap_or("");
+            HttpResponse::json(
+                200,
+                "OK",
+                format!(
+                    r#"{{"m":"{}","n":{},"q":{},"h":{}}}"#,
+                    req.method,
+                    req.body.len(),
+                    req.query.len(),
+                    host.len()
+                ),
+            )
+            .with_header("X-Fuzz", "1")
+        },
+        &stop,
+    );
+    out
+}
+
+fn write_response<W: Write>(w: &mut W, resp: &HttpResponse, close: bool) -> io::Result<()> {
     let conn = if close { "close" } else { "keep-alive" };
     let mut header = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",

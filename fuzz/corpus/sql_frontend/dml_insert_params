@@ -1,0 +1,1 @@
+INSERT INTO items (id, cat, qty, price, active, bonus, payload) VALUES ($1, 'books', 4, 19.95, TRUE, 1, '{"k":1}'), (2, NULL, 0, NULL, FALSE, 0, NULL)

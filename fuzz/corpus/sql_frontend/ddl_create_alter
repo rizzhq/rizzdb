@@ -1,0 +1,1 @@
+CREATE TABLE metrics (ts TIMESTAMP NOT NULL, host TEXT NOT NULL, val FLOAT64, doc JSON, raw BYTES, d DATE, PRIMARY KEY (host, ts))

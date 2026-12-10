@@ -4,7 +4,7 @@
 //! ```text
 //! rizzdb-sqlbench load --dir DIR --storage row|column --schema FILE [--after FILE]
 //!                      [--table NAME:TYPES:FILE]...
-//! rizzdb-sqlbench run --dir DIR --storage row|column --plan FILE
+//! rizzdb-sqlbench run --dir DIR --storage row|column --plan FILE [--memory-mb MB]
 //! ```
 //!
 //! `load` creates the database, runs the statements of `--schema` (separated by `;`), inserts
@@ -45,6 +45,16 @@ fn main() {
     }
 }
 
+fn parse_query_memory_limit(opts: &BTreeMap<String, Vec<String>>) -> Res<Option<usize>> {
+    match opts.get("memory-mb").and_then(|v| v.first()) {
+        Some(raw) => {
+            let mb: usize = raw.parse().map_err(|e| format!("--memory-mb {raw}: {e}"))?;
+            Ok((mb > 0).then(|| mb.saturating_mul(1024 * 1024)))
+        }
+        None => Ok(None),
+    }
+}
+
 fn real_main(args: &[String]) -> Res<()> {
     let (cmd, rest) = args
         .split_first()
@@ -61,8 +71,10 @@ fn real_main(args: &[String]) -> Res<()> {
         "column" => StorageKind::Column,
         other => return Err(format!("--storage {other}: row or column")),
     };
+    let query_memory_limit = parse_query_memory_limit(&opts)?;
     let config = DatabaseConfig {
         storage,
+        query_memory_limit,
         ..DatabaseConfig::embedded()
     };
     match cmd.as_str() {
@@ -599,5 +611,44 @@ mod tests {
         let o = options(&["--a".into(), "1".into(), "--a".into(), "2".into()]).unwrap();
         assert_eq!(o["a"], vec!["1".to_owned(), "2".to_owned()]);
         assert!(options(&["a".into()]).is_err());
+        assert_eq!(parse_query_memory_limit(&o).unwrap(), None);
+
+        let zero = options(&["--memory-mb".into(), "0".into()]).unwrap();
+        assert_eq!(parse_query_memory_limit(&zero).unwrap(), None);
+
+        let cap = options(&["--memory-mb".into(), "300".into()]).unwrap();
+        assert_eq!(
+            parse_query_memory_limit(&cap).unwrap(),
+            Some(300 * 1024 * 1024)
+        );
+        let bad = options(&["--memory-mb".into(), "abc".into()]).unwrap();
+        assert!(parse_query_memory_limit(&bad).is_err());
+    }
+
+    #[test]
+    fn query_memory_limit_enforces_pool_cap_during_plan_execution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = DatabaseConfig {
+            query_memory_limit: Some(128 * 1024),
+            ..DatabaseConfig::embedded()
+        };
+        let db = Database::create_with(dir.path().join("db"), cfg).expect("create");
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, pad TEXT NOT NULL)")
+            .expect("table");
+        let big = "x".repeat(512);
+        let rows: Vec<String> = (1..=64).map(|i| format!("({i}, '{big}')")).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .expect("insert");
+        let plan = json!({"warmups": 0, "repeats": 1, "queries": [
+            {"name": "cross_explode", "sql": ["SELECT a.pad, b.pad FROM t a CROSS JOIN t b"]}
+        ]});
+        let lines = run(&db, &plan).expect("run");
+        assert!(
+            lines[0]["error"]
+                .as_str()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
+            "expected memory budget error, got: {}",
+            lines[0]
+        );
     }
 }
