@@ -1579,24 +1579,39 @@ mod slow {
             )
         };
         let (before, chunks_before) = scan(&db);
+        let compaction_bytes_before = db.metrics().engine.lsm.compaction_bytes;
         db.compact_table("t").unwrap();
+        let compaction_bytes_written = db
+            .metrics()
+            .engine
+            .lsm
+            .compaction_bytes
+            .saturating_sub(compaction_bytes_before);
         let (after, chunks_after) = scan(&db);
         assert_eq!(before, after, "{storage:?}");
         assert_eq!(after.1, Some(32_000), "{storage:?}");
-        if std::env::var("RIZZDB_LSM_TINY").is_ok_and(|v| v == "1") {
-            // Under tiny LSM settings (`group_entries: [16, 64]`, `run_target_bytes: 16 KiB`),
-            // 32 000 rows split across ~50 runs with trailing partial groups (~525 vs 2000 chunks).
-            assert!(
-                chunks_after > 0 && chunks_after * 3 <= chunks_before,
-                "{storage:?} (tiny): chunks read {chunks_before} before, {chunks_after} after"
-            );
-        } else {
-            assert!(
-                chunks_after > 0 && chunks_after * 4 <= chunks_before,
-                "{storage:?}: chunks read {chunks_before} before, {chunks_after} after"
-            );
-            // 32 000 rows of about 40 bytes are more than 512 KiB and less than the deep bound of
-            // 2 MiB (ADR-0034, amendment of 2026-12-05): one group, one chunk of `x`.
+
+        // Derive the post-compaction chunk bound directly from the active LSM configuration
+        // (`ADR-0034`): full deep groups compress shallow groups by at least `group_ratio`, and
+        // each output run closed at `run_target_bytes` (across up to `LEVELS - 1` deep levels)
+        // contributes at most one trailing partial row group.
+        let lsm = rizzdb_txn::LsmConfig::default();
+        let [shallow_entries, deep_entries] = lsm.group_entries;
+        let [shallow_bytes, deep_bytes] = lsm.group_bytes;
+        let group_ratio = (deep_entries / shallow_entries).min(deep_bytes / shallow_bytes) as u64;
+        let run_splits = compaction_bytes_written / lsm.run_target_bytes;
+        let deep_levels = 6u64; // L1..=L6 (ADR-0014)
+        let max_chunks_after = chunks_before.div_ceil(group_ratio) + run_splits + deep_levels;
+        assert!(
+            chunks_after > 0 && chunks_after < chunks_before && chunks_after <= max_chunks_after,
+            "{storage:?}: chunks read {chunks_before} before, {chunks_after} after \
+             (bound {max_chunks_after}, ratio {group_ratio}, run_splits {run_splits}, \
+             compaction_bytes_written {compaction_bytes_written})"
+        );
+        // When 32 000 rows (~40 B raw) fit inside a single deep group (`65 536` entries, `2 MiB`)
+        // and a single target run (`8 MiB`), compaction produces exactly one group and one chunk.
+        if 32_000 <= deep_entries && compaction_bytes_written < deep_bytes as u64 && run_splits == 0
+        {
             assert_eq!(chunks_after, 1, "{storage:?}");
         }
         assert!(db.compact_table("missing").is_err());
