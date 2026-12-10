@@ -84,6 +84,17 @@ fn infer_update_expr_params(
     }
 }
 
+fn fold_common_types(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<DataType> {
+    let mut acc: Option<DataType> = None;
+    for dt in iter.into_iter().flatten() {
+        acc = Some(match acc {
+            None => dt,
+            Some(prev) => prev.common_type(dt)?,
+        });
+    }
+    acc
+}
+
 fn infer_expr_type(
     expr: &SqlExpr,
     scope: &[ScopeCol],
@@ -111,21 +122,24 @@ fn infer_expr_type(
         | SqlExpr::InSet { .. }
         | SqlExpr::Exists { .. } => Some(DataType::Bool),
         SqlExpr::Neg(a) => infer_expr_type(a, scope, params),
-        SqlExpr::BinOp(_, a, b) => {
-            infer_expr_type(a, scope, params).or_else(|| infer_expr_type(b, scope, params))
-        }
+        SqlExpr::BinOp(_, a, b) => fold_common_types([
+            infer_expr_type(a, scope, params),
+            infer_expr_type(b, scope, params),
+        ]),
         SqlExpr::Case {
             branches,
             else_expr,
             ..
-        } => branches
-            .iter()
-            .find_map(|(_, t)| infer_expr_type(t, scope, params))
-            .or_else(|| {
-                else_expr
-                    .as_deref()
-                    .and_then(|e| infer_expr_type(e, scope, params))
-            }),
+        } => fold_common_types(
+            branches
+                .iter()
+                .map(|(_, t)| infer_expr_type(t, scope, params))
+                .chain(
+                    else_expr
+                        .as_deref()
+                        .map(|e| infer_expr_type(e, scope, params)),
+                ),
+        ),
         SqlExpr::Func { name, args } => match name.as_str() {
             "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
             "JSON_FLOAT" | "BM25" => Some(DataType::Float64),
@@ -134,9 +148,8 @@ fn infer_expr_type(
             "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" => {
                 Some(DataType::Text)
             }
-            "ABS" | "COALESCE" | "NULLIF" => {
-                args.iter().find_map(|a| infer_expr_type(a, scope, params))
-            }
+            "COALESCE" => fold_common_types(args.iter().map(|a| infer_expr_type(a, scope, params))),
+            "ABS" | "NULLIF" => args.first().and_then(|a| infer_expr_type(a, scope, params)),
             _ => None,
         },
         SqlExpr::Cast { data_type, .. } => Some(*data_type),

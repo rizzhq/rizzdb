@@ -278,21 +278,34 @@ impl Decimal {
         Decimal::new(self.units.checked_add(o.units)?, self.scale).ok()
     }
 
-    /// Widens this decimal to `target_scale` without loss of precision.
+    /// Rescales this decimal to `target_scale` without loss of precision (widening with trailing
+    /// zeros when `target_scale > self.scale`, or trimming exact trailing zeros when
+    /// `target_scale < self.scale`; ADR-0026).
     ///
     /// # Errors
     ///
-    /// Returns `InvalidValue` if `target_scale < self.scale`, `target_scale > 18`, or scaling
-    /// overflows 18 decimal digits.
+    /// Returns `InvalidValue` if `target_scale > 18`, if narrowing would discard non-zero
+    /// fractional digits, or if widening overflows 18 decimal digits.
     pub fn rescale(self, target_scale: u8) -> Result<Decimal> {
         if target_scale == self.scale {
             return Ok(self);
         }
-        if target_scale < self.scale || target_scale > MAX_DECIMAL_PRECISION {
+        if target_scale > MAX_DECIMAL_PRECISION {
             return Err(invalid_value(format!(
                 "cannot rescale decimal {self} from scale {} to scale {target_scale}",
                 self.scale
             )));
+        }
+        if target_scale < self.scale {
+            let delta = usize::from(self.scale - target_scale);
+            let factor = POW10[delta];
+            if self.units % factor != 0 {
+                return Err(invalid_value(format!(
+                    "cannot rescale decimal {self} from scale {} to scale {target_scale} without loss",
+                    self.scale
+                )));
+            }
+            return Decimal::new(self.units / factor, target_scale);
         }
         let delta = usize::from(target_scale - self.scale);
         let factor = POW10[delta];
@@ -302,6 +315,19 @@ impl Decimal {
             ))
         })?;
         Decimal::new(units, target_scale)
+    }
+
+    /// Exact numerical comparison of two [`Decimal`] values of arbitrary scales (`0..=18`) via
+    /// 128-bit rescaling (`|units| * 10^18 < 10^36 < i128::MAX`, so rescaling never overflows;
+    /// ADR-0026).
+    pub fn cmp_mixed(self, other: Decimal) -> std::cmp::Ordering {
+        if self.scale == other.scale {
+            return self.units.cmp(&other.units);
+        }
+        let max_s = self.scale.max(other.scale);
+        let lhs = i128::from(self.units) * i128::from(POW10[usize::from(max_s - self.scale)]);
+        let rhs = i128::from(other.units) * i128::from(POW10[usize::from(max_s - other.scale)]);
+        lhs.cmp(&rhs)
     }
 }
 
@@ -1228,6 +1254,29 @@ impl Value {
     /// `InvalidValue` above 18 digits or for a scale above 18.
     pub fn decimal(units: i64, scale: u8) -> Result<Value> {
         Decimal::new(units, scale).map(Value::Decimal)
+    }
+
+    /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed-scale [`Decimal`]s
+    /// compare exactly via [`Decimal::cmp_mixed`], and incompatible types return
+    /// [`Error::InvalidQuery`]; ADR-0026).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidQuery` when `self` and `other` are non-NULL values of different
+    /// [`TypeKind`]s.
+    pub fn sql_cmp_mixed(&self, other: &Self) -> Result<Option<std::cmp::Ordering>> {
+        if *self == Value::Null || *other == Value::Null {
+            return Ok(None);
+        }
+        let (Some(at), Some(bt)) = (DataType::of_literal(self), DataType::of_literal(other)) else {
+            return Ok(None);
+        };
+        if at.kind() != bt.kind() {
+            return Err(Error::InvalidQuery {
+                message: format!("comparison of {at:?} with {bt:?}"),
+            });
+        }
+        Ok(self.sql_cmp(other))
     }
 
     /// Coerces `self` losslessly to `target` (ADR-0026): `Value::Null` and already-admitted

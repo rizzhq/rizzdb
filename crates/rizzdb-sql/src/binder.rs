@@ -178,10 +178,33 @@ where
             });
         }
         SqlExpr::Cmp(op, a, b) => {
-            let a = bind_expr_with(a, resolve_leaf)?;
-            let b = bind_expr_with(b, resolve_leaf)?;
+            let mut a = bind_expr_with(a, resolve_leaf)?;
+            let mut b = bind_expr_with(b, resolve_leaf)?;
+            // Coerce lossless same-kind literals (ADR-0026 mixed-scale Decimals) to the column's
+            // exact type so index and zone-map pushdowns apply directly.
+            match (&a, &b) {
+                (BoundExpr::Column(_, col_dt), BoundExpr::Literal(v))
+                    if *v != Value::Null
+                        && !col_dt.admits(v)
+                        && DataType::of_literal(v).is_some_and(|dt| dt.kind() == col_dt.kind()) =>
+                {
+                    if let Ok(coerced) = v.clone().coerce_to_type(*col_dt) {
+                        b = BoundExpr::Literal(coerced);
+                    }
+                }
+                (BoundExpr::Literal(v), BoundExpr::Column(_, col_dt))
+                    if *v != Value::Null
+                        && !col_dt.admits(v)
+                        && DataType::of_literal(v).is_some_and(|dt| dt.kind() == col_dt.kind()) =>
+                {
+                    if let Ok(coerced) = v.clone().coerce_to_type(*col_dt) {
+                        a = BoundExpr::Literal(coerced);
+                    }
+                }
+                _ => {}
+            }
             match (a.data_type(), b.data_type()) {
-                (Some(x), Some(y)) if !DataType::comparable(x, y) => {
+                (Some(x), Some(y)) if x.kind() != y.kind() => {
                     return Err(invalid(format!("comparison of {x:?} with {y:?}")));
                 }
                 (Some(DataType::Json), _) | (_, Some(DataType::Json))
@@ -244,7 +267,7 @@ where
                 return Ok(BoundExpr::Literal(Value::Bool(*negated)));
             }
             if let Some(set_dt) = values.data_type()
-                && !DataType::comparable(col_dt, set_dt)
+                && col_dt.kind() != set_dt.kind()
             {
                 return Err(invalid(format!("comparison of {col_dt:?} with {set_dt:?}")));
             }
@@ -368,8 +391,9 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
             bound_on.push_conjuncts(&mut conjuncts);
             for c in conjuncts {
                 if let BoundExpr::Cmp(CmpOp::Eq, a, b) = c
-                    && let (BoundExpr::Column(ca, _), BoundExpr::Column(cb, _)) =
+                    && let (BoundExpr::Column(ca, ta), BoundExpr::Column(cb, tb)) =
                         (a.as_ref(), b.as_ref())
+                    && DataType::comparable(*ta, *tb)
                 {
                     let ia = ca.index();
                     let ib = cb.index();

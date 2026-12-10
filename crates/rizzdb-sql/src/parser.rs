@@ -527,7 +527,7 @@ impl InValueSet {
             return Ok(Value::Null);
         };
         let found = if let Some(set_dt) = self.data_type {
-            if !DataType::comparable(lv_dt, set_dt) {
+            if lv_dt.kind() != set_dt.kind() {
                 return Err(Error::InvalidQuery {
                     message: format!("comparison of {lv_dt:?} with {set_dt:?}"),
                 });

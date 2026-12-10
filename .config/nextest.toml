@@ -63,7 +63,7 @@ default-filter = """
       | test(=schema_evolution::lsm_and_column_tables_evolve_like_the_reference)
     ))
   | (binary_id(rizzdb-query::diff) & (
-        test(/^differential::/)
+        test(/^(differential|sql_oracle)::/)
       | test(=query::two_sided_ranges_match_the_model_on_every_path)
       | test(/^(facet_paths|facet_bands|bitmap_planner)::.*::column$/)
     ))
