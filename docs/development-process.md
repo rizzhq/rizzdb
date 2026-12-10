@@ -27,8 +27,9 @@ moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN
 closeout gate and measure exit criteria by its protocol, writes `## Outcome` and a brief
 `## Retrospective` in the milestone file (what worked, friction & lessons learned,
 DX/CI/monolith/ADR check, and recommendation: next feature milestone, 1–2 hygiene issues, or a
-short cooldown), and triages open suggestions. The user reviews, closes the milestone
-(`scripts/records.py milestone close MS-NNNN`), and activates the next one.
+short cooldown), and triages open suggestions. The user reviews and closes the milestone
+(`scripts/records.py milestone close MS-NNNN`). Each new milestone is activated and started in a
+fresh session so it begins with clean context.
 
 ## Documents
 

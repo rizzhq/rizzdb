@@ -981,7 +981,11 @@ def main(argv: list[str]) -> int:
                     f"closeout: suggestions box has {open_suggestions} open — triage at milestone close",
                     file=sys.stderr,
                 )
-            print("closeout: update docs/roadmap.md to move the milestone to Done", file=sys.stderr)
+            print(
+                "closeout: update docs/roadmap.md to move the milestone to Done; "
+                "start the next milestone in a fresh session",
+                file=sys.stderr,
+            )
         elif cmd == "amend" and kind is ADR:
             raw_issue = option(args, "--issue")
             if not raw_issue or len(args) != 1:

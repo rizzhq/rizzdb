@@ -43,4 +43,4 @@ scripts/records.py check                           # before every push (validate
 4. **Milestones:** At most one `active` or `in-review` milestone at a time. When all issues of an
    `active` milestone are `done`, run `milestone review MS-NNNN` to enter the closeout gate & user
    review phase (`issue next` stops pulling planned milestone work); closing (`milestone close
-   MS-NNNN`) and activating the next milestone waits for the user.
+   MS-NNNN`) waits for the user, and the next milestone starts in a fresh session.

@@ -60,8 +60,9 @@ Rules (`scripts/records.py check`):
 - **Review and closeout wait for the user**: once all milestone issues are `done`, the coordinator
   moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`), runs the
   closeout gate / measures exit criteria by the protocol, writes `## Outcome` and
-  `## Retrospective`, and triages open suggestions; the user signs off, closes it
-  (`scripts/records.py milestone close MS-NNNN`), and makes another one active.
+  `## Retrospective`, and triages open suggestions; the user signs off and closes it
+  (`scripts/records.py milestone close MS-NNNN`). The next milestone is activated and started in a
+  fresh session.
 
 MS-0001 to MS-0005 are the fixed milestone plans P0–P4 of before 2026-12-03; their plans and
 decision logs are in [archive/](../archive/). `milestone new` checks `origin/main` before
