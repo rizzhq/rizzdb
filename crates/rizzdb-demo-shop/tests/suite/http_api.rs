@@ -806,3 +806,69 @@ fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
     srv.shutdown();
     Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
+
+#[test]
+fn http_hardening_short_paths_retention_auth_and_otlp_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, events) = crate::open_in_memory();
+    ensure_schema(&db).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+    let srv =
+        DemoHttpServer::bind_with_assets("127.0.0.1:0", Arc::clone(&app), dir.path().to_path_buf())
+            .unwrap();
+
+    let stream = TcpStream::connect(srv.local_addr()).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    // Malformed short paths must never slice-panic.
+    for (method, path) in [
+        ("GET", "/api/products/reviews"),
+        ("POST", "/api/products/reviews"),
+        ("POST", "/api/orders/cancel"),
+        ("POST", "/api/orders/transition"),
+        ("POST", "/api/shipments/status"),
+        ("POST", "/api/reviews/moderate"),
+    ] {
+        let (st, _) = http_raw(&mut reader, &mut writer, method, path, None);
+        assert!(
+            st == 400 || st == 404,
+            "expected 400/404 for {method} {path}, got {st}"
+        );
+    }
+
+    // Public demo must reject unauthenticated retention purge.
+    let (st, _) = http_raw(
+        &mut reader,
+        &mut writer,
+        "POST",
+        "/api/otel/retention",
+        Some(&json!({"before_ns": 1})),
+    );
+    assert_eq!(st, 403);
+
+    // Oversized OTLP ingest (> 128 KiB) must be rejected with 413.
+    let big_payload = "x".repeat(130 * 1024);
+    let raw_req = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+        big_payload.len(),
+        big_payload
+    );
+    writer.write_all(raw_req.as_bytes()).unwrap();
+    writer.flush().unwrap();
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    let st: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(st, 413);
+
+    drop(reader);
+    drop(writer);
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
+}

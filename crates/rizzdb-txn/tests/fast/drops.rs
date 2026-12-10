@@ -318,3 +318,97 @@ fn delete_only_txn_into_concurrently_dropped_table_fails() {
         ));
     }
 }
+
+/// `drop_table` atomically drops live indexes and the table, keeps older snapshots readable
+/// until they finish, and reclaims the table authority and on-disk run files once the version
+/// horizon passes the drop commit.
+#[test]
+fn dropping_table_is_atomic_and_reclaims_memory_and_runs() {
+    for storage in STORAGES {
+        for checkpoint_after in [false, true] {
+            let vfs = SimVfs::new(77);
+            let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+            let (t, _) = e.create_table(table()).unwrap();
+            load(&e, t, 120);
+            let (ord, _) = e.create_ordered_index("t_ord", t, vec![A], false).unwrap();
+            e.wait_index_ready(ord, Duration::from_secs(30)).unwrap();
+            let (bmp, _) = e.create_index("t_bmp", t, B).unwrap();
+            let ts = e.visible_ts();
+            assert!(e.wait_for_index(bmp, ts, Duration::from_secs(30)));
+            e.checkpoint_flushing().unwrap();
+
+            let runs_before: Vec<_> = if storage.is_lsm() {
+                let ids = e.lsm_run_ids(t);
+                assert!(!ids.is_empty(), "expected flushed LSM runs for {storage:?}");
+                ids
+            } else {
+                Vec::new()
+            };
+
+            let old = e.begin_read_only();
+            e.drop_table(t).unwrap();
+
+            // Older snapshot still reads the dropped table even across a checkpoint, while its
+            // dropped indexes report NotCovered.
+            assert_eq!(old.scan(t).unwrap().len(), 120);
+            assert!(not_covered(old.index_entries(ord, &all(), None)));
+            assert!(not_covered(old.index_lookup(bmp, &Value::Int64(1))));
+            if checkpoint_after {
+                e.checkpoint_flushing().unwrap();
+                assert_eq!(old.scan(t).unwrap().len(), 120);
+            }
+
+            // Newer snapshot sees the table and all its indexes gone atomically.
+            let newer = e.begin_read_only();
+            assert!(matches!(newer.scan(t), Err(Error::UnknownTable { .. })));
+            assert!(not_covered(newer.index_entries(ord, &all(), None)));
+            assert!(matches!(
+                newer.index_lookup(bmp, &Value::Int64(1)),
+                Err(Error::UnknownTable { .. } | Error::NotCovered { .. })
+            ));
+            drop(newer);
+
+            // Once the older snapshot drops, GC/checkpoint reaps the table authority and
+            // deletes its retired run files from disk.
+            drop(old);
+            if checkpoint_after {
+                e.checkpoint_flushing().unwrap();
+                if storage.is_lsm() {
+                    assert!(
+                        e.lsm_status(t).is_none(),
+                        "reaped LSM table authority must be removed from catalog"
+                    );
+                    let files = vfs.list().unwrap();
+                    for id in &runs_before {
+                        let name =
+                            rizzdb_log::files::file_name(*id, rizzdb_log::files::FileKind::Run);
+                        assert!(
+                            !files.contains(&name),
+                            "dropped table run file {name} must be deleted after checkpoint"
+                        );
+                    }
+                }
+            } else {
+                e.gc();
+                if storage.is_lsm() {
+                    assert!(
+                        e.lsm_status(t).is_none(),
+                        "reaped LSM table authority must be removed from catalog after GC"
+                    );
+                }
+            }
+
+            // Reopen recovers cleanly without the dropped table and allows name reuse.
+            drop(e);
+            let reopened = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+            assert!(matches!(
+                reopened.begin_read_only().scan(t),
+                Err(Error::UnknownTable { .. })
+            ));
+            let (t2, _) = reopened.create_table(table()).unwrap();
+            assert_ne!(t2, t);
+            load(&reopened, t2, 5);
+            assert_eq!(reopened.begin_read_only().scan(t2).unwrap().len(), 5);
+        }
+    }
+}

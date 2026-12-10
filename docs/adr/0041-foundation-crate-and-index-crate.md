@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -230,3 +230,13 @@ Updated `WORKSPACE_DAG` and `std_locks` in `tools/xtask/src/lint.rs` and
 `tests/fixtures/deps/edges.txt` so `rizzdb-sql -> rizzdb-txn` and `rizzdb-sql -> rizzdb-index`
 are statically rejected, locking SQL parsing, binding, and logical lowering free of storage or
 sidecar-index coupling.
+
+### 2026-12-10, ISS-mgeg
+
+Extracted a shared zero-dependency bounded HTTP/1.1 transport crate (`crates/rizzdb-http`) with no
+workspace or external dependencies (`rizzdb-http -> {}`), consolidating the duplicated raw TCP
+request parsers and keep-alive loops previously copied across `rizzdb-events`, `rizzdb-otel`, and
+`rizzdb-demo-shop`. Updated `WORKSPACE_DAG` in `tools/xtask/src/lint.rs` (18 crates) and
+`tests/fixtures/deps/edges.txt` so only those three ecosystem crates depend on `rizzdb-http`, while
+`rizzdb-http -> rizzdb-core` and `rizzdb -> rizzdb-http` are statically rejected (keeping the
+embedded `rizzdb` facade free of HTTP transport code).

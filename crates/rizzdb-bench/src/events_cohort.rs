@@ -206,11 +206,12 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
     let e_xor = e_signup0.clone().xor(e_active1.clone());
     let e_andnot = e_signup0.clone().and_not(e_paid1);
 
-    let (count_p50_us, _, c0) = bench_op(opts.reps, || store.count(&e_signup0));
-    let (and_p50_us, _, c1) = bench_op(opts.reps, || store.count(&e_and));
-    let (or_p50_us, _, c2) = bench_op(opts.reps, || store.count(&e_or));
-    let (xor_p50_us, _, c3) = bench_op(opts.reps, || store.count(&e_xor));
-    let (andnot_p50_us, _, c4) = bench_op(opts.reps, || store.count(&e_andnot));
+    let (count_p50_us, _, c0) = bench_op(opts.reps, || store.count(&e_signup0).expect("count"));
+    let (and_p50_us, _, c1) = bench_op(opts.reps, || store.count(&e_and).expect("count and"));
+    let (or_p50_us, _, c2) = bench_op(opts.reps, || store.count(&e_or).expect("count or"));
+    let (xor_p50_us, _, c3) = bench_op(opts.reps, || store.count(&e_xor).expect("count xor"));
+    let (andnot_p50_us, _, c4) =
+        bench_op(opts.reps, || store.count(&e_andnot).expect("count andnot"));
 
     let cohort_q = CohortQuery {
         base_event: "signup".to_owned(),
@@ -220,7 +221,7 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
         window: opts.window,
     };
     let (cohort_p50_us, cohort_p99_us, c5) = bench_op(opts.reps, || {
-        let tbl = store.cohort(&cohort_q);
+        let tbl = store.cohort(&cohort_q).expect("cohort");
         tbl.rows
             .iter()
             .flat_map(|r| r.retained.iter().copied())
@@ -242,7 +243,7 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
         },
         other => panic!("expected Query, got {other:?}"),
     };
-    let expected_signup0 = store.count(&e_signup0);
+    let expected_signup0 = store.count(&e_signup0).expect("count signup0");
     assert_eq!(
         sql_cnt, expected_signup0,
         "EventStore count must match SQL SUM(card)"
@@ -260,7 +261,10 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
     let t_reopen = Instant::now();
     let reopened = EventStore::open(Arc::clone(&engine2), "events").expect("EventStore::open 2");
     let reopen_ms = t_reopen.elapsed().as_secs_f64() * 1_000.0;
-    assert_eq!(reopened.count(&e_signup0), expected_signup0);
+    assert_eq!(
+        reopened.count(&e_signup0).expect("reopened count"),
+        expected_signup0
+    );
     drop(reopened);
     Arc::try_unwrap(engine2)
         .expect("sole engine owner")

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 rizzdb-core.workspace = true
+rizzdb-http.workspace = true
 rizzdb-log.workspace = true
 rizzdb-txn.workspace = true
 roaring.workspace = true

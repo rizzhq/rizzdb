@@ -210,7 +210,9 @@ impl EngineInner {
             // attached since the manifest is written even without commits.
             if current.checkpoint_ts == capture.header.visible_ts
                 && current.system.file.is_some()
+                && current.tables.len() == capture.tables.len()
                 && capture.tables.iter().all(|t| !t.ticket.dirty)
+                && current.derived.len() == capture.reps.len()
                 && capture
                     .reps
                     .iter()
@@ -246,6 +248,7 @@ impl EngineInner {
     /// and last-mutation loads).
     fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
         let flushing = kind == CheckpointKind::Flushing;
+        self.reap_dropped_tables();
         #[cfg(feature = "testing")]
         let probe = self.hooks.capture_probe.get(); // its mutex is never taken under the section
         let Some(mut section) = self.commit_section() else {
@@ -281,15 +284,18 @@ impl EngineInner {
         );
         debug_assert_eq!(pin.ts(), header.visible_ts, "published under the section");
         let store = section.catalog.clone();
+        // Dropped tables that were reaped once the version horizon passed their drop commit
+        // are absent from `store.tables`; omitting them from the capture makes `install` emit
+        // `EditOp::RemoveTable` and retire their on-disk files.
         let tables = header
             .tables
             .iter()
-            .map(|(&id, meta)| {
-                let table = store.table(id).clone();
+            .filter_map(|(&id, meta)| {
+                let table = store.tables.get(&id)?.clone();
                 let ticket = table
                     .durable
                     .begin_checkpoint(header.visible_ts, meta.next_sequence);
-                CapturedTable { id, table, ticket }
+                Some(CapturedTable { id, table, ticket })
             })
             .collect::<Vec<_>>();
         // Representations only (bitmap indexes).

@@ -1087,59 +1087,87 @@ impl EventStore {
         Ok(true)
     }
 
-    fn ensure_expr_loaded(&self, expr: &EventExpr) {
-        if !read(&self.cache).may_have_cold {
-            return;
-        }
+    fn ensure_expr_loaded(&self, expr: &EventExpr) -> Result<()> {
         let mut keys = Vec::new();
-        collect_expr_keys(expr, &mut keys);
-        let _ = self.ensure_loaded(&keys);
+        collect_expr_keys(expr, &mut keys)?;
+        if !read(&self.cache).may_have_cold {
+            return Ok(());
+        }
+        self.ensure_loaded(&keys)
     }
 
     /// Evaluates the cardinality (`COUNT`) of `expr`, using zero-materialization popcounts for
     /// single-event and two-event binary set operations.
-    pub fn count(&self, expr: &EventExpr) -> u64 {
-        self.ensure_expr_loaded(expr);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] if `AnyBucket` spans exceed [`MAX_RANGE_BUCKETS`], or
+    /// propagates storage I/O / corruption errors when loading cold buckets.
+    pub fn count(&self, expr: &EventExpr) -> Result<u64> {
+        self.ensure_expr_loaded(expr)?;
         let guard = read(&self.cache);
-        eval_count(&guard, expr)
+        Ok(eval_count(&guard, expr))
     }
 
     /// Evaluates whether `user_id` satisfies `expr` in O(1) per leaf without materializing sets.
-    pub fn contains(&self, expr: &EventExpr, user_id: u64) -> bool {
-        self.ensure_expr_loaded(expr);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] if `AnyBucket` spans exceed [`MAX_RANGE_BUCKETS`], or
+    /// propagates storage I/O / corruption errors when loading cold buckets.
+    pub fn contains(&self, expr: &EventExpr, user_id: u64) -> Result<bool> {
+        self.ensure_expr_loaded(expr)?;
         let guard = read(&self.cache);
-        eval_contains(&guard, expr, user_id)
+        Ok(eval_contains(&guard, expr, user_id))
     }
 
     /// Materializes the roaring [`UserSet`] of all user IDs matching `expr`.
-    pub fn users(&self, expr: &EventExpr) -> UserSet {
-        self.ensure_expr_loaded(expr);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] if `AnyBucket` spans exceed [`MAX_RANGE_BUCKETS`], or
+    /// propagates storage I/O / corruption errors when loading cold buckets.
+    pub fn users(&self, expr: &EventExpr) -> Result<UserSet> {
+        self.ensure_expr_loaded(expr)?;
         let guard = read(&self.cache);
-        UserSet(eval_bitmap(&guard, expr))
+        Ok(UserSet(eval_bitmap(&guard, expr)))
     }
 
-    fn get_bitmap(&self, event: &str, bucket: i64) -> ChunkBitmap {
+    fn get_bitmap(&self, event: &str, bucket: i64) -> Result<ChunkBitmap> {
         let key = (event.to_owned(), bucket);
-        let _ = self.ensure_loaded(std::slice::from_ref(&key));
-        read(&self.cache).get(&key).cloned().unwrap_or_default()
+        self.ensure_loaded(std::slice::from_ref(&key))?;
+        Ok(read(&self.cache).get(&key).cloned().unwrap_or_default())
     }
 
     /// Computes a full retention [`CohortTable`] using direct roaring `and_len` intersections
     /// (zero bitmap materialization).
-    pub fn cohort(&self, query: &CohortQuery) -> CohortTable {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] if `num_cohorts * window` exceeds [`MAX_RANGE_BUCKETS`],
+    /// or propagates storage I/O / corruption errors when loading cold buckets.
+    pub fn cohort(&self, query: &CohortQuery) -> Result<CohortTable> {
+        if query.num_cohorts.saturating_mul(query.window.max(1)) > MAX_RANGE_BUCKETS {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "cohort grid ({}x{}) exceeds MAX_RANGE_BUCKETS ({MAX_RANGE_BUCKETS})",
+                    query.num_cohorts, query.window
+                ),
+            });
+        }
         if read(&self.cache).may_have_cold {
             let mut rows = Vec::with_capacity(query.num_cohorts);
             for c in 0..query.num_cohorts {
-                let bucket = query.start_bucket + c as i64;
-                let base_bm = self.get_bitmap(&query.base_event, bucket);
+                let bucket = query.start_bucket.saturating_add(c as i64);
+                let base_bm = self.get_bitmap(&query.base_event, bucket)?;
                 let base_count = base_bm.len();
                 let mut retained = Vec::with_capacity(query.window);
                 for offset in 0..query.window {
-                    let target_bucket = bucket + offset as i64;
+                    let target_bucket = bucket.saturating_add(offset as i64);
                     let cnt = if base_count == 0 {
                         0
                     } else {
-                        let target_bm = self.get_bitmap(&query.target_event, target_bucket);
+                        let target_bm = self.get_bitmap(&query.target_event, target_bucket)?;
                         base_bm.and_len(&target_bm)
                     };
                     retained.push(cnt);
@@ -1150,22 +1178,22 @@ impl EventStore {
                     retained,
                 });
             }
-            return CohortTable {
+            return Ok(CohortTable {
                 base_event: query.base_event.clone(),
                 target_event: query.target_event.clone(),
                 rows,
-            };
+            });
         }
 
         let guard = read(&self.cache);
         let mut rows = Vec::with_capacity(query.num_cohorts);
         for c in 0..query.num_cohorts {
-            let bucket = query.start_bucket + c as i64;
+            let bucket = query.start_bucket.saturating_add(c as i64);
             let base_bm = guard.get(&(query.base_event.clone(), bucket));
             let base_count = base_bm.map_or(0, ChunkBitmap::len);
             let mut retained = Vec::with_capacity(query.window);
             for offset in 0..query.window {
-                let target_bucket = bucket + offset as i64;
+                let target_bucket = bucket.saturating_add(offset as i64);
                 let cnt = match (
                     base_bm,
                     guard.get(&(query.target_event.clone(), target_bucket)),
@@ -1181,13 +1209,17 @@ impl EventStore {
                 retained,
             });
         }
-        CohortTable {
+        Ok(CohortTable {
             base_event: query.base_event.clone(),
             target_event: query.target_event.clone(),
             rows,
-        }
+        })
     }
 }
+
+/// Maximum number of `(event, bucket)` cells an [`EventExpr`] (`AnyBucket`) or [`CohortQuery`]
+/// may expand to in a single call, bounding memory and CPU on untrusted range inputs.
+pub const MAX_RANGE_BUCKETS: usize = 100_000;
 
 fn validate_chunk_schema(def: &TableDef, table_name: &str) -> Result<()> {
     let ok = def.columns.len() >= 5
@@ -1206,26 +1238,48 @@ fn validate_chunk_schema(def: &TableDef, table_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn collect_expr_keys(expr: &EventExpr, out: &mut Vec<(String, i64)>) {
+fn collect_expr_keys(expr: &EventExpr, out: &mut Vec<(String, i64)>) -> Result<()> {
     match expr {
-        EventExpr::Event { event, bucket } => out.push((event.clone(), *bucket)),
+        EventExpr::Event { event, bucket } => {
+            if out.len() >= MAX_RANGE_BUCKETS {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "event expression exceeds MAX_RANGE_BUCKETS ({MAX_RANGE_BUCKETS})"
+                    ),
+                });
+            }
+            out.push((event.clone(), *bucket));
+        }
         EventExpr::AnyBucket {
             event,
             start_bucket,
             end_bucket_exclusive,
         } => {
-            for b in *start_bucket..*end_bucket_exclusive {
-                out.push((event.clone(), b));
+            if *end_bucket_exclusive > *start_bucket {
+                let span = i128::from(*end_bucket_exclusive) - i128::from(*start_bucket);
+                if span > MAX_RANGE_BUCKETS as i128
+                    || out.len().saturating_add(span as usize) > MAX_RANGE_BUCKETS
+                {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "AnyBucket range [{start_bucket}, {end_bucket_exclusive}) exceeds MAX_RANGE_BUCKETS ({MAX_RANGE_BUCKETS})"
+                        ),
+                    });
+                }
+                for b in *start_bucket..*end_bucket_exclusive {
+                    out.push((event.clone(), b));
+                }
             }
         }
         EventExpr::And(a, b)
         | EventExpr::Or(a, b)
         | EventExpr::Xor(a, b)
         | EventExpr::AndNot(a, b) => {
-            collect_expr_keys(a, out);
-            collect_expr_keys(b, out);
+            collect_expr_keys(a, out)?;
+            collect_expr_keys(b, out)?;
         }
     }
+    Ok(())
 }
 
 fn eval_count(cache: &BucketCache, expr: &EventExpr) -> u64 {

@@ -853,3 +853,88 @@ fn otlp_ingest_supports_both_sync_and_async_durability() {
         assert_eq!(ov["routes"][0]["route"], "GET /health");
     }
 }
+
+#[test]
+fn query_logs_pushes_service_severity_and_fts_into_sql_without_truncation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = now_unix_ns();
+    let db = Arc::new(
+        Database::open_or_create(dir.path(), DatabaseConfig::embedded()).expect("open db"),
+    );
+    // Deliberately tiny max_scan_rows (50) — old implementation truncated at max_scan_rows before
+    // filtering service/severity/query in Rust.
+    let store = OtelStore::new(
+        Arc::clone(&db),
+        OtelConfig {
+            retention_secs: 0,
+            max_scan_rows: 50,
+            ..OtelConfig::default()
+        },
+    )
+    .expect("init OtelStore");
+
+    // 1. Insert 1 older ERROR log in service "payments" with unique token "needle_timeout".
+    store
+        .ingest_logs_json(&json!({
+            "resourceLogs": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "payments"}}]},
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "timeUnixNano": (now - 10_000_000_000i64).to_string(),
+                        "severityNumber": 17,
+                        "severityText": "ERROR",
+                        "body": {"stringValue": "gateway needle_timeout during capture"}
+                    }]
+                }]
+            }]
+        }))
+        .expect("ingest old error");
+
+    // 2. Bury it under 600 newer INFO logs (> 10x max_scan_rows and > default 500 floor).
+    let info_records: Vec<serde_json::Value> = (0..600i64)
+        .map(|i| {
+            json!({
+                "timeUnixNano": (now - 5_000_000_000i64 + i * 1_000_000).to_string(),
+                "severityNumber": 9,
+                "severityText": "INFO",
+                "body": {"stringValue": format!("heartbeat ok #{i}")}
+            })
+        })
+        .collect();
+    store
+        .ingest_logs_json(&json!({
+            "resourceLogs": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "frontend"}}]},
+                "scopeLogs": [{"logRecords": info_records}]
+            }]
+        }))
+        .expect("ingest newer info logs");
+
+    // 3. Filtering by service + severity MUST find the buried ERROR log via SQL/bitmap pushdown.
+    let by_svc_sev = store
+        .query_logs(&rizzdb_otel::LogFilter {
+            service: Some("payments".to_owned()),
+            severity: Some("ERROR".to_owned()),
+            window_secs: 3600,
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("query_logs by svc+sev");
+    let logs = by_svc_sev["logs"].as_array().expect("logs array");
+    assert_eq!(logs.len(), 1, "buried ERROR log must not be truncated");
+    assert_eq!(logs[0]["service"], "payments");
+    assert_eq!(logs[0]["severity"], "ERROR");
+
+    // 4. Filtering by FTS query MUST find the buried log via idx_otel_logs_fts pushdown.
+    let by_fts = store
+        .query_logs(&rizzdb_otel::LogFilter {
+            query: Some("needle_timeout".to_owned()),
+            window_secs: 3600,
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("query_logs by fts");
+    let fts_logs = by_fts["logs"].as_array().expect("fts logs array");
+    assert_eq!(fts_logs.len(), 1, "buried FTS log must not be truncated");
+    assert_eq!(fts_logs[0]["body"], "gateway needle_timeout during capture");
+}

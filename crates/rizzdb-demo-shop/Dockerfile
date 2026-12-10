@@ -32,20 +32,22 @@ RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked \
 # No extra packages: the only outbound TLS (OTLP export, `otel.rs`) is rustls with root
 # certificates compiled in (webpki-roots), so neither `ca-certificates` nor `curl` is needed.
 FROM debian:bookworm-slim AS runtime
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin rizzdb
 COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
 # The embedded database driven by SQL from files, for the measurement jobs that build on this
 # image (scripts/bench/compare); the service does not run it.
 COPY --from=builder /app/target/release/rizzdb-sqlbench /usr/local/bin/rizzdb-sqlbench
-COPY --from=builder /data /data
+COPY --from=builder --chown=rizzdb:rizzdb /data /data
 COPY --from=web-builder /web/dist /usr/share/rizzdb/assets
 ENV PORT=8080
 ENV RIZZDB_DEMO_DIR=/data
 ENV RIZZDB_ASSETS_DIR=/usr/share/rizzdb/assets
-# glibc malloc tuned for a small heap (Phase 64, measured on 1M products): two arenas instead of
+# glibc malloc tuned for a small heap (measured on 1M products): two arenas instead of
 # eight per core, and buffers above 128 KiB (column vectors) in their own mappings, returned to
 # the OS when freed (the dynamic mmap threshold otherwise grows and puts them in the heap). With
 # the defaults the heap kept 560 MiB more after four bursts of concurrent heavy queries (818 vs
 # 389 MiB RSS); with these it stays under 512 MiB.
 ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=1048576
 EXPOSE 8080
+USER rizzdb
 ENTRYPOINT ["/usr/local/bin/rizzdb-demo-shop", "--dir", "/data"]

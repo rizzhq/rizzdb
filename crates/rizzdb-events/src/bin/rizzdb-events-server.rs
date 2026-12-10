@@ -54,13 +54,16 @@ fn main() {
     let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(StdVfs::new(&dir).expect("StdVfs::new"));
     let mut cfg = EngineConfig {
         row_storage: RowStorage::Lsm,
-        maintenance: Maintenance::Manual,
+        maintenance: Maintenance::Background { workers: 2 },
         ..EngineConfig::default()
     };
     cfg.durable.segment_size = 4 * 1024 * 1024;
     let engine = match Engine::open(Arc::clone(&vfs), cfg.clone()) {
         Ok(e) => Arc::new(e),
-        Err(_) => Arc::new(Engine::create(vfs, cfg).expect("Engine::create")),
+        Err(rizzdb_core::Error::NotADatabase) => {
+            Arc::new(Engine::create(vfs, cfg).expect("Engine::create"))
+        }
+        Err(e) => panic!("failed to open event database at {}: {e}", dir.display()),
     };
 
     let store = match max_cached {

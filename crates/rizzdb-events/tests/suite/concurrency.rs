@@ -94,8 +94,8 @@ fn concurrent_mark_and_unmark_same_bucket_preserve_every_mark_across_reopen() {
             barrier.wait();
             let expr = EventExpr::event("purchase", 7);
             for _ in 0..80 {
-                let c = store.count(&expr);
-                let u = store.users(&expr);
+                let c = store.count(&expr).unwrap();
+                let u = store.users(&expr).unwrap();
                 assert!(c <= u.len() + (WRITERS * (MARKS_PER_WRITER + UNMARKS_PER_WRITER)) as u64);
             }
         }));
@@ -118,12 +118,14 @@ fn concurrent_mark_and_unmark_same_bucket_preserve_every_mark_across_reopen() {
 
     let live_purchase: BTreeSet<u64> = store
         .users(&EventExpr::event("purchase", 7))
+        .unwrap()
         .iter()
         .collect();
     assert_eq!(live_purchase, expected_purchase);
     assert_eq!(
         store
             .users(&EventExpr::event("view", 8))
+            .unwrap()
             .iter()
             .collect::<BTreeSet<_>>(),
         expected_aux
@@ -131,6 +133,7 @@ fn concurrent_mark_and_unmark_same_bucket_preserve_every_mark_across_reopen() {
     assert_eq!(
         store
             .users(&EventExpr::event("cart", 9))
+            .unwrap()
             .iter()
             .collect::<BTreeSet<_>>(),
         expected_aux
@@ -145,12 +148,14 @@ fn concurrent_mark_and_unmark_same_bucket_preserve_every_mark_across_reopen() {
     let reopened = EventStore::open(Arc::clone(&engine2), "events").unwrap();
     let reopened_purchase: BTreeSet<u64> = reopened
         .users(&EventExpr::event("purchase", 7))
+        .unwrap()
         .iter()
         .collect();
     assert_eq!(reopened_purchase, expected_purchase);
     assert_eq!(
         reopened
             .users(&EventExpr::event("view", 8))
+            .unwrap()
             .iter()
             .collect::<BTreeSet<_>>(),
         expected_aux
@@ -158,6 +163,7 @@ fn concurrent_mark_and_unmark_same_bucket_preserve_every_mark_across_reopen() {
     assert_eq!(
         reopened
             .users(&EventExpr::event("cart", 9))
+            .unwrap()
             .iter()
             .collect::<BTreeSet<_>>(),
         expected_aux
@@ -272,6 +278,7 @@ fn concurrent_lazy_cache_writes_and_reads_preserve_marks_across_eviction_and_reo
     for (b, exp) in expected.iter().enumerate() {
         let actual: BTreeSet<u64> = lazy
             .users(&EventExpr::event("active", b as i64))
+            .unwrap()
             .iter()
             .collect();
         assert_eq!(&actual, exp, "live lazy bucket {b} mismatch");
@@ -287,6 +294,7 @@ fn concurrent_lazy_cache_writes_and_reads_preserve_marks_across_eviction_and_reo
     for (b, exp) in expected.iter().enumerate() {
         let actual: BTreeSet<u64> = reopened
             .users(&EventExpr::event("active", b as i64))
+            .unwrap()
             .iter()
             .collect();
         assert_eq!(&actual, exp, "reopened bucket {b} mismatch");
@@ -333,10 +341,27 @@ fn concurrent_sync_durability_marks_on_same_and_disjoint_buckets() {
         h.join().unwrap();
     }
 
-    assert_eq!(store.count(&EventExpr::event("purchase", 42)), 32);
+    assert_eq!(store.count(&EventExpr::event("purchase", 42)).unwrap(), 32);
     for t in 0..4i64 {
-        assert_eq!(store.count(&EventExpr::event("view", 100 + t)), 8);
+        assert_eq!(store.count(&EventExpr::event("view", 100 + t)).unwrap(), 8);
     }
+
+    // AnyBucket ranges exceeding MAX_RANGE_BUCKETS return InvalidQuery without OOM.
+    let huge = EventExpr::any_bucket("purchase", 0..i64::MAX);
+    assert!(matches!(
+        store.count(&huge),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+    assert!(matches!(
+        store.cohort(&CohortQuery {
+            base_event: "purchase".to_owned(),
+            target_event: "view".to_owned(),
+            start_bucket: 0,
+            num_cohorts: 1_000,
+            window: 200,
+        }),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
 
     drop(store);
     drop(engine);
@@ -344,8 +369,14 @@ fn concurrent_sync_durability_marks_on_same_and_disjoint_buckets() {
     let vfs2: Arc<dyn rizzdb_log::Vfs> = Arc::new(StdVfs::new(dir.path()).unwrap());
     let engine2 = Arc::new(Engine::open(vfs2, test_config()).unwrap());
     let reopened = EventStore::open(Arc::clone(&engine2), "events").unwrap();
-    assert_eq!(reopened.count(&EventExpr::event("purchase", 42)), 32);
+    assert_eq!(
+        reopened.count(&EventExpr::event("purchase", 42)).unwrap(),
+        32
+    );
     for t in 0..4i64 {
-        assert_eq!(reopened.count(&EventExpr::event("view", 100 + t)), 8);
+        assert_eq!(
+            reopened.count(&EventExpr::event("view", 100 + t)).unwrap(),
+            8
+        );
     }
 }

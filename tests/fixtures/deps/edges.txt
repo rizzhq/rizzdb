@@ -52,4 +52,9 @@ rizzdb-sql -> rizzdb-core (normal)
 rizzdb-query -> rizzdb-sql (normal)
 rizzdb-sql -> rizzdb-txn (normal) // VIOLATION: sql frontend must not depend on txn or storage
 rizzdb-sql -> rizzdb-index (normal) // VIOLATION: sql frontend must not depend on sidecar indexes
+rizzdb-events -> rizzdb-http (normal)
+rizzdb-otel -> rizzdb-http (normal)
+rizzdb-demo-shop -> rizzdb-http (normal)
+rizzdb-http -> rizzdb-core (normal) // VIOLATION: http transport crate has no workspace deps
+rizzdb -> rizzdb-http (normal) // VIOLATION: embedded facade must not depend on http server crate
 xtask -> rizzdb-core (normal) // VIOLATION: xtask has no workspace deps

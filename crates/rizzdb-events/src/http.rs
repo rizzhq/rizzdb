@@ -10,214 +10,62 @@
 //! - `POST /contains`   → `{"expr": ..., "user_id": 1}` → `{"contains":true|false}`
 //! - `POST /cohort`     → `{"base_event":"...","target_event":"...","start_bucket":0,"num_cohorts":12,"window":8}`
 
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
+use rizzdb_core::Error;
+use rizzdb_http::{HttpResponse, HttpServer, HttpServerConfig};
 use serde_json::json;
 
 use crate::{CohortQuery, EventExpr, EventStore};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_HEADER_LINES: usize = 64;
 
 /// Embedded HTTP/1.1 keep-alive server exposing an [`EventStore`] over JSON.
 pub struct EventHttpServer {
-    addr: SocketAddr,
-    shutdown: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
+    inner: HttpServer,
 }
 
 impl EventHttpServer {
     /// Binds to `addr` (use `"127.0.0.1:0"` for an ephemeral port) and starts serving `store`
-    /// on a background accept thread.
+    /// on a bounded background HTTP/1.1 server ([`rizzdb_http::HttpServer`]).
     ///
     /// # Errors
     ///
     /// Returns any TCP bind error.
-    #[allow(clippy::disallowed_methods)] // OS TCP server threads live outside deterministic simulation
     pub fn bind(addr: &str, store: Arc<EventStore>) -> io::Result<Self> {
-        let listener = TcpListener::bind(addr)?;
-        let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&shutdown);
-
-        let handle = thread::spawn(move || {
-            let mut workers: Vec<JoinHandle<()>> = Vec::new();
-            while !stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let st = Arc::clone(&store);
-                        let st_stop = Arc::clone(&stop);
-                        workers.push(thread::spawn(move || {
-                            handle_connection(stream, st, st_stop)
-                        }));
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-                workers.retain(|w| !w.is_finished());
-            }
-            for w in workers {
-                let _ = w.join();
-            }
-        });
-
-        Ok(Self {
-            addr: local_addr,
-            shutdown,
-            accept_thread: Some(handle),
-        })
+        let config = HttpServerConfig {
+            max_body_bytes: MAX_BODY_BYTES,
+            ..HttpServerConfig::default()
+        };
+        let inner = HttpServer::bind(addr, config, move |req| {
+            let (status, reason, payload) = dispatch(&store, &req.method, &req.path, &req.body);
+            HttpResponse::json(status, reason, payload.to_string())
+        })?;
+        Ok(Self { inner })
     }
 
     /// Actual bound socket address.
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.inner.local_addr()
     }
 
     /// Signals shutdown and joins the accept thread and active workers.
-    pub fn shutdown(mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
+    pub fn shutdown(self) {
+        self.inner.shutdown();
     }
 }
 
-impl Drop for EventHttpServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
+fn store_err(e: Error) -> (u16, &'static str, serde_json::Value) {
+    match e {
+        Error::InvalidQuery { message } => (400, "Bad Request", json!({"error": message})),
+        other => (
+            500,
+            "Internal Server Error",
+            json!({"error": other.to_string()}),
+        ),
     }
-}
-
-fn handle_connection(stream: TcpStream, store: Arc<EventStore>, stop: Arc<AtomicBool>) {
-    let Ok(writer_stream) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, stream);
-    let mut writer = writer_stream;
-
-    let mut line = String::new();
-    while !stop.load(Ordering::Acquire) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
-            Err(_) => break,
-        }
-        let req_line = line.trim_end_matches(['\r', '\n']);
-        if req_line.is_empty() {
-            continue;
-        }
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("").to_owned();
-        let path = parts.next().unwrap_or("").to_owned();
-        let version = parts.next().unwrap_or("HTTP/1.1");
-        let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
-
-        let mut content_len: usize = 0;
-        let mut header_count = 0usize;
-        let mut bad_headers = false;
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => {
-                    close_conn = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => return,
-            }
-            let hdr = line.trim_end_matches(['\r', '\n']);
-            if hdr.is_empty() {
-                break;
-            }
-            header_count += 1;
-            if header_count > MAX_HEADER_LINES {
-                bad_headers = true;
-                break;
-            }
-            if let Some((k, v)) = hdr.split_once(':') {
-                let k = k.trim();
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("content-length") {
-                    match v.parse::<usize>() {
-                        Ok(n) if n <= MAX_BODY_BYTES => content_len = n,
-                        _ => {
-                            bad_headers = true;
-                            break;
-                        }
-                    }
-                } else if k.eq_ignore_ascii_case("connection") {
-                    if v.eq_ignore_ascii_case("close") {
-                        close_conn = true;
-                    } else if v.eq_ignore_ascii_case("keep-alive") {
-                        close_conn = false;
-                    }
-                }
-            }
-        }
-        if bad_headers {
-            let _ = write_json(
-                &mut writer,
-                400,
-                "Bad Request",
-                &json!({"error": "invalid or oversized headers"}),
-                true,
-            );
-            break;
-        }
-
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 && reader.read_exact(&mut body).is_err() {
-            break;
-        }
-
-        let (status, reason, payload) = dispatch(&store, &method, &path, &body);
-        if write_json(&mut writer, status, reason, &payload, close_conn).is_err() {
-            break;
-        }
-        if close_conn {
-            break;
-        }
-    }
-}
-
-fn write_json(
-    w: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    payload: &serde_json::Value,
-    close: bool,
-) -> io::Result<()> {
-    let body = payload.to_string();
-    let conn = if close { "close" } else { "keep-alive" };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
-        body.len()
-    );
-    let mut frame = Vec::with_capacity(header.len() + body.len());
-    frame.extend_from_slice(header.as_bytes());
-    frame.extend_from_slice(body.as_bytes());
-    w.write_all(&frame)?;
-    w.flush()
 }
 
 fn dispatch(
@@ -350,7 +198,10 @@ fn handle_count(store: &EventStore, body: &[u8]) -> (u16, &'static str, serde_js
         Ok(e) => e,
         Err(msg) => return bad_req(msg),
     };
-    (200, "OK", json!({"count": store.count(&expr)}))
+    match store.count(&expr) {
+        Ok(c) => (200, "OK", json!({"count": c})),
+        Err(e) => store_err(e),
+    }
 }
 
 fn handle_contains(store: &EventStore, body: &[u8]) -> (u16, &'static str, serde_json::Value) {
@@ -368,11 +219,10 @@ fn handle_contains(store: &EventStore, body: &[u8]) -> (u16, &'static str, serde
         Ok(e) => e,
         Err(msg) => return bad_req(msg),
     };
-    (
-        200,
-        "OK",
-        json!({"contains": store.contains(&expr, user_id)}),
-    )
+    match store.contains(&expr, user_id) {
+        Ok(v) => (200, "OK", json!({"contains": v})),
+        Err(e) => store_err(e),
+    }
 }
 
 fn handle_cohort(store: &EventStore, body: &[u8]) -> (u16, &'static str, serde_json::Value) {
@@ -406,13 +256,16 @@ fn handle_cohort(store: &EventStore, body: &[u8]) -> (u16, &'static str, serde_j
     if num_cohorts > 10_000 || window > 10_000 {
         return bad_req("cohort dimensions exceed safety bound (10_000)");
     }
-    let tbl = store.cohort(&CohortQuery {
+    let tbl = match store.cohort(&CohortQuery {
         base_event: base_event.to_owned(),
         target_event: target_event.to_owned(),
         start_bucket,
         num_cohorts,
         window,
-    });
+    }) {
+        Ok(t) => t,
+        Err(e) => return store_err(e),
+    };
     let rows: Vec<serde_json::Value> = tbl
         .rows
         .into_iter()
