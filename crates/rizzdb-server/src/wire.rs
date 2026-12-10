@@ -27,6 +27,10 @@ enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Memory {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    },
 }
 
 impl Read for Transport {
@@ -35,6 +39,7 @@ impl Read for Transport {
             Self::Plain(s) => s.read(buf),
             #[cfg(feature = "tls")]
             Self::Tls(s) => s.read(buf),
+            Self::Memory { input, .. } => input.read(buf),
         }
     }
 }
@@ -45,6 +50,7 @@ impl Write for Transport {
             Self::Plain(s) => s.write(buf),
             #[cfg(feature = "tls")]
             Self::Tls(s) => s.write(buf),
+            Self::Memory { output, .. } => output.write(buf),
         }
     }
 
@@ -53,11 +59,12 @@ impl Write for Transport {
             Self::Plain(s) => s.flush(),
             #[cfg(feature = "tls")]
             Self::Tls(s) => s.flush(),
+            Self::Memory { output, .. } => output.flush(),
         }
     }
 }
 
-/// Buffered client transport: plain TCP or `rustls`-encrypted TCP.
+/// Buffered client transport: plain TCP, `rustls`-encrypted TCP, or in-memory fuzz buffer.
 ///
 /// Pipelined Extended Query requests (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) are read from
 /// an internal read buffer without per-header syscalls, and backend messages (`RowDescription`,
@@ -82,6 +89,27 @@ impl ClientStream {
         }
     }
 
+    pub(crate) fn memory(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: Transport::Memory {
+                input: io::Cursor::new(bytes),
+                output: Vec::with_capacity(1024),
+            },
+            read_buf: vec![0u8; READ_BUF_CAP],
+            read_pos: 0,
+            read_end: 0,
+            write_buf: Vec::with_capacity(1024),
+        }
+    }
+
+    pub(crate) fn into_memory_output(mut self) -> Vec<u8> {
+        let _ = self.flush();
+        match self.inner {
+            Transport::Memory { output, .. } => output,
+            _ => Vec::new(),
+        }
+    }
+
     /// Clones the underlying `TcpStream` (if available) so a long-running query can perform
     /// non-blocking `peek` checks to detect peer disconnects without consuming buffered bytes.
     pub(crate) fn try_clone_tcp(&self) -> Option<TcpStream> {
@@ -89,6 +117,7 @@ impl ClientStream {
             Transport::Plain(s) => s,
             #[cfg(feature = "tls")]
             Transport::Tls(s) => s.get_ref(),
+            Transport::Memory { .. } => return None,
         };
         let cloned = tcp.try_clone().ok()?;
         let _ = cloned.set_nonblocking(true);
@@ -137,6 +166,10 @@ impl ClientStream {
             Transport::Tls(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "connection is already using TLS",
+            )),
+            Transport::Memory { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TLS upgrade is unavailable on in-memory transport",
             )),
         }
     }

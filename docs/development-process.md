@@ -24,7 +24,8 @@ entries accumulate (whichever comes first): the coordinator proposes a dispositi
 entry (an issue, a process or tooling change, a merge, or a drop with its reason), the user
 decides, and one commit applies them. **A milestone close waits for the user:** once all milestone issues are `done`, the coordinator
 moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`) to run the
-closeout gate and measure exit criteria by its protocol, writes `## Outcome` and a brief
+closeout gate (including a green full `nightly.yml` run on the milestone-closing commit) and
+measure exit criteria by its protocol, writes `## Outcome` and a brief
 `## Retrospective` in the milestone file (what worked, friction & lessons learned,
 DX/CI/monolith/ADR check, and recommendation: next feature milestone, 1–2 hygiene issues, or a
 short cooldown), and triages open suggestions. The user reviews and closes the milestone
@@ -146,6 +147,9 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **At issue close, once:** the full checks of `AGENTS.md` (`scripts/check-closeout.py` or
   `nightly.yml`), plus a crash campaign (`scripts/crash-campaign.py`) when touching durability
   or recovery.
+- **At milestone close:** a green full `nightly.yml` run on the milestone-closing commit (covering
+  `full`, `lsm-tiny`, `differentials`, `storage-column`, `fuzz-smoke`, `pg-drivers`, and
+  `macos-smoke`) before closing the milestone (`scripts/records.py milestone close MS-NNNN`).
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.

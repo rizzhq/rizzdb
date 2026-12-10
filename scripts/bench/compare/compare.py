@@ -514,12 +514,14 @@ class Rizz:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         shutil.rmtree(work)
 
-    def run(self, db, p, memory_mb):  # the embedded defaults: no memory setting
+    def run(self, db, p, memory_mb):
         path = db + ".plan.json"
         with open(path, "w", encoding="utf-8") as f:
             json.dump({**p, "queries": [q for q in p["queries"] if not q.get("build")]}, f)
-        done = subprocess.run([SQLBENCH, "run", "--dir", db, "--storage", self.storage, "--plan", path],
-                              check=True, stdout=subprocess.PIPE, text=True)
+        cmd = [SQLBENCH, "run", "--dir", db, "--storage", self.storage, "--plan", path]
+        if memory_mb:
+            cmd += ["--memory-mb", str(memory_mb)]
+        done = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
         os.remove(path)
         out = {"queries": []}
         for line in done.stdout.splitlines():

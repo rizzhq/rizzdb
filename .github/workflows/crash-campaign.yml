@@ -1,14 +1,22 @@
 name: Crash campaign
 
-# Phase 28 (spec, "Crash campaign"): the 300-run crash campaign (Phase 26 note 63) started by
-# hand; its output is archived as an artifact, also when a run fails.
+# The 300-run crash campaign (50 seeds x 6 storage/fault configurations): runs daily on a schedule
+# (advancing `FIRST_SEED` across non-overlapping 50-seed windows by `github.run_number`) and on
+# manual `workflow_dispatch`; its output is archived as an artifact, also when a run fails.
 on:
+  schedule:
+    # Off the hour to avoid GitHub Actions top-of-hour queue spikes (staggered from `nightly.yml`).
+    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
       first_seed:
         description: "First seed (50 seeds from it)"
-        required: true
-        default: "1"
+        required: false
+        default: ""
+
+concurrency:
+  group: crash-campaign-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +28,7 @@ jobs:
   campaign:
     runs-on: ubuntu-latest
     # 60 minutes: the build (cold cache, release-checked: about 15 minutes at most) plus 300
-    # runs at about 1.7 s each (496 s for 300 runs measured on 4 vCPUs, Phase 28 log) is about
+    # runs at about 1.7 s each (496 s for 300 runs measured on 4 vCPUs) is about
     # 25 minutes. A hanging run is stopped after CRASH_CAMPAIGN_TIMEOUT (600 s) and counted as
     # failed ("timed out"), so up to 3 hanging runs fit (25 + 3 x 10 = 55 minutes); with more,
     # the job timeout ends the campaign, and the uploaded summary.txt (rewritten after every
@@ -31,14 +39,23 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Resolve first seed
+        env:
+          INPUT_FIRST_SEED: ${{ inputs.first_seed }}
+        run: |
+          if [ -n "$INPUT_FIRST_SEED" ]; then
+            seed="$INPUT_FIRST_SEED"
+          else
+            seed=$(( (GITHUB_RUN_NUMBER - 1) * 50 + 1 ))
+          fi
+          echo "FIRST_SEED=$seed" >> "$GITHUB_ENV"
       - name: Campaign
         run: scripts/crash-campaign.py "$FIRST_SEED" target/crash-campaign
         env:
-          FIRST_SEED: ${{ inputs.first_seed }}
           CRASH_CAMPAIGN_TIMEOUT: "600"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: crash-campaign-${{ inputs.first_seed }}
+          name: crash-campaign-${{ env.FIRST_SEED }}
           path: target/crash-campaign/
           if-no-files-found: error

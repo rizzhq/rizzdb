@@ -120,3 +120,56 @@ jobs:
       - run: cargo nextest run --workspace
         env:
           RIZZDB_STORAGE: "column"
+
+  # Time-bounded `--profile release-checked` fuzz smoke across all 9 wire and on-disk decoders
+  # plus `fuzz/Cargo.toml` target type-checking.
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Run time-bounded decoder and wire-protocol fuzz smoke
+        run: python3 scripts/fuzz-smoke.py --seconds-per-target 5
+
+  # Real PostgreSQL drivers (psycopg v3, tokio-postgres, sqlx) over TCP and TLS against
+  # `rizzdb-server` (runs every night even when server-specific path filters did not fire on push).
+  pg-drivers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Install psycopg v3
+        run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
+      - name: Build rizzdb-server
+        run: cargo build -p rizzdb-server --bin rizzdb-server
+      - name: Run psycopg, tokio-postgres, and sqlx E2E tests
+        run: python3 scripts/test-pg-drivers.py --server-bin target/debug/rizzdb-server
+
+  # Cross-OS Darwin/BSD socket, TLS, directory flock, and POSIX VFS smoke (`macos-latest`) to catch
+  # Linux-only assumptions (e.g. BSD inherited `O_NONBLOCK` on accepted sockets or `SO_RCVTIMEO`).
+  macos-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest
+      - name: Run HTTP, pgwire server, and embedded DB socket/VFS smoke on macOS
+        run: cargo nextest run -p rizzdb-http -p rizzdb-server -p rizzdb --profile ci
+

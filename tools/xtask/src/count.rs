@@ -71,6 +71,7 @@ const SUPPORT_FILES: &[&str] = &[
     "crates/rizzdb-lsm/src/colscan/merge_all.rs",
     "crates/rizzdb-txn/src/ordered/probe.rs",
     "crates/rizzdb-txn/src/testing.rs",
+    "crates/rizzdb-txn/src/testing/fuzz.rs",
 ];
 
 /// The line ranges (1-based, inclusive) of the inline test modules in `range`.

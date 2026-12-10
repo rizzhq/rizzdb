@@ -223,13 +223,88 @@ pub(crate) fn handle_client(
         }
     };
 
+    handle_post_startup(
+        &mut stream,
+        startup_params,
+        startup_deadline,
+        runtime,
+        pid,
+        false,
+    )
+}
+
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn handle_client_stream(
+    stream: &mut ClientStream,
+    runtime: Arc<ServerRuntime>,
+    pid: u32,
+) -> io::Result<()> {
+    let frame_timeout = runtime
+        .connection_timeout
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+    let startup_deadline = Some(Instant::now() + frame_timeout);
+
+    let startup_params = loop {
+        match read_startup_packet(stream, &runtime.shutdown, startup_deadline) {
+            Ok(StartupPacket::SslRequest) => {
+                stream.write_all(b"N")?;
+                stream.flush()?;
+            }
+            Ok(StartupPacket::CancelRequest {
+                pid: target_pid,
+                secret_key: target_key,
+            }) => {
+                if let Ok(map) = runtime.active_cancels.lock()
+                    && let Some(flag) = map.get(&(target_pid, target_key))
+                {
+                    flag.store(true, Ordering::Release);
+                }
+                return Ok(());
+            }
+            Ok(StartupPacket::Closed) => return Ok(()),
+            Ok(StartupPacket::Startup { params }) => break params,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                runtime
+                    .metrics
+                    .connection_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        }
+    };
+
+    handle_post_startup(stream, startup_params, startup_deadline, runtime, pid, true)
+}
+
+fn run_step<T>(propagate_panics: bool, f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    if propagate_panics {
+        Ok(f())
+    } else {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn handle_post_startup(
+    stream: &mut ClientStream,
+    startup_params: Vec<(String, String)>,
+    startup_deadline: Option<Instant>,
+    runtime: Arc<ServerRuntime>,
+    pid: u32,
+    propagate_panics: bool,
+) -> io::Result<()> {
+    let frame_timeout = runtime
+        .connection_timeout
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+
     // Enforce require_tls if configured.
     if runtime.require_tls && !stream.is_tls() {
         runtime
             .metrics
             .auth_failures
             .fetch_add(1, Ordering::Relaxed);
-        let _ = write_fatal(&mut stream, "28000", "TLS connection is required");
+        let _ = write_fatal(stream, "28000", "TLS connection is required");
         let _ = stream.flush();
         return Ok(());
     }
@@ -237,7 +312,7 @@ pub(crate) fn handle_client(
     // 2. Authentication.
     if let Some(auth) = &runtime.auth
         && !authenticate(
-            &mut stream,
+            stream,
             auth,
             &startup_params,
             &runtime.shutdown,
@@ -273,16 +348,16 @@ pub(crate) fn handle_client(
         key: (pid, secret_key),
     };
 
-    write_auth_ok(&mut stream)?;
-    write_param_status(&mut stream, "server_version", "15.0 (RizzDB)")?;
-    write_param_status(&mut stream, "server_encoding", "UTF8")?;
-    write_param_status(&mut stream, "client_encoding", "UTF8")?;
-    write_param_status(&mut stream, "standard_conforming_strings", "on")?;
-    write_param_status(&mut stream, "DateStyle", "ISO, MDY")?;
-    write_param_status(&mut stream, "integer_datetimes", "on")?;
-    write_param_status(&mut stream, "TimeZone", "UTC")?;
-    write_backend_key(&mut stream, pid, secret_key)?;
-    write_ready(&mut stream, b'I')?;
+    write_auth_ok(stream)?;
+    write_param_status(stream, "server_version", "15.0 (RizzDB)")?;
+    write_param_status(stream, "server_encoding", "UTF8")?;
+    write_param_status(stream, "client_encoding", "UTF8")?;
+    write_param_status(stream, "standard_conforming_strings", "on")?;
+    write_param_status(stream, "DateStyle", "ISO, MDY")?;
+    write_param_status(stream, "integer_datetimes", "on")?;
+    write_param_status(stream, "TimeZone", "UTC")?;
+    write_backend_key(stream, pid, secret_key)?;
+    write_ready(stream, b'I')?;
     stream.flush()?;
 
     let disconnect_tcp = stream.try_clone_tcp();
@@ -309,12 +384,8 @@ pub(crate) fn handle_client(
         if runtime.shutdown.load(Ordering::Acquire) {
             break;
         }
-        let msg = match try_read_message(
-            &mut stream,
-            &runtime.shutdown,
-            MAX_MESSAGE_LEN,
-            frame_timeout,
-        ) {
+        let msg = match try_read_message(stream, &runtime.shutdown, MAX_MESSAGE_LEN, frame_timeout)
+        {
             Ok(Some(m)) => {
                 last_activity = Instant::now();
                 m
@@ -333,7 +404,7 @@ pub(crate) fn handle_client(
                         .idle_txn_timeouts
                         .fetch_add(1, Ordering::Relaxed);
                     let _ = write_fatal(
-                        &mut stream,
+                        stream,
                         "25P03",
                         "terminating connection due to idle-in-transaction timeout",
                     );
@@ -350,7 +421,7 @@ pub(crate) fn handle_client(
                         .connection_timeouts
                         .fetch_add(1, Ordering::Relaxed);
                     let _ = write_fatal(
-                        &mut stream,
+                        stream,
                         "57P01",
                         "terminating connection due to idle connection timeout",
                     );
@@ -367,7 +438,7 @@ pub(crate) fn handle_client(
                     .connection_timeouts
                     .fetch_add(1, Ordering::Relaxed);
                 let _ = write_fatal(
-                    &mut stream,
+                    stream,
                     "57P01",
                     "terminating connection due to frame read timeout",
                 );
@@ -386,7 +457,7 @@ pub(crate) fn handle_client(
         if state.skip_until_sync {
             if tag == b'S' {
                 state.skip_until_sync = false;
-                write_ready(&mut stream, state.ready_status())?;
+                write_ready(stream, state.ready_status())?;
                 stream.flush()?;
             }
             continue;
@@ -401,88 +472,82 @@ pub(crate) fn handle_client(
                     Some(end) => String::from_utf8_lossy(&body[..end]).into_owned(),
                     None => String::from_utf8_lossy(&body).into_owned(),
                 };
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle_simple_query(&mut stream, &mut state, &runtime, &sql)
-                })) {
+                match run_step(propagate_panics, || {
+                    handle_simple_query(stream, &mut state, &runtime, &sql)
+                }) {
                     Ok(res) => {
                         res?;
-                        write_ready(&mut stream, state.ready_status())?;
+                        write_ready(stream, state.ready_status())?;
                         stream.flush()?;
                         false
                     }
                     Err(_) => true,
                 }
             }
-            b'P' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_parse(&mut state, &body)
-            })) {
+            b'P' => match run_step(propagate_panics, || handle_parse(&mut state, &body)) {
                 Ok(Ok(())) => {
-                    write_parse_complete(&mut stream)?;
+                    write_parse_complete(stream)?;
                     false
                 }
                 Ok(Err(err)) => {
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, code, &err.to_string())?;
+                    write_error(stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
             },
-            b'B' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_bind(&mut state, &body)
-            })) {
+            b'B' => match run_step(propagate_panics, || handle_bind(&mut state, &body)) {
                 Ok(Ok(())) => {
-                    write_bind_complete(&mut stream)?;
+                    write_bind_complete(stream)?;
                     false
                 }
                 Ok(Err(err)) => {
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, code, &err.to_string())?;
+                    write_error(stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
             },
-            b'D' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_describe(&mut stream, &mut state, &body)
-            })) {
+            b'D' => match run_step(propagate_panics, || {
+                handle_describe(stream, &mut state, &body)
+            }) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, code, &err.to_string())?;
+                    write_error(stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
             },
-            b'E' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_execute(&mut stream, &mut state, &runtime, &body)
-            })) {
+            b'E' => match run_step(propagate_panics, || {
+                handle_execute(stream, &mut state, &runtime, &body)
+            }) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, code, &err.to_string())?;
+                    write_error(stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
             },
-            b'C' => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_close(&mut state, &body)
-            })) {
+            b'C' => match run_step(propagate_panics, || handle_close(&mut state, &body)) {
                 Ok(Ok(())) => {
-                    write_close_complete(&mut stream)?;
+                    write_close_complete(stream)?;
                     false
                 }
                 Ok(Err(err)) => {
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, code, &err.to_string())?;
+                    write_error(stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
@@ -492,30 +557,26 @@ pub(crate) fn handle_client(
                 false
             }
             b'S' => {
-                write_ready(&mut stream, state.ready_status())?;
+                write_ready(stream, state.ready_status())?;
                 stream.flush()?;
                 false
             }
             other => {
                 write_error(
-                    &mut stream,
+                    stream,
                     "0A000",
                     &format!("unsupported PostgreSQL wire message '{}'", other as char),
                 )?;
-                write_ready(&mut stream, state.ready_status())?;
+                write_ready(stream, state.ready_status())?;
                 stream.flush()?;
                 false
             }
         };
         if panicked {
             state.mark_error();
-            write_error(
-                &mut stream,
-                "XX000",
-                "internal error during statement execution",
-            )?;
+            write_error(stream, "XX000", "internal error during statement execution")?;
             if tag == b'Q' {
-                write_ready(&mut stream, state.ready_status())?;
+                write_ready(stream, state.ready_status())?;
                 stream.flush()?;
             } else {
                 state.skip_until_sync = true;

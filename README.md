@@ -117,17 +117,24 @@ LIMIT 20;
 | `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb`, `rizzdb-events`, and `rizzdb-otel` with shared Preact Storefront & Admin UI served from `web/dist/` (`--assets-dir` / `RIZZDB_ASSETS_DIR`) |
 | `rizzdb-bench` | Experiment, crash-loop, and benchmark harness (`rizzdb-experiment`, `rizzdb-memory`, `rizzdb-sqlbench`) |
 | `tests/model`, `tests/seed` | Normative single-threaded MVCC reference model and deterministic test seeds (`RIZZDB_SEED`) |
+| `fuzz` | `cargo-fuzz` targets and committed seed corpora (`fuzz/corpus/`) for SQL, `pgwire`, HTTP, and all on-disk storage/index/WAL/manifest decoders |
 | `tools/xtask` | Rust source lints (`check-disallowed`) and line counting (`count-lines`) |
 
 ## Correctness & Verification
 
 - **Reference model & differentials:** randomized histories and SQL queries (`sqllogictest` +
-  SQLite/model differentials) checked across `Reference`, `Lsm`, and `Column` storage and all
-  access paths.
-- **Deterministic crash loops:** crash/recover/continue cycles on `SimVfs`.
+  seed-driven grammar SQLite/`ScanOnlyReader` differentials) checked across `Reference`, `Lsm`, and
+  `Column` storage and all access paths.
+- **Decoder & wire-protocol fuzzing:** `fuzz/` targets (`sql_frontend`, `pgwire_protocol`,
+  `http_request`, `lsm_run`, `fts_decoder`, `jbm_decoder`, `idx_decoder`, `wal_decoder`,
+  `manifest_decoder`) with committed seed corpora replayed deterministically in `tests/fast` and
+  fuzzed under `--profile release-checked` in `nightly.yml` (`scripts/fuzz-smoke.py`).
+- **Deterministic crash loops:** crash/recover/continue cycles on `SimVfs`, plus scheduled
+  300-run crash campaigns (`crash-campaign.yml`).
 - **Concurrency models:** `loom` tests for the commit pipeline and concurrent index structures.
-- **Stress configs:** full workspace runs under tiny LSM thresholds (`RIZZDB_LSM_TINY=1`) and
-  column-primary default (`RIZZDB_STORAGE=column`).
+- **Stress & cross-OS configs:** full workspace runs under tiny LSM thresholds
+  (`RIZZDB_LSM_TINY=1`), column-primary default (`RIZZDB_STORAGE=column`), `pg-drivers` E2E, and
+  `macos-latest` socket/VFS smoke.
 
 Commands and CI gates are documented in [AGENTS.md](AGENTS.md).
 

@@ -1,0 +1,1 @@
+WITH top_orders AS (SELECT item_id, SUM(total) AS s FROM orders WHERE org = $1 GROUP BY item_id HAVING COUNT(*) >= 1) SELECT i.id, i.cat, COALESCE(i.price, i.tax, 0.00), CASE WHEN i.active THEN t.s ELSE NULLIF(i.qty, 0) END FROM items i LEFT JOIN top_orders t ON i.id = t.item_id WHERE i.payload.brand = 'acme' ORDER BY 1 DESC LIMIT 10 OFFSET 2

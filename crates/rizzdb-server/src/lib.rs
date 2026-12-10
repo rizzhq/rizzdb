@@ -644,3 +644,217 @@ pub(crate) fn io_err(op: &'static str, err: io::Error) -> Error {
         message: err.to_string(),
     }
 }
+
+/// Deterministic in-memory `pgwire` fuzz harness driving startup/SSL/Cancel framing,
+/// authentication, Simple Query, and Extended Query (`Parse`, `Bind`, `Describe`, `Execute`,
+/// `Close`, `Flush`, `Sync`, `Terminate`) over `data` without opening OS sockets.
+#[doc(hidden)]
+pub fn fuzz_pgwire_bytes(
+    db: &Database,
+    auth: Option<AuthConfig>,
+    allow_maintenance: bool,
+    data: &[u8],
+) -> Vec<u8> {
+    const MAX_FUZZ_WIRE_BYTES: usize = 256 * 1024;
+    if data.len() > MAX_FUZZ_WIRE_BYTES {
+        return Vec::new();
+    }
+    let query_pool = db
+        .query_memory_pool()
+        .cloned()
+        .or_else(|| Some(QueryMemoryPool::new(4 * 1024 * 1024)));
+    let runtime = Arc::new(ServerRuntime {
+        engine: db.engine_arc(),
+        query_pool,
+        shutdown: Arc::new(AtomicBool::new(false)),
+        auth,
+        #[cfg(feature = "tls")]
+        tls_config: None,
+        require_tls: false,
+        connection_timeout: Some(Duration::from_secs(1)),
+        idle_in_transaction_timeout: Some(Duration::from_secs(1)),
+        statement_timeout: Some(Duration::from_millis(50)),
+        backup_root: None,
+        allow_maintenance,
+        active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
+        metrics: ServerMetrics::default(),
+    });
+    let mut stream = wire::ClientStream::memory(data.to_vec());
+    let _ = protocol::handle_client_stream(&mut stream, runtime, 42);
+    stream.into_memory_output()
+}
+
+/// Self-contained `pgwire` fuzz entrypoint that creates an isolated in-memory `SimVfs` [`Database`]
+/// with a bounded `4 MiB` [`QueryMemoryPool`], seeds a representative table, and runs
+/// [`fuzz_pgwire_bytes`] (selecting open vs. password-authenticated and maintenance-gated modes
+/// from a 1-byte mode header when prefixed with `0xFE`, or open mode directly on raw wire bytes).
+#[doc(hidden)]
+pub fn fuzz_pgwire_standalone(data: &[u8]) -> Vec<u8> {
+    const MAX_FUZZ_WIRE_BYTES: usize = 256 * 1024;
+    if data.is_empty() || data.len() > MAX_FUZZ_WIRE_BYTES {
+        return Vec::new();
+    }
+    let (auth, allow_maintenance, wire_bytes) = if data[0] == 0xFE && data.len() >= 2 {
+        let flags = data[1];
+        let auth = ((flags & 1) != 0).then(|| AuthConfig {
+            user: Some("rizz".to_owned()),
+            password: "secret".to_owned(),
+        });
+        let allow_maint = (flags & 2) != 0;
+        (auth, allow_maint, &data[2..])
+    } else {
+        (None, false, data)
+    };
+
+    let vfs = Arc::new(rizzdb_log::SimVfs::new(1));
+    let cfg = rizzdb::DatabaseConfig {
+        workers: 0,
+        wal_segment_size: Some(64 * 1024),
+        query_memory_limit: Some(4 * 1024 * 1024),
+        statement_timeout: Some(Duration::from_millis(50)),
+        ..rizzdb::DatabaseConfig::default()
+    };
+    let Ok(db) = Database::create_with_vfs(vfs, cfg) else {
+        return Vec::new();
+    };
+    db.execute(
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT NOT NULL, price DECIMAL(10, 2))",
+    )
+    .expect("seed fuzz table");
+    db.execute("INSERT INTO items VALUES (1, 'alpha', 10, 12.50), (2, 'beta', 20, 99.95)")
+        .expect("seed fuzz rows");
+    let out = fuzz_pgwire_bytes(&db, auth, allow_maintenance, wire_bytes);
+    let _ = db.close();
+    out
+}
+
+/// Builds baseline `pgwire` v3.0 client transcripts covering `SSLRequest` + startup, cleartext
+/// password authentication, `CancelRequest`, Simple Query (`BEGIN`/`SELECT`/`COMMIT`), and
+/// pipelined Extended Query (`Parse`/`Bind` text+binary/`Describe`/`Execute` partial portal/`Close`/`Flush`/`Sync`/`Terminate`).
+#[doc(hidden)]
+pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
+    fn pg_startup(params: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608i32.to_be_bytes());
+        for (k, v) in params {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let len = (body.len() + 4) as i32;
+        let mut pkt = len.to_be_bytes().to_vec();
+        pkt.extend_from_slice(&body);
+        pkt
+    }
+
+    fn pg_msg(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn pg_cstr(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+
+    // 1. SSLRequest -> Startup -> Simple Query pipeline -> Terminate.
+    let mut simple = Vec::new();
+    simple.extend_from_slice(&8i32.to_be_bytes());
+    simple.extend_from_slice(&80_877_103i32.to_be_bytes());
+    simple.extend_from_slice(&pg_startup(&[
+        ("user", "rizz"),
+        ("database", "rizzdb"),
+        ("application_name", "fuzz"),
+    ]));
+    for sql in [
+        "BEGIN\0",
+        "SELECT id, name, price FROM items WHERE qty >= 10 ORDER BY id\0",
+        "SHOW server_version\0",
+        "CHECKPOINT\0",
+        "COMMIT\0",
+    ] {
+        simple.extend_from_slice(&pg_msg(b'Q', sql.as_bytes()));
+    }
+    simple.extend_from_slice(&pg_msg(b'X', &[]));
+
+    // 2. Extended Query pipeline: Parse + Describe('S') + Bind (binary INT8 + text) + Describe('P')
+    //    + Execute (max_rows=1 -> PortalSuspended) + Execute (max_rows=0) + Close('S') + Flush + Sync + Terminate.
+    let mut ext = pg_startup(&[("user", "rizz")]);
+    let mut parse_body = Vec::new();
+    pg_cstr(&mut parse_body, "s1");
+    pg_cstr(
+        &mut parse_body,
+        "SELECT id, name, price FROM items WHERE id >= $1 AND name <> $2 ORDER BY id",
+    );
+    parse_body.extend_from_slice(&2i16.to_be_bytes());
+    parse_body.extend_from_slice(&20i32.to_be_bytes()); // INT8 OID
+    parse_body.extend_from_slice(&25i32.to_be_bytes()); // TEXT OID
+    ext.extend_from_slice(&pg_msg(b'P', &parse_body));
+
+    let mut desc_s = vec![b'S'];
+    pg_cstr(&mut desc_s, "s1");
+    ext.extend_from_slice(&pg_msg(b'D', &desc_s));
+
+    let mut bind_body = Vec::new();
+    pg_cstr(&mut bind_body, "p1");
+    pg_cstr(&mut bind_body, "s1");
+    bind_body.extend_from_slice(&2i16.to_be_bytes()); // 2 format codes
+    bind_body.extend_from_slice(&1i16.to_be_bytes()); // param 1 binary
+    bind_body.extend_from_slice(&0i16.to_be_bytes()); // param 2 text
+    bind_body.extend_from_slice(&2i16.to_be_bytes()); // 2 params
+    bind_body.extend_from_slice(&8i32.to_be_bytes());
+    bind_body.extend_from_slice(&1i64.to_be_bytes());
+    bind_body.extend_from_slice(&4i32.to_be_bytes());
+    bind_body.extend_from_slice(b"none");
+    bind_body.extend_from_slice(&1i16.to_be_bytes()); // 1 result format code (all columns binary=1)
+    bind_body.extend_from_slice(&1i16.to_be_bytes());
+    ext.extend_from_slice(&pg_msg(b'B', &bind_body));
+
+    let mut desc_p = vec![b'P'];
+    pg_cstr(&mut desc_p, "p1");
+    ext.extend_from_slice(&pg_msg(b'D', &desc_p));
+
+    let mut exec1 = Vec::new();
+    pg_cstr(&mut exec1, "p1");
+    exec1.extend_from_slice(&1i32.to_be_bytes());
+    ext.extend_from_slice(&pg_msg(b'E', &exec1));
+
+    let mut exec2 = Vec::new();
+    pg_cstr(&mut exec2, "p1");
+    exec2.extend_from_slice(&0i32.to_be_bytes());
+    ext.extend_from_slice(&pg_msg(b'E', &exec2));
+
+    let mut close_s = vec![b'S'];
+    pg_cstr(&mut close_s, "s1");
+    ext.extend_from_slice(&pg_msg(b'C', &close_s));
+    ext.extend_from_slice(&pg_msg(b'H', &[]));
+    ext.extend_from_slice(&pg_msg(b'S', &[]));
+    ext.extend_from_slice(&pg_msg(b'X', &[]));
+
+    // 3. Authenticated + maintenance-allowed transcript (`0xFE` mode prefix, flags = 0b11).
+    let mut authed = vec![0xFE, 0x03];
+    authed.extend_from_slice(&pg_startup(&[("user", "rizz")]));
+    authed.extend_from_slice(&pg_msg(b'p', b"secret\0"));
+    authed.extend_from_slice(&pg_msg(b'Q', b"CHECKPOINT\0"));
+    authed.extend_from_slice(&pg_msg(b'Q', b"COMPACT TABLE items\0"));
+    authed.extend_from_slice(&pg_msg(b'X', &[]));
+
+    // 4. CancelRequest packet.
+    let mut cancel = Vec::new();
+    cancel.extend_from_slice(&16i32.to_be_bytes());
+    cancel.extend_from_slice(&80_877_102i32.to_be_bytes());
+    cancel.extend_from_slice(&42u32.to_be_bytes());
+    cancel.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+
+    vec![
+        ("pgwire_simple_ssl", simple),
+        ("pgwire_extended_portal", ext),
+        ("pgwire_auth_maintenance", authed),
+        ("pgwire_cancel_request", cancel),
+    ]
+}
