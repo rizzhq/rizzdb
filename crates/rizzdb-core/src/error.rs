@@ -287,6 +287,13 @@ pub enum Error {
         /// Why permission was denied.
         message: String,
     },
+    /// An online ordered-index build failed permanently (`CatalogChange::IndexFailed`; ADR-0030).
+    IndexBuildFailed {
+        /// The index whose build failed.
+        index: IndexId,
+        /// Why the build failed.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -416,6 +423,9 @@ impl std::fmt::Display for Error {
             Self::TaskPanicked { message } => write!(f, "a background task panicked: {message}"),
             Self::QueryCancelled { reason } => write!(f, "query cancelled: {reason}"),
             Self::PermissionDenied { message } => write!(f, "permission denied: {message}"),
+            Self::IndexBuildFailed { index, reason } => {
+                write!(f, "ordered index {index} build failed: {reason}")
+            }
         }
     }
 }

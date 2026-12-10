@@ -62,10 +62,16 @@ pub struct LsmConfig {
     pub level_ratio: u64,
     /// L0 runs that trigger an L0 compaction (4).
     pub l0_trigger: usize,
+    /// L0 runs at which proportional writer slowdown starts before `l0_stop` (8; 0 disables L0
+    /// slowdown; ADR-0014).
+    pub l0_slowdown: usize,
     /// L0 runs that stall writes (12; item 6).
     pub l0_stop: usize,
     /// Frozen memtables that stall writes (2; a soft limit, review 13b-8).
     pub max_frozen: usize,
+    /// Maximum pacing delay per commit in the slowdown stage before `WriteStalled` (2 ms;
+    /// `Duration::ZERO` disables pacing sleep; ADR-0014).
+    pub slowdown_max_delay: std::time::Duration,
     /// ADR-0037 decision 2: level 0 is merged into level 1 once `bytes(L0) ×
     /// l0_overlap_ratio` reaches the overlapping level-1 bytes; below that, tiered intra-L0
     /// merges, and a pair merge at `l0_stop − 2` runs. The default, 2, was set by exit 3's
@@ -164,7 +170,7 @@ impl Default for LsmConfig {
 
 impl LsmConfig {
     /// The spec's defaults (256 MiB budget, 4 KiB blocks, 8 MiB runs, L1 32 MiB, L0 trigger
-    /// 4, stop 12), whatever `RIZZDB_LSM_TINY` says.
+    /// 4, slowdown 8, stop 12), whatever `RIZZDB_LSM_TINY` says.
     pub fn standard() -> Self {
         Self {
             memory_budget: 256 << 20,
@@ -174,8 +180,10 @@ impl LsmConfig {
             level_base_bytes: 32 << 20,
             level_ratio: 10,
             l0_trigger: 4,
+            l0_slowdown: 8,
             l0_stop: 12,
             max_frozen: 2,
+            slowdown_max_delay: std::time::Duration::from_millis(2),
             l0_overlap_ratio: rizzdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO,
             checkpoint_wal_bytes: 64 << 20,
             stall_timeout: std::time::Duration::from_secs(60),
@@ -308,6 +316,21 @@ impl LsmConfig {
             return 0;
         }
         self.memory_budget / 2
+    }
+
+    /// Effective L0 run count at which proportional writer slowdown begins before `l0_stop`, or
+    /// `None` when disabled (`l0_slowdown == 0`) or when `l0_trigger + 1 >= l0_stop` (`ADR-0014`).
+    pub fn effective_l0_slowdown(&self) -> Option<usize> {
+        let stop = self.l0_stop.max(1);
+        if self.l0_slowdown == 0 {
+            return None;
+        }
+        let min_slowdown = self.l0_trigger.max(1).saturating_add(1);
+        if min_slowdown >= stop {
+            return None;
+        }
+        let s = self.l0_slowdown.max(min_slowdown);
+        (s < stop).then_some(s)
     }
 
     pub(super) fn compaction(&self) -> CompactionConfig {

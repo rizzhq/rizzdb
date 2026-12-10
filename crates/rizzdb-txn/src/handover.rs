@@ -345,16 +345,29 @@ impl EngineInner {
 
     /// A rebuild request (commit section): retires `rep`'s writer, then `Registered`, the
     /// empty root and `epoch += 1`; its task rebuilds it through the handover. Clears `Failed`.
+    #[cfg(test)]
     pub(crate) fn request_sync_rebuild<T: HasLower + Send + Sync + 'static>(
         &self,
         rep: RepId,
         shared: &RepShared<T>,
+    ) -> rizzdb_core::Result<()> {
+        self.request_sync_rebuild_with(rep, shared, || {})
+    }
+
+    /// [`Self::request_sync_rebuild`] with `on_reset` executed inside `CommitSection` before
+    /// incrementing `shared`'s epoch.
+    pub(crate) fn request_sync_rebuild_with<T: HasLower + Send + Sync + 'static>(
+        &self,
+        rep: RepId,
+        shared: &RepShared<T>,
+        on_reset: impl FnOnce(),
     ) -> rizzdb_core::Result<()> {
         let Some(mut guard) = self.commit_section() else {
             return Err(rizzdb_core::Error::Poisoned);
         };
         let section = &mut *guard;
         section.sync.retire(rep);
+        on_reset();
         section.sync.retired.push(shared.reset(&self.locks));
         drop(guard);
         self.reconcile_memory_budget();

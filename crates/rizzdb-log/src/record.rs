@@ -44,6 +44,9 @@ impl Record {
                     CatalogChange::DropIndex { index } => format!("drop index {index}"),
                     CatalogChange::DropTable { table } => format!("drop table {table}"),
                     CatalogChange::IndexReady { index } => format!("index {index} ready"),
+                    CatalogChange::IndexFailed { index, reason } => {
+                        format!("index {index} failed: {reason}")
+                    }
                 };
                 format!("catalog record at commit_ts {} ({change})", c.commit_ts)
             }
@@ -128,6 +131,13 @@ pub enum CatalogChange {
     IndexReady {
         /// The index.
         index: rizzdb_core::IndexId,
+    },
+    /// An ordered index build failed permanently (change tag 10; ADR-0030).
+    IndexFailed {
+        /// The index.
+        index: rizzdb_core::IndexId,
+        /// Why the build failed.
+        reason: String,
     },
     /// `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5; ADR-0020).
     AlterTable {

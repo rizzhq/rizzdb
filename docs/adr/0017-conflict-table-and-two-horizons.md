@@ -5,6 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0023, ADR-0025, ADR-0029, ADR-0037]
 note: "(table part, Phase 8; horizons and pin policy, Phase 10)"
+issues: [ISS-0051]
 ---
 
 # ADR-0017 — Recent-change table for conflicts, and two horizons
@@ -121,3 +122,10 @@ The body above is unchanged. What it says that is no longer true:
 - With three watermarks the table is written in the sequence step (ADR-0023 decisions 1–2).
 - The flushing bullet (pins older than 60 s) is replaced by ADR-0037's rules (already noted below).
 - **Unstated condition:** the horizons advance, and the table is pruned, only when `gc()` is called; no engine task calls it. An engine-owned maintenance driver is a P3 Phase 30b item.
+
+### 2026-12-10, ISS-0051
+
+Extends long-snapshot GC and bitmap-index dirty-set (`D`) maintenance:
+- **`O(log |D|)` dirty-set retention accounting:** `PMap` maintains exact subtree key counts (`PMap::count_le`), and `EngineInner::retained_bytes` / `RetentionStats::retained_bytes` include attached bitmap-index dirty-set entries in `(horizons.version, horizons.conflict]` (`DIRTY_ROW_BYTES = 224` per dirty position-row entry), allowing `gc()` to revoke expired-guarantee read-only horizon holders under `PinPolicy::retention_budget` even on `INSERT`-only workloads with zero superseded authority row versions.
+- **Stationary-horizon prune watermark (`IndexShared::pruned_through`):** Each bitmap position records the highest `horizon.min(visible_ts)` cleanly pruned with zero skipped rows (reset on attach, disconnect, rebuild, or drop), preventing `maintain_index` and `prune_indexes` from spinning in `size_prunes`, re-walking LSM version chains, or taking `CommitSection` while `version_horizon` is stationary.
+- **Protected-snapshot dirty shedding (`EngineConfig::max_index_dirty_bytes` = `64 MiB`):** When an attached bitmap index's `dirty_bytes` exceeds `max_index_dirty_bytes`, maintenance first prunes at the live `horizons.version` (waking `StorageTask::Gc` instead of shedding ahead of revocation if an expired-guarantee read-only snapshot holds `horizons.version` over `retention_budget`), and if a protected snapshot still keeps `dirty_bytes` above `max_index_dirty_bytes`, sheds `D` by pruning all positions of that index up to `visible_ts` (`IndexStats::dirty_shed_prunes`), advancing `IndexRoot::lower` so memory stays bounded while the protected snapshot remains unrevoked and falls back to the table authority via `NotCovered`.

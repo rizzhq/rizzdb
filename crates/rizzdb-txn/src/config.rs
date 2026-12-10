@@ -278,6 +278,12 @@ pub struct EngineConfig {
     /// Maximum distinct live values per bitmap-index position (`16_777_216` default, capped at
     /// `u32::MAX − 1`; exceeding it fails the build or disconnects the index without panicking).
     pub max_index_codes: u32,
+    /// Soft per-bitmap-index dirty-set byte bound (default `64 MiB`; ADR-0017): when a protected
+    /// snapshot holds `version_horizon` and an attached bitmap index's dirty-set footprint still
+    /// exceeds this bound after pruning at `version_horizon`, maintenance sheds `D` by pruning the
+    /// index up to `visible_ts` (advancing `IndexRoot::lower` while keeping the protected snapshot
+    /// alive via table fallback).
+    pub max_index_dirty_bytes: u64,
     /// The most rows a batch of a batch stream holds (`Txn::table_columns`, `Txn::rows`;
     /// default 8 192).
     pub stream_batch_rows: usize,
@@ -291,6 +297,9 @@ pub struct EngineConfig {
 
 /// Default `EngineConfig::max_index_codes` (`16_777_216` live distinct values per index position).
 pub const DEFAULT_MAX_INDEX_CODES: u32 = 16_777_216;
+
+/// Default `EngineConfig::max_index_dirty_bytes` (`64 MiB`).
+pub const DEFAULT_MAX_INDEX_DIRTY_BYTES: u64 = 64 << 20;
 
 /// **Test only:** the test-only and fault-injection settings of [`EngineConfig`];
 /// `rizzdb-bench` sets `work_batch` and `load_representations` for measurements. The default
@@ -408,6 +417,7 @@ impl Default for EngineConfig {
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
             max_index_codes: DEFAULT_MAX_INDEX_CODES,
+            max_index_dirty_bytes: DEFAULT_MAX_INDEX_DIRTY_BYTES,
             stream_batch_rows: 8_192,
             #[cfg(feature = "testing")]
             test: TestHooks::default(),
@@ -436,6 +446,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
             .field("max_index_codes", &self.max_index_codes)
+            .field("max_index_dirty_bytes", &self.max_index_dirty_bytes)
             .field("stream_batch_rows", &self.stream_batch_rows);
         #[cfg(feature = "testing")]
         d.field("test", &self.test);

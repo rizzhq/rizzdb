@@ -1232,6 +1232,11 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                     w.u8(9);
                     w.u32(table.get());
                 }
+                CatalogChange::IndexFailed { index, reason } => {
+                    w.u8(10);
+                    w.u32(index.get());
+                    w.str(reason);
+                }
             }
         }
     }
@@ -1331,7 +1336,8 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                         column: ColumnId::new(r.u16()?),
                     },
                 },
-                // Drops and readiness (ADR-0030; structure only; `validate_meta` checks them).
+                // Drops, readiness, and permanent build failure (ADR-0030; structure only;
+                // `validate_meta` checks them).
                 6 => CatalogChange::DropIndex {
                     index: IndexId::new(r.u32()?),
                 },
@@ -1340,6 +1346,10 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                 },
                 9 => CatalogChange::DropTable {
                     table: TableId::new(r.u32()?),
+                },
+                10 => CatalogChange::IndexFailed {
+                    index: IndexId::new(r.u32()?),
+                    reason: r.str()?,
                 },
                 // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
                 // are no longer catalog changes.
@@ -1507,21 +1517,27 @@ pub(crate) mod strategies {
                         }),
                     }
                 )),
-            // Readiness and drops.
-            (any::<u64>(), any::<u64>(), any::<u32>(), 0u8..2).prop_map(|(ts, cv, id, kind)| {
-                Record::Catalog(CatalogRecord {
-                    commit_ts: Timestamp::new(ts),
-                    catalog_version: CatalogVersion::new(cv),
-                    change: match kind {
-                        0 => CatalogChange::DropIndex {
-                            index: IndexId::new(id),
+            // Readiness, failures, and drops.
+            (any::<u64>(), any::<u64>(), any::<u32>(), 0u8..3, ".{0,16}").prop_map(
+                |(ts, cv, id, kind, reason)| {
+                    Record::Catalog(CatalogRecord {
+                        commit_ts: Timestamp::new(ts),
+                        catalog_version: CatalogVersion::new(cv),
+                        change: match kind {
+                            0 => CatalogChange::DropIndex {
+                                index: IndexId::new(id),
+                            },
+                            1 => CatalogChange::IndexReady {
+                                index: IndexId::new(id),
+                            },
+                            _ => CatalogChange::IndexFailed {
+                                index: IndexId::new(id),
+                                reason,
+                            },
                         },
-                        _ => CatalogChange::IndexReady {
-                            index: IndexId::new(id),
-                        },
-                    },
-                })
-            }),
+                    })
+                },
+            ),
             // The three schema changes.
             (any::<u64>(), any::<u64>(), any::<u32>(), schema_change()).prop_map(
                 |(ts, cv, table, change)| Record::Catalog(CatalogRecord {
@@ -2159,12 +2175,24 @@ mod tests {
         });
         assert_eq!(encode_record(&drop_tbl), head(9));
         assert_eq!(decode_record(&head(9)), Ok(drop_tbl));
-        let mut unknown = head(10);
+        let idx_failed = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(3),
+            change: CatalogChange::IndexFailed {
+                index: IndexId::new(1),
+                reason: "bad".to_owned(),
+            },
+        });
+        let mut expected = head(10);
+        expected.extend_from_slice(&[3, 0, 0, 0, b'b', b'a', b'd']);
+        assert_eq!(encode_record(&idx_failed), expected);
+        assert_eq!(decode_record(&expected), Ok(idx_failed));
+        let mut unknown = head(11);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 10")
+                .contains("invalid catalog change tag 11")
         );
     }
 
@@ -2413,6 +2441,16 @@ mod tests {
             assert_eq!(encode_record(&record), expected);
             assert_eq!(decode_record(&expected), Ok(record));
         }
+        let failed = rec(CatalogChange::IndexFailed {
+            index: IndexId::new(0x0102),
+            reason: "bad crc".to_owned(),
+        });
+        let mut expected_failed = head(10);
+        expected_failed.extend_from_slice(&0x0102u32.to_le_bytes());
+        expected_failed.extend_from_slice(&7u32.to_le_bytes());
+        expected_failed.extend_from_slice(b"bad crc");
+        assert_eq!(encode_record(&failed), expected_failed);
+        assert_eq!(decode_record(&expected_failed), Ok(failed));
         // Tags 1 and 7 (removed column projection create/drop, ADR-0035) are invalid in
         // payload format 6 (the WAL's corruption error).
         for tag in [1u8, 7] {

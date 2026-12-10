@@ -334,12 +334,20 @@ impl DurableState {
             put_index_def(w, def);
             w.u64(created_at.get());
         }
-        // Readiness and drops, each `(id, ts)`.
+        // Readiness and drops, each `(id, ts)`; failures follow when non-empty.
         for map in [&self.lifecycle.index_ready, &self.lifecycle.index_dropped] {
             w.len(map.len());
             for (id, ts) in map {
                 w.u32(id.get());
                 w.u64(ts.get());
+            }
+        }
+        if !self.lifecycle.index_failed.is_empty() {
+            w.len(self.lifecycle.index_failed.len());
+            for (id, (ts, reason)) in &self.lifecycle.index_failed {
+                w.u32(id.get());
+                w.u64(ts.get());
+                w.str(reason);
             }
         }
     }
@@ -410,8 +418,8 @@ impl DurableState {
             validate_index(&state, &def, Some(created_at))?;
             state.indexes.insert(def.id, (def, created_at));
         }
-        // Readiness and drops, validated as the records would be (in timestamp order,
-        // so a drop of a ready index follows its readiness).
+        // Readiness, failures, and drops, validated as the records would be (in timestamp order,
+        // so a drop of a ready or failed index follows its lifecycle step).
         let mut changes: Vec<(Timestamp, CatalogChange)> = Vec::new();
         let n = r.count(12)?;
         for _ in 0..n {
@@ -426,13 +434,27 @@ impl DurableState {
             let index = IndexId::new(r.u32()?);
             changes.push((Timestamp::new(r.u64()?), CatalogChange::DropIndex { index }));
         }
+        if r.remaining() > 0 {
+            let n = r.count(16)?;
+            if n == 0 {
+                return Err("empty index_failed section".to_owned());
+            }
+            for _ in 0..n {
+                let index = IndexId::new(r.u32()?);
+                let ts = Timestamp::new(r.u64()?);
+                let reason = r.str()?;
+                changes.push((ts, CatalogChange::IndexFailed { index, reason }));
+            }
+        }
         changes.sort_by_key(|(ts, _)| *ts);
         for (ts, change) in changes {
             if ts > visible_ts {
                 return Err(format!("{change:?} after the checkpoint"));
             }
             let created = match &change {
-                CatalogChange::DropIndex { index } | CatalogChange::IndexReady { index } => {
+                CatalogChange::DropIndex { index }
+                | CatalogChange::IndexReady { index }
+                | CatalogChange::IndexFailed { index, .. } => {
                     state.indexes.get(index).map(|(_, t)| *t)
                 }
                 _ => None,
@@ -453,6 +475,7 @@ impl DurableState {
         let mut created: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
         created.extend(state.indexes.values().map(|(_, ts)| *ts));
         created.extend(state.lifecycle.index_ready.values().copied());
+        created.extend(state.lifecycle.index_failed.values().map(|(ts, _)| *ts));
         created.extend(state.lifecycle.index_dropped.values().copied());
         created.sort();
         if created.windows(2).any(|w| w[0] == w[1]) {
@@ -829,6 +852,62 @@ mod tests {
                 .map(|(i, _)| *i)
                 .collect::<Vec<_>>(),
             vec![IndexId::new(1)]
+        );
+
+        // `IndexFailed` is valid only on a live unready ordered index, round-trips through
+        // `DurableState`, blocks `IndexReady` and duplicate `IndexFailed`, and permits `DropIndex`.
+        let mut sf = DurableState::default();
+        sf.validate_and_apply(&create(1, 0, "t")).unwrap();
+        let ord_def = IndexDef {
+            id: IndexId::ZERO,
+            name: "ord_k".to_owned(),
+            table: TableId::ZERO,
+            kind: rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: false,
+            },
+        };
+        let bm_def = IndexDef {
+            id: IndexId::new(1),
+            name: "bm_k".to_owned(),
+            table: TableId::ZERO,
+            kind: rizzdb_core::IndexKind::Bitmap {
+                columns: vec![rizzdb_core::BitmapColumn::plain(ColumnId::ZERO)],
+            },
+        };
+        sf.validate_and_apply(&cat(2, 2, CatalogChange::CreateIndex(ord_def)))
+            .unwrap();
+        sf.validate_and_apply(&cat(3, 3, CatalogChange::CreateIndex(bm_def)))
+            .unwrap();
+        let failed = |i: u32| CatalogChange::IndexFailed {
+            index: IndexId::new(i),
+            reason: "corrupt run".to_owned(),
+        };
+        assert!(err(&sf, cat(4, 4, failed(1))).contains("not an ordered index"));
+        assert!(err(&sf, cat(4, 4, failed(9))).contains("unknown index"));
+        sf.validate_and_apply(&cat(4, 4, failed(0))).unwrap();
+        assert!(err(&sf, cat(5, 5, failed(0))).contains("already failed"));
+        assert!(err(&sf, cat(5, 5, ready(0))).contains("already failed"));
+        assert!(err(&sf, drop_v(5, 5)).contains("used by an index"));
+        let mut w = Writer::new();
+        sf.encode(&mut w);
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        let decoded = DurableState::decode(&mut r).unwrap();
+        r.finish().unwrap();
+        assert_eq!(decoded, sf);
+        sf.validate_and_apply(&cat(5, 5, drop_index(0))).unwrap();
+        assert!(err(&sf, cat(6, 6, failed(0))).contains("is dropped"));
+        sf.validate_and_apply(&drop_v(6, 6)).unwrap();
+
+        let mut clean_w = Writer::new();
+        base().encode(&mut clean_w);
+        clean_w.u32(0);
+        assert!(
+            DurableState::decode(&mut Reader::new(&clean_w.into_bytes()))
+                .unwrap_err()
+                .contains("empty index_failed")
         );
     }
 

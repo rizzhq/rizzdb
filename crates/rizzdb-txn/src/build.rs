@@ -346,7 +346,9 @@ impl EngineInner {
             self.end_build(i);
             return (Step::Done, None);
         }
-        if latest.catalog.index_dropped(version, i) {
+        if latest.catalog.index_dropped(version, i)
+            || latest.catalog.index_failed(version, i).is_some()
+        {
             let files = std::mem::take(&mut job.files);
             if let Some(lsm) = self.storage_of(job.table) {
                 lsm.retire_files(&files);
@@ -368,12 +370,16 @@ impl EngineInner {
             Ok(Advance::Stepped) => (Step::Progress, None),
             Ok(Advance::Waiting) => (Step::Idle, None),
             Ok(Advance::Failed(e)) => {
-                // ADR-0030 decision 5: the failure is recorded, then the index dropped
-                // (`DropIndex`), outside the job's mutex and the maintenance rank.
+                // ADR-0030 decision 5: drop the index (`DropIndex`) and publish `e` into
+                // `build_failures` atomically inside `publish_ddl`, outside the job's mutex and
+                // the maintenance rank.
                 drop(job);
                 drop(_rank);
-                self.record_build_failure(i, e);
-                let _ = self.drop_index(i);
+                if let Err(ddl_err) = self.drop_index_with_failure(i, Some(e))
+                    && !matches!(ddl_err, Error::UnknownIndex { .. })
+                {
+                    self.record_build_failure(i, ddl_err);
+                }
                 (Step::Done, None)
             }
             Ok(Advance::NeedsCheckpoint) => {
@@ -388,14 +394,24 @@ impl EngineInner {
             }
             Err(Error::Poisoned | Error::Closed) => (Step::Done, None),
             Err(e) if !retryable(&e) => {
-                // Review of 6b/7a (4): a permanent error ends the build; `wait_index_ready`
-                // returns it. The index stays `Building` until it is dropped.
+                // ADR-0030: a permanent error ends the build and commits `IndexFailed` (publishing
+                // `e` into `build_failures` atomically after the index tree is detached and the
+                // WAL record is durable, before waking `wait_index_ready`). Concurrent
+                // `drop_index` / `drop_table` races return `UnknownIndex` / `UnknownTable` and
+                // exit cleanly without recording a build failure.
                 let files = std::mem::take(&mut job.files);
                 if let Some(lsm) = self.storage_of(job.table) {
                     lsm.retire_files(&files);
                 }
                 drop(job);
-                self.record_build_failure(i, e);
+                drop(_rank);
+                if matches!(e, Error::UnknownIndex { .. } | Error::UnknownTable { .. }) {
+                    self.end_build(i);
+                    return (Step::Done, None);
+                }
+                if let Err(ddl_err) = self.index_failed(i, e) {
+                    self.record_build_failure(i, ddl_err);
+                }
                 self.end_build(i);
                 (Step::Done, None)
             }
@@ -779,7 +795,10 @@ impl EngineInner {
         let version = catalog.latest_catalog_version();
         for entry in &catalog.indexes {
             let def = &entry.def;
-            if !def.is_ordered() || catalog.index_dropped(version, def.id) {
+            if !def.is_ordered()
+                || catalog.index_dropped(version, def.id)
+                || catalog.index_failed(version, def.id).is_some()
+            {
                 continue;
             }
             let Some(table_handle) = store.tables.get(&def.table) else {
@@ -805,9 +824,9 @@ impl EngineInner {
     /// # Errors
     ///
     /// `UnknownIndex` (also once dropped), `Unsupported` for a bitmap index, `Poisoned`, the
-    /// build's failure (item 7b: `UniqueViolation`), `NotCovered` when `timeout` passes
-    /// first, or `Closed` once the engine is closed (no task finishes the build any
-    /// more; the close wakes this wait).
+    /// build's failure (`UniqueViolation`, `IndexBuildFailed`, or the in-session build error),
+    /// `NotCovered` when `timeout` passes first, or `Closed` once the engine is closed (no task
+    /// finishes the build any more; the close wakes this wait).
     pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
         let deadline = self.clock().now().saturating_add(timeout);
         loop {
@@ -833,6 +852,12 @@ impl EngineInner {
             }
             if store.catalog.index_dropped(version, i) {
                 return Err(Error::UnknownIndex { index: i });
+            }
+            if let Some((_, reason)) = store.catalog.index_failed(version, i) {
+                return Err(Error::IndexBuildFailed {
+                    index: i,
+                    reason: reason.to_owned(),
+                });
             }
             if self.poisoned() {
                 return Err(Error::Poisoned);

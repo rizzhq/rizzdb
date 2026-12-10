@@ -214,16 +214,18 @@ impl EngineInner {
         stats
     }
 
-    /// Retained bytes of every authority between `horizons` (ADR-0017).
-    fn retained_bytes(&self, horizons: Horizons) -> u64 {
-        self.tables()
+    /// Retained bytes of every authority and bitmap-index dirty set between `horizons` (ADR-0017).
+    pub(crate) fn retained_bytes(&self, horizons: Horizons) -> u64 {
+        let authority_bytes: u64 = self
+            .tables()
             .iter()
             .map(|t| t.gc.retained_bytes(horizons.version, horizons.conflict))
-            .sum()
+            .fold(0u64, u64::saturating_add);
+        authority_bytes.saturating_add(self.index_dirty_retained_bytes(horizons))
     }
 
     /// Live data size of every authority.
-    fn live_bytes(&self) -> u64 {
+    pub(crate) fn live_bytes(&self) -> u64 {
         self.tables().iter().map(|t| t.gc.live_bytes()).sum()
     }
 

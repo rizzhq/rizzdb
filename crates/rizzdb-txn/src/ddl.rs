@@ -623,6 +623,12 @@ impl EngineInner {
             if store.catalog.index_dropped(latest, i) {
                 return Err(Error::UnknownIndex { index: i });
             }
+            if let Some((_, reason)) = store.catalog.index_failed(latest, i) {
+                return Err(Error::IndexBuildFailed {
+                    index: i,
+                    reason: reason.to_owned(),
+                });
+            }
             if let Some(t1) = store.catalog.index_ready(latest, i) {
                 return Ok(t1);
             }
@@ -656,6 +662,80 @@ impl EngineInner {
         Ok(ready_ts)
     }
 
+    /// Commits `IndexFailed` for ordered index `i` in a drained section when its online build hits
+    /// a permanent non-retryable error (ADR-0030): detaches the index tree from the table
+    /// authority so future writes do not feed an unbuildable tree, publishes `err` for in-session
+    /// `wait_index_ready` callers atomically with the catalog publication, and keeps the index
+    /// definition in the catalog until `drop_index` (or table drop/truncate) removes it.
+    ///
+    /// Returns `Ok(None)` if the index was concurrently dropped, marked ready, or already failed.
+    pub(crate) fn index_failed(&self, i: IndexId, err: Error) -> Result<Option<Timestamp>> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let (version, table) = {
+            let store = &section.catalog;
+            let latest = store.catalog.latest_catalog_version();
+            let Ok(def) = store.catalog.index_def(latest, i) else {
+                return Ok(None);
+            };
+            if !def.is_ordered()
+                || store.catalog.index_dropped(latest, i)
+                || store.catalog.index_ready(latest, i).is_some()
+                || store.catalog.index_failed(latest, i).is_some()
+            {
+                return Ok(None);
+            }
+            let Some(table) = store.tables.get(&def.table).cloned() else {
+                return Ok(None);
+            };
+            (latest.next(), table)
+        };
+        let reason = err.to_string();
+        let fail_ts = section.durable.meta().visible_ts.next();
+        let failed = Record::Catalog(CatalogRecord {
+            commit_ts: fail_ts,
+            catalog_version: version,
+            change: CatalogChange::IndexFailed {
+                index: i,
+                reason: reason.clone(),
+            },
+        });
+        self.ddl_append(&mut section, &failed, "index_failed")?;
+        section.push_history(&failed);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        table.sink.index_dropped(i, fail_ts);
+        let reason_arc: std::sync::Arc<str> = std::sync::Arc::from(reason.as_str());
+        let previous = self.publish_ddl(
+            &mut section,
+            fail_ts,
+            |next| {
+                next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                    commit_ts: fail_ts,
+                    version,
+                    change: crate::catalog::Lifecycle::IndexFailed(i, reason_arc),
+                });
+            },
+            |section| {
+                self.builds
+                    .build_failures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(i, err);
+                section.publish(&failed, &[]);
+            },
+        );
+        drop(section);
+        drop(previous);
+        self.reconcile_memory_budget();
+        self.lsm_env.progress.bump();
+        Ok(Some(fail_ts))
+    }
+
     /// Drops index `i`, bitmap or ordered, in a drained section (ADR-0030 decision 7):
     /// `DropIndex` at `ts`, after which every read of it answers `NotCovered` (older snapshots
     /// included) and the automatic planner falls back. A bitmap index's writer leaves the
@@ -669,6 +749,17 @@ impl EngineInner {
     ///
     /// `UnknownIndex` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
     pub fn drop_index(&self, i: IndexId) -> Result<Timestamp> {
+        self.drop_index_with_failure(i, None)
+    }
+
+    /// [`Self::drop_index`], either clearing any prior `build_failures` entry on explicit drop
+    /// (`auto_failure == None`) or atomically recording `Some(err)` when an online unique-index
+    /// build auto-drops on `UniqueViolation` (ADR-0030 decision 5).
+    pub(crate) fn drop_index_with_failure(
+        &self,
+        i: IndexId,
+        auto_failure: Option<Error>,
+    ) -> Result<Timestamp> {
         let rep = RepId::Index(i);
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
@@ -721,7 +812,23 @@ impl EngineInner {
                 // empties and its epoch moves, so a build in progress cannot attach.
                 section.sync.retire(rep);
                 if let Some(s) = self.index_state(i) {
+                    s.clear_cached_bytes();
                     section.sync.retired.push(s.rep.reset(&locks));
+                }
+                {
+                    let mut failures = self
+                        .builds
+                        .build_failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match auto_failure {
+                        Some(err) => {
+                            failures.insert(i, err);
+                        }
+                        None => {
+                            failures.remove(&i);
+                        }
+                    }
                 }
                 section.publish(&record, &[]);
             },
@@ -892,13 +999,21 @@ impl EngineInner {
                 }
             },
             |section| {
+                let mut failures = self
+                    .builds
+                    .build_failures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for old_idx in &old_indexes {
+                    failures.remove(&old_idx.id);
                     let rep = RepId::Index(old_idx.id);
                     section.sync.retire(rep);
                     if let Some(s) = self.index_state(old_idx.id) {
+                        s.clear_cached_bytes();
                         section.sync.retired.push(s.rep.reset(&locks));
                     }
                 }
+                drop(failures);
                 for (_, _, rec, _) in &records {
                     section.publish(rec, &[]);
                 }
@@ -1094,7 +1209,11 @@ impl EngineInner {
 
             let base_idx = store.catalog.indexes.len();
             let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(old_idx_defs.len());
-            for (offset, old_idx) in old_idx_defs.iter().enumerate() {
+            for old_idx in old_idx_defs
+                .iter()
+                .filter(|idx| store.catalog.index_failed(latest, idx.id).is_none())
+            {
+                let offset = new_idx_defs.len();
                 let new_idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
                     Error::InvalidSchema {
                         message: "too many indexes".to_owned(),
@@ -1356,10 +1475,21 @@ impl EngineInner {
                 }
             },
             |section| {
+                {
+                    let mut failures = self
+                        .builds
+                        .build_failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for old_idx in &old_indexes {
+                        failures.remove(&old_idx.id);
+                    }
+                }
                 for old_idx in &old_indexes {
                     let rep = RepId::Index(old_idx.id);
                     section.sync.retire(rep);
                     if let Some(s) = self.index_state(old_idx.id) {
+                        s.clear_cached_bytes();
                         section.sync.retired.push(s.rep.reset(&locks));
                     }
                 }

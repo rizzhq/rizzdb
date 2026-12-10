@@ -69,18 +69,21 @@ impl StorageProgress {
     }
 
     /// Sleeps while the generation is still `seen`: until a bump, or at most `slice` of real
-    /// time (under loom: until a bump).
-    pub fn wait_unchanged(&self, seen: u64, slice: Duration) {
+    /// time (under loom: until a bump). Returns `true` when the wait timed out without a
+    /// generation bump.
+    pub fn wait_unchanged(&self, seen: u64, slice: Duration) -> bool {
         let g = rizzdb_base::sync::lock(&self.generation);
         if *g != seen {
-            return;
+            return false;
         }
         #[cfg(not(loom))]
-        drop(
-            self.changed
+        {
+            let (g, res) = self
+                .changed
                 .wait_timeout(g, slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g == seen && res.timed_out()
+        }
         #[cfg(loom)]
         {
             let _ = slice;
@@ -89,6 +92,7 @@ impl StorageProgress {
                     .wait(g)
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            false
         }
     }
 }
@@ -126,6 +130,8 @@ pub(crate) struct StorageCounters {
     pub task_checkpoints: StdAtomicU64,
     /// Checkpoints storage tasks ran for a dead checkpoint task.
     pub storage_task_checkpoints: StdAtomicU64,
+    pub slowdowns: StdAtomicU64,
+    pub slowdown_nanos: StdAtomicU64,
     pub stalls: StdAtomicU64,
     pub stall_timeouts: StdAtomicU64,
     pub stall_nanos: StdAtomicU64,
@@ -341,6 +347,10 @@ pub struct LsmStats {
     pub help_failures: u64,
     /// The checkpoint task panicked (the storage tasks run due checkpoints instead).
     pub checkpoint_task_dead: bool,
+    /// Commits that entered the slowdown stage before the commit section (`ADR-0014`).
+    pub slowdowns: u64,
+    /// Total slowdown pacing time (clock seam; `ADR-0014`).
+    pub slowdown_nanos: u64,
     /// Commits that stalled.
     pub stalls: u64,
     /// Stalls that ended with `WriteStalled`.
@@ -436,6 +446,8 @@ impl StorageCounters {
             checkpoint_task_dead: self
                 .checkpoint_task_dead
                 .load(std::sync::atomic::Ordering::Acquire),
+            slowdowns: self.slowdowns.load(RELAXED),
+            slowdown_nanos: self.slowdown_nanos.load(RELAXED),
             stalls: self.stalls.load(RELAXED),
             stall_timeouts: self.stall_timeouts.load(RELAXED),
             stall_nanos: self.stall_nanos.load(RELAXED),
@@ -742,9 +754,10 @@ impl EngineInner {
                 .fetch_add(1, RELAXED);
             return Ok(true);
         }
-        // (4) One step of a compaction, tree by tree in list order (the row tree first).
+        // (4) One step of a compaction, prioritizing stalled and slowdown trees by L0 run count
+        // ahead of deep compactions on lower-pressure trees (`ADR-0014`).
         let mut first_error = None;
-        for tree in lsm.trees() {
+        for tree in lsm.compaction_trees() {
             match lsm.compact_step(tree, &self.checkpoint.manifest, true) {
                 Ok(CompactStep::Nothing) => {}
                 Ok(CompactStep::Busy) => *busy = true,
@@ -939,10 +952,14 @@ impl EngineInner {
         any
     }
 
+    /// Whether the storage task of `table` died (it panicked).
+    fn storage_task_dead_for(&self, table: TableId) -> bool {
+        self.storage_of(table).is_some_and(|l| l.task_dead())
+    }
+
     /// Whether the storage task of the table that clears `stall` died (it panicked).
     fn storage_task_dead(&self, stall: Stall) -> bool {
-        self.storage_of(stall.table())
-            .is_some_and(|l| l.task_dead())
+        self.storage_task_dead_for(stall.table())
     }
 
     /// Whether some table has background storage (an LSM table).
@@ -951,6 +968,86 @@ impl EngineInner {
             .tables
             .values()
             .any(|t| t.storage().is_some())
+    }
+
+    /// Proportional slowdown rule before a full write stall (`ADR-0014`): returns the target
+    /// slowdown cause (reusing `Stall` variants for the clearing table/tree) and a proportional
+    /// pacing delay in `(0, slowdown_max_delay]` (or `Duration::ZERO` when `slowdown_max_delay` is
+    /// zero). Evaluated only when `stall_of(lsm)` is `None`.
+    fn slowdown_of(&self, lsm: &LsmStorage) -> Option<(Stall, Duration)> {
+        let config = lsm.config();
+        let view = lsm.storage_view();
+        if view.corrupt {
+            return None;
+        }
+        let max_ns = nanos(config.slowdown_max_delay);
+        let scale = |num: u64, den: u64| -> Duration {
+            if max_ns == 0 || num == 0 {
+                return Duration::ZERO;
+            }
+            let den = den.max(1);
+            let ns = ((u128::from(max_ns) * u128::from(num.min(den))).div_ceil(u128::from(den)))
+                .min(u128::from(max_ns)) as u64;
+            Duration::from_nanos(ns.max(1))
+        };
+        let mut best: Option<(Stall, Duration)> = None;
+        let mut pick = |cause: Stall, delay: Duration| {
+            if best.is_none_or(|(_, d)| delay > d) {
+                best = Some((cause, delay));
+            }
+        };
+
+        // (a) Frozen memtable approaching `max_frozen`: `frozen + 1 == max_frozen` (when
+        // `max_frozen >= 2`) and the active memtable is at least half full.
+        let max_frozen = config.max_frozen.max(1);
+        let mem_target = config.memtable_bytes().max(2);
+        let half_mem = mem_target / 2;
+        if max_frozen >= 2 && view.frozen + 1 == max_frozen && view.active_bytes >= half_mem {
+            let num = (view.active_bytes - half_mem).saturating_add(1) as u64;
+            let den = (mem_target - half_mem).max(1) as u64;
+            pick(Stall::Frozen(lsm.table()), scale(num, den));
+        }
+
+        // (b) Compactable tree with L0 runs in `[effective_l0_slowdown, l0_stop)`.
+        if view.compactable
+            && let (Some((tree, l0)), Some(slowdown_at)) =
+                (view.l0_slowdown, config.effective_l0_slowdown())
+        {
+            let stop = config.l0_stop.max(1);
+            let num = l0.saturating_sub(slowdown_at).saturating_add(1) as u64;
+            let den = stop.saturating_sub(slowdown_at).max(1) as u64;
+            pick(Stall::LevelZero(lsm.table(), tree), scale(num, den));
+        }
+
+        // (c) Engine-wide memtable + backfill bytes in `(3/4 * effective_wb, effective_wb]`.
+        let effective_wb = self.effective_write_buffer_bytes(config);
+        let wb_trigger = effective_wb.saturating_mul(3) / 4;
+        if self.lsm_env.counters.memtable_total() > wb_trigger {
+            let tables = self.storage_tables();
+            let mut total = 0u64;
+            let mut largest: Option<(usize, TableId)> = None;
+            for t in &tables {
+                let v = t.storage_view();
+                if v.corrupt {
+                    continue;
+                }
+                total += v.memtable_bytes as u64;
+                if v.memtable_bytes > 0 && largest.is_none_or(|(b, _)| v.memtable_bytes > b) {
+                    largest = Some((v.memtable_bytes, t.table()));
+                }
+            }
+            let combined = total.saturating_add(self.lsm_env.counters.backfill_bytes());
+            if total > 0
+                && combined > wb_trigger
+                && let Some((_, target)) = largest
+            {
+                let num = combined - wb_trigger;
+                let den = effective_wb.saturating_sub(wb_trigger).max(1);
+                pick(Stall::Budget(target), scale(num, den));
+            }
+        }
+
+        best
     }
 
     /// The stall rule for a commit writing `lsm`; corrupt tables are excluded from the global
@@ -1006,9 +1103,9 @@ impl EngineInner {
         None
     }
 
-    /// The write stall and help of `Txn::prepare` for a commit writing `table` (before the
-    /// commit mutex): returns once the stall rule clears. Nothing for a table without
-    /// background storage.
+    /// The write slowdown, stall, and help of `Txn::prepare` for a commit writing `table` (before
+    /// the commit mutex): paces proportionally in the slowdown stage (`ADR-0014`), or waits once a
+    /// full stall rule holds until it clears. Nothing for a table without background storage.
     ///
     /// # Errors
     ///
@@ -1023,7 +1120,59 @@ impl EngineInner {
         };
         let table = table.id;
         if self.stall_of(lsm).is_none() {
-            return Ok(());
+            if let Some((slowdown, delay)) = self.slowdown_of(lsm) {
+                let clock = &self.config.clock;
+                let started = clock.now();
+                let counters = &self.lsm_env.counters;
+                counters
+                    .slowdowns
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                if !self.storage_task_dead(slowdown) {
+                    self.wake_task(crate::StorageTask::Table(slowdown.table()));
+                }
+                let concurrent_bg = self
+                    .tasks
+                    .executor
+                    .as_deref()
+                    .is_some_and(|e| e.concurrent_workers() > 0)
+                    && !self.storage_task_dead(slowdown);
+                if concurrent_bg
+                    && !delay.is_zero()
+                    && self
+                        .try_help_retry_at(slowdown)
+                        .is_none_or(|at| started >= at)
+                {
+                    let deadline = started.saturating_add(delay);
+                    let progress = &self.lsm_env.progress;
+                    loop {
+                        let seen = progress.generation();
+                        if self.stall_of(lsm).is_some()
+                            || self.slowdown_of(lsm).is_none()
+                            || self.poisoned()
+                            || self.close.is_closed()
+                        {
+                            break;
+                        }
+                        let now = clock.now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let timed_out =
+                            progress.wait_unchanged(seen, deadline.saturating_since(now));
+                        if timed_out && progress.generation() == seen && clock.now() == now {
+                            // Under `SimClock` when neither storage progress nor a clock advance
+                            // occurred during the full real-time wait, do not block indefinitely
+                            // waiting for simulated time with no driver.
+                            break;
+                        }
+                    }
+                    let elapsed = clock.now().saturating_since(started);
+                    counters.slowdown_nanos.fetch_add(nanos(elapsed), RELAXED);
+                }
+            }
+            if self.stall_of(lsm).is_none() {
+                return Ok(());
+            }
         }
         let clock = self.config.clock.clone();
         let started = clock.now();
@@ -1137,6 +1286,16 @@ impl EngineInner {
         match stall {
             Stall::Frozen(_) | Stall::Budget(_) => lsm.flush_retry_at(),
             Stall::LevelZero(_, tree) => lsm.compaction_retry_at(tree),
+        }
+    }
+
+    /// Non-blocking backoff check for slowdown pacing: never blocks behind an active background
+    /// flush or compaction holding the job mutex.
+    fn try_help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
+        let lsm = self.storage_of(stall.table())?;
+        match stall {
+            Stall::Frozen(_) | Stall::Budget(_) => lsm.try_flush_retry_at(),
+            Stall::LevelZero(_, tree) => lsm.try_compaction_retry_at(tree),
         }
     }
 

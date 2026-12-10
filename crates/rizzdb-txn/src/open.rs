@@ -133,6 +133,16 @@ impl EngineInner {
                         change: Lifecycle::IndexReady(*index),
                     })
                 }
+                CatalogChange::IndexFailed { index, reason } => {
+                    store.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: r.commit_ts,
+                        version: r.catalog_version,
+                        change: Lifecycle::IndexFailed(
+                            *index,
+                            std::sync::Arc::from(reason.as_str()),
+                        ),
+                    })
+                }
                 CatalogChange::DropIndex { index } => store.catalog.add_lifecycle(LifecycleEntry {
                     commit_ts: r.commit_ts,
                     version: r.catalog_version,

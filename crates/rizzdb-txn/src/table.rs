@@ -1008,6 +1008,11 @@ impl LsmStorage {
         self.0.trees()
     }
 
+    /// The table's trees ordered by L0 compaction pressure (`ADR-0014`).
+    pub fn compaction_trees(&self) -> Vec<Tree> {
+        self.0.compaction_trees()
+    }
+
     /// Level-0 runs of `tree` in the published root.
     pub fn level0_runs(&self, tree: Tree) -> usize {
         self.0.level0_runs(tree)
@@ -1081,6 +1086,11 @@ impl LsmStorage {
         self.0.flush_retry_at()
     }
 
+    /// Non-blocking read of [`Self::flush_retry_at`] (`None` while a flush is actively running).
+    pub fn try_flush_retry_at(&self) -> Option<MonoTime> {
+        self.0.try_flush_retry_at()
+    }
+
     /// Recovery's spill of the frozen memtables, if `allowed`.
     ///
     /// # Errors
@@ -1121,6 +1131,11 @@ impl LsmStorage {
     /// When the failed compaction of `tree` may be retried.
     pub fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
         self.0.compaction_retry_at(tree)
+    }
+
+    /// Non-blocking read of [`Self::compaction_retry_at`] (`None` while `tree` is compacting).
+    pub fn try_compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
+        self.0.try_compaction_retry_at(tree)
     }
 
     /// Whether `tree` has a compaction job in memory (test hooks).

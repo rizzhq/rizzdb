@@ -4,7 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
-issues: [ISS-0145, ISS-mgeg, ISS-0043]
+issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -225,3 +225,10 @@ the non-zero header CRC guarantees that every single-bit flip in `header[0..32]`
 Refines `LsmConfig::memory_budget` accounting across `rizzdb-lsm` and `rizzdb-txn`:
 - **Explicit `KeyLog`, backfill, and `DropTable` memtable accounting:** `KeyLogRoot::heap_bytes()` now includes arena chunk pointer slices and `KeyRun` header/pointer tables; `StorageCounters::key_log_total` (`LsmStats::key_log_bytes`) tracks primary and secondary `KeyLog` memtables plus active online ordered-index backfill sort buffers (`BackfillCharge`); and `Drop for LsmAuthority` releases remaining `memtable_bytes`, `key_log_bytes`, and `Version` metadata bytes when dropped tables are reaped or the engine drops.
 - **Unified resident-structure pressure (`memory_budget / 4` share):** `ConflictTable::heap_bytes()` (`O(1)` incremental, `LsmStats::conflict_bytes`), published bitmap `IndexRoot` + writer tables + `FtsStore` + `JsonBitmapStore` (`LsmStats::index_bytes`, `RepresentationBytes::{fts, json_bitmap}`), and published `Version` metadata share the remaining `memory_budget / 4` alongside `BlockCache` (`memory_budget / 2`) and `write_buffer_bytes` (`memory_budget / 4`). When resident bytes exceed `memory_budget / 4`, `EngineInner::reconcile_memory_budget` dynamically shrinks `BlockCache::set_effective_capacity` (evicting excess cached blocks immediately outside `CommitSection`) and spills any remaining overage into `effective_write_buffer_bytes` (floored at `memtable_bytes()`, stalling only when flushable table memtables are non-empty), while `ConflictTable::prune` scales its batch 4× above `memory_budget / 16`.
+
+### 2026-12-10, ISS-0051
+
+Adds a proportional writer slowdown stage ahead of hard write stalls (`WriteStalled`) and prioritizes
+pressured secondary trees during compaction stepping:
+- **Proportional slowdown (`LsmConfig::l0_slowdown` = `8`, `slowdown_max_delay` = `2 ms`):** Before entering the full stall loop (`l0_stop`, `max_frozen`, or `> effective_write_buffer_bytes`), `EngineInner::admit_storage` detects slowdown pressure when any compactable tree of the target table has L0 runs in `[effective_l0_slowdown, l0_stop)` with an eligible `ADR-0037` `level0_rule` compaction, when `frozen + 1 == max_frozen` (`max_frozen >= 2`) with `active_bytes >= memtable_bytes() / 2`, or when engine-wide non-corrupt memtable + backfill bytes exceed `3 / 4` of `effective_write_buffer_bytes`. On slowdown, `admit_storage` increments `LsmStats::slowdowns`, wakes the pressured table's `StorageTask`, and — when concurrent background workers are active and a non-blocking `try_lock` check confirms the target job is not parked in error backoff — paces the writer proportionally up to `slowdown_max_delay` on `StorageProgress` via the `Clock` seam (waking early as soon as background progress clears the slowdown, and recording simulated/wall time in `LsmStats::slowdown_nanos`).
+- **Compaction tree priority (`LsmAuthority::compaction_trees`, `StorageView::l0_full`):** `storage_step_inner` steps trees ordered by L0 pressure tier (`>= l0_stop`, then `>= effective_l0_slowdown`, then `>= l0_trigger`, sorted by L0 run count descending and tie-broken by tree list order) rather than fixed `[Rows, Keys, Index..]` order, preventing deep `L1+` compactions on `Tree::Rows` from starving stalled or slowed secondary/key trees.

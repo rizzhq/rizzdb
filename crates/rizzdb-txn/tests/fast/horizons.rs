@@ -471,3 +471,233 @@ fn gc_of_a_hot_row_is_bounded_per_hold() {
     e.gc();
     assert_eq!(e.version_count(t), 1);
 }
+
+/// Long-snapshot bitmap dirty-set handling (ADR-0017):
+/// 1. Under a stationary `version_horizon`, repeated `maintain()` steps do not spin in
+///    `size_prunes` once unpruned entries at or below that horizon have been handled.
+/// 2. `INSERT`-only workloads include dirty-set entries in `(version_horizon, conflict_horizon]`
+///    in `RetentionStats::retained_bytes`, revoking expired-guarantee read-only snapshots over
+///    `retention_budget` even with zero superseded row versions.
+/// 3. Under a protected read-only snapshot, exceeding `EngineConfig::max_index_dirty_bytes` sheds
+///    `D` up to `visible_ts` (`dirty_shed_prunes > 0`), keeping the protected snapshot alive and
+///    exact via table fallback while fresh snapshots remain bitmap-index covered.
+#[test]
+fn stationary_horizon_skips_redundant_bitmap_size_prunes() {
+    use rizzdb_txn::{Lifecycle, Step};
+
+    let (e, t) = engine_with(lsm(EngineConfig {
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    }));
+    let (idx, _) = e.create_index("kv_v", t, ColumnId::new(1)).unwrap();
+    while e.maintain() == Step::Progress {}
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+
+    // Dirty 4 rows before the snapshot pin, then pin `held` and insert 4,200 more rows so
+    // `|D_0| > 4,096` (`PRUNE_TRIGGER_MIN`).
+    {
+        let mut tx = e.begin();
+        for k in 0..4 {
+            tx.insert(t, row(k, 1)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let held = e.begin_read_only();
+    e.gc(); // prunes `<= held` once and sets `pruned_through[0] = held.read_ts`
+    for batch in 0..21 {
+        let mut tx = e.begin();
+        for i in 0..200 {
+            let k = 4 + batch * 200 + i;
+            tx.insert(t, row(k, k % 17)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // Drain LSM storage work first so `e.maintain()` tests only representation maintenance.
+    e.checkpoint_flushing().unwrap();
+    while e.maintain_storage() {}
+
+    let size_before = e
+        .index_stats()
+        .size_prunes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..8 {
+        assert_eq!(e.maintain(), Step::Idle);
+    }
+    assert_eq!(
+        e.index_stats()
+            .size_prunes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        size_before,
+        "stationary version_horizon must not spin in redundant size_prunes"
+    );
+
+    drop(held);
+    e.gc();
+    while e.maintain() == Step::Progress {}
+    e.check_bitmap_index_fresh(idx).unwrap();
+}
+
+#[test]
+fn insert_only_bitmap_dirty_set_revokes_expired_snapshot_over_retention_budget() {
+    use rizzdb_txn::{Lifecycle, Step};
+
+    let clock = SimClock::new();
+    let cfg = lsm(EngineConfig {
+        clock: clock.clone(),
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        pin_policy: PinPolicy {
+            read_write_limit: std::time::Duration::from_secs(900),
+            read_only_guarantee: std::time::Duration::from_secs(60),
+            retention_budget: RetentionBudget::Fixed(20 * 224),
+        },
+        ..EngineConfig::default()
+    });
+    let (e, t) = engine_with(cfg);
+    let (idx, _) = e.create_index("kv_v", t, ColumnId::new(1)).unwrap();
+    while e.maintain() == Step::Progress {}
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+
+    let old_ro = e.begin_read_only();
+    // INSERT-only: zero superseded row versions in the LSM authority, 40 dirty rows in `D`.
+    {
+        let mut tx = e.begin();
+        for k in 0..40 {
+            tx.insert(t, row(k, k % 5)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let before_gc = e.retention();
+    assert_eq!(before_gc.retained_bytes, 40 * 224);
+    assert!(before_gc.retained_bytes > before_gc.budget);
+
+    // Within the 60s guarantee: `old_ro` is protected.
+    clock.advance(std::time::Duration::from_secs(30));
+    e.gc();
+    let mid = e.retention();
+    assert!(mid.over_budget);
+    assert_eq!(mid.revocations, 0);
+    assert!(old_ro.scan(t).unwrap().is_empty());
+
+    // Past the 60s guarantee: `gc()` revokes `old_ro` and prunes `D` down to zero.
+    clock.advance(std::time::Duration::from_secs(31));
+    e.gc();
+    let after = e.retention();
+    assert!(!after.over_budget);
+    assert_eq!(after.revocations, 1);
+    assert_eq!(after.retained_bytes, 0);
+    assert!(matches!(old_ro.scan(t), Err(Error::SnapshotTooOld { .. })));
+    e.check_bitmap_index_fresh(idx).unwrap();
+}
+
+#[test]
+fn protected_snapshot_sheds_bitmap_dirty_set_above_max_index_dirty_bytes() {
+    use rizzdb_txn::{Lifecycle, Step};
+
+    let clock = SimClock::new();
+    let cfg = lsm(EngineConfig {
+        clock,
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        max_index_dirty_bytes: 8 * 1024,
+        ..EngineConfig::default()
+    });
+    let (e, t) = engine_with(cfg);
+    {
+        let mut tx = e.begin();
+        for k in 0..8 {
+            tx.insert(t, row(k, 100)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let (idx, _) = e.create_index("kv_v", t, ColumnId::new(1)).unwrap();
+    while e.maintain() == Step::Progress {}
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+
+    // Without any held snapshot below `visible_ts`, exceeding `max_index_dirty_bytes` before `gc()`
+    // runs must prune at the live `horizons.version` (`dirty_shed_prunes == 0`) while keeping a
+    // snapshot taken right after those writes covered.
+    {
+        let mut tx = e.begin();
+        for k in 8..120 {
+            tx.insert(t, row(k, k % 7)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let active_ro = e.begin_read_only();
+    while e.maintain() == Step::Progress {}
+    assert_eq!(
+        e.index_stats()
+            .dirty_shed_prunes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "live-horizon pruning sufficed without shedding past active_ro"
+    );
+    assert_eq!(
+        active_ro
+            .index_lookup(idx, &Value::Int64(100))
+            .unwrap()
+            .len(),
+        8
+    );
+    drop(active_ro);
+
+    // Protected read-only snapshot (age 0 << 24h `read_only_guarantee`).
+    let protected_ro = e.begin_read_only();
+    let before_rows = protected_ro.scan(t).unwrap();
+    assert_eq!(before_rows.len(), 120);
+
+    // Push `dirty_bytes` well past `8 KiB` while `protected_ro` holds `version_horizon`.
+    {
+        let mut tx = e.begin();
+        for k in 120..340 {
+            tx.insert(t, row(k, k % 7)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    assert_eq!(e.maintain(), Step::Progress);
+    while e.maintain() == Step::Progress {}
+
+    assert!(
+        e.index_stats()
+            .dirty_shed_prunes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1,
+        "expected dirty_shed_prunes >= 1, got {:?}",
+        e.index_stats()
+    );
+    assert_eq!(
+        e.retention().revocations,
+        0,
+        "protected snapshot stays live"
+    );
+    assert_eq!(
+        protected_ro.scan(t).unwrap(),
+        before_rows,
+        "protected snapshot still reads exact pre-shed table state"
+    );
+    assert!(
+        matches!(
+            protected_ro.index_lookup(idx, &Value::Int64(100)),
+            Err(Error::NotCovered { .. })
+        ),
+        "protected snapshot below raised IndexRoot::lower falls back via NotCovered"
+    );
+
+    // Fresh snapshots remain bitmap-index covered and `D` is completely clean.
+    let fresh_ro = e.begin_read_only();
+    assert_eq!(
+        fresh_ro
+            .index_lookup(idx, &Value::Int64(100))
+            .unwrap()
+            .len(),
+        8
+    );
+    e.check_bitmap_index_fresh(idx).unwrap();
+    assert_eq!(
+        e.maintain(),
+        Step::Idle,
+        "no further shedding once D is clean"
+    );
+}

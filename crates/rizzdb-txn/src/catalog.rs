@@ -46,17 +46,20 @@ pub(crate) struct IndexEntry {
 }
 
 /// A lifecycle change to an existing index or table (ADR-0030).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
     /// An ordered index became readable.
     IndexReady(IndexId),
+    /// An ordered index build permanently failed; its tree is detached while its definition stays
+    /// until dropped.
+    IndexFailed(IndexId, Arc<str>),
     /// An index (either kind) was dropped.
     DropIndex(IndexId),
     /// A table was dropped.
     DropTable(TableId),
 }
 
-/// One `IndexReady` or `DropIndex` step.
+/// One `IndexReady`, `IndexFailed`, `DropIndex` or `DropTable` step.
 #[derive(Clone, Debug)]
 pub(crate) struct LifecycleEntry {
     pub commit_ts: Timestamp,
@@ -92,7 +95,7 @@ pub(crate) struct Catalog {
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
-    /// Readiness and drops, ascending catalog version.
+    /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
 
@@ -136,33 +139,36 @@ impl Catalog {
         t.max(i).max(l).unwrap_or(CatalogVersion::ZERO)
     }
 
-    /// Records a readiness or a drop.
+    /// Records a readiness, failure or drop.
     pub fn add_lifecycle(&mut self, entry: LifecycleEntry) {
         self.lifecycle.push(entry);
     }
 
     /// Whether `change` happened at or below `version`.
-    fn happened(&self, version: CatalogVersion, change: Lifecycle) -> Option<&LifecycleEntry> {
+    fn happened(&self, version: CatalogVersion, change: &Lifecycle) -> Option<&LifecycleEntry> {
         self.lifecycle
             .iter()
             .take_while(|e| e.version <= version)
-            .find(|e| e.change == change)
+            .find(|e| &e.change == change)
     }
 
-    /// Table `table`'s ordered indexes at `version` that are not dropped there, in id
-    /// order.
+    /// Table `table`'s ordered indexes at `version` that are neither dropped nor durably failed
+    /// there, in id order.
     pub fn ordered_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<&IndexDef> {
         self.indexes
             .iter()
             .take_while(|e| e.version <= version)
             .filter(|e| e.def.table == table && e.def.is_ordered())
-            .filter(|e| !self.index_dropped(version, e.def.id))
+            .filter(|e| {
+                !self.index_dropped(version, e.def.id)
+                    && self.index_failed(version, e.def.id).is_none()
+            })
             .map(|e| &e.def)
             .collect()
     }
 
-    /// The catalog version of table `table`'s last `CreateIndex` or `DropIndex` of an ordered
-    /// index at or below `version` (`ZERO` if none; ADR-0029 decision 5).
+    /// The catalog version of table `table`'s last `CreateIndex`, `IndexFailed` or `DropIndex` of
+    /// an ordered index at or below `version` (`ZERO` if none; ADR-0029 decision 5).
     /// A write whose snapshot's value is below the latest one is refused (`SchemaChanged`).
     pub fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
         let ordered_of_table = |i: IndexId| {
@@ -176,25 +182,51 @@ impl Catalog {
             .take_while(|e| e.version <= version)
             .filter(|e| e.def.table == table && e.def.is_ordered())
             .map(|e| e.version);
-        let dropped = self
+        let detached = self
             .lifecycle
             .iter()
             .take_while(|e| e.version <= version)
-            .filter(|e| matches!(e.change, Lifecycle::DropIndex(i) if ordered_of_table(i)))
+            .filter(|e| {
+                matches!(
+                    e.change,
+                    Lifecycle::DropIndex(i) | Lifecycle::IndexFailed(i, _) if ordered_of_table(i)
+                )
+            })
             .map(|e| e.version);
-        created.chain(dropped).max().unwrap_or(CatalogVersion::ZERO)
+        created
+            .chain(detached)
+            .max()
+            .unwrap_or(CatalogVersion::ZERO)
     }
 
     /// Whether index `index` is dropped at or below `version`.
     pub fn index_dropped(&self, version: CatalogVersion, index: IndexId) -> bool {
-        self.happened(version, Lifecycle::DropIndex(index))
+        self.happened(version, &Lifecycle::DropIndex(index))
             .is_some()
+    }
+
+    /// The commit timestamp and reason at which ordered index `index` permanently failed, if it
+    /// did at or below `version` (ADR-0030).
+    pub fn index_failed(
+        &self,
+        version: CatalogVersion,
+        index: IndexId,
+    ) -> Option<(Timestamp, &str)> {
+        self.lifecycle
+            .iter()
+            .take_while(|e| e.version <= version)
+            .find_map(|e| match &e.change {
+                Lifecycle::IndexFailed(i, reason) if *i == index => {
+                    Some((e.commit_ts, reason.as_ref()))
+                }
+                _ => None,
+            })
     }
 
     /// The commit timestamp at which ordered index `index` became readable, if it did at or
     /// below `version`.
     pub fn index_ready(&self, version: CatalogVersion, index: IndexId) -> Option<Timestamp> {
-        self.happened(version, Lifecycle::IndexReady(index))
+        self.happened(version, &Lifecycle::IndexReady(index))
             .map(|e| e.commit_ts)
     }
 
@@ -222,7 +254,7 @@ impl Catalog {
 
     /// Whether table `table` is dropped at or below `version`.
     pub fn table_dropped(&self, version: CatalogVersion, table: TableId) -> bool {
-        self.happened(version, Lifecycle::DropTable(table))
+        self.happened(version, &Lifecycle::DropTable(table))
             .is_some()
     }
 
