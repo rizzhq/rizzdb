@@ -242,10 +242,16 @@ impl ManifestV2 {
     /// referenced twice, a broken LSM tree), or if the encoding exceeds [`MAX_MANIFEST_LEN`].
     pub fn encode(&self, salt: u64) -> std::result::Result<Vec<u8>, String> {
         self.validate()?;
-        let bytes = self.serialize(salt);
-        if bytes.len() > MAX_MANIFEST_LEN {
-            return Err(format!("length {} above 64 MiB", bytes.len()));
+        let expected_len = self.encoded_len();
+        if expected_len > MAX_MANIFEST_LEN {
+            return Err(format!("length {expected_len} above 64 MiB"));
         }
+        let bytes = self.serialize(salt);
+        debug_assert_eq!(
+            bytes.len(),
+            expected_len,
+            "ManifestV2::encoded_len must match ManifestV2::serialize"
+        );
         Ok(bytes)
     }
 

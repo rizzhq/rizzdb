@@ -609,3 +609,350 @@ fn l0_trigger_one_compaction_ends() {
         "the run waits in level 0"
     );
 }
+
+#[test]
+fn column_primary_hot_row_mvcc_versions_split_at_max_group_bytes_and_read_cleanly() {
+    let lsm = LsmConfig {
+        group_entries: [64, 512],
+        group_bytes: [512, 1_024],
+        max_group_bytes: 4_096,
+        max_group_entries: 10_000,
+        cluster_bytes: 0,
+        ..small()
+    };
+    let vfs = SimVfs::new(4302);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Column, lsm)).unwrap();
+    let (t, _) = e.create_table(table("hot_col")).unwrap();
+    e.checkpoint().unwrap();
+
+    let rid = {
+        let mut tx = e.begin();
+        let rid = tx
+            .insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::Int64(0),
+                    Value::text(&"v0-".repeat(300)),
+                ]),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+        rid
+    };
+    // Pin an early snapshot so flush and compaction must retain all 25 large MVCC versions of the
+    // single `RowId` sequence across `continued`/`continues` row groups bounded by `max_group_bytes`.
+    let early = e.begin_read_only();
+    let mut mid_snap = None;
+    for ver in 1..=24i64 {
+        let payload = format!("ver-{ver:02}-{}", "z".repeat(950));
+        let mut tx = e.begin();
+        tx.update(
+            t,
+            rid,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::Int64(ver),
+                Value::text(&payload),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        if ver == 12 {
+            mid_snap = Some(e.begin_read_only());
+        }
+    }
+
+    e.lsm_freeze(t).unwrap();
+    e.lsm_flush(t).unwrap();
+    while e.lsm_compact(t).unwrap() {}
+
+    let early_row = early.get_by_pk(t, &[Value::Int64(1)]).unwrap().unwrap().1;
+    assert_eq!(early_row.values()[1], Value::Int64(0));
+
+    let mid_row = mid_snap
+        .as_ref()
+        .unwrap()
+        .get_by_pk(t, &[Value::Int64(1)])
+        .unwrap()
+        .unwrap()
+        .1;
+    assert_eq!(mid_row.values()[1], Value::Int64(12));
+
+    let latest = e.begin_read_only();
+    let latest_row = latest.get_by_pk(t, &[Value::Int64(1)]).unwrap().unwrap().1;
+    assert_eq!(latest_row.values()[1], Value::Int64(24));
+    let scanned = latest.scan(t).unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].1.values()[1], Value::Int64(24));
+
+    drop(early);
+    drop(mid_snap);
+    drop(latest);
+    e.checkpoint_flushing().unwrap();
+    e.close().unwrap();
+
+    // Reopen validates all `GroupMeta` directory invariants (including `MAX_GROUP_BYTES` and
+    // `continued`/`continues` counts) and preserves exact reads.
+    let reopened = Engine::open(shared(&vfs), config(RowStorage::Column, lsm)).unwrap();
+    let ro = reopened.begin_read_only();
+    let row = ro.get_by_pk(t, &[Value::Int64(1)]).unwrap().unwrap().1;
+    assert_eq!(row.values()[1], Value::Int64(24));
+}
+
+#[test]
+fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_cache() {
+    // `memory_budget = 512 KiB`: `cache_bytes = 256 KiB`, `write_buffer_bytes = 128 KiB`,
+    // `resident_share = 128 KiB`, `memtable_bytes = 32 KiB`.
+    let lsm = LsmConfig {
+        memory_budget: 512 << 10,
+        block_bytes: 512,
+        run_target_bytes: 64 << 10,
+        level_base_bytes: 256 << 10,
+        checkpoint_wal_bytes: 1 << 20,
+        ..LsmConfig::standard()
+    }
+    .with_memtable_bytes(32 << 10);
+    let vfs = SimVfs::new(4303);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, lsm)).unwrap();
+    let (t1, _) = e.create_table(table("t1")).unwrap();
+    let (t2, _) = e.create_table(table("t2")).unwrap();
+
+    insert(&e, t1, 0..40, 0);
+    insert(&e, t2, 0..40, 0);
+    let s0 = e.lsm_stats();
+    assert!(s0.key_log_bytes > 0 && s0.key_log_bytes < s0.memtable_bytes);
+    assert!(s0.conflict_bytes > 0);
+    assert_eq!(s0.effective_write_buffer_bytes, s0.write_buffer_bytes);
+
+    // Dropping `t2` with unflushed memtable data and reaping it must release `t2`'s memtable and
+    // key-log bytes via `Drop for LsmAuthority`.
+    let t1_mem = e.lsm_status(t1).unwrap().memtable_bytes as u64;
+    e.drop_table(t2).unwrap();
+    e.gc();
+    let after_drop = e.lsm_stats();
+    assert_eq!(after_drop.memtable_bytes, t1_mem);
+
+    // Flush `t1` and populate `BlockCache` via point reads.
+    e.lsm_freeze(t1).unwrap();
+    e.lsm_flush(t1).unwrap();
+    assert_eq!(e.lsm_stats().memtable_bytes, 0);
+    assert_eq!(e.lsm_stats().key_log_bytes, 0);
+    {
+        let ro = e.begin_read_only();
+        for k in 0..40 {
+            assert!(ro.get_by_pk(t1, &[Value::Int64(k)]).unwrap().is_some());
+        }
+    }
+    assert!(
+        e.lsm_cache_stats().bytes > 0,
+        "point reads must populate BlockCache before resident pressure"
+    );
+
+    // Build sidecar FTS + JsonBitmap indexes and hold a snapshot pin while recording enough
+    // distinct conflict keys + index terms to push resident bytes (`conflict_bytes + index_bytes +
+    // metadata_bytes`) past `resident_share + cache_bytes` (128 KiB + 256 KiB = 384 KiB).
+    let (docs, _) = e
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let (fts_idx, _) = e
+        .create_fulltext_index("docs_fts", docs, vec![ColumnId::new(1)])
+        .unwrap();
+    let (jbm_idx, _) = e
+        .create_json_bitmap_index("docs_jbm", docs, ColumnId::new(2))
+        .unwrap();
+
+    let held_pin = e.begin_read_only();
+    for batch in 0..8i64 {
+        let mut tx = e.begin();
+        for i in 0..60i64 {
+            let id = batch * 60 + i;
+            let body = format!("term{id} alpha{id} beta{id} gamma{id} delta{id}");
+            let meta =
+                rizzdb_core::Json::parse(&format!(r#"{{"tag":"val_{id}","b":{batch}}}"#)).unwrap();
+            tx.insert(
+                docs,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(&body),
+                    Value::Json(meta),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        while e.maintain_storage() {}
+    }
+
+    let rep = e.representation_bytes();
+    assert!(rep.fts > 0, "RepresentationBytes must include FtsStore");
+    assert!(
+        rep.json_bitmap > 0,
+        "RepresentationBytes must include JsonBitmapStore"
+    );
+    assert_eq!(rep.total(), rep.indexes + rep.fts + rep.json_bitmap);
+
+    let pressured = e.lsm_stats();
+    assert!(pressured.index_bytes >= (rep.fts + rep.json_bitmap) as u64);
+    assert!(pressured.conflict_bytes > 64 << 10);
+    assert_eq!(
+        e.lsm_cache_stats().bytes,
+        0,
+        "resident overage exceeding resident_share + cache_bytes must evict BlockCache to 0"
+    );
+    assert!(e.lsm_cache_stats().evictions > 0);
+    assert!(
+        pressured.effective_write_buffer_bytes < pressured.write_buffer_bytes,
+        "spill past cache_bytes must tighten effective_write_buffer_bytes ({:?})",
+        pressured
+    );
+    assert!(
+        pressured.effective_write_buffer_bytes >= 32 << 10,
+        "effective_write_buffer_bytes must stay floored at memtable_bytes"
+    );
+
+    // Releasing the pin, dropping the sidecar indexes, running GC, and committing once prunes the
+    // conflict table (with 4× scaled batch under pressure) and restores write-buffer & cache room.
+    drop(held_pin);
+    e.drop_index(fts_idx).unwrap();
+    e.drop_index(jbm_idx).unwrap();
+    e.gc();
+    for k in 1_000..1_010 {
+        insert(&e, t1, k..k + 1, 1);
+    }
+    let recovered = e.lsm_stats();
+    assert_eq!(recovered.index_bytes, 0);
+    assert!(recovered.conflict_bytes < pressured.conflict_bytes / 4);
+    assert_eq!(
+        recovered.effective_write_buffer_bytes,
+        recovered.write_buffer_bytes
+    );
+}
+
+#[test]
+fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_single_row() {
+    let lsm = LsmConfig {
+        memory_budget: 256 << 10, // write_buffer_bytes = 64 KiB, cache = 128 KiB, resident = 64 KiB
+        block_bytes: 512,
+        run_target_bytes: 64 << 10,
+        level_base_bytes: 256 << 10,
+        checkpoint_wal_bytes: 4 << 20,
+        stall_timeout: Duration::from_millis(500),
+        ..LsmConfig::standard()
+    }
+    .with_memtable_bytes(32 << 10);
+    let vfs = SimVfs::new(4304);
+    let mut cfg = config(RowStorage::Column, lsm);
+    cfg.maintenance = rizzdb_txn::Maintenance::Background { workers: 2 };
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+
+    // Direct-run bulk_load on an empty column-primary table must reject a single > 16 MiB row with
+    // `TransactionTooLarge` instead of emitting a corrupt > 64 MiB group or diverging from fallback.
+    let (bulk_tbl, _) = e.create_table(table("bulk_cap")).unwrap();
+    let huge = "x".repeat(rizzdb_log::wal::MAX_RECORD + 128);
+    let err = e
+        .bulk_load(
+            bulk_tbl,
+            vec![Row::new(vec![
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::text(&huge),
+            ])],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::TransactionTooLarge { .. }),
+        "expected TransactionTooLarge, got {err:?}"
+    );
+
+    // Two tables both accumulate ~22 KiB active memtables (below 64 KiB / 2 = 32 KiB proactive
+    // freeze threshold, so both storage tasks go Idle), then resident FTS/conflict growth shrinks
+    // `effective_write_buffer_bytes` to the 32 KiB floor (`22 + 22 = 44 KiB > 32 KiB`). A new
+    // commit must wake table 1 AND then wake table 2 as `Stall::Budget` rotates, completing well
+    // within `stall_timeout` (500 ms).
+    let (t1, _) = e.create_table(table("rot1")).unwrap();
+    let (t2, _) = e.create_table(table("rot2")).unwrap();
+    for k in 0..18i64 {
+        let mut tx = e.begin();
+        tx.insert(
+            t1,
+            Row::new(vec![
+                Value::Int64(k),
+                Value::Int64(k),
+                Value::text(&"a".repeat(900)),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    for k in 0..18i64 {
+        let mut tx = e.begin();
+        tx.insert(
+            t2,
+            Row::new(vec![
+                Value::Int64(k),
+                Value::Int64(k),
+                Value::text(&"b".repeat(900)),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let (fts_tbl, _) = e.create_table(table("fts_resident")).unwrap();
+    e.create_fulltext_index("rot_fts", fts_tbl, vec![ColumnId::new(2)])
+        .unwrap();
+    let pin = e.begin_read_only();
+    {
+        let mut tx = e.begin();
+        for i in 0..360i64 {
+            let terms = format!("u{i} v{i} w{i} x{i} y{i} z{i} p{i} q{i}");
+            tx.insert(
+                fts_tbl,
+                Row::new(vec![Value::Int64(i), Value::Int64(i), Value::text(&terms)]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert_eq!(e.lsm_stats().effective_write_buffer_bytes, 32 << 10);
+
+    // Writing to `t2` while `t1 + t2` exceeds `effective_write_buffer_bytes` must wake `t1` and
+    // `t2` in turn without timing out on `WriteStalled`.
+    for k in 100..115i64 {
+        let mut tx = e.begin();
+        tx.insert(
+            t2,
+            Row::new(vec![
+                Value::Int64(k),
+                Value::Int64(k),
+                Value::text(&"c".repeat(900)),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(e.lsm_stats().stall_timeouts, 0);
+    drop(pin);
+    e.close().unwrap();
+}

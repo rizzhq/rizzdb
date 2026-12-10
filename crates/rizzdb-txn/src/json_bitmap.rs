@@ -148,6 +148,33 @@ impl LiveJsonBitmapState {
             }
         }
     }
+    fn heap_bytes(&self) -> usize {
+        let commits: usize = self
+            .recent_commits
+            .values()
+            .map(|docs| 32 + docs.capacity() * std::mem::size_of::<u32>())
+            .sum();
+        let buffered: usize = self.build_buffer.as_ref().map_or(0, |buf| {
+            buf.iter()
+                .map(|(_, ops)| {
+                    32 + ops
+                        .iter()
+                        .map(|op| match op {
+                            BufferedJbmOp::Delete(_) => 24,
+                            BufferedJbmOp::Put { json, .. } => {
+                                48 + json.as_ref().map_or(0, |j| j.as_str().len())
+                            }
+                        })
+                        .sum::<usize>()
+                })
+                .sum()
+        });
+        self.index
+            .stats()
+            .memory_bytes
+            .saturating_add(commits)
+            .saturating_add(buffered)
+    }
 }
 
 /// One live dynamic JSON path bitmap index managed by the engine.
@@ -159,7 +186,24 @@ pub(crate) struct LiveJsonBitmap {
     pub(crate) dirty: AtomicBool,
     pub(crate) dropped: AtomicBool,
     pub(crate) last_ts: AtomicU64,
+    cached_bytes: AtomicU64,
+    updates: AtomicU64,
     pub(crate) persist_lock: Mutex<()>,
+}
+
+impl LiveJsonBitmap {
+    fn refresh_cached_bytes(&self, state: &LiveJsonBitmapState) -> usize {
+        let bytes = state.heap_bytes();
+        self.cached_bytes.store(bytes as u64, Ordering::Relaxed);
+        bytes
+    }
+
+    fn maybe_refresh_cached_bytes(&self, state: &LiveJsonBitmapState) {
+        let u = self.updates.fetch_add(1, Ordering::Relaxed);
+        if state.index.live_docs().len() <= 2_048 || (u & 15) == 0 {
+            self.refresh_cached_bytes(state);
+        }
+    }
 }
 
 /// Registry of all live [`rizzdb_core::IndexKind::JsonBitmap`] indexes on an [`EngineInner`].
@@ -183,6 +227,36 @@ impl JsonBitmapStore {
             by_index: RwLock::new(HashMap::new()),
             by_table: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Exact resident heap estimate across all live JSON bitmap indexes (also refreshing cached
+    /// byte estimates). `O(1)` when no JSON bitmap index exists.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let map = read(&self.by_index);
+        let mut total = 0usize;
+        for live in map.values() {
+            if live.dropped.load(Ordering::Acquire) {
+                continue;
+            }
+            let state = read(&live.inner);
+            total = total.saturating_add(live.refresh_cached_bytes(&state));
+        }
+        total
+    }
+
+    /// Fast `O(indexes)` cached resident byte sum (`0` in `O(1)` when no JSON bitmap index exists).
+    pub(crate) fn cached_memory_bytes(&self) -> u64 {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let map = read(&self.by_index);
+        map.values()
+            .filter(|live| !live.dropped.load(Ordering::Acquire))
+            .map(|live| live.cached_bytes.load(Ordering::Relaxed))
+            .fold(0u64, u64::saturating_add)
     }
 
     fn insert_live(&self, live: Arc<LiveJsonBitmap>) -> Arc<LiveJsonBitmap> {
@@ -213,18 +287,18 @@ impl JsonBitmapStore {
         min_covered_ts: Timestamp,
         has_u64_row_ids: bool,
     ) -> Arc<LiveJsonBitmap> {
+        let init_state = LiveJsonBitmapState::new(index, min_covered_ts.get(), has_u64_row_ids);
+        let init_bytes = init_state.heap_bytes() as u64;
         let live = Arc::new(LiveJsonBitmap {
             id: def.id,
             table: def.table,
             column,
-            inner: RwLock::new(LiveJsonBitmapState::new(
-                index,
-                min_covered_ts.get(),
-                has_u64_row_ids,
-            )),
+            inner: RwLock::new(init_state),
             dirty: AtomicBool::new(dirty),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(ts.get()),
+            cached_bytes: AtomicU64::new(init_bytes),
+            updates: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
         });
         self.insert_live(live)
@@ -247,6 +321,8 @@ impl JsonBitmapStore {
             dirty: AtomicBool::new(true),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(build_ts.get()),
+            cached_bytes: AtomicU64::new(0),
+            updates: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
         });
         self.insert_live(live)
@@ -322,6 +398,7 @@ impl JsonBitmapStore {
                         buf.push((commit_ts, vec![op]));
                         live.dirty.store(true, Ordering::Release);
                         live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                        live.maybe_refresh_cached_bytes(&state);
                     }
                     continue;
                 }
@@ -349,6 +426,7 @@ impl JsonBitmapStore {
                 state.record_commit(commit_ts, vec![doc_id]);
                 live.dirty.store(true, Ordering::Release);
                 live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                live.maybe_refresh_cached_bytes(&state);
             }
         }
     }
@@ -699,6 +777,7 @@ impl EngineInner {
                 })?;
             }
         }
+        self.reconcile_memory_budget();
         Ok(())
     }
 
@@ -782,6 +861,7 @@ impl EngineInner {
             Ok(v) => v,
             Err(e) => {
                 self.json_bitmaps.remove_index(def.id, self.vfs.as_ref());
+                self.reconcile_memory_budget();
                 return Err(e);
             }
         };
@@ -816,6 +896,7 @@ impl EngineInner {
                 }
             }
             live.dirty.store(true, Ordering::Release);
+            live.refresh_cached_bytes(&state);
         }
 
         if !live.dropped.load(Ordering::Acquire) {
@@ -823,6 +904,7 @@ impl EngineInner {
                 self.lsm_env.make_durable(t)
             })?;
         }
+        self.reconcile_memory_budget();
         Ok((def.id, commit_ts))
     }
 }

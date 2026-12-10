@@ -153,6 +153,17 @@ pub(crate) struct StorageCounters {
     /// Heap bytes of every LSM table's memtables (active and frozen, corrupt tables
     /// included), updated at every root publication: the stall rule's O(1) fast check.
     pub memtable_total: StdAtomicI64,
+    /// Heap bytes of every LSM table's primary and secondary `KeyLog` memtables (plus any active
+    /// online-backfill sort buffer), a subset of `memtable_total`.
+    pub key_log_total: StdAtomicI64,
+    /// Heap bytes currently buffered in memory by active online ordered-index backfill scans.
+    pub backfill_total: StdAtomicI64,
+    /// Heap bytes of published `Version` run metadata across all live LSM tables.
+    pub metadata_total: StdAtomicI64,
+    /// Heap bytes of the engine's `ConflictTable`, mirrored on every prune/record.
+    pub conflict_bytes: StdAtomicU64,
+    /// Heap bytes of attached bitmap indexes, `FtsStore`, and `JsonBitmapStore`.
+    pub index_bytes: StdAtomicU64,
     /// Consecutive failed checkpoints of the checkpoint task (backoff).
     pub checkpoint_failures: StdAtomicU32,
     /// The checkpoint task retries no earlier than this after a failure.
@@ -165,6 +176,10 @@ pub(crate) struct StorageCounters {
     pub help_failures: StdAtomicU64,
     /// The checkpoint task panicked: the storage tasks run due checkpoints instead.
     pub checkpoint_task_dead: StdAtomicBool,
+}
+
+fn signed_delta(added: usize, removed: usize) -> i64 {
+    i64::try_from(added).unwrap_or(i64::MAX) - i64::try_from(removed).unwrap_or(i64::MAX)
 }
 
 impl StorageCounters {
@@ -191,14 +206,83 @@ impl StorageCounters {
 
     /// A root publication replaced `removed` memtable bytes by `added`.
     pub(crate) fn memtable_delta(&self, added: usize, removed: usize) {
-        let d =
-            i64::try_from(added).unwrap_or(i64::MAX) - i64::try_from(removed).unwrap_or(i64::MAX);
-        self.memtable_total.fetch_add(d, RELAXED);
+        self.memtable_total
+            .fetch_add(signed_delta(added, removed), RELAXED);
     }
 
     /// The memtable bytes of every LSM table (the fast check's value).
     pub(crate) fn memtable_total(&self) -> u64 {
         u64::try_from(self.memtable_total.load(RELAXED)).unwrap_or(0)
+    }
+
+    /// A root publication (or backfill buffer) replaced `removed` key-log bytes by `added`.
+    pub(crate) fn key_log_delta(&self, added: usize, removed: usize) {
+        self.key_log_total
+            .fetch_add(signed_delta(added, removed), RELAXED);
+    }
+
+    /// Total `KeyLog` memtable (and active backfill sort-buffer) bytes across the engine.
+    pub(crate) fn key_log_total(&self) -> u64 {
+        u64::try_from(self.key_log_total.load(RELAXED)).unwrap_or(0)
+    }
+
+    /// Updates active online-backfill sort-buffer bytes (`added` minus `removed`).
+    pub(crate) fn backfill_delta(&self, added: usize, removed: usize) {
+        self.backfill_total
+            .fetch_add(signed_delta(added, removed), RELAXED);
+    }
+
+    /// Total active online-backfill sort-buffer bytes.
+    pub(crate) fn backfill_bytes(&self) -> u64 {
+        u64::try_from(self.backfill_total.load(RELAXED)).unwrap_or(0)
+    }
+
+    /// A version publication replaced `removed` run-metadata bytes by `added`.
+    pub(crate) fn metadata_delta(&self, added: usize, removed: usize) {
+        self.metadata_total
+            .fetch_add(signed_delta(added, removed), RELAXED);
+    }
+
+    /// Total published `Version` metadata bytes across live LSM tables.
+    pub(crate) fn metadata_bytes(&self) -> u64 {
+        u64::try_from(self.metadata_total.load(RELAXED)).unwrap_or(0)
+    }
+
+    /// Mirrors `ConflictTable::heap_bytes()` into atomic storage counters.
+    pub(crate) fn set_conflict_bytes(&self, bytes: usize) {
+        self.conflict_bytes.store(bytes as u64, RELAXED);
+    }
+
+    /// Current `ConflictTable` heap footprint in bytes.
+    pub(crate) fn conflict_bytes(&self) -> u64 {
+        self.conflict_bytes.load(RELAXED)
+    }
+
+    /// Updates cached resident index footprint (`IndexRoot` + writer tables + FTS + JsonBitmap).
+    pub(crate) fn set_index_bytes(&self, bytes: u64) {
+        self.index_bytes.store(bytes, RELAXED);
+    }
+
+    /// Current cached resident index footprint in bytes.
+    pub(crate) fn index_bytes(&self) -> u64 {
+        self.index_bytes.load(RELAXED)
+    }
+
+    /// Total resident non-cache, non-memtable structures tracked under `memory_budget` (`ADR-0014`).
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.conflict_bytes()
+            .saturating_add(self.index_bytes())
+            .saturating_add(self.metadata_bytes())
+    }
+
+    /// Bytes by which resident structures (`conflict_bytes + index_bytes + metadata_bytes`) exceed
+    /// their `memory_budget / 4` share (`ADR-0014`).
+    pub(crate) fn resident_overage(&self, config: &crate::LsmConfig) -> u64 {
+        let resident_share = config
+            .memory_budget
+            .saturating_sub(config.cache_bytes())
+            .saturating_sub(config.write_buffer_bytes());
+        self.resident_bytes().saturating_sub(resident_share)
     }
 }
 
@@ -303,10 +387,21 @@ pub struct LsmStats {
     pub run_file_reopens: u64,
     /// Run files closed to stay within the bound.
     pub run_file_evictions: u64,
-    /// Heap bytes currently held across all LSM active and frozen memtables.
+    /// Heap bytes currently held across all LSM active and frozen memtables (plus any active
+    /// online-backfill sort buffer).
     pub memtable_bytes: u64,
+    /// Heap bytes currently held across all LSM primary/secondary `KeyLog` memtables (a subset of
+    /// `memtable_bytes`, plus any active online-backfill sort buffer).
+    pub key_log_bytes: u64,
     /// Configured LSM write-buffer budget across all memtables in bytes.
     pub write_buffer_bytes: u64,
+    /// Effective LSM write-buffer threshold in bytes after subtracting resident non-cache overage
+    /// beyond `BlockCache` capacity (floored at `memtable_bytes()`).
+    pub effective_write_buffer_bytes: u64,
+    /// Heap bytes currently held by the transaction `ConflictTable`.
+    pub conflict_bytes: u64,
+    /// Heap bytes currently held by attached bitmap indexes, `FtsStore`, and `JsonBitmapStore`.
+    pub index_bytes: u64,
 }
 
 impl StorageCounters {
@@ -364,7 +459,11 @@ impl StorageCounters {
             run_file_reopens: 0,
             run_file_evictions: 0,
             memtable_bytes: self.memtable_total(),
+            key_log_bytes: self.key_log_total(),
             write_buffer_bytes: 0,
+            effective_write_buffer_bytes: 0,
+            conflict_bytes: self.conflict_bytes(),
+            index_bytes: self.index_bytes(),
         }
     }
 }
@@ -406,6 +505,36 @@ fn nanos(d: Duration) -> u64 {
 }
 
 impl EngineInner {
+    /// Effective LSM write-buffer threshold for `config` after resident non-cache structures
+    /// (`conflict_bytes + index_bytes + metadata_bytes`) spill past both their `memory_budget / 4`
+    /// share and `BlockCache` capacity (`ADR-0014`). Always floored at `config.memtable_bytes()` so
+    /// a write-buffer stall is clearable by flushing non-empty memtables.
+    pub(crate) fn effective_write_buffer_bytes(&self, config: &crate::LsmConfig) -> u64 {
+        let overage = self.lsm_env.counters.resident_overage(config);
+        let spill = overage.saturating_sub(config.cache_bytes());
+        let floor = (config.memtable_bytes() as u64).min(config.write_buffer_bytes());
+        config.write_buffer_bytes().saturating_sub(spill).max(floor)
+    }
+
+    /// Refreshes cached resident index bytes and adjusts `BlockCache`'s effective capacity when
+    /// resident structures (`conflict_bytes + index_bytes + metadata_bytes`) exceed their
+    /// `memory_budget / 4` share (`ADR-0014`). Must run outside `CommitSection` because shrinking
+    /// `BlockCache` acquires cache shard mutexes.
+    pub(crate) fn reconcile_memory_budget(&self) {
+        debug_assert!(
+            !rizzdb_base::locks::in_commit_section(),
+            "reconcile_memory_budget must run outside CommitSection"
+        );
+        let idx_bytes = self
+            .cached_bitmap_index_bytes()
+            .saturating_add(self.fts.cached_memory_bytes())
+            .saturating_add(self.json_bitmaps.cached_memory_bytes());
+        self.lsm_env.counters.set_index_bytes(idx_bytes);
+        let overage = self.lsm_env.counters.resident_overage(&self.config.lsm);
+        let target_cache = self.config.lsm.cache_bytes().saturating_sub(overage);
+        self.lsm_env.cache.set_effective_capacity(target_cache);
+    }
+
     /// The background storage of every table that has one (one store read hold, released on
     /// return).
     pub(crate) fn storage_tables(&self) -> Vec<LsmStorage> {
@@ -436,6 +565,7 @@ impl EngineInner {
             run_file_reopens: files.reopens,
             run_file_evictions: files.evictions,
             write_buffer_bytes: self.config.lsm.write_buffer_bytes(),
+            effective_write_buffer_bytes: self.effective_write_buffer_bytes(&self.config.lsm),
             ..self.lsm_env.counters.snapshot()
         }
     }
@@ -504,6 +634,7 @@ impl EngineInner {
             FlushStep::Busy => *busy = true,
             FlushStep::Stepped => return Ok(true),
             FlushStep::Installed => {
+                self.reconcile_memory_budget();
                 self.wake_task(crate::StorageTask::Checkpoint);
                 return Ok(true);
             }
@@ -533,14 +664,15 @@ impl EngineInner {
                 .fetch_add(1, RELAXED);
             return Ok(true);
         }
-        // The budget rule compares the **active** memtables with half the write buffer
-        // (counting frozen bytes would make a slow flush freeze tiny active memtables in a
-        // busy loop); frozen bytes count only for the stall. A candidate smaller than a
-        // quarter memtable is frozen only while nothing is frozen anywhere (else the frozen
-        // flushes free the memory first).
+        // The budget rule compares the **active** memtables (plus any active online-backfill sort
+        // buffer) with half the effective write buffer (counting frozen bytes would make a slow
+        // flush freeze tiny active memtables in a busy loop); frozen bytes count only for the
+        // stall. A candidate smaller than a quarter memtable is frozen only while nothing is
+        // frozen anywhere (else the frozen flushes free the memory first).
+        let effective_wb = self.effective_write_buffer_bytes(&config);
         if view.active_bytes > 0
             && !view.corrupt
-            && self.lsm_env.counters.memtable_total() > config.write_buffer_bytes() / 2
+            && self.lsm_env.counters.memtable_total() > effective_wb / 2
         {
             let tables = self.storage_tables();
             let views: Vec<(TableId, StorageView)> = tables
@@ -553,16 +685,24 @@ impl EngineInner {
                 .iter()
                 .map(|(_, v)| (v.memtable_bytes - v.active_bytes) as u64)
                 .sum();
-            let largest = views
+            let backfill = self.lsm_env.counters.backfill_bytes();
+            let largest_active = views
                 .iter()
                 .max_by_key(|(id, v)| (v.active_bytes, std::cmp::Reverse(*id)))
                 .map(|(id, _)| *id);
+            let largest_total = views
+                .iter()
+                .filter(|(_, v)| v.memtable_bytes > 0)
+                .max_by_key(|(id, v)| (v.memtable_bytes, std::cmp::Reverse(*id)))
+                .map(|(id, _)| *id);
             let big_enough = view.active_bytes.saturating_mul(4) >= config.memtable_bytes();
-            if active > config.write_buffer_bytes() / 2
-                && largest == Some(lsm.table())
-                && (big_enough || frozen == 0)
-                && self.freeze_step(lsm)
-            {
+            let proactive_due = active.saturating_add(backfill) > effective_wb / 2
+                && largest_active == Some(lsm.table())
+                && (big_enough || frozen == 0);
+            let stall_due = active.saturating_add(frozen).saturating_add(backfill) > effective_wb
+                && view.frozen == 0
+                && largest_total == Some(lsm.table());
+            if (proactive_due || stall_due) && self.freeze_step(lsm) {
                 self.lsm_env.counters.budget_freezes.fetch_add(1, RELAXED);
                 return Ok(true);
             }
@@ -608,6 +748,10 @@ impl EngineInner {
             match lsm.compact_step(tree, &self.checkpoint.manifest, true) {
                 Ok(CompactStep::Nothing) => {}
                 Ok(CompactStep::Busy) => *busy = true,
+                Ok(CompactStep::Finished(_)) => {
+                    self.reconcile_memory_budget();
+                    return Ok(true);
+                }
                 Ok(_) => return Ok(true),
                 Err(e) => {
                     if first_error.is_some() {
@@ -835,10 +979,11 @@ impl EngineInner {
         if view.has_entry && view.uninstalled >= config.l0_stop.max(1) {
             return Some(Stall::LevelZero(lsm.table(), Tree::Rows));
         }
-        // O(1) fast check: the engine-wide counter includes corrupt tables, so it is at least
-        // the rule's total; only above the buffer are the tables scanned (to exclude corrupt
-        // ones and pick the largest).
-        if self.lsm_env.counters.memtable_total() <= config.write_buffer_bytes() {
+        // O(1) fast check: the engine-wide counter includes corrupt tables and active backfill
+        // sort buffers, so it is at least the rule's total; only above the effective write buffer
+        // are the tables scanned (to exclude corrupt ones and pick the largest non-empty table).
+        let effective_wb = self.effective_write_buffer_bytes(config);
+        if self.lsm_env.counters.memtable_total() <= effective_wb {
             return None;
         }
         let tables = self.storage_tables();
@@ -850,11 +995,12 @@ impl EngineInner {
                 continue;
             }
             total += v.memtable_bytes as u64;
-            if largest.is_none_or(|(b, _)| v.memtable_bytes > b) {
+            if v.memtable_bytes > 0 && largest.is_none_or(|(b, _)| v.memtable_bytes > b) {
                 largest = Some((v.memtable_bytes, t.table()));
             }
         }
-        if total > config.write_buffer_bytes() {
+        let backfill = self.lsm_env.counters.backfill_bytes();
+        if total > 0 && total.saturating_add(backfill) > effective_wb {
             return largest.map(|(_, id)| Stall::Budget(id));
         }
         None
@@ -974,6 +1120,10 @@ impl EngineInner {
                         }));
                     }
                 }
+            } else if !self.storage_task_dead(stall) {
+                // `Stall::Budget` can rotate across multiple sleeping tables as each largest
+                // memtable flushes; re-wake the current target table before sleeping on progress.
+                self.wake_task(crate::StorageTask::Table(stall.table()));
             }
             // Sleeps on progress (in slices re-reading the clock) until the stall clears,
             // the help backoff ends or the deadline passes.

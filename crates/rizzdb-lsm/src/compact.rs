@@ -813,6 +813,7 @@ impl Compaction {
         self.options.group_entries = b.group_entries;
         self.options.group_bytes = b.group_bytes;
         self.options.max_group_entries = b.max_group_entries;
+        self.options.max_group_bytes = b.max_group_bytes;
         self
     }
 

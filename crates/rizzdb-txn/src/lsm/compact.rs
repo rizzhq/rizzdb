@@ -54,10 +54,14 @@ impl LsmAuthority {
                 .unwrap_or(usize::MAX)
                 .max(c.group_bytes[0]),
         };
-        std::array::from_fn(|k| rizzdb_lsm::group::GroupBounds {
-            group_entries: c.group_entries[k].max(1),
-            group_bytes: c.group_bytes[k].min(fits).max(1),
-            max_group_entries: c.max_group_entries,
+        std::array::from_fn(|k| {
+            let gb = c.group_bytes[k].min(fits).max(1);
+            rizzdb_lsm::group::GroupBounds {
+                group_entries: c.group_entries[k].max(1),
+                group_bytes: gb,
+                max_group_entries: c.max_group_entries,
+                max_group_bytes: c.max_group_bytes.max(gb),
+            }
         })
     }
 

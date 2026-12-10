@@ -289,6 +289,7 @@ impl<'e> Txn<'e> {
         drop(self.pin);
         if visible {
             // Outside the commit section and every tree lock (the pool's lock is a leaf).
+            engine.reconcile_memory_budget();
             engine.wake_after_commit(&written);
             (Ok(Some(commit_ts)), Some(trace))
         } else {
@@ -451,25 +452,34 @@ impl<'e> Txn<'e> {
         let engine = &*self.engine;
         let taken = &tuples.taken;
         // Steps 2–3: prune the recent-change table up to the published conflict horizon
-        // (budget: twice the entries this commit records, at least the batch, so the table
-        // stays bounded at any commit size and a commit's prune is proportional to its own
-        // size), then liveness:
+        // (budget: twice the entries this commit records, at least the batch — scaled up 4×
+        // while `ConflictTable` exceeds `memory_budget / 16` — so the table stays bounded at any
+        // commit size and drains faster under memory pressure), then liveness:
         // an expired or excluded transaction fails with `SnapshotTooOld`, not counted as a
         // conflict.
         let recorded = crate::conflict::ConflictTable::entries_of(
             keys.len(),
             tuples.taken.len() + tuples.freed.len(),
         );
-        let budget = crate::conflict::ConflictTable::prune_budget(
-            engine.config.test_conflict_prune_batch(),
-            recorded,
-        );
-        prune_then_check_liveness(
+        let base_batch = engine.config.test_conflict_prune_batch();
+        let batch =
+            if engine.lsm_env.counters.conflict_bytes() > engine.config.lsm.memory_budget / 16 {
+                base_batch.saturating_mul(4)
+            } else {
+                base_batch
+            };
+        let budget = crate::conflict::ConflictTable::prune_budget(batch, recorded);
+        let live_res = prune_then_check_liveness(
             &mut section.conflicts,
             &engine.snapshots.conflict_horizon,
             budget,
             || self.enter(),
-        )?;
+        );
+        engine
+            .lsm_env
+            .counters
+            .set_conflict_bytes(section.conflicts.heap_bytes());
+        live_res?;
         // Step 4: validation against the recent-change table (ADR-0017), row conflicts first,
         // then key conflicts.
         let conflict = self.find_conflict(&section.conflicts, keys, self.snapshot.read_ts);
@@ -643,6 +653,10 @@ impl<'e> Txn<'e> {
                 .map(|t| (t.table, t.index, t.prefix))
                 .chain(tuples.freed),
         );
+        engine
+            .lsm_env
+            .counters
+            .set_conflict_bytes(section.conflicts.heap_bytes());
         section.mark(crate::anatomy::CommitPhase::Record);
         // The point first: a waiter that sees `assigned_ts` or `lowest_pending_sync` cover
         // this commit finds a point that covers it.

@@ -1043,3 +1043,128 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
         1
     );
 }
+
+#[test]
+fn bitmap_index_reclaims_churned_value_codes_and_respects_engine_max_index_codes() {
+    use rizzdb_txn::{Lifecycle, Step};
+
+    let vfs = Arc::new(SimVfs::new(4301));
+    let e = Engine::create(
+        vfs,
+        EngineConfig {
+            max_index_codes: 8,
+            rebuild_backoff: std::time::Duration::ZERO,
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (tid, _) = e
+        .create_table(TableDefInput {
+            name: "tags".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "tag".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (idx, _) = e.create_index("idx_tag", tid, ColumnId::new(1)).unwrap();
+    while e.maintain() == Step::Progress {}
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+
+    // Insert 4 initial rows (4 distinct values <= max_index_codes = 8).
+    let mut row_ids = Vec::new();
+    {
+        let mut tx = e.begin();
+        for i in 0..4i64 {
+            let val = format!("round-00-row-{i}-{}", "x".repeat(200));
+            let rid = tx
+                .insert(tid, Row::new(vec![Value::Int64(i), Value::text(&val)]))
+                .unwrap();
+            row_ids.push((i, rid));
+        }
+        tx.commit().unwrap();
+    }
+
+    // Churn 25 rounds (100 new distinct strings total >> max_index_codes = 8), pruning obsolete
+    // MVCC versions each round so unused value codes and string_bytes are reclaimed and reused.
+    let mut baseline_index_bytes = 0usize;
+    for round in 1..=25u32 {
+        // Prune previous round's superseded versions before inserting 4 new distinct values so live
+        // + unpruned distinct codes stay <= 8.
+        e.gc();
+        while e.maintain() == Step::Progress {}
+        assert_eq!(
+            e.index_lifecycle(idx),
+            Some(Lifecycle::Attached),
+            "index must stay attached on round {round} when unused value codes are reclaimed"
+        );
+        if round == 3 {
+            baseline_index_bytes = e.representation_bytes().indexes;
+        }
+        let mut tx = e.begin();
+        for &(i, rid) in &row_ids {
+            let val = format!("round-{round:02}-row-{i}-{}", "y".repeat(200));
+            tx.update(tid, rid, Row::new(vec![Value::Int64(i), Value::text(&val)]))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    e.gc();
+    while e.maintain() == Step::Progress {}
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+    let final_index_bytes = e.representation_bytes().indexes;
+    assert!(
+        final_index_bytes <= baseline_index_bytes * 2,
+        "reclaimed string_bytes must stay bounded under churn (baseline={baseline_index_bytes}, final={final_index_bytes})"
+    );
+
+    // Verify exact indexed lookup on the latest churned value.
+    let probe_val = Value::text(&format!("round-25-row-2-{}", "y".repeat(200)));
+    let hits = e.begin_read_only().index_lookup(idx, &probe_val).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].1.values()[0], Value::Int64(2));
+
+    // Exceeding `max_index_codes = 8` with 10 simultaneously live distinct values must NOT panic:
+    // the synchronous apply disconnects the bitmap index cleanly and fallback scans stay exact.
+    {
+        let mut tx = e.begin();
+        for i in 10..20i64 {
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(&format!("live-distinct-{i}")),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert_ne!(
+        e.index_lifecycle(idx),
+        Some(Lifecycle::Attached),
+        "exceeding max_index_codes must disconnect the bitmap index without panicking"
+    );
+    for _ in 0..8 {
+        if e.index_lifecycle(idx) == Some(Lifecycle::Failed) {
+            break;
+        }
+        let _ = e.maintain();
+    }
+    assert_eq!(
+        e.index_lifecycle(idx),
+        Some(Lifecycle::Failed),
+        "handover rebuild above max_index_codes must fail cleanly without panicking"
+    );
+    assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 14);
+}

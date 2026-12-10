@@ -4,7 +4,7 @@ title: "Column run format 2: row groups, typed encodings and a scan that merges 
 status: accepted
 created: 2026-11-19
 note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068); deep groups close at 2 MiB (ISS-0111); a scan of columns small against the cache fills it (ISS-0104)"
-issues: [ISS-tcj1, ISS-4paf, ISS-0145]
+issues: [ISS-tcj1, ISS-4paf, ISS-0145, ISS-0043]
 ---
 
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
@@ -346,3 +346,9 @@ The body above is unchanged. What it says that is no longer true:
   - Updated strict tie-breaking rank in `encode_slot` (smallest byte length always wins first): `For | Float | Bool (0) < Rle | JsonShredded (1) < Delta2 | FloatXor (2) < Dict (3) < DictFsst (4) < Fsst (5) < Plain (6)`. Both codecs use zero-allocation exact length estimators (`delta2_encoded_len`, `float_xor_encoded_len`) in the Analyze-then-Encode selector so losing codecs are never materialized.
 - **Why:** Monotonic/regularly spaced timestamps (`start_ns`, `end_ns`, `timestamp_ns`, sequential `id`) previously fell back to ~32–40 bit/value `FOR`, and smooth `Float64` metrics/measurements stored raw 64-bit IEEE words; adding pure-Rust blocked `Delta2` and `FloatXor` compresses both dramatically with zero new C dependencies.
 
+### 2026-12-10, ISS-0043
+
+- **Changed (decisions 1, 2, 3, and 8 — per-row-group byte bound):**
+  - Adds a format-level hard cap **`MAX_GROUP_BYTES = 64 MiB`** enforced at directory decode in `GroupMeta::check_local` via checked summation of `chunk_lens`, plus a configurable writer bound **`max_group_bytes`** on `GroupBounds`, `RunOptions`, and `LsmConfig` (`16 MiB` standard, `16 KiB` tiny, validated to satisfy `1 <= shallow group_bytes <= deep group_bytes <= max_group_bytes <= MAX_GROUP_BYTES`).
+  - `GroupBuilder::close_before_with_bytes` (computing `self.estimate()` at most once per entry) now closes a non-empty group inside a single `RowId` sequence with `Close::Continuation` (`continued` / `continues`) when the group's byte estimate (or adding the incoming entry's byte hint) reaches `max_group_bytes`, and closes across sequences with `Close::Boundary` before overshooting `max_group_bytes`, while still admitting single oversized rows into 1-entry groups.
+- **Why:** Previously a single `RowId` with many large `Text`/`Json` MVCC versions could accumulate up to `max_group_entries` (`2^20`) versions in one row group without bound, creating multi-gigabyte groups during flush, compaction, and scan.

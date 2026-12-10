@@ -40,6 +40,49 @@ use rizzdb_index::ordered::OrderedIx;
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
 const ENTRY_OVERHEAD: usize = 24;
 
+/// RAII charge of an active online-backfill sort buffer against `StorageCounters`
+/// (`memtable_total`, `key_log_total`, and `backfill_total`), automatically released on spill,
+/// completion, error, or drop.
+struct BackfillCharge {
+    counters: Arc<crate::storage::StorageCounters>,
+    bytes: usize,
+}
+
+impl BackfillCharge {
+    fn new(counters: Arc<crate::storage::StorageCounters>) -> Self {
+        Self { counters, bytes: 0 }
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn add(&mut self, added: usize) {
+        if added == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(added);
+        self.counters.memtable_delta(added, 0);
+        self.counters.key_log_delta(added, 0);
+        self.counters.backfill_delta(added, 0);
+    }
+
+    fn clear(&mut self) {
+        let old = std::mem::take(&mut self.bytes);
+        if old > 0 {
+            self.counters.memtable_delta(0, old);
+            self.counters.key_log_delta(0, old);
+            self.counters.backfill_delta(0, old);
+        }
+    }
+}
+
+impl Drop for BackfillCharge {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// One index build (behind its mutex).
 pub(crate) struct BuildJob {
     index: IndexId,
@@ -78,7 +121,7 @@ enum Phase {
         /// steps ([`crate::TableReader::scan_columns_owned`]).
         scan: Option<Box<dyn crate::ChunkedRead + Send>>,
         buffer: Vec<(Box<[u8]>, u64)>,
-        bytes: usize,
+        charge: BackfillCharge,
         spills: Vec<RunRef>,
     },
     Install {
@@ -416,7 +459,7 @@ impl EngineInner {
                     pin,
                     scan: None,
                     buffer: Vec::new(),
-                    bytes: 0,
+                    charge: BackfillCharge::new(self.lsm_env.counters.clone()),
                     spills: Vec::new(),
                 };
                 Ok(Advance::Stepped)
@@ -425,7 +468,7 @@ impl EngineInner {
                 pin,
                 scan,
                 mut buffer,
-                mut bytes,
+                mut charge,
                 mut spills,
             } => {
                 let lsm = storage.ok_or_else(|| Error::Unsupported {
@@ -463,15 +506,17 @@ impl EngineInner {
                     .into_batch()
                     .expect("a read of columns gives a batch");
                 let mut tuple = Vec::with_capacity(batch.columns.len());
+                let mut chunk_bytes = 0usize;
                 for (j, id) in batch.row_ids.iter().enumerate() {
                     tuple.clear();
                     tuple.extend(batch.columns.iter().map(|c| c.get(j)));
                     let key = job.ix.entry_of(&tuple, *id);
-                    bytes += key.as_bytes().len() + ENTRY_OVERHEAD;
+                    chunk_bytes += key.as_bytes().len() + ENTRY_OVERHEAD;
                     buffer.push((key.as_bytes().into(), id.sequence));
                 }
+                charge.add(chunk_bytes);
                 let limit = lsm.config().backfill_buffer_bytes.max(1);
-                if bytes >= limit || (done && !spills.is_empty() && !buffer.is_empty()) {
+                if charge.bytes() >= limit || (done && !spills.is_empty() && !buffer.is_empty()) {
                     buffer.sort_unstable();
                     let mut it = std::mem::take(&mut buffer).into_iter().map(Ok);
                     let runs = lsm.backfill_write(
@@ -483,14 +528,14 @@ impl EngineInner {
                         &mut job.files,
                     )?;
                     spills.extend(runs);
-                    bytes = 0;
+                    charge.clear();
                 }
                 if !done {
                     job.phase = Phase::Scan {
                         pin,
                         scan: Some(scan),
                         buffer,
-                        bytes,
+                        charge,
                         spills,
                     };
                     return Ok(Advance::Stepped);
@@ -500,15 +545,18 @@ impl EngineInner {
                 let runs = if spills.is_empty() {
                     buffer.sort_unstable();
                     let mut it = buffer.into_iter().map(Ok);
-                    lsm.backfill_write(
+                    let runs = lsm.backfill_write(
                         job.index,
                         job.t0,
                         &mut it,
                         true,
                         &self.checkpoint.manifest,
                         &mut job.files,
-                    )?
+                    )?;
+                    charge.clear();
+                    runs
                 } else {
+                    charge.clear();
                     let mut it = lsm.backfill_merge(job.index, &spills)?;
                     let runs = lsm.backfill_write(
                         job.index,
@@ -547,6 +595,7 @@ impl EngineInner {
                     // The runs are the manifest's now.
                     job.files.clear();
                     job.failures = 0;
+                    self.reconcile_memory_budget();
                     job.phase = if job.unique {
                         Phase::Flag
                     } else {

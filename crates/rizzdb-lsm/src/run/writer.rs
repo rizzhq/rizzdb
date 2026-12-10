@@ -18,7 +18,8 @@ use super::{
 use crate::bloom::{BloomFilter, key_hash};
 use crate::colblock::BlockFormat;
 use crate::group::{
-    Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, encode_directory,
+    Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_BYTES, MAX_GROUP_ENTRIES,
+    encode_directory,
 };
 use crate::key::{entry_cmp, row_sequence};
 
@@ -52,6 +53,10 @@ pub struct RunOptions {
     /// bound 2^20, which G2 checks; default 2^20, 128 under `RIZZDB_LSM_TINY`, never below the
     /// deep `group_entries`; `LsmConfig::max_group_entries`).
     pub max_group_entries: usize,
+    /// Format 2: a group closes **inside** a sequence when its estimated bytes reach this (≤
+    /// [`MAX_GROUP_BYTES`], which G2 checks; default 16 MiB, 16 KiB under `RIZZDB_LSM_TINY`, never
+    /// below `group_bytes`; `LsmConfig::max_group_bytes`).
+    pub max_group_bytes: usize,
     /// Format 2: the groups written together, column by column, hold at most this many bytes
     /// (one group may hold more); 0 writes each group alone (ADR-0034, amendment of
     /// 2026-12-04; `LsmConfig::cluster_bytes`). The writer keeps a cluster in memory.
@@ -60,6 +65,8 @@ pub struct RunOptions {
 
 /// ADR-0034, amendment of 2026-12-04: the default bound of a cluster of groups.
 pub const DEFAULT_CLUSTER_BYTES: usize = 8 << 20;
+/// Default per-group byte cap inside a single sequence (`LsmConfig::max_group_bytes`; ADR-0034).
+pub const DEFAULT_MAX_GROUP_BYTES: usize = 16 << 20;
 
 /// Default group targets, shallow (flush, spill and level-0 outputs) then deep (rewrites into
 /// level 1 and below), in entries.
@@ -74,6 +81,7 @@ impl RunOptions {
             group_entries: self.group_entries,
             group_bytes: self.group_bytes,
             max_group_entries: self.max_group_entries,
+            max_group_bytes: self.max_group_bytes,
         }
     }
 }
@@ -89,6 +97,7 @@ impl Default for RunOptions {
             group_entries: DEFAULT_GROUP_ENTRIES[0],
             group_bytes: DEFAULT_GROUP_BYTES[0],
             max_group_entries: MAX_GROUP_ENTRIES,
+            max_group_bytes: DEFAULT_MAX_GROUP_BYTES,
             cluster_bytes: DEFAULT_CLUSTER_BYTES,
         }
     }
@@ -170,8 +179,8 @@ impl RunWriter {
         let columns = match &options.format {
             BlockFormat::Entries => None,
             BlockFormat::Columns(specs) => {
-                // R3-M5: `max_group_entries` is a hard cap within the format bound, and never
-                // below the group target.
+                // R3-M5: `max_group_entries` and `max_group_bytes` are hard caps within the format
+                // bounds, and never below the group targets.
                 if options.max_group_entries > MAX_GROUP_ENTRIES
                     || options.max_group_entries < options.group_entries
                     || options.group_entries == 0
@@ -180,6 +189,17 @@ impl RunWriter {
                         message: format!(
                             "max_group_entries {} must lie in [group_entries {}, 2^20]",
                             options.max_group_entries, options.group_entries
+                        ),
+                    });
+                }
+                if options.max_group_bytes > MAX_GROUP_BYTES
+                    || options.max_group_bytes < options.group_bytes
+                    || options.group_bytes == 0
+                {
+                    return Err(Error::Unsupported {
+                        message: format!(
+                            "max_group_bytes {} must lie in [group_bytes {}, {}]",
+                            options.max_group_bytes, options.group_bytes, MAX_GROUP_BYTES
                         ),
                     });
                 }
@@ -453,7 +473,12 @@ impl RunWriter {
             .map(|r| r.values().len())
             .or(columns.map(|(cols, _, _)| cols.len()));
         let b = self.columns.as_ref().expect("column run");
-        match b.close_before(sequence, width, &self.options.group_bounds()) {
+        let added_bytes = match columns {
+            Some((cols, j, nulled)) => b.columns_entry_bytes_hint(sequence, ts, cols, j, nulled),
+            None => b.entry_bytes_hint(sequence, ts, row),
+        };
+        match b.close_before_with_bytes(sequence, width, added_bytes, &self.options.group_bounds())
+        {
             Close::No => {}
             Close::Boundary => self.write_block()?,
             Close::Continuation => {

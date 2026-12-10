@@ -97,8 +97,13 @@ impl LsmAuthority {
         };
         let mem = MemRoot {
             bytes: 0,
+            key_bytes: 0,
             ..Self::mem_root(&writer)
         };
+        let initial_meta = version.metadata_bytes();
+        if initial_meta > 0 {
+            env.counters.metadata_delta(initial_meta, 0);
+        }
         let root = LsmRoot {
             mem,
             frozen: std::sync::Arc::new([]),
@@ -383,26 +388,32 @@ impl LsmAuthority {
     fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
         // Keep any index tree added (`index_added`) after `version` was built, and retain
         // only attached index trees (a drop meanwhile removes one).
+        let mut new_meta = 0;
         let old = self.publisher.swap_version_with(
             &self.locks,
             |cur| {
                 let attached = std_lock(&self.index_states);
-                version.with_trees_of(cur).retain_trees(|t| match t {
+                let next = version.with_trees_of(cur).retain_trees(|t| match t {
                     Tree::Index(i) => attached.contains_key(&i),
                     Tree::Rows | Tree::Keys => true,
-                })
+                });
+                new_meta = next.metadata_bytes();
+                next
             },
             remove,
             uninstalled,
         );
-        let removed = remove.map_or(0, |t| {
+        let (removed, removed_keys) = remove.map_or((0, 0), |t| {
             old.frozen
                 .iter()
                 .filter(|f| f.token == t)
-                .map(|f| f.mem.bytes)
-                .sum()
+                .fold((0, 0), |(b, k), f| (b + f.mem.bytes, k + f.mem.key_bytes))
         });
         self.env.counters.memtable_delta(0, removed);
+        self.env.counters.key_log_delta(0, removed_keys);
+        self.env
+            .counters
+            .metadata_delta(new_meta, old.version.metadata_bytes());
         drop(old);
         self.note_storage_news();
         self.env.progress.bump();
@@ -782,6 +793,7 @@ impl LsmAuthority {
             group_entries: deep.group_entries,
             group_bytes: deep.group_bytes,
             max_group_entries: deep.max_group_entries,
+            max_group_bytes: deep.max_group_bytes,
             cluster_bytes: self.config.cluster_bytes,
         };
         let keys_opts = rizzdb_lsm::RunOptions {
@@ -864,11 +876,25 @@ impl LsmAuthority {
 
             for row in rows {
                 def.check_row(&row)?;
+                let rlen_usize = rizzdb_log::codec::row_len(&row);
+                // Match single-row WAL commit record framing (31-byte CommitRecord header + 17-byte
+                // Put mutation header) so direct-run bulk_load and WAL-logged fallback enforce the
+                // same per-row limit and never emit > MAX_GROUP_BYTES 1-row groups.
+                let single_commit_size = 48usize.saturating_add(rlen_usize);
+                if single_commit_size > rizzdb_log::wal::MAX_RECORD {
+                    return Err(Error::TransactionTooLarge {
+                        size: single_commit_size,
+                    });
+                }
                 let key = def.key_of(&row);
-                let rlen = rizzdb_log::codec::row_len(&row) as u64;
+                let rlen = rlen_usize as u64;
                 live_bytes += rlen;
-                if gb.close_before(seq, Some(row.values().len()), &bounds)
-                    != rizzdb_lsm::group::Close::No
+                if gb.close_before_with_bytes(
+                    seq,
+                    Some(row.values().len()),
+                    gb.entry_bytes_hint(seq, load_ts, Some(&row)),
+                    &bounds,
+                ) != rizzdb_lsm::group::Close::No
                 {
                     let mut full_gb = std::mem::replace(
                         &mut gb,
@@ -981,8 +1007,15 @@ impl LsmAuthority {
         } else {
             for row in rows {
                 def.check_row(&row)?;
+                let rlen_usize = rizzdb_log::codec::row_len(&row);
+                let single_commit_size = 48usize.saturating_add(rlen_usize);
+                if single_commit_size > rizzdb_log::wal::MAX_RECORD {
+                    return Err(Error::TransactionTooLarge {
+                        size: single_commit_size,
+                    });
+                }
                 let key = def.key_of(&row);
-                live_bytes += rizzdb_log::codec::row_len(&row) as u64;
+                live_bytes += rlen_usize as u64;
                 if row_writer.is_none() {
                     let id = Self::allocate(manifest)?;
                     files.push(id);

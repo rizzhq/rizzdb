@@ -10,22 +10,31 @@ use crate::pbitmap::PBitmap;
 /// Values per page of [`ValueCodes`].
 const VALUE_PAGE: usize = 1_024;
 
-/// Value ↔ `u32` code, per index. Codes are never freed: an index interns at most `limit`
-/// distinct values over its lifetime (a rebuild starts afresh); exceeding it is an assertion,
-/// i.e. a disconnect (failure semantics). Freeing unused codes is a known gap.
+/// Value ↔ `u32` code, per index position. A code is referenced by [`LatestValues`] (at most once
+/// per row) and by [`PositionState::dirty_values`](crate::writer::PositionState) (once per dirty
+/// row whose dirty code set lists it). When its reference count drops to zero and no bitmap in the
+/// root still holds its value, its slot, string bytes, and hash entry are freed and its `u32` code
+/// returns to `free` (`pop_first` reuses the lowest free code first so [`LatestValues`] avoids
+/// widening under value churn).
 ///
 /// Each value is stored once, in fixed pages of `VALUE_PAGE` (the commit section never
 /// reallocates value data, only the page table); the reverse map is a `BTreeMap` from the
 /// value's hash to its code(s), which grows by one node at a time instead of rehashing the
 /// whole map inside the commit section.
 pub struct ValueCodes {
-    pages: Vec<Vec<Value>>,
-    len: u32,
+    pages: Vec<Vec<ValueSlot>>,
+    allocated: u32,
+    free: std::collections::BTreeSet<u32>,
     by_hash: BTreeMap<u64, Codes>,
-    /// The most distinct values the index may intern (the code limit; X6).
+    /// The most distinct live values the index may intern at once (the code limit; X6).
     pub(crate) limit: u32,
-    /// Heap bytes of the interned values' strings (Text and Json).
+    /// Heap bytes of the live interned values' strings (Text and Json).
     string_bytes: usize,
+}
+
+struct ValueSlot {
+    value: Option<Value>,
+    refs: u64,
 }
 
 /// Heap bytes of a value outside its slot (Text and Json strings).
@@ -58,18 +67,56 @@ impl ValueCodes {
     pub fn new(limit: u32) -> Self {
         Self {
             pages: Vec::new(),
-            len: 0,
+            allocated: 0,
+            free: std::collections::BTreeSet::new(),
             by_hash: BTreeMap::new(),
             limit: limit.min(UNKNOWN),
             string_bytes: 0,
         }
     }
 
-    /// Heap bytes (estimate): value pages, strings, and about 64 bytes per hash-map entry.
+    /// Number of currently live interned values.
+    #[inline]
+    pub fn live_len(&self) -> u32 {
+        let free = u32::try_from(self.free.len()).expect("free <= allocated");
+        self.allocated - free
+    }
+
+    /// Heap bytes (estimate): value pages, live strings, hash-map entries, and free-list nodes.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.pages.len() * VALUE_PAGE * std::mem::size_of::<Value>()
+        self.pages.len() * VALUE_PAGE * std::mem::size_of::<ValueSlot>()
             + self.string_bytes
             + self.by_hash.len() * 64
+            + self.free.len() * 32
+    }
+
+    /// **Test support**: heap bytes of the live interned strings (`Text` and `Json`).
+    #[cfg(feature = "testing")]
+    pub fn string_bytes(&self) -> usize {
+        self.string_bytes
+    }
+
+    /// **Test support**: slots allocated so far (`live_len() + free.len()`).
+    #[cfg(feature = "testing")]
+    pub fn allocated_len(&self) -> u32 {
+        self.allocated
+    }
+
+    /// **Test support**: reference count of `code`.
+    #[cfg(feature = "testing")]
+    pub fn refs(&self, code: u32) -> u64 {
+        let idx = code as usize;
+        self.pages[idx / VALUE_PAGE][idx % VALUE_PAGE].refs
+    }
+
+    /// **Test support**: whether `code` currently holds a live value.
+    #[cfg(feature = "testing")]
+    pub fn is_live(&self, code: u32) -> bool {
+        let idx = code as usize;
+        self.pages
+            .get(idx / VALUE_PAGE)
+            .and_then(|p| p.get(idx % VALUE_PAGE))
+            .is_some_and(|s| s.value.is_some())
     }
 
     /// The code of `v`, if interned.
@@ -85,7 +132,8 @@ impl ValueCodes {
     ///
     /// # Panics
     ///
-    /// If `limit` distinct values are interned already (caught as a failed apply or build).
+    /// If `limit` distinct values are interned already (test helpers and validated file loads;
+    /// production build, replay, settle, and commit apply use [`Self::try_intern`]).
     #[inline]
     pub(crate) fn intern(&mut self, v: &Value) -> u32 {
         self.try_intern(v).unwrap_or_else(|| {
@@ -96,23 +144,42 @@ impl ValueCodes {
         })
     }
 
-    /// The code of `v`, interning it; `None` (nothing interned) if `limit` distinct values are
-    /// interned already (the end-of-replay settle returns an error instead of panicking, code
-    /// review of item 4, L3).
+    /// The code of `v`, interning it; `None` (nothing interned) if `limit` distinct live values
+    /// are interned already.
     pub(crate) fn try_intern(&mut self, v: &Value) -> Option<u32> {
         if let Some(code) = self.code_of(v) {
             return Some(code);
         }
-        let hash = value_hash(v);
-        let code = Some(self.len).filter(|c| *c < self.limit)?;
-        if self.pages.last().is_none_or(|p| p.len() == VALUE_PAGE) {
-            self.pages.push(Vec::with_capacity(VALUE_PAGE));
+        if self.live_len() >= self.limit {
+            return None;
         }
-        self.pages
-            .last_mut()
-            .expect("a page with room")
-            .push(v.clone());
-        self.len += 1;
+        let code = if let Some(&first) = self.free.first()
+            && first < self.limit
+        {
+            let code = self.free.pop_first().expect("checked first");
+            let idx = code as usize;
+            let slot = &mut self.pages[idx / VALUE_PAGE][idx % VALUE_PAGE];
+            debug_assert!(slot.value.is_none() && slot.refs == 0);
+            slot.value = Some(v.clone());
+            code
+        } else if self.allocated < self.limit {
+            let code = self.allocated;
+            if self.pages.last().is_none_or(|p| p.len() == VALUE_PAGE) {
+                self.pages.push(Vec::with_capacity(VALUE_PAGE));
+            }
+            self.pages
+                .last_mut()
+                .expect("a page with room")
+                .push(ValueSlot {
+                    value: Some(v.clone()),
+                    refs: 0,
+                });
+            self.allocated += 1;
+            code
+        } else {
+            return None;
+        };
+        let hash = value_hash(v);
         self.string_bytes += value_heap(v);
         match self.by_hash.entry(hash) {
             std::collections::btree_map::Entry::Vacant(e) => {
@@ -129,11 +196,76 @@ impl ValueCodes {
         Some(code)
     }
 
+    /// Adds one reference to `code`.
+    #[inline]
+    pub(crate) fn retain(&mut self, code: u32) {
+        self.retain_n(code, 1);
+    }
+
+    /// Adds `n` references to `code`.
+    #[inline]
+    pub(crate) fn retain_n(&mut self, code: u32, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let idx = code as usize;
+        let slot = &mut self.pages[idx / VALUE_PAGE][idx % VALUE_PAGE];
+        debug_assert!(slot.value.is_some(), "retaining a freed code {code}");
+        slot.refs += n;
+    }
+
+    /// Drops one reference to `code`; returns `true` when its reference count reaches zero.
+    #[inline]
+    pub(crate) fn release_ref(&mut self, code: u32) -> bool {
+        let idx = code as usize;
+        let slot = &mut self.pages[idx / VALUE_PAGE][idx % VALUE_PAGE];
+        debug_assert!(slot.value.is_some(), "releasing a freed code {code}");
+        debug_assert!(slot.refs > 0, "code {code} refcount underflow");
+        slot.refs -= 1;
+        slot.refs == 0
+    }
+
+    /// Frees `code` if its reference count is still zero, clearing its value slot, string bytes,
+    /// and reverse-hash entry and returning `code` to `free`.
+    pub(crate) fn reclaim_if_unused(&mut self, code: u32) {
+        let idx = code as usize;
+        if self.pages[idx / VALUE_PAGE][idx % VALUE_PAGE].refs != 0 {
+            return;
+        }
+        let Some(val) = self.pages[idx / VALUE_PAGE][idx % VALUE_PAGE].value.take() else {
+            return;
+        };
+        self.string_bytes -= value_heap(&val);
+        let hash = value_hash(&val);
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.by_hash.entry(hash) {
+            match e.get_mut() {
+                Codes::One(c) => {
+                    debug_assert_eq!(*c, code);
+                    e.remove();
+                }
+                Codes::Many(cs) => {
+                    cs.retain(|c| *c != code);
+                    if cs.len() == 1 {
+                        let only = cs[0];
+                        *e.get_mut() = Codes::One(only);
+                    } else if cs.is_empty() {
+                        e.remove();
+                    }
+                }
+            }
+        }
+        let inserted = self.free.insert(code);
+        debug_assert!(inserted, "code {code} freed twice");
+    }
+
     /// The value of `code`.
     #[inline]
     pub fn value(&self, code: u32) -> &Value {
         let code = code as usize;
-        &self.pages[code / VALUE_PAGE][code % VALUE_PAGE]
+        self.pages[code / VALUE_PAGE][code % VALUE_PAGE]
+            .value
+            .as_ref()
+            .expect("a live value code")
     }
 }
 
@@ -298,22 +430,22 @@ impl LatestValues {
     }
 
     /// Sets (`Some`) or clears (`None`) the code of `seq`'s latest value; either resolves an
-    /// unresolved one.
+    /// unresolved one. Returns the previous known code, if any.
     #[inline]
-    pub(crate) fn set(&mut self, seq: u64, code: Option<u32>) {
+    pub(crate) fn set(&mut self, seq: u64, code: Option<u32>) -> Option<u32> {
         debug_assert!(code.is_none_or(|c| c < UNKNOWN), "a code, not a sentinel");
-        self.put(seq, code.unwrap_or(NONE));
+        self.put(seq, code.unwrap_or(NONE))
     }
 
     /// Marks `seq`'s latest value unresolved (the index file loader).
-    pub(crate) fn set_unknown(&mut self, seq: u64) {
-        self.put(seq, UNKNOWN);
+    pub(crate) fn set_unknown(&mut self, seq: u64) -> Option<u32> {
+        self.put(seq, UNKNOWN)
     }
 
-    fn put(&mut self, seq: u64, new: u32) {
+    fn put(&mut self, seq: u64, new: u32) -> Option<u32> {
         let (page, i) = Self::slot(seq);
         if new == NONE && !self.pages.contains_key(&page) {
-            return;
+            return None;
         }
         self.hold(new);
         let width = self.width;
@@ -326,6 +458,7 @@ impl LatestValues {
             _ => {}
         }
         slots.set(i, new);
+        known(old).then_some(old)
     }
 
     /// Sets the code of each row of `rows` (each without a value yet) to `code`: the index
@@ -382,6 +515,26 @@ impl LatestValues {
         self.pages.len() * (PAGE * self.width.bytes() + 32)
     }
 
+    /// **Test support**: byte width of each stored slot (`1`, `2`, or `4`).
+    #[cfg(feature = "testing")]
+    pub fn width_bytes(&self) -> usize {
+        self.width.bytes()
+    }
+
+    /// **Test support**: visits every `(seq, code)` with a known latest value.
+    #[cfg(feature = "testing")]
+    pub(crate) fn for_each_known(&self, mut f: impl FnMut(u64, u32)) {
+        for (&page_no, page) in &self.pages {
+            let base = page_no * PAGE as u64;
+            for i in 0..PAGE {
+                let c = page.get(i);
+                if c != NONE && c != UNKNOWN {
+                    f(base + i as u64, c);
+                }
+            }
+        }
+    }
+
     /// **Test support**: one past the last row of the highest page (0 with no
     /// page), a bound for walking every row the table may hold.
     #[cfg(feature = "testing")]
@@ -403,6 +556,52 @@ mod tests {
             b.insert(r);
         }
         b
+    }
+
+    /// Reclaiming unused codes frees their strings and hash entries and reuses the lowest free
+    /// codes first so `LatestValues` stays at `W8` under unbounded distinct-value churn.
+    #[test]
+    fn value_codes_reclaim_and_reuse_lowest_free_codes() {
+        let mut codes = ValueCodes::new(100);
+        let mut latest = LatestValues::default();
+        let mut live: Vec<(u64, u32)> = Vec::new();
+
+        for step in 0..1_500_u64 {
+            if live.len() == 80 {
+                let (seq, old) = live.remove(0);
+                assert_eq!(latest.set(seq, None), Some(old));
+                assert!(codes.release_ref(old));
+                codes.reclaim_if_unused(old);
+            }
+            let val = Value::from(format!("churned-value-{step:06}").as_str());
+            let code = codes.try_intern(&val).expect("below live limit 100");
+            assert!(code < 80, "reused lowest codes below 80, got {code}");
+            codes.retain(code);
+            let seq = step % 200;
+            if let Some(displaced) = latest.set(seq, Some(code)) {
+                // Keep `live` in sync if `seq` was overwritten.
+                if let Some(pos) = live.iter().position(|(s, _)| *s == seq) {
+                    let (_, prev) = live.remove(pos);
+                    assert_eq!(prev, displaced);
+                    if codes.release_ref(displaced) {
+                        codes.reclaim_if_unused(displaced);
+                    }
+                }
+            }
+            live.push((seq, code));
+        }
+
+        assert_eq!(latest.width, Width::W8);
+        assert!(codes.live_len() <= 80);
+
+        for (seq, code) in live.drain(..) {
+            assert_eq!(latest.set(seq, None), Some(code));
+            assert!(codes.release_ref(code));
+            codes.reclaim_if_unused(code);
+        }
+        assert_eq!(codes.live_len(), 0);
+        assert_eq!(codes.string_bytes, 0);
+        assert!(codes.by_hash.is_empty());
     }
 
     /// The fill by container sets exactly its rows, across pages, containers and widths, and

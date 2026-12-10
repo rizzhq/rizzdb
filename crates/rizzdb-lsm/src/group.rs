@@ -33,6 +33,9 @@ use crate::encoding::{FusedCheck, PackedU64, ValueChunk, encode_slot};
 
 /// The format bound of a group's entries (G2); `RunOptions::max_group_entries` is at most it.
 pub const MAX_GROUP_ENTRIES: usize = 1 << 20;
+/// The format bound of a group's encoded byte length across all its chunks (G2; ADR-0034);
+/// `RunOptions::max_group_bytes` is at most it.
+pub const MAX_GROUP_BYTES: usize = 64 << 20;
 
 const FLAG_CLEAN: u8 = 1;
 const FLAG_CONTINUES: u8 = 2;
@@ -243,6 +246,19 @@ impl GroupMeta {
         }
         if (self.chunk_lens[2] == 0) != self.clean {
             return Err("G1: the kinds chunk is present iff the group is not clean".to_owned());
+        }
+        let total_bytes = self
+            .chunk_lens
+            .iter()
+            .try_fold(0usize, |acc, &l| acc.checked_add(l as usize));
+        match total_bytes {
+            Some(bytes) if bytes <= MAX_GROUP_BYTES => {}
+            Some(bytes) => {
+                return Err(format!(
+                    "G2: group encoded length {bytes} above MAX_GROUP_BYTES {MAX_GROUP_BYTES}"
+                ));
+            }
+            None => return Err("G2: group chunk_lens overflow".to_owned()),
         }
         Ok(())
     }
@@ -612,6 +628,9 @@ pub struct GroupBounds {
     /// A group closes **inside** a sequence when its entries reach this (a hard cap, ≤
     /// [`MAX_GROUP_ENTRIES`]).
     pub max_group_entries: usize,
+    /// A group closes **inside** a sequence when its estimated bytes reach this (a hard cap, ≤
+    /// [`MAX_GROUP_BYTES`]).
+    pub max_group_bytes: usize,
 }
 
 /// How the next entry is placed (`GroupBuilder::close_before`).
@@ -808,32 +827,145 @@ impl GroupBuilder {
         self.s.unwrap_or(self.specs.len())
     }
 
+    /// Framing plus `sequences`/`timestamps`/`kinds` growth when pushing `(sequence, ts, is_put)`
+    /// onto a non-empty group, so `self.estimate() + hint` is a strict upper bound on `finish()`.
+    fn key_and_framing_headroom(&self, sequence: u64, ts: Timestamp, is_put: bool) -> usize {
+        let n = self.len();
+        if n == 0 {
+            return 0;
+        }
+        let span = |lo: u64, hi: u64| usize::from(crate::colblock::width_of(hi - lo));
+        // Per-chunk framing omitted by `estimate()`: up to 36 bytes across key/kinds chunks plus
+        // up to 24 bytes per value slot (encoding tag, nulls flag, FOR offset header, CRC32C).
+        let mut headroom = 36 + 24 * self.slot_count();
+        let old_key =
+            (n * (span(self.seq_min, self.seq_max) + span(self.ts_min, self.ts_max))).div_ceil(8);
+        let new_seq_w = span(self.seq_min.min(sequence), self.seq_max.max(sequence));
+        let t = ts.get();
+        let new_ts_w = span(self.ts_min.min(t), self.ts_max.max(t));
+        let new_key = ((n + 1) * (new_seq_w + new_ts_w)).div_ceil(8);
+        headroom += new_key.saturating_sub(old_key);
+        let becomes_dirty = !is_put || self.last_sequence() == Some(sequence);
+        if !self.not_clean && becomes_dirty {
+            headroom += (n + 1).div_ceil(8) + 8;
+        } else if self.not_clean {
+            headroom += 1;
+        }
+        headroom
+    }
+
+    fn i64_widening_bytes(&self, c: usize, val: i64) -> usize {
+        let b = (val as u64) ^ (1 << 63);
+        let q = self.nonnull.get(c).copied().unwrap_or(0);
+        let Some((lo, hi)) = self.i64_range.get(c).copied().flatten() else {
+            return 9;
+        };
+        let old_w = usize::from(crate::colblock::width_of(hi - lo));
+        let new_w = usize::from(crate::colblock::width_of(hi.max(b) - lo.min(b)));
+        (((q + 1) * new_w).div_ceil(8)).saturating_sub((q * old_w).div_ceil(8)) + 1
+    }
+
+    /// Upper-bound encoded byte delta (including chunk framing and `FOR` bit-width widening) of
+    /// pushing `(sequence, ts, row)` into a non-empty group so `max_group_bytes` and
+    /// [`MAX_GROUP_BYTES`] are never overshot.
+    pub fn entry_bytes_hint(&self, sequence: u64, ts: Timestamp, row: Option<&Row>) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut bytes = self.key_and_framing_headroom(sequence, ts, row.is_some());
+        let Some(row) = row else {
+            return bytes;
+        };
+        for (c, v) in row.values().iter().enumerate() {
+            bytes += match v.physical() {
+                Physical::Null => 1,
+                Physical::I64(x) => self.i64_widening_bytes(c, x),
+                Physical::F64(_) => 9,
+                Physical::Bool(_) => 2,
+                Physical::Text(s) => 9 + s.len(),
+                Physical::Json(j) => 9 + j.as_str().len(),
+                Physical::Bytes(b) => 9 + b.len(),
+            };
+        }
+        bytes
+    }
+
+    /// [`Self::entry_bytes_hint`] for put `j` of decoded `columns` (compaction copy path).
+    pub fn columns_entry_bytes_hint(
+        &self,
+        sequence: u64,
+        ts: Timestamp,
+        columns: &[Column],
+        j: usize,
+        nulled: &[usize],
+    ) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut bytes = self.key_and_framing_headroom(sequence, ts, true);
+        for (c, col) in columns.iter().enumerate() {
+            if nulled.contains(&c) || !col.validity()[j] {
+                bytes += 1;
+                continue;
+            }
+            bytes += match col.data() {
+                ColumnVec::Int64(v) => self.i64_widening_bytes(c, v[j]),
+                ColumnVec::Float64(_) => 9,
+                ColumnVec::Bool(_) => 2,
+                ColumnVec::Text(v) => 9 + v[j].len(),
+                ColumnVec::Json(v) => 9 + v[j].as_str().len(),
+                ColumnVec::Bytes(v) => 9 + v[j].len(),
+                ColumnVec::Dict(d) => 9 + d.string(d.codes[j]).len(),
+            };
+        }
+        bytes
+    }
+
     /// Where an entry of `sequence` (a put of `width` values, or a tombstone) goes under
     /// `bounds`: a boundary close before a new sequence at `group_entries`, at the estimate's
     /// `group_bytes` or at `max_group_entries`; a continuation inside a sequence at
-    /// `max_group_entries`. A group's puts have one width, so a put of another width also closes
-    /// it (a continuation inside a sequence).
+    /// `max_group_entries` or `max_group_bytes`. A group's puts have one width, so a put of
+    /// another width also closes it (a continuation inside a sequence).
     pub fn close_before(&self, sequence: u64, width: Option<usize>, bounds: &GroupBounds) -> Close {
+        self.close_before_with_bytes(sequence, width, 0, bounds)
+    }
+
+    /// [`Self::close_before`] accounting for `added_bytes` of the incoming entry so a non-empty
+    /// group closes before overshooting `max_group_bytes` inside a sequence or [`MAX_GROUP_BYTES`]
+    /// across sequences. Calls [`Self::estimate`] at most once.
+    pub fn close_before_with_bytes(
+        &self,
+        sequence: u64,
+        width: Option<usize>,
+        added_bytes: usize,
+        bounds: &GroupBounds,
+    ) -> Close {
         if self.is_empty() {
             return Close::No;
         }
         let width_change = width.is_some_and(|w| self.s.is_some_and(|s| s != w));
         let same = self.last_sequence() == Some(sequence);
         let full = self.len() >= bounds.max_group_entries.min(MAX_GROUP_ENTRIES);
+        let max_bytes = bounds.max_group_bytes.min(MAX_GROUP_BYTES);
         if same {
             if full || width_change {
+                return Close::Continuation;
+            }
+            let est = self.estimate();
+            if est >= max_bytes || est.saturating_add(added_bytes) > max_bytes {
                 Close::Continuation
             } else {
                 Close::No
             }
-        } else if full
-            || width_change
-            || self.len() >= bounds.group_entries
-            || self.estimate() >= bounds.group_bytes
-        {
+        } else if full || width_change || self.len() >= bounds.group_entries {
             Close::Boundary
         } else {
-            Close::No
+            let est = self.estimate();
+            if est >= bounds.group_bytes || est.saturating_add(added_bytes) > max_bytes {
+                Close::Boundary
+            } else {
+                Close::No
+            }
         }
     }
 

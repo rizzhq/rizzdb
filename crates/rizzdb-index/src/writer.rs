@@ -197,7 +197,7 @@ impl IndexWriter {
         let mut cursor = rows.rows_projected(tb, table_def, &unique_cols)?;
         loop {
             let chunk = cursor.next_batch(work_batch)?;
-            writer.load_batch(&chunk.batch, &pos_to_col);
+            writer.load_batch(&chunk.batch, &pos_to_col)?;
             if !chunk.more {
                 break;
             }
@@ -206,9 +206,9 @@ impl IndexWriter {
         Ok(writer)
     }
 
-    fn load_batch(&mut self, batch: &rizzdb_core::Batch, pos_to_col: &[usize]) {
+    fn load_batch(&mut self, batch: &rizzdb_core::Batch, pos_to_col: &[usize]) -> Result<()> {
         if batch.row_ids.is_empty() {
-            return;
+            return Ok(());
         }
         let shared = Arc::clone(&self.shared);
         for (j, id) in batch.row_ids.iter().enumerate() {
@@ -217,15 +217,39 @@ impl IndexWriter {
                 let val = batch.columns[col_idx].get(j);
                 let code_val = shared.code_of(p, &val);
                 let before = self.row_expected(p, seq);
-                let code = self.positions[p].codes.intern(&code_val);
+                let code = self.positions[p]
+                    .codes
+                    .try_intern(&code_val)
+                    .ok_or_else(|| self.code_limit(p, "build"))?;
                 self.set_bit(p, code, seq);
-                self.positions[p].latest.set(seq, Some(code));
+                self.positions[p].codes.retain(code);
+                if let Some(old) = self.positions[p].latest.set(seq, Some(code)) {
+                    if old != code {
+                        let old_val = self.positions[p].codes.value(old).clone();
+                        self.clear_bit(p, &old_val, seq);
+                    }
+                    self.release_code(p, old);
+                }
                 self.positions[p].expected_bits =
                     self.positions[p].expected_bits + self.row_expected(p, seq) - before;
             }
         }
         self.root.rows = self.positions[0].latest.rows();
         bump(&self.stats.build_rows_read, batch.row_ids.len());
+        Ok(())
+    }
+
+    /// Drops one reference to `code` at position `p` and reclaims the slot if no row or bitmap
+    /// still uses it.
+    pub(super) fn release_code(&mut self, p: usize, code: u32) {
+        if self.positions[p].codes.release_ref(code) {
+            let still_in_bitmaps = self.root.positions[p]
+                .bitmaps
+                .contains_key(self.positions[p].codes.value(code));
+            if !still_in_bitmaps {
+                self.positions[p].codes.reclaim_if_unused(code);
+            }
+        }
     }
 
     /// Sets `seq`'s bit for the value of `code`, counting it; returns the containers copied.
@@ -234,7 +258,7 @@ impl IndexWriter {
     /// second `Arc<str>` in the value map that `heap_bytes` does not count.
     fn set_bit(&mut self, p: usize, code: u32, seq: u64) -> u64 {
         let (copied, added) = insert_bit(
-            &mut position_mut(&mut self.root.positions, p).bitmaps,
+            position_mut(&mut self.root.positions, p),
             self.positions[p].codes.value(code),
             seq,
         );
@@ -244,11 +268,7 @@ impl IndexWriter {
 
     /// Clears `seq`'s bit for `v`, counting it; returns the containers copied.
     fn clear_bit(&mut self, p: usize, v: &Value, seq: u64) -> u64 {
-        let (copied, removed) = remove_bit(
-            &mut position_mut(&mut self.root.positions, p).bitmaps,
-            v,
-            seq,
-        );
+        let (copied, removed) = remove_bit(position_mut(&mut self.root.positions, p), v, seq);
         self.positions[p].bits -= u64::from(removed);
         copied
     }
@@ -278,7 +298,14 @@ impl IndexWriter {
             let before = self.row_expected(p, seq);
             let code = self.positions[p].codes.intern(&shared.row_code(p, row));
             self.set_bit(p, code, seq);
-            self.positions[p].latest.set(seq, Some(code));
+            self.positions[p].codes.retain(code);
+            if let Some(old) = self.positions[p].latest.set(seq, Some(code)) {
+                if old != code {
+                    let old_val = self.positions[p].codes.value(old).clone();
+                    self.clear_bit(p, &old_val, seq);
+                }
+                self.release_code(p, old);
+            }
             self.positions[p].expected_bits =
                 self.positions[p].expected_bits + self.row_expected(p, seq) - before;
         }
@@ -294,43 +321,72 @@ impl IndexWriter {
     /// (not D, not the codes, not `dirty_inserts`).
     ///
     /// A patch that names none of the index's columns reads no image and changes nothing;
-    /// otherwise each position is applied in turn by `Self::apply_position`, skipping any
+    /// otherwise each position is applied in turn by `Self::try_apply_position`, skipping any
     /// position whose column the patch does not name with no comparison.
+    fn try_apply_mutation_inner(
+        &mut self,
+        ts: Timestamp,
+        m: &rizzdb_log::RowMutation,
+        row: Option<&Row>,
+    ) -> Result<u64> {
+        if let MutationOp::Patch { slots, .. } = &m.op
+            && !(0..self.positions.len()).any(|p| self.patch_names(p, slots))
+        {
+            return Ok(0);
+        }
+        let mut total = 0;
+        for p in 0..self.positions.len() {
+            total += self.try_apply_position(p, ts, m, row)?;
+        }
+        Ok(total)
+    }
+
+    #[cfg(feature = "testing")]
     fn apply_mutation_inner(
         &mut self,
         ts: Timestamp,
         m: &rizzdb_log::RowMutation,
         row: Option<&Row>,
     ) -> u64 {
-        if let MutationOp::Patch { slots, .. } = &m.op
-            && !(0..self.positions.len()).any(|p| self.patch_names(p, slots))
-        {
-            return 0;
-        }
-        (0..self.positions.len())
-            .map(|p| self.apply_position(p, ts, m, row))
-            .sum()
+        self.try_apply_mutation_inner(ts, m, row)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// [`Self::apply_mutation`] at position `p`: the row joins `D_p` with its old code, moves
-    /// to `ts` in `D_p`'s order, and a put sets its bit and adds the code; nothing if the
+    /// [`Self::try_apply_mutation_inner`] at position `p`: the row joins `D_p` with its old code,
+    /// moves to `ts` in `D_p`'s order, and a put sets its bit and adds the code; nothing if the
     /// mutation keeps the position's code ([`Self::unchanged`]). Returns the containers
-    /// copied.
-    fn apply_position(
+    /// copied, or `Err` if interning a new value exceeds the code limit.
+    fn try_apply_position(
         &mut self,
         p: usize,
         ts: Timestamp,
         m: &rizzdb_log::RowMutation,
         row: Option<&Row>,
-    ) -> u64 {
+    ) -> Result<u64> {
         if self.unchanged(p, m, row) {
-            return 0;
+            return Ok(0);
         }
+        let new_code = match row {
+            Some(row) => {
+                let shared = Arc::clone(&self.shared);
+                Some(
+                    self.positions[p]
+                        .codes
+                        .try_intern(&shared.row_code(p, row))
+                        .ok_or_else(|| self.code_limit(p, "commit apply"))?,
+                )
+            }
+            None => None,
+        };
         let seq = m.row_id.sequence;
         let before = self.row_expected(p, seq);
         let mut containers = 0;
         if !self.positions[p].dirty_since.contains_key(&seq) {
-            let old: BTreeSet<u32> = self.positions[p].latest.get(seq).into_iter().collect();
+            let mut old = BTreeSet::new();
+            if let Some(old_code) = self.positions[p].latest.get(seq) {
+                old.insert(old_code);
+                self.positions[p].codes.retain(old_code);
+            }
             self.positions[p].dirty_values.insert(seq, old);
             let before = self.root.positions[p].dirty.copies().containers;
             position_mut(&mut self.root.positions, p).dirty.insert(seq);
@@ -345,30 +401,42 @@ impl IndexWriter {
         position_mut(&mut self.root.positions, p)
             .dirty_by_ts
             .insert((ts, seq), ());
-        match row {
-            Some(row) => {
-                let shared = Arc::clone(&self.shared);
-                let code = self.positions[p].codes.intern(&shared.row_code(p, row));
+        match new_code {
+            Some(code) => {
                 containers += self.set_bit(p, code, seq);
-                self.positions[p]
+                if self.positions[p]
                     .dirty_values
                     .get_mut(&seq)
                     .expect("a dirty row has a value set")
-                    .insert(code);
-                self.positions[p].latest.set(seq, Some(code));
+                    .insert(code)
+                {
+                    self.positions[p].codes.retain(code);
+                }
+                self.positions[p].codes.retain(code);
+                if let Some(old) = self.positions[p].latest.set(seq, Some(code)) {
+                    self.release_code(p, old);
+                }
             }
-            None => self.positions[p].latest.set(seq, None),
+            None => {
+                if let Some(old) = self.positions[p].latest.set(seq, None) {
+                    self.release_code(p, old);
+                }
+            }
         }
         self.root.rows = self.positions[p].latest.rows();
         self.touched(p, seq, before);
-        containers
+        Ok(containers)
     }
 
-    /// The root to publish; also stores the writer tables' heap estimate beside it
-    /// ([`IndexShared::tables_bytes`], O(1)).
+    /// The root to publish; also stores the writer tables' and published root's O(1) heap
+    /// estimates beside it ([`IndexShared::tables_bytes`], [`IndexShared::root_bytes`]).
     fn live_root(&self) -> Arc<Root<IndexRoot>> {
         self.shared.tables_bytes.store(
             u64::try_from(self.tables_bytes()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.shared.root_bytes.store(
+            u64::try_from(self.root.approx_heap_bytes()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
         Arc::new(Root::Live(self.root.clone()))
@@ -569,9 +637,16 @@ impl IndexWriter {
                 ),
                 None => None,
             };
-            if let Some(codes) = self.positions[p].dirty_values.get_mut(&seq) {
+            if self.positions[p].dirty_values.contains_key(&seq) {
                 if let Some(code) = new {
-                    codes.insert(code);
+                    let inserted = self.positions[p]
+                        .dirty_values
+                        .get_mut(&seq)
+                        .expect("checked contains_key")
+                        .insert(code);
+                    if inserted {
+                        self.positions[p].codes.retain(code);
+                    }
                     self.set_bit(p, code, seq);
                 }
             } else {
@@ -584,7 +659,12 @@ impl IndexWriter {
                     self.set_bit(p, code, seq);
                 }
             }
-            self.positions[p].latest.set(seq, new);
+            if let Some(code) = new {
+                self.positions[p].codes.retain(code);
+            }
+            if let Some(old) = self.positions[p].latest.set(seq, new) {
+                self.release_code(p, old);
+            }
             self.touched(p, seq, before);
         }
         Ok(())
@@ -657,13 +737,18 @@ impl IndexWriter {
                 scan_chunks += 1;
                 for (id, _, row) in &chunk.rows {
                     while let Some(seq) = pending.next_if(|s| *s < id.sequence) {
-                        self.positions[p].latest.set(seq, None); // not live at visible_ts
+                        if let Some(old) = self.positions[p].latest.set(seq, None) {
+                            self.release_code(p, old);
+                        }
                     }
                     if pending.next_if_eq(&id.sequence).is_some() {
                         let code = self.positions[p].codes.try_intern(&shared.row_code(p, row));
                         let code =
                             code.ok_or_else(|| self.code_limit(p, "end-of-replay settle"))?;
-                        self.positions[p].latest.set(id.sequence, Some(code));
+                        self.positions[p].codes.retain(code);
+                        if let Some(old) = self.positions[p].latest.set(id.sequence, Some(code)) {
+                            self.release_code(p, old);
+                        }
                     }
                 }
                 if !chunk.more {
@@ -671,7 +756,9 @@ impl IndexWriter {
                 }
             }
             for seq in pending {
-                self.positions[p].latest.set(seq, None);
+                if let Some(old) = self.positions[p].latest.set(seq, None) {
+                    self.release_code(p, old);
+                }
             }
         } else {
             for &seq in &unknown {
@@ -685,7 +772,12 @@ impl IndexWriter {
                     ),
                     None => None,
                 };
-                self.positions[p].latest.set(seq, code);
+                if let Some(c) = code {
+                    self.positions[p].codes.retain(c);
+                }
+                if let Some(old) = self.positions[p].latest.set(seq, code) {
+                    self.release_code(p, old);
+                }
             }
         }
         let settled = self.root.positions[p].dirty.len();
@@ -695,14 +787,17 @@ impl IndexWriter {
                 !self.positions[p].latest.is_unknown(seq),
                 "row {seq} resolved"
             );
-            for code in codes.into_iter().filter(|c| Some(*c) != latest) {
-                let value = self.positions[p].codes.value(code).clone();
-                self.clear_bit(p, &value, seq);
-            }
             if let Some(code) = latest {
                 // Present already (superset at the file's point, or set by replay); kept
                 // idempotent so that a settled row is exact whatever the file held.
                 self.set_bit(p, code, seq);
+            }
+            for code in codes {
+                if Some(code) != latest {
+                    let value = self.positions[p].codes.value(code).clone();
+                    self.clear_bit(p, &value, seq);
+                }
+                self.release_code(p, code);
             }
         }
         position_mut(&mut self.root.positions, p).dirty = PBitmap::new();
@@ -834,11 +929,7 @@ impl IndexWriter {
     /// that show a check catches a stray bit.
     #[cfg(not(loom))]
     pub fn insert_stray_bit(&mut self, p: usize, value: &Value, seq: u64, counted: bool) {
-        insert_bit(
-            &mut position_mut(&mut self.root.positions, p).bitmaps,
-            value,
-            seq,
-        );
+        insert_bit(position_mut(&mut self.root.positions, p), value, seq);
         if counted {
             self.positions[p].bits += 1;
         }
@@ -911,11 +1002,14 @@ impl LoadedIndexWriter {
                     bitmap.clone()
                 } else {
                     for seq in bitmap.iter_and(&dirty) {
-                        w.positions[p]
+                        if w.positions[p]
                             .dirty_values
                             .entry(seq)
                             .or_default()
-                            .insert(code);
+                            .insert(code)
+                        {
+                            w.positions[p].codes.retain(code);
+                        }
                     }
                     bitmap.andnot(&dirty)
                 };
@@ -927,16 +1021,16 @@ impl LoadedIndexWriter {
                     ));
                 }
                 w.positions[p].latest.fill(code, &clean);
+                w.positions[p].codes.retain_n(code, clean.len());
                 clean_with_bit += clean.len();
                 clean_seen = clean_seen.or(&clean);
                 w.positions[p].bits += bitmap.len();
-                position_mut(&mut w.root.positions, p)
-                    .bitmaps
-                    .insert(value, bitmap);
+                position_mut(&mut w.root.positions, p).insert_loaded_bitmap(value, bitmap);
             }
             for seq in dirty.iter() {
                 w.positions[p].dirty_values.entry(seq).or_default();
-                w.positions[p].latest.set_unknown(seq);
+                let prev = w.positions[p].latest.set_unknown(seq);
+                debug_assert!(prev.is_none(), "dirty rows were excluded from clean fill");
             }
             if rows < clean_with_bit || rows > clean_with_bit + dirty.len() {
                 return Err(format!(
@@ -1151,8 +1245,13 @@ impl SyncWriter for IndexWriter {
     }
 
     fn apply_private(&mut self, record: &Record, images: &[Option<Row>]) {
+        self.try_apply_private(record, images)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn try_apply_private(&mut self, record: &Record, images: &[Option<Row>]) -> Result<()> {
         let Record::Commit(c) = record else {
-            return;
+            return Ok(());
         };
         debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let ts = c.commit_ts;
@@ -1166,7 +1265,7 @@ impl SyncWriter for IndexWriter {
             .zip(images)
             .filter(|(m, _)| m.table == table)
         {
-            containers += self.apply_mutation_inner(ts, m, after_image(m, image.as_ref()));
+            containers += self.try_apply_mutation_inner(ts, m, after_image(m, image.as_ref()))?;
             if first {
                 injection_point(); // after the first path copy (`inject_rep_panic`)
                 first = false;
@@ -1181,6 +1280,7 @@ impl SyncWriter for IndexWriter {
             &self.stats.apply_containers,
             usize::try_from(containers).unwrap_or(usize::MAX),
         );
+        Ok(())
     }
 
     fn publish(&mut self, locks: &LockStats, retired: &mut Retired) {
@@ -1190,6 +1290,12 @@ impl SyncWriter for IndexWriter {
     fn disconnect(&self, locks: &LockStats, retired: &mut Retired) {
         bump(&self.stats.disconnects, 1);
         bump(&self.stats.resets, 1);
+        self.shared
+            .tables_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .root_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         retired.push(self.shared.rep.disconnect(locks));
     }
 

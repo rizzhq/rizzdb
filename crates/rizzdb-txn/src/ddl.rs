@@ -750,6 +750,7 @@ impl EngineInner {
         self.end_dropped_build(i);
         self.fts.remove_index(i, self.vfs.as_ref());
         self.json_bitmaps.remove_index(i, self.vfs.as_ref());
+        self.reconcile_memory_budget();
         self.lsm_env.progress.bump();
         Ok(commit_ts)
     }
@@ -920,6 +921,7 @@ impl EngineInner {
         }
         self.lsm_env.progress.bump();
         self.reap_dropped_tables();
+        self.reconcile_memory_budget();
         Ok(final_ts)
     }
 
@@ -976,6 +978,7 @@ impl EngineInner {
         for table in reap {
             self.remove_storage_task(table);
         }
+        self.reconcile_memory_budget();
     }
 
     /// Truncates a live table at the metadata level (auto-commit DDL): drops the old table
@@ -1397,6 +1400,7 @@ impl EngineInner {
         }
         self.lsm_env.progress.bump();
         self.reap_dropped_tables();
+        self.reconcile_memory_budget();
         Ok((new_table_id, approx_rows, final_ts))
     }
 }

@@ -751,4 +751,70 @@ fn a_hold_defers_deletion_until_dropped() {
     );
 }
 
+/// Enforcing `max_manifest_len` before writing prevents an edit from making a manifest state
+/// durable whose snapshot can no longer roll (`ADR-0036`): an overflowing edit returns
+/// `Error::Unsupported` without closing or corrupting the log, and a subsequent shrinking edit
+/// still applies and rolls cleanly.
+#[test]
+fn snapshot_cap_refuses_overflowing_edit_without_bricking_later_rolls() {
+    let vfs = TestVfs::new(17);
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
+    let e0 = replace(&mut c, 0, 1);
+    let e1 = replace(&mut c, 1, 2);
+    c.install_edit(&e0).unwrap();
+    c.install_edit(&e1).unwrap();
+
+    let two_tables_len = c.current().encoded_len();
+    assert_eq!(
+        two_tables_len,
+        c.current().encode(0).unwrap().len(),
+        "encoded_len matches serialized snapshot length"
+    );
+    // Allow at most 20 bytes above the current 2-table snapshot (a 3rd FullState entry needs 46).
+    c.max_manifest_len = two_tables_len + 20;
+
+    let before = c.current().clone();
+    let failed_before = c.stats().failed_installs;
+    let e2 = replace(&mut c, 2, 3);
+    let err = c.install_edit(&e2).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported { .. }),
+        "expected Unsupported at snapshot cap, got {err:?}"
+    );
+    assert_eq!(c.current(), &before, "in-memory manifest restored");
+    assert!(c.log_open(), "manifest log remains open and healthy");
+    assert!(!c.deletions_suspended());
+    assert_eq!(c.stats().failed_installs, failed_before, "nothing written");
+
+    // Full-manifest `install` also refuses an oversized snapshot before touching disk.
+    let mut oversized = before.clone();
+    let extra_file = synth(&vfs, FileKind::Table, c.allocate().unwrap());
+    oversized.tables.insert(
+        TableId::new(9),
+        TableComponent::FullState(FullStateEntry {
+            table: TableId::new(9),
+            replay_from: ts(3),
+            next_sequence: 1,
+            file: Some(extra_file),
+        }),
+    );
+    assert!(matches!(
+        c.install(oversized),
+        Err(Error::Unsupported { .. })
+    ));
+    assert_eq!(c.current(), &before);
+
+    // A shrinking edit (removing table 1) fits within the cap and rolls cleanly.
+    let shrink = ManifestEdit::new(vec![EditOp::RemoveTable {
+        table: TableId::new(1),
+    }]);
+    let out = c.install_edit(&shrink).unwrap();
+    assert_eq!(out.unreferenced.len(), 1);
+    c.close_log();
+    c.extend_lease(1).unwrap();
+    let names = vfs.sim.list().unwrap();
+    let recovered = newest_valid_manifest(&vfs.sim, &names).unwrap().unwrap();
+    assert_eq!(&recovered, c.current());
+}
+
 mod crash_points;

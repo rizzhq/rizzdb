@@ -239,7 +239,7 @@ fn group_run_of(n: u64, group_entries: usize) -> (SimVfs, rizzdb_lsm::RunHandle)
     let options = RunOptions {
         format: BlockFormat::Columns(specs.clone()),
         group_entries,
-        group_bytes: 1 << 30,
+        group_bytes: rizzdb_lsm::run::DEFAULT_MAX_GROUP_BYTES,
         ..RunOptions::default()
     };
     let mut w = RunWriter::new(&vfs, FileId(1), Tree::Rows, TableId::new(1), 5, options).unwrap();

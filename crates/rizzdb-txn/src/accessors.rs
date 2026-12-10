@@ -259,36 +259,47 @@ impl EngineInner {
         self.snapshots.registry.pin_count()
     }
 
-    /// Heap of every attached index (representations are resident, reported here and not part
-    /// of `LsmConfig::memory_budget`): per index its published root and the writer's tables as
-    /// of its last publication. Estimates from slot sizes and lengths. Loads each published
+    /// Heap of every attached index and sidecar representation: per bitmap index its published
+    /// root and the writer's tables as of its last publication, plus resident `FtsStore` and
+    /// `JsonBitmapStore` memory. Estimates from slot sizes and lengths. Loads each published
     /// root (a root-cell hold of an `Arc` clone each) and reads it with no lock: O(indexes +
-    /// index values and chunks), no row work. Not counted: an index that is not attached (its
-    /// build) and old roots readers still hold.
+    /// index values and chunks), no row work. Not counted: a bitmap index that is not attached
+    /// (its build) and old roots readers still hold.
     pub fn representation_bytes(&self) -> RepresentationBytes {
-        let mut out = RepresentationBytes::default();
+        let mut out = RepresentationBytes {
+            indexes: 0,
+            fts: self.fts.memory_bytes(),
+            json_bitmap: self.json_bitmaps.memory_bytes(),
+        };
         for i in self.index_states() {
             if let rizzdb_index::rep::Root::Live(r) = &*i.rep.root.load(&self.locks) {
                 let tables = i.tables_bytes.load(std::sync::atomic::Ordering::Relaxed);
                 out.indexes += r.heap_bytes() + usize::try_from(tables).unwrap_or(usize::MAX);
             }
         }
+        self.lsm_env.counters.set_index_bytes(out.total() as u64);
         out
     }
 }
 
-/// The heap of the attached indexes ([`EngineInner::representation_bytes`], estimates).
+/// The heap of the attached indexes and sidecar representations ([`EngineInner::representation_bytes`], estimates).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepresentationBytes {
-    /// The indexes' published roots (bitmaps, D) and their writers' tables (latest values,
+    /// The bitmap indexes' published roots (bitmaps, D) and their writers' tables (latest values,
     /// interned values, D maps).
     pub indexes: usize,
+    /// Live `Fulltext` index memory (`FtsStore`, including MVCC recent-commit overlays).
+    pub fts: usize,
+    /// Live `JsonBitmap` index memory (`JsonBitmapStore`, including MVCC recent-commit overlays).
+    pub json_bitmap: usize,
 }
 
 impl RepresentationBytes {
     /// The sum of every part.
     pub fn total(&self) -> usize {
         self.indexes
+            .saturating_add(self.fts)
+            .saturating_add(self.json_bitmap)
     }
 }
 

@@ -63,6 +63,7 @@ fn bounds(target: usize, max: usize) -> GroupBounds {
         group_entries: target,
         group_bytes: 1 << 20,
         max_group_entries: max,
+        max_group_bytes: rizzdb_lsm::run::DEFAULT_MAX_GROUP_BYTES,
     }
 }
 
@@ -72,6 +73,7 @@ fn write(vfs: &SimVfs, id: u64, entries: &[Entry], b: GroupBounds) -> RunRef {
         group_entries: b.group_entries,
         group_bytes: b.group_bytes,
         max_group_entries: b.max_group_entries,
+        max_group_bytes: b.max_group_bytes,
         ..RunOptions::default()
     };
     let mut w = RunWriter::new(vfs, FileId(id), Tree::Rows, TABLE, 3, o).unwrap();

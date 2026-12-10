@@ -16,7 +16,7 @@ use rizzdb_core::Timestamp;
 use crate::EngineInner;
 use crate::executor::Step;
 use crate::repr::RepId;
-use rizzdb_index::attach::{Attach, catch_up, try_attach};
+use rizzdb_index::attach::{Attach, try_attach, try_catch_up};
 use rizzdb_index::rep::{HasLower, Lifecycle, RepControl, RepShared};
 use rizzdb_index::sync_rep::SyncWriter;
 
@@ -265,9 +265,9 @@ impl EngineInner {
                 }
                 round = round.saturating_sub(records.len());
                 let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    catch_up(&mut *writer, &mut applied, &records);
+                    try_catch_up(&mut *writer, &mut applied, &records)
                 }));
-                if caught.is_err() {
+                if !matches!(caught, Ok(Ok(()))) {
                     sub.cancel();
                     self.fail_attempt(ctl, epoch);
                     return;
@@ -305,7 +305,10 @@ impl EngineInner {
             };
             drop(section);
             match attach {
-                Attach::Attached => return,
+                Attach::Attached => {
+                    self.reconcile_memory_budget();
+                    return;
+                }
                 Attach::Retry(w, a) => {
                     (writer, applied) = (w, a);
                     round = sub.len().max(1);
@@ -333,6 +336,7 @@ impl EngineInner {
                         .sync_stats
                         .build_failures
                         .fetch_add(1, StdOrdering::Relaxed);
+                    self.reconcile_memory_budget();
                     return;
                 }
             }
@@ -346,12 +350,14 @@ impl EngineInner {
         rep: RepId,
         shared: &RepShared<T>,
     ) -> rizzdb_core::Result<()> {
-        let Some(mut section) = self.commit_section() else {
+        let Some(mut guard) = self.commit_section() else {
             return Err(rizzdb_core::Error::Poisoned);
         };
-        let section = &mut *section;
+        let section = &mut *guard;
         section.sync.retire(rep);
         section.sync.retired.push(shared.reset(&self.locks));
+        drop(guard);
+        self.reconcile_memory_budget();
         Ok(())
     }
 }

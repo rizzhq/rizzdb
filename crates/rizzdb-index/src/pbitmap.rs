@@ -383,6 +383,18 @@ impl PBitmap {
         self.chunks.insert(key, Arc::new(chunk));
     }
 
+    /// O(1) heap estimate for commit-section root accounting: each chunk holds one 16-bit
+    /// container (array up to 4 096 entries × 2 B, bitset 8 KiB above).
+    #[inline]
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        let k = self.chunks.len();
+        let headers = k * (16 + std::mem::size_of::<RoaringBitmap>() + 128);
+        let stores = usize::try_from(self.len.saturating_mul(2))
+            .unwrap_or(usize::MAX)
+            .min(k.saturating_mul(8_192));
+        self.chunks.approx_node_bytes() + headers + stores
+    }
+
     /// Heap bytes (estimate, for `representation_bytes`): the chunk map's nodes, and per
     /// chunk its `Arc<RoaringBitmap>` allocation, its container vector (about 32 bytes per
     /// container slot, at least four slots as a vector grows) and its containers' stores

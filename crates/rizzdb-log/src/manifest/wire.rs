@@ -402,7 +402,56 @@ pub(super) fn get_derived(
     Ok((RepKey::decode(rep, id)?, state))
 }
 
+fn tree_encoded_len(tree: &LsmTree) -> usize {
+    1 + tree
+        .levels
+        .iter()
+        .map(|level| {
+            4 + level
+                .iter()
+                .map(|run| MIN_RUN_REF_LEN + run.min_key.len() + run.max_key.len())
+                .sum::<usize>()
+        })
+        .sum::<usize>()
+}
+
+fn component_encoded_len(c: &TableComponent) -> usize {
+    let body_len = match c {
+        TableComponent::FullState(_) => 4 + 8 + 8 + super::FILE_REF_LEN,
+        TableComponent::Lsm(e) => {
+            4 + 8
+                + 8
+                + 8
+                + tree_encoded_len(&e.rows)
+                + tree_encoded_len(&e.keys)
+                + 2
+                + e.indexes
+                    .iter()
+                    .map(|i| 4 + 1 + tree_encoded_len(&i.tree))
+                    .sum::<usize>()
+        }
+    };
+    6 + body_len
+}
+
+fn derived_encoded_len(state: &DerivedState) -> usize {
+    let body_len = match state {
+        DerivedState::RebuildRequired => 1 + 4 + 1,
+        DerivedState::Persisted(_) => 1 + 4 + 8 + super::FILE_REF_LEN,
+    };
+    6 + body_len
+}
+
 impl ManifestV2 {
+    /// Exact byte length of [`ManifestV2::encode`] (snapshot frame header, entries, and
+    /// trailing CRC32C) without allocating a snapshot buffer (`ADR-0036`).
+    pub fn encoded_len(&self) -> usize {
+        let system_entry = 6 + 8 + super::FILE_REF_LEN;
+        let tables_len: usize = self.tables.values().map(component_encoded_len).sum();
+        let derived_len: usize = self.derived.values().map(derived_encoded_len).sum();
+        FIXED_LEN + system_entry + tables_len + derived_len + 4
+    }
+
     /// The snapshot frame without any rule check: magic, salt, format 2's body, CRC32C over
     /// all of it.
     pub(super) fn serialize(&self, salt: u64) -> Vec<u8> {

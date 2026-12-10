@@ -97,6 +97,7 @@ impl LsmAuthority {
             group_entries: shallow.group_entries,
             group_bytes: shallow.group_bytes,
             max_group_entries: shallow.max_group_entries,
+            max_group_bytes: shallow.max_group_bytes,
             cluster_bytes: self.config.cluster_bytes,
         }
     }

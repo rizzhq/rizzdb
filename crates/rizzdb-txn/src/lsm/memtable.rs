@@ -51,6 +51,8 @@ pub(crate) struct MemRoot {
     pub(super) logs: Vec<(Tree, KeyLogRoot)>,
     /// Heap bytes (`heap_bytes` of every tree).
     pub(super) bytes: usize,
+    /// Heap bytes of the key-form logs alone (`KeyLogRoot::heap_bytes`, included in `bytes`).
+    pub(super) key_bytes: usize,
     /// The oldest entry's timestamp.
     pub(super) first_ts: Option<Timestamp>,
     /// The WAL append counter when the oldest entry was applied (the WAL-retention rule).
@@ -184,11 +186,13 @@ impl LsmAuthority {
     pub(super) fn mem_root(w: &MemWriter) -> MemRoot {
         let rows = w.rows.root();
         let logs: Vec<(Tree, KeyLogRoot)> = w.logs.iter().map(|(t, l)| (*t, l.root())).collect();
-        let bytes = rows.heap_bytes() + logs.iter().map(|(_, l)| l.heap_bytes()).sum::<usize>();
+        let key_bytes: usize = logs.iter().map(|(_, l)| l.heap_bytes()).sum();
+        let bytes = rows.heap_bytes() + key_bytes;
         MemRoot {
             rows,
             logs,
             bytes,
+            key_bytes,
             first_ts: w.first_ts,
             first_wal: w.first_wal,
         }
@@ -199,8 +203,12 @@ impl LsmAuthority {
     pub(super) fn publish_mem(&self, mem: MemRoot, frozen: Option<std::sync::Arc<Frozen>>) {
         let froze = frozen.is_some();
         let added = mem.bytes + frozen.as_ref().map_or(0, |f| f.mem.bytes);
+        let added_keys = mem.key_bytes + frozen.as_ref().map_or(0, |f| f.mem.key_bytes);
         let old = self.publisher.publish_mem(&self.locks, mem, frozen);
         self.env.counters.memtable_delta(added, old.mem.bytes);
+        self.env
+            .counters
+            .key_log_delta(added_keys, old.mem.key_bytes);
         drop(old);
         if froze {
             self.note_storage_news();

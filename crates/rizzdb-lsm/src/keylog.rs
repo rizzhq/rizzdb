@@ -467,15 +467,19 @@ impl KeyLogRoot {
         Some(MergedKeyRun { inputs, run })
     }
 
-    /// Heap bytes (counted against the write buffer): the arena's slots, the keys (with their
-    /// `Arc` headers) and the runs' entries. An estimate from slot sizes, O(runs).
+    /// Heap bytes (counted against the write buffer): the arena's slots and chunk-pointer slice,
+    /// the keys (with their `Arc` headers), and the runs' headers and entries. An estimate from
+    /// slot sizes, O(runs).
     pub fn heap_bytes(&self) -> usize {
         let slot = std::mem::size_of::<crate::memtable::SetOnce<KeyEntry>>();
+        let chunk_ptr = std::mem::size_of::<Arc<[crate::memtable::SetOnce<KeyEntry>]>>();
         let entry = std::mem::size_of::<KeyEntry>();
+        let run_hdr = 16 + std::mem::size_of::<KeyRun>() + std::mem::size_of::<Arc<KeyRun>>();
         let run_entries: usize = self.runs.iter().map(|r| r.len()).sum();
-        self.log.chunks() * self.log.chunk_entries() * slot
+        self.log.chunks() * (self.log.chunk_entries() * slot + chunk_ptr)
             + self.key_bytes
             + 16 * self.len
+            + self.runs.len() * run_hdr
             + run_entries * entry
     }
 }

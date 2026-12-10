@@ -266,8 +266,12 @@ impl IndexWriter {
                     continue;
                 }
                 done.containers += self.clear_bit(p, &value, seq);
-                if let Some(codes) = self.positions[p].dirty_values.get_mut(&seq) {
-                    codes.remove(&code);
+                let removed = self.positions[p]
+                    .dirty_values
+                    .get_mut(&seq)
+                    .is_some_and(|codes| codes.remove(&code));
+                if removed {
+                    self.release_code(p, code);
                 }
                 bump(&stats.bits_pruned, 1);
                 done.changed = true;
@@ -308,7 +312,11 @@ impl IndexWriter {
                     .dirty_by_ts
                     .remove(&(since, seq));
                 self.positions[p].dirty_since.remove(&seq);
-                self.positions[p].dirty_values.remove(&seq);
+                if let Some(removed_codes) = self.positions[p].dirty_values.remove(&seq) {
+                    for code in removed_codes {
+                        self.release_code(p, code);
+                    }
+                }
                 bump(&stats.rows_cleaned, 1);
                 done.rows_cleaned += 1;
                 done.changed = true;

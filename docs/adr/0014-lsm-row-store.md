@@ -4,7 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
-issues: [ISS-0145, ISS-mgeg]
+issues: [ISS-0145, ISS-mgeg, ISS-0043]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -219,3 +219,9 @@ Format-4 runs (`header[17] = 4`, `ENTRIES_DELTA_FORMAT`) now store a non-zero `C
 `4` (`0b100`) and legacy format `0` (`0b000`) are Hamming distance 1 apart on bit 2 of byte 17,
 the non-zero header CRC guarantees that every single-bit flip in `header[0..32]` — including
 `4 <-> 0` — is rejected immediately at open (`every_bit_flip_is_rejected`).
+
+### 2026-12-10, ISS-0043
+
+Refines `LsmConfig::memory_budget` accounting across `rizzdb-lsm` and `rizzdb-txn`:
+- **Explicit `KeyLog`, backfill, and `DropTable` memtable accounting:** `KeyLogRoot::heap_bytes()` now includes arena chunk pointer slices and `KeyRun` header/pointer tables; `StorageCounters::key_log_total` (`LsmStats::key_log_bytes`) tracks primary and secondary `KeyLog` memtables plus active online ordered-index backfill sort buffers (`BackfillCharge`); and `Drop for LsmAuthority` releases remaining `memtable_bytes`, `key_log_bytes`, and `Version` metadata bytes when dropped tables are reaped or the engine drops.
+- **Unified resident-structure pressure (`memory_budget / 4` share):** `ConflictTable::heap_bytes()` (`O(1)` incremental, `LsmStats::conflict_bytes`), published bitmap `IndexRoot` + writer tables + `FtsStore` + `JsonBitmapStore` (`LsmStats::index_bytes`, `RepresentationBytes::{fts, json_bitmap}`), and published `Version` metadata share the remaining `memory_budget / 4` alongside `BlockCache` (`memory_budget / 2`) and `write_buffer_bytes` (`memory_budget / 4`). When resident bytes exceed `memory_budget / 4`, `EngineInner::reconcile_memory_budget` dynamically shrinks `BlockCache::set_effective_capacity` (evicting excess cached blocks immediately outside `CommitSection`) and spills any remaining overage into `effective_write_buffer_bytes` (floored at `memtable_bytes()`, stalling only when flushable table memtables are non-empty), while `ConflictTable::prune` scales its batch 4× above `memory_budget / 16`.
