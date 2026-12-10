@@ -20,6 +20,8 @@ scripts/records.py issue list [--milestone active] # open issues (`--all --statu
 scripts/records.py issue new "Title" --priority P1 --milestone MS-NNNN [--split-from ISS-XXXX]
 scripts/records.py issue close ISS-XXXX            # sets done/closed + prints closeout reminders
 scripts/records.py milestone list --all            # every milestone
+scripts/records.py milestone review MS-NNNN        # active -> in-review (0 open issues; closeout gate & review)
+scripts/records.py milestone close MS-NNNN         # active|in-review -> done/closed (0 open issues + ## Outcome)
 scripts/records.py adr list                        # current decisions (`--all` adds superseded)
 scripts/records.py adr new "Title" --issue ISS-XXXX [--proposed]
 scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX
@@ -38,6 +40,7 @@ scripts/records.py check                           # before every push (validate
 3. **Close:** Write `## Outcome`, run `issue close ISS-XXXX` (act on its closeout reminders),
    file follow-ups with `issue new --split-from`, update `README.md` if architecture/crates/API
    changed, run closeout checks (`AGENTS.md`), and include `Friction / suggestions:` in the report.
-4. **Milestones:** One `active` milestone at a time. Closing a milestone and activating the next
-   waits for the user (watch for `records.py check` / `issue close` drift notes when 0 open issues
-   remain).
+4. **Milestones:** At most one `active` or `in-review` milestone at a time. When all issues of an
+   `active` milestone are `done`, run `milestone review MS-NNNN` to enter the closeout gate & user
+   review phase (`issue next` stops pulling planned milestone work); closing (`milestone close
+   MS-NNNN`) and activating the next milestone waits for the user.

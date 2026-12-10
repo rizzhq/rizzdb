@@ -15,6 +15,11 @@ Usage:
   scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX[,...]
       Append a dated `### YYYY-MM-DD, ISS-XXXX` stub under `## Amendments` and cross-link front matter.
   scripts/records.py milestone new TITLE
+  scripts/records.py milestone review MS-NNNN
+      Move an active milestone with 0 open issues to `in-review` (closeout gate & user sign-off).
+  scripts/records.py milestone close MS-NNNN
+      Set an active or in-review milestone `done` with `closed: YYYY-MM-DD` (requires 0 open issues
+      and `## Outcome`).
   scripts/records.py issue start ISS-XXXX
   scripts/records.py issue close ISS-XXXX
       Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`) and print
@@ -97,7 +102,7 @@ MILESTONE = Kind(
     "milestone",
     "MS",
     ROOT / "docs/milestones",
-    ("active", "planned", "done", "dropped"),
+    ("active", "in-review", "planned", "done", "dropped"),
     {},
     {"done": "## Outcome", "dropped": "## Outcome", "*": "## Goal"},
     re.compile(r"MS-\d{4}"),
@@ -208,10 +213,10 @@ def check(records: list[Record]) -> list[str]:
             errs.append(f"status {r.status!r} is not one of {', '.join(k.statuses)}")
         if k is ISSUE and r.status != "done" and r.priority not in PRIORITIES:
             errs.append(f"priority {r.priority!r} is not one of {', '.join(PRIORITIES)}")
-        if k is MILESTONE and r.status == "active":
+        if k is MILESTONE and r.status in ("active", "in-review"):
             for section in ("## Exit criteria", "## Protocol"):
                 if f"\n{section}\n" not in r.body:
-                    errs.append(f"an active milestone has no '{section}' section")
+                    errs.append(f"an {r.status} milestone has no '{section}' section")
         if k is ADR:
             if not re.fullmatch(r"\d{4}-\d\d-\d\d", r.fields.get("created", "")):
                 errs.append("created is not a date (YYYY-MM-DD)")
@@ -235,9 +240,9 @@ def check(records: list[Record]) -> list[str]:
         if f"\n{section}\n" not in r.body:
             errs.append(f"no '{section}' section")
         errors += [f"{r.kind.directory.name}/{r.path.name}: {e}" for e in errs]
-    active = [r.id for r in records if r.kind is MILESTONE and r.status == "active"]
-    if len(active) > 1:
-        errors.append(f"more than one active milestone: {', '.join(active)}")
+    live = [r.id for r in records if r.kind is MILESTONE and r.status in ("active", "in-review")]
+    if len(live) > 1:
+        errors.append(f"more than one active/in-review milestone: {', '.join(live)}")
     for r in records:
         for key in r.kind.refs:
             for ref in r.refs(key):
@@ -308,15 +313,23 @@ def milestone_notes(records: list[Record]) -> list[str]:
         if r.kind is not MILESTONE:
             continue
         ms_issues = issues_by_ms.get(r.id, [])
-        if not ms_issues:
-            continue
         open_count = sum(1 for i in ms_issues if i.status != "done")
-        if r.status == "active" and open_count == 0:
+        if r.status == "active" and ms_issues and open_count == 0:
             notes.append(
                 f"active milestone {r.id} has 0 open issues ({len(ms_issues)}/{len(ms_issues)} done)"
-                " — ready to close with the user (suggestion triage + brief retro/cooldown check)"
+                f" — run `scripts/records.py milestone review {r.id}` for closeout gate & user sign-off"
             )
-        elif r.status == "planned" and open_count == 0:
+        elif r.status == "in-review" and open_count > 0:
+            notes.append(
+                f"in-review milestone {r.id} still has {open_count} open issue(s)"
+                " — resolve before closing"
+            )
+        elif r.status == "in-review":
+            notes.append(
+                f"in-review milestone {r.id} awaits closeout gate & user sign-off"
+                f" (`scripts/records.py milestone close {r.id}`)"
+            )
+        elif r.status == "planned" and ms_issues and open_count == 0:
             notes.append(
                 f"planned milestone {r.id} has all {len(ms_issues)} issues done — close or drop it"
             )
@@ -392,6 +405,54 @@ def close(records: list[Record], rid: str, today: str | None = None) -> Path:
         raise ValueError(f"{rid} is already done")
     if "\n## Outcome\n" not in r.body:
         raise ValueError(f"{rid} has no '## Outcome' section")
+    date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
+    text = r.path.read_text(encoding="utf-8")
+    text = text.replace(f"\nstatus: {r.status}\n", "\nstatus: done\n", 1)
+    if "closed" not in r.fields:
+        text = text.replace("\n---\n", f"\nclosed: {date}\n---\n", 1)
+    r.path.write_text(text, encoding="utf-8")
+    return r.path
+
+
+def _milestone_open_issues(records: list[Record], mid: str) -> list[str]:
+    return [
+        x.id for x in records
+        if x.kind is ISSUE and x.fields.get("milestone") == mid and x.status != "done"
+    ]
+
+
+def review_milestone(records: list[Record], mid: str) -> Path:
+    """Moves an active milestone with 0 open issues to `in-review`."""
+    r = next((x for x in records if x.kind is MILESTONE and x.id == mid), None)
+    if r is None:
+        raise ValueError(f"{mid} does not exist")
+    if r.status != "active":
+        raise ValueError(f"{mid} is {r.status}, not active")
+    open_issues = _milestone_open_issues(records, mid)
+    if open_issues:
+        raise ValueError(f"{mid} still has open issues: {', '.join(open_issues)}")
+    for section in ("## Exit criteria", "## Protocol"):
+        if f"\n{section}\n" not in r.body:
+            raise ValueError(f"{mid} has no '{section}' section")
+    text = r.path.read_text(encoding="utf-8")
+    r.path.write_text(text.replace("\nstatus: active\n", "\nstatus: in-review\n", 1),
+                      encoding="utf-8")
+    return r.path
+
+
+def close_milestone(records: list[Record], mid: str, today: str | None = None) -> Path:
+    """Sets an active or in-review milestone `done` with `closed: YYYY-MM-DD`; requires 0 open
+    issues and an `## Outcome` section."""
+    r = next((x for x in records if x.kind is MILESTONE and x.id == mid), None)
+    if r is None:
+        raise ValueError(f"{mid} does not exist")
+    if r.status not in ("active", "in-review"):
+        raise ValueError(f"{mid} is {r.status}, not active or in-review")
+    open_issues = _milestone_open_issues(records, mid)
+    if open_issues:
+        raise ValueError(f"{mid} still has open issues: {', '.join(open_issues)}")
+    if "\n## Outcome\n" not in r.body:
+        raise ValueError(f"{mid} has no '## Outcome' section")
     date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
     text = r.path.read_text(encoding="utf-8")
     text = text.replace(f"\nstatus: {r.status}\n", "\nstatus: done\n", 1)
@@ -880,6 +941,47 @@ def main(argv: list[str]) -> int:
                 closed_rec, open_suggestions, working_paths(), records=all_records
             ):
                 print(f"closeout: {note}", file=sys.stderr)
+        elif cmd == "review" and kind is MILESTONE:
+            if len(args) != 1:
+                raise ValueError("review takes one MS-NNNN")
+            path = review_milestone(load(ISSUE) + records, args[0])
+            print(path.relative_to(ROOT))
+            rec = parse(MILESTONE, path)
+            suggestions = ROOT / "docs/suggestions.md"
+            open_suggestions = (
+                count_suggestions(suggestions.read_text(encoding="utf-8"))
+                if suggestions.exists()
+                else 0
+            )
+            missing = [s for s in ("## Outcome", "## Retrospective") if f"\n{s}\n" not in rec.body]
+            if missing:
+                print(
+                    f"review: before user sign-off, add {' and '.join(missing)} to "
+                    f"{path.relative_to(ROOT)}",
+                    file=sys.stderr,
+                )
+            if open_suggestions:
+                print(
+                    f"review: suggestions box has {open_suggestions} open — triage before closing",
+                    file=sys.stderr,
+                )
+        elif cmd == "close" and kind is MILESTONE:
+            if len(args) != 1:
+                raise ValueError("close takes one MS-NNNN")
+            path = close_milestone(load(ISSUE) + records, args[0])
+            print(path.relative_to(ROOT))
+            suggestions = ROOT / "docs/suggestions.md"
+            open_suggestions = (
+                count_suggestions(suggestions.read_text(encoding="utf-8"))
+                if suggestions.exists()
+                else 0
+            )
+            if open_suggestions:
+                print(
+                    f"closeout: suggestions box has {open_suggestions} open — triage at milestone close",
+                    file=sys.stderr,
+                )
+            print("closeout: update docs/roadmap.md to move the milestone to Done", file=sys.stderr)
         elif cmd == "amend" and kind is ADR:
             raw_issue = option(args, "--issue")
             if not raw_issue or len(args) != 1:

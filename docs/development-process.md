@@ -22,11 +22,13 @@ verdicts, what was cut or missed, anything the user should know, and a 1-line
 (or `none`). **Suggestion-box triage** runs at each milestone close or as soon as 5 or more open
 entries accumulate (whichever comes first): the coordinator proposes a disposition for each open
 entry (an issue, a process or tooling change, a merge, or a drop with its reason), the user
-decides, and one commit applies them. **A milestone close waits for the user:** the coordinator
-measures its exit criteria by its protocol, writes `## Outcome` and a brief `## Retrospective` in
-the milestone file (what worked, friction & lessons learned, DX/CI/monolith/ADR check, and
-recommendation: next feature milestone, 1–2 hygiene issues, or a short cooldown), and triages open
-suggestions. The user decides, closes the milestone, and activates the next one.
+decides, and one commit applies them. **A milestone close waits for the user:** once all milestone issues are `done`, the coordinator
+moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`) to run the
+closeout gate and measure exit criteria by its protocol, writes `## Outcome` and a brief
+`## Retrospective` in the milestone file (what worked, friction & lessons learned,
+DX/CI/monolith/ADR check, and recommendation: next feature milestone, 1–2 hygiene issues, or a
+short cooldown), and triages open suggestions. The user reviews, closes the milestone
+(`scripts/records.py milestone close MS-NNNN`), and activates the next one.
 
 ## Documents
 
@@ -112,8 +114,8 @@ The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR
 (`superseded-by` in the old one's front matter); anything smaller is a dated amendment in the
 same commit as the change (`amended-by` when another ADR amends it). An ADR never promises what
 the code does not do. `scripts/records.py check` refuses ADRs with unfilled template placeholders
-and prints non-blocking notes when an active milestone has 0 open issues or a planned milestone
-has all issues done.
+and prints non-blocking notes when an active milestone has 0 open issues, an `in-review`
+milestone awaits sign-off (or gained open issues), or a planned milestone has all issues done.
 
 ## Work
 

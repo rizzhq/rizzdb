@@ -129,10 +129,17 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "0001-b.md", issue(1))
         self.assertTrue(any("id ISS-0001 is also 0001-a.md" in e for e in self.errors()))
 
-    def test_one_milestone_is_active_at_most(self) -> None:
-        self.write(self.ms, "0001-a.md", milestone(1))
-        self.write(self.ms, "0002-b.md", milestone(2))
-        self.assertTrue(any("more than one active milestone" in e for e in self.errors()))
+    def test_one_milestone_is_active_or_in_review_at_most(self) -> None:
+        self.write(self.ms, "0001-a.md", milestone(1, "active"))
+        self.write(self.ms, "0002-b.md", milestone(2, "active"))
+        self.assertTrue(any("more than one active/in-review milestone" in e for e in self.errors()))
+        self.write(self.ms, "0002-b.md", milestone(2, "in-review"))
+        self.assertTrue(any("more than one active/in-review milestone" in e for e in self.errors()))
+        self.clear()
+        self.write(self.ms, "0001-a.md", milestone(1, "in-review"))
+        self.assertEqual(self.errors(), [])
+        self.write(self.ms, "0001-a.md", milestone(1, "in-review", sections="## Goal\n"))
+        self.assertTrue(any("an in-review milestone has no '## Exit criteria'" in e for e in self.errors()))
 
     def test_the_next_issue(self) -> None:
         self.write(self.ms, "0001-a.md", milestone(1))
@@ -437,7 +444,7 @@ class RecordsTest(unittest.TestCase):
         )
         self.assertEqual(old_path.read_text(encoding="utf-8").count("## Amendments"), 1)
 
-    def test_milestone_notes_detects_ready_active_and_done_planned(self) -> None:
+    def test_milestone_notes_detects_ready_active_in_review_and_done_planned(self) -> None:
         self.write(self.ms, "0001-act.md", milestone(1, "active"))
         self.write(self.ms, "0002-plan.md", milestone(2, "planned", sections="## Goal"))
         self.write(self.issues, "0001-a.md",
@@ -446,14 +453,65 @@ class RecordsTest(unittest.TestCase):
                    issue(2, "done", priority="", extra="milestone: MS-0002\n", section="## Outcome"))
         notes = records.milestone_notes(self.loaded())
         self.assertEqual(len(notes), 2)
-        self.assertTrue(any("active milestone MS-0001 has 0 open issues" in n for n in notes))
+        self.assertTrue(any("active milestone MS-0001 has 0 open issues" in n
+                            and "milestone review MS-0001" in n for n in notes))
         self.assertTrue(any("planned milestone MS-0002 has all 1 issues done" in n for n in notes))
 
-        # Adding an open issue to MS-0001 clears its ready-to-close note.
+        # Adding an open issue to MS-0001 clears its ready-to-review note.
         self.write(self.issues, "0003-c.md", issue(3, "planned", extra="milestone: MS-0001\n"))
         notes2 = records.milestone_notes(self.loaded())
         self.assertEqual(len(notes2), 1)
         self.assertIn("MS-0002", notes2[0])
+
+        # An in-review milestone warns if open issues remain, else notes awaiting sign-off.
+        self.write(self.ms, "0001-act.md", milestone(1, "in-review"))
+        notes3 = records.milestone_notes(self.loaded())
+        self.assertTrue(any("in-review milestone MS-0001 still has 1 open issue(s)" in n for n in notes3))
+        self.write(self.issues, "0003-c.md",
+                   issue(3, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+        notes4 = records.milestone_notes(self.loaded())
+        self.assertTrue(any("in-review milestone MS-0001 awaits closeout gate & user sign-off" in n
+                            for n in notes4))
+
+    def test_milestone_review_and_close_lifecycle(self) -> None:
+        self.write(self.ms, "0001-a.md", milestone(1, "active"))
+        self.write(self.issues, "0001-a.md", issue(1, "planned", "P1", extra="milestone: MS-0001\n"))
+        # Cannot enter review while issues remain open.
+        with self.assertRaises(ValueError):
+            records.review_milestone(self.loaded(), "MS-0001")
+        self.write(self.issues, "0001-a.md",
+                   issue(1, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+        path = records.review_milestone(self.loaded(), "MS-0001")
+        self.assertIn("status: in-review\n", path.read_text(encoding="utf-8"))
+        self.assertEqual(self.errors(), [])
+        # Cannot re-enter review once already in-review.
+        with self.assertRaises(ValueError):
+            records.review_milestone(self.loaded(), "MS-0001")
+        # While in-review, issue next skips planned milestone issues, but still surfaces P0s.
+        self.write(self.issues, "0002-b.md", issue(2, "planned", "P1", extra="milestone: MS-0001\n"))
+        self.assertIsNone(records.next_issue(self.loaded()))
+        self.write(self.issues, "0003-p0.md", issue(3, "planned", "P0", extra="milestone: MS-0001\n"))
+        self.assertEqual(records.next_issue(self.loaded()).id, "ISS-0003")
+        # Close requires 0 open issues and ## Outcome.
+        with self.assertRaises(ValueError):
+            records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
+        for n, slug in ((2, "b"), (3, "p0")):
+            self.write(self.issues, f"000{n}-{slug}.md",
+                       issue(n, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+        with self.assertRaises(ValueError):
+            records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
+        self.write(
+            self.ms,
+            "0001-a.md",
+            milestone(1, "in-review", sections="## Goal\n\n## Exit criteria\n\n## Protocol\n\n## Outcome\n\nDone.\n"),
+        )
+        closed_path = records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
+        closed_text = closed_path.read_text(encoding="utf-8")
+        self.assertIn("status: done\n", closed_text)
+        self.assertIn("closed: 2026-12-10\n", closed_text)
+        self.assertEqual(self.errors(), [])
+        with self.assertRaises(ValueError):
+            records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
 
     def test_working_paths_ignores_pushed_head_and_structural_hints_match_dirs(self) -> None:
         base = Path(self.tmp.name)

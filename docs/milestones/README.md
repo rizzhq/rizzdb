@@ -10,7 +10,7 @@ page) and an [issue](../issues/README.md) (one deliverable). One file per milest
 ---
 id: MS-0006
 title: "The demo on Cloud Run is fast and robust"
-status: active             # planned | active | done | dropped
+status: active             # planned | active | in-review | done | dropped
 created: 2026-12-03
 closed: 2027-01-10         # once done or dropped
 ---
@@ -49,15 +49,19 @@ milestone or schedule hygiene/cooldown work.
 
 Rules (`scripts/records.py check`):
 
-- **At most one milestone is `active`**: the one the work is on. An active milestone has
-  `## Exit criteria` and `## Protocol`; a planned one may have only its `## Goal`.
+- **At most one milestone is `active` or `in-review`**: the live milestone the work or closeout
+  review is on. Both `active` and `in-review` milestones require `## Exit criteria` and
+  `## Protocol`; a planned one may have only its `## Goal`.
 - **The next issue** is the one in progress, else a P0 issue (of any milestone or none), else
-  the highest priority (then oldest created, then lowest id) planned issue of the active milestone;
-  only one whose dependencies are done: `scripts/records.py issue next`.
-- **Closing a milestone waits for the user**: the coordinator measures the criteria by the
-  protocol, writes `## Outcome` and `## Retrospective` (including suggestion triage and whether
-  to go straight to the next feature milestone or schedule hygiene/cooldown work); the user
-  closes it and makes another one active.
+  the highest priority (then oldest created, then lowest id) planned issue of the `active`
+  milestone; only one whose dependencies are done: `scripts/records.py issue next`. While a
+  milestone is `in-review`, `issue next` stops pulling planned milestone work (only in-progress
+  issues and P0s remain actionable).
+- **Review and closeout wait for the user**: once all milestone issues are `done`, the coordinator
+  moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`), runs the
+  closeout gate / measures exit criteria by the protocol, writes `## Outcome` and
+  `## Retrospective`, and triages open suggestions; the user signs off, closes it
+  (`scripts/records.py milestone close MS-NNNN`), and makes another one active.
 
 MS-0001 to MS-0005 are the fixed milestone plans P0–P4 of before 2026-12-03; their plans and
 decision logs are in [archive/](../archive/). `milestone new` checks `origin/main` before
