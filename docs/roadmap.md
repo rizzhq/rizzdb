@@ -13,22 +13,22 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-*(No active milestone — awaiting user activation of `MS-0009`.)*
+- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md):
+  structural test-tier cleanup & `≤ 75 s` `--pre-push` (`ISS-0072`, `ISS-0080`), SQL
+  `CHECKPOINT`/`COMPACT` (`ISS-5we3`), randomized SQL differential & never-panics oracle
+  (`ISS-a1d5`), decoder/protocol fuzzing & scheduled CI campaigns (`ISS-mgj2`), format/memory caps
+  & backpressure/durability polish (`ISS-0043`, `ISS-0051`), and multi-writer crash loops &
+  extended `tests/model` (`ISS-0017`).
 
 ## Next
-
-- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md):
-  structural test-tier cleanup & 100% green `nightly.yml`, multi-writer crash loops & extended
-  `tests/model` (`ISS-0017`), randomized SQL differential oracle (`ISS-a1d5`), decoder/protocol
-  fuzzing & scheduled `crash-campaign.yml` (`ISS-mgj2`), format/memory caps (`ISS-0043`),
-  backpressure/durability polish (`ISS-0051`), and SQL `CHECKPOINT`/`COMPACT` (`ISS-5we3`).
-
-## Later
 
 - [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel scan execution (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
   `ISS-0105`), whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`),
   partitions, replication.
+
+## Later
+
 - [MS-0011 — Extensions](milestones/0011-extensions.md): new index families, an extension
   framework, serializable isolation.
 

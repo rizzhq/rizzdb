@@ -4,7 +4,8 @@ title: "Verification gaps"
 status: planned
 priority: P2
 milestone: MS-0009
-depends: []
+depends: [ISS-0043, ISS-0051]
+created: 2026-12-03
 ---
 
 # ISS-0017 — Verification gaps

@@ -4,7 +4,7 @@ title: "Randomized SQL differential oracle against SQLite with ALTER TABLE, JSON
 status: planned
 priority: P1
 milestone: MS-0009
-depends: []
+depends: [ISS-5we3]
 created: 2026-12-09
 ---
 

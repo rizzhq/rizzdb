@@ -2,7 +2,7 @@
 id: ISS-0080
 title: "compact_table_rewrites_flushed_runs_into_larger_row_groups fails under tiny LSM settings"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0009
 depends: []
 created: 2026-12-04

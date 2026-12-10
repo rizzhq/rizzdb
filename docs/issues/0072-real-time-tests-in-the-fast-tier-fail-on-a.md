@@ -2,7 +2,7 @@
 id: ISS-0072
 title: "Real-time tests in the fast tier fail on a loaded host"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0009
 depends: []
 created: 2026-12-04

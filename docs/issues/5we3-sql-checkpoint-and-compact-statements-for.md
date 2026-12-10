@@ -2,7 +2,7 @@
 id: ISS-5we3
 title: "SQL CHECKPOINT and COMPACT statements for memtable-versus-run testing and administration"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0009
 depends: []
 created: 2026-12-09
