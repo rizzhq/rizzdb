@@ -476,9 +476,10 @@ impl Engine {
         let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
-        let engine = Self::start(recovery::open(vfs, config)?, dir_lock);
-        engine.inner.load_or_rebuild_fts()?;
-        engine.inner.load_or_rebuild_json_bitmaps()?;
+        let (inner, initial_names) = recovery::open(vfs, config)?;
+        let engine = Self::start(inner, dir_lock);
+        engine.inner.load_or_rebuild_fts(&initial_names)?;
+        engine.inner.load_or_rebuild_json_bitmaps(&initial_names)?;
         Ok(engine)
     }
 }

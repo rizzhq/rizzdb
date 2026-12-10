@@ -621,8 +621,12 @@ fn load_options(config: &EngineConfig) -> LoadOptions {
     }
 }
 
-/// `Engine::open`'s recovery (the steps in the module documentation).
-pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<EngineInner> {
+/// `Engine::open`'s recovery (the steps in the module documentation), returning the initial
+/// directory listing captured by `recovery::plan` so sidecar orphan sweeps avoid extra `list` ops.
+pub(crate) fn open(
+    vfs: Arc<dyn Vfs>,
+    mut config: EngineConfig,
+) -> Result<(EngineInner, Vec<String>)> {
     let counters = Arc::<crate::storage::StorageCounters>::default();
     let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.vfs_counters());
     #[cfg(feature = "testing")]
@@ -789,6 +793,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(feature = "testing")]
     checkpointer.set_probe(probe.clone());
+    let initial_names = plan.names().to_vec();
     let (wal, report) = recovery::finish(
         &vfs,
         plan,
@@ -802,20 +807,23 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     #[cfg(feature = "testing")]
     let wal = wal.with_probe(probe);
     let durable = Durable::from_recovered(replayed.meta, wal, report);
-    Ok(EngineInner::from_parts(
-        durable,
-        checkpointer,
-        history,
-        tables,
-        locks,
-        config,
-        vfs,
-        env,
-        rizzdb_index::recovery::Recovered {
-            states,
-            attach: attach.into_iter().map(|(_, w, p)| (w, p)).collect(),
-            last_mutation,
-        },
+    Ok((
+        EngineInner::from_parts(
+            durable,
+            checkpointer,
+            history,
+            tables,
+            locks,
+            config,
+            vfs,
+            env,
+            rizzdb_index::recovery::Recovered {
+                states,
+                attach: attach.into_iter().map(|(_, w, p)| (w, p)).collect(),
+                last_mutation,
+            },
+        ),
+        initial_names,
     ))
 }
 

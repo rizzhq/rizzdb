@@ -1008,7 +1008,7 @@ impl EngineInner {
     /// [`IndexKind::Fulltext`] index directly from its persisted `fts-{id:08}.fts` file if
     /// present, CRC-valid, and `persisted_ts == visible_ts`; otherwise rebuilds it from the
     /// recovered table and persists it.
-    pub(crate) fn load_or_rebuild_fts(&self) -> Result<()> {
+    pub(crate) fn load_or_rebuild_fts(&self, dir_entries: &[String]) -> Result<()> {
         let cat = self.catalog_snapshot();
         let latest = cat.catalog.latest_catalog_version();
         let visible_ts = self.visible_ts();
@@ -1023,22 +1023,21 @@ impl EngineInner {
         }
         drop(cat);
 
-        // Sweep orphan `.fts` and `.fts.tmp` files left behind by a crash during CREATE/DROP.
+        // Sweep orphan `.fts` and `.fts.tmp` files left behind by a crash during CREATE/DROP
+        // using the directory listing already captured by recovery.
         let live_names: HashSet<String> =
             fulltext_defs.iter().map(|d| fts_filename(d.id)).collect();
         let mut removed_any = false;
-        if let Ok(entries) = self.vfs.list() {
-            for name in entries {
-                let is_fts_artifact = name.starts_with("fts-")
-                    && (name.ends_with(".fts") || name.ends_with(".fts.tmp"));
-                if is_fts_artifact && !live_names.contains(&name) {
-                    let _ = self.vfs.remove(&name);
-                    removed_any = true;
-                }
+        for name in dir_entries {
+            let is_fts_artifact =
+                name.starts_with("fts-") && (name.ends_with(".fts") || name.ends_with(".fts.tmp"));
+            if is_fts_artifact && !live_names.contains(name) {
+                self.vfs.remove(name)?;
+                removed_any = true;
             }
         }
         if removed_any {
-            let _ = self.vfs.sync_dir();
+            self.vfs.sync_dir()?;
         }
 
         for def in fulltext_defs {
