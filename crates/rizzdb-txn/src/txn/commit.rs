@@ -526,18 +526,11 @@ impl<'e> Txn<'e> {
             // of the old slot count.
             if latest != self.snapshot.catalog_version {
                 // Every written table — including delete-only transactions — must still exist in
-                // the latest catalog, and its ordered indexes must match the snapshot (ADR-0029
-                // decision 5).
+                // the latest catalog, and puts must match its shape before checking ordered index
+                // versions (matching the normative model order; ADR-0020, ADR-0029 decision 5).
                 let written: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
                 for &t in &written {
                     let _ = store.catalog.table_def(latest, t)?;
-                    if store.catalog.index_version(latest, t)
-                        != store
-                            .catalog
-                            .index_version(self.snapshot.catalog_version, t)
-                    {
-                        return Err(Error::SchemaChanged { table: t });
-                    }
                 }
                 let mut last = None;
                 // Deletes carry no row, so only puts are exposed to a slot-count change.
@@ -548,6 +541,15 @@ impl<'e> Txn<'e> {
                     last = Some(t);
                     let def = store.catalog.table_def(latest, t)?;
                     if def.evolution.shape_version > self.snapshot.catalog_version.get() {
+                        return Err(Error::SchemaChanged { table: t });
+                    }
+                }
+                for &t in &written {
+                    if store.catalog.index_version(latest, t)
+                        != store
+                            .catalog
+                            .index_version(self.snapshot.catalog_version, t)
+                    {
                         return Err(Error::SchemaChanged { table: t });
                     }
                 }
