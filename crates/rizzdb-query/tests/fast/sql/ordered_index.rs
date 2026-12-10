@@ -556,9 +556,10 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
             e.wait_index_ready(id, std::time::Duration::from_secs(10))
                 .unwrap();
         }
-        // Insert 2,000 rows across 10 dim values (200 rows per dim) and checkpoint so run metadata exists.
-        for chunk_start in (1..=2_000i64).step_by(500) {
-            let vals: Vec<String> = (chunk_start..(chunk_start + 500).min(2_001))
+        // Insert 5,000 rows across 10 dim values (500 rows per dim; 90% = 4,500 > 4,096
+        // RANGE_ESTIMATE_MIN_ENTRIES even under RIZZDB_LSM_TINY=1) and checkpoint so run metadata exists.
+        for chunk_start in (1..=5_000i64).step_by(1_000) {
+            let vals: Vec<String> = (chunk_start..(chunk_start + 1_000).min(5_001))
                 .map(|i| {
                     let dim = (i % 10) + 1;
                     let reg = if i % 2 == 0 { "eu" } else { "us" };

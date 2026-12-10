@@ -626,7 +626,7 @@ impl EngineInner {
     /// [`rizzdb_core::IndexKind::JsonBitmap`] index directly from its persisted `jbm-{id:08}.jbm`
     /// file if present, CRC-valid, and `persisted_ts == visible_ts`; otherwise rebuilds it from
     /// the recovered table and persists it.
-    pub(crate) fn load_or_rebuild_json_bitmaps(&self) -> Result<()> {
+    pub(crate) fn load_or_rebuild_json_bitmaps(&self, dir_entries: &[String]) -> Result<()> {
         let cat = self.catalog_snapshot();
         let latest = cat.catalog.latest_catalog_version();
         let visible_ts = self.visible_ts();
@@ -641,21 +641,20 @@ impl EngineInner {
         }
         drop(cat);
 
-        // Sweep orphan `.jbm` and `.jbm.tmp` files left behind by a crash during CREATE/DROP.
+        // Sweep orphan `.jbm` and `.jbm.tmp` files left behind by a crash during CREATE/DROP
+        // using the directory listing already captured by recovery.
         let live_names: HashSet<String> = defs.iter().map(|d| jbm_filename(d.id)).collect();
         let mut removed_any = false;
-        if let Ok(entries) = self.vfs.list() {
-            for name in entries {
-                let is_jbm_artifact = name.starts_with("jbm-")
-                    && (name.ends_with(".jbm") || name.ends_with(".jbm.tmp"));
-                if is_jbm_artifact && !live_names.contains(&name) {
-                    let _ = self.vfs.remove(&name);
-                    removed_any = true;
-                }
+        for name in dir_entries {
+            let is_jbm_artifact =
+                name.starts_with("jbm-") && (name.ends_with(".jbm") || name.ends_with(".jbm.tmp"));
+            if is_jbm_artifact && !live_names.contains(name) {
+                self.vfs.remove(name)?;
+                removed_any = true;
             }
         }
         if removed_any {
-            let _ = self.vfs.sync_dir();
+            self.vfs.sync_dir()?;
         }
 
         for def in defs {
