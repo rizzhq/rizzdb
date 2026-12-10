@@ -1723,10 +1723,10 @@ impl ShopApp {
         let e_view = EventExpr::any_bucket("view", 0..20);
         let e_cart = EventExpr::any_bucket("cart", 0..20);
         let e_purchase = EventExpr::any_bucket("purchase", 0..20);
-        let c_signup = self.events.count(&e_signup);
-        let c_view = self.events.count(&e_signup.clone().and(e_view.clone()));
-        let c_cart = self.events.count(&e_signup.clone().and(e_cart.clone()));
-        let c_purchase = self.events.count(&e_signup.and(e_purchase));
+        let c_signup = self.events.count(&e_signup)?;
+        let c_view = self.events.count(&e_signup.clone().and(e_view.clone()))?;
+        let c_cart = self.events.count(&e_signup.clone().and(e_cart.clone()))?;
+        let c_purchase = self.events.count(&e_signup.and(e_purchase))?;
         traces.push(QueryTrace {
             sql: "EventStore::funnel(signup -> view -> cart -> purchase, weeks 0..20)".to_owned(),
             ms: tf.elapsed().as_secs_f64() * 1_000.0,
@@ -1743,7 +1743,7 @@ impl ShopApp {
             start_bucket: 0,
             num_cohorts: 12,
             window: 8,
-        });
+        })?;
         traces.push(QueryTrace {
             sql: "EventStore::cohort(base='signup', target='view', 12x8)".to_owned(),
             ms: tc.elapsed().as_secs_f64() * 1_000.0,

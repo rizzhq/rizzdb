@@ -51,7 +51,7 @@ pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
         return Ok(true);
     }
     for (_, segment) in list_segments(vfs)? {
-        if segment_holds_data(&vfs.open(&segment)?.read_all()?) {
+        if segment_holds_data(&vfs.open_read(&segment)?.read_all()?) {
             return Ok(true);
         }
     }

@@ -133,6 +133,9 @@ impl<'a> EngineReplay<'a> {
         let manifest = rizzdb_log::checkpoint::manifest_name(plan.manifest.n);
         let mut tables = BTreeMap::new();
         for (&id, meta) in &catalog.tables {
+            if catalog.lifecycle.table_dropped.contains_key(&id) {
+                continue;
+            }
             let component = plan
                 .manifest
                 .tables
@@ -463,6 +466,7 @@ impl ReplayTarget for EngineReplay<'_> {
 
     /// An index dropped in the replayed tail.
     fn drop_index(&mut self, index: rizzdb_core::IndexId, ts: Timestamp) {
+        self.loaded.remove(&RepKey::Index(index));
         for table in self.tables.values_mut() {
             table.pending.retain(|(def, _, _)| def.id != index);
             table.missing_trees.retain(|(i, _)| *i != index);
@@ -471,6 +475,14 @@ impl ReplayTarget for EngineReplay<'_> {
                 table.table.sink.index_dropped(index, ts);
             }
         }
+    }
+
+    /// A table dropped in the replayed tail: drop its authority and any loaded derived writers
+    /// so recovery re-persist omits it and `open` never keeps memtables or spawns storage tasks
+    /// for it.
+    fn drop_table(&mut self, table: TableId, _ts: Timestamp) {
+        self.loaded.retain(|_, r| r.table != table);
+        self.tables.remove(&table);
     }
 
     /// The table's definition from `ts` on (its authority's `schema_changed`).

@@ -549,7 +549,7 @@ impl<'a> WalReader<'a> {
                 continue; // every record here is <= after
             }
             let (name_ts, name) = self.segments[i].clone();
-            let data = self.vfs.open(&name)?.read_all()?;
+            let data = self.vfs.open_read(&name)?.read_all()?;
             // Run the format classifier first, before the name and contiguity checks.
             if let Some(e) = segment_format_error(&name, &data) {
                 return Err(e);
@@ -671,7 +671,7 @@ impl<'a> WalReader<'a> {
         while self.next < self.segments.len() {
             let name = self.segments[self.next].1.clone();
             self.next += 1;
-            let data = self.vfs.open(&name)?.read_all()?;
+            let data = self.vfs.open_read(&name)?.read_all()?;
             let Some(header) = SegmentHeader::parse(&data) else {
                 continue;
             };
@@ -1538,7 +1538,7 @@ fn previous_salt(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<Option<u64
         if ts >= first_commit_ts {
             continue;
         }
-        match classify(&vfs.open(&name)?.read_at(0, HEADER_LEN)?) {
+        match classify(&vfs.open_read(&name)?.read_at(0, HEADER_LEN)?) {
             SegmentClass::Current(h) => return Ok(Some(h.salt)),
             SegmentClass::Other(_) => return Ok(None),
             SegmentClass::Invalid => {}
@@ -3621,5 +3621,80 @@ mod review_b4_tests {
             crate::recovery::plan(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>)),
             Err(Error::NotADatabase)
         ));
+    }
+
+    /// A `Vfs` wrapper that rejects read-write `open()` calls so read-only WAL inspection
+    /// paths are proven to open segments via `open_read()` (`O_RDONLY`).
+    struct ReadOnlyOpenVfs(SimVfs);
+
+    impl Vfs for ReadOnlyOpenVfs {
+        fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+            self.0.create(name)
+        }
+        fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+            Err(Error::Io {
+                op: "open",
+                file: name.to_owned(),
+                message: "read-write open forbidden during read-only WAL inspection".to_owned(),
+            })
+        }
+        fn open_read(&self, name: &str) -> Result<Box<dyn crate::vfs::VfsReadFile>> {
+            self.0.open_read(name)
+        }
+        fn list(&self) -> Result<Vec<String>> {
+            self.0.list()
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<()> {
+            self.0.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> Result<()> {
+            self.0.remove(name)
+        }
+        fn sync_dir(&self) -> Result<()> {
+            self.0.sync_dir()
+        }
+        fn random_u64(&self) -> u64 {
+            self.0.random_u64()
+        }
+        fn lock(&self) -> Result<Box<dyn crate::vfs::VfsLock>> {
+            self.0.lock()
+        }
+        fn exists(&self, name: &str) -> Result<bool> {
+            self.0.exists(name)
+        }
+        fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+            self.0.export(name, len, dest, to)
+        }
+    }
+
+    #[test]
+    fn read_only_wal_inspection_uses_open_read_only() {
+        let sim = SimVfs::new(42);
+        let shared: Arc<dyn Vfs> = Arc::new(sim.clone());
+        let mut wal = WalWriter::create(shared, Timestamp::new(1), 256).unwrap();
+        for ts in 1..=4 {
+            wal.append(&rec(ts)).unwrap();
+        }
+        drop(wal);
+
+        let ro_vfs = ReadOnlyOpenVfs(sim);
+        assert!(crate::checkpoint::holds_data(&ro_vfs, &ro_vfs.list().unwrap()).unwrap());
+        assert!(
+            previous_salt(&ro_vfs, Timestamp::new(100))
+                .unwrap()
+                .is_some()
+        );
+
+        let mut reader = WalReader::new(&ro_vfs, Timestamp::ZERO).unwrap();
+        let mut count = 0usize;
+        while let Some(seg) = reader.next_segment().unwrap() {
+            count += seg.entries.len();
+        }
+        assert_eq!(count, 4);
+
+        let mut reader2 = WalReader::new(&ro_vfs, Timestamp::ZERO).unwrap();
+        let (frames, last) = reader2.count_remaining_frames().unwrap();
+        assert_eq!(frames, 4);
+        assert_eq!(last, Some(Timestamp::new(4)));
     }
 }

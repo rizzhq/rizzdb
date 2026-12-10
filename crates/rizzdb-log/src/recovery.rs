@@ -401,6 +401,11 @@ pub trait ReplayTarget {
         let _ = (index, ts);
     }
 
+    /// A replayed `DropTable` at `ts` (above the checkpoint). Default: nothing.
+    fn drop_table(&mut self, table: TableId, ts: Timestamp) {
+        let _ = (table, ts);
+    }
+
     /// Row-level rules of the mutations of `record` whose table has `replay_from < ts`, against
     /// the table state at `ts − 1` **with the record's own context** (review 13a-3): a key freed
     /// by a delete in this record may be inserted by another of its mutations; two puts of one
@@ -600,6 +605,11 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
     let fail = |reason: String| Err(corrupted(&name, reason));
     let catalog = history.meta_at(m.checkpoint_ts);
     for (t, meta) in &catalog.tables {
+        if catalog.lifecycle.table_dropped.contains_key(t) {
+            // A dropped table's entry leaves the manifest on the next checkpoint
+            // (`EditOp::RemoveTable`), and may still be present if the manifest preceded it.
+            continue;
+        }
         match m.tables.get(t) {
             None => return fail(format!("table {t} of the catalog has no entry")),
             Some(c) if c.replay_from() < meta.created_at => {
@@ -661,7 +671,7 @@ fn replay_bytes(vfs: &dyn Vfs, from: Timestamp) -> Result<u64> {
         if segments.get(i + 1).is_some_and(|s| s.0 <= from.next()) {
             continue;
         }
-        let file = vfs.open(name)?;
+        let file = vfs.open_read(name)?;
         let len = file.len()?;
         let head = file.read_at(
             0,
@@ -903,6 +913,7 @@ fn replay_record(
                     target.create_index(def, ts).map_err(RecordFailure::Fatal)?;
                 }
                 CatalogChange::DropIndex { index } => target.drop_index(*index, ts),
+                CatalogChange::DropTable { table } => target.drop_table(*table, ts),
                 _ => {}
             }
         }
@@ -1038,16 +1049,18 @@ fn read_reports(vfs: &dyn Vfs, names: &[String]) -> Result<Reports> {
     let (mut pending, mut torn, mut listed) = (Vec::new(), Vec::new(), Vec::new());
     for name in names.iter().filter(|n| n.starts_with("lost-")) {
         match parse_report_name(name) {
-            Some((first_lost, k, "report")) => match decode_report(&vfs.open(name)?.read_all()?) {
-                Ok(truncation) if truncation.first_lost == first_lost => {
-                    pending.push(PendingReport {
-                        name: name.clone(),
-                        k,
-                        truncation,
-                    });
+            Some((first_lost, k, "report")) => {
+                match decode_report(&vfs.open_read(name)?.read_all()?) {
+                    Ok(truncation) if truncation.first_lost == first_lost => {
+                        pending.push(PendingReport {
+                            name: name.clone(),
+                            k,
+                            truncation,
+                        });
+                    }
+                    _ => torn.push(name.clone()),
                 }
-                _ => torn.push(name.clone()),
-            },
+            }
             Some(_) => listed.push(name.clone()),
             None if name.ends_with(".wal") => listed.push(name.clone()),
             None => {}
@@ -1285,8 +1298,8 @@ impl FullStateTarget {
         for (t, m) in &meta.tables {
             let mut table = TableState::new(m.def.clone(), m.created_at);
             table.next_sequence = m.next_sequence;
-            match &plan.manifest.tables[t] {
-                TableComponent::FullState(entry) => {
+            match plan.manifest.tables.get(t) {
+                Some(TableComponent::FullState(entry)) => {
                     let mut reader =
                         TableFileReader::open(vfs, &plan.names, entry, &m.def, m.created_at)?;
                     while let Some((id, ts, row)) = reader.next_row()? {
@@ -1298,12 +1311,13 @@ impl FullStateTarget {
                         }
                     }
                 }
-                TableComponent::Lsm(_) if skip_lsm => {}
-                TableComponent::Lsm(_) => {
+                Some(TableComponent::Lsm(_)) if skip_lsm => {}
+                Some(TableComponent::Lsm(_)) => {
                     return Err(Error::Unsupported {
                         message: format!("table {t}: an LSM component"),
                     });
                 }
+                None => {}
             }
             state.tables.insert(*t, table);
         }

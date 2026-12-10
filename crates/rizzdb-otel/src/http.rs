@@ -5,20 +5,20 @@
 //! metrics (`GET /metrics`), and an embedded interactive Monitoring UI (`GET /`).
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rizzdb_http::{HttpResponse, HttpServer, HttpServerConfig};
 use serde_json::json;
 
 use crate::store::{LogFilter, OtelStore, TraceFilter, now_unix_ns};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_HEADER_LINES: usize = 64;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 
@@ -100,9 +100,9 @@ pub enum OtelResponseBody {
 
 /// Embedded HTTP/1.1 keep-alive server for standalone `rizzdb-otel` operation.
 pub struct OtelHttpServer {
+    inner: Option<HttpServer>,
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
     retention_thread: Option<JoinHandle<()>>,
 }
 
@@ -126,47 +126,41 @@ impl OtelHttpServer {
     /// # Errors
     ///
     /// Propagates TCP bind errors.
-    // Network server threads and background TTL sweeper live outside deterministic simulation (ADR-0011).
+    // Background TTL sweeper thread lives outside deterministic simulation (ADR-0011).
     #[allow(clippy::disallowed_methods)]
     pub fn bind_with_assets(
         addr: &str,
         store: Arc<OtelStore>,
         assets_dir: PathBuf,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind(addr)?;
-        let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&shutdown);
         let srv_store = Arc::clone(&store);
         let srv_assets = Arc::new(assets_dir);
-
-        let accept_thread = thread::spawn(move || {
-            let mut workers: Vec<JoinHandle<()>> = Vec::new();
-            while !stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let st = Arc::clone(&srv_store);
-                        let st_stop = Arc::clone(&stop);
-                        let assets = Arc::clone(&srv_assets);
-                        workers.push(thread::spawn(move || {
-                            handle_connection(stream, st, assets, st_stop);
-                        }));
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-                workers.retain(|w| !w.is_finished());
-            }
-            for w in workers {
-                let _ = w.join();
-            }
-        });
+        let config = HttpServerConfig {
+            max_body_bytes: MAX_BODY_BYTES,
+            ..HttpServerConfig::default()
+        };
+        let inner = HttpServer::bind(addr, config, move |req| {
+            let (status, reason, resp_body) = dispatch_otel_request(
+                &srv_store,
+                &srv_assets,
+                &req.method,
+                &req.path,
+                &req.query,
+                &req.body,
+            )
+            .unwrap_or_else(|| {
+                (
+                    404,
+                    "Not Found",
+                    OtelResponseBody::Json(
+                        json!({ "error": format!("unknown route {} {}", req.method, req.path) }),
+                    ),
+                )
+            });
+            to_http_response(status, reason, resp_body)
+        })?;
+        let local_addr = inner.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         let retention_secs = store.config().retention_secs;
         let retention_thread = if retention_secs > 0 {
@@ -192,9 +186,9 @@ impl OtelHttpServer {
         };
 
         Ok(Self {
+            inner: Some(inner),
             addr: local_addr,
             shutdown,
-            accept_thread: Some(accept_thread),
             retention_thread,
         })
     }
@@ -208,8 +202,8 @@ impl OtelHttpServer {
     /// Signals shutdown and joins accept and retention threads.
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
+        if let Some(srv) = self.inner.take() {
+            srv.shutdown();
         }
         if let Some(h) = self.retention_thread.take() {
             let _ = h.join();
@@ -220,13 +214,24 @@ impl OtelHttpServer {
 impl Drop for OtelHttpServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
+        if let Some(srv) = self.inner.take() {
+            srv.shutdown();
         }
         if let Some(h) = self.retention_thread.take() {
             let _ = h.join();
         }
     }
+}
+
+fn to_http_response(status: u16, reason: &'static str, body: OtelResponseBody) -> HttpResponse {
+    let resp = match body {
+        OtelResponseBody::Static(ct, s) => {
+            HttpResponse::new(status, reason, ct, s.as_bytes().to_vec())
+        }
+        OtelResponseBody::Text(ct, s) => HttpResponse::text(status, reason, ct, s),
+        OtelResponseBody::Json(v) => HttpResponse::json(status, reason, v.to_string()),
+    };
+    resp.with_header("Cache-Control", "no-cache")
 }
 
 /// Dispatches an OTLP ingest, `/api/otel/*`, `/metrics`, or Monitoring UI route against `store`,
@@ -458,187 +463,4 @@ fn server_err(err: rizzdb::Error) -> (u16, &'static str, OtelResponseBody) {
         "Internal Server Error",
         OtelResponseBody::Json(json!({ "error": err.to_string() })),
     )
-}
-
-fn handle_connection(
-    stream: TcpStream,
-    store: Arc<OtelStore>,
-    assets_dir: Arc<PathBuf>,
-    stop: Arc<AtomicBool>,
-) {
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, stream);
-    let mut line = String::new();
-
-    while !stop.load(Ordering::Acquire) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
-            Err(_) => break,
-        }
-        let req_line = line.trim_end_matches(['\r', '\n']);
-        if req_line.is_empty() {
-            continue;
-        }
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("").to_owned();
-        let raw_target = parts.next().unwrap_or("/").to_owned();
-        let version = parts.next().unwrap_or("HTTP/1.1");
-        let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
-
-        let mut content_len = 0usize;
-        let mut header_count = 0usize;
-        let mut bad_headers = false;
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => {
-                    close_conn = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => return,
-            }
-            let hdr = line.trim_end_matches(['\r', '\n']);
-            if hdr.is_empty() {
-                break;
-            }
-            header_count += 1;
-            if header_count > MAX_HEADER_LINES {
-                bad_headers = true;
-                break;
-            }
-            if let Some((k, v)) = hdr.split_once(':') {
-                let k = k.trim();
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("content-length") {
-                    match v.parse::<usize>() {
-                        Ok(n) if n <= MAX_BODY_BYTES => content_len = n,
-                        _ => {
-                            bad_headers = true;
-                            break;
-                        }
-                    }
-                } else if k.eq_ignore_ascii_case("connection") {
-                    if v.eq_ignore_ascii_case("close") {
-                        close_conn = true;
-                    } else if v.eq_ignore_ascii_case("keep-alive") {
-                        close_conn = false;
-                    }
-                }
-            }
-        }
-        if bad_headers {
-            let _ = write_resp(
-                &mut writer,
-                400,
-                "Bad Request",
-                OtelResponseBody::Json(json!({ "error": "invalid headers" })),
-                true,
-            );
-            break;
-        }
-
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 && reader.read_exact(&mut body).is_err() {
-            break;
-        }
-
-        let (path, query_str) = raw_target
-            .split_once('?')
-            .unwrap_or((raw_target.as_str(), ""));
-        let query = parse_query(query_str);
-        let (status, reason, resp_body) =
-            dispatch_otel_request(&store, &assets_dir, &method, path, &query, &body)
-                .unwrap_or_else(|| {
-                    (
-                        404,
-                        "Not Found",
-                        OtelResponseBody::Json(
-                            json!({ "error": format!("unknown route {method} {path}") }),
-                        ),
-                    )
-                });
-        if write_resp(&mut writer, status, reason, resp_body, close_conn).is_err() {
-            break;
-        }
-        if close_conn {
-            break;
-        }
-    }
-}
-
-fn write_resp(
-    w: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    body: OtelResponseBody,
-    close: bool,
-) -> io::Result<()> {
-    let (ctype, bytes): (&str, Vec<u8>) = match body {
-        OtelResponseBody::Static(ct, s) => (ct, s.as_bytes().to_vec()),
-        OtelResponseBody::Text(ct, s) => (ct, s.into_bytes()),
-        OtelResponseBody::Json(v) => ("application/json", v.to_string().into_bytes()),
-    };
-    let conn = if close { "close" } else { "keep-alive" };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: {conn}\r\n\r\n",
-        bytes.len()
-    );
-    let mut frame = Vec::with_capacity(header.len() + bytes.len());
-    frame.extend_from_slice(header.as_bytes());
-    frame.extend_from_slice(&bytes);
-    w.write_all(&frame)?;
-    w.flush()
-}
-
-fn parse_query(qs: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for pair in qs.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(pct_decode(k), pct_decode(v));
-    }
-    out
-}
-
-fn pct_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }

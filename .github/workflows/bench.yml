@@ -43,7 +43,7 @@ jobs:
     # The gateway's per-run limit is 4 h; the build before the suite and the upload add some.
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Run id and commit
         id: ids
@@ -60,12 +60,12 @@ jobs:
           [[ "$run" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "::error::bad run id: $run"; exit 1; }
           { echo "commit=$commit"; echo "run=$run"; echo "suite=$SUITE"; } >>"$GITHUB_OUTPUT"
 
-      - uses: google-github-actions/auth@v3
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           project_id: jsedlacek-nexdb-bench
           workload_identity_provider: projects/835638806236/locations/global/workloadIdentityPools/github/providers/rizzdb-bench
 
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
 
       - name: Gateway key
         run: |
@@ -85,7 +85,7 @@ jobs:
         if: always() && steps.ids.outputs.run != ''
         run: scripts/bench/fetch-run.py "${{ steps.ids.outputs.run }}" "raw/${{ steps.ids.outputs.run }}"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && steps.ids.outputs.run != ''
         with:
           name: bench-${{ steps.ids.outputs.run }}

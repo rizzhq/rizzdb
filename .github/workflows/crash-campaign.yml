@@ -13,6 +13,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   campaign:
     runs-on: ubuntu-latest
@@ -24,16 +27,16 @@ jobs:
     # seed, status "in progress") still names the runs that failed so far.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Campaign
         run: scripts/crash-campaign.py "$FIRST_SEED" target/crash-campaign
         env:
           FIRST_SEED: ${{ inputs.first_seed }}
           CRASH_CAMPAIGN_TIMEOUT: "600"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: crash-campaign-${{ inputs.first_seed }}

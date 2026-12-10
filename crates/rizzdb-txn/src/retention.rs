@@ -135,78 +135,82 @@ impl EngineInner {
     /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
     /// reclaims versions below the version horizon (ADR-0017).
     pub fn gc(&self) -> GcStats {
-        // Serialized: concurrent callers wait.
-        let _rank = ranked(locks::rank::GC);
-        let _gc = self
-            .snapshots
-            .gc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let policy = self.config.pin_policy;
-        // 1. Compute current horizons (excluding expired read-write pins).
-        let now = self.clock().now();
-        let mut horizons = self.horizons(); // excludes expired read-write pins
-        // 2. The budget loop (ADR-0017): revoke old read-only horizon holders while over.
-        let mut over_budget = false;
-        loop {
-            let retained = self.retained_bytes(horizons);
-            if retained <= policy.retention_budget.bytes(self.live_bytes()) {
-                break;
-            }
-            match self.snapshots.registry.revoke_horizon_holder(
-                &self.commit.visible_ts,
-                now,
-                policy.read_only_guarantee,
-            ) {
-                Revocation::Revoked { .. } => {}
-                Revocation::HolderProtected => {
-                    over_budget = true;
-                    self.snapshots
-                        .retention
-                        .over_budget_passes
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    break;
-                }
-                Revocation::NothingPinned => break,
-            }
-            horizons = self.horizons();
-        }
-        self.snapshots
-            .retention
-            .over_budget
-            .store(over_budget, std::sync::atomic::Ordering::Relaxed);
-        // 3. Publish the conflict horizon; commits prune the recent-change table up to it.
-        self.snapshots.conflict_horizon.fetch_max(
-            horizons.conflict.get(),
-            std::sync::atomic::Ordering::Release,
-        );
-        let horizon = horizons.version;
-        let mut stats = GcStats {
-            horizon,
-            ..GcStats::default()
-        };
-        // 4. Prune at the version horizon. Incremental: each step is one authority hold of at
-        // most `work_batch` change-list entries (ADR-0019).
-        for table in self.tables() {
+        let stats = {
+            // Serialized: concurrent callers wait.
+            let _rank = ranked(locks::rank::GC);
+            let _gc = self
+                .snapshots
+                .gc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let policy = self.config.pin_policy;
+            // 1. Compute current horizons (excluding expired read-write pins).
+            let now = self.clock().now();
+            let mut horizons = self.horizons(); // excludes expired read-write pins
+            // 2. The budget loop (ADR-0017): revoke old read-only horizon holders while over.
+            let mut over_budget = false;
             loop {
-                let step = table.gc.prune(horizon, self.work_batch());
-                stats.versions_removed += step.stats.versions_removed;
-                stats.rows_removed += step.stats.rows_removed;
-                if !step.more {
+                let retained = self.retained_bytes(horizons);
+                if retained <= policy.retention_budget.bytes(self.live_bytes()) {
                     break;
                 }
+                match self.snapshots.registry.revoke_horizon_holder(
+                    &self.commit.visible_ts,
+                    now,
+                    policy.read_only_guarantee,
+                ) {
+                    Revocation::Revoked { .. } => {}
+                    Revocation::HolderProtected => {
+                        over_budget = true;
+                        self.snapshots
+                            .retention
+                            .over_budget_passes
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    Revocation::NothingPinned => break,
+                }
+                horizons = self.horizons();
             }
-        }
-        self.snapshots
-            .version_horizon
-            .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
-        self.prune_indexes(horizon);
-        let retention = &self.snapshots.retention;
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        retention.gc_passes.fetch_add(1, relaxed);
-        retention
-            .gc_versions_removed
-            .fetch_add(stats.versions_removed as u64, relaxed);
+            self.snapshots
+                .retention
+                .over_budget
+                .store(over_budget, std::sync::atomic::Ordering::Relaxed);
+            // 3. Publish the conflict horizon; commits prune the recent-change table up to it.
+            self.snapshots.conflict_horizon.fetch_max(
+                horizons.conflict.get(),
+                std::sync::atomic::Ordering::Release,
+            );
+            let horizon = horizons.version;
+            let mut stats = GcStats {
+                horizon,
+                ..GcStats::default()
+            };
+            // 4. Prune at the version horizon. Incremental: each step is one authority hold of at
+            // most `work_batch` change-list entries (ADR-0019).
+            for table in self.tables() {
+                loop {
+                    let step = table.gc.prune(horizon, self.work_batch());
+                    stats.versions_removed += step.stats.versions_removed;
+                    stats.rows_removed += step.stats.rows_removed;
+                    if !step.more {
+                        break;
+                    }
+                }
+            }
+            self.snapshots
+                .version_horizon
+                .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
+            self.prune_indexes(horizon);
+            let retention = &self.snapshots.retention;
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            retention.gc_passes.fetch_add(1, relaxed);
+            retention
+                .gc_versions_removed
+                .fetch_add(stats.versions_removed as u64, relaxed);
+            stats
+        };
+        self.reap_dropped_tables();
         stats
     }
 

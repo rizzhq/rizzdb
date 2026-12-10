@@ -389,7 +389,12 @@ impl EngineInner {
         // the flag (unique) or `IndexReady`.
         let backfilled = {
             let store = self.catalog_snapshot();
-            store.table(job.table).sink.index_is_backfilled(job.index)
+            store
+                .tables
+                .get(&job.table)
+                .ok_or(Error::UnknownTable { table: job.table })?
+                .sink
+                .index_is_backfilled(job.index)
         };
         if backfilled && matches!(job.phase, Phase::Start) {
             job.phase = if job.unique {
@@ -438,7 +443,13 @@ impl EngineInner {
                         hook();
                     }
                 }
-                let reader = self.catalog_snapshot().table(job.table).reader.clone();
+                let reader = self
+                    .catalog_snapshot()
+                    .tables
+                    .get(&job.table)
+                    .ok_or(Error::UnknownTable { table: job.table })?
+                    .reader
+                    .clone();
                 // Only the index's columns are read, and the read goes on where the step
                 // before left it.
                 let mut scan = match scan {
@@ -565,8 +576,11 @@ impl EngineInner {
                 {
                     return Err(Error::UnknownIndex { index: job.index });
                 }
-                self.catalog_snapshot()
-                    .table(job.table)
+                section
+                    .catalog
+                    .tables
+                    .get(&job.table)
+                    .ok_or(Error::UnknownTable { table: job.table })?
                     .sink
                     .set_index_complete(job.index);
                 let f = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
@@ -603,7 +617,13 @@ impl EngineInner {
                         self.clock(),
                     ),
                 };
-                let reader = self.catalog_snapshot().table(job.table).reader.clone();
+                let reader = self
+                    .catalog_snapshot()
+                    .tables
+                    .get(&job.table)
+                    .ok_or(Error::UnknownTable { table: job.table })?
+                    .reader
+                    .clone();
                 let chunk = reader.index_entries(
                     pin.ts(),
                     job.index,
@@ -713,7 +733,10 @@ impl EngineInner {
             if !def.is_ordered() || catalog.index_dropped(version, def.id) {
                 continue;
             }
-            let sink = &store.table(def.table).sink;
+            let Some(table_handle) = store.tables.get(&def.table) else {
+                continue;
+            };
+            let sink = &table_handle.sink;
             if catalog.index_ready(version, def.id).is_some() {
                 sink.index_backfilled(def.id);
                 sink.set_index_complete(def.id);

@@ -1845,140 +1845,105 @@ impl OtelStore {
             0
         };
         let cursor = parse_log_cursor(filter.after.as_deref(), filter.before.as_deref());
-        let has_post_filter = filter.service.as_deref().is_some_and(|s| !s.is_empty())
-            || filter.severity.as_deref().is_some_and(|s| !s.is_empty())
-            || filter
-                .query
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-        let scan_limit = if has_post_filter {
-            ((limit + 1) * 10).clamp(500, self.config.max_scan_rows)
-        } else {
-            limit + 1
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        let mut push_param = |v: Value| -> String {
+            params.push(v);
+            format!("${}", params.len())
         };
 
-        let mut conn = self.db.connect();
-        let rows = if let Some(tid) = filter.trace_id.as_deref().filter(|s| !s.is_empty()) {
-            match cursor {
-                OtelCursor::First => {
-                    let stmt = self.db.prepare(&format!(
-                        "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
-                                span_id, body, attributes_json \
-                         FROM otel_logs \
-                         WHERE trace_id = $1 \
-                         ORDER BY timestamp_ns DESC, id DESC LIMIT {scan_limit}"
-                    ))?;
-                    conn.query_prepared(&stmt, &[Value::text(tid)])?
-                }
-                OtelCursor::After((ts, id)) => {
-                    let stmt = self.db.prepare(&format!(
-                        "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
-                                span_id, body, attributes_json \
-                         FROM otel_logs \
-                         WHERE trace_id = $1 AND (timestamp_ns < $2 OR (timestamp_ns = $2 AND id < $3)) \
-                         ORDER BY timestamp_ns DESC, id DESC LIMIT {scan_limit}"
-                    ))?;
-                    conn.query_prepared(
-                        &stmt,
-                        &[Value::text(tid), Value::Int64(ts), Value::Int64(id)],
-                    )?
-                }
-                OtelCursor::Before((ts, id)) => {
-                    let stmt = self.db.prepare(&format!(
-                        "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
-                                span_id, body, attributes_json \
-                         FROM otel_logs \
-                         WHERE trace_id = $1 AND (timestamp_ns > $2 OR (timestamp_ns = $2 AND id > $3)) \
-                         ORDER BY timestamp_ns ASC, id ASC LIMIT {scan_limit}"
-                    ))?;
-                    conn.query_prepared(
-                        &stmt,
-                        &[Value::text(tid), Value::Int64(ts), Value::Int64(id)],
-                    )?
-                }
-            }
-        } else {
-            match cursor {
-                OtelCursor::First => {
-                    let stmt = self.db.prepare(&format!(
-                        "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
-                                span_id, body, attributes_json \
-                         FROM otel_logs \
-                         WHERE timestamp_ns >= $1 \
-                         ORDER BY timestamp_ns DESC, id DESC LIMIT {scan_limit}"
-                    ))?;
-                    conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
-                }
-                OtelCursor::After((ts, id)) => {
-                    let stmt = self.db.prepare(&format!(
-                        "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
-                                span_id, body, attributes_json \
-                         FROM otel_logs \
-                         WHERE timestamp_ns >= $1 AND (timestamp_ns < $2 OR (timestamp_ns = $2 AND id < $3)) \
-                         ORDER BY timestamp_ns DESC, id DESC LIMIT {scan_limit}"
-                    ))?;
-                    conn.query_prepared(
-                        &stmt,
-                        &[Value::Int64(since_ns), Value::Int64(ts), Value::Int64(id)],
-                    )?
-                }
-                OtelCursor::Before((ts, id)) => {
-                    let stmt = self.db.prepare(&format!(
-                        "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
-                                span_id, body, attributes_json \
-                         FROM otel_logs \
-                         WHERE timestamp_ns >= $1 AND (timestamp_ns > $2 OR (timestamp_ns = $2 AND id > $3)) \
-                         ORDER BY timestamp_ns ASC, id ASC LIMIT {scan_limit}"
-                    ))?;
-                    conn.query_prepared(
-                        &stmt,
-                        &[Value::Int64(since_ns), Value::Int64(ts), Value::Int64(id)],
-                    )?
-                }
-            }
-        };
+        if let Some(tid) = filter.trace_id.as_deref().filter(|s| !s.is_empty()) {
+            let p = push_param(Value::text(tid));
+            clauses.push(format!("trace_id = {p}"));
+        } else if since_ns > 0 {
+            let p = push_param(Value::Int64(since_ns));
+            clauses.push(format!("timestamp_ns >= {p}"));
+        }
 
-        let svc_filter = filter.service.as_deref().filter(|s| !s.is_empty());
-        let sev_filter = filter
-            .severity
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_uppercase);
-        let needle = filter
+        if let Some(svc) = filter.service.as_deref().filter(|s| !s.is_empty()) {
+            let p = push_param(Value::text(svc));
+            clauses.push(format!("service = {p}"));
+        }
+
+        if let Some(raw_sev) = filter.severity.as_deref().filter(|s| !s.is_empty()) {
+            let upper = raw_sev.to_ascii_uppercase();
+            let norm = if upper == "WARNING" {
+                "WARN"
+            } else {
+                upper.as_str()
+            };
+            let p = push_param(Value::text(norm));
+            clauses.push(format!("severity_text = {p}"));
+        }
+
+        if let Some(q) = filter
             .query
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+        {
+            if q.chars().any(char::is_alphanumeric) {
+                let p = push_param(Value::text(q));
+                clauses.push(format!("fts_match({p})"));
+            } else {
+                let escaped = q
+                    .to_ascii_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let p = push_param(Value::text(&format!("%{escaped}%")));
+                clauses.push(format!(
+                    "(LOWER(body) LIKE {p} OR LOWER(attributes_json) LIKE {p} OR LOWER(service) LIKE {p})"
+                ));
+            }
+        }
 
-        let mut collected: Vec<(i64, i64, serde_json::Value)> = Vec::new();
+        match cursor {
+            OtelCursor::First => {}
+            OtelCursor::After((ts, id)) => {
+                let pts = push_param(Value::Int64(ts));
+                let pid = push_param(Value::Int64(id));
+                clauses.push(format!(
+                    "(timestamp_ns < {pts} OR (timestamp_ns = {pts} AND id < {pid}))"
+                ));
+            }
+            OtelCursor::Before((ts, id)) => {
+                let pts = push_param(Value::Int64(ts));
+                let pid = push_param(Value::Int64(id));
+                clauses.push(format!(
+                    "(timestamp_ns > {pts} OR (timestamp_ns = {pts} AND id > {pid}))"
+                ));
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let order_sql = if matches!(cursor, OtelCursor::Before(_)) {
+            "ORDER BY timestamp_ns ASC, id ASC"
+        } else {
+            "ORDER BY timestamp_ns DESC, id DESC"
+        };
+        let fetch_limit = limit + 1;
+        let sql = format!(
+            "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
+                    span_id, body, attributes_json \
+             FROM otel_logs{where_sql} {order_sql} LIMIT {fetch_limit}"
+        );
+
+        let mut conn = self.db.connect();
+        let stmt = self.db.prepare(&sql)?;
+        let rows = conn.query_prepared(&stmt, &params)?;
+
+        let mut collected: Vec<(i64, i64, serde_json::Value)> = Vec::with_capacity(fetch_limit);
         for row in rows.iter() {
             let service = row.get_str("service")?.unwrap_or("");
             let severity = row.get_str("severity_text")?.unwrap_or("INFO");
             let body = row.get_str("body")?.unwrap_or("");
             let attrs_raw = row.get_str("attributes_json")?.unwrap_or("{}");
-            if let Some(s) = svc_filter
-                && service != s
-            {
-                continue;
-            }
-            if let Some(sev) = &sev_filter {
-                let norm = if sev == "WARNING" {
-                    "WARN"
-                } else {
-                    sev.as_str()
-                };
-                if severity != norm {
-                    continue;
-                }
-            }
-            if let Some(q) = &needle
-                && !body.to_ascii_lowercase().contains(q)
-                && !attrs_raw.to_ascii_lowercase().contains(q)
-                && !service.to_ascii_lowercase().contains(q)
-            {
-                continue;
-            }
             let id = row.get_i64("id")?.unwrap_or(0);
             let ts_ns = row.get_i64("timestamp_ns")?.unwrap_or(0);
             let attrs: serde_json::Value =
@@ -1998,9 +1963,6 @@ impl OtelStore {
                     "attributes": attrs,
                 }),
             ));
-            if collected.len() > limit {
-                break;
-            }
         }
 
         let is_before = matches!(cursor, OtelCursor::Before(_));

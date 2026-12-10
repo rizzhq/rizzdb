@@ -19,6 +19,9 @@ on:
         description: "Measured operations per scenario"
         default: "200"
 
+permissions:
+  contents: read
+
 jobs:
   eshop-crossdb:
     runs-on: ubuntu-latest
@@ -38,10 +41,10 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
       - name: Build release rizzdb-server and rizzdb-otel
@@ -70,7 +73,7 @@ jobs:
             --otlp-endpoint http://127.0.0.1:4318 \
             --out-json eshop-crossdb.json | tee "$GITHUB_STEP_SUMMARY"
           curl -sf http://127.0.0.1:4318/api/otel/overview | jq '{requests: .kpis.total_requests, spans: .kpis.total_spans, metrics: .kpis.total_metrics}'
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: eshop-crossdb-results
           path: eshop-crossdb.json

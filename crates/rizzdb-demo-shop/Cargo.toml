@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 rizzdb = { workspace = true, default-features = false, features = ["events"] }
+rizzdb-http.workspace = true
 rizzdb-otel.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

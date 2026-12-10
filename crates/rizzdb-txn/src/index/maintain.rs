@@ -62,7 +62,12 @@ impl SyncBuild for IndexBuild {
         let cat = engine.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(tb);
         let table_def = cat.catalog.table_def(version, def.table)?.clone();
-        let authority = cat.table(def.table).reader.clone();
+        let authority = cat
+            .tables
+            .get(&def.table)
+            .ok_or(rizzdb_core::Error::UnknownTable { table: def.table })?
+            .reader
+            .clone();
         drop(cat);
         engine.debug_assert_readable(tb);
         let writer = IndexWriter::build_from(

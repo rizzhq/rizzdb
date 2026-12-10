@@ -204,6 +204,20 @@ impl EngineInner {
         );
     }
 
+    /// Stops and removes the storage task of a reaped dropped table.
+    pub(crate) fn remove_storage_task(&self, table: TableId) {
+        let task = self
+            .tasks
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|t| t.remove(&StorageTask::Table(table)));
+        if let Some(mut task) = task {
+            task.stop();
+        }
+    }
+
     /// One step of the checkpoint task.
     fn checkpoint_task_step(&self) -> Step {
         // From here on a commit crossing the WAL volume wakes the task again.

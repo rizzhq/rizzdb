@@ -1,12 +1,14 @@
 ---
 id: ISS-mgeg
 title: "Shared bounded rizzdb-http crate, ecosystem crate hardening, WAL O_RDONLY, DROP TABLE reclamation, and CI/Docker security"
-status: planned
+status: done
 priority: P1
 milestone: MS-0019
 depends: []
 split-from: ISS-xre9
 created: 2026-12-09
+adrs: [ADR-0041]
+closed: 2026-12-10
 ---
 
 # ISS-mgeg — Shared bounded rizzdb-http crate, ecosystem crate hardening, WAL O_RDONLY, DROP TABLE reclamation, and CI/Docker security
@@ -49,3 +51,50 @@ When this closes: all three HTTP apps use `rizzdb-http` with negative malformed-
 `OtelStore::query_logs` finds errors beyond 50k newer INFO logs using indexes, `WalReader` uses
 `O_RDONLY`, `DROP TABLE` reclaims resources cleanly, CI workflows and Docker are hardened, and
 `ADR-0041` / `README.md` are updated.
+
+## Outcome
+
+- **Shared bounded `rizzdb-http` crate (`crates/rizzdb-http`, `ADR-0041` amended):** Extracted a
+  zero-dependency bounded HTTP/1.1 keep-alive server (`HttpServer`, `HttpServerConfig`,
+  `HttpRequest`, `HttpResponse`, `parse_query_string`, `percent_decode`) enforcing capped
+  request-line (`414`) and header (`431`) reads without unbounded `BufRead::read_line`, explicit
+  `501` rejection of `Transfer-Encoding`, `400` on conflicting duplicate `Content-Length`, `413`
+  on oversized bodies, `max_connections` + fallible thread spawn (`503`), and expiring keep-alive
+  idle/read/write deadlines. Updated `WORKSPACE_DAG` (18 crates), `tests/fixtures/deps/edges.txt`,
+  `ADR-0041`, and `README.md`.
+- **Ecosystem crate hardening:**
+  - `rizzdb-events`: migrated `EventHttpServer` onto `rizzdb-http`, changed `EventStore::{count,
+    contains, users, cohort}` to return `Result<...>` propagating `ensure_loaded` I/O/corruption
+    errors and capping `AnyBucket` / cohort grids at `MAX_RANGE_BUCKETS` (`100_000`), enabled
+    `Maintenance::Background { workers: 2 }` in `rizzdb-events-server`, and restricted fallback
+    `Engine::create` strictly to `Error::NotADatabase`.
+  - `rizzdb-otel`: migrated `OtelHttpServer` onto `rizzdb-http` and rewrote `OtelStore::query_logs`
+    to push `service`, `severity_text`, and `fts_match` (or `LIKE` for punctuation-only queries)
+    directly into parameterized SQL with `LIMIT (limit + 1)`, eliminating silent 50,000-row
+    truncation.
+  - `rizzdb-demo-shop`: migrated `DemoHttpServer` onto `rizzdb-http`, fixed all 6 inverted
+    slice-range panics on short paths (`strip_prefix`/`strip_suffix`), gated `POST
+    /api/otel/retention` behind `RIZZDB_ADMIN_TOKEN` (`403` when unset/mismatched), added a 60 s
+    background OTel retention sweeper, capped OTLP `/v1/*` bodies at `128 KiB` (`413`), and capped
+    `/api/events/track` and review title/body lengths (`400`).
+- **Engine ops hardening:**
+  - `rizzdb-log`: switched all 6 read-only WAL/report open sites (`WalReader::read_next`,
+    `WalReader::count_remaining_frames`, `previous_salt`, `checkpoint::holds_data`,
+    `recovery::replay_bytes`, `recovery::read_reports`) from `vfs.open` to `vfs.open_read`
+    (`O_RDONLY`), proven with a `ReadOnlyOpenVfs` test.
+  - `rizzdb-txn` + `rizzdb-log`: made `EngineInner::drop_table` atomic with all live indexes in
+    one drained `CommitSection` and single WAL sync, added MVCC-horizon-safe
+    `reap_dropped_tables()` + `remove_storage_task()` (called from `drop_table`, `truncate_table`,
+    `gc`, and `capture_checkpoint`), updated checkpoint capture/no-op check and recovery
+    (`check_entries`, `ReplayTarget::drop_table`, `EngineReplay::drop_index`/`drop_table`,
+    `open::from_parts`) so dropped tables emit `EditOp::RemoveTable` and delete retired `.run`
+    files once unpinned, and guarded concurrent background index builders against dropped tables.
+- **CI & container security:** Pinned all 9 GitHub Actions across all 9 `.github/workflows/*.yml`
+  files to full 40-char commit SHAs, added explicit top-level `permissions: contents: read` to all
+  7 workflow files lacking them, and hardened `crates/rizzdb-demo-shop/Dockerfile` to run as
+  non-root `USER rizzdb` (UID 10001).
+- **Verification:** `scripts/check-closeout.py --fast` (1,518/1,518 CI nextest tests, `fmt`,
+  `clippy --all-targets`, `clippy --lib --bins`, `xtask check-disallowed`, `records check`,
+  `cargo doc --workspace --no-deps`, `--no-default-features`, doctests) and
+  `scripts/check-scripts.py` all passed.
+

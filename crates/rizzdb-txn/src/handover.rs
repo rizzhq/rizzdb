@@ -434,7 +434,9 @@ pub(crate) mod testing {
                 }
                 panic!("{INJECTED_PANIC}");
             }
-            let table = engine.table(self.table).expect("table exists");
+            let table = engine
+                .table(self.table)
+                .ok_or(rizzdb_core::Error::UnknownTable { table: self.table })?;
             engine.debug_assert_readable(tb);
             let base = crate::table::read_all(&*table.reader, tb, engine.work_batch())?
                 .into_iter()

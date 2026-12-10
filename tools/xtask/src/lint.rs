@@ -556,9 +556,10 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// Complete allowed workspace-to-workspace dependency DAG (ADR-0041): `(crate, normal_deps,
 /// dev_deps)`. Every workspace member must appear here; any new crate or edge requires updating
 /// this table and amending `ADR-0041`.
-const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 18] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
+    ("rizzdb-http", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
     ("rizzdb-sql", &["rizzdb-core"], &[]),
     ("rizzdb-model", &["rizzdb-core", "rizzdb-seed"], &[]),
@@ -591,7 +592,7 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
     ),
     (
         "rizzdb-events",
-        &["rizzdb-core", "rizzdb-log", "rizzdb-txn"],
+        &["rizzdb-core", "rizzdb-http", "rizzdb-log", "rizzdb-txn"],
         &[],
     ),
     (
@@ -621,8 +622,12 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
         ],
         &[],
     ),
-    ("rizzdb-otel", &["rizzdb"], &[]),
-    ("rizzdb-demo-shop", &["rizzdb", "rizzdb-otel"], &[]),
+    ("rizzdb-otel", &["rizzdb", "rizzdb-http"], &[]),
+    (
+        "rizzdb-demo-shop",
+        &["rizzdb", "rizzdb-http", "rizzdb-otel"],
+        &[],
+    ),
     (
         "rizzdb-bench",
         &[

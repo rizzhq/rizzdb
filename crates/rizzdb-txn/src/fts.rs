@@ -883,7 +883,11 @@ impl EngineInner {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
-        let tbl = cat.table(table).clone();
+        let tbl = cat
+            .tables
+            .get(&table)
+            .ok_or(Error::UnknownTable { table })?
+            .clone();
         let reader = tbl.reader.clone();
         drop(cat);
 

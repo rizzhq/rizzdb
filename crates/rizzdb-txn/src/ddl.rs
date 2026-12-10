@@ -754,32 +754,16 @@ impl EngineInner {
         Ok(commit_ts)
     }
 
-    /// Drops a live table (auto-commit DDL). Any live indexes on the table are dropped first.
-    /// Older snapshots that began before the drop continue to read the table; newer
-    /// transactions see `UnknownTable` and may reuse the table name.
+    /// Drops a live table and all of its live indexes atomically in one drained `CommitSection`
+    /// and one WAL sync (auto-commit DDL). Older snapshots that began before the drop continue to
+    /// read the table; newer transactions see `UnknownTable` and may reuse the table name. Once
+    /// the version horizon advances past the drop commit, the table authority, memtables,
+    /// storage task, and on-disk files are reclaimed.
     ///
     /// # Errors
     ///
     /// `UnknownTable` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
     pub fn drop_table(&self, table: TableId) -> Result<Timestamp> {
-        // Drop any live indexes on this table first so index representations and catalog
-        // invariants stay consistent across recovery.
-        let live_indexes = {
-            let store = self.catalog.load(&self.locks);
-            let latest = store.catalog.latest_catalog_version();
-            if store.catalog.table_def(latest, table).is_err() {
-                return Err(Error::UnknownTable { table });
-            }
-            store.catalog.live_indexes_of(latest, table)
-        };
-        for idx in live_indexes {
-            // Ignore `UnknownIndex` if a concurrent DDL already dropped it.
-            match self.drop_index(idx) {
-                Ok(_) | Err(Error::UnknownIndex { .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
-
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -787,39 +771,211 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let version = {
+        let (old_table_handle, old_indexes) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
             store.catalog.table_def(latest, table)?;
-            latest.next()
+            let old_handle = store.table(table).clone();
+            let old_idx_ids = store.catalog.live_indexes_of(latest, table);
+            let old_idx_defs: Vec<IndexDef> = old_idx_ids
+                .iter()
+                .map(|&id| {
+                    store
+                        .catalog
+                        .index_def(latest, id)
+                        .expect("live index exists")
+                        .clone()
+                })
+                .collect();
+            (old_handle, old_idx_defs)
         };
-        let commit_ts = section.durable.meta().visible_ts.next();
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change: CatalogChange::DropTable { table },
-        });
-        self.ddl_append(&mut section, &record, "drop table")?;
-        section.push_history(&record);
+
+        // Append `DropIndex` for every live index plus `DropTable` unsynced inside the drained
+        // `CommitSection`, then fsync once so no crash can expose a half-dropped table.
+        let mut records: Vec<(
+            Timestamp,
+            rizzdb_core::CatalogVersion,
+            Record,
+            CatalogChange,
+        )> = Vec::with_capacity(old_indexes.len() + 1);
+        let mut next_ver = section.catalog.catalog.latest_catalog_version();
+        let mut push_change = |change: CatalogChange| -> Result<()> {
+            next_ver = next_ver.next();
+            let ts = section.durable.meta().visible_ts.next();
+            let rec = Record::Catalog(CatalogRecord {
+                commit_ts: ts,
+                catalog_version: next_ver,
+                change: change.clone(),
+            });
+            match section.durable.append(&rec) {
+                Ok(()) => {
+                    records.push((ts, next_ver, rec, change));
+                    Ok(())
+                }
+                Err(Error::CommitOutcomeUnknown) => {
+                    self.poison();
+                    Err(Error::CommitOutcomeUnknown)
+                }
+                Err(Error::Poisoned) => {
+                    self.poison();
+                    Err(Error::Poisoned)
+                }
+                Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
+                Err(e) => {
+                    panic!("engine bug: durable layer rejected validated drop_table: {e}")
+                }
+            }
+        };
+        for old_idx in &old_indexes {
+            push_change(CatalogChange::DropIndex { index: old_idx.id })?;
+        }
+        push_change(CatalogChange::DropTable { table })?;
+
+        match section.durable.sync_point().and_then(|sp| sp.sync()) {
+            Ok(_) => {}
+            Err(Error::CommitOutcomeUnknown) => {
+                self.poison();
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            Err(Error::Poisoned) => {
+                self.poison();
+                return Err(Error::Poisoned);
+            }
+            Err(e) => {
+                self.poison();
+                return Err(e);
+            }
+        }
+        let final_ts = records
+            .last()
+            .expect("drop_table emits at least DropTable")
+            .0;
+        self.note_durable_append(&section, final_ts);
+        for (_, _, rec, _) in &records {
+            section.push_history(rec);
+        }
+
         let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        let lifecycle = crate::catalog::Lifecycle::DropTable(table);
+        for (ts, _, _, change) in &records {
+            if let CatalogChange::DropIndex { index } = change
+                && old_indexes
+                    .iter()
+                    .any(|idx| idx.id == *index && idx.is_ordered())
+            {
+                old_table_handle.sink.index_dropped(*index, *ts);
+            }
+        }
+        let locks = self.locks.clone();
         let previous = self.publish_ddl(
             &mut section,
-            commit_ts,
+            final_ts,
             |next| {
-                next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                    commit_ts,
-                    version,
-                    change: lifecycle,
-                });
+                for (ts, ver, _, change) in &records {
+                    match change {
+                        CatalogChange::DropIndex { index } => {
+                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                                commit_ts: *ts,
+                                version: *ver,
+                                change: crate::catalog::Lifecycle::DropIndex(*index),
+                            });
+                        }
+                        CatalogChange::DropTable { table } => {
+                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                                commit_ts: *ts,
+                                version: *ver,
+                                change: crate::catalog::Lifecycle::DropTable(*table),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             },
             |section| {
-                section.publish(&record, &[]);
+                for old_idx in &old_indexes {
+                    let rep = RepId::Index(old_idx.id);
+                    section.sync.retire(rep);
+                    if let Some(s) = self.index_state(old_idx.id) {
+                        section.sync.retired.push(s.rep.reset(&locks));
+                    }
+                }
+                for (_, _, rec, _) in &records {
+                    section.publish(rec, &[]);
+                }
             },
         );
         drop(section);
         drop(previous);
-        Ok(commit_ts)
+        drop(old_table_handle);
+
+        for old_idx in &old_indexes {
+            let removed = write(&self.reps.indexes).remove(&old_idx.id);
+            if let Some(shared) = removed {
+                shared.rep.control().notify();
+            }
+            self.remove_rep(RepId::Index(old_idx.id));
+            self.end_dropped_build(old_idx.id);
+            self.fts.remove_index(old_idx.id, self.vfs.as_ref());
+            self.json_bitmaps
+                .remove_index(old_idx.id, self.vfs.as_ref());
+        }
+        self.lsm_env.progress.bump();
+        self.reap_dropped_tables();
+        Ok(final_ts)
+    }
+
+    /// Reclaims table authorities, memtables, and storage tasks for dropped tables whose
+    /// `DropTable` commit timestamp is at or below the current version horizon (so no active
+    /// snapshot can ever read them).
+    pub(crate) fn reap_dropped_tables(&self) {
+        let horizon = self.horizons().version;
+        let has_reapable = {
+            let snap = self.catalog_snapshot();
+            snap.catalog.lifecycle.iter().any(|entry| {
+                matches!(entry.change, crate::catalog::Lifecycle::DropTable(t)
+                    if entry.commit_ts <= horizon && snap.tables.contains_key(&t))
+            })
+        };
+        if !has_reapable {
+            return;
+        }
+        let Some(mut section) = self.committer_section() else {
+            return;
+        };
+        if self.poisoned.load(Ordering::Acquire) {
+            return;
+        }
+        // Re-read the version horizon inside the drained section after `visible_ts` is stable.
+        let horizon = self.horizons().version;
+        let reap: Vec<TableId> = section
+            .catalog
+            .catalog
+            .lifecycle
+            .iter()
+            .filter_map(|entry| match entry.change {
+                crate::catalog::Lifecycle::DropTable(t)
+                    if entry.commit_ts <= horizon && section.catalog.tables.contains_key(&t) =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            })
+            .collect();
+        if reap.is_empty() {
+            return;
+        }
+        let mut next = (*section.catalog).clone();
+        for &table in &reap {
+            next.tables.remove(&table);
+        }
+        let next = Arc::new(next);
+        let previous = std::mem::replace(&mut section.catalog, Arc::clone(&next));
+        let _cell_prev = self.catalog.swap(&self.locks, next);
+        drop(section);
+        drop(previous);
+        drop(_cell_prev);
+        for table in reap {
+            self.remove_storage_task(table);
+        }
     }
 
     /// Truncates a live table at the metadata level (auto-commit DDL): drops the old table
@@ -1217,6 +1373,7 @@ impl EngineInner {
         );
         drop(section);
         drop(previous);
+        drop(old_table_handle);
 
         // Clean up dropped index tasks/builds/sidecars outside CommitSection.
         for old_idx in &old_indexes {
@@ -1239,6 +1396,7 @@ impl EngineInner {
             self.spawn_storage_task(new_table_id);
         }
         self.lsm_env.progress.bump();
+        self.reap_dropped_tables();
         Ok((new_table_id, approx_rows, final_ts))
     }
 }

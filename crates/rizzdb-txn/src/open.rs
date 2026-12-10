@@ -92,15 +92,21 @@ impl EngineInner {
         for r in history.records() {
             match &r.change {
                 CatalogChange::CreateTable(def) => {
-                    let authority = authorities
-                        .remove(&def.id)
-                        .expect("engine bug: a table of the history has no authority");
                     let entry = CatalogEntry {
                         commit_ts: r.commit_ts,
                         version: r.catalog_version,
                         def: def.clone(),
                     };
-                    store.add_table(entry, authority);
+                    if let Some(authority) = authorities.remove(&def.id) {
+                        store.add_table(entry, authority);
+                    } else {
+                        assert!(
+                            meta.lifecycle.table_dropped.contains_key(&def.id),
+                            "engine bug: live table {} of the history has no authority",
+                            def.id
+                        );
+                        store.catalog.add_table(entry);
+                    }
                 }
                 CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
                     commit_ts: r.commit_ts,
@@ -132,11 +138,14 @@ impl EngineInner {
                     version: r.catalog_version,
                     change: Lifecycle::DropIndex(*index),
                 }),
-                CatalogChange::DropTable { table } => store.catalog.add_lifecycle(LifecycleEntry {
-                    commit_ts: r.commit_ts,
-                    version: r.catalog_version,
-                    change: Lifecycle::DropTable(*table),
-                }),
+                CatalogChange::DropTable { table } => {
+                    store.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: r.commit_ts,
+                        version: r.catalog_version,
+                        change: Lifecycle::DropTable(*table),
+                    });
+                    store.tables.remove(table);
+                }
                 // The format of a history with a projection's change (payload 5) is refused at
                 // its manifest (v6), and payload 6 has no such change.
                 other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
