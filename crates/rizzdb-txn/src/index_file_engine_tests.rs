@@ -284,7 +284,7 @@ proptest! {
     /// prune installs at random horizons under pinned snapshots), every index's writer is
     /// written from its root and loaded back equal.
     #[test]
-    fn index_files_round_trip(seed in any::<u64>(), steps in 0_usize..120) {
+    fn slow_index_files_round_trip(seed in any::<u64>(), steps in 0_usize..120) {
         let vfs = std::sync::Arc::new(SimVfs::new(1));
         let e = engine(&vfs, 1 + (seed % 3) as usize);
         let mut h = History::new(seed);
@@ -308,7 +308,7 @@ proptest! {
     /// values read from the authority; the point-read and ordered-scan settles agree (settle
     /// paths). `replay_cases_are_not_vacuous` shows the cases reach every branch.
     #[test]
-    fn replay_exact_then_settle_equals_a_fresh_build(
+    fn slow_replay_exact_then_settle_equals_a_fresh_build(
         seed in any::<u64>(),
         before in 0_usize..100,
         after in 0_usize..60,
@@ -538,7 +538,7 @@ fn a_loaded_writer_replays_unchanged_puts_then_skips_after_settle() {
 /// cases resolve loaded D rows from the authority, by replayed puts and by replayed deletes,
 /// and run ordered-scan settles of several chunks.
 #[test]
-fn replay_cases_are_not_vacuous() {
+fn slow_replay_cases_are_not_vacuous() {
     let mut total = Coverage::default();
     for seed in 0..24 {
         total.add(replay_case(seed, 90, 50));

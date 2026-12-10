@@ -321,7 +321,7 @@ fn bench_schemas() -> [Schema; 2] {
 /// `sel_col` near 1 830 and, deep, four times the 14 600–14 900 of the spec's table (the deep
 /// bound is 2 MiB: ADR-0034, amendment of 2026-12-05), the same sizes on every write.
 #[test]
-fn estimate_closes_groups_deterministically() {
+fn slow_estimate_closes_groups_deterministically() {
     let [(lines, line), (sel, sel_row)] = bench_schemas();
     let size_of = |s: &Arc<[ColumnSpec]>, make: &dyn Fn(u64) -> Row, n: u64, deep: bool| {
         let vfs = SimVfs::new(1);
@@ -913,7 +913,7 @@ fn last_sequence_bytes_is_the_same_through_push_columns() {
 /// reads (sequences, `id`, `f`) total ≤ 8 MiB (estimate ≈ 4.1 MB) and all chunks ≤ 48 MiB
 /// (estimate ≈ 34 MB), both within the bench's 128 MiB cache.
 #[test]
-fn cold_column_table_fits_the_cache_at_encoded_size() {
+fn slow_cold_column_table_fits_the_cache_at_encoded_size() {
     let [_, (sel, sel_row)] = bench_schemas();
     let vfs = SimVfs::new(1);
     let o = RunOptions {

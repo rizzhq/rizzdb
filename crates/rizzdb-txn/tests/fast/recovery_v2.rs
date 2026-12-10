@@ -449,7 +449,7 @@ fn engine_recovery_matrix_matches_the_model() {
 /// writes nothing, and the next recovery that writes a manifest leaves exactly the needed
 /// files (exit criteria 3 and 7).
 #[test]
-fn engine_recovery_crash_at_every_operation() {
+fn slow_engine_recovery_crash_at_every_operation() {
     let records = history();
     let mut ops = 0;
     for case in matrix() {
@@ -911,7 +911,7 @@ fn stop_before_through_the_engine() {
 /// the loss is acknowledged and the next recovery that writes a manifest leaves exactly the
 /// needed files and the `lost-*` files.
 #[test]
-fn stop_before_crash_at_every_operation_through_the_engine() {
+fn slow_stop_before_crash_at_every_operation_through_the_engine() {
     let records = stop_records();
     let expected = model(&records, 18);
     let vfs = stop_fixture();
@@ -2096,7 +2096,7 @@ fn engine_recovery_loads_derived_components_at_every_point() {
 /// recovery writes nothing, and the next recovery that writes a manifest leaves exactly the
 /// needed files.
 #[test]
-fn engine_recovery_with_derived_components_crashed_at_every_operation() {
+fn slow_engine_recovery_with_derived_components_crashed_at_every_operation() {
     let records = history();
     let mut ops = 0;
     for case in derived_matrix() {

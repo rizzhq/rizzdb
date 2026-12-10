@@ -1067,10 +1067,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
         .unwrap_or(0);
 
     let mut rng = Rng::new(0x5249_5A5A_5052_4F44);
-    let mut conn = db.connect();
     let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
-    let ins =
-        db.prepare("INSERT INTO product_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")?;
     const SAMPLE_FILTERS: &[(&str, &str)] = &[
         ("brand", "NordTech"),
         ("brand", "Aether"),
@@ -1083,7 +1080,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
     const SAMPLE_SEARCHES: &[&str] = &["OLED", "M4 Pro", "64 GB", "Wi-Fi 7", "NVMe", "Mechanical"];
 
     let mut next_id = max_existing_id + 1;
-    conn.begin()?;
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(700);
     for s_idx in 0..140usize {
         let sess = format!("sess_seed_{:03}", s_idx + 1);
         let uid = ((s_idx % 60) + 1) as i64;
@@ -1105,29 +1102,24 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                         prod_id: i64,
                         ord_id: i64,
                         detail: &str,
-                        ts_val: i64|
-         -> Result<()> {
-            conn.execute_prepared(
-                &ins,
-                &[
-                    Value::Int64(next_id),
-                    Value::text(&sess),
-                    Value::Int64(uid),
-                    Value::text(ev_type),
-                    Value::text(path),
-                    Value::Int64(cat_id),
-                    Value::Int64(prod_id),
-                    Value::Int64(ord_id),
-                    Value::text(detail),
-                    Value::Int64(ts_val),
-                ],
-            )?;
+                        ts_val: i64| {
+            rows.push(vec![
+                Value::Int64(next_id),
+                Value::text(&sess),
+                Value::Int64(uid),
+                Value::text(ev_type),
+                Value::text(path),
+                Value::Int64(cat_id),
+                Value::Int64(prod_id),
+                Value::Int64(ord_id),
+                Value::text(detail),
+                Value::Int64(ts_val),
+            ]);
             next_id += 1;
-            Ok(())
         };
 
         // 1. Page view (100% of sessions)
-        emit("page_view", "/", 0, 0, 0, r#"{"view":"store"}"#, ts)?;
+        emit("page_view", "/", 0, 0, 0, r#"{"view":"store"}"#, ts);
         ts += 2_000;
 
         // 2. Category select / filter / search / sort (~82%)
@@ -1141,7 +1133,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                 0,
                 &format!(r#"{{"category":"{}"}}"#, cat.2),
                 ts,
-            )?;
+            );
             ts += 3_000;
 
             let (fk, fv) = SAMPLE_FILTERS[rng.range(SAMPLE_FILTERS.len())];
@@ -1153,7 +1145,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                 0,
                 &format!(r#"{{"filter":"{fk}","value":"{fv}"}}"#),
                 ts,
-            )?;
+            );
             ts += 2_500;
 
             if rng.range(100) < 48 {
@@ -1166,7 +1158,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                     0,
                     &format!(r#"{{"sort":"{sort}"}}"#),
                     ts,
-                )?;
+                );
                 ts += 1_500;
             }
             if rng.range(100) < 38 {
@@ -1179,7 +1171,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                     0,
                     &format!(r#"{{"query":"{q}"}}"#),
                     ts,
-                )?;
+                );
                 ts += 2_000;
             }
         }
@@ -1187,12 +1179,12 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
         // 3. Product detail view (~68%)
         if rng.range(100) < 68 {
             let pdp_path = format!("/p/{pid}");
-            emit("product_view", &pdp_path, cat.0, pid, 0, "{}", ts)?;
+            emit("product_view", &pdp_path, cat.0, pid, 0, "{}", ts);
             ts += 5_000;
 
             // 4. Add to cart (~42% of sessions)
             if rng.range(100) < 62 {
-                emit("add_to_cart", &pdp_path, cat.0, pid, 0, r#"{"qty":1}"#, ts)?;
+                emit("add_to_cart", &pdp_path, cat.0, pid, 0, r#"{"qty":1}"#, ts);
                 ts += 4_000;
 
                 // 5. Purchase (~22% of sessions)
@@ -1206,7 +1198,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                         oid,
                         r#"{"item_count":1}"#,
                         ts,
-                    )?;
+                    );
                     ts += 8_000;
 
                     // 6. Order shipped (~80% of purchases)
@@ -1219,7 +1211,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                             oid,
                             r#"{"carrier":"DHL Express"}"#,
                             ts,
-                        )?;
+                        );
                         ts += 12_000;
 
                         // 7. Order delivered (~75% of shipped)
@@ -1232,14 +1224,14 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
                                 oid,
                                 r#"{"status":"delivered"}"#,
                                 ts,
-                            )?;
+                            );
                         }
                     }
                 }
             }
         }
     }
-    conn.commit()?;
+    db.insert_rows("product_events", rows)?;
     Ok(())
 }
 
@@ -1278,7 +1270,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seed_small_and_reopen_idempotent() {
+    fn slow_seed_small_and_reopen_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = {
             let (db, events) = open_or_create(dir.path()).expect("create");

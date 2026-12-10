@@ -444,7 +444,7 @@ fn recovery_matrix_matches_the_model() {
 
 /// The matrix cases with a crash at every operation of their recovery.
 #[test]
-fn recovery_matrix_crash_at_every_operation() {
+fn slow_recovery_matrix_crash_at_every_operation() {
     let records = history().records;
     for case in matrix() {
         let expected = model(&records, case.visible);
@@ -849,7 +849,7 @@ fn stop_before_cannot_drop_a_record_a_component_holds() {
 /// truncated state; `Fail` either the same `WalCorrupted` (the bad segment not yet moved) or
 /// the truncated state; the loss is reported from the side file once it is durable.
 #[test]
-fn stop_before_crash_at_every_operation() {
+fn slow_stop_before_crash_at_every_operation() {
     let records = stop_records();
     let expected = model(&records, 18);
     let truncation = expected_truncation();

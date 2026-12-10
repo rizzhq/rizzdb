@@ -128,7 +128,7 @@ proptest! {
     /// Cursors, point reads, raw blocks, keys and zones agree with the entries, with and
     /// without a cache, at block bounds from 2 entries to the defaults.
     #[test]
-    fn column_runs_round_trip(
+    fn slow_column_runs_round_trip(
         entries in entries(),
         (max_entries, column_bytes) in prop_oneof![
             Just((2usize, 16 << 10)), Just((16, 1 << 10)), Just((1024, 300)), Just((1024, 16 << 10))
@@ -310,7 +310,7 @@ fn every_truncation_is_rejected() {
 /// Every single bit flip is caught at open (header, footer, meta and zone block) or when its
 /// block is read, as `StorageCorrupted`.
 #[test]
-fn every_bit_flip_is_rejected() {
+fn slow_every_bit_flip_is_rejected() {
     let (entries, data, run) = fixture();
     let h = open(&with_content(&data), &run).unwrap();
     assert!(h.block_count() >= 4, "{} blocks", h.block_count());

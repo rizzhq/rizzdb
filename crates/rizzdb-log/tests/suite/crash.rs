@@ -358,7 +358,7 @@ fn vfs_files(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
-fn crash_recovery_matches_model() {
+fn slow_crash_recovery_matches_model() {
     let mut coverage = BTreeMap::new();
     seed::for_each_seed(SEEDS, |s| run_seed(s, &mut coverage));
     eprintln!("halt coverage: {coverage:#?}");
@@ -470,6 +470,6 @@ fn run_fault_seed(seed: u64) {
 }
 
 #[test]
-fn injected_failures_then_restart_and_crash() {
+fn slow_injected_failures_then_restart_and_crash() {
     seed::for_each_seed(1_000, run_fault_seed);
 }

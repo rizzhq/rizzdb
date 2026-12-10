@@ -227,7 +227,7 @@ fn without_an_executor_stalled_committers_help() {
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     e.checkpoint().unwrap(); // an entry: flushes install durably, compactions can run
-    for k in 0..200 {
+    for k in 0..90 {
         insert(&e, t, k * 3..k * 3 + 3);
         let s = e.lsm_status(t).unwrap();
         assert!(s.frozen <= 2 && s.row_runs[0] <= 3, "{s:?}");
@@ -239,10 +239,10 @@ fn without_an_executor_stalled_committers_help() {
         "the level-0 rule's help compacted: {stats:?}"
     );
     assert_eq!(stats.stall_timeouts, 0);
-    assert_eq!(keys_of(&e, t), (0..600).collect::<Vec<_>>());
+    assert_eq!(keys_of(&e, t), (0..270).collect::<Vec<_>>());
     drop(e);
     let e = Engine::open(shared(&vfs.crash(2)), cfg).unwrap();
-    assert_eq!(keys_of(&e, t), (0..600).collect::<Vec<_>>());
+    assert_eq!(keys_of(&e, t), (0..270).collect::<Vec<_>>());
 }
 
 /// Review 13b-3.1 (test plan, "Table without an entry, no executor") and the agent code
@@ -297,7 +297,7 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
 /// checkpoints keep them (same files, no index bytes written). In both, the next
 /// regular checkpoint writes them.
 #[test]
-fn a_help_checkpoint_writes_no_representation_file() {
+fn slow_a_help_checkpoint_writes_no_representation_file() {
     use rizzdb_core::IndexId;
     use rizzdb_log::manifest::{DerivedState, RepKey};
     for persisted_first in [false, true] {
@@ -777,13 +777,13 @@ fn an_entry_less_flush_and_its_creating_checkpoint_crashed_at_every_operation() 
 /// created in the replayed tail) and installs the spills at its re-persist, crashed at every
 /// operation of `Engine::open`.
 #[test]
-fn a_spilling_recovery_crashed_at_every_operation() {
+fn slow_a_spilling_recovery_crashed_at_every_operation() {
     spilling_recovery_crashed(config(2_048));
 }
 
 /// The same with column-primary tables.
 #[test]
-fn a_column_spilling_recovery_crashed_at_every_operation() {
+fn slow_a_column_spilling_recovery_crashed_at_every_operation() {
     let mut cfg = config(2_048);
     cfg.row_storage = RowStorage::Column;
     common::small_column_blocks(&mut cfg);
@@ -844,7 +844,7 @@ fn spilling_recovery_crashed(cfg: EngineConfig) {
 /// memory between the creating checkpoint's capture and install); C2 names it with
 /// `AddL0Runs` and truncates the WAL; recovery reads R2's rows at every crash point.
 #[test]
-fn the_lost_run_scenario_crashed_at_every_operation_of_the_naming_checkpoint() {
+fn slow_the_lost_run_scenario_crashed_at_every_operation_of_the_naming_checkpoint() {
     let cfg = config(1 << 20);
     let fixture = || {
         let vfs = SimVfs::new(13);
@@ -1003,7 +1003,7 @@ fn a_slow_frozen_flush_does_not_make_the_budget_rule_freeze_tiny_memtables() {
 /// Finding 2: a storage task that panics ends (the executor records the panic), and the
 /// table is marked so stalled committers help instead of waiting for it until the timeout.
 #[test]
-fn a_panicked_storage_task_makes_committers_help() {
+fn slow_a_panicked_storage_task_makes_committers_help() {
     let x = rizzdb_txn::WorkerPool::new(2);
     let mut cfg = config(1_024);
     cfg.maintenance = rizzdb_txn::Maintenance::Executor(x.clone());

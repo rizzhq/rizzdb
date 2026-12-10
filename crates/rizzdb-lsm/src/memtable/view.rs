@@ -531,7 +531,7 @@ pub(super) mod tests {
         /// never), for every row and snapshot, from the final root and from roots loaded
         /// earlier; `heap_bytes` grows with the log.
         #[test]
-        fn delta_log_equals_the_oracle(
+        fn slow_delta_log_equals_the_oracle(
             chunk_entries in 1usize..=8,
             tail_bound in 1usize..=8,
             fan_in in 2usize..=4,

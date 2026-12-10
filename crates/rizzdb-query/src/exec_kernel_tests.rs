@@ -219,7 +219,7 @@ proptest! {
     /// `i64` across lanes and batches (`SUM` of `Int64` is exact in `i128`; a result beyond
     /// `i64` is an error in both).
     #[test]
-    fn typed_kernel_equals_value_fold(batches in rows_strategy()) {
+    fn slow_typed_kernel_equals_value_fold(batches in rows_strategy()) {
         let batches: Vec<(Batch, Vec<usize>)> = batches
             .into_iter()
             .map(|(rows, sel)| {
@@ -582,7 +582,7 @@ fn coded(rows: &[R], dict: &DictEntries) -> (Batch, Vec<usize>) {
 /// codes with NULLs, over batches of many groups, of few, of fewer than the path takes,
 /// with the same dictionary again, another one and texts outside it, and rows left out.
 #[test]
-fn many_groups_a_batch_equal_the_groups_counted_by_hand() {
+fn slow_many_groups_a_batch_equal_the_groups_counted_by_hand() {
     use rand::{RngExt, SeedableRng};
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(11));
     // Dictionaries are sorted texts.

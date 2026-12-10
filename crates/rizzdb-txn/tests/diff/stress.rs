@@ -314,9 +314,15 @@ fn verify(records: &[TxnRecord]) -> Model {
 fn concurrent_transactions_match_the_model() {
     let mut conflicts = 0usize;
     let mut overlapping = 0usize;
+    let capped = seed::env_seed().is_some()
+        || std::env::var("RIZZDB_SEED_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|cap| cap < 200);
     // Rounds of 200 histories until the interleaving asserted below is reached (capped), since
-    // it depends on scheduling; one history with `RIZZDB_SEED`.
-    let rounds = if seed::env_seed().is_some() { 1 } else { 10 };
+    // it depends on OS thread scheduling; one round when `RIZZDB_SEED` or `RIZZDB_SEED_CAP` caps
+    // the history count.
+    let rounds = if capped { 1 } else { 30 };
     for _ in 0..rounds {
         seed::for_each_seed(200, |s| {
             let mut rng = ChaCha8Rng::seed_from_u64(s);
@@ -407,7 +413,7 @@ fn concurrent_transactions_match_the_model() {
             break;
         }
     }
-    if seed::env_seed().is_none() {
+    if !capped {
         eprintln!("conflicts {conflicts}, overlapping transactions {overlapping}");
         assert!(
             overlapping > 1_000,

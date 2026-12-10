@@ -483,6 +483,44 @@ pub struct SimVfs {
     inner: Arc<Mutex<Inner>>,
     /// [`SimVfs::measure_holds`]: read before taking the mutex.
     measure: Arc<AtomicBool>,
+    #[cfg(test)]
+    hold_clock: Option<(Arc<std::sync::atomic::AtomicU64>, Arc<AtomicBool>)>,
+}
+
+#[derive(Clone, Debug)]
+enum HoldInstant {
+    Real(Instant),
+    #[cfg(test)]
+    Sim {
+        at_nanos: u64,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    },
+}
+
+impl HoldInstant {
+    fn elapsed(&self) -> Duration {
+        match self {
+            Self::Real(t) => t.elapsed(),
+            #[cfg(test)]
+            Self::Sim { at_nanos, clock } => {
+                let end =
+                    clock.fetch_add(1_000_000, std::sync::atomic::Ordering::AcqRel) + 1_000_000;
+                Duration::from_nanos(end.saturating_sub(*at_nanos))
+            }
+        }
+    }
+
+    fn since(&self, earlier: &Self) -> Duration {
+        match (self, earlier) {
+            (Self::Real(now), Self::Real(then)) => *now - *then,
+            #[cfg(test)]
+            (Self::Sim { at_nanos: now, .. }, Self::Sim { at_nanos: then, .. }) => {
+                Duration::from_nanos(now.saturating_sub(*then))
+            }
+            #[cfg(test)]
+            _ => unreachable!("hold instants come from the same SimVfs clock"),
+        }
+    }
 }
 
 /// The file system's mutex guard; while measuring, records the hold and the wait before it
@@ -490,7 +528,7 @@ pub struct SimVfs {
 struct Held<'a> {
     guard: MutexGuard<'a, Inner>,
     /// The acquisition (taken after the mutex was acquired) and the wait before it.
-    started: Option<(Instant, Duration)>,
+    started: Option<(HoldInstant, Duration)>,
 }
 
 impl std::ops::Deref for Held<'_> {
@@ -508,7 +546,7 @@ impl std::ops::DerefMut for Held<'_> {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        if let Some((acquired, waited)) = self.started {
+        if let Some((ref acquired, waited)) = self.started {
             let duration = acquired.elapsed();
             let log = &mut self.guard.holds;
             if log.on {
@@ -558,20 +596,49 @@ impl SimVfs {
             // lock: leaf (SimVfs internal state)
             inner: Arc::new(Mutex::new(inner)),
             measure: Arc::default(),
+            #[cfg(test)]
+            hold_clock: None,
         }
     }
 
+    #[cfg(test)]
+    fn with_hold_clock(
+        mut self,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+        asked: Arc<AtomicBool>,
+    ) -> Self {
+        self.hold_clock = Some((clock, asked));
+        self
+    }
+
     #[allow(clippy::disallowed_methods)] // measurement only
+    fn now(&self, signal_ask: bool) -> HoldInstant {
+        #[cfg(test)]
+        if let Some((clock, asked)) = &self.hold_clock {
+            let at_nanos = clock.load(std::sync::atomic::Ordering::Acquire);
+            if signal_ask {
+                asked.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return HoldInstant::Sim {
+                at_nanos,
+                clock: Arc::clone(clock),
+            };
+        }
+        let _ = signal_ask;
+        HoldInstant::Real(Instant::now())
+    }
+
     fn state(&self) -> Held<'_> {
-        let asked = self.measure.load(Relaxed).then(Instant::now);
+        let asked = self.measure.load(Relaxed).then(|| self.now(true));
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The hold starts at the acquisition: the wait is recorded apart (H1).
         let started = asked.map(|asked| {
-            let acquired = Instant::now();
-            (acquired, acquired - asked)
+            let acquired = self.now(false);
+            let waited = acquired.since(&asked);
+            (acquired, waited)
         });
         if started.is_some() {
             guard.holds.label("other", "");
@@ -1397,25 +1464,38 @@ mod tests {
     }
 
     /// Code review of items 2a, 2b and 8 (H1): an operation that waits for the mutex records
-    /// the wait apart, and its hold excludes it. A second thread holds the mutex for 200 ms
-    /// (an unmeasured hold, as `take_holds`' own) while an append waits for it: the window's
-    /// longest hold is the append's own, short; its wait is the 200 ms. Before the fix the
-    /// append's hold included the wait (must fail: checked by hand).
+    /// the wait apart, and its hold excludes it. A second thread holds the mutex for 200 ms of
+    /// simulated time (an unmeasured hold, as `take_holds`' own) while an append waits for it:
+    /// the window's longest hold is the append's own 1 ms tick; its wait is the 200 ms. Before
+    /// the fix the append's hold included the wait (must fail: checked by hand).
     #[test]
-    #[allow(clippy::disallowed_methods)] // real threads and sleeps (ADR-0011)
+    #[allow(clippy::disallowed_methods)] // real threads synchronized via simulated hold clock (ADR-0011)
     fn a_waiters_hold_excludes_its_wait() {
-        let vfs = SimVfs::new(1);
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let clock = Arc::new(AtomicU64::new(0));
+        let asked = Arc::new(AtomicBool::new(false));
+        let vfs = SimVfs::new(1).with_hold_clock(Arc::clone(&clock), Arc::clone(&asked));
         let mut f = vfs.create("wal-1.log").unwrap();
         vfs.measure_holds(true);
         vfs.take_holds();
+        clock.store(0, Ordering::Release);
+        asked.store(false, Ordering::Release);
+
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let holder = {
             let vfs = vfs.clone();
+            let clock = Arc::clone(&clock);
+            let asked = Arc::clone(&asked);
             std::thread::spawn(move || {
                 let mut held = vfs.state();
                 held.started = None; // not measured: only the waiter's figures are
+                asked.store(false, Ordering::Release);
                 locked_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                while !asked.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                clock.fetch_add(200_000_000, Ordering::AcqRel);
                 drop(held);
             })
         };
@@ -1424,18 +1504,13 @@ mod tests {
         holder.join().unwrap();
         let SimHolds { hold, wait } = vfs.take_holds();
         assert_eq!(
-            (wait.op, wait.file.as_str()),
-            ("append", "wal-1.log"),
+            (wait.op, wait.file.as_str(), wait.duration),
+            ("append", "wal-1.log", Duration::from_millis(200)),
             "{wait:?}"
         );
-        assert!(wait.duration >= Duration::from_millis(150), "{wait:?}");
         assert_eq!(
-            (hold.op, hold.file.as_str()),
-            ("append", "wal-1.log"),
-            "{hold:?}"
-        );
-        assert!(
-            hold.duration < Duration::from_millis(50),
+            (hold.op, hold.file.as_str(), hold.duration),
+            ("append", "wal-1.log", Duration::from_millis(1)),
             "the append's hold excludes its wait: {hold:?}"
         );
     }

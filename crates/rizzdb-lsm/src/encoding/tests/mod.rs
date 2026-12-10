@@ -764,7 +764,7 @@ proptest! {
     /// gives, with and without NULLs (whole blocks of codes and single slots), and its fused
     /// check equals the full one.
     #[test]
-    fn codes_decoded_by_blocks_equal_the_values(
+    fn slow_codes_decoded_by_blocks_equal_the_values(
         seeds in proptest::collection::vec(0u32..600, 1..3000),
         distinct in 1u32..600,
         nulls in any::<bool>(),

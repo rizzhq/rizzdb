@@ -302,7 +302,7 @@ fn key_ranges_equal_the_rows_kept_by_hand() {
 /// NULL in the list, on a row-primary and a column-primary table, over flushed runs and the
 /// memtable; the same list in `UPDATE` and `DELETE`.
 #[test]
-fn in_lists_equal_the_rows_kept_by_hand() {
+fn slow_in_lists_equal_the_rows_kept_by_hand() {
     let engine = Engine::create(Arc::new(SimVfs::new(9601)), EngineConfig::default()).unwrap();
     // id -> (a, s, f)
     type Kept = (i64, Option<i64>, String, Option<f64>);

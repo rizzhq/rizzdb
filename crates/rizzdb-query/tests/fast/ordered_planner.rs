@@ -239,7 +239,7 @@ fn a_dropped_index_is_not_chosen() {
 }
 
 #[test]
-fn leading_in_list_equals_the_row_store_on_every_storage() {
+fn slow_leading_in_list_equals_the_row_store_on_every_storage() {
     for storage in [RowStorage::Lsm, RowStorage::Column, RowStorage::Reference] {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(97);
         let rows: Vec<_> = (0..400)

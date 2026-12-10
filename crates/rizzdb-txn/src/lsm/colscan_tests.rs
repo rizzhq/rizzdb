@@ -518,7 +518,7 @@ proptest! {
     /// The scan equals the merge-all oracle and a row scan at every snapshot checked,
     /// with the amended chunk contract, over random histories.
     #[test]
-    fn scan_equals_merge_all(seed in any::<u64>()) {
+    fn slow_scan_equals_merge_all(seed in any::<u64>()) {
         run_history(seed, 40);
     }
 
@@ -527,7 +527,7 @@ proptest! {
     /// histories (memtables, level 0, tombstones, hot rows' versions and unclean groups,
     /// pruned snapshots), for id sets with present, deleted and never-allocated ids.
     #[test]
-    fn column_fetch_equals_the_per_key_path(seed in any::<u64>()) {
+    fn slow_column_fetch_equals_the_per_key_path(seed in any::<u64>()) {
         run_history_with(seed, 40, &mut assert_fetch_equal);
     }
 }
@@ -790,7 +790,7 @@ fn a_slice_after_a_tombstone_takes_the_select_path() {
 /// R2-M3: a continued sequence (a hot row's 40 versions at `max_group_entries` 8) is merged
 /// across its groups at every snapshot, while the rows around it are sliced.
 #[test]
-fn continued_sequence_is_merged_across_groups() {
+fn slow_continued_sequence_is_merged_across_groups() {
     let mut h = H::new(8, 8);
     let seqs = h.insert(0..10);
     let mut stamps = vec![ts(h.now)];
@@ -2227,7 +2227,7 @@ fn assert_text_scans(h: &H) -> Vec<rizzdb_core::Batch> {
 /// batch size; rows of the memtable are added by value to the same column, and a group under
 /// newer versions is read by value.
 #[test]
-fn dict_chunks_scan_as_dictionary_columns() {
+fn slow_dict_chunks_scan_as_dictionary_columns() {
     let mut h = checked_table();
     let all = assert_text_scans(&h);
     assert_eq!(all.len(), 1);
@@ -2388,7 +2388,7 @@ fn a_second_filter_tests_the_rows_the_first_kept() {
 /// next group's dictionary is another, and its rows start the next chunk as codes. A scan
 /// without a dictionary column fills its chunk across groups.
 #[test]
-fn a_chunk_of_codes_ends_at_its_group() {
+fn slow_a_chunk_of_codes_ends_at_its_group() {
     let mut h = H::new(2_048, 2_048);
     h.insert(0..6_144);
     h.compact();

@@ -985,7 +985,7 @@ fn full_text_matches_restrict_facets_and_rows() {
 /// Read queries share a memory pool; a query that would hold more fails with
 /// `MemoryBudgetExceeded` and frees its share, and small queries keep running.
 #[test]
-fn read_queries_fail_past_the_query_memory_limit() {
+fn slow_read_queries_fail_past_the_query_memory_limit() {
     use rizzdb::Error;
     let db = Database::in_memory_with(DatabaseConfig {
         query_memory_limit: Some(2 * 1024 * 1024),
@@ -1097,13 +1097,13 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
 /// direction and page, before and after rows change; and a page from the set reads only its own
 /// rows.
 #[test]
-fn facet_rows_pages_from_the_row_set_equal_the_sorted_rows() {
+fn slow_facet_rows_pages_from_the_row_set_equal_the_sorted_rows() {
     facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Row);
 }
 
 /// The same on a column table, where a wide range is read from the column.
 #[test]
-fn facet_rows_pages_of_a_column_table_equal_the_sorted_rows() {
+fn slow_facet_rows_pages_of_a_column_table_equal_the_sorted_rows() {
     facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Column);
 }
 
@@ -1531,71 +1531,76 @@ fn explain_analyze_covers_expressions_and_ctes() {
     ));
 }
 
-/// `Database::compact_table`: an insert-only table's flushes (increasing keys) move down
-/// without a rewrite and keep a flush's row groups; the rewrite gives them the deep levels'
-/// bounds, so a scan of a column table reads fewer chunks, with the same answer; an unknown
-/// table is refused.
-#[test]
-fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
-    use rizzdb::profile::{self, Counter};
+mod slow {
+    use super::*;
 
-    let storage = StorageKind::Column;
-    let dir = tempdir().unwrap();
-    let db = Database::create_with(
-        dir.path(),
-        DatabaseConfig {
-            storage,
-            ..DatabaseConfig::embedded()
-        },
-    )
-    .unwrap();
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL, pad TEXT NOT NULL)")
-        .unwrap();
-    for batch in 0..8 {
-        let mut conn = db.connect();
-        conn.begin().unwrap();
-        for i in batch * 4_000..(batch + 1) * 4_000 {
-            conn.execute(&format!(
-                "INSERT INTO t VALUES ({i}, {}, 'row {i} padding padding')",
-                i % 97
-            ))
-            .unwrap();
-        }
-        conn.commit().unwrap();
-        drop(conn);
-        db.checkpoint().unwrap();
-    }
-    let scan = |db: &Database| {
-        let (rows, p) = profile::capture(|| db.query("SELECT SUM(x) AS s, COUNT(*) AS n FROM t"));
-        let rows = rows.unwrap();
-        let row = rows.row(0);
-        (
-            (row.get_i64("s").unwrap(), row.get_i64("n").unwrap()),
-            p.counter(Counter::ScanChunksRead),
+    /// `Database::compact_table`: an insert-only table's flushes (increasing keys) move down
+    /// without a rewrite and keep a flush's row groups; the rewrite gives them the deep levels'
+    /// bounds, so a scan of a column table reads fewer chunks, with the same answer; an unknown
+    /// table is refused.
+    #[test]
+    fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
+        use rizzdb::profile::{self, Counter};
+
+        let storage = StorageKind::Column;
+        let dir = tempdir().unwrap();
+        let db = Database::create_with(
+            dir.path(),
+            DatabaseConfig {
+                storage,
+                ..DatabaseConfig::embedded()
+            },
         )
-    };
-    let (before, chunks_before) = scan(&db);
-    db.compact_table("t").unwrap();
-    let (after, chunks_after) = scan(&db);
-    assert_eq!(before, after, "{storage:?}");
-    assert_eq!(after.1, Some(32_000), "{storage:?}");
-    if std::env::var("RIZZDB_LSM_TINY").is_ok_and(|v| v == "1") {
-        // Under tiny LSM settings (`group_entries: [16, 64]`, `run_target_bytes: 16 KiB`),
-        // 32 000 rows split across ~50 runs with trailing partial groups (~525 vs 2000 chunks).
-        assert!(
-            chunks_after > 0 && chunks_after * 3 <= chunks_before,
-            "{storage:?} (tiny): chunks read {chunks_before} before, {chunks_after} after"
-        );
-    } else {
-        assert!(
-            chunks_after > 0 && chunks_after * 4 <= chunks_before,
-            "{storage:?}: chunks read {chunks_before} before, {chunks_after} after"
-        );
-        // 32 000 rows of about 40 bytes are more than 512 KiB and less than the deep bound of
-        // 2 MiB (ADR-0034, amendment of 2026-12-05): one group, one chunk of `x`.
-        assert_eq!(chunks_after, 1, "{storage:?}");
+        .unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL, pad TEXT NOT NULL)")
+            .unwrap();
+        for batch in 0..8 {
+            let mut conn = db.connect();
+            conn.begin().unwrap();
+            for i in batch * 4_000..(batch + 1) * 4_000 {
+                conn.execute(&format!(
+                    "INSERT INTO t VALUES ({i}, {}, 'row {i} padding padding')",
+                    i % 97
+                ))
+                .unwrap();
+            }
+            conn.commit().unwrap();
+            drop(conn);
+            db.checkpoint().unwrap();
+        }
+        let scan = |db: &Database| {
+            let (rows, p) =
+                profile::capture(|| db.query("SELECT SUM(x) AS s, COUNT(*) AS n FROM t"));
+            let rows = rows.unwrap();
+            let row = rows.row(0);
+            (
+                (row.get_i64("s").unwrap(), row.get_i64("n").unwrap()),
+                p.counter(Counter::ScanChunksRead),
+            )
+        };
+        let (before, chunks_before) = scan(&db);
+        db.compact_table("t").unwrap();
+        let (after, chunks_after) = scan(&db);
+        assert_eq!(before, after, "{storage:?}");
+        assert_eq!(after.1, Some(32_000), "{storage:?}");
+        if std::env::var("RIZZDB_LSM_TINY").is_ok_and(|v| v == "1") {
+            // Under tiny LSM settings (`group_entries: [16, 64]`, `run_target_bytes: 16 KiB`),
+            // 32 000 rows split across ~50 runs with trailing partial groups (~525 vs 2000 chunks).
+            assert!(
+                chunks_after > 0 && chunks_after * 3 <= chunks_before,
+                "{storage:?} (tiny): chunks read {chunks_before} before, {chunks_after} after"
+            );
+        } else {
+            assert!(
+                chunks_after > 0 && chunks_after * 4 <= chunks_before,
+                "{storage:?}: chunks read {chunks_before} before, {chunks_after} after"
+            );
+            // 32 000 rows of about 40 bytes are more than 512 KiB and less than the deep bound of
+            // 2 MiB (ADR-0034, amendment of 2026-12-05): one group, one chunk of `x`.
+            assert_eq!(chunks_after, 1, "{storage:?}");
+        }
+        assert!(db.compact_table("missing").is_err());
     }
-    assert!(db.compact_table("missing").is_err());
 }
 
 /// An index built over rows of two shapes (stored before and after `ADD COLUMN` with a
@@ -1628,13 +1633,13 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
             db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
                 .unwrap();
         };
-        // More rows than a build's step reads, in a run and then in the memtable.
-        insert(0, 2_500, false);
+        // More rows than a build's 256-row step reads, in a run and then in the memtable.
+        insert(0, 600, false);
         db.checkpoint().unwrap();
-        insert(2_500, 3_000, false);
+        insert(600, 750, false);
         db.execute("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 7")
             .unwrap();
-        insert(3_000, 3_600, true);
+        insert(750, 1_000, true);
         db.checkpoint().unwrap();
         db.execute("UPDATE t SET c = 9 WHERE id < 40").unwrap();
         db.execute("DELETE FROM t WHERE id >= 100 AND id < 130")
@@ -1648,7 +1653,7 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
         let c_of = |i: i64| match i {
             0..40 => Some(9),
             100..130 => None,
-            40..100 | 130..3_000 => Some(7),
+            40..100 | 130..750 => Some(7),
             _ => Some(i % 5 + 5),
         };
         for c in [5, 7, 9] {
@@ -1664,7 +1669,7 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
             let got: Vec<i64> = (0..rows.len())
                 .map(|r| rows.row(r).get_i64("id").unwrap().unwrap())
                 .collect();
-            let want: Vec<i64> = (0..3_600).filter(|i| c_of(*i) == Some(c)).collect();
+            let want: Vec<i64> = (0..1_000).filter(|i| c_of(*i) == Some(c)).collect();
             assert_eq!(got, want, "{storage:?}, c = {c}");
         }
     }

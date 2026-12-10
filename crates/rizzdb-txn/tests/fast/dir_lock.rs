@@ -285,7 +285,7 @@ fn lock_file_survives_bootstrap_and_cleanup() {
 /// 200 iterations of 4 threads racing `Engine::open` on one `StdVfs` directory (each through
 /// its own `StdVfs`): exactly one wins each time, the others get `DatabaseLocked`.
 #[test]
-fn open_race_has_one_winner() {
+fn slow_open_race_has_one_winner() {
     const ITERATIONS: usize = 200;
     const THREADS: usize = 4;
     let dir = TempDir::new("race");

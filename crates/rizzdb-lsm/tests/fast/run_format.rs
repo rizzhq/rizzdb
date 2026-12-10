@@ -205,7 +205,7 @@ proptest! {
 
     /// Key-tree runs round-trip: properties, point reads, cursors.
     #[test]
-    fn key_runs_round_trip(entries in key_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..200, Just(4096usize)]) {
+    fn slow_key_runs_round_trip(entries in key_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..200, Just(4096usize)]) {
         check_round_trip(Tree::Keys, &entries, block_bytes)?;
     }
 
@@ -216,7 +216,7 @@ proptest! {
 
     /// Row-tree runs round-trip, rows decoded once per block.
     #[test]
-    fn row_runs_round_trip(entries in row_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..400, Just(4096usize)]) {
+    fn slow_row_runs_round_trip(entries in row_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..400, Just(4096usize)]) {
         check_round_trip(Tree::Rows, &entries, block_bytes)?;
     }
 }
@@ -381,7 +381,7 @@ fn every_truncation_is_rejected() {
 /// region) or by reading the flipped block (its CRC), always as `StorageCorrupted` naming the
 /// check; the flipped block's offset is the error's.
 #[test]
-fn every_bit_flip_is_rejected() {
+fn slow_every_bit_flip_is_rejected() {
     let (entries, data, run) = fixture();
     let h = RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE).unwrap();
     assert!(h.block_count() >= 4, "{} blocks", h.block_count());

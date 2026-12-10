@@ -742,7 +742,7 @@ mod tests {
         /// `PMap` equals `BTreeMap` on random operation sequences, with the structural
         /// invariants checked after every operation.
         #[test]
-        fn matches_btreemap(ops in ops()) {
+        fn slow_matches_btreemap(ops in ops()) {
             let mut m = PMap::new();
             let mut model = BTreeMap::new();
             for op in &ops {
@@ -755,7 +755,7 @@ mod tests {
         /// Grows to a random size up to 5 000 and shrinks to empty in random orders, checking
         /// the invariants after every operation (splits and merges at every level).
         #[test]
-        fn grows_and_drains(n in 0usize..5_000, seed in any::<u64>()) {
+        fn slow_grows_and_drains(n in 0usize..5_000, seed in any::<u64>()) {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             let mut keys: Vec<u32> = (0..u32::try_from(n).expect("small")).collect();
             keys.shuffle(&mut rng);
@@ -814,7 +814,7 @@ mod tests {
     /// Sizes at the fanout boundaries, filled ascending and descending and drained from both
     /// ends.
     #[test]
-    fn fanout_edge_sizes() {
+    fn slow_fanout_edge_sizes() {
         for n in [
             0u32, 1, 2, 15, 16, 17, 24, 25, 136, 255, 256, 257, 272, 273, 4_096, 4_097,
         ] {

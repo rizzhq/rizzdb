@@ -486,7 +486,7 @@ fn incremental_updates_deletes_and_reinserts_match_fresh_rebuild() {
 }
 
 #[test]
-fn block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
+fn slow_block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
     // Seed 50,000 docs (crossing the old 40k cap) with varied lengths and place the highest-BM25
     // shortest title matches near doc_id = 49_990..49_999 so any 40k truncation would miss them.
     let mut bulk = FtsBulkBuilder::new();

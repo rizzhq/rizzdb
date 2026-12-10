@@ -486,6 +486,24 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         assert_eq!(back_ids, page_before_boundary_ids);
     }
 
+    drop(reader);
+    drop(writer);
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
+}
+
+#[test]
+fn demo_shop_keyset_sorts_reviews_checkout_analytics_and_sql() {
+    let (db, events) = crate::open_in_memory();
+    seed_database(&db, &events, Scale::Tiny).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+
+    let stream = TcpStream::connect(srv.local_addr()).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
     // Forward + backward keyset round-trip across SQL sorts, JSON spec filters, FTS BM25, and
     // FTS explicit sort.
     for query in [

@@ -246,7 +246,7 @@ fn equals_snapshot(executor: &Arc<WorkerPool>, seed: u64) {
 
 /// Exit 8's equivalence: 50 seeds (`RIZZDB_SEED` reruns one).
 #[test]
-fn backup_equals_snapshot() {
+fn slow_backup_equals_snapshot() {
     let executor = WorkerPool::new(2);
     seed::for_each_seed(50, |s| equals_snapshot(&executor, s));
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());

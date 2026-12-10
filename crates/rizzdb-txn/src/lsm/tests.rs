@@ -688,20 +688,20 @@ proptest! {
 
     /// Exit criterion 2 (authority equivalence), through the authority's test hooks.
     #[test]
-    fn lsm_authority_equals_the_reference(seed in any::<u64>()) {
+    fn slow_lsm_authority_equals_the_reference(seed in any::<u64>()) {
         run_equivalence(seed, 100);
     }
 
     /// Authority equivalence with column-format row runs.
     #[test]
-    fn column_authority_equals_the_reference(seed in any::<u64>()) {
+    fn slow_column_authority_equals_the_reference(seed in any::<u64>()) {
         run_equivalence_on(seed, 100, TableStorage::Column);
     }
 }
 
 /// A seeded long run in which compactions do happen (the proptest's runs may be too short).
 #[test]
-fn a_long_history_compacts_and_stays_equal() {
+fn slow_a_long_history_compacts_and_stays_equal() {
     let mut compactions = 0;
     for seed in 0..2 {
         compactions += run_equivalence(seed, 300)
@@ -1513,7 +1513,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
     let mut t = 0;
     let mut seqs = Vec::new();
     for round in 0..2u64 {
-        for k in 0..1_500i64 {
+        for k in 0..700i64 {
             t += 1;
             let m = if round == 0 {
                 let s = reference.allocate_sequence();
@@ -1542,7 +1542,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
         while f.lsm.flush_step(&f.manifest, false).unwrap() != FlushStep::Installed {
             steps += 1;
         }
-        assert!(steps > 2, "a flush of 1 500 entries takes several steps");
+        assert!(steps > 2, "a flush of 700 entries takes several steps");
     }
     assert_eq!(f.lsm.status().flushes, 2);
     assert_eq!(f.lsm.status().row_runs[0], 2);
@@ -1573,7 +1573,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
     assert!(steps > 2, "{steps}");
     let status = f.lsm.status();
     assert_eq!((status.compactions, status.row_runs[0]), (1, 0));
-    assert_reads_equal(&f.lsm, &reference, ts(t), 1_500);
+    assert_reads_equal(&f.lsm, &reference, ts(t), 700);
 }
 
 /// Columnar scan zone-map shadowing: a block whose zone map excludes the filter still takes

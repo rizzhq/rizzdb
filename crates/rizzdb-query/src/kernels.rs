@@ -1932,7 +1932,7 @@ mod tests {
     /// Typed grouping equals generic grouping on random columns and row subsets of every
     /// size, so both the dense and the hashed dictionary paths run (the boundary included).
     #[test]
-    fn typed_grouping_equals_generic_grouping() {
+    fn slow_typed_grouping_equals_generic_grouping() {
         use rand::{RngExt, SeedableRng};
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(7));
         let dict: Arc<[Arc<str>]> = (0..40).map(|i| Arc::from(format!("s{i:02}"))).collect();
