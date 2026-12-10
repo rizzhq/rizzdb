@@ -115,11 +115,17 @@ impl GroupMeta {
         self.chunk_lens.iter().map(|l| *l as usize).sum()
     }
 
-    /// Chunk `c`'s byte range within the group.
+    /// Chunk `c`'s byte range within the group (an empty range at `encoded_len()` when `c` names
+    /// a slot added after this group was written, matching absent `Kinds` chunks so cluster reads
+    /// and `will_need` skip narrow groups cleanly; ADR-0020, ADR-0034).
     pub fn chunk_range(&self, c: ChunkId) -> Range<usize> {
         let i = c.index();
+        let Some(&len) = self.chunk_lens.get(i) else {
+            let end = self.encoded_len();
+            return end..end;
+        };
         let start: usize = self.chunk_lens[..i].iter().map(|l| *l as usize).sum();
-        start..start + self.chunk_lens[i] as usize
+        start..start + len as usize
     }
 
     /// The zone of slot `c` (`None` for an unzoned type or a slot beyond the group's).

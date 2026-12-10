@@ -668,6 +668,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::WriteConflict { .. } => "40001",
         Error::MemoryBudgetExceeded { .. } => "53200",
         Error::QueryCancelled { .. } => "57014",
+        Error::PermissionDenied { .. } => "42501",
         Error::Unsupported { .. } => "0A000",
         _ => "XX000",
     }

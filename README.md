@@ -102,7 +102,7 @@ LIMIT 20;
 | Crate | Role |
 | --- | --- |
 | `rizzdb` | Public embedded facade (`Database`, `Connection`, `PreparedStatement`, `DatabaseMetrics`, `QueryMemoryPool`, `profile`, `bulk_load`; optional default-on `events` feature, zero TLS/server deps, [ADR-0050](docs/adr/0050-minimal-runtime-dependency-surface-and-optional.md)) |
-| `rizzdb-server` | Standalone PostgreSQL v3.0 wire protocol server library & `rizzdb-server` binary (Extended Query, optional `tls` via `rustls`, auth, gated `BACKUP TO`, HTTP `/metrics` endpoint) layered above `rizzdb` ([ADR-0041](docs/adr/0041-foundation-crate-and-index-crate.md)) |
+| `rizzdb-server` | Standalone PostgreSQL v3.0 wire protocol server library & `rizzdb-server` binary (Extended Query, optional `tls` via `rustls`, auth, gated `BACKUP TO` and `CHECKPOINT`/`COMPACT`, HTTP `/metrics` endpoint) layered above `rizzdb` ([ADR-0041](docs/adr/0041-foundation-crate-and-index-crate.md), [ADR-0054](docs/adr/0054-sql-checkpoint-and-compact-maintenance.md)) |
 | `rizzdb-core` | Core identifiers, schemas, types, values, canonical JSON, encoded keys, columnar batches, query AST, errors, and per-query profiling (`profile` behind `EXPLAIN ANALYZE`) |
 | `rizzdb-log` | Durability: `Vfs` / `SimVfs`, logical WAL, manifests, checkpointer, and crash recovery |
 | `rizzdb-lsm` | Row-primary and column-primary LSM trees, row groups, typed chunk compression (`FOR`/`RLE`/`Delta2`/`FloatXor`/`DICT`/`FSST`/`DICT_FSST`/`JsonShredded`), LZ4/delta entries, Bloom filters, sharded block cache, flushes, compaction, and columnar scans |

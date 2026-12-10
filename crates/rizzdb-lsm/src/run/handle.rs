@@ -480,11 +480,14 @@ impl RunHandle {
         match self.clusters.as_ref().and_then(|cl| cl.of_group(g)) {
             None => self.index.entry(g).offset + self.groups[g].chunk_range(c).start as u64,
             Some((first, columns)) => {
+                let Some(&col_start) = columns.get(i) else {
+                    return self.index.entry(g).offset + self.groups[g].encoded_len() as u64;
+                };
                 let before: u64 = self.groups[first..g]
                     .iter()
                     .map(|m| m.chunk_lens.get(i).map_or(0, |l| u64::from(*l)))
                     .sum();
-                columns[i] + before
+                col_start + before
             }
         }
     }

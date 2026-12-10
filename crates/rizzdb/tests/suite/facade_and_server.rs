@@ -2158,3 +2158,57 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
     let after = db.query("SELECT COUNT(*) AS c FROM big").unwrap();
     assert_eq!(after.row(0).get_i64("c").unwrap(), Some(0));
 }
+
+#[test]
+fn sql_checkpoint_and_compact_table_flush_and_reject_active_transactions() {
+    for storage in [StorageKind::Row, StorageKind::Column] {
+        let db = Database::in_memory_with(DatabaseConfig {
+            storage,
+            workers: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+
+        let flushes_before = db.metrics().engine.lsm.flushes;
+        assert_eq!(db.execute("CHECKPOINT").unwrap(), SqlResult::Ddl);
+        assert!(
+            db.metrics().engine.lsm.flushes > flushes_before,
+            "{storage:?}: expected SQL CHECKPOINT to flush memtable"
+        );
+
+        db.execute("ALTER TABLE items ADD COLUMN tag TEXT NOT NULL DEFAULT 'd'")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (3, 'c', 'x')")
+            .unwrap();
+        assert_eq!(db.execute("CHECKPOINT").unwrap(), SqlResult::Ddl);
+
+        let compactions_before = db.metrics().engine.lsm.compactions;
+        assert_eq!(db.execute("COMPACT TABLE items").unwrap(), SqlResult::Ddl);
+        assert!(
+            db.metrics().engine.lsm.compactions > compactions_before,
+            "{storage:?}: expected SQL COMPACT TABLE to rewrite runs"
+        );
+        assert_eq!(db.execute("COMPACT items").unwrap(), SqlResult::Ddl);
+
+        let rows = db
+            .query("SELECT id, v, tag FROM items ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.row(0).get_str("tag").unwrap(), Some("d"));
+        assert_eq!(rows.row(2).get_str("tag").unwrap(), Some("x"));
+
+        let missing = db.execute("COMPACT TABLE no_such_table").unwrap_err();
+        assert!(matches!(missing, rizzdb::Error::UnknownTableName { .. }));
+
+        let mut conn = db.connect();
+        conn.begin().unwrap();
+        assert!(conn.execute("CHECKPOINT").is_err());
+        assert!(conn.execute("COMPACT TABLE items").is_err());
+        conn.rollback().unwrap();
+        assert_eq!(conn.execute("CHECKPOINT").unwrap(), SqlResult::Ddl);
+    }
+}

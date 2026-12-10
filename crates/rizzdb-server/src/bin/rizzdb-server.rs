@@ -2,7 +2,7 @@
 //!
 //! Usage: `rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] [--storage row|column]
 //! [--user <name>] [--password-file <path> | --password <pw>] [--tls-cert <pem> --tls-key <pem>]
-//! [--require-tls] [--backup-root <dir>] [--metrics-listen <addr>]
+//! [--require-tls] [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>]
 //! [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>]
 //! [--statement-timeout-secs <n>] [--max-connections <n>]`
 //!
@@ -54,6 +54,7 @@ fn main() {
     let mut tls_key: Option<String> = None;
     let mut require_tls = false;
     let mut backup_root: Option<PathBuf> = None;
+    let mut allow_maintenance = false;
     let mut metrics_addr: Option<String> = None;
     let mut connection_timeout: Option<Duration> = None;
     let mut idle_in_transaction_timeout: Option<Duration> = None;
@@ -89,6 +90,7 @@ fn main() {
             "--tls-key" => tls_key = args.next(),
             "--require-tls" => require_tls = true,
             "--backup-root" => backup_root = args.next().map(PathBuf::from),
+            "--allow-maintenance" => allow_maintenance = true,
             "--metrics-listen" => metrics_addr = args.next(),
             "--connection-timeout-secs" => {
                 let n = parse_u64_flag("--connection-timeout-secs", args.next());
@@ -111,7 +113,7 @@ fn main() {
                     "Usage: rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] \
                      [--storage row|column] [--user <name>] [--password-file <path> | --password <pw>] \
                      [--tls-cert <pem> --tls-key <pem>] [--require-tls] [--backup-root <dir>] \
-                     [--metrics-listen <addr>] [--connection-timeout-secs <n>] \
+                     [--allow-maintenance] [--metrics-listen <addr>] [--connection-timeout-secs <n>] \
                      [--idle-in-txn-timeout-secs <n>] [--statement-timeout-secs <n>] \
                      [--max-connections <n>]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
@@ -179,6 +181,7 @@ fn main() {
         idle_in_transaction_timeout,
         statement_timeout,
         backup_root,
+        allow_maintenance,
         metrics_addr,
         max_connections,
     };

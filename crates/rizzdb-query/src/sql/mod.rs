@@ -164,6 +164,15 @@ impl PreparedSql {
         describe::describe_stmt(&ReaderCatalog(reader), &self.stmt, self.param_count)
     }
 
+    /// Whether this statement is an engine maintenance command (`CHECKPOINT` or `COMPACT`,
+    /// ADR-0054).
+    pub fn is_maintenance(&self) -> bool {
+        matches!(
+            self.stmt,
+            Statement::Checkpoint | Statement::CompactTable { .. }
+        )
+    }
+
     /// Formats the PostgreSQL `CommandComplete` tag for this statement and its execution result.
     pub fn command_tag(&self, affected: Option<usize>) -> String {
         match &self.stmt {
@@ -178,6 +187,8 @@ impl PreparedSql {
             Statement::DropIndex { .. } => "DROP INDEX".to_owned(),
             Statement::AlterTable { .. } => "ALTER TABLE".to_owned(),
             Statement::Truncate { .. } => "TRUNCATE TABLE".to_owned(),
+            Statement::Checkpoint => "CHECKPOINT".to_owned(),
+            Statement::CompactTable { .. } => "COMPACT TABLE".to_owned(),
         }
     }
 
@@ -328,6 +339,9 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
         | Statement::DropTable { .. }
         | Statement::AlterTable { .. } => Err(Error::InvalidQuery {
             message: "DDL statements must be executed via execute_sql(&engine, sql)".to_owned(),
+        }),
+        Statement::Checkpoint | Statement::CompactTable { .. } => Err(Error::InvalidQuery {
+            message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
         }),
     }
 }
@@ -530,6 +544,24 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             Ok(SqlResult::Affected(
                 usize::try_from(removed).unwrap_or(usize::MAX),
             ))
+        }
+        Statement::Checkpoint => {
+            engine.checkpoint_flushing()?;
+            Ok(SqlResult::Ddl)
+        }
+        Statement::CompactTable { table } => {
+            let table_id = engine.begin_read_only().table(table)?;
+            engine.checkpoint_flushing()?;
+            match engine.lsm_compact_all(table_id) {
+                Ok(()) => Ok(SqlResult::Ddl),
+                // The internal Reference test authority has no LSM runs; treating COMPACT as a
+                // post-checkpoint no-op lets sqllogictest suites run unchanged across Reference,
+                // Lsm, and Column (ADR-0054).
+                Err(Error::Unsupported { message }) if message.ends_with("is not an LSM table") => {
+                    Ok(SqlResult::Ddl)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 }
@@ -1916,7 +1948,9 @@ fn max_param_in_stmt(stmt: &Statement) -> usize {
         | Statement::DropIndex { .. }
         | Statement::DropTable { .. }
         | Statement::AlterTable { .. }
-        | Statement::Truncate { .. } => 0,
+        | Statement::Truncate { .. }
+        | Statement::Checkpoint
+        | Statement::CompactTable { .. } => 0,
     }
 }
 

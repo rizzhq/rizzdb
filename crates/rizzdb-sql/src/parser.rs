@@ -123,6 +123,13 @@ pub enum Statement {
         /// Table name.
         table: String,
     },
+    /// `CHECKPOINT` (ADR-0054).
+    Checkpoint,
+    /// `COMPACT [TABLE] name` (ADR-0054).
+    CompactTable {
+        /// Table name.
+        table: String,
+    },
 }
 
 /// One `ALTER TABLE` operation.
@@ -688,6 +695,10 @@ impl Parser {
             self.parse_alter()
         } else if self.eat_kw("TRUNCATE") {
             self.parse_truncate()
+        } else if self.eat_kw("CHECKPOINT") {
+            Ok(Statement::Checkpoint)
+        } else if self.eat_kw("COMPACT") {
+            self.parse_compact()
         } else {
             Err(self.err(format!("unexpected start of statement: {:?}", self.peek())))
         }
@@ -1381,6 +1392,12 @@ impl Parser {
         Ok(Statement::Truncate { table })
     }
 
+    fn parse_compact(&mut self) -> Result<Statement> {
+        let _ = self.eat_kw("TABLE");
+        let table = self.parse_ident()?;
+        Ok(Statement::CompactTable { table })
+    }
+
     fn parse_data_type(&mut self) -> Result<DataType> {
         let name = self.parse_ident()?;
         if let Some(dt) = DataType::from_sql_name(&name) {
@@ -1960,4 +1977,50 @@ fn is_clause_keyword(s: &str) -> bool {
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Statement, parse_sql};
+
+    #[test]
+    fn parses_checkpoint_and_compact_statements() {
+        assert_eq!(parse_sql("CHECKPOINT").unwrap(), Statement::Checkpoint);
+        assert_eq!(parse_sql("checkpoint;").unwrap(), Statement::Checkpoint);
+        assert_eq!(
+            parse_sql("COMPACT TABLE items").unwrap(),
+            Statement::CompactTable {
+                table: "items".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_sql("compact items;").unwrap(),
+            Statement::CompactTable {
+                table: "items".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_sql(r#"COMPACT TABLE "my items""#).unwrap(),
+            Statement::CompactTable {
+                table: "my items".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_sql(r#"COMPACT "table""#).unwrap(),
+            Statement::CompactTable {
+                table: "table".to_owned(),
+            }
+        );
+
+        assert!(parse_sql("CHECKPOINT now").is_err());
+        assert!(parse_sql("COMPACT").is_err());
+        assert!(parse_sql("COMPACT TABLE").is_err());
+        assert!(parse_sql("COMPACT TABLE a b").is_err());
+
+        // `checkpoint` and `compact` remain unreserved as column/table/alias identifiers (ADR-0054).
+        assert!(matches!(
+            parse_sql("SELECT checkpoint, compact FROM checkpoint AS compact").unwrap(),
+            Statement::Select(_)
+        ));
+    }
 }
