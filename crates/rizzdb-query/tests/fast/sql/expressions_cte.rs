@@ -1893,3 +1893,231 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
         "expected QueryCancelled, got {err:?}"
     );
 }
+
+#[test]
+fn sql_semantics_unification_and_edge_cases() {
+    let engine = Engine::create(Arc::new(SimVfs::new(6603)), EngineConfig::default()).unwrap();
+
+    // 1. i64::MIN, nested block comments, CHAR_LENGTH, and SUBSTR(s, 0, n) PostgreSQL/SQLite parity.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT -9223372036854775808 /* outer /* nested */ comment */, CHAR_LENGTH('český'), SUBSTR('hello', 0, 2), SUBSTR('hello', 0, 1), SUBSTR('hello', -1, 4), SUBSTR('hello', 0)"
+        ),
+        vec![vec![
+            Value::Int64(i64::MIN),
+            Value::Int64(5),
+            Value::text("h"),
+            Value::text(""),
+            Value::text("he"),
+            Value::text("hello"),
+        ]]
+    );
+    assert!(execute_sql(&engine, "SELECT 1 /* unterminated").is_err());
+    assert!(execute_sql(&engine, "SELECT -9223372036854775809").is_err());
+
+    // 2. Case-insensitive identifiers across DDL, INSERT, UPDATE, SELECT, ORDER BY, and Decimal
+    //    numeric literal coercion + column defaults on omitted INSERT columns.
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, price DECIMAL(10, 2) NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "ALTER TABLE items ADD COLUMN bonus DECIMAL(10, 2) NOT NULL DEFAULT 5.25",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items (ID, Name, PRICE) VALUES (1, 'Alpha', 10.50), (2, 'Beta', 20)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items (id, name, price, bonus) VALUES (3, 'Gamma', 9.50, 1.75)",
+    )
+    .unwrap();
+    execute_sql(&engine, "UPDATE items SET PRICE = 12.25 WHERE ID = 1").unwrap();
+
+    // Omitted `bonus` gets its TableDef default (5.25), and integer/float literals coerce to Decimal.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT ID, NAME, price, bonus FROM items ORDER BY ID ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::text("Alpha"),
+                Value::decimal(1225, 2).unwrap(),
+                Value::decimal(525, 2).unwrap(),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::text("Beta"),
+                Value::decimal(2000, 2).unwrap(),
+                Value::decimal(525, 2).unwrap(),
+            ],
+            vec![
+                Value::Int64(3),
+                Value::text("Gamma"),
+                Value::decimal(950, 2).unwrap(),
+                Value::decimal(175, 2).unwrap(),
+            ],
+        ]
+    );
+
+    // 3. SUM(Decimal) and AVG(Decimal) parity across plain planner and scalar WHERE expression path,
+    //    plus unary negation and ABS on Decimal.
+    let plain_sum = query_rows(&engine, "SELECT SUM(price), AVG(price) FROM items");
+    let expr_sum = query_rows(
+        &engine,
+        "SELECT SUM(price), AVG(price) FROM items WHERE CHAR_LENGTH(name) > 0",
+    );
+    assert_eq!(plain_sum, expr_sum);
+    assert_eq!(plain_sum[0][0], Value::decimal(4175, 2).unwrap());
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT -price, ABS(-price) FROM items WHERE ID = 1"
+        ),
+        vec![vec![
+            Value::decimal(-1225, 2).unwrap(),
+            Value::decimal(1225, 2).unwrap(),
+        ]]
+    );
+
+    // 4. ORDER BY non-projected columns (plain planner + LIMIT + aliased columns).
+    assert_eq!(
+        query_rows(&engine, "SELECT name FROM items ORDER BY id DESC LIMIT 2"),
+        vec![vec![Value::text("Gamma")], vec![Value::text("Beta")]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name AS label FROM items ORDER BY price ASC"
+        ),
+        vec![
+            vec![Value::text("Gamma")],
+            vec![Value::text("Alpha")],
+            vec![Value::text("Beta")],
+        ]
+    );
+
+    // 5. Ungrouped column validation even when HAVING yields 0 groups or table is empty.
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT name, COUNT(*) FROM items GROUP BY id HAVING COUNT(*) > 9999"
+        ),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+    execute_sql(
+        &engine,
+        "CREATE TABLE empty_t (id INT PRIMARY KEY, v TEXT NOT NULL)",
+    )
+    .unwrap();
+    assert!(matches!(
+        execute_sql(&engine, "SELECT v, COUNT(*) FROM empty_t GROUP BY id"),
+        Err(rizzdb_core::Error::InvalidQuery { .. })
+    ));
+
+    // 6. NATURAL JOIN (INNER & LEFT) matches on common column names and deduplicates SELECT *.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ja (id INT PRIMARY KEY, aval TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE jb (id INT PRIMARY KEY, bval TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO ja VALUES (1, 'a1'), (2, 'a2')").unwrap();
+    execute_sql(&engine, "INSERT INTO jb VALUES (1, 'b1'), (2, 'b2')").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT * FROM ja NATURAL JOIN jb ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::text("a1"), Value::text("b1")],
+            vec![Value::Int64(2), Value::text("a2"), Value::text("b2")],
+        ]
+    );
+    execute_sql(&engine, "INSERT INTO ja VALUES (3, 'a3')").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, aval, bval FROM ja NATURAL LEFT JOIN jb ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::text("a1"), Value::text("b1")],
+            vec![Value::Int64(2), Value::text("a2"), Value::text("b2")],
+            vec![Value::Int64(3), Value::text("a3"), Value::Null],
+        ]
+    );
+    assert!(execute_sql(&engine, "SELECT * FROM ja NATURAL CROSS JOIN jb").is_err());
+    assert!(execute_sql(&engine, "SELECT * FROM ja NATURAL JOIN jb ON ja.id = jb.id").is_err());
+
+    // 7. Short-circuit AND/OR prevents spurious division by zero in CTE flattening, vec_expr, and
+    //    row expr_eval.
+    execute_sql(
+        &engine,
+        "CREATE TABLE div_t (id INT PRIMARY KEY, d INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO div_t VALUES (1, 0), (2, 5), (3, 20)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH nz AS (SELECT id, d FROM div_t WHERE ABS(d) > 0) SELECT id FROM nz WHERE 100 / d > 10 ORDER BY id"
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH nz AS (SELECT id, d FROM div_t WHERE d <> 0) SELECT id FROM nz WHERE d > 0 AND 100 / d > 10 ORDER BY id"
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM div_t WHERE (d <> 0) AND (100 / d > 10) ORDER BY id"
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM div_t WHERE (d = 0) OR (100 / d > 10) ORDER BY id"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+
+    // 8. Single-ref and multi-ref FTS CTEs produce identical results.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fdocs (id INT PRIMARY KEY, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO fdocs VALUES (1, 'rust storage engine'), (2, 'python script'), (3, 'rust sql parser')",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE FULLTEXT INDEX idx_fdocs ON fdocs (body)").unwrap();
+    let single_ref = query_rows(
+        &engine,
+        "WITH hits AS (SELECT id, bm25('rust') AS score FROM fdocs WHERE fts_match('rust')) SELECT id FROM hits WHERE score > 0.0 ORDER BY id",
+    );
+    let multi_ref = query_rows(
+        &engine,
+        "WITH hits AS (SELECT id, bm25('rust') AS score FROM fdocs WHERE fts_match('rust')) SELECT a.id FROM hits a JOIN hits b ON a.id = b.id WHERE a.score > 0.0 ORDER BY a.id",
+    );
+    assert_eq!(
+        single_ref,
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(single_ref, multi_ref);
+}

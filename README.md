@@ -109,7 +109,8 @@ LIMIT 20;
 | `rizzdb-base` | Concurrency primitives (`loom` switch, lock ranks, clocks, `RootCell`, commit stream) |
 | `rizzdb-index` | Ordered-index encoding, persistent roaring bitmap/facet and JSON-path bitmap indexes, and inverted full-text index |
 | `rizzdb-txn` | MVCC engine (`Engine`, `Session`, `Txn`), group-commit pipeline, direct-run `bulk_load`, `Executor` worker pool, background maintenance, DDL, index lifecycle, FTS/JSON-bitmap stores, checkpoints, and online backup |
-| `rizzdb-query` | Logical plan IR, optimizer, cost-based planner, streaming operators, vectorized expression evaluation, hash/key-lookup joins, facet/FTS/JSON-subcolumn execution, shared `QueryMemoryPool`, and zero-dependency SQL frontend |
+| `rizzdb-sql` | Pure zero-dependency SQL frontend (`lexer`, `parser`, `describe`, `binder`, `LogicalPlan` IR) depending solely on `rizzdb-core` ([ADR-0041](docs/adr/0041-foundation-crate-and-index-crate.md)) |
+| `rizzdb-query` | Optimizer, cost-based planner, streaming operators, vectorized expression evaluation, hash/key-lookup joins, facet/FTS/JSON-subcolumn execution, shared `QueryMemoryPool`, and SQL executor over `rizzdb-sql` |
 | `rizzdb-events` | `bitmapist`-style roaring event & cohort analytics crate (striped write locks, lazy bucket cache) and HTTP JSON server |
 | `rizzdb-otel` | Self-contained OpenTelemetry observability backend (OTLP/HTTP JSON ingest on column-primary tables, TTL retention) and disk-served Preact Monitoring UI ([ADR-0047](docs/adr/0047-column-primary-opentelemetry-observability-crate.md), [ADR-0048](docs/adr/0048-shared-preact-frontend-compiling-to-embedded.md)) |
 | `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb`, `rizzdb-events`, and `rizzdb-otel` with shared Preact Storefront & Admin UI served from `web/dist/` (`--assets-dir` / `RIZZDB_ASSETS_DIR`) |

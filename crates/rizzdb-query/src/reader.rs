@@ -1297,6 +1297,19 @@ impl<I: Iterator<Item = Result<Batch>>> Iterator for ProfiledScan<I> {
     }
 }
 
+/// Adapter exposing any [`Reader`] to `rizzdb-sql`'s [`rizzdb_sql::CatalogLookup`] seam.
+pub(crate) struct ReaderCatalog<'a, R: Reader + ?Sized>(pub(crate) &'a R);
+
+impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        self.0.table_id(name)
+    }
+
+    fn table_def(&self, table: TableId) -> Result<TableDef> {
+        self.0.table_def(table)
+    }
+}
+
 /// The error of a [`Reader`] default for a read the reader does not offer.
 fn unsupported(read: &str) -> rizzdb_core::Error {
     rizzdb_core::Error::Unsupported {

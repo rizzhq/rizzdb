@@ -556,10 +556,11 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// Complete allowed workspace-to-workspace dependency DAG (ADR-0041): `(crate, normal_deps,
 /// dev_deps)`. Every workspace member must appear here; any new crate or edge requires updating
 /// this table and amending `ADR-0041`.
-const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
+    ("rizzdb-sql", &["rizzdb-core"], &[]),
     ("rizzdb-model", &["rizzdb-core", "rizzdb-seed"], &[]),
     (
         "rizzdb-log",
@@ -595,7 +596,7 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
     ),
     (
         "rizzdb-query",
-        &["rizzdb-core", "rizzdb-txn"],
+        &["rizzdb-core", "rizzdb-sql", "rizzdb-txn"],
         &["rizzdb-log", "rizzdb-model", "rizzdb-seed"],
     ),
     (
@@ -1532,6 +1533,7 @@ impl Lint<'_> {
         let mut dirs = Vec::new();
         for name in [
             "rizzdb-core",
+            "rizzdb-sql",
             "rizzdb-log",
             "rizzdb-lsm",
             "rizzdb-index",

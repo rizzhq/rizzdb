@@ -573,7 +573,7 @@ pub(super) fn try_plan_json_subcol_scan(
             limit: None,
             offset: None,
         };
-        if let Ok(logical) = binder::bind_select(reader, &probe) {
+        if let Ok(logical) = binder::bind_select(&crate::reader::ReaderCatalog(reader), &probe) {
             let opt = optimize(logical);
             if let Ok(physical) = plan_logical(reader, &opt) {
                 match &physical.scan {

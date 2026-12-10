@@ -1098,25 +1098,60 @@ fn eval_in_int_lits(col: &Column, lits: &[i64]) -> Column {
 
 fn eval_and(a: &CompiledExpr, b: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
     let ac = eval_column(a, batch)?;
-    let bc = eval_column(b, batch)?;
     let n = batch.len();
-    let (ColumnVec::Bool(ab), ColumnVec::Bool(bb)) = (ac.data(), bc.data()) else {
+    let ColumnVec::Bool(ab) = ac.data() else {
         unreachable!("checked Bool AND");
     };
     let av = ac.validity();
-    let bv = bc.validity();
-    let mut out = Vec::with_capacity(n);
-    let mut val = Vec::with_capacity(n);
+
+    let mut active = Vec::with_capacity(n);
     for i in 0..n {
-        if (av[i] && !ab[i]) || (bv[i] && !bb[i]) {
-            out.push(false);
-            val.push(true);
-        } else if av[i] && bv[i] {
-            out.push(true);
-            val.push(true);
-        } else {
-            out.push(false);
-            val.push(false);
+        if !(av[i] && !ab[i]) {
+            active.push(i);
+        }
+    }
+    if active.is_empty() {
+        return Ok(ac);
+    }
+
+    let mut out = vec![false; n];
+    let mut val = vec![true; n];
+    if active.len() == n {
+        let bc = eval_column(b, batch)?;
+        let ColumnVec::Bool(bb) = bc.data() else {
+            unreachable!("checked Bool AND");
+        };
+        let bv = bc.validity();
+        for i in 0..n {
+            if bv[i] && !bb[i] {
+                out[i] = false;
+                val[i] = true;
+            } else if av[i] && bv[i] {
+                out[i] = true;
+                val[i] = true;
+            } else {
+                out[i] = false;
+                val[i] = false;
+            }
+        }
+    } else {
+        let sub = gather_batch(batch, &active);
+        let bc = eval_column(b, &sub)?;
+        let ColumnVec::Bool(bb) = bc.data() else {
+            unreachable!("checked Bool AND");
+        };
+        let bv = bc.validity();
+        for (sub_i, &orig_i) in active.iter().enumerate() {
+            if bv[sub_i] && !bb[sub_i] {
+                out[orig_i] = false;
+                val[orig_i] = true;
+            } else if av[orig_i] && bv[sub_i] {
+                out[orig_i] = true;
+                val[orig_i] = true;
+            } else {
+                out[orig_i] = false;
+                val[orig_i] = false;
+            }
         }
     }
     Ok(Column::typed(DataType::Bool, ColumnVec::Bool(out), val))
@@ -1124,25 +1159,60 @@ fn eval_and(a: &CompiledExpr, b: &CompiledExpr, batch: &ResultBatch) -> Result<C
 
 fn eval_or(a: &CompiledExpr, b: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
     let ac = eval_column(a, batch)?;
-    let bc = eval_column(b, batch)?;
     let n = batch.len();
-    let (ColumnVec::Bool(ab), ColumnVec::Bool(bb)) = (ac.data(), bc.data()) else {
+    let ColumnVec::Bool(ab) = ac.data() else {
         unreachable!("checked Bool OR");
     };
     let av = ac.validity();
-    let bv = bc.validity();
-    let mut out = Vec::with_capacity(n);
-    let mut val = Vec::with_capacity(n);
+
+    let mut active = Vec::with_capacity(n);
     for i in 0..n {
-        if (av[i] && ab[i]) || (bv[i] && bb[i]) {
-            out.push(true);
-            val.push(true);
-        } else if av[i] && bv[i] {
-            out.push(false);
-            val.push(true);
-        } else {
-            out.push(false);
-            val.push(false);
+        if !(av[i] && ab[i]) {
+            active.push(i);
+        }
+    }
+    if active.is_empty() {
+        return Ok(ac);
+    }
+
+    let mut out = vec![true; n];
+    let mut val = vec![true; n];
+    if active.len() == n {
+        let bc = eval_column(b, batch)?;
+        let ColumnVec::Bool(bb) = bc.data() else {
+            unreachable!("checked Bool OR");
+        };
+        let bv = bc.validity();
+        for i in 0..n {
+            if bv[i] && bb[i] {
+                out[i] = true;
+                val[i] = true;
+            } else if av[i] && bv[i] {
+                out[i] = false;
+                val[i] = true;
+            } else {
+                out[i] = false;
+                val[i] = false;
+            }
+        }
+    } else {
+        let sub = gather_batch(batch, &active);
+        let bc = eval_column(b, &sub)?;
+        let ColumnVec::Bool(bb) = bc.data() else {
+            unreachable!("checked Bool OR");
+        };
+        let bv = bc.validity();
+        for (sub_i, &orig_i) in active.iter().enumerate() {
+            if bv[sub_i] && bb[sub_i] {
+                out[orig_i] = true;
+                val[orig_i] = true;
+            } else if av[orig_i] && bv[sub_i] {
+                out[orig_i] = false;
+                val[orig_i] = true;
+            } else {
+                out[orig_i] = false;
+                val[orig_i] = false;
+            }
         }
     }
     Ok(Column::typed(DataType::Bool, ColumnVec::Bool(out), val))

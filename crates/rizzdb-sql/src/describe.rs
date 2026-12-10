@@ -1,16 +1,16 @@
 //! Statement metadata description (`PreparedSql::describe`) for PostgreSQL Extended Query
 //! (`Describe`) and client drivers (`tokio-postgres`, `sqlx`, `psycopg`).
 
+use rizzdb_core::ast::{AggFunc, BoundExpr};
 use rizzdb_core::{DataType, Error, Result, Value};
 
-use crate::AggFunc;
-use crate::reader::Reader;
-
-use super::parser::{
-    ColRef, SelectItem, SelectStmt, SqlArg, SqlExpr, SqlUpdateExpr, Statement, TableRef,
+use crate::CatalogLookup;
+use crate::parser::{
+    ColRef, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArg, SqlExpr,
+    SqlUpdateExpr, Statement, TableRef,
 };
 
-/// Result of describing a [`super::PreparedSql`] statement against the current catalog.
+/// Result of describing a prepared SQL statement against the current catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedDescription {
     /// Inferred data type for each positional parameter (`$1..=$N`; `None` if unconstrained).
@@ -26,7 +26,7 @@ struct ScopeCol {
 }
 
 fn value_type(v: &Value) -> Option<DataType> {
-    crate::ast::BoundExpr::Literal(v.clone()).data_type()
+    BoundExpr::Literal(v.clone()).data_type()
 }
 
 fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeCol> {
@@ -44,7 +44,7 @@ fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeC
 }
 
 fn table_scope_cols(
-    reader: &impl Reader,
+    reader: &impl CatalogLookup,
     name: &str,
     qualifier: Option<String>,
 ) -> Result<Vec<ScopeCol>> {
@@ -144,7 +144,8 @@ fn infer_expr_type(
     }
 }
 
-pub(super) fn infer_expr_type_in_meta(
+/// Infers the output [`DataType`] of `expr` against a column schema + qualifier list.
+pub fn infer_expr_type_in_meta(
     expr: &SqlExpr,
     base_cols: &[(String, DataType)],
     quals: &[String],
@@ -161,7 +162,8 @@ pub(super) fn infer_expr_type_in_meta(
     infer_expr_type(expr, &scope, &[])
 }
 
-pub(super) fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
+/// Output [`DataType`] of an aggregate function `func` over an optional input column type.
+pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     match func {
         AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
         AggFunc::Avg | AggFunc::AvgDistinct => DataType::Float64,
@@ -290,7 +292,7 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
 }
 
 fn describe_table_ref(
-    reader: &impl Reader,
+    reader: &impl CatalogLookup,
     tref: &TableRef,
     ctes: &[(String, Vec<(String, DataType)>)],
     params: &mut [Option<DataType>],
@@ -325,12 +327,12 @@ fn describe_table_ref(
 }
 
 fn describe_select(
-    reader: &impl Reader,
+    reader: &impl CatalogLookup,
     select: &SelectStmt,
     outer_ctes: &[(String, Vec<(String, DataType)>)],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
-    let rewritten = super::rewrite_json_dot_paths(reader, select);
+    let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
     let mut ctes = outer_ctes.to_vec();
     for cte in &select.ctes {
@@ -348,7 +350,19 @@ fn describe_select(
         scope.extend(describe_table_ref(reader, from, &ctes, params)?);
     }
     for j in &select.joins {
-        scope.extend(describe_table_ref(reader, &j.table, &ctes, params)?);
+        let right = describe_table_ref(reader, &j.table, &ctes, params)?;
+        if j.natural {
+            for rc in right {
+                if !scope
+                    .iter()
+                    .any(|lc| lc.name.eq_ignore_ascii_case(&rc.name))
+                {
+                    scope.push(rc);
+                }
+            }
+        } else {
+            scope.extend(right);
+        }
         if let Some(on) = &j.on {
             infer_expr_params(on, &scope, params);
         }
@@ -422,8 +436,16 @@ fn agg_fn_name(func: AggFunc) -> &'static str {
     }
 }
 
-pub(super) fn describe_stmt(
-    reader: &impl Reader,
+/// Resolves a live column name ASCII case-insensitively on `def`.
+fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::ColumnId> {
+    def.live_columns()
+        .find(|(_, col)| col.name.eq_ignore_ascii_case(name))
+        .map(|(id, _)| id)
+}
+
+/// Describes parameter types and output column metadata for a parsed SQL [`Statement`].
+pub fn describe_stmt(
+    reader: &impl CatalogLookup,
     stmt: &Statement,
     param_count: usize,
 ) -> Result<PreparedDescription> {
@@ -454,8 +476,7 @@ pub(super) fn describe_stmt(
                 Some(names) => names
                     .iter()
                     .map(|n| {
-                        let cid = def
-                            .live_column_named(n)
+                        let cid = live_col_ci(&def, n)
                             .ok_or_else(|| Error::UnknownColumnName { name: n.clone() })?;
                         Ok(def.columns[cid.index()].data_type)
                     })
@@ -483,11 +504,9 @@ pub(super) fn describe_stmt(
             let def = reader.table_def(tid)?;
             let scope = table_scope_cols(reader, table, Some(table.clone()))?;
             for (col_name, expr) in assignments {
-                let cid =
-                    def.live_column_named(col_name)
-                        .ok_or_else(|| Error::UnknownColumnName {
-                            name: col_name.clone(),
-                        })?;
+                let cid = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
                 let ty = def.columns[cid.index()].data_type;
                 infer_update_expr_params(expr, ty, &mut param_types);
             }
@@ -519,4 +538,278 @@ pub(super) fn describe_stmt(
             columns: None,
         }),
     }
+}
+
+/// Rewrites 2-part JSON dot-path references `json_col.key` to `JSON_TEXT(json_col, 'key')` when
+/// `json_col` does not match any table or alias in scope and uniquely names a live `DataType::Json`
+/// column (ADR-0049). Returns `None` if no rewrite is needed.
+pub fn rewrite_json_dot_paths(
+    reader: &impl CatalogLookup,
+    select: &SelectStmt,
+) -> Option<SelectStmt> {
+    let from = select.from.as_ref()?;
+    let mut qualifiers: Vec<String> = Vec::new();
+    let mut json_cols: Vec<String> = Vec::new();
+    let mut inspect_tref = |tr: &TableRef| {
+        qualifiers.push(tr.alias.clone().unwrap_or_else(|| tr.name.clone()));
+        if tr.subquery.is_none()
+            && let Ok(tid) = reader.table_id(&tr.name)
+            && let Ok(def) = reader.table_def(tid)
+        {
+            for (_, col) in def.live_columns() {
+                if col.data_type == DataType::Json {
+                    json_cols.push(col.name.clone());
+                }
+            }
+        }
+    };
+    inspect_tref(from);
+    for j in &select.joins {
+        inspect_tref(&j.table);
+    }
+    if json_cols.is_empty() {
+        return None;
+    }
+
+    let is_json_dot = |c: &ColRef| -> bool {
+        let Some(prefix) = &c.table else {
+            return false;
+        };
+        if qualifiers.iter().any(|q| q.eq_ignore_ascii_case(prefix)) {
+            return false;
+        }
+        json_cols
+            .iter()
+            .filter(|jc| jc.eq_ignore_ascii_case(prefix))
+            .count()
+            == 1
+    };
+
+    let mut changed = false;
+    let rewrite_col = |c: &ColRef, changed: &mut bool| -> SqlExpr {
+        if is_json_dot(c) {
+            *changed = true;
+            SqlExpr::Func {
+                name: "JSON_TEXT".to_owned(),
+                args: vec![
+                    SqlExpr::Column(ColRef {
+                        table: None,
+                        column: c.table.clone().expect("checked"),
+                    }),
+                    SqlExpr::Literal(Value::text(&c.column)),
+                ],
+            }
+        } else {
+            SqlExpr::Column(c.clone())
+        }
+    };
+
+    fn rewrite_expr(
+        expr: &SqlExpr,
+        is_json_dot: &dyn Fn(&ColRef) -> bool,
+        rc: &dyn Fn(&ColRef, &mut bool) -> SqlExpr,
+        changed: &mut bool,
+    ) -> SqlExpr {
+        match expr {
+            SqlExpr::Column(c) => rc(c, changed),
+            SqlExpr::Agg { func, arg } => SqlExpr::Agg {
+                func: *func,
+                arg: arg
+                    .as_deref()
+                    .map(|a| Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
+            },
+            SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
+            SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+                *op,
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::And(a, b) => SqlExpr::And(
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::Or(a, b) => SqlExpr::Or(
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::Not(a) => SqlExpr::Not(Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
+            SqlExpr::IsNull(a) => {
+                SqlExpr::IsNull(Box::new(rewrite_expr(a, is_json_dot, rc, changed)))
+            }
+            SqlExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => SqlExpr::Like {
+                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
+                pattern: Box::new(rewrite_expr(pattern, is_json_dot, rc, changed)),
+                negated: *negated,
+            },
+            SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+                *op,
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
+            SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => SqlExpr::Case {
+                operand: operand
+                    .as_deref()
+                    .map(|e| Box::new(rewrite_expr(e, is_json_dot, rc, changed))),
+                branches: branches
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            rewrite_expr(w, is_json_dot, rc, changed),
+                            rewrite_expr(t, is_json_dot, rc, changed),
+                        )
+                    })
+                    .collect(),
+                else_expr: else_expr
+                    .as_deref()
+                    .map(|e| Box::new(rewrite_expr(e, is_json_dot, rc, changed))),
+            },
+            SqlExpr::Func { name, args } => {
+                if name == "JSON_TEXT"
+                    && args.len() == 2
+                    && let SqlExpr::Column(c) = &args[0]
+                    && let SqlExpr::Literal(Value::Text(rest)) = &args[1]
+                    && is_json_dot(c)
+                {
+                    *changed = true;
+                    return SqlExpr::Func {
+                        name: name.clone(),
+                        args: vec![
+                            SqlExpr::Column(ColRef {
+                                table: None,
+                                column: c.table.clone().expect("checked"),
+                            }),
+                            SqlExpr::Literal(Value::text(&format!("{}.{}", c.column, rest))),
+                        ],
+                    };
+                }
+                SqlExpr::Func {
+                    name: name.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| rewrite_expr(a, is_json_dot, rc, changed))
+                        .collect(),
+                }
+            }
+            SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
+                data_type: *data_type,
+            },
+            SqlExpr::InSet {
+                expr,
+                values,
+                negated,
+            } => SqlExpr::InSet {
+                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
+                values: std::sync::Arc::clone(values),
+                negated: *negated,
+            },
+            SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+                expr.clone()
+            }
+        }
+    }
+
+    let items: Vec<SelectItem> = select
+        .items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Column { col, alias } if is_json_dot(col) => {
+                let expr = rewrite_col(col, &mut changed);
+                SelectItem::Expr {
+                    expr,
+                    alias: alias.clone().or_else(|| Some(col.column.clone())),
+                }
+            }
+            SelectItem::Agg {
+                func,
+                col: Some(c),
+                alias,
+            } if is_json_dot(c) => {
+                let inner = rewrite_col(c, &mut changed);
+                SelectItem::Expr {
+                    expr: SqlExpr::Agg {
+                        func: *func,
+                        arg: Some(Box::new(inner)),
+                    },
+                    alias: alias.clone(),
+                }
+            }
+            SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                expr: rewrite_expr(expr, &is_json_dot, &rewrite_col, &mut changed),
+                alias: alias.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let filter = select
+        .filter
+        .as_ref()
+        .map(|f| rewrite_expr(f, &is_json_dot, &rewrite_col, &mut changed));
+    let group_by: Vec<SqlExpr> = select
+        .group_by
+        .iter()
+        .map(|g| rewrite_expr(g, &is_json_dot, &rewrite_col, &mut changed))
+        .collect();
+    let having = select
+        .having
+        .as_ref()
+        .map(|h| rewrite_expr(h, &is_json_dot, &rewrite_col, &mut changed));
+    let order_by: Vec<OrderItem> = select
+        .order_by
+        .iter()
+        .map(|o| {
+            let target = match &o.target {
+                OrderTarget::Col(c) if is_json_dot(c) => {
+                    OrderTarget::Expr(rewrite_col(c, &mut changed))
+                }
+                OrderTarget::Expr(e) => {
+                    OrderTarget::Expr(rewrite_expr(e, &is_json_dot, &rewrite_col, &mut changed))
+                }
+                other => other.clone(),
+            };
+            OrderItem {
+                target,
+                order: o.order,
+            }
+        })
+        .collect();
+    let joins: Vec<JoinClause> = select
+        .joins
+        .iter()
+        .map(|j| JoinClause {
+            kind: j.kind,
+            natural: j.natural,
+            table: j.table.clone(),
+            on: j
+                .on
+                .as_ref()
+                .map(|e| rewrite_expr(e, &is_json_dot, &rewrite_col, &mut changed)),
+        })
+        .collect();
+
+    if !changed {
+        return None;
+    }
+    Some(SelectStmt {
+        ctes: select.ctes.clone(),
+        distinct: select.distinct,
+        items,
+        from: select.from.clone(),
+        joins,
+        filter,
+        group_by,
+        having,
+        order_by,
+        limit: select.limit,
+        offset: select.offset,
+    })
 }

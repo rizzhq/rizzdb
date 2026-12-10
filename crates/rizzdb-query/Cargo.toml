@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 rizzdb-core.workspace = true
+rizzdb-sql.workspace = true
 rizzdb-txn.workspace = true
 
 # Phase 29a (criterion 4): the kernel counters (`GROUP_KEY_VALUES`, `KERNEL_ROWS`) are compiled

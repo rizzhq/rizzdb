@@ -48,4 +48,8 @@ rizzdb-events -> rizzdb-query (normal) // VIOLATION: events does not depend on q
 rizzdb-server -> rizzdb (normal)
 rizzdb -> rizzdb-server (normal) // VIOLATION: embedded facade must not depend on server
 rizzdb-server -> rizzdb-lsm (normal) // VIOLATION: server sits above facade/query/txn, not lsm
+rizzdb-sql -> rizzdb-core (normal)
+rizzdb-query -> rizzdb-sql (normal)
+rizzdb-sql -> rizzdb-txn (normal) // VIOLATION: sql frontend must not depend on txn or storage
+rizzdb-sql -> rizzdb-index (normal) // VIOLATION: sql frontend must not depend on sidecar indexes
 xtask -> rizzdb-core (normal) // VIOLATION: xtask has no workspace deps

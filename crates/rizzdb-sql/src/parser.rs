@@ -1,10 +1,10 @@
 //! Recursive-descent SQL parser with an explicit expression recursion depth cap.
 
+use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{ColumnDef, DataType, Error, Json, Result, Value};
 
+use crate::lexer::{Token, tokenize};
 use crate::logical::JoinKind;
-use crate::sql::lexer::{Token, tokenize};
-use crate::{AggFunc, CmpOp, Order};
 
 /// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
 /// their order, as a tree of logarithmic depth: a chain of thousands of operands, which the
@@ -203,6 +203,8 @@ pub struct TableRef {
 pub struct JoinClause {
     /// Join kind.
     pub kind: JoinKind,
+    /// Whether `NATURAL` was specified (equijoins on all common column names).
+    pub natural: bool,
     /// Right table reference.
     pub table: TableRef,
     /// Join predicate (`ON expr`).
@@ -439,10 +441,7 @@ impl std::hash::Hash for HashedValue {
 #[derive(Debug)]
 pub struct InValueSet {
     values: Vec<Value>,
-    hashed: std::collections::HashSet<
-        HashedValue,
-        std::hash::BuildHasherDefault<crate::kernels::FxHasher>,
-    >,
+    hashed: std::collections::HashSet<HashedValue>,
     data_type: Option<DataType>,
     has_null: bool,
 }
@@ -457,10 +456,10 @@ impl PartialEq for InValueSet {
 
 impl InValueSet {
     /// Builds an [`InValueSet`] from a uniform-type single-column subquery result.
-    pub(crate) fn new(data_type: Option<DataType>) -> Self {
+    pub fn new(data_type: Option<DataType>) -> Self {
         Self {
             values: Vec::new(),
-            hashed: std::collections::HashSet::with_hasher(Default::default()),
+            hashed: std::collections::HashSet::new(),
             data_type,
             has_null: false,
         }
@@ -468,13 +467,13 @@ impl InValueSet {
 
     /// Inserts one value from the subquery into the set; returns `true` if a new non-null
     /// distinct entry was added.
-    pub(crate) fn insert(&mut self, v: Value) -> bool {
+    pub fn insert(&mut self, v: Value) -> bool {
         if v == Value::Null {
             self.has_null = true;
             return false;
         }
         if self.data_type.is_none() {
-            self.data_type = crate::sql::expr_eval::value_data_type(&v);
+            self.data_type = rizzdb_core::ast::BoundExpr::Literal(v.clone()).data_type();
         }
         // NaN never equals anything in SQL (`sql_cmp` returns `None`), so skip inserting NaN
         // into the equality hash set.
@@ -490,34 +489,34 @@ impl InValueSet {
     }
 
     /// Whether the subquery produced zero rows (no non-null values and no NULLs).
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.values.is_empty() && !self.has_null
     }
 
     /// Distinct non-null values in insertion order.
-    pub(crate) fn values(&self) -> &[Value] {
+    pub fn values(&self) -> &[Value] {
         &self.values
     }
 
     /// Whether the subquery contained at least one `NULL`.
-    pub(crate) fn has_null(&self) -> bool {
+    pub fn has_null(&self) -> bool {
         self.has_null
     }
 
     /// Element type of the subquery column, if known.
-    pub(crate) fn data_type(&self) -> Option<DataType> {
+    pub fn data_type(&self) -> Option<DataType> {
         self.data_type
     }
 
     /// Evaluates `lv [NOT] IN self` with full SQL 3-valued NULL semantics and type checks.
-    pub(crate) fn eval(&self, lv: &Value, negated: bool) -> Result<Value> {
+    pub fn eval(&self, lv: &Value, negated: bool) -> Result<Value> {
         if self.is_empty() {
             return Ok(Value::Bool(negated));
         }
         if *lv == Value::Null {
             return Ok(Value::Null);
         }
-        let Some(lv_dt) = crate::sql::expr_eval::value_data_type(lv) else {
+        let Some(lv_dt) = rizzdb_core::ast::BoundExpr::Literal(lv.clone()).data_type() else {
             return Ok(Value::Null);
         };
         let found = if let Some(set_dt) = self.data_type {
@@ -750,6 +749,7 @@ impl Parser {
         let mut joins = Vec::new();
         if from.is_some() {
             loop {
+                let natural = self.eat_kw("NATURAL");
                 let kind = if self.eat_kw("INNER") {
                     self.expect_kw("JOIN")?;
                     Some(JoinKind::Inner)
@@ -768,9 +768,15 @@ impl Parser {
                         Some(JoinKind::Left)
                     }
                 } else if self.eat_kw("CROSS") {
+                    if natural {
+                        return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
+                    }
                     self.expect_kw("JOIN")?;
                     Some(JoinKind::Inner)
                 } else {
+                    if natural {
+                        return Err(self.err("expected JOIN after NATURAL"));
+                    }
                     None
                 };
                 let Some(kind) = kind else {
@@ -778,11 +784,19 @@ impl Parser {
                 };
                 let table = self.parse_table_ref()?;
                 let on = if self.eat_kw("ON") {
+                    if natural {
+                        return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
+                    }
                     Some(self.parse_expr()?)
                 } else {
                     None
                 };
-                joins.push(JoinClause { kind, table, on });
+                joins.push(JoinClause {
+                    kind,
+                    natural,
+                    table,
+                    on,
+                });
             }
         }
 
@@ -857,7 +871,7 @@ impl Parser {
 
         let limit = if self.eat_kw("LIMIT") {
             match self.bump() {
-                Some(Token::Int(n)) if n >= 0 => {
+                Some(Token::Int(n)) => {
                     Some(usize::try_from(n).map_err(|_| self.err("LIMIT out of range"))?)
                 }
                 other => {
@@ -872,7 +886,7 @@ impl Parser {
 
         let offset = if self.eat_kw("OFFSET") {
             match self.bump() {
-                Some(Token::Int(n)) if n >= 0 => {
+                Some(Token::Int(n)) => {
                     Some(usize::try_from(n).map_err(|_| self.err("OFFSET out of range"))?)
                 }
                 other => {
@@ -1832,10 +1846,16 @@ impl Parser {
     fn parse_literal(&mut self) -> Result<Value> {
         if self.consume_if(&Token::Minus) {
             return match self.bump() {
-                Some(Token::Int(n)) => Ok(Value::Int64(
-                    n.checked_neg()
-                        .ok_or_else(|| self.err("integer overflow"))?,
-                )),
+                Some(Token::Int(n)) => {
+                    const MIN_ABS: u64 = i64::MIN.unsigned_abs();
+                    if n == MIN_ABS {
+                        Ok(Value::Int64(i64::MIN))
+                    } else if let Ok(pos) = i64::try_from(n) {
+                        Ok(Value::Int64(-pos))
+                    } else {
+                        Err(self.err("integer literal out of range"))
+                    }
+                }
                 Some(Token::Float(f)) => Ok(Value::float(-f)),
                 other => Err(self.err(format!("expected number after '-', found {other:?}"))),
             };
@@ -1878,7 +1898,9 @@ impl Parser {
             return Ok(Value::Json(Json::parse(&s)?));
         }
         match self.bump() {
-            Some(Token::Int(n)) => Ok(Value::Int64(n)),
+            Some(Token::Int(n)) => i64::try_from(n)
+                .map(Value::Int64)
+                .map_err(|_| self.err(format!("integer literal {n} out of range"))),
             Some(Token::Float(f)) => Ok(Value::float(f)),
             Some(Token::Str(s)) => Ok(Value::text(&s)),
             other => Err(self.err(format!("expected literal, found {other:?}"))),
@@ -1932,9 +1954,9 @@ fn fuse_json_step(lhs: SqlExpr, key: SqlExpr, func_name: &str) -> SqlExpr {
 fn is_clause_keyword(s: &str) -> bool {
     [
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN",
-        "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR",
-        "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN",
-        "ELSE", "END", "WITH", "EXISTS",
+        "NATURAL", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND",
+        "OR", "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE", "BETWEEN", "CASE", "WHEN",
+        "THEN", "ELSE", "END", "WITH", "EXISTS",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))

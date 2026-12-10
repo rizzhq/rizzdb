@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -219,3 +219,14 @@ stays in `rizzdb` for embedded observability and ecosystem crates `rizzdb-otel` 
 `rizzdb-demo-shop`). Updated `WORKSPACE_DAG` in `tools/xtask/src/lint.rs` and
 `tests/fixtures/deps/edges.txt` so `rizzdb -> rizzdb-server` and `rizzdb-server -> rizzdb-lsm`
 are statically rejected.
+
+### 2026-12-10, ISS-0rvc
+
+Extracted the pure SQL frontend (`lexer`, `parser`, `describe`, `binder`, and `LogicalPlan` IR)
+out of `crates/rizzdb-query` into a dedicated `crates/rizzdb-sql` crate layered directly above
+`rizzdb-core` (`rizzdb-sql -> {rizzdb-core}`, `rizzdb-query -> {rizzdb-core, rizzdb-sql,
+rizzdb-txn}`), consuming catalog metadata exclusively through the narrow `CatalogLookup` trait.
+Updated `WORKSPACE_DAG` and `std_locks` in `tools/xtask/src/lint.rs` and
+`tests/fixtures/deps/edges.txt` so `rizzdb-sql -> rizzdb-txn` and `rizzdb-sql -> rizzdb-index`
+are statically rejected, locking SQL parsing, binding, and logical lowering free of storage or
+sidecar-index coupling.

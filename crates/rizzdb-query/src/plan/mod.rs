@@ -409,6 +409,11 @@ pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan>
                 schema,
                 input,
             } => {
+                if !select.is_empty() {
+                    return Err(Error::Unsupported {
+                        message: "post-sort projection requires execute_logical".to_owned(),
+                    });
+                }
                 select.clone_from(columns);
                 output.clone_from(schema);
                 node = input;

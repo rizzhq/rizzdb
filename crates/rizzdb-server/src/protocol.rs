@@ -1662,6 +1662,29 @@ fn split_statements(sql: &str) -> Vec<String> {
             }
             continue;
         }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                // Forward unterminated block comments so the SQL lexer reports a syntax error.
+                cur.push_str(&sql[start..]);
+            } else {
+                cur.push(' ');
+            }
+            continue;
+        }
         if b == b'\'' {
             in_str = true;
             cur.push('\'');

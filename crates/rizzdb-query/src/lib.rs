@@ -62,12 +62,13 @@ mod exec;
 mod facets;
 mod join;
 mod kernels;
-mod logical;
 mod operators;
 mod plan;
 mod reader;
 mod rewrite;
 pub mod sql;
+
+use rizzdb_sql::logical;
 
 pub use budget::{
     MemoryReservation, QueryMemoryPool, estimate_result_set_bytes, with_query_control,
@@ -84,7 +85,6 @@ pub use join::{
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use kernels::{group_key_values, kernel_rows};
-pub use logical::{JoinKind, LogicalPlan, Schema, explain_logical, logical_plan};
 pub use plan::{BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical};
 pub use reader::{Batches, Reader};
 pub use rewrite::{optimize, simplify_expr};
@@ -92,6 +92,7 @@ pub use rizzdb_core::ast::{
     AccessPath, Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, InList, Order, Query,
     ResultSet, RowView, Rows, avg, col, count, count_star, lit, max, min, sum,
 };
+pub use rizzdb_sql::{JoinKind, LogicalPlan, Schema};
 pub use sql::{
     PreparedDescription, PreparedSql, SqlArg, SqlQueryStats, SqlResult, execute_sql,
     execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, parse_sql, prepare_sql,
@@ -100,4 +101,14 @@ pub use sql::{
 /// The plan a query would run with (the `EXPLAIN` form is its `Display`).
 pub fn explain(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<Plan> {
     plan(reader, query)
+}
+
+/// Lowers a builder [`Query`] into an unoptimized [`LogicalPlan`].
+pub fn logical_plan(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<LogicalPlan> {
+    rizzdb_sql::logical_plan(&reader::ReaderCatalog(reader), query)
+}
+
+/// Optimized logical plan tree formatted as a multi-line `EXPLAIN (LOGICAL)` string.
+pub fn explain_logical(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<String> {
+    Ok(rewrite::optimize(logical_plan(reader, query)?).to_string())
 }
