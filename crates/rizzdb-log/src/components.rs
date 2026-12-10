@@ -1060,7 +1060,7 @@ mod tests {
         /// Table files round-trip; every truncation and every single-bit flip of the file
         /// fails the read with `CheckpointCorrupted`.
         #[test]
-        fn table_file_round_trip_truncation_and_bit_flips(rows in arb_rows(), chunk in 1usize..4) {
+        fn slow_table_file_round_trip_truncation_and_bit_flips(rows in arb_rows(), chunk in 1usize..4) {
             let vfs = SimVfs::new(6);
             let (file, _) = write_rows(&vfs, 9, &rows, chunk, 20);
             let e = entry(file, WRITTEN, 20);
@@ -1084,7 +1084,7 @@ mod tests {
         /// System files round-trip (the history up to `replay_from`); every truncation and
         /// every single-bit flip fails with `CheckpointCorrupted`.
         #[test]
-        fn system_file_round_trip_truncation_and_bit_flips(n in 0u64..5, extra in 0u64..4, txn in any::<u64>()) {
+        fn slow_system_file_round_trip_truncation_and_bit_flips(n in 0u64..5, extra in 0u64..4, txn in any::<u64>()) {
             let vfs = SimVfs::new(7);
             let h = history(n + extra);
             let replay_from = Timestamp::new(2 * n);

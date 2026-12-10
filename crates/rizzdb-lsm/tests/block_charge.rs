@@ -286,7 +286,7 @@ fn group_run_of(n: u64, group_entries: usize) -> (SimVfs, rizzdb_lsm::RunHandle)
 /// leaves out.
 #[test]
 #[cfg(debug_assertions)] // `read_chunk_unaccounted` exists in debug builds only
-fn chunk_charge_matches_its_allocation() {
+fn slow_chunk_charge_matches_its_allocation() {
     use rizzdb_lsm::group::ChunkId;
     // A deep group of 65 536 entries (plus versions): its ranks (4 bytes per 512) are about
     // 600 bytes, well above the slack.
@@ -317,7 +317,7 @@ fn chunk_charge_matches_its_allocation() {
 /// time: the live heap while it walks a run of many groups stays near one group's, far below
 /// the run's. The cursor reads as a compaction does: by columns, building no row.
 #[test]
-fn run_cursor_holds_one_group() {
+fn slow_run_cursor_holds_one_group() {
     let (_vfs, h) = group_run(20_000);
     let h = std::sync::Arc::new(h);
     let groups = h.block_count();
@@ -356,7 +356,7 @@ fn run_cursor_holds_one_group() {
 /// kinds and slots in place from the cache; with the chunks cached, its own heap is within
 /// 17 bytes an entry.
 #[test]
-fn row_read_cursor_holds_17_bytes_an_entry() {
+fn slow_row_read_cursor_holds_17_bytes_an_entry() {
     use rizzdb_lsm::group::ChunkId;
     let (_vfs, h) = group_run_of(70_000, 65_536);
     let cache = std::sync::Arc::new(rizzdb_lsm::BlockCache::new(256 << 20));

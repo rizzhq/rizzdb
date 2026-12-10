@@ -8,7 +8,7 @@ use super::*;
 /// capture (the prune hook): rows changed after their batch are pruned only of bits no
 /// retained version needs, and stay dirty.
 #[test]
-fn per_row_prune_matches_p0_dirty_set() {
+fn slow_per_row_prune_matches_p0_dirty_set() {
     let (mut passes, mut raced, mut kept, mut skipped) = (0, 0, 0, 0);
     for seed in 0..60 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -315,7 +315,7 @@ fn hot_row_prune_installs_are_bounded_in_codes() {
 /// The hot row with the container bound limiting (`work_batch = 1 024`): each removal from
 /// a distinct value's bitmap copies one container, so about values / 64 installs.
 #[test]
-fn hot_row_prune_installs_are_bounded_in_containers() {
+fn slow_hot_row_prune_installs_are_bounded_in_containers() {
     let installs = hot_row(1_024, 2_000, true);
     assert!(
         installs >= 2_000 / PRUNE_INSTALL_CONTAINERS,
@@ -363,7 +363,7 @@ fn exhausted_value_codes_disconnect_the_index() {
 /// the index (its maintenance mutex was held) after publishing the horizon. Below the
 /// trigger, and when nothing is prunable, the step is idle.
 #[test]
-fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
+fn slow_the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
     let e = engine(1_024);
     let rows = 5_000;
     {

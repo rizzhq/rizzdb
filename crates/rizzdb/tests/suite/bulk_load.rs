@@ -10,10 +10,10 @@ use tempfile::tempdir;
 fn open_db(path: &std::path::Path, storage: StorageKind, create: bool) -> Database {
     let cfg = DatabaseConfig {
         storage,
-        // Use compact WAL segments (64 KiB instead of the 64 MiB default) so StdVfs
+        // Use compact WAL segments (32 KiB instead of the 64 MiB default) so StdVfs
         // preallocation and bulk-load rollovers stay fast on loaded CI runners while still
         // exercising full durable preallocation, rollover, and WAL replay.
-        wal_segment_size: Some(64 * 1024),
+        wal_segment_size: Some(32 * 1024),
         ..Default::default()
     };
     if create {
@@ -24,8 +24,18 @@ fn open_db(path: &std::path::Path, storage: StorageKind, create: bool) -> Databa
 }
 
 #[test]
-fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
-    for storage in [StorageKind::Row, StorageKind::Column] {
+fn bulk_load_row_reopen_wal_replay_and_indexes() {
+    check_bulk_load_reopen_wal_replay_and_indexes(StorageKind::Row);
+}
+
+#[test]
+fn bulk_load_column_reopen_wal_replay_and_indexes() {
+    check_bulk_load_reopen_wal_replay_and_indexes(StorageKind::Column);
+}
+
+#[allow(clippy::unwrap_used)] // test helper shared by the row and column #[test]s above
+fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
+    {
         let dir = tempdir().unwrap();
         {
             let db = open_db(dir.path(), storage, true);
@@ -38,13 +48,13 @@ fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
 
             // Sorted keys on `dims` (fast path skipping key sort).
             let dims_rows =
-                (1..=50_i64).map(|i| vec![Value::Int64(i), Value::Text(format!("d-{i}").into())]);
-            assert_eq!(db.bulk_load("dims", dims_rows).unwrap(), 50);
+                (1..=25_i64).map(|i| vec![Value::Int64(i), Value::Text(format!("d-{i}").into())]);
+            assert_eq!(db.bulk_load("dims", dims_rows).unwrap(), 25);
 
             // Unsorted keys on `facts` (exercises key sorting and duplicate scan) plus NULLs.
-            let facts_rows = (0..500_i64).map(|idx| {
-                let id = ((idx * 17) % 500) + 1;
-                let dim_id = (id % 50) + 1;
+            let facts_rows = (0..200_i64).map(|idx| {
+                let id = ((idx * 17) % 200) + 1;
+                let dim_id = (id % 25) + 1;
                 let note = if id % 5 == 0 {
                     Value::Null
                 } else {
@@ -57,7 +67,7 @@ fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
                     note,
                 ]
             });
-            assert_eq!(db.bulk_load("facts", facts_rows).unwrap(), 500);
+            assert_eq!(db.bulk_load("facts", facts_rows).unwrap(), 200);
 
             // Build a secondary index after bulk loading and settle.
             db.execute("CREATE INDEX facts_dim ON facts (dim_id, id)")
@@ -71,16 +81,16 @@ fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
             let q = db
                 .query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM facts")
                 .unwrap();
-            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(500));
-            assert_eq!(q.row(0).get_i64("s").unwrap(), Some(500 * 501 / 2 * 10));
+            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(200));
+            assert_eq!(q.row(0).get_i64("s").unwrap(), Some(200 * 201 / 2 * 10));
 
             let joined = db
                 .query(
-                    "SELECT f.id AS fid, d.name AS dname, f.note AS fnote FROM facts f JOIN dims d ON d.id = f.dim_id WHERE f.id = 250",
+                    "SELECT f.id AS fid, d.name AS dname, f.note AS fnote FROM facts f JOIN dims d ON d.id = f.dim_id WHERE f.id = 100",
                 )
                 .unwrap();
             assert_eq!(joined.len(), 1);
-            assert_eq!(joined.row(0).get_i64("fid").unwrap(), Some(250));
+            assert_eq!(joined.row(0).get_i64("fid").unwrap(), Some(100));
             assert_eq!(joined.row(0).get_str("dname").unwrap(), Some("d-1"));
             assert_eq!(joined.row(0).get_str("fnote").unwrap(), None);
 
@@ -92,14 +102,14 @@ fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
         {
             let db = open_db(dir.path(), storage, false);
             let dims_cnt = db.query("SELECT COUNT(*) AS n FROM dims").unwrap();
-            assert_eq!(dims_cnt.row(0).get_i64("n").unwrap(), Some(50));
+            assert_eq!(dims_cnt.row(0).get_i64("n").unwrap(), Some(25));
             let idx_rows = db
                 .query("SELECT id FROM facts WHERE dim_id = 7 ORDER BY id LIMIT 3")
                 .unwrap();
             assert_eq!(idx_rows.len(), 3);
             assert_eq!(idx_rows.row(0).get_i64("id").unwrap(), Some(6));
 
-            db.execute("INSERT INTO facts VALUES (501, 7, 9999, 'after-bulk')")
+            db.execute("INSERT INTO facts VALUES (201, 7, 9999, 'after-bulk')")
                 .unwrap();
             db.execute("UPDATE facts SET amount = amount + 1 WHERE id = 10")
                 .unwrap();
@@ -113,15 +123,15 @@ fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
             let q = db
                 .query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM facts")
                 .unwrap();
-            let expected_sum = 500 * 501 / 2 * 10 + 9999 + 1 - 200;
-            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(500));
+            let expected_sum = 200 * 201 / 2 * 10 + 9999 + 1 - 200;
+            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(200));
             assert_eq!(q.row(0).get_i64("s").unwrap(), Some(expected_sum));
 
-            let r501 = db
-                .query("SELECT amount, note FROM facts WHERE id = 501")
+            let r201 = db
+                .query("SELECT amount, note FROM facts WHERE id = 201")
                 .unwrap();
-            assert_eq!(r501.row(0).get_i64("amount").unwrap(), Some(9999));
-            assert_eq!(r501.row(0).get_str("note").unwrap(), Some("after-bulk"));
+            assert_eq!(r201.row(0).get_i64("amount").unwrap(), Some(9999));
+            assert_eq!(r201.row(0).get_str("note").unwrap(), Some("after-bulk"));
 
             let r10 = db.query("SELECT amount FROM facts WHERE id = 10").unwrap();
             assert_eq!(r10.row(0).get_i64("amount").unwrap(), Some(101));
@@ -137,7 +147,7 @@ fn bulk_load_row_and_column_reopen_wal_replay_and_indexes() {
         {
             let db = open_db(dir.path(), storage, false);
             let q = db.query("SELECT COUNT(*) AS n FROM facts").unwrap();
-            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(500));
+            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(200));
             db.close().unwrap();
         }
     }

@@ -226,7 +226,7 @@ fn check(vfs: &SimVfs, possible: &[ManifestV2], ctx: &str) {
 /// A crash at every operation of a random sequence (and at its end) recovers at least the last
 /// acknowledged state, with its files.
 #[test]
-fn random_crash_points_keep_acknowledged_installs() {
+fn slow_random_crash_points_keep_acknowledged_installs() {
     let steps = 40;
     for seed in 0..SEEDS {
         let (vfs, possible, total) = run(seed, None, steps);
@@ -277,7 +277,7 @@ fn recover(sim: SimVfs) -> (TestVfs, Checkpointer) {
 /// random sequence on the recovered checkpointer: each crash recovers at least the last
 /// acknowledged state of its life, with its files.
 #[test]
-fn crash_recover_crash_keeps_acknowledged_installs() {
+fn slow_crash_recover_crash_keeps_acknowledged_installs() {
     for seed in 0..LIFE_SEEDS {
         let (_, _, total) = run(seed, None, 30);
         for k in (0..=total).step_by(3) {

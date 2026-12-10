@@ -193,7 +193,7 @@ fn panic_injection_disconnects_and_rebuilds_the_index() {
 /// commits and GC prunes (no lock is held while it reads); its root still answers its
 /// snapshot, and the `Index` lock class records root-cell holds only (no work).
 #[test]
-fn a_parked_reader_does_not_delay_commits_or_prunes() {
+fn slow_a_parked_reader_does_not_delay_commits_or_prunes() {
     let e = engine_with(EngineConfig {
         lock_stats: true,
         maintenance: crate::Maintenance::Manual,
@@ -334,7 +334,7 @@ fn the_freshness_check_reports_a_bit_count_that_differs() {
 /// stays only as a hang guard.
 #[test]
 #[allow(clippy::disallowed_methods)] // ADR-0011: real threads and a hang guard in a test
-fn prune_installs_under_saturation() {
+fn slow_prune_installs_under_saturation() {
     const KEYS: i64 = 16 * 100 + 300;
     const ROUNDS: u32 = 10_000;
     const HANG: std::time::Duration = std::time::Duration::from_secs(60);

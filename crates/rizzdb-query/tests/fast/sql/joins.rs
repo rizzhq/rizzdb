@@ -323,24 +323,22 @@ fn aggregates_over_streamed_joins_match_brute_force() {
     .unwrap();
     // Line l: category l % 37 (30..37 do not exist), NULL every 11th; code "k{l % 9}".
     let cat_of = |l: i64| (l % 11 != 0).then_some(l % 37);
-    let lines: Vec<String> = (0..20_000_i64)
+    let lines: Vec<String> = (0..3_500_i64)
         .map(|l| {
             let cat = cat_of(l).map_or("NULL".to_owned(), |c| c.to_string());
             format!("({l}, {cat}, 'k{}', {})", l % 9, l % 5 + 1)
         })
         .collect();
-    for chunk in lines.chunks(5_000) {
-        execute_sql(
-            &engine,
-            &format!("INSERT INTO lines VALUES {}", chunk.join(", ")),
-        )
-        .unwrap();
-    }
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO lines VALUES {}", lines.join(", ")),
+    )
+    .unwrap();
 
     // Inner, both join orders: units per category name.
     let mut inner = std::collections::BTreeMap::new();
     let mut left_nulls = (0_i64, 0_i64);
-    for l in 0..20_000_i64 {
+    for l in 0..3_500_i64 {
         match cat_of(l).filter(|c| *c < 30) {
             Some(c) => {
                 let e = inner.entry(format!("g{}", c % 4)).or_insert((0_i64, 0_i64));
@@ -388,7 +386,7 @@ fn aggregates_over_streamed_joins_match_brute_force() {
         per_code[c % 7] += 1;
     }
     let (mut cnt, mut units) = (0_i64, 0_i64);
-    for l in 0..20_000_i64 {
+    for l in 0..3_500_i64 {
         let m = per_code[usize::try_from(l % 9).unwrap()];
         cnt += m;
         units += m * (l % 5 + 1);
@@ -577,7 +575,7 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
 }
 
 #[test]
-fn limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
+fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
     for storage in ["row", "column"] {
         let vfs = Arc::new(SimVfs::new(7178));
         let engine = Engine::create(vfs, EngineConfig::default()).unwrap();

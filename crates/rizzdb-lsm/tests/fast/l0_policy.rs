@@ -187,7 +187,7 @@ fn adversarial() -> Vec<(&'static str, Vec<u64>)> {
 const HILL_CLIMBED: [u64; 8] = [33, 64, 64, 45, 16, 300, 75, 64];
 
 #[test]
-fn l0_cost_per_flushed_byte() {
+fn slow_l0_cost_per_flushed_byte() {
     // Per ratio: (stream, f, O) → the costs over seeds, and the outcome extremes.
     let mut maxima = [0.0f64; 3];
     let mut rows = Vec::new();

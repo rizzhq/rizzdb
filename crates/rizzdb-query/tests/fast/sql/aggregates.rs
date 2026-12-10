@@ -289,7 +289,7 @@ fn phase45_having_clause() {
 /// than a batch, keys that repeat within and across batches, on both storages; and the
 /// groups in an order, all of them and the first few.
 #[test]
-fn group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
+fn slow_group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
     let engine = Engine::create(Arc::new(SimVfs::new(9109)), EngineConfig::default()).unwrap();
     let n = 20_000i64;
     // id -> (k: 0..3000 or NULL, s: text of 7 or NULL, v)

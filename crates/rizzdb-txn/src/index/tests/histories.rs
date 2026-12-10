@@ -12,7 +12,7 @@ use super::*;
 /// lookup equals a filtered scan (review of items 1–2, M1). Seeds through
 /// `for_each_seed`, not proptest (spec note 4).
 #[test]
-fn dirty_on_change_matches_a_model_on_every_storage() {
+fn slow_dirty_on_change_matches_a_model_on_every_storage() {
     use crate::RowStorage;
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         rizzdb_seed::for_each_seed(4, |seed| {
@@ -27,7 +27,7 @@ fn dirty_on_change_matches_a_model_on_every_storage() {
 /// (logged). A put or patch that keeps the band is skipped and counted even when `cat`
 /// changes; a crossing enters D; lookups by band equal a filtered scan.
 #[test]
-fn dirty_on_change_by_band_matches_a_model_on_every_storage() {
+fn slow_dirty_on_change_by_band_matches_a_model_on_every_storage() {
     use crate::RowStorage;
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         rizzdb_seed::for_each_seed(4, |seed| {
@@ -244,7 +244,7 @@ fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) 
 /// keeping in `D_p` exactly the rows the model allows (those changed after the horizon
 /// stay), and with no pin it empties every D.
 #[test]
-fn two_positions_match_a_model_of_one_dirty_set_each() {
+fn slow_two_positions_match_a_model_of_one_dirty_set_each() {
     use crate::RowStorage;
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         rizzdb_seed::for_each_seed(4, |seed| two_position_history(storage, seed));
@@ -464,7 +464,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
 /// crossed (its retained version's band), and after the pin only the latest band; an
 /// install raises the index-wide `lower`.
 #[test]
-fn prunes_run_per_position_with_their_own_trigger() {
+fn slow_prunes_run_per_position_with_their_own_trigger() {
     let e = Engine::create(
         std::sync::Arc::new(SimVfs::new(8)),
         EngineConfig {

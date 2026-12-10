@@ -827,7 +827,7 @@ fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
 /// directory with `load_representations = false` (rebuilt). The seeds cycle the LSM, reference
 /// and column storages. Seeded: `RIZZDB_SEED`.
 #[test]
-fn representations_load_across_reopens_like_a_rebuilt_engine() {
+fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
     let seeds: Vec<u64> = match std::env::var("RIZZDB_SEED") {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => (0..12).collect(),

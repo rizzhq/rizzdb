@@ -172,7 +172,7 @@ fn filled(e: &Engine, name: &str, rows: i64) -> TableId {
 /// manifest totals and the same flushes, compactions and installs whether the simulated clock
 /// advances 1 ms or 1 s per commit (regression test against time-based age freezes).
 #[test]
-fn storage_bytes_ignore_the_clock() {
+fn slow_storage_bytes_ignore_the_clock() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {
         let fast = clock_run(storage, Duration::from_millis(1));
         let slow = clock_run(storage, Duration::from_secs(1));
@@ -309,7 +309,7 @@ fn deleted_table_reclaims_when_idle() {
 /// never idle, so it makes no idle push-down from level 0 however tombstone-heavy its level 0
 /// is; its tombstones leave with the byte rule's L0 → L1 merges.
 #[test]
-fn push_downs_are_not_per_flush() {
+fn slow_push_downs_are_not_per_flush() {
     let vfs = SimVfs::new(42);
     let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, small())).unwrap();
     let t = filled(&e, "t", 400);
@@ -345,7 +345,7 @@ fn push_downs_are_not_per_flush() {
 /// at every moment, so it makes no idle push-down; written once per 2.1 C, it has idle intervals,
 /// and its idle push-downs write at most a quarter of the WAL appended (the cost limit).
 #[test]
-fn trickle_table_is_not_idle() {
+fn slow_trickle_table_is_not_idle() {
     for (every, idle) in [(105, false), (210, true)] {
         let vfs = SimVfs::new(43);
         let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, small())).unwrap();
@@ -515,7 +515,7 @@ fn explicit_idle_mark_expires_at_the_next_write_or_flush() {
 /// (at most `LEVELS` moves per entry plus one per level-0 run; every write is at most one entry
 /// per tree), and every hold outside the commit section stays within ADR-0019's work bound.
 #[test]
-fn delete_heavy_l0_terminates() {
+fn slow_delete_heavy_l0_terminates() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {
         let mut cfg = config(storage, LsmConfig::tiny());
         cfg.lock_stats = true;

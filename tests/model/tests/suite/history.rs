@@ -304,7 +304,7 @@ fn check_history(seed: u64, counts: &mut Counts) {
 }
 
 #[test]
-fn random_histories_match_shadow() {
+fn slow_random_histories_match_shadow() {
     let mut counts = Counts::default();
     seed::for_each_seed(HISTORIES, |seed| check_history(seed, &mut counts));
     eprintln!("{counts:#?}");

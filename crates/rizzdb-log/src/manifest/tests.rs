@@ -271,7 +271,7 @@ proptest! {
     /// derived kinds 4 and 5 mixed) round-trips; `decode_outcome` dispatches on the magic;
     /// `min_replay_from` and `files()` include persisted derived entries (kind 5) only.
     #[test]
-    fn manifest_v2_round_trips(m in manifest(true, 6, 4)) {
+    fn slow_manifest_v2_round_trips(m in manifest(true, 6, 4)) {
         let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
         prop_assert_eq!(ManifestV2::decode_checked(&name(&m), &bytes), Ok(m.clone()));
         prop_assert_eq!(ManifestV2::decode(&name(&m), &bytes), Some(m.clone()));
@@ -312,7 +312,7 @@ proptest! {
 
     /// Every truncation and every single-bit flip of a manifest is rejected.
     #[test]
-    fn manifest_v2_truncations_and_bit_flips_are_rejected(m in manifest(false, 3, 2)) {
+    fn slow_manifest_v2_truncations_and_bit_flips_are_rejected(m in manifest(false, 3, 2)) {
         let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
         let name = name(&m);
         for cut in 0..bytes.len() {
@@ -331,7 +331,7 @@ proptest! {
 
     /// The same with large keys (about 1 KB): every truncation and bit flip is rejected.
     #[test]
-    fn manifest_v2_with_large_keys_rejects_truncations_and_bit_flips(m in manifest(true, 2, 1)) {
+    fn slow_manifest_v2_with_large_keys_rejects_truncations_and_bit_flips(m in manifest(true, 2, 1)) {
         let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
         let name = name(&m);
         for cut in 0..bytes.len() {
@@ -835,7 +835,7 @@ fn large_key_manifest_rejects_truncations_and_bit_flips() {
 /// A file above 64 MiB is never written (a roll comes first), so it is corruption,
 /// reported unread, not a fallback.
 #[test]
-fn oversized_manifest_is_corruption_unread() {
+fn slow_oversized_manifest_is_corruption_unread() {
     let vfs = SimVfs::new(0);
     let m = base();
     let mut f = vfs.create(&manifest_name(5)).unwrap();

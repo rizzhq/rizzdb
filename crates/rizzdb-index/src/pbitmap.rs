@@ -881,7 +881,7 @@ mod tests {
         /// `and_len` and `iter_and` equal the treemap intersection, also for bitmaps that
         /// share chunks.
         #[test]
-        fn intersections_match(a in ops(), b in ops(), share in any::<bool>()) {
+        fn slow_intersections_match(a in ops(), b in ops(), share in any::<bool>()) {
             let (x, mx) = build(&a);
             let (mut y, mut my) = build(&b);
             if share {
@@ -991,7 +991,7 @@ mod tests {
         /// chunks), `and`, `and_not`, `or`, `len`, `contains`, `iter`, and `and_len` against a
         /// `PBitmap`, with values around chunk boundaries; no result holds an empty chunk.
         #[test]
-        fn candidates_match_btreeset(
+        fn slow_candidates_match_btreeset(
             a in ops(),
             b in ops(),
             c in ops(),

@@ -425,7 +425,7 @@ fn updated_in(k: i64, round: i64) -> bool {
 /// at most one group's needed chunks per source and one output chunk, within
 /// `21 × (524 288 + 66) + 1 024 × 32 + 65 536` bytes (≈ 11.11 MB).
 #[test]
-fn scan_memory_is_bounded_with_deep_sources() {
+fn slow_scan_memory_is_bounded_with_deep_sources() {
     let slots = 8;
     let mut lsm = LsmConfig::standard();
     lsm.group_entries = [256, 256];
@@ -512,7 +512,7 @@ fn narrow_row(k: i64, round: i64, slots: usize) -> Row {
 /// needed chunks, within `65 536 + 66 + L + 32 768 + 65 536` bytes, `L` the last sequence's
 /// encoded bytes as `GroupBuilder::last_sequence_bytes` reports them for the same entries.
 #[test]
-fn scan_memory_is_bounded_with_a_long_last_sequence() {
+fn slow_scan_memory_is_bounded_with_a_long_last_sequence() {
     let slots = 8;
     let mut lsm = LsmConfig::standard();
     lsm.group_entries = [1 << 16, 1 << 16];
@@ -1315,7 +1315,7 @@ fn a_cluster_s_column_chunks_are_read_together() {
 /// exact read/byte counters, and surface `Io` errors cleanly.
 #[test]
 #[allow(clippy::disallowed_methods)]
-fn parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors() {
+fn slow_parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors() {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 

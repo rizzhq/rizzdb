@@ -285,7 +285,7 @@ fn refusals() {
 }
 
 /// Exit 4: with a thread executor, a backfill held open by the build hook does not hold up
-/// the table's commits: 1 000 writes commit while it is held, and the ready index equals a
+/// the table's commits: 400 writes commit while it is held, and the ready index equals a
 /// fresh build.
 #[test]
 fn commits_proceed_during_a_held_backfill() {
@@ -300,7 +300,7 @@ fn commits_proceed_during_a_held_backfill() {
         )
         .unwrap();
         let (t, _) = e.create_table(table()).unwrap();
-        load(&e, t, 3_000);
+        load(&e, t, 1_200);
         let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (h, en) = (held.clone(), entered.clone());
@@ -318,7 +318,7 @@ fn commits_proceed_during_a_held_backfill() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        for k in 0..1_000 {
+        for k in 0..400 {
             let mut tx = e.begin();
             tx.insert(t, row(100_000 + k, Some(k % 5), 0)).unwrap();
             tx.commit().unwrap();

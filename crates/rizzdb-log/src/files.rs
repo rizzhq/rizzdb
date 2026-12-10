@@ -458,7 +458,7 @@ mod tests {
         /// System and table envelopes round-trip any body; every truncation and every
         /// single-bit flip is detected (`CheckpointCorrupted`).
         #[test]
-        fn envelope_round_trip_truncation_and_bit_flips(
+        fn slow_envelope_round_trip_truncation_and_bit_flips(
             body in prop::collection::vec(any::<u8>(), 0..64),
             count in any::<u64>(),
             id in 1u64..5_000,

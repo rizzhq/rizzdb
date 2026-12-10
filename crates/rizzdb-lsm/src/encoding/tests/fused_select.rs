@@ -187,7 +187,7 @@ fn fold(
 /// rule. G10 (RLE) is item A8's.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn fused_check_folds_contiguous_slices() {
+fn slow_fused_check_folds_contiguous_slices() {
     let mut encodings = std::collections::BTreeSet::new();
     for t in TYPES {
         for (wide, nullable) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -728,7 +728,7 @@ fn select_equals_decode(c: &ValueChunk, cuts: &[usize], (lo, hi): (i64, i64)) {
 /// (a G7 overflow), random and extreme deltas, bounds at the extremes and around the base and the
 /// values, over two slices, appending to a non-empty `kept` and `out`.
 #[test]
-fn select_i64_equals_decode_on_structural_chunks_of_every_width() {
+fn slow_select_i64_equals_decode_on_structural_chunks_of_every_width() {
     use rand::{RngExt, SeedableRng};
     let seed = rizzdb_seed::env_seed().unwrap_or(0x9E37_79B9_7F4A_7C15);
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);

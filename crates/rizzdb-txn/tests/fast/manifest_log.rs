@@ -140,7 +140,7 @@ fn work_checked(e: &Engine, t: TableId, u: TableId, from: i64, check: &dyn Fn(&s
 /// extensions, checkpoints and their cleanups make no `Vfs::list` call, on row and
 /// column-primary tables under tiny settings.
 #[test]
-fn installs_and_cleanups_list_nothing() {
+fn slow_installs_and_cleanups_list_nothing() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {
         let vfs = SimVfs::new(11);
         let e = Engine::create(shared(&vfs), tiny(storage)).unwrap();
@@ -270,7 +270,7 @@ fn flush_bytes(others: usize, flushes: usize) -> (u64, usize) {
 /// `flush_edit_bytes_ignore_other_runs` (exit 1; fails before item 26a/3): a flush install of
 /// one table writes the same manifest bytes whether other tables hold 10 or 2 000 runs.
 #[test]
-fn flush_edit_bytes_ignore_other_runs() {
+fn slow_flush_edit_bytes_ignore_other_runs() {
     let (few, few_runs) = flush_bytes(1, 5);
     let (many, many_runs) = flush_bytes(100, 10);
     assert_eq!((few_runs, many_runs), (10, 2_000));
@@ -310,7 +310,7 @@ fn same(e: &Engine, vfs: &SimVfs, ctx: &str) {
 /// a reopen, the engine's manifest is the newest valid one on disk and the one a crash keeps,
 /// with every file it names present after the crash.
 #[test]
-fn memory_equals_disk_after_every_step() {
+fn slow_memory_equals_disk_after_every_step() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {
         let vfs = SimVfs::new(13);
         let e = Engine::create(shared(&vfs), tiny(storage)).unwrap();

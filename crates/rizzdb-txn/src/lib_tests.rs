@@ -156,42 +156,38 @@ fn wait_until_covered_times_out_on_sim_clock() {
         ..EngineConfig::default()
     });
     let (p, _) = e.create_index("i", TableId::ZERO, ColumnId::ZERO).unwrap();
+    let started = std::sync::atomic::AtomicBool::new(false);
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
+            started.store(true, Ordering::Release);
             let covered = e.wait_for_index(p, e.visible_ts(), std::time::Duration::from_secs(3600));
             done.store(true, Ordering::Release);
             covered
         });
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::yield_now();
         assert!(
             !done.load(Ordering::Acquire),
             "real time does not time it out"
         );
-        // The waiter takes its deadline from the clock when it starts, before or (on a loaded
-        // host) after the first advance: one more advance past the timeout ends the wait in
-        // either case, so at most two are needed.
-        let finishes = || {
-            // Up to 5 s of real time for the waiter to see the clock and return.
-            for _ in 0..5_000 {
-                if waiter.is_finished() {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            waiter.is_finished()
-        };
+        // Advance the simulated clock past the timeout on each poll tick so that even if the OS
+        // delayed scheduling the waiter between `started` and sampling its deadline inside
+        // `wait_for_index`, the next 1 ms tick moves past the deadline without stalling 5 s.
         let past_timeout = std::time::Duration::from_secs(3601);
-        clock.advance(past_timeout);
-        if !finishes() {
+        for _ in 0..5_000 {
             clock.advance(past_timeout);
-            finishes();
+            if waiter.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         if !waiter.is_finished() {
-            // Release the waiter so that the scope can join it, then fail (not hang).
             clock.advance(std::time::Duration::from_secs(u64::from(u32::MAX)));
             let _ = waiter.join();
-            panic!("the wait did not end after two advances past its timeout");
+            panic!("the wait did not end after advancing SimClock past its timeout");
         }
         assert!(!waiter.join().unwrap(), "timed out");
     });

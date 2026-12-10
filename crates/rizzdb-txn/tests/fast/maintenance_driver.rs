@@ -541,7 +541,7 @@ fn a_coverage_wait_ends_when_the_index_is_dropped() {
 /// default clock): a few seconds.
 #[test]
 #[allow(clippy::disallowed_methods)] // a temporary directory; the run's real-time bound
-fn the_default_configuration_runs_unattended() {
+fn slow_the_default_configuration_runs_unattended() {
     let dir = std::env::temp_dir().join(format!("rizzdb-unattended-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let vfs = Arc::new(rizzdb_log::StdVfs::new(&dir).unwrap());

@@ -658,7 +658,7 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
 /// calibrated unbounded ordered-index cost model switches column-primary wide counts to
 /// `TableColumnsScan` and keeps row-primary counts on `OrderedIndex`.
 #[test]
-fn ordered_index_single_cursor_count_and_cost_crossover() {
+fn slow_ordered_index_single_cursor_count_and_cost_crossover() {
     for storage in ["column", "row"] {
         let e = Engine::create(
             Arc::new(SimVfs::new(9791)),
