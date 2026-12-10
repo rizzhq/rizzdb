@@ -142,6 +142,35 @@ impl IndexWriter {
                 }
             }
         }
+        let mut expected_refs: BTreeMap<u32, u64> = BTreeMap::new();
+        position.latest().for_each_known(|_seq, code| {
+            *expected_refs.entry(code).or_default() += 1;
+        });
+        for codes in position.dirty_values().values() {
+            for &code in codes {
+                *expected_refs.entry(code).or_default() += 1;
+            }
+        }
+        for code in 0..position.codes().allocated_len() {
+            let want = expected_refs.get(&code).copied().unwrap_or(0);
+            assert_eq!(
+                position.codes().refs(code),
+                want,
+                "position {p} code {code}: refcount mismatch"
+            );
+            if want > 0 {
+                assert!(
+                    position.codes().is_live(code),
+                    "position {p} code {code}: referenced code not live"
+                );
+            } else if position.codes().is_live(code) {
+                let v = position.codes().value(code);
+                assert!(
+                    self.root().positions[p].bitmaps.contains_key(v),
+                    "position {p} code {code}: unreferenced code {v:?} was not reclaimed"
+                );
+            }
+        }
     }
 }
 
@@ -171,7 +200,7 @@ pub fn exact_root_codes(
     for (seq, codes) in rows {
         debug_assert_eq!(codes.len(), positions, "one code per position");
         for (p, code) in codes.iter().enumerate() {
-            insert_bit(&mut position_mut(&mut root.positions, p).bitmaps, code, seq);
+            insert_bit(position_mut(&mut root.positions, p), code, seq);
         }
         root.rows += 1;
     }

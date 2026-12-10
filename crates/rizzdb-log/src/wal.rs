@@ -13,7 +13,7 @@ use crate::codec::{
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
-use crate::vfs::{SyncHandle, Vfs, VfsFile};
+use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
 /// Maximum encoded record size.
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
@@ -261,6 +261,7 @@ impl SegmentList {
 }
 
 /// A CRC-valid frame's payload, total length and `synced_through`.
+#[cfg(test)]
 fn checked_frame<'d>(
     data: &'d [u8],
     pos: usize,
@@ -322,13 +323,255 @@ pub fn frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
     Ok(pos)
 }
 
+/// Default streaming read window for WAL segment readers and probes (`1 MiB`).
+pub const WAL_READ_WINDOW: usize = 1 << 20;
+
+const MIN_PLAUSIBLE_PAYLOAD: usize = 11;
+const MIN_PLAUSIBLE_FRAME: usize = FRAME_HEADER + MIN_PLAUSIBLE_PAYLOAD;
+
+/// Sliding read-only window over a WAL segment file so replay, truncation loss scans, and
+/// directory probes never materialize an entire preallocated segment in memory at once.
+struct SegmentWindow<'f> {
+    file: &'f dyn VfsReadFile,
+    file_len: u64,
+    window_size: usize,
+    buf_offset: u64,
+    buf: Vec<u8>,
+}
+
+impl<'f> SegmentWindow<'f> {
+    fn open(file: &'f dyn VfsReadFile, window_size: usize) -> Result<Self> {
+        Ok(Self {
+            file,
+            file_len: file.len()?,
+            window_size: window_size.max(HEADER_LEN),
+            buf_offset: 0,
+            buf: Vec::new(),
+        })
+    }
+
+    fn slice_at(&mut self, pos: u64, need: usize) -> Result<&[u8]> {
+        if pos >= self.file_len || need == 0 {
+            return Ok(&[]);
+        }
+        let avail = usize::try_from(self.file_len - pos).unwrap_or(usize::MAX);
+        let want = need.min(avail);
+        if let Some(rel) = pos
+            .checked_sub(self.buf_offset)
+            .and_then(|d| usize::try_from(d).ok())
+            && rel
+                .checked_add(want)
+                .is_some_and(|end| end <= self.buf.len())
+        {
+            return Ok(&self.buf[rel..rel + want]);
+        }
+        let read_len = want.max(self.window_size).min(avail);
+        self.buf = self.file.read_at(pos, read_len)?;
+        self.buf_offset = pos;
+        let got = want.min(self.buf.len());
+        Ok(&self.buf[..got])
+    }
+
+    fn all_zero_from(&mut self, mut pos: u64) -> Result<bool> {
+        while pos < self.file_len {
+            if let Some(rel) = pos
+                .checked_sub(self.buf_offset)
+                .and_then(|d| usize::try_from(d).ok())
+                && rel < self.buf.len()
+            {
+                if self.buf[rel..].iter().any(|b| *b != 0) {
+                    return Ok(false);
+                }
+                pos = self.buf_offset + self.buf.len() as u64;
+                continue;
+            }
+            let avail = usize::try_from(self.file_len - pos).unwrap_or(self.window_size);
+            let step = self.window_size.min(avail);
+            let chunk = self.slice_at(pos, step)?;
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.iter().any(|b| *b != 0) {
+                return Ok(false);
+            }
+            pos += chunk.len() as u64;
+        }
+        Ok(true)
+    }
+
+    /// Validates the frame starting at `pos` against `header`. On `Ok(Some((payload_len, synced)))`,
+    /// the frame's payload remains resident in `self.buf` and can be borrowed via
+    /// [`Self::frame_payload`].
+    fn checked_frame_at(
+        &mut self,
+        pos: u64,
+        header: &SegmentHeader,
+    ) -> Result<Option<(usize, Timestamp)>> {
+        if pos
+            .checked_add(FRAME_HEADER as u64)
+            .is_none_or(|end| end > self.file_len)
+        {
+            return Ok(None);
+        }
+        let fh = self.slice_at(pos, FRAME_HEADER)?;
+        if fh.len() < FRAME_HEADER {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([fh[0], fh[1], fh[2], fh[3]]) as usize;
+        if len == 0 || len > MAX_RECORD {
+            return Ok(None);
+        }
+        let total = FRAME_HEADER + len;
+        if pos
+            .checked_add(total as u64)
+            .is_none_or(|end| end > self.file_len)
+        {
+            return Ok(None);
+        }
+        let frame = self.slice_at(pos, total)?;
+        if frame.len() < total {
+            return Ok(None);
+        }
+        let crc = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        let payload = &frame[FRAME_HEADER..total];
+        if header.frame_crc(&frame[..4], &frame[8..16], payload) != crc {
+            return Ok(None);
+        }
+        let synced = u64::from_le_bytes(frame[8..16].try_into().expect("8 bytes"));
+        Ok(Some((len, Timestamp::new(synced))))
+    }
+
+    fn frame_payload(&self, pos: u64, payload_len: usize) -> &[u8] {
+        let rel = usize::try_from(pos - self.buf_offset).expect("frame buffered");
+        &self.buf[rel + FRAME_HEADER..rel + FRAME_HEADER + payload_len]
+    }
+}
+
+/// Owned counterpart of [`SegmentWindow`] so [`WalReader`] can keep one open segment across
+/// [`WalReader::next_entry`] calls without self-referential borrows.
+struct OwnedSegmentWindow {
+    file: Box<dyn VfsReadFile>,
+    file_len: u64,
+    window_size: usize,
+    buf_offset: u64,
+    buf: Vec<u8>,
+}
+
+impl OwnedSegmentWindow {
+    fn open(file: Box<dyn VfsReadFile>, window_size: usize) -> Result<Self> {
+        let file_len = file.len()?;
+        Ok(Self {
+            file,
+            file_len,
+            window_size: window_size.max(HEADER_LEN),
+            buf_offset: 0,
+            buf: Vec::new(),
+        })
+    }
+
+    fn with<R>(&mut self, f: impl FnOnce(&mut SegmentWindow<'_>) -> Result<R>) -> Result<R> {
+        let buf_offset = std::mem::take(&mut self.buf_offset);
+        let buf = std::mem::take(&mut self.buf);
+        let mut win = SegmentWindow {
+            file: &*self.file,
+            file_len: self.file_len,
+            window_size: self.window_size,
+            buf_offset,
+            buf,
+        };
+        let res = f(&mut win);
+        self.buf_offset = win.buf_offset;
+        self.buf = win.buf;
+        res
+    }
+}
+
+fn plausible_frame_head(h: &[u8], remaining_from_pos: u64, last_ts: Timestamp) -> bool {
+    if h.len() < MIN_PLAUSIBLE_FRAME {
+        return false;
+    }
+    let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+    let p = &h[FRAME_HEADER..];
+    let mut ts = [0; 8];
+    ts.copy_from_slice(&p[3..11]);
+    (MIN_PLAUSIBLE_PAYLOAD..=MAX_RECORD).contains(&len)
+        && (FRAME_HEADER + len) as u64 <= remaining_from_pos
+        && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
+        && (p[2] == KIND_VERSION || (p[1] == KIND_CATALOG && p[2] == CATALOG_KIND_VERSION_2))
+        && u64::from_le_bytes(ts) > last_ts.get()
+}
+
+/// Streaming check of whether `file` may hold acknowledged WAL data (`ADR-0018`), bounded to
+/// [`WAL_READ_WINDOW`] bytes of buffer regardless of preallocated segment size.
+pub(crate) fn file_holds_data(file: &dyn VfsReadFile) -> Result<bool> {
+    file_holds_data_windowed(file, WAL_READ_WINDOW)
+}
+
+fn file_holds_data_windowed(file: &dyn VfsReadFile, window_size: usize) -> Result<bool> {
+    let mut win = SegmentWindow::open(file, window_size)?;
+    let head = win.slice_at(0, HEADER_LEN)?.to_vec();
+    match classify(&head) {
+        SegmentClass::Current(h) => {
+            valid_frame_after_window(&mut win, HEADER_LEN as u64, Timestamp::ZERO, &h)
+        }
+        SegmentClass::Other(1) => Ok(!win.all_zero_from(16)?),
+        SegmentClass::Other(_) => Ok(true),
+        SegmentClass::Invalid => {
+            let area = if head.get(7) == Some(&1) {
+                16
+            } else {
+                HEADER_LEN as u64
+            };
+            Ok(!win.all_zero_from(area)?)
+        }
+    }
+}
+
+fn valid_frame_after_window(
+    win: &mut SegmentWindow<'_>,
+    from: u64,
+    last_ts: Timestamp,
+    header: &SegmentHeader,
+) -> Result<bool> {
+    let file_len = win.file_len;
+    let mut pos = from;
+    while pos + (MIN_PLAUSIBLE_FRAME as u64) <= file_len {
+        let mut head = [0u8; MIN_PLAUSIBLE_FRAME];
+        {
+            let slice = win.slice_at(pos, MIN_PLAUSIBLE_FRAME)?;
+            if slice.len() < MIN_PLAUSIBLE_FRAME {
+                break;
+            }
+            head.copy_from_slice(slice);
+        }
+        if head[..4] == [0, 0, 0, 0]
+            && let Some(rel) = pos
+                .checked_sub(win.buf_offset)
+                .and_then(|d| usize::try_from(d).ok())
+        {
+            // Fast-skip zero runs inside the already-buffered window (`len == 0` can never start a
+            // plausible frame).
+            let zeros = win.buf[rel..].iter().take_while(|&&b| b == 0).count();
+            pos += zeros.saturating_sub(3).max(1) as u64;
+            continue;
+        }
+        if plausible_frame_head(&head, file_len - pos, last_ts)
+            && win.checked_frame_at(pos, header)?.is_some()
+        {
+            return Ok(true);
+        }
+        pos += 1;
+    }
+    Ok(false)
+}
+
 /// Whether a segment's bytes may hold acknowledged data, by its class ([`classify`]): a current
 /// header followed by a CRC-valid frame (not decoded: any payload format,
 /// [`valid_frame_after`]); an older or newer segment, whatever follows (a header-only or
 /// preallocated one too); a P0 segment (byte 7 = 1) with a non-zero byte after its 16-byte
 /// header; an invalid header that is not a torn empty segment (non-zero bytes after the header
-/// area). The last three are conservative: their frames, format or salt are not checked, and
-/// [`read_wal`] refuses or reports them, so a caller must not treat the segment as empty.
+/// area).
+#[cfg(test)]
 pub(crate) fn segment_holds_data(data: &[u8]) -> bool {
     match classify(data) {
         SegmentClass::Current(h) => valid_frame_after(data, HEADER_LEN, Timestamp::ZERO, &h),
@@ -340,62 +583,64 @@ pub(crate) fn segment_holds_data(data: &[u8]) -> bool {
 }
 
 /// Cheap pre-filter before the CRC: whether a frame starting at `pos` could hold a record after
-/// `last_ts`. Byte 1 of the payload is a known kind, byte 2 a known `kind_version`, `commit_ts`
-/// at 3 (minimum payload 11 bytes). Byte 0, the payload format, is not filtered: a
-/// CRC-valid frame of any payload format holds data, and the reader refuses one of another
-/// format.
+/// `last_ts`.
+#[cfg(test)]
 fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp) -> bool {
-    const MIN_PAYLOAD: usize = 11;
-    let Some(h) = data.get(pos..pos + FRAME_HEADER + MIN_PAYLOAD) else {
+    let Some(h) = data.get(pos..pos + MIN_PLAUSIBLE_FRAME) else {
         return false;
     };
-    let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
-    let p = &h[FRAME_HEADER..];
-    let mut ts = [0; 8];
-    ts.copy_from_slice(&p[3..11]);
-    (MIN_PAYLOAD..=MAX_RECORD).contains(&len)
-        && pos + FRAME_HEADER + len <= data.len()
-        && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
-        && (p[2] == KIND_VERSION || (p[1] == KIND_CATALOG && p[2] == CATALOG_KIND_VERSION_2))
-        && u64::from_le_bytes(ts) > last_ts.get()
+    plausible_frame_head(h, (data.len() - pos) as u64, last_ts)
 }
 
-/// Whether any CRC-valid frame of a segment with `header` starts at or after `from`,
-/// considering only frames whose record could follow `last_ts`. The record is not decoded: a
-/// frame of another payload format holds an older or a newer database's acknowledged data, and
-/// one of this format that does not decode is corruption, which [`read_wal`] reports.
+#[cfg(test)]
 fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
     (from..data.len()).any(|pos| {
         plausible_frame(data, pos, last_ts) && checked_frame(data, pos, header).is_some()
     })
 }
 
-/// The torn-group rule (ADR-0023 decision 5) for an invalid frame at `pos` of the last segment,
-/// after the valid frames up to `last_ts` (N): the number of valid frames after it (the frames
-/// lost after the tear) if every one holds a record above N + 1 with `synced_through < N + 1`
-/// (frame N + 1 was never known durable when they were appended); `None` otherwise
-/// (corruption). A CRC-valid frame after the tear that does not decode is corruption too, and
-/// one of another payload format is `UnsupportedFormat` naming segment `name` (`Err`), as at the
-/// frame position itself.
-fn torn_group(
+/// Streaming torn-group rule (ADR-0023 decision 5) for an invalid frame at `pos` of the last
+/// segment, after the valid frames up to `last_ts` (N): returns the number of valid frames after
+/// `pos` if every one holds a record above `N + 1` with `synced_through < N + 1`, or `None` on
+/// corruption.
+fn torn_group_window(
     name: &str,
-    data: &[u8],
-    pos: usize,
+    win: &mut SegmentWindow<'_>,
+    pos: u64,
     last_ts: Timestamp,
     header: &SegmentHeader,
 ) -> Result<Option<u64>> {
+    let file_len = win.file_len;
     let torn = last_ts.next();
-    let mut lost = 0;
+    let mut lost = 0u64;
     let mut at = pos + 1;
-    while at < data.len() {
-        if !plausible_frame(data, at, last_ts) {
+    while at + (MIN_PLAUSIBLE_FRAME as u64) <= file_len {
+        let mut h = [0u8; MIN_PLAUSIBLE_FRAME];
+        {
+            let slice = win.slice_at(at, MIN_PLAUSIBLE_FRAME)?;
+            if slice.len() < MIN_PLAUSIBLE_FRAME {
+                break;
+            }
+            h.copy_from_slice(slice);
+        }
+        if h[..4] == [0, 0, 0, 0]
+            && let Some(rel) = at
+                .checked_sub(win.buf_offset)
+                .and_then(|d| usize::try_from(d).ok())
+        {
+            let zeros = win.buf[rel..].iter().take_while(|&&b| b == 0).count();
+            at += zeros.saturating_sub(3).max(1) as u64;
+            continue;
+        }
+        if !plausible_frame_head(&h, file_len - at, last_ts) {
             at += 1;
             continue;
         }
-        let Some((payload, len, synced)) = checked_frame(data, at, header) else {
+        let Some((plen, synced)) = win.checked_frame_at(at, header)? else {
             at += 1;
             continue;
         };
+        let payload = win.frame_payload(at, plen);
         if let Some(e) = payload_format_error(name, payload) {
             return Err(e);
         }
@@ -406,15 +651,12 @@ fn torn_group(
             return Ok(None);
         }
         lost += 1;
-        at += len;
+        at += (FRAME_HEADER + plen) as u64;
     }
     Ok(Some(lost))
 }
 
-/// Whether a segment whose header is invalid can be a torn empty last segment: every byte after
-/// the header area is zero, since the writer syncs the header before appending any frame.
-/// The area is 28 bytes, or 16 when byte 7 is 1 (a P0 header's length; with the magic such a
-/// segment is P0, never invalid, so this is the area of a header without the magic).
+#[cfg(test)]
 fn torn_header(data: &[u8]) -> bool {
     let area = if data.get(7) == Some(&1) {
         16
@@ -425,10 +667,19 @@ fn torn_header(data: &[u8]) -> bool {
         .is_none_or(|rest| rest.iter().all(|b| *b == 0))
 }
 
-fn corrupted(file: &str, offset: usize, reason: impl Into<String>) -> Error {
+fn torn_header_window(head: &[u8], win: &mut SegmentWindow<'_>) -> Result<bool> {
+    let area = if head.get(7) == Some(&1) {
+        16
+    } else {
+        HEADER_LEN as u64
+    };
+    win.all_zero_from(area)
+}
+
+fn corrupted_at(file: &str, offset: u64, reason: impl Into<String>) -> Error {
     Error::WalCorrupted {
         file: file.to_owned(),
-        offset: offset as u64,
+        offset,
         reason: reason.into(),
     }
 }
@@ -455,19 +706,21 @@ pub struct WalScan {
     pub lost_after_tear: u64,
 }
 
-/// Reads all records with `commit_ts > after`: every segment of a [`WalReader`], collected.
+/// Reads all records with `commit_ts > after`: every entry of a [`WalReader`], collected.
 pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
     let mut reader = WalReader::new(vfs, after)?;
-    let mut scan = WalScan::default();
-    while let Some(segment) = reader.next_segment()? {
-        scan.entries.extend(segment.entries);
-        scan.torn_tail |= segment.torn_tail;
-        scan.lost_after_tear += segment.lost_after_tear;
+    let mut entries = Vec::new();
+    while let Some(entry) = reader.next_entry()? {
+        entries.push(entry);
     }
-    Ok(scan)
+    Ok(WalScan {
+        entries,
+        torn_tail: reader.torn_tail(),
+        lost_after_tear: reader.lost_after_tear(),
+    })
 }
 
-/// One segment as read by a [`WalReader`].
+/// One segment as read by [`WalReader::next_segment`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalSegment {
     /// The segment's file name.
@@ -483,20 +736,52 @@ pub struct WalSegment {
     pub lost_after_tear: u64,
 }
 
-/// The WAL as a segment iterator (replay memory is bounded to one segment): the header,
-/// frame, density, torn-tail and format rules of [`read_wal`],
-/// applied one segment at a time. Segments whose every record is at or below `after` are
-/// skipped unread.
+struct ActiveSegment {
+    name: String,
+    name_ts: Timestamp,
+    last: bool,
+    header: SegmentHeader,
+    seg_next: Timestamp,
+    pos: u64,
+    win: OwnedSegmentWindow,
+}
+
+enum OpenSegmentOutcome {
+    Opened(ActiveSegment),
+    TornHeader {
+        name: String,
+        first_commit_ts: Timestamp,
+    },
+    End,
+}
+
+enum FrameStep {
+    Entry(WalEntry),
+    SegmentDone {
+        torn_tail: bool,
+        lost_after_tear: u64,
+    },
+}
+
+/// Streaming WAL reader: applies the header, frame, density, torn-tail, and format rules of
+/// [`read_wal`] using a bounded [`WAL_READ_WINDOW`] sliding window, yielding either one record at
+/// a time ([`WalReader::next_entry`]) or one segment at a time ([`WalReader::next_segment`]).
+/// Segments whose every record is at or below `after` are skipped unread.
 pub struct WalReader<'a> {
     vfs: &'a dyn Vfs,
     after: Timestamp,
     segments: Vec<(Timestamp, String)>,
-    /// Index of the next segment to look at.
+    /// Index of the next segment to open.
     next: usize,
     /// The next record timestamp a read segment must reach.
     expected: Timestamp,
     first_read: bool,
     done: bool,
+    window_size: usize,
+    active: Option<ActiveSegment>,
+    torn_tail: bool,
+    lost_after_tear: u64,
+    last_segment: Option<(Timestamp, String)>,
 }
 
 impl<'a> WalReader<'a> {
@@ -506,6 +791,16 @@ impl<'a> WalReader<'a> {
     ///
     /// The listing's I/O error.
     pub fn new(vfs: &'a dyn Vfs, after: Timestamp) -> Result<Self> {
+        Self::with_window_size(vfs, after, WAL_READ_WINDOW)
+    }
+
+    /// [`WalReader::new`] with a custom read window size (tests use small windows to exercise
+    /// multi-window boundary crossings).
+    pub fn with_window_size(
+        vfs: &'a dyn Vfs,
+        after: Timestamp,
+        window_size: usize,
+    ) -> Result<Self> {
         Ok(Self {
             vfs,
             after,
@@ -514,7 +809,122 @@ impl<'a> WalReader<'a> {
             expected: after.next(),
             first_read: true,
             done: false,
+            window_size: window_size.max(HEADER_LEN),
+            active: None,
+            torn_tail: false,
+            lost_after_tear: 0,
+            last_segment: None,
         })
+    }
+
+    /// Whether the last segment ended in a torn frame or a torn header.
+    pub fn torn_tail(&self) -> bool {
+        self.torn_tail
+    }
+
+    /// Valid frames dropped after an accepted tear (`ADR-0023` decision 5).
+    pub fn lost_after_tear(&self) -> u64 {
+        self.lost_after_tear
+    }
+
+    /// Name of the most recently opened segment, if any.
+    pub fn last_segment_name(&self) -> Option<&str> {
+        self.last_segment.as_ref().map(|(_, n)| n.as_str())
+    }
+
+    /// `first_commit_ts` of the most recently opened segment, if any.
+    pub fn current_segment_first_ts(&self) -> Option<Timestamp> {
+        self.last_segment.as_ref().map(|(ts, _)| *ts)
+    }
+
+    /// Streams the next record with `commit_ts > after` one frame at a time without buffering a
+    /// whole segment's bytes or decoded records in memory. Returns `Ok(None)` at the end of the
+    /// WAL or after an accepted torn tail.
+    ///
+    /// # Errors
+    ///
+    /// Same validation, format, and I/O errors as [`WalReader::next_segment`]. After an error the
+    /// reader yields nothing more.
+    pub fn next_entry(&mut self) -> Result<Option<WalEntry>> {
+        if self.done {
+            return Ok(None);
+        }
+        let res = self.read_next_entry();
+        if res.is_err() || matches!(res, Ok(None)) {
+            self.done = true;
+            self.active = None;
+        }
+        res
+    }
+
+    /// Streams the next record from the **currently open** segment only (`None` once the current
+    /// segment ends or hits an accepted torn tail), checking frame and format rules without
+    /// opening subsequent segments (`StopBefore` loss accounting in `recovery::replay`).
+    pub(crate) fn next_entry_in_current_segment(&mut self) -> Result<Option<WalEntry>> {
+        if self.done || self.active.is_none() {
+            return Ok(None);
+        }
+        match self.step_active_frame() {
+            Ok(FrameStep::Entry(entry)) => Ok(Some(entry)),
+            Ok(FrameStep::SegmentDone {
+                torn_tail,
+                lost_after_tear,
+            }) => {
+                self.active = None;
+                self.torn_tail |= torn_tail;
+                self.lost_after_tear += lost_after_tear;
+                if torn_tail {
+                    self.done = true;
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                self.done = true;
+                self.active = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn read_next_entry(&mut self) -> Result<Option<WalEntry>> {
+        loop {
+            if self.active.is_none() {
+                match self.open_next_segment()? {
+                    OpenSegmentOutcome::Opened(seg) => {
+                        self.last_segment = Some((seg.name_ts, seg.name.clone()));
+                        self.active = Some(seg);
+                    }
+                    OpenSegmentOutcome::TornHeader {
+                        name,
+                        first_commit_ts,
+                    } => {
+                        self.last_segment = Some((first_commit_ts, name));
+                        self.torn_tail = true;
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    OpenSegmentOutcome::End => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                }
+            }
+            match self.step_active_frame()? {
+                FrameStep::Entry(entry) => return Ok(Some(entry)),
+                FrameStep::SegmentDone {
+                    torn_tail,
+                    lost_after_tear,
+                } => {
+                    self.active = None;
+                    self.torn_tail |= torn_tail;
+                    self.lost_after_tear += lost_after_tear;
+                    if torn_tail {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
     }
 
     /// The next segment holding (or able to hold) records after `after`; `None` after the last
@@ -532,14 +942,66 @@ impl<'a> WalReader<'a> {
         if self.done {
             return Ok(None);
         }
-        let result = self.read_next();
+        let result = self.read_next_segment();
         if !matches!(&result, Ok(Some(s)) if !s.torn_tail) {
             self.done = true;
+            self.active = None;
         }
         result
     }
 
-    fn read_next(&mut self) -> Result<Option<WalSegment>> {
+    fn read_next_segment(&mut self) -> Result<Option<WalSegment>> {
+        if self.active.is_none() {
+            match self.open_next_segment()? {
+                OpenSegmentOutcome::Opened(seg) => {
+                    self.last_segment = Some((seg.name_ts, seg.name.clone()));
+                    self.active = Some(seg);
+                }
+                OpenSegmentOutcome::TornHeader {
+                    name,
+                    first_commit_ts,
+                } => {
+                    self.last_segment = Some((first_commit_ts, name.clone()));
+                    self.torn_tail = true;
+                    return Ok(Some(WalSegment {
+                        name,
+                        first_commit_ts,
+                        entries: Vec::new(),
+                        torn_tail: true,
+                        lost_after_tear: 0,
+                    }));
+                }
+                OpenSegmentOutcome::End => return Ok(None),
+            }
+        }
+        let (name, first_commit_ts) = {
+            let seg = self.active.as_ref().expect("active segment opened");
+            (seg.name.clone(), seg.name_ts)
+        };
+        let mut entries = Vec::new();
+        loop {
+            match self.step_active_frame()? {
+                FrameStep::Entry(entry) => entries.push(entry),
+                FrameStep::SegmentDone {
+                    torn_tail,
+                    lost_after_tear,
+                } => {
+                    self.active = None;
+                    self.torn_tail |= torn_tail;
+                    self.lost_after_tear += lost_after_tear;
+                    return Ok(Some(WalSegment {
+                        name,
+                        first_commit_ts,
+                        entries,
+                        torn_tail,
+                        lost_after_tear,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn open_next_segment(&mut self) -> Result<OpenSegmentOutcome> {
         let after = self.after;
         while self.next < self.segments.len() {
             let i = self.next;
@@ -549,115 +1011,162 @@ impl<'a> WalReader<'a> {
                 continue; // every record here is <= after
             }
             let (name_ts, name) = self.segments[i].clone();
-            let data = self.vfs.open_read(&name)?.read_all()?;
+            let file = self.vfs.open_read(&name)?;
+            let mut win = OwnedSegmentWindow::open(file, self.window_size)?;
+            let head = win.with(|w| Ok(w.slice_at(0, HEADER_LEN)?.to_vec()))?;
             // Run the format classifier first, before the name and contiguity checks.
-            if let Some(e) = segment_format_error(&name, &data) {
+            if let Some(e) = segment_format_error(&name, &head) {
                 return Err(e);
             }
-            let header = SegmentHeader::parse(&data).filter(|h| h.first_commit_ts == name_ts);
+            let header = SegmentHeader::parse(&head).filter(|h| h.first_commit_ts == name_ts);
             if name_ts == Timestamp::ZERO {
-                return Err(corrupted(&name, 0, "segments start at timestamp 1"));
+                return Err(corrupted_at(&name, 0, "segments start at timestamp 1"));
             }
             // Contiguity by name is checked before a torn header is accepted, so a missing
             // segment cannot hide behind a torn last segment.
             let expected = self.expected;
             if self.first_read {
                 if name_ts > expected {
-                    return Err(corrupted(
+                    return Err(corrupted_at(
                         &name,
                         0,
                         format!("segment starts at {name_ts}, expected <= {expected}"),
                     ));
                 }
             } else if name_ts != expected {
-                return Err(corrupted(
+                return Err(corrupted_at(
                     &name,
                     0,
                     format!("segment starts at {name_ts}, expected {expected}"),
                 ));
             }
-            let mut segment = WalSegment {
-                name: name.clone(),
-                first_commit_ts: name_ts,
-                entries: Vec::new(),
-                torn_tail: false,
-                lost_after_tear: 0,
-            };
             let Some(header) = header else {
-                // A torn header is followed only by zeros; anything else (a corrupted salt,
-                // say) could hide acknowledged commits behind a "torn tail".
-                if last && torn_header(&data) {
-                    segment.torn_tail = true;
-                    return Ok(Some(segment));
+                if last && win.with(|w| torn_header_window(&head, w))? {
+                    return Ok(OpenSegmentOutcome::TornHeader {
+                        name,
+                        first_commit_ts: name_ts,
+                    });
                 }
-                return Err(corrupted(&name, 0, "invalid segment header"));
+                return Err(corrupted_at(&name, 0, "invalid segment header"));
             };
             self.first_read = false;
-            let mut seg_next = name_ts;
-            let mut pos = HEADER_LEN;
-            while pos < data.len() {
-                // A preallocated segment's zero tail (or zeros a crash left
-                // past the written frames) is the end of the log, in any segment: neither a tear
-                // nor corruption. A missing frame still breaks density at the next segment.
-                if data[pos..].iter().all(|b| *b == 0) {
-                    break;
-                }
-                if let Some((payload, len, _)) = checked_frame(&data, pos, &header) {
-                    // A CRC-valid frame of another payload format is refused, not decoded.
-                    if let Some(e) = payload_format_error(&name, payload) {
-                        return Err(e);
-                    }
-                    // Any other CRC-valid frame that does not decode
-                    // (catalog change tags 1 and 7) is corruption, not a tear: a torn frame
-                    // fails its CRC.
-                    let record = decode_record(payload)
-                        .map_err(|reason| corrupted(&name, pos, format!("record: {reason}")))?;
-                    let ts = record.commit_ts();
-                    if ts != seg_next {
-                        return Err(corrupted(
-                            &name,
-                            pos,
-                            format!("record {ts}, expected {seg_next}"),
-                        ));
-                    }
-                    seg_next = ts.next();
-                    if ts > after {
-                        self.expected = ts.next();
-                        segment.entries.push(WalEntry {
-                            record,
-                            file: name.clone(),
-                            offset: pos as u64,
-                        });
-                    }
-                    pos += len;
-                    continue;
-                }
-                let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
-                // ADR-0023 decision 5: a tear in the last segment, with valid frames after it
-                // only if none of them was appended after a sync covering the torn one.
-                if last && let Some(lost) = torn_group(&name, &data, pos, last_ts, &header)? {
-                    segment.torn_tail = true;
-                    segment.lost_after_tear = lost;
-                    return Ok(Some(segment));
-                }
-                return Err(corrupted(&name, pos, "invalid frame"));
-            }
-            if !last && seg_next <= after {
-                // A read segment must reach past `after`, or its successor would have been
-                // skipped.
-                return Err(corrupted(
-                    &name,
-                    data.len(),
-                    "segment ends before the checkpoint",
-                ));
-            }
-            return Ok(Some(segment));
+            return Ok(OpenSegmentOutcome::Opened(ActiveSegment {
+                name,
+                name_ts,
+                last,
+                header,
+                seg_next: name_ts,
+                pos: HEADER_LEN as u64,
+                win,
+            }));
         }
-        Ok(None)
+        Ok(OpenSegmentOutcome::End)
     }
 
-    /// The operator option's loss scan: over the
-    /// segments not yet returned, counts the CRC-valid frames (no decode beyond the timestamp)
+    fn step_active_frame(&mut self) -> Result<FrameStep> {
+        let after = self.after;
+        let seg = self.active.as_mut().expect("active segment");
+        loop {
+            if seg.pos >= seg.win.file_len {
+                if !seg.last && seg.seg_next <= after {
+                    return Err(corrupted_at(
+                        &seg.name,
+                        seg.win.file_len,
+                        "segment ends before the checkpoint",
+                    ));
+                }
+                return Ok(FrameStep::SegmentDone {
+                    torn_tail: false,
+                    lost_after_tear: 0,
+                });
+            }
+            let pos = seg.pos;
+            let header = seg.header;
+            let name = seg.name.clone();
+            let last = seg.last;
+
+            // A preallocated segment's zero tail (or zeros a crash left past the written frames)
+            // is the end of the log in any segment. Check lazily when the next byte is zero.
+            let starts_with_zero = seg.win.with(|w| {
+                let first = w.slice_at(pos, 1)?;
+                Ok(first.first() == Some(&0))
+            })?;
+            if starts_with_zero && seg.win.with(|w| w.all_zero_from(pos))? {
+                if !last && seg.seg_next <= after {
+                    return Err(corrupted_at(
+                        &name,
+                        seg.win.file_len,
+                        "segment ends before the checkpoint",
+                    ));
+                }
+                return Ok(FrameStep::SegmentDone {
+                    torn_tail: false,
+                    lost_after_tear: 0,
+                });
+            }
+
+            enum DecodedFrame {
+                Valid { record: Record, frame_len: u64 },
+                Invalid,
+            }
+
+            let decoded = seg.win.with(|w| {
+                let Some((plen, _)) = w.checked_frame_at(pos, &header)? else {
+                    return Ok(DecodedFrame::Invalid);
+                };
+                let payload = w.frame_payload(pos, plen);
+                if let Some(e) = payload_format_error(&name, payload) {
+                    return Err(e);
+                }
+                let record = decode_record(payload)
+                    .map_err(|reason| corrupted_at(&name, pos, format!("record: {reason}")))?;
+                Ok(DecodedFrame::Valid {
+                    record,
+                    frame_len: (FRAME_HEADER + plen) as u64,
+                })
+            })?;
+
+            match decoded {
+                DecodedFrame::Valid { record, frame_len } => {
+                    let ts = record.commit_ts();
+                    if ts != seg.seg_next {
+                        return Err(corrupted_at(
+                            &name,
+                            pos,
+                            format!("record {ts}, expected {}", seg.seg_next),
+                        ));
+                    }
+                    seg.seg_next = ts.next();
+                    seg.pos = pos + frame_len;
+                    if ts > after {
+                        self.expected = ts.next();
+                        return Ok(FrameStep::Entry(WalEntry {
+                            record,
+                            file: name,
+                            offset: pos,
+                        }));
+                    }
+                }
+                DecodedFrame::Invalid => {
+                    let last_ts = Timestamp::new(seg.seg_next.get().saturating_sub(1));
+                    if last
+                        && let Some(lost) = seg
+                            .win
+                            .with(|w| torn_group_window(&name, w, pos, last_ts, &header))?
+                    {
+                        return Ok(FrameStep::SegmentDone {
+                            torn_tail: true,
+                            lost_after_tear: lost,
+                        });
+                    }
+                    return Err(corrupted_at(&name, pos, "invalid frame"));
+                }
+            }
+        }
+    }
+
+    /// The operator option's loss scan: over any unread frames of the current open segment and
+    /// all segments not yet opened, counts the CRC-valid frames (no decode beyond the timestamp)
     /// up to the first invalid frame of each segment, returning the count and the highest
     /// timestamp seen. A segment with an invalid header counts nothing. The reader yields
     /// nothing afterwards.
@@ -668,15 +1177,29 @@ impl<'a> WalReader<'a> {
     pub fn count_remaining_frames(&mut self) -> Result<(u64, Option<Timestamp>)> {
         self.done = true;
         let (mut count, mut last) = (0u64, None::<Timestamp>);
+        if let Some(mut seg) = self.active.take() {
+            let header = seg.header;
+            let mut pos = seg.pos;
+            seg.win.with(|w| {
+                while let Some((ts, len)) = frame_ts_at_window(w, pos, &header)? {
+                    count += 1;
+                    last = last.max(Some(ts));
+                    pos += len;
+                }
+                Ok(())
+            })?;
+        }
         while self.next < self.segments.len() {
             let name = self.segments[self.next].1.clone();
             self.next += 1;
-            let data = self.vfs.open_read(&name)?.read_all()?;
-            let Some(header) = SegmentHeader::parse(&data) else {
+            let file = self.vfs.open_read(&name)?;
+            let mut win = SegmentWindow::open(&*file, self.window_size)?;
+            let head = win.slice_at(0, HEADER_LEN)?.to_vec();
+            let Some(header) = SegmentHeader::parse(&head) else {
                 continue;
             };
-            let mut pos = HEADER_LEN;
-            while let Some((ts, len)) = frame_ts_at(&data, pos, &header) {
+            let mut pos = HEADER_LEN as u64;
+            while let Some((ts, len)) = frame_ts_at_window(&mut win, pos, &header)? {
                 count += 1;
                 last = last.max(Some(ts));
                 pos += len;
@@ -688,10 +1211,20 @@ impl<'a> WalReader<'a> {
 
 /// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record
 /// beyond its timestamp (at payload offset 3).
-fn frame_ts_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Timestamp, usize)> {
-    let (payload, len, _) = checked_frame(data, pos, header)?;
-    let ts = u64::from_le_bytes(payload.get(3..11)?.try_into().ok()?);
-    Some((Timestamp::new(ts), len))
+fn frame_ts_at_window(
+    win: &mut SegmentWindow<'_>,
+    pos: u64,
+    header: &SegmentHeader,
+) -> Result<Option<(Timestamp, u64)>> {
+    let Some((plen, _)) = win.checked_frame_at(pos, header)? else {
+        return Ok(None);
+    };
+    let payload = win.frame_payload(pos, plen);
+    let Some(ts_bytes) = payload.get(3..11) else {
+        return Ok(None);
+    };
+    let ts = u64::from_le_bytes(ts_bytes.try_into().expect("8 bytes"));
+    Ok(Some((Timestamp::new(ts), (FRAME_HEADER + plen) as u64)))
 }
 
 /// Sub-buckets per power of two of [`SyncStats`]'s histogram.
@@ -3696,5 +4229,142 @@ mod review_b4_tests {
         let (frames, last) = reader2.count_remaining_frames().unwrap();
         assert_eq!(frames, 4);
         assert_eq!(last, Some(Timestamp::new(4)));
+    }
+
+    struct BoundedReadFile {
+        inner: Box<dyn VfsReadFile>,
+        max_read: usize,
+    }
+
+    impl VfsReadFile for BoundedReadFile {
+        fn len(&self) -> Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+            assert!(
+                len <= self.max_read,
+                "single WAL read_at({offset}, {len}) exceeded bound {}",
+                self.max_read
+            );
+            self.inner.read_at(offset, len)
+        }
+        fn read_all(&self) -> Result<Vec<u8>> {
+            panic!("whole-segment read_all() is forbidden in streaming WAL replay and probes");
+        }
+    }
+
+    struct BoundedReadVfs {
+        inner: SimVfs,
+        max_read: usize,
+    }
+
+    impl Vfs for BoundedReadVfs {
+        fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+            Ok(Box::new(BoundedReadFile {
+                inner: self.inner.open_read(name)?,
+                max_read: self.max_read,
+            }))
+        }
+        fn list(&self) -> Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> Result<()> {
+            self.inner.remove(name)
+        }
+        fn sync_dir(&self) -> Result<()> {
+            self.inner.sync_dir()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn lock(&self) -> Result<Box<dyn crate::vfs::VfsLock>> {
+            self.inner.lock()
+        }
+        fn exists(&self, name: &str) -> Result<bool> {
+            self.inner.exists(name)
+        }
+        fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    #[test]
+    fn streaming_wal_reader_and_holds_data_bound_single_read_size() {
+        // Preallocated empty 2 MiB segment: holds_data must return false without reading > 1 MiB.
+        let empty_sim = SimVfs::new(101);
+        let empty_shared: Arc<dyn Vfs> = Arc::new(empty_sim.clone());
+        let wal_empty =
+            WalWriter::create_with(empty_shared, Timestamp::new(1), 2 << 20, true).unwrap();
+        drop(wal_empty);
+        let bounded_empty = BoundedReadVfs {
+            inner: empty_sim,
+            max_read: WAL_READ_WINDOW,
+        };
+        assert!(
+            !crate::checkpoint::holds_data(&bounded_empty, &bounded_empty.list().unwrap()).unwrap()
+        );
+
+        // Multi-segment WAL with preallocated zero tail + torn-group suffix: stream with a tiny
+        // 64-byte window (max single read 256 bytes << 2 MiB file length) and verify exact match.
+        let sim = SimVfs::new(102);
+        let shared: Arc<dyn Vfs> = Arc::new(sim.clone());
+        let mut wal = WalWriter::create_with(shared, Timestamp::new(1), 2 << 20, true).unwrap();
+        for ts in 1..=6 {
+            wal.append(&rec(ts)).unwrap();
+        }
+        // Append two unsynced group-commit frames (7 and 8), then corrupt frame 7's CRC so frame 8
+        // becomes a valid lost_after_tear frame in the last segment.
+        let (_, seg_name) = list_segments(&sim).unwrap().pop().unwrap();
+        let end_of_6 = frames_end(&sim, &seg_name).unwrap() as usize;
+        wal.append_unsynced(&rec(7)).unwrap();
+        wal.append_unsynced(&rec(8)).unwrap();
+        wal.sync_point().unwrap().sync().unwrap();
+        drop(wal);
+
+        let mut raw = sim.open_read(&seg_name).unwrap().read_all().unwrap();
+        raw[end_of_6 + 4] ^= 0x55; // break frame 7's CRC
+        sim.remove(&seg_name).unwrap();
+        let mut f = sim.create(&seg_name).unwrap();
+        f.append(&raw).unwrap();
+        f.sync().unwrap();
+        sim.sync_dir().unwrap();
+
+        let expected = read_wal(&sim, Timestamp::new(2)).unwrap();
+        assert_eq!(expected.entries.len(), 4);
+        assert!(expected.torn_tail);
+        assert_eq!(expected.lost_after_tear, 1);
+
+        let tiny_bounded = BoundedReadVfs {
+            inner: sim,
+            max_read: 512,
+        };
+        assert!(
+            file_holds_data_windowed(&*tiny_bounded.open_read(&seg_name).unwrap(), 64).unwrap()
+        );
+        let mut reader = WalReader::with_window_size(&tiny_bounded, Timestamp::new(2), 64).unwrap();
+        let mut streamed = Vec::new();
+        while let Some(entry) = reader.next_entry().unwrap() {
+            streamed.push(entry);
+        }
+        assert_eq!(streamed, expected.entries);
+        assert!(reader.torn_tail());
+        assert_eq!(reader.lost_after_tear(), 1);
+
+        // Mid-segment count_remaining_frames also streams within the 256-byte read bound.
+        let mut reader2 = WalReader::with_window_size(&tiny_bounded, Timestamp::ZERO, 64).unwrap();
+        let first = reader2.next_entry().unwrap().unwrap();
+        assert_eq!(first.record.commit_ts(), Timestamp::new(1));
+        let (remaining, last_ts) = reader2.count_remaining_frames().unwrap();
+        assert_eq!(remaining, 5); // frames 2..=6 before torn frame 7
+        assert_eq!(last_ts, Some(Timestamp::new(6)));
     }
 }

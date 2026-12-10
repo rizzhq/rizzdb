@@ -292,7 +292,8 @@ pub struct CacheStats {
 /// A sharded LRU cache of decoded data blocks with byte charges.
 pub struct BlockCache {
     shards: Box<[Mutex<Shard>]>,
-    shard_capacity: u64,
+    configured_shard_capacity: u64,
+    effective_shard_capacity: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -316,7 +317,8 @@ pub struct BlockCache {
 impl std::fmt::Debug for BlockCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockCache")
-            .field("shard_capacity", &self.shard_capacity)
+            .field("shard_capacity", &self.shard_capacity())
+            .field("configured_shard_capacity", &self.configured_shard_capacity)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
@@ -336,10 +338,12 @@ impl BlockCache {
     /// Panics if `shards` is 0.
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
         assert!(shards > 0, "a cache has a shard");
+        let shard_capacity = capacity / shards as u64;
         Self {
             // lock: leaf (sharded BlockCache)
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
-            shard_capacity: capacity / shards as u64,
+            configured_shard_capacity: shard_capacity,
+            effective_shard_capacity: AtomicU64::new(shard_capacity),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -427,11 +431,12 @@ impl BlockCache {
 
     fn get_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
+        let shard_cap = self.shard_capacity();
         let (found, evicted) = {
             let mut s = self.shard(&key);
             let found = s.touch(key);
-            let evicted = if s.bytes > self.shard_capacity {
-                s.evict_to(self.shard_capacity)
+            let evicted = if s.bytes > shard_cap {
+                s.evict_to(shard_cap)
             } else {
                 Vec::new()
             };
@@ -493,8 +498,9 @@ impl BlockCache {
 
     fn insert_entry(&self, key: Key, entry: Entry) {
         self.check_allowed();
+        let shard_cap = self.shard_capacity();
         let c = entry.charge();
-        if c > self.shard_capacity {
+        if c > shard_cap {
             return;
         }
         let evicted;
@@ -502,7 +508,7 @@ impl BlockCache {
         {
             let mut s = self.shard(&key);
             replaced = s.insert(key, entry, c);
-            evicted = s.evict_to(self.shard_capacity);
+            evicted = s.evict_to(shard_cap);
         }
         self.inserts.fetch_add(1, Ordering::Relaxed);
         if !evicted.is_empty() {
@@ -520,6 +526,35 @@ impl BlockCache {
             // Dropped after the shard lock is released.
             let removed = self.shard(&key).remove(&key);
             drop(removed);
+        }
+    }
+
+    /// Dynamically adjusts the cache's effective byte capacity (clamped to
+    /// [`Self::configured_capacity`]), immediately evicting least-recently-used blocks across all
+    /// shards when the effective capacity shrinks (ADR-0014). Must be called outside the commit
+    /// section.
+    pub fn set_effective_capacity(&self, capacity: u64) {
+        let target_shard =
+            (capacity / self.shards.len() as u64).min(self.configured_shard_capacity);
+        if self.effective_shard_capacity.load(Ordering::Relaxed) == target_shard {
+            return;
+        }
+        self.check_allowed();
+        let prev = self
+            .effective_shard_capacity
+            .swap(target_shard, Ordering::Relaxed);
+        if target_shard < prev {
+            for shard in &self.shards {
+                let evicted = {
+                    let mut s = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.evict_to(target_shard)
+                };
+                if !evicted.is_empty() {
+                    self.evictions
+                        .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+                    drop(evicted);
+                }
+            }
         }
     }
 
@@ -578,14 +613,19 @@ impl BlockCache {
         self.filter_false_positives.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The capacity of one shard in charged bytes.
+    /// The effective capacity of one shard in charged bytes.
     pub fn shard_capacity(&self) -> u64 {
-        self.shard_capacity
+        self.effective_shard_capacity.load(Ordering::Relaxed)
     }
 
-    /// The capacity of all shards in charged bytes.
+    /// The effective capacity of all shards in charged bytes.
     pub fn capacity(&self) -> u64 {
-        self.shard_capacity * self.shards.len() as u64
+        self.shard_capacity() * self.shards.len() as u64
+    }
+
+    /// The configured maximum capacity of all shards in charged bytes.
+    pub fn configured_capacity(&self) -> u64 {
+        self.configured_shard_capacity * self.shards.len() as u64
     }
 }
 
@@ -783,5 +823,39 @@ mod tests {
         let s = small.stats();
         assert!(s.bytes <= 16 * 1024 && s.evictions > 0, "{s:?}");
         assert!(s.blocks >= 16, "every shard holds blocks: {s:?}");
+    }
+
+    #[test]
+    fn set_effective_capacity_evicts_immediately_and_clamps_to_configured() {
+        let b = block(4);
+        let c = charge(&b);
+        let cache = BlockCache::with_shards(4 * c, 1);
+        let f = FileId(7);
+        for off in [1, 2, 3, 4] {
+            cache.insert(f, off, block(4));
+        }
+        assert_eq!((cache.stats().blocks, cache.stats().bytes), (4, 4 * c));
+
+        // Shrinking effective capacity to 2 blocks evicts the 2 oldest blocks (1 and 2) immediately.
+        cache.set_effective_capacity(2 * c);
+        assert_eq!(cache.capacity(), 2 * c);
+        assert_eq!((cache.stats().blocks, cache.stats().bytes), (2, 2 * c));
+        assert!(cache.get(f, 1).is_none());
+        assert!(cache.get(f, 2).is_none());
+        assert!(cache.get(f, 3).is_some());
+        assert!(cache.get(f, 4).is_some());
+
+        // Shrinking to 0 evicts everything and refuses new inserts.
+        cache.set_effective_capacity(0);
+        assert_eq!((cache.stats().blocks, cache.stats().bytes), (0, 0));
+        cache.insert(f, 5, block(4));
+        assert_eq!(cache.stats().blocks, 0);
+
+        // Raising past configured_capacity clamps back to configured_capacity (4 * c).
+        cache.set_effective_capacity(100 * c);
+        assert_eq!(cache.capacity(), 4 * c);
+        assert_eq!(cache.configured_capacity(), 4 * c);
+        cache.insert(f, 5, block(4));
+        assert_eq!(cache.stats().blocks, 1);
     }
 }

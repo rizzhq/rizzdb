@@ -88,7 +88,9 @@ impl EngineInner {
         self.fts
             .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))?;
         self.json_bitmaps
-            .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))
+            .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))?;
+        self.reconcile_memory_budget();
+        Ok(())
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one

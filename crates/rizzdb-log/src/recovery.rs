@@ -773,60 +773,64 @@ pub fn replay(
         }
     }
     let mut reader = WalReader::new(vfs, from)?;
-    let (mut last, mut last_file) = (None::<Timestamp>, None::<String>);
-    let (mut replayed, mut torn_tail, mut lost_after_tear) = (0usize, false, 0u64);
+    let mut last = None::<Timestamp>;
+    let mut replayed = 0usize;
     let mut stopped: Option<(Truncation, Timestamp)> = None;
-    'segments: while let Some(segment) = reader.next_segment()? {
-        last_file = Some(segment.name.clone());
-        let mut entries = segment.entries.into_iter();
-        while let Some(entry) = entries.next() {
-            let ts = entry.record.commit_ts();
-            match replay_record(
-                &entry.record,
-                &mut meta,
-                &mut plan.history,
-                checkpoint_ts,
-                target,
-            ) {
-                Ok(()) => {
-                    replayed += 1;
-                    last = Some(ts);
+    while let Some(entry) = reader.next_entry()? {
+        let segment_first_ts = reader
+            .current_segment_first_ts()
+            .expect("an entry comes from an opened segment");
+        let ts = entry.record.commit_ts();
+        match replay_record(
+            &entry.record,
+            &mut meta,
+            &mut plan.history,
+            checkpoint_ts,
+            target,
+        ) {
+            Ok(()) => {
+                replayed += 1;
+                last = Some(ts);
+            }
+            Err(RecordFailure::Fatal(e)) => return Err(e),
+            Err(RecordFailure::Rule(rule)) => {
+                let describe = entry.record.describe();
+                if policy == InvalidRecordPolicy::Fail || ts <= max_replay_from {
+                    return Err(Error::WalCorrupted {
+                        file: entry.file,
+                        offset: entry.offset,
+                        reason: format!("{describe}: {rule}"),
+                    });
                 }
-                Err(RecordFailure::Fatal(e)) => return Err(e),
-                Err(RecordFailure::Rule(rule)) => {
-                    let describe = entry.record.describe();
-                    if policy == InvalidRecordPolicy::Fail || ts <= max_replay_from {
-                        return Err(Error::WalCorrupted {
-                            file: entry.file,
-                            offset: entry.offset,
-                            reason: format!("{describe}: {rule}"),
-                        });
-                    }
-                    // The rest of this segment is decoded already; later ones by frames only.
-                    let mut records_lost = 1u64;
-                    let mut last_lost = ts;
-                    for rest in entries.by_ref() {
-                        records_lost += 1;
-                        last_lost = last_lost.max(rest.record.commit_ts());
-                    }
-                    let (more, more_last) = reader.count_remaining_frames()?;
-                    records_lost += more;
-                    last_lost = last_lost.max(more_last.unwrap_or(last_lost));
-                    let truncation = Truncation {
-                        first_lost: ts,
-                        last_lost,
-                        records_lost,
-                        record: describe,
-                        rule,
-                    };
-                    stopped = Some((truncation, segment.first_commit_ts));
-                    break 'segments;
+                // Stream the rest of the current segment frame-by-frame (preserving storage-fault
+                // checks), then scan later segments by frame headers only.
+                let mut records_lost = 1u64;
+                let mut last_lost = ts;
+                while let Some(rest) = reader.next_entry_in_current_segment()? {
+                    records_lost += 1;
+                    last_lost = last_lost.max(rest.record.commit_ts());
                 }
+                let (more, more_last) = reader.count_remaining_frames()?;
+                records_lost += more;
+                last_lost = last_lost.max(more_last.unwrap_or(last_lost));
+                let truncation = Truncation {
+                    first_lost: ts,
+                    last_lost,
+                    records_lost,
+                    record: describe,
+                    rule,
+                };
+                stopped = Some((truncation, segment_first_ts));
+                break;
             }
         }
-        torn_tail |= segment.torn_tail;
-        lost_after_tear += segment.lost_after_tear;
     }
+    let (torn_tail, lost_after_tear) = if stopped.is_some() {
+        (false, 0)
+    } else {
+        (reader.torn_tail(), reader.lost_after_tear())
+    };
+    let last_file = reader.last_segment_name().map(str::to_owned);
     let end = last.unwrap_or(from);
     let components = std::iter::once(("system".to_owned(), plan.manifest.system.replay_from))
         .chain(

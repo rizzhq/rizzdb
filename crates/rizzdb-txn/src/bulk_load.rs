@@ -290,11 +290,16 @@ impl EngineInner {
                 // `load_ts` and writes to `table` fails with `WriteConflict` instead of inserting
                 // a duplicate primary key (ADR-0051).
                 section.conflicts.record_bulk_load(table, load_ts);
+                self.lsm_env
+                    .counters
+                    .set_conflict_bytes(section.conflicts.heap_bytes());
                 lsm.install_bulk_load(installed_entry, version, load_ts, wal_now);
                 self.note_durable_append(&section, load_ts);
                 self.commit
                     .visible_ts
                     .store(load_ts.get(), Ordering::Release);
+                drop(section);
+                self.reconcile_memory_budget();
                 return Ok(usize::try_from(built.count).expect("row count fits usize"));
             }
             // Fall through with `version` intact to replay the already-validated rows through

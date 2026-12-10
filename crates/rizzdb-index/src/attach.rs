@@ -12,13 +12,14 @@ use crate::sync_rep::{SyncReps, SyncStats, SyncWriter};
 use rizzdb_base::locks::LockStats;
 use rizzdb_base::stream::Subscription;
 
-/// Applies `records` (the next ones after `applied`, in commit order) to a private writer and
-/// advances `applied`: the handover's catch-up and attach tail. May unwind.
-pub fn catch_up(
+/// Fallible form of [`catch_up`]: applies `records` (the next ones after `applied`, in commit
+/// order) to a private writer and advances `applied`, returning `Err` if a representation limit
+/// (such as `max_index_codes`) is reached.
+pub fn try_catch_up(
     writer: &mut dyn SyncWriter,
     applied: &mut Timestamp,
     records: &[std::sync::Arc<rizzdb_base::stream::Published>],
-) {
+) -> rizzdb_core::Result<()> {
     for record in records {
         let ts = record.commit_ts();
         assert_eq!(
@@ -28,10 +29,22 @@ pub fn catch_up(
             writer.rep()
         );
         if writer.touches(record) {
-            writer.apply_private(&record.record, &record.images);
+            writer.try_apply_private(&record.record, &record.images)?;
         }
         *applied = ts;
     }
+    Ok(())
+}
+
+/// Applies `records` (the next ones after `applied`, in commit order) to a private writer and
+/// advances `applied`: the handover's catch-up and attach tail. May unwind.
+pub fn catch_up(
+    writer: &mut dyn SyncWriter,
+    applied: &mut Timestamp,
+    records: &[std::sync::Arc<rizzdb_base::stream::Published>],
+) {
+    try_catch_up(writer, applied, records)
+        .unwrap_or_else(|e| panic!("private catch_up failed: {e}"));
 }
 
 /// The forced (last) attach applies at most this many times N mutations; more restarts the
@@ -50,7 +63,7 @@ pub enum Attach {
     Overflow,
     /// The epoch changed (rebuild request) or the subscription overflowed: start over.
     Aborted,
-    /// The attach tail panicked: a failed attempt.
+    /// The attach tail panicked or hit a representation limit: a failed attempt.
     Failed,
     /// The attach itself panicked (after the tail): the representation was disconnected
     /// (empty root, `rebuilds += 1`), so no root it may have published claims coverage.
@@ -104,9 +117,9 @@ pub fn try_attach(
     let stats_bound = bound;
     drop_subscription(subscriptions, sub);
     let tail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        catch_up(&mut *writer, &mut applied, &records);
+        try_catch_up(&mut *writer, &mut applied, &records)
     }));
-    if tail.is_err() {
+    if !matches!(tail, Ok(Ok(()))) {
         sync.retired.push(writer);
         return Attach::Failed;
     }

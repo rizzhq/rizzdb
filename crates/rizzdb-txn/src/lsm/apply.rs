@@ -39,11 +39,23 @@ impl ApplySink for LsmAuthority {
         w.logs.retain(|(t, _)| *t != tree);
         let mem = Self::mem_root(&w);
         let added = mem.bytes;
+        let added_keys = mem.key_bytes;
+        let mut new_meta = 0usize;
         let old = self
             .publisher
-            .publish_mem_and_version(&self.locks, mem, |v| v.clone().retain_trees(|t| t != tree));
+            .publish_mem_and_version(&self.locks, mem, |v| {
+                let next = v.clone().retain_trees(|t| t != tree);
+                new_meta = next.metadata_bytes();
+                next
+            });
         drop(w);
         self.env.counters.memtable_delta(added, old.mem.bytes);
+        self.env
+            .counters
+            .key_log_delta(added_keys, old.mem.key_bytes);
+        self.env
+            .counters
+            .metadata_delta(new_meta, old.version.metadata_bytes());
         drop(old);
         std_lock(&self.corrupt).remove(&tree);
         std_lock(&self.compaction).remove(&tree);
@@ -102,18 +114,28 @@ impl ApplySink for LsmAuthority {
         }
         let mem = Self::mem_root(&w);
         let added = mem.bytes;
+        let added_keys = mem.key_bytes;
         let id = self.def.id;
+        let mut new_meta = 0usize;
         let old = self
             .publisher
             .publish_mem_and_version(&self.locks, mem, |v| {
-                if v.get(tree).is_some() {
+                let next = if v.get(tree).is_some() {
                     v.clone()
                 } else {
                     v.with_tree(Levels::empty(tree, id))
-                }
+                };
+                new_meta = next.metadata_bytes();
+                next
             });
         drop(w);
         self.env.counters.memtable_delta(added, old.mem.bytes);
+        self.env
+            .counters
+            .key_log_delta(added_keys, old.mem.key_bytes);
+        self.env
+            .counters
+            .metadata_delta(new_meta, old.version.metadata_bytes());
         drop(old);
         Ok(())
     }

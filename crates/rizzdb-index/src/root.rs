@@ -19,6 +19,8 @@ pub struct PositionRoot {
     /// D by the last commit that touched each row: prune batches (rows last touched at or
     /// below the horizon) are selected from a root, without the commit section.
     pub dirty_by_ts: PMap<(Timestamp, u64), ()>,
+    /// Sum of `PBitmap::approx_heap_bytes` across `bitmaps` (`O(1)` commit-section estimate).
+    pub(crate) bitmaps_approx_bytes: usize,
 }
 
 impl PositionRoot {
@@ -35,6 +37,24 @@ impl PositionRoot {
             + bitmaps
             + self.dirty.heap_bytes()
             + self.dirty_by_ts.node_bytes()
+    }
+
+    /// O(1) heap estimate for commit-section root accounting.
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.bitmaps.approx_node_bytes()
+            + self.bitmaps_approx_bytes
+            + self.dirty.approx_heap_bytes()
+            + self.dirty_by_ts.approx_node_bytes()
+    }
+
+    /// Inserts a pre-built value bitmap (used by the index file loader), updating
+    /// `bitmaps_approx_bytes`.
+    pub(crate) fn insert_loaded_bitmap(&mut self, value: Value, bitmap: PBitmap) {
+        let added = bitmap.approx_heap_bytes();
+        if let Some(old) = self.bitmaps.insert(value, bitmap) {
+            self.bitmaps_approx_bytes -= old.approx_heap_bytes();
+        }
+        self.bitmaps_approx_bytes += added;
     }
 
     /// **Test support**: the position's heap bytes (`heap_bytes_inner`, which
@@ -99,6 +119,16 @@ impl IndexRoot {
                 .map(PositionRoot::heap_bytes_inner)
                 .sum::<usize>()
     }
+
+    /// O(1) heap estimate of the root for commit-section accounting.
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.positions.len() * std::mem::size_of::<PositionRoot>()
+            + self
+                .positions
+                .iter()
+                .map(PositionRoot::approx_heap_bytes)
+                .sum::<usize>()
+    }
 }
 
 /// Position `p` of `positions` for a write, cloned first if a published root shares it (each
@@ -113,19 +143,23 @@ pub(crate) fn position_mut(
 /// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
 /// Returns the containers copied and whether the bit was absent.
 #[inline]
-pub(crate) fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
-    if bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
+pub(crate) fn insert_bit(pos: &mut PositionRoot, v: &Value, seq: u64) -> (u64, bool) {
+    if pos.bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
         return (0, false);
     }
-    let copied = bitmaps.update(v.clone(), |b| match b {
+    let approx = &mut pos.bitmaps_approx_bytes;
+    let copied = pos.bitmaps.update(v.clone(), |b| match b {
         Some(b) => {
             let before = b.copies().containers;
+            let bytes_before = b.approx_heap_bytes();
             b.insert(seq);
+            *approx = *approx + b.approx_heap_bytes() - bytes_before;
             (None, b.copies().containers - before)
         }
         None => {
             let mut b = PBitmap::new();
             b.insert(seq);
+            *approx += b.approx_heap_bytes();
             (Some(b), 0)
         }
     });
@@ -135,18 +169,25 @@ pub(crate) fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64
 /// Clears `seq`'s bit for `v`; an emptied bitmap leaves the map. Returns the containers
 /// copied and whether the bit was present.
 #[inline]
-pub(crate) fn remove_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
-    if !bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
+pub(crate) fn remove_bit(pos: &mut PositionRoot, v: &Value, seq: u64) -> (u64, bool) {
+    if !pos.bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
         return (0, false);
     }
-    let (copied, empty) = bitmaps.update(v.clone(), |b| {
+    let approx = &mut pos.bitmaps_approx_bytes;
+    let (copied, empty) = pos.bitmaps.update(v.clone(), |b| {
         let b = b.expect("present");
         let before = b.copies().containers;
+        let bytes_before = b.approx_heap_bytes();
         b.remove(seq);
+        if b.is_empty() {
+            *approx -= bytes_before;
+        } else {
+            *approx = *approx + b.approx_heap_bytes() - bytes_before;
+        }
         (None, (b.copies().containers - before, b.is_empty()))
     });
     if empty {
-        bitmaps.remove(v);
+        pos.bitmaps.remove(v);
     }
     (copied, true)
 }

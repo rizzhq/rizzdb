@@ -343,6 +343,7 @@ impl Engine {
         });
         let fresh = inner.lsm_env.durable.set(hook).is_ok();
         assert!(fresh, "an LSM environment serves one engine");
+        inner.reconcile_memory_budget();
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
         }

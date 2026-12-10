@@ -271,6 +271,23 @@ impl<K, V> PMap<K, V> {
         }
         self.root.as_deref().map_or(0, walk)
     }
+
+    /// O(1) node-heap estimate for commit-section root accounting (`MAX_ENTRIES = 16`, average
+    /// occupancy ~12 entries per leaf / internal node).
+    pub(crate) fn approx_node_bytes(&self) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let leaves = self.len.div_ceil(12);
+        let internals = if leaves > 1 { leaves.div_ceil(12) } else { 0 };
+        let leaf_bytes = 16
+            + std::mem::size_of::<Node<K, V>>()
+            + 16 * (std::mem::size_of::<K>() + std::mem::size_of::<V>());
+        let internal_bytes = 16
+            + std::mem::size_of::<Node<K, V>>()
+            + 16 * (std::mem::size_of::<K>() + std::mem::size_of::<Arc<Node<K, V>>>());
+        leaves * leaf_bytes + internals * internal_bytes
+    }
 }
 
 impl<K, V> Default for PMap<K, V> {

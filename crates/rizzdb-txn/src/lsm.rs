@@ -183,5 +183,24 @@ fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+impl Drop for LsmAuthority {
+    fn drop(&mut self) {
+        let root = self.load();
+        let bytes = root.mem.bytes + root.frozen.iter().map(|f| f.mem.bytes).sum::<usize>();
+        let key_bytes =
+            root.mem.key_bytes + root.frozen.iter().map(|f| f.mem.key_bytes).sum::<usize>();
+        let meta_bytes = root.version.metadata_bytes();
+        if bytes > 0 {
+            self.env.counters.memtable_delta(0, bytes);
+        }
+        if key_bytes > 0 {
+            self.env.counters.key_log_delta(0, key_bytes);
+        }
+        if meta_bytes > 0 {
+            self.env.counters.metadata_delta(0, meta_bytes);
+        }
+    }
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests;

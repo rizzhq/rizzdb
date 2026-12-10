@@ -38,6 +38,17 @@ pub trait SyncWriter: Send {
     /// catch-up and attach tail); may unwind. `images[i]` is mutation `i`'s after-image if it
     /// is a patch (empty for a catalog record).
     fn apply_private(&mut self, record: &Record, images: &[Option<Row>]);
+    /// Fallible form of [`Self::apply_private`]: returns `Err` on a representation resource
+    /// limit (e.g. `max_index_codes`) so the caller disconnects or fails the build attempt
+    /// cleanly without unwinding.
+    fn try_apply_private(
+        &mut self,
+        record: &Record,
+        images: &[Option<Row>],
+    ) -> rizzdb_core::Result<()> {
+        self.apply_private(record, images);
+        Ok(())
+    }
     /// Publishes the private state as the new root; the previous root goes to `retired`.
     fn publish(&mut self, locks: &LockStats, retired: &mut Retired);
     /// Applies privately, then publishes the new root as its last action; may unwind (caught
@@ -51,6 +62,19 @@ pub trait SyncWriter: Send {
     ) {
         self.apply_private(record, images);
         self.publish(locks, retired);
+    }
+    /// Fallible form of [`Self::apply`]: returns `Err` without publishing when
+    /// [`Self::try_apply_private`] hits a representation resource limit.
+    fn try_apply(
+        &mut self,
+        record: &Record,
+        images: &[Option<Row>],
+        locks: &LockStats,
+        retired: &mut Retired,
+    ) -> rizzdb_core::Result<()> {
+        self.try_apply_private(record, images)?;
+        self.publish(locks, retired);
+        Ok(())
     }
     /// Raises `applied` (Release) after the writer applied the commit at `ts` (only commits
     /// that touch its table; `applied` is a catch-up position, not a read bound).
@@ -331,7 +355,7 @@ impl SyncReps {
             let started = timed.then(std::time::Instant::now);
             let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _inject = InjectGuard::set(inject);
-                writer.apply(record, images, locks, retired);
+                writer.try_apply(record, images, locks, retired)
             }));
             if let Some(started) = started {
                 let relaxed = std::sync::atomic::Ordering::Relaxed;
@@ -344,7 +368,7 @@ impl SyncReps {
                 stats.apply_mutations.fetch_add(mutations, relaxed);
                 stats.apply_nanos.fetch_add(nanos, relaxed);
             }
-            if applied.is_err() {
+            if !matches!(applied, Ok(Ok(()))) {
                 failed.push(*rep);
             } else {
                 writer.advance(ts);

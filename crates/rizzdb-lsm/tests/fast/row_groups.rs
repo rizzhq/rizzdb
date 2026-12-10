@@ -789,6 +789,7 @@ fn group_estimate_is_constant_per_entry() {
         group_entries: 65_536,
         group_bytes: usize::MAX,
         max_group_entries: MAX_GROUP_ENTRIES,
+        max_group_bytes: rizzdb_lsm::group::MAX_GROUP_BYTES,
     };
     let mut b = GroupBuilder::new(s);
     let n: u64 = 20_000;
@@ -1625,4 +1626,159 @@ fn push_encoded_group_matches_push_value_byte_for_byte() {
         bytes_a, bytes_b,
         "push_encoded_group must produce byte-identical run files"
     );
+}
+
+#[test]
+fn single_sequence_splits_at_max_group_bytes_and_admits_single_oversized_row() {
+    use rizzdb_lsm::group::MAX_GROUP_BYTES;
+
+    let vfs = SimVfs::new(1);
+    // Reject invalid max_group_bytes (< group_bytes or > MAX_GROUP_BYTES).
+    for bad in [
+        RunOptions {
+            format: BlockFormat::Columns(specs()),
+            group_bytes: 4_096,
+            max_group_bytes: 2_048,
+            ..RunOptions::default()
+        },
+        RunOptions {
+            format: BlockFormat::Columns(specs()),
+            group_bytes: 4_096,
+            max_group_bytes: MAX_GROUP_BYTES + 1,
+            ..RunOptions::default()
+        },
+    ] {
+        match RunWriter::new(&vfs, FileId(99), Tree::Rows, TABLE, 2, bad) {
+            Err(Error::Unsupported { message }) => assert!(message.contains("max_group_bytes")),
+            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    // 1. Many large MVCC versions of one RowId (sequence 7) split across multiple continuation
+    //    groups when `max_group_bytes` is reached, even with `max_group_entries = MAX_GROUP_ENTRIES`.
+    let cap = 2_048usize;
+    let opts = RunOptions {
+        format: BlockFormat::Columns(specs()),
+        group_entries: 1_024,
+        group_bytes: 1_024,
+        max_group_entries: MAX_GROUP_ENTRIES,
+        max_group_bytes: cap,
+        cluster_bytes: 0,
+        ..RunOptions::default()
+    };
+    let mut entries: Vec<Entry> = (1..=10u64)
+        .rev()
+        .map(|ts| {
+            let payload = format!("v{ts:02}-{}", "x".repeat(480));
+            (
+                7,
+                ts,
+                Some(Row::new(vec![
+                    Value::Int64(ts as i64),
+                    Value::text(&payload),
+                ])),
+            )
+        })
+        .collect();
+    // 2. Also include a single oversized row on sequence 8 (> max_group_bytes, < MAX_GROUP_BYTES),
+    //    followed by another version on sequence 8 so the oversized row sits in its own 1-entry
+    //    group and continues cleanly.
+    let huge = Row::new(vec![Value::Int64(80), Value::text(&"H".repeat(cap * 2))]);
+    let small = Row::new(vec![Value::Int64(81), Value::text("tail")]);
+    entries.push((8, 20, Some(huge)));
+    entries.push((8, 19, Some(small)));
+
+    let run = write(&vfs, &entries, opts);
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    let seq7_groups: Vec<&GroupMeta> = h.groups().iter().filter(|g| g.first_seq == 7).collect();
+    assert!(
+        seq7_groups.len() >= 3,
+        "expected sequence 7 to split across >= 3 groups, got {}",
+        seq7_groups.len()
+    );
+    assert!(!seq7_groups.first().unwrap().continues);
+    assert!(seq7_groups.first().unwrap().continued);
+    for mid in &seq7_groups[1..seq7_groups.len() - 1] {
+        assert!(mid.continues && mid.continued);
+    }
+    assert!(seq7_groups.last().unwrap().continues);
+    assert!(!seq7_groups.last().unwrap().continued);
+    for g in &seq7_groups {
+        assert!(
+            g.encoded_len() <= cap,
+            "sequence 7 group encoded_len {} exceeded strict cap {}",
+            g.encoded_len(),
+            cap
+        );
+    }
+
+    let seq8_groups: Vec<&GroupMeta> = h.groups().iter().filter(|g| g.first_seq == 8).collect();
+    assert_eq!(
+        seq8_groups.len(),
+        2,
+        "oversized row gets its own 1-entry group"
+    );
+    assert_eq!(seq8_groups[0].entries, 1);
+    assert!(seq8_groups[0].continued && seq8_groups[1].continues);
+    assert_eq!(collect(&h), entries);
+
+    // 3. Sudden 0-to-64-bit FOR widening on timestamps and Int64 slots closes before finish() can
+    // exceed `max_group_bytes`.
+    use rizzdb_lsm::group::{Close, GroupBounds};
+    let widen_bounds = GroupBounds {
+        group_entries: 10_000,
+        group_bytes: 2_048,
+        max_group_entries: 10_000,
+        max_group_bytes: 2_048,
+    };
+    let mut wb = GroupBuilder::new(specs());
+    for seq in 0..180u64 {
+        let r = Row::new(vec![Value::Int64(0), Value::text("x")]);
+        let ts = Timestamp::new(10);
+        let hint = wb.entry_bytes_hint(seq, ts, Some(&r));
+        assert_eq!(
+            wb.close_before_with_bytes(seq, Some(2), hint, &widen_bounds),
+            Close::No,
+            "entry {seq} at 0-bit timestamp/Int64 width fits"
+        );
+        wb.push(seq, ts, Some(&r)).unwrap();
+    }
+    // Pushing i64::MAX + u64::MAX timestamp would widen 181 entries from 0-bit to 64-bit FOR
+    // (> 2_800 bytes > 2_048 cap): `close_before_with_bytes` must close first!
+    let wide_row = Row::new(vec![Value::Int64(i64::MAX), Value::text("x")]);
+    let wide_ts = Timestamp::new(u64::MAX - 1);
+    let wide_hint = wb.entry_bytes_hint(180, wide_ts, Some(&wide_row));
+    assert_eq!(
+        wb.close_before_with_bytes(180, Some(2), wide_hint, &widen_bounds),
+        Close::Boundary
+    );
+    let (closed_bytes, _) = wb.finish(false);
+    assert!(closed_bytes.len() <= 2_048);
+
+    // 4. G2 rejects directories whose chunk_lens exceed MAX_GROUP_BYTES or overflow usize/u32 sum.
+    let over = u32::try_from(MAX_GROUP_BYTES / 2 + 16).unwrap();
+    for lens in [vec![over, over, 0], vec![u32::MAX, u32::MAX, 0]] {
+        let bad_meta = GroupMeta {
+            first_seq: 1,
+            last_seq: 2,
+            entries: 2,
+            distinct: 2,
+            puts: 2,
+            clean: true,
+            continues: false,
+            continued: false,
+            clustered: false,
+            min_ts: Timestamp::new(1),
+            max_ts: Timestamp::new(1),
+            slots: 0,
+            chunk_lens: lens.into(),
+            zones: Vec::new().into(),
+        };
+        let mut dir = Vec::new();
+        bad_meta.encode(&mut dir);
+        let mut block = Vec::new();
+        encode_directory(&dir, 1, &mut block);
+        let err = decode_directory(&block, &[], &[2], &[34], 2, 2).unwrap_err();
+        assert!(err.contains("G2:"), "unexpected error: {err}");
+    }
 }

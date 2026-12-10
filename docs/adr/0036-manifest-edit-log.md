@@ -4,6 +4,7 @@ title: "The manifest as an edit log"
 status: accepted
 created: 2026-11-22
 note: "(Phase 26a); amended in Phase 29a (a manifest of format 1–7 or above 8 is `UnsupportedFormat`, never a fallback; byte 0 keeps the CRC-first rule)"
+issues: [ISS-0043]
 ---
 
 # ADR-0036 — The manifest as an edit log
@@ -179,3 +180,9 @@ What no longer holds:
 
 - `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/rizzdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).
 - `rizzdb-txn`'s `lsm.rs` is split by ownership: the install that built `next` (the Context's `crates/rizzdb-txn/src/lsm.rs:2208`) is `LsmAuthority::install_edit` in `crates/rizzdb-txn/src/lsm/durable.rs`, unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).
+
+### 2026-12-10, ISS-0043
+
+- **Changed (decisions 2, 3, and 5 — hard 64 MiB snapshot cap enforced before disk writes):**
+  - `ManifestV2::encoded_len(&self) -> usize` computes the exact v8 snapshot frame byte length in `O(entries + runs)` without allocating a snapshot buffer (`debug_assert_eq!` against `serialize` in `ManifestV2::encode`, which also rejects `> MAX_MANIFEST_LEN` before allocating).
+  - `Checkpointer::install_edit` and `Checkpointer::install` check `next.encoded_len() <= max_manifest_len` (default `MAX_MANIFEST_LEN = 64 MiB`) **before** appending any edit frame or rolling to a new manifest file. If an edit would push the resulting snapshot past `64 MiB`, `current` is restored in memory, nothing is written to disk, the open manifest edit log stays healthy and rollable, and `Error::Unsupported` is returned (preventing an appended edit from creating an unrollable durable state or misreporting size overflow as `CheckpointCorrupted`). Shrinking edits (such as compactions merging runs or `RemoveTable`) continue to succeed and roll cleanly.

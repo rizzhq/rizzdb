@@ -39,6 +39,10 @@ pub(crate) struct ConflictTable {
     /// key space (looked up by reference; a recorded key shares the commit's allocation,
     /// ADR-0025).
     keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
+    /// Live entries across all inner `keys` maps (`O(1)` heap accounting).
+    key_entries: usize,
+    /// Shared `Arc<[u8]>` heap payload bytes of non-inline keys across `keys`.
+    key_payload_bytes: usize,
     /// Last direct-run `bulk_load` timestamp per table (ADR-0051): any transaction with
     /// `read_ts < load_ts` writing to that table aborts with `WriteConflict`.
     bulk_loaded: HashMap<TableId, Timestamp>,
@@ -52,7 +56,42 @@ pub(crate) struct ConflictTable {
     stopped: u64,
 }
 
+#[inline]
+fn shared_key_heap(key: &Key) -> usize {
+    let n = key.as_bytes().len();
+    if n > Key::INLINE { 16 + n } else { 0 }
+}
+
 impl ConflictTable {
+    fn insert_key(&mut self, space: (TableId, KeySpace), key: Key, commit_ts: Timestamp) {
+        let extra = shared_key_heap(&key);
+        if self
+            .keys
+            .entry(space)
+            .or_default()
+            .insert(key, commit_ts)
+            .is_none()
+        {
+            self.key_entries += 1;
+            self.key_payload_bytes += extra;
+        }
+    }
+
+    /// O(1) resident heap estimate of the recent-change table (`ADR-0014`, `ADR-0017`).
+    pub fn heap_bytes(&self) -> usize {
+        let row_slot = std::mem::size_of::<((TableId, RowId), Timestamp)>() + 8;
+        let key_slot = std::mem::size_of::<(Key, Timestamp)>() + 8;
+        let bulk_slot = std::mem::size_of::<(TableId, Timestamp)>() + 8;
+        let bucket_slot = std::mem::size_of::<(Timestamp, Vec<Entry>)>();
+        self.rows.len() * row_slot
+            + self.keys.len() * 64
+            + self.key_entries * key_slot
+            + self.key_payload_bytes
+            + self.bulk_loaded.len() * bulk_slot
+            + self.by_ts.len() * bucket_slot
+            + self.owed * std::mem::size_of::<Entry>()
+    }
+
     /// Records one commit: for each write, the row and the key it held (for a put the new
     /// row's key, for a delete the key of the row deleted), and every unique-index tuple a
     /// write took or freed. Commits are recorded in order.
@@ -70,19 +109,13 @@ impl ConflictTable {
         for (table, row, key) in writes {
             self.rows.insert((table, row), commit_ts);
             let space = (table, KeySpace::Primary);
-            self.keys
-                .entry(space)
-                .or_default()
-                .insert(key.clone(), commit_ts);
+            self.insert_key(space, key.clone(), commit_ts);
             entries.push(Entry::Row(table, row));
             entries.push(Entry::Key(space, key));
         }
         for (table, index, key) in tuples {
             let space = (table, KeySpace::Index(index));
-            self.keys
-                .entry(space)
-                .or_default()
-                .insert(key.clone(), commit_ts);
+            self.insert_key(space, key.clone(), commit_ts);
             entries.push(Entry::Key(space, key));
         }
         if !entries.is_empty() {
@@ -197,7 +230,11 @@ impl ConflictTable {
                         if let Some(keys) = self.keys.get_mut(&space)
                             && keys.get(&k) == Some(&ts)
                         {
-                            keys.remove(&k);
+                            let extra = shared_key_heap(&k);
+                            if keys.remove(&k).is_some() {
+                                self.key_entries -= 1;
+                                self.key_payload_bytes -= extra;
+                            }
                             if keys.is_empty() {
                                 self.keys.remove(&space);
                             }
@@ -215,6 +252,14 @@ impl ConflictTable {
             }
         }
         self.owed -= popped;
+        if popped > 0 {
+            if self.rows.is_empty() && self.rows.capacity() > PRUNE_BATCH {
+                self.rows.shrink_to(PRUNE_BATCH);
+            }
+            if self.by_ts.is_empty() && self.by_ts.capacity() > 64 {
+                self.by_ts.shrink_to(64);
+            }
+        }
         #[cfg(feature = "testing")]
         if popped >= max && self.by_ts.front().is_some_and(|(ts, _)| *ts <= horizon) {
             self.stopped += 1;

@@ -132,16 +132,22 @@ impl EngineConfig {
         None
     }
 
-    /// Distinct values one index may intern over its lifetime (`TestHooks::max_index_codes`;
-    /// `u32::MAX − 1` in production).
+    /// Distinct live values one bitmap-index position may intern (`EngineConfig::max_index_codes`,
+    /// overridden when `TestHooks::max_index_codes` is lowered below `u32::MAX − 1`).
+    #[inline]
+    pub fn effective_max_index_codes(&self) -> u32 {
+        let base = self.max_index_codes.min(u32::MAX - 1);
+        #[cfg(feature = "testing")]
+        if self.test.max_index_codes < u32::MAX - 1 {
+            return self.test.max_index_codes;
+        }
+        base
+    }
+
+    /// Alias of [`Self::effective_max_index_codes`] used by index build and recovery sites.
     #[inline]
     pub fn test_max_index_codes(&self) -> u32 {
-        #[cfg(feature = "testing")]
-        return self.test.max_index_codes;
-        #[cfg(not(feature = "testing"))]
-        {
-            u32::MAX - 1
-        }
+        self.effective_max_index_codes()
     }
 
     /// Whether recovery loads persisted indexes (`TestHooks::load_representations`; `true`
@@ -269,6 +275,9 @@ pub struct EngineConfig {
     pub row_storage: RowStorage,
     /// LSM settings.
     pub lsm: LsmConfig,
+    /// Maximum distinct live values per bitmap-index position (`16_777_216` default, capped at
+    /// `u32::MAX − 1`; exceeding it fails the build or disconnects the index without panicking).
+    pub max_index_codes: u32,
     /// The most rows a batch of a batch stream holds (`Txn::table_columns`, `Txn::rows`;
     /// default 8 192).
     pub stream_batch_rows: usize,
@@ -279,6 +288,9 @@ pub struct EngineConfig {
     #[doc(hidden)]
     pub test: TestHooks,
 }
+
+/// Default `EngineConfig::max_index_codes` (`16_777_216` live distinct values per index position).
+pub const DEFAULT_MAX_INDEX_CODES: u32 = 16_777_216;
 
 /// **Test only:** the test-only and fault-injection settings of [`EngineConfig`];
 /// `rizzdb-bench` sets `work_batch` and `load_representations` for measurements. The default
@@ -395,6 +407,7 @@ impl Default for EngineConfig {
             run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy::default(),
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
+            max_index_codes: DEFAULT_MAX_INDEX_CODES,
             stream_batch_rows: 8_192,
             #[cfg(feature = "testing")]
             test: TestHooks::default(),
@@ -422,6 +435,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("run_merge_policy", &self.run_merge_policy)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
+            .field("max_index_codes", &self.max_index_codes)
             .field("stream_batch_rows", &self.stream_batch_rows);
         #[cfg(feature = "testing")]
         d.field("test", &self.test);

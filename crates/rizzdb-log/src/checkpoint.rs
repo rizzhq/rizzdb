@@ -23,7 +23,7 @@ pub use crate::manifest::{
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::vfs::{Vfs, VfsFile};
-use crate::wal::{SegmentList, list_segments, segment_holds_data};
+use crate::wal::{SegmentList, file_holds_data, list_segments};
 
 /// Rows for a checkpoint, read in bounded chunks from a pinned snapshot: the engine reads
 /// them from a maintenance pin, recovery and tests from a
@@ -51,7 +51,7 @@ pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
         return Ok(true);
     }
     for (_, segment) in list_segments(vfs)? {
-        if segment_holds_data(&vfs.open_read(&segment)?.read_all()?) {
+        if file_holds_data(&*vfs.open_read(&segment)?)? {
             return Ok(true);
         }
     }
@@ -301,6 +301,8 @@ pub struct Checkpointer {
     referenced: HashMap<FileId, (FileKind, FileRef)>,
     /// A file rolls once its edits reach `max(roll_min, snapshot bytes)`.
     roll_min: u64,
+    /// Hard cap on the manifest file length and on the resulting snapshot length (`ADR-0036`).
+    max_manifest_len: usize,
     /// The WAL writer's segments ([`Checkpointer::set_segments`]); cleanup deletes no
     /// segment without it.
     segments: Option<SegmentList>,
@@ -360,6 +362,7 @@ impl Checkpointer {
             deferred: BTreeSet::new(),
             log: None,
             roll_min: MANIFEST_ROLL_MIN,
+            max_manifest_len: MAX_MANIFEST_LEN,
             segments: None,
             holds: Holds::default(),
             #[cfg(feature = "testing")]
@@ -405,6 +408,15 @@ impl Checkpointer {
     /// 1 MiB by default, `LsmConfig::manifest_roll_min`).
     pub fn set_roll_min(&mut self, bytes: u64) {
         self.roll_min = bytes;
+    }
+
+    /// **Test support:** lowers the manifest snapshot and file size cap (capped at
+    /// [`MAX_MANIFEST_LEN`]) so tests can exercise the 64 MiB limit deterministically without
+    /// allocating tens of megabytes of run metadata (`ADR-0036`).
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn set_max_manifest_len(&mut self, bytes: usize) {
+        self.max_manifest_len = bytes.min(MAX_MANIFEST_LEN);
     }
 
     /// Recovery kept `names` as orphans because it wrote no manifest and saw no newer manifest
@@ -636,13 +648,29 @@ impl Checkpointer {
         self.install_edit_with(edit, true)
     }
 
+    fn check_snapshot_cap(&self, name: &str, m: &ManifestV2) -> Result<()> {
+        let snapshot_len = m.encoded_len();
+        if snapshot_len > self.max_manifest_len {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "{name}: manifest snapshot of {snapshot_len} bytes exceeds the {} byte limit",
+                    self.max_manifest_len
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// [`Checkpointer::install_edit`]; `scan`: run the runtime orphan scan after it.
     fn install_edit_with(&mut self, edit: &ManifestEdit, scan: bool) -> Result<InstallOutcome> {
         let name = self.target_name();
         let undo = edit
             .apply_undoable(&mut self.current)
             .map_err(|reason| corrupted(&name, reason))?;
-        let (unreferenced, new_files) = match self.check_applied(&undo) {
+        let (unreferenced, new_files) = match self.check_applied(&undo).and_then(|delta| {
+            self.check_snapshot_cap(&name, &self.current)
+                .map(|()| delta)
+        }) {
             Ok(delta) => delta,
             Err(e) => {
                 undo.restore(&mut self.current);
@@ -784,12 +812,13 @@ impl Checkpointer {
     /// the file above [`MAX_MANIFEST_LEN`]). A failed append closes the log, strands `new` and
     /// suspends deletions.
     fn append_frame(&mut self, edit: &ManifestEdit, new: &[FileId]) -> Option<Result<()>> {
+        let max_len = self.max_manifest_len as u64;
         let log = self.log.as_mut()?;
         if log.edits >= self.roll_min.max(log.snapshot) {
             return None;
         }
         let frame = edit_frame(log.salt, log.seq + 1, edit).ok()?;
-        if log.len + frame.len() as u64 > MAX_MANIFEST_LEN as u64 {
+        if log.len + frame.len() as u64 > max_len {
             return None;
         }
         #[cfg(feature = "testing")]
@@ -819,10 +848,12 @@ impl Checkpointer {
     /// are suspended, and its name stays known, so cleanup removes a surviving one after a
     /// later roll succeeds; once removed and the directory synced, it is forgotten.
     fn roll(&mut self, new: &[FileId]) -> Result<()> {
+        let candidate_name = manifest_name(self.next_number);
+        self.check_snapshot_cap(&candidate_name, &self.current)?;
         self.log = None;
         let n = self.next_number;
         self.next_number += 1;
-        let name = manifest_name(n);
+        let name = candidate_name;
         let vfs = self.vfs.clone();
         let previous_n = std::mem::replace(&mut self.current.n, n);
         let bytes = match self.current.encode(vfs.random_u64()) {
@@ -911,6 +942,7 @@ impl Checkpointer {
             }
         }
         next.next_file_id = self.current.next_file_id;
+        self.check_snapshot_cap(&name, &next)?;
         let mut new_files = Vec::new();
         for (kind, f) in next.files() {
             match self.referenced.get(&f.id) {

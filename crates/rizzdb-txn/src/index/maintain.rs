@@ -43,7 +43,7 @@ impl IndexBuild {
         Self {
             shared: e.index_state(i).expect("an index"),
             stats: e.reps.index_stats.clone(),
-            limit: u32::MAX - 1,
+            limit: e.config.effective_max_index_codes(),
         }
     }
 }
@@ -84,6 +84,20 @@ impl SyncBuild for IndexBuild {
 }
 
 impl EngineInner {
+    /// Fast `O(indexes)` sum of cached `root_bytes + tables_bytes` across attached bitmap indexes
+    /// without cloning roots or allocating vectors.
+    pub(crate) fn cached_bitmap_index_bytes(&self) -> u64 {
+        let map = read(&self.reps.indexes);
+        map.values()
+            .filter(|s| s.rep.lifecycle() == Lifecycle::Attached)
+            .map(|s| {
+                s.root_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(s.tables_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// One task step of an index (the caller holds its maintenance mutex): the handover while
     /// not attached; once attached, a per-row prune pass of each position whose D is large
     /// (`|D_p| > max(4 096, rows / 8)`) at the version horizon GC last pruned the
@@ -93,7 +107,7 @@ impl EngineInner {
         let build = IndexBuild {
             shared: shared.clone(),
             stats: self.reps.index_stats.clone(),
-            limit: self.config.test_max_index_codes(),
+            limit: self.config.effective_max_index_codes(),
         };
         if self.handover_step(&build) == crate::Step::Progress {
             return true;
@@ -200,11 +214,17 @@ impl EngineInner {
             let batch = {
                 let root = shared.rep.root.load(&self.locks);
                 let Root::Live(root) = &*root else {
+                    if pruned {
+                        self.reconcile_memory_budget();
+                    }
                     return pruned;
                 };
                 select_batch(root, p, horizon, &cursor, max)
             };
             if batch.is_empty() {
+                if pruned {
+                    self.reconcile_memory_budget();
+                }
                 return pruned;
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
@@ -230,6 +250,9 @@ impl EngineInner {
                 max,
             ) else {
                 bump(&self.reps.index_stats.prune_read_errors, 1);
+                if pruned {
+                    self.reconcile_memory_budget();
+                }
                 return pruned;
             };
             let keeps = keeps_of(retained, position);
@@ -268,10 +291,18 @@ impl EngineInner {
                     between();
                 }
                 InstallOutcome::Skipped => {
+                    drop(guard);
                     bump(&self.reps.index_stats.prunes_skipped, 1);
+                    if pruned {
+                        self.reconcile_memory_budget();
+                    }
                     return pruned; // rebuilt or disconnected meanwhile: the rebuild starts clean
                 }
-                InstallOutcome::Disconnected => return pruned,
+                InstallOutcome::Disconnected => {
+                    drop(guard);
+                    self.reconcile_memory_budget();
+                    return pruned;
+                }
             }
         }
     }

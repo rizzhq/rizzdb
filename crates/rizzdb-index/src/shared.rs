@@ -40,6 +40,9 @@ pub struct IndexShared {
     /// `IndexWriter::tables_bytes` at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
     pub tables_bytes: std::sync::atomic::AtomicU64,
+    /// Published `IndexRoot` heap estimate at the last publication (`O(1)`, zeroed on
+    /// disconnect/reset; Relaxed).
+    pub root_bytes: std::sync::atomic::AtomicU64,
     /// Per position: rows that entered its dirty set `D_p` since the index was registered or
     /// the engine opened, across rebuilds (`Engine::index_dirty_inserts` sums them;
     /// measurement; Relaxed).
@@ -85,6 +88,7 @@ impl IndexShared {
             #[cfg(feature = "testing")]
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
+            root_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_inserts: counters(),
             unchanged_skips: counters(),
             prune_installs: counters(),

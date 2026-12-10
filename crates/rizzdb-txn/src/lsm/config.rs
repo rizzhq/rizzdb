@@ -107,13 +107,17 @@ pub struct LsmConfig {
     /// A row group closes **inside** a sequence when its entries reach this,
     /// a hard cap of at most 2^20 and at least the deep `group_entries` (2^20; tiny 128).
     pub max_group_entries: usize,
+    /// A row group closes **inside** a sequence when its estimated bytes reach this,
+    /// a hard cap of at most [`rizzdb_lsm::group::MAX_GROUP_BYTES`] (64 MiB) and at least the deep
+    /// `group_bytes` (16 MiB; tiny 16 KiB; ADR-0034).
+    pub max_group_bytes: usize,
     /// ADR-0034, amendment of 2026-12-04: a column run writes the row groups it closes
     /// together, column by column, in clusters of at most this many bytes, so a scan of a
     /// few columns reads a few ranges per cluster (8 MiB; tiny 16 KiB; 0: each group alone).
     /// A run being written keeps one cluster in memory.
     pub cluster_bytes: usize,
     /// An index backfill's sort buffer; a full buffer is spilled as a
-    /// temporary run (4 MiB; tiny 4 KiB). Not charged to the memtable budget.
+    /// temporary run (4 MiB; tiny 4 KiB). Charged to `memory_budget` while active (ADR-0014).
     pub backfill_buffer_bytes: usize,
     /// ADR-0036 decision 3: a manifest file rolls to a new snapshot once its edits
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
@@ -183,6 +187,7 @@ impl LsmConfig {
             group_entries: rizzdb_lsm::run::DEFAULT_GROUP_ENTRIES,
             group_bytes: rizzdb_lsm::run::DEFAULT_GROUP_BYTES,
             max_group_entries: rizzdb_lsm::group::MAX_GROUP_ENTRIES,
+            max_group_bytes: rizzdb_lsm::run::DEFAULT_MAX_GROUP_BYTES,
             cluster_bytes: rizzdb_lsm::run::DEFAULT_CLUSTER_BYTES,
             backfill_buffer_bytes: 4 << 20,
             manifest_roll_min: rizzdb_log::checkpoint::MANIFEST_ROLL_MIN,
@@ -203,6 +208,7 @@ impl LsmConfig {
             group_entries: [16, 64],
             group_bytes: [1 << 10, 4 << 10],
             max_group_entries: 128,
+            max_group_bytes: 16 << 10,
             cluster_bytes: 16 << 10,
             backfill_buffer_bytes: 4 << 10,
             manifest_roll_min: 4 << 10,
@@ -212,25 +218,35 @@ impl LsmConfig {
         }
     }
 
-    /// Checks the group bounds: `max_group_entries` within
-    /// `[deep group_entries, 2^20]`, shallow ≤ deep, every bound at least 1.
+    /// Checks the group bounds: `max_group_entries` within `[deep group_entries, 2^20]`,
+    /// `max_group_bytes` within `[deep group_bytes, MAX_GROUP_BYTES]`, shallow ≤ deep, every bound
+    /// at least 1.
     ///
     /// # Errors
     ///
     /// `Unsupported` naming the bound.
     pub fn validate(&self) -> Result<()> {
         let [shallow, deep] = self.group_entries;
+        let [shallow_bytes, deep_bytes] = self.group_bytes;
         if shallow == 0
             || shallow > deep
-            || self.group_bytes.contains(&0)
+            || shallow_bytes == 0
+            || shallow_bytes > deep_bytes
             || self.max_group_entries < deep
             || self.max_group_entries > rizzdb_lsm::group::MAX_GROUP_ENTRIES
+            || self.max_group_bytes < deep_bytes
+            || self.max_group_bytes > rizzdb_lsm::group::MAX_GROUP_BYTES
         {
             return Err(Error::Unsupported {
                 message: format!(
-                    "LSM group bounds: group_entries {:?}, group_bytes {:?}, max_group_entries {} \
-                     (needs 1 ≤ shallow ≤ deep ≤ max_group_entries ≤ 2^20)",
-                    self.group_entries, self.group_bytes, self.max_group_entries
+                    "LSM group bounds: group_entries {:?}, group_bytes {:?}, max_group_entries {}, \
+                     max_group_bytes {} (needs 1 ≤ shallow ≤ deep ≤ max_group_entries ≤ 2^20 and \
+                     1 ≤ shallow_bytes ≤ deep_bytes ≤ max_group_bytes ≤ {})",
+                    self.group_entries,
+                    self.group_bytes,
+                    self.max_group_entries,
+                    self.max_group_bytes,
+                    rizzdb_lsm::group::MAX_GROUP_BYTES
                 ),
             });
         }
