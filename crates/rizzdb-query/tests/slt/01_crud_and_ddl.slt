@@ -82,9 +82,40 @@ statement ok
 CREATE TABLE accounts (k INT PRIMARY KEY, v TEXT)
 
 statement ok
-INSERT INTO accounts VALUES (9, 'reborn')
+INSERT INTO accounts VALUES (9, 'reborn'), (10, 'memtable')
+
+# Flush memtables via SQL CHECKPOINT, evolve schema, write another row, and COMPACT TABLE
+statement ok
+CHECKPOINT
 
 query IT nosort
-SELECT k, v FROM accounts
+SELECT k, v FROM accounts ORDER BY k ASC
 ----
 9	reborn
+10	memtable
+
+statement ok
+ALTER TABLE accounts ADD COLUMN note TEXT NOT NULL DEFAULT 'n/a'
+
+statement ok
+UPDATE accounts SET v = 'flushed_then_updated' WHERE k = 9
+
+statement ok
+INSERT INTO accounts VALUES (11, 'post_checkpoint', 'custom')
+
+statement ok
+COMPACT TABLE accounts
+
+query ITT nosort
+SELECT k, v, note FROM accounts ORDER BY k ASC
+----
+9	flushed_then_updated	n/a
+10	memtable	n/a
+11	post_checkpoint	custom
+
+statement ok
+COMPACT accounts
+
+statement error
+COMPACT TABLE missing_accounts
+

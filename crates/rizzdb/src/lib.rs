@@ -270,7 +270,8 @@ impl Database {
         self.query_pool.as_ref()
     }
 
-    /// Executes any SQL statement (`SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`).
+    /// Executes any SQL statement (`SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`,
+    /// `ALTER`, `TRUNCATE`, `DROP`, `CHECKPOINT`, `COMPACT`).
     pub fn execute(&self, sql: &str) -> Result<SqlResult> {
         self.metered(|| rizzdb_query::execute_sql(&self.engine, sql))
     }

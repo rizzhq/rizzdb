@@ -281,6 +281,12 @@ pub enum Error {
         /// Why the query was cancelled.
         reason: String,
     },
+    /// The caller is not permitted to execute a gated administrative or maintenance statement
+    /// over this interface (ADR-0054).
+    PermissionDenied {
+        /// Why permission was denied.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -409,6 +415,7 @@ impl std::fmt::Display for Error {
             }
             Self::TaskPanicked { message } => write!(f, "a background task panicked: {message}"),
             Self::QueryCancelled { reason } => write!(f, "query cancelled: {reason}"),
+            Self::PermissionDenied { message } => write!(f, "permission denied: {message}"),
         }
     }
 }

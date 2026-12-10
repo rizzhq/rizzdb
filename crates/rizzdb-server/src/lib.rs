@@ -125,6 +125,12 @@ pub struct ServerConfig {
     /// Defaults to `None` (disabled over the wire). When set, backup targets must resolve inside
     /// the canonicalized `backup_root` without parent-directory traversal or escaping symlinks.
     pub backup_root: Option<PathBuf>,
+    /// Whether SQL `CHECKPOINT` and `COMPACT [TABLE] <name>` are allowed over `pgwire` (ADR-0054).
+    ///
+    /// Defaults to `false` so unprivileged wire clients cannot trigger repeated flushes or
+    /// full-table compaction rewrites. When `false`, executing `CHECKPOINT` or `COMPACT` over
+    /// Simple or Extended Query fails with PostgreSQL SQLSTATE `42501` (`insufficient_privilege`).
+    pub allow_maintenance: bool,
 }
 
 impl Default for ServerConfig {
@@ -139,6 +145,7 @@ impl Default for ServerConfig {
             max_connections: None,
             statement_timeout: None,
             backup_root: None,
+            allow_maintenance: false,
         }
     }
 }
@@ -208,6 +215,7 @@ pub(crate) struct ServerRuntime {
     pub(crate) idle_in_transaction_timeout: Option<Duration>,
     pub(crate) statement_timeout: Option<Duration>,
     pub(crate) backup_root: Option<PathBuf>,
+    pub(crate) allow_maintenance: bool,
     pub(crate) active_cancels:
         std::sync::Mutex<std::collections::HashMap<(u32, u32), Arc<AtomicBool>>>,
     pub(crate) metrics: ServerMetrics,
@@ -337,6 +345,7 @@ impl Server {
             idle_in_transaction_timeout: config.idle_in_transaction_timeout,
             statement_timeout: config.statement_timeout.or_else(|| db.statement_timeout()),
             backup_root: config.backup_root,
+            allow_maintenance: config.allow_maintenance,
             active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
             metrics: ServerMetrics::default(),
         });

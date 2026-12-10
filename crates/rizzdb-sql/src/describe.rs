@@ -533,7 +533,9 @@ pub fn describe_stmt(
         | Statement::DropIndex { .. }
         | Statement::DropTable { .. }
         | Statement::AlterTable { .. }
-        | Statement::Truncate { .. } => Ok(PreparedDescription {
+        | Statement::Truncate { .. }
+        | Statement::Checkpoint
+        | Statement::CompactTable { .. } => Ok(PreparedDescription {
             param_types,
             columns: None,
         }),

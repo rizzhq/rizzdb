@@ -119,6 +119,8 @@ struct SessionState {
     shutdown: Arc<AtomicBool>,
     /// Cooperative per-statement timeout.
     statement_timeout: Option<Duration>,
+    /// Whether SQL `CHECKPOINT` / `COMPACT` are permitted over this wire session (ADR-0054).
+    allow_maintenance: bool,
     /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
     disconnect_tcp: Option<TcpStream>,
 }
@@ -297,6 +299,7 @@ pub(crate) fn handle_client(
         cancel_flag,
         shutdown: Arc::clone(&runtime.shutdown),
         statement_timeout: runtime.statement_timeout,
+        allow_maintenance: runtime.allow_maintenance,
         disconnect_tcp,
     };
 
@@ -1072,6 +1075,11 @@ fn execute_prepared_sql(
     result_formats: &[i16],
 ) -> Result<PortalResult> {
     check_not_aborted(state, false)?;
+    if prepared.is_maintenance() && !state.allow_maintenance {
+        return Err(Error::PermissionDenied {
+            message: "maintenance statements (CHECKPOINT, COMPACT) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
+        });
+    }
     let pool = state.query_pool.clone();
     let deadline = state.statement_timeout.map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);

@@ -824,3 +824,142 @@ fn pgwire_empty_result_oids_match_non_empty_and_decimal_oid_1700_works() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_checkpoint_and_compact_gating_and_execution() {
+    // 1. Default ServerConfig (`allow_maintenance: false`) rejects CHECKPOINT and COMPACT with 42501
+    //    over both Simple Query and Extended Query.
+    {
+        let db = Database::in_memory().unwrap();
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+        let setup = c.query(
+            "CREATE TABLE items (id INT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'one');",
+        );
+        assert!(setup.errors.is_empty(), "{:?}", setup.errors);
+
+        let chk = c.query("CHECKPOINT");
+        assert_eq!(chk.errors.len(), 1, "{chk:?}");
+        assert_eq!(chk.errors[0].0, "42501");
+
+        let cmp = c.query("COMPACT TABLE items");
+        assert_eq!(cmp.errors.len(), 1, "{cmp:?}");
+        assert_eq!(cmp.errors[0].0, "42501");
+
+        // Extended Query Parse + Describe + Bind + Execute also fails Execute with 42501.
+        let mut parse = Vec::new();
+        parse.extend_from_slice(b"maint_q\0COMPACT TABLE items\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        c.send_msg(b'D', b"Smaint_q\0");
+        let mut bind = Vec::new();
+        bind.extend_from_slice(b"\0maint_q\0");
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'B', &bind);
+        let mut exec = Vec::new();
+        exec.push(0);
+        exec.extend_from_slice(&0_i32.to_be_bytes());
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        let ext = c.read_until_ready();
+        assert_eq!(ext.errors.len(), 1, "{ext:?}");
+        assert_eq!(ext.errors[0].0, "42501");
+
+        c.terminate();
+        handle.shutdown().unwrap();
+    }
+
+    // 2. Opt-in `allow_maintenance: true` runs CHECKPOINT and COMPACT TABLE over Simple and
+    //    Extended Query, reports 42P01 on unknown tables, and rejects execution inside BEGIN.
+    {
+        let db = Database::in_memory_with(DatabaseConfig {
+            workers: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                allow_maintenance: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+        let setup = c.query(
+            "CREATE TABLE items (id INT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');",
+        );
+        assert!(setup.errors.is_empty(), "{:?}", setup.errors);
+
+        let chk = c.query("CHECKPOINT");
+        assert!(chk.errors.is_empty(), "{chk:?}");
+        assert_eq!(chk.commands, vec!["CHECKPOINT".to_owned()]);
+
+        let more = c.query(
+            "ALTER TABLE items ADD COLUMN extra INT NOT NULL DEFAULT 7;
+             INSERT INTO items VALUES (3, 'gamma', 9);",
+        );
+        assert!(more.errors.is_empty(), "{:?}", more.errors);
+
+        let cmp = c.query("COMPACT TABLE items");
+        assert!(cmp.errors.is_empty(), "{cmp:?}");
+        assert_eq!(cmp.commands, vec!["COMPACT TABLE".to_owned()]);
+
+        // Extended Query execution of COMPACT items succeeds with CommandComplete "COMPACT TABLE".
+        let mut parse = Vec::new();
+        parse.extend_from_slice(b"cmp_ext\0COMPACT items\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        let mut bind = Vec::new();
+        bind.extend_from_slice(b"\0cmp_ext\0");
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'B', &bind);
+        let mut exec = Vec::new();
+        exec.push(0);
+        exec.extend_from_slice(&0_i32.to_be_bytes());
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        let ext = c.read_until_ready();
+        assert!(ext.errors.is_empty(), "{ext:?}");
+        assert_eq!(ext.commands, vec!["COMPACT TABLE".to_owned()]);
+
+        let q = c.query("SELECT id, v, extra FROM items ORDER BY id ASC");
+        assert!(q.errors.is_empty(), "{q:?}");
+        assert_eq!(q.rows.len(), 3);
+        assert_eq!(q.rows[0][2].as_deref(), Some("7"));
+        assert_eq!(q.rows[2][2].as_deref(), Some("9"));
+
+        let missing = c.query("COMPACT TABLE missing_tbl");
+        assert_eq!(missing.errors.len(), 1, "{missing:?}");
+        assert_eq!(missing.errors[0].0, "42P01");
+
+        // Inside BEGIN, CHECKPOINT fails and aborts the transaction block; ROLLBACK recovers.
+        let b = c.query("BEGIN");
+        assert_eq!(b.ready_status, b'T');
+        let in_tx = c.query("CHECKPOINT");
+        assert_eq!(in_tx.errors.len(), 1, "{in_tx:?}");
+        assert_eq!(in_tx.ready_status, b'E');
+        let rb = c.query("ROLLBACK");
+        assert!(rb.errors.is_empty(), "{rb:?}");
+        assert_eq!(rb.ready_status, b'I');
+
+        c.terminate();
+        handle.shutdown().unwrap();
+    }
+}
