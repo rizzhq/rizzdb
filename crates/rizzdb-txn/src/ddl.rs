@@ -1331,7 +1331,7 @@ impl EngineInner {
                                     version: *ver,
                                     def: def.clone(),
                                 },
-                                Arc::clone(&new_table),
+                                std::sync::Arc::clone(&new_table),
                             );
                         }
                         CatalogChange::CreateIndex(def) => {
