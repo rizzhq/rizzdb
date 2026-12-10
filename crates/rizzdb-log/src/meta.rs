@@ -50,6 +50,9 @@ pub struct DurableMeta {
 pub struct CatalogLifecycle {
     /// Ordered indexes made readable, with the `IndexReady` commit timestamp.
     pub index_ready: BTreeMap<IndexId, Timestamp>,
+    /// Ordered indexes whose build failed permanently, with the `IndexFailed` commit timestamp
+    /// and failure reason.
+    pub index_failed: BTreeMap<IndexId, (Timestamp, String)>,
     /// Indexes dropped, with the `DropIndex` commit timestamp.
     pub index_dropped: BTreeMap<IndexId, Timestamp>,
     /// Tables dropped, with the `DropTable` commit timestamp.
@@ -69,6 +72,9 @@ impl CatalogLifecycle {
             CatalogChange::IndexReady { index } => {
                 self.index_ready.insert(*index, ts);
             }
+            CatalogChange::IndexFailed { index, reason } => {
+                self.index_failed.insert(*index, (ts, reason.clone()));
+            }
             _ => return false,
         }
         true
@@ -82,6 +88,12 @@ impl CatalogLifecycle {
                 .map(|(k, t)| (*k, *t))
                 .collect()
         };
+        let index_failed = self
+            .index_failed
+            .iter()
+            .filter(|(_, (t, _))| *t <= ts)
+            .map(|(k, (t, r))| (*k, (*t, r.clone())))
+            .collect();
         let table_dropped = self
             .table_dropped
             .iter()
@@ -90,6 +102,7 @@ impl CatalogLifecycle {
             .collect();
         Self {
             index_ready: keep_idx(&self.index_ready),
+            index_failed,
             index_dropped: keep_idx(&self.index_dropped),
             table_dropped,
         }
@@ -98,7 +111,10 @@ impl CatalogLifecycle {
     /// Lifecycle changes recorded (each one a DDL statement; `DurableState`'s only).
     #[cfg(feature = "testing")]
     pub(crate) fn len(&self) -> usize {
-        self.index_ready.len() + self.index_dropped.len() + self.table_dropped.len()
+        self.index_ready.len()
+            + self.index_failed.len()
+            + self.index_dropped.len()
+            + self.table_dropped.len()
     }
 }
 
@@ -340,9 +356,9 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
     }
 }
 
-/// Checks a `DropIndex` or `IndexReady` against the catalog (ADR-0030): the index
-/// exists and is not dropped; `IndexReady` names an ordered index not
-/// ready yet.
+/// Checks a `DropIndex`, `IndexReady`, or `IndexFailed` against the catalog (ADR-0030): the index
+/// exists and is not dropped; `IndexReady` and `IndexFailed` name an ordered index that is neither
+/// ready nor failed yet.
 pub(crate) fn validate_lifecycle(
     view: &impl CatalogView,
     change: &CatalogChange,
@@ -365,6 +381,22 @@ pub(crate) fn validate_lifecycle(
             }
             if view.lifecycle().index_ready.contains_key(index) {
                 return Err(format!("index {index} is already ready"));
+            }
+            if view.lifecycle().index_failed.contains_key(index) {
+                return Err(format!("index {index} build already failed"));
+            }
+            Ok(())
+        }
+        CatalogChange::IndexFailed { index, .. } => {
+            let def = live_index(view, *index)?;
+            if !def.is_ordered() {
+                return Err(format!("index {index} is not an ordered index"));
+            }
+            if view.lifecycle().index_ready.contains_key(index) {
+                return Err(format!("index {index} is already ready"));
+            }
+            if view.lifecycle().index_failed.contains_key(index) {
+                return Err(format!("index {index} build already failed"));
             }
             Ok(())
         }

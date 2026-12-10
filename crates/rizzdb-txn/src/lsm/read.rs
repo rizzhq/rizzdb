@@ -102,8 +102,12 @@ pub(crate) struct StorageView {
     /// The WAL append counter when the active memtable's oldest entry was applied (the
     /// WAL-retention rule; ADR-0037 decision 1; `Durable::appended_counter`).
     pub active_wal_from: Option<u64>,
-    /// The first tree in list order whose level 0 holds at least `l0_stop` runs.
+    /// The tree with the highest level-0 run count among trees holding at least `l0_stop` runs
+    /// (tie-broken by list order).
     pub l0_full: Option<Tree>,
+    /// When no tree reaches `l0_stop`, the tree with the highest level-0 run count among trees at
+    /// or above `effective_l0_slowdown()`, with its run count (tie-broken by list order).
+    pub l0_slowdown: Option<(Tree, usize)>,
     /// Whether compactions can run (an entry and no uninstalled runs).
     pub compactable: bool,
     /// Flushes installed in memory only.
@@ -187,21 +191,48 @@ impl LsmAuthority {
     /// What the storage rules read from the published root (one root load).
     pub(crate) fn storage_view(&self) -> StorageView {
         let root = self.load();
-        let compactable = root.uninstalled == 0 && std_lock(&self.durability).component.is_some();
+        let has_entry = std_lock(&self.durability).component.is_some();
+        let compactable = root.uninstalled == 0 && has_entry;
+        let stop = self.config.l0_stop.max(1);
+        let slowdown = self.config.effective_l0_slowdown();
+        let l0_full = root
+            .version
+            .trees()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.level(0).len() >= stop)
+            .max_by_key(|(idx, t)| (t.level(0).len(), std::cmp::Reverse(*idx)))
+            .map(|(_, t)| Levels::tree(t));
+        let l0_slowdown = if l0_full.is_none()
+            && let Some(s) = slowdown
+        {
+            let ccfg = self.config.compaction();
+            root.version
+                .trees()
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    if t.level(0).len() < s {
+                        return false;
+                    }
+                    let (sizes, overlap) = rizzdb_lsm::compact::level0_shape(t);
+                    rizzdb_lsm::compact::level0_rule(&sizes, overlap, &ccfg).is_some()
+                })
+                .max_by_key(|(idx, t)| (t.level(0).len(), std::cmp::Reverse(*idx)))
+                .map(|(_, t)| (Levels::tree(t), t.level(0).len()))
+        } else {
+            None
+        };
         StorageView {
             frozen: root.frozen.len(),
             active_bytes: root.mem.bytes,
             memtable_bytes: Self::memtables_of(&root),
             active_wal_from: root.mem.first_wal,
-            l0_full: root
-                .version
-                .trees()
-                .iter()
-                .find(|t| t.level(0).len() >= self.config.l0_stop.max(1))
-                .map(Levels::tree),
+            l0_full,
+            l0_slowdown,
             compactable,
             uninstalled: root.uninstalled,
-            has_entry: std_lock(&self.durability).component.is_some(),
+            has_entry,
             corrupt: self.any_corrupt.load(Ordering::Acquire),
             schema_pending: self.schema_changed_at.load(Ordering::Acquire)
                 > self.durable_through.load(Ordering::Acquire),

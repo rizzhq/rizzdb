@@ -86,6 +86,9 @@ pub struct Installed {
     pub pruned: bool,
     /// Rows that left D.
     pub rows_cleaned: u64,
+    /// Rows skipped in this install because a concurrent commit touched them or their version
+    /// chain exceeded `WORK_BOUND` (prevents marking the pass complete for `pruned_through`).
+    pub skipped: usize,
 }
 
 /// What one [`install_step`] did.
@@ -221,11 +224,13 @@ impl IndexWriter {
             };
             if since > keeps.captured {
                 bump(&stats.prune_rows_skipped, 1); // changed after its keep-set
+                done.skipped += 1;
                 after = Some(key);
                 continue;
             }
             let keep = match keeps.rows.get(&seq) {
                 Some(None) => {
+                    done.skipped += 1;
                     after = Some(key); // chain not walked: left as it is
                     continue;
                 }
@@ -238,6 +243,7 @@ impl IndexWriter {
             let mut last = match in_row {
                 Some(r) if r.since == since => r.last,
                 Some(_) => {
+                    done.skipped += 1;
                     after = Some(key); // changed since its first install: the next pass
                     continue;
                 }

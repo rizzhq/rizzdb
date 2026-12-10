@@ -83,6 +83,11 @@ impl SyncBuild for IndexBuild {
     }
 }
 
+/// Estimated retained heap bytes per dirty position-row entry in `(version_horizon, conflict_horizon]`:
+/// `dirty_since` + `dirty_values` `BTreeMap`/`BTreeSet` overhead plus `dirty_by_ts` `PMap` leaf
+/// slot and `dirty` bitmap entry (ADR-0017).
+pub(crate) const DIRTY_ROW_BYTES: u64 = 224;
+
 impl EngineInner {
     /// Fast `O(indexes)` sum of cached `root_bytes + tables_bytes` across attached bitmap indexes
     /// without cloning roots or allocating vectors.
@@ -98,11 +103,105 @@ impl EngineInner {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// `O(positions * log |D|)` estimate of bitmap-index dirty-set bytes retained between
+    /// `horizons.version` and `horizons.conflict` (ADR-0017), enabling `retention_budget`
+    /// revocation even on `INSERT`-only workloads with zero superseded row versions.
+    pub(crate) fn index_dirty_retained_bytes(&self, horizons: crate::Horizons) -> u64 {
+        if horizons.conflict <= horizons.version {
+            return 0;
+        }
+        let mut entries = 0u64;
+        for shared in self.index_states() {
+            if shared.rep.lifecycle() != Lifecycle::Attached {
+                continue;
+            }
+            let root = shared.rep.root.load(&self.locks);
+            let Root::Live(r) = &*root else {
+                continue;
+            };
+            for pos in r.positions.iter() {
+                let hi = pos.dirty_by_ts.count_le(&(horizons.conflict, u64::MAX));
+                let lo = pos.dirty_by_ts.count_le(&(horizons.version, u64::MAX));
+                entries = entries.saturating_add(hi.saturating_sub(lo) as u64);
+            }
+        }
+        entries.saturating_mul(DIRTY_ROW_BYTES)
+    }
+
+    /// Sheds `shared`'s dirty set up to `visible_ts` when a protected snapshot holds
+    /// `version_horizon` and leaves `shared.dirty_bytes` above `EngineConfig::max_index_dirty_bytes`
+    /// (`ADR-0017`). Caller holds the index's maintenance mutex.
+    ///
+    /// When called outside `gc()` (`from_gc == false`), first prunes at the live
+    /// `self.horizons().version` so normal queries at or above the live version horizon keep
+    /// bitmap-index coverage whenever horizon pruning suffices, and wakes `StorageTask::Gc` instead
+    /// of shedding ahead of revocation when the horizon holder is an expired-guarantee read-only
+    /// snapshot over `retention_budget`.
+    fn maybe_shed_dirty_index(
+        &self,
+        shared: &IndexShared,
+        from_gc: bool,
+        between: &mut dyn FnMut(),
+    ) -> bool {
+        if shared.rep.lifecycle() != Lifecycle::Attached
+            || shared
+                .dirty_bytes
+                .load(std::sync::atomic::Ordering::Relaxed)
+                <= self.config.max_index_dirty_bytes
+        {
+            return false;
+        }
+        let mut pruned = false;
+        if !from_gc {
+            let horizons = self.horizons();
+            if horizons.version.get() > 0 {
+                pruned |= self.prune_index(shared, horizons.version, between);
+            }
+            if shared
+                .dirty_bytes
+                .load(std::sync::atomic::Ordering::Relaxed)
+                <= self.config.max_index_dirty_bytes
+            {
+                return pruned;
+            }
+            // Do not shed `D` ahead of `gc()` when an expired-guarantee read-only snapshot holds
+            // `horizons.version` over `retention_budget` (`gc()` revokes it so LSM compaction can
+            // reclaim authority versions too).
+            let policy = self.config.pin_policy;
+            if self.snapshots.registry.horizon_holder_revocable(
+                &self.commit.visible_ts,
+                self.clock().now(),
+                policy.read_only_guarantee,
+            ) && self.retained_bytes(horizons) > policy.retention_budget.bytes(self.live_bytes())
+            {
+                self.wake_task(crate::StorageTask::Gc);
+                return pruned;
+            }
+        }
+        let shed_to = self.visible_ts();
+        let live_version = self.horizons().version;
+        if shed_to <= live_version {
+            return pruned;
+        }
+        let has_work = (0..shared.positions.len()).any(|p| {
+            shed_to.get() > shared.pruned_through[p].load(std::sync::atomic::Ordering::Acquire)
+        });
+        if !has_work {
+            return pruned;
+        }
+        let shed = self.prune_index(shared, shed_to, between);
+        if shed {
+            bump(&self.reps.index_stats.dirty_shed_prunes, 1);
+        }
+        pruned || shed
+    }
+
     /// One task step of an index (the caller holds its maintenance mutex): the handover while
     /// not attached; once attached, a per-row prune pass of each position whose D is large
     /// (`|D_p| > max(4 096, rows / 8)`) at the version horizon GC last pruned the
-    /// authorities at, loaded fresh. Returns whether it made progress (a prune
-    /// that removed nothing, e.g. while the horizon is held, is no progress).
+    /// authorities at (skipping positions already pruned through that horizon), followed by
+    /// bounded dirty-set shedding up to `visible_ts` if `dirty_bytes` still exceeds
+    /// `max_index_dirty_bytes`. Returns whether it made progress.
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
         let build = IndexBuild {
             shared: shared.clone(),
@@ -115,32 +214,47 @@ impl EngineInner {
         if shared.rep.lifecycle() != Lifecycle::Attached {
             return false;
         }
-        // The size trigger is per position (`|D_p| > max(4 096, rows / 8)`), and
-        // only the large positions are pruned.
+        let horizon = Timestamp::new(self.snapshots.version_horizon.load(Ordering::Acquire));
+        // The size trigger is per position (`|D_p| > max(4 096, rows / 8)`), and only positions
+        // with unpruned dirty entries at or below `horizon` run a `size_prunes` pass.
         let large: Vec<usize> = {
             let root = shared.rep.root.load(&self.locks);
             match &*root {
                 Root::Live(r) => (0..r.positions.len())
-                    .filter(|p| r.position(*p).dirty.len() > PRUNE_TRIGGER_MIN.max(r.rows / 8))
+                    .filter(|&p| {
+                        let pos = r.position(p);
+                        pos.dirty.len() > PRUNE_TRIGGER_MIN.max(r.rows / 8)
+                            && horizon.get()
+                                > shared.pruned_through[p]
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            && pos
+                                .dirty_by_ts
+                                .iter()
+                                .next()
+                                .is_some_and(|((ts, _), ())| *ts <= horizon)
+                    })
                     .collect(),
                 Root::Empty => Vec::new(),
             }
         };
-        if large.is_empty() {
-            return false;
-        }
-        bump(&self.reps.index_stats.size_prunes, 1);
-        let horizon = Timestamp::new(self.snapshots.version_horizon.load(Ordering::Acquire));
         let mut pruned = false;
-        for p in large {
-            pruned |= self.prune_position(shared, p, horizon, &mut std::thread::yield_now);
+        if !large.is_empty() {
+            bump(&self.reps.index_stats.size_prunes, 1);
+            for p in large {
+                pruned |= self.prune_position(shared, p, horizon, &mut std::thread::yield_now);
+            }
+            if pruned {
+                shared.rep.control().notify();
+            }
         }
+        pruned |= self.maybe_shed_dirty_index(shared, false, &mut std::thread::yield_now);
         pruned
     }
 
     /// GC's index step: a per-row prune pass at `horizon` over every
     /// attached index whose maintenance mutex is free (`try_lock`; a busy index is skipped),
-    /// yielding between installs.
+    /// yielding between installs, plus dirty-set shedding when a protected horizon leaves an
+    /// index over `max_index_dirty_bytes`.
     pub(crate) fn prune_indexes(&self, horizon: Timestamp) {
         for shared in self.index_states() {
             let Some(mutex) = self.rep_mutex(RepId::Index(shared.def.id)) else {
@@ -155,6 +269,7 @@ impl EngineInner {
                 }
             };
             self.prune_index(&shared, horizon, &mut std::thread::yield_now);
+            self.maybe_shed_dirty_index(&shared, true, &mut std::thread::yield_now);
         }
     }
 
@@ -200,10 +315,17 @@ impl EngineInner {
         if shared.rep.lifecycle() != Lifecycle::Attached {
             return false;
         }
+        if horizon.get() <= shared.pruned_through[p].load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         let Some(authority) = self.table(shared.def.table) else {
             return false;
         };
+        // Every commit with `commit_ts <= stable_through` is already in any root loaded below
+        // (`Catalog::publish` applies `SyncReps` before publishing `visible_ts`).
+        let stable_through = horizon.min(self.visible_ts());
         let mut pruned = false;
+        let mut any_skipped = false;
         let max = self.work_batch();
         let mut cursor = PruneCursor::default();
         // A prune install in progress, from the first install to the pass's end (latency
@@ -222,6 +344,10 @@ impl EngineInner {
                 select_batch(root, p, horizon, &cursor, max)
             };
             if batch.is_empty() {
+                if !any_skipped && shared.rep.epoch() == epoch {
+                    shared.pruned_through[p]
+                        .fetch_max(stable_through.get(), std::sync::atomic::Ordering::Release);
+                }
                 if pruned {
                     self.reconcile_memory_budget();
                 }
@@ -283,6 +409,7 @@ impl EngineInner {
             ) {
                 InstallOutcome::Installed { next, done } => {
                     pruned |= done.pruned;
+                    any_skipped |= done.skipped > 0;
                     shared.prune_installs[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     shared.rows_cleaned[p]
                         .fetch_add(done.rows_cleaned, std::sync::atomic::Ordering::Relaxed);
@@ -315,7 +442,9 @@ impl EngineInner {
                 bump(&self.reps.index_stats.resets, 1);
             }
             if self
-                .request_sync_rebuild(RepId::Index(i), &shared.rep)
+                .request_sync_rebuild_with(RepId::Index(i), &shared.rep, || {
+                    shared.clear_cached_bytes();
+                })
                 .is_ok()
             {
                 bump(&self.reps.index_stats.rebuilds, 1);

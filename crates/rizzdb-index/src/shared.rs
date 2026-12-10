@@ -43,6 +43,14 @@ pub struct IndexShared {
     /// Published `IndexRoot` heap estimate at the last publication (`O(1)`, zeroed on
     /// disconnect/reset; Relaxed).
     pub root_bytes: std::sync::atomic::AtomicU64,
+    /// Dirty-set heap estimate across all positions at the last publication (`dirty_since` +
+    /// `dirty_values` writer maps + `PositionRoot::{dirty, dirty_by_ts}`, zeroed on
+    /// disconnect/reset; Relaxed).
+    pub dirty_bytes: std::sync::atomic::AtomicU64,
+    /// Per position: highest horizon `H` (`min(H, authority.lower)`) at which a complete prune
+    /// pass examined every dirty row at or below `H` without skipping any row; zeroed on
+    /// attach/disconnect/reset so repeated maintenance ticks under a held snapshot do not rescan D.
+    pub pruned_through: Vec<std::sync::atomic::AtomicU64>,
     /// Per position: rows that entered its dirty set `D_p` since the index was registered or
     /// the engine opened, across rebuilds (`Engine::index_dirty_inserts` sums them;
     /// measurement; Relaxed).
@@ -89,12 +97,32 @@ impl IndexShared {
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
             root_bytes: std::sync::atomic::AtomicU64::new(0),
+            dirty_bytes: std::sync::atomic::AtomicU64::new(0),
+            pruned_through: counters(),
             dirty_inserts: counters(),
             unchanged_skips: counters(),
             prune_installs: counters(),
             rows_cleaned: counters(),
             positions,
         }
+    }
+
+    /// Resets per-position `pruned_through` watermarks (on attach, disconnect, or rebuild reset).
+    pub fn reset_pruned_through(&self) {
+        for h in &self.pruned_through {
+            h.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Clears cached memory estimates and per-position prune watermarks on disconnect or reset.
+    pub fn clear_cached_bytes(&self) {
+        self.tables_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.root_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.dirty_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.reset_pruned_through();
     }
 
     /// [`Self::new`] with the defaults of `table`, the index's table.
@@ -205,6 +233,9 @@ pub struct IndexStats {
     /// Index task steps that pruned because a position's D was large (the per-position size
     /// trigger): one per task step, however many positions it prunes.
     pub size_prunes: AtomicUsize,
+    /// Prune passes that shed an attached index's dirty set past a held `version_horizon` up to
+    /// `visible_ts` because dirty-set memory exceeded `EngineConfig::max_index_dirty_bytes`.
+    pub dirty_shed_prunes: AtomicUsize,
     /// Rows that left D in a prune install.
     pub rows_cleaned: AtomicUsize,
     /// Candidates in the dirty set, rechecked against the row store.

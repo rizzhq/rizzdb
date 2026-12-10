@@ -1635,3 +1635,282 @@ fn the_level_zero_drain_empties_level_zero_of_both_trees() {
     assert!(!e.lsm_drain_level0(t).unwrap(), "nothing left to drain");
     assert_eq!(keys_of(&e, t).len(), 60);
 }
+
+/// Slowdown stage before `WriteStalled` (ADR-0014): L0 runs in `[l0_slowdown, l0_stop)`,
+/// `frozen + 1 == max_frozen` with a half-full active memtable, and engine-wide memtable bytes
+/// above `3 / 4` of the write buffer all trigger proportional slowdown without stalling; under
+/// `WorkerPool` + `SimClock`, a slowed writer paces for the proportional delay on `SimClock` and
+/// wakes early as soon as background flush progress clears the pressure.
+#[test]
+fn slowdown_paces_before_stall_and_wakes_early_on_progress() {
+    // 1. L0 slowdown trigger (`l0_runs` in `[l0_slowdown, l0_stop)`) and write-buffer `> 3/4`
+    //    slowdown trigger without hitting `stalls`.
+    {
+        let mut cfg = config(64 << 10);
+        cfg.lsm.l0_trigger = 2;
+        cfg.lsm.l0_slowdown = 3;
+        cfg.lsm.l0_stop = 6;
+        let e = Engine::create(Arc::new(SimVfs::new(51)), cfg).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        e.checkpoint().unwrap();
+        for round in 0..3 {
+            insert(&e, t, round * 10..round * 10 + 5);
+            assert!(e.lsm_freeze(t).unwrap());
+            assert!(e.lsm_flush(t).unwrap());
+        }
+        assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 3);
+        let before = e.lsm_stats().slowdowns;
+        insert(&e, t, 100..101);
+        let stats = e.lsm_stats();
+        assert_eq!((stats.slowdowns - before, stats.stalls), (1, 0));
+    }
+    {
+        // `memory_budget = 512 KiB` => `effective_write_buffer_bytes = 128 KiB`, `3/4 = 96 KiB`.
+        let mut cfg = config(256 << 10);
+        cfg.lsm.memory_budget = 512 << 10;
+        let e = Engine::create(Arc::new(SimVfs::new(52)), cfg).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        let mut k = 0;
+        while e.lsm_status(t).unwrap().active_bytes <= 98 << 10 {
+            insert(&e, t, k..k + 10);
+            k += 10;
+        }
+        assert!(e.lsm_status(t).unwrap().active_bytes < 124 << 10);
+        let before = e.lsm_stats().slowdowns;
+        insert(&e, t, k..k + 1);
+        let stats = e.lsm_stats();
+        assert_eq!((stats.slowdowns - before, stats.stalls), (1, 0));
+    }
+
+    // 2. Frozen-memtable slowdown (`frozen + 1 == max_frozen` with `active_bytes >= memtable / 2`)
+    //    under `Maintenance::Background` + `SimClock`: test exact simulated delay pacing AND early
+    //    wake on flush completion. Use `256 KiB` memtables (`memory_budget = 4 MiB`) so arena
+    //    chunk growth lands cleanly inside `[128 KiB, 256 KiB)` without prematurely freezing a
+    //    second memtable.
+    let clock = SimClock::new();
+    let mut cfg = config(256 << 10);
+    cfg.durable.segment_size = 1 << 20;
+    cfg.lsm.memory_budget = 4 << 20;
+    cfg.clock = clock.clone();
+    cfg.lsm.max_frozen = 2;
+    cfg.lsm.slowdown_max_delay = Duration::from_secs(5);
+    cfg.lsm.checkpoint_wal_bytes = u64::MAX;
+    cfg.maintenance_tick = Duration::from_secs(60);
+    cfg.maintenance = rizzdb_txn::Maintenance::Background { workers: 1 };
+    let e = Arc::new(Engine::create(Arc::new(SimVfs::new(53)), cfg).unwrap());
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+
+    // Gate the worker inside the flush of the first frozen memtable; always release on unwind so
+    // `Engine::drop` never blocks joining a gated worker if an assertion fails.
+    type FlushGate = (std::sync::Mutex<(bool, bool)>, std::sync::Condvar);
+    struct ReleaseGate(Arc<FlushGate>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            if let Ok(mut st) = lock.lock() {
+                st.1 = true;
+                cv.notify_all();
+            }
+        }
+    }
+    let gate: Arc<FlushGate> = Arc::new((
+        std::sync::Mutex::new((false, false)),
+        std::sync::Condvar::new(),
+    ));
+    let _release_on_drop = ReleaseGate(gate.clone());
+    let g = gate.clone();
+    e.set_lsm_flush_hook(
+        t,
+        Some(Arc::new(move || {
+            let (lock, cv) = &*g;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+            while !st.1 {
+                st = cv.wait(st).unwrap();
+            }
+        })),
+    )
+    .unwrap();
+
+    // Insert past `256 KiB` so `apply` freezes the first memtable and wakes the background worker
+    // into the flush hook (`frozen == 1`).
+    let mut next_k = 0i64;
+    while e.lsm_status(t).unwrap().frozen == 0 {
+        insert(&e, t, next_k..next_k + 50);
+        next_k += 50;
+    }
+    {
+        let (lock, cv) = &*gate;
+        let mut st = lock.lock().unwrap();
+        while !st.0 {
+            st = cv.wait(st).unwrap();
+        }
+    }
+    // Grow the active memtable into `[128 KiB, 256 KiB)` while `frozen == 1`. Use zero
+    // `slowdown_max_delay` behavior indirectly? Here `active_bytes` crosses `128 KiB` on the final
+    // iteration, so only `writer1` and `writer2` enter the multi-second slowdown wait.
+    while e.lsm_status(t).unwrap().active_bytes < 128 << 10 {
+        insert(&e, t, next_k..next_k + 25);
+        next_k += 25;
+    }
+    assert_eq!(e.lsm_status(t).unwrap().frozen, 1);
+    assert!(e.lsm_status(t).unwrap().active_bytes >= 128 << 10);
+    assert!(e.lsm_status(t).unwrap().active_bytes < 240 << 10);
+
+    // First slowed commit: advancing `SimClock` satisfies the proportional slowdown delay.
+    let before_slow = e.lsm_stats().slowdowns;
+    let nanos_before1 = e.lsm_stats().slowdown_nanos;
+    let e1 = e.clone();
+    let k1 = next_k;
+    next_k += 1;
+    let writer1 = std::thread::spawn(move || {
+        insert(&e1, t, k1..k1 + 1);
+    });
+    eventually("writer1 enters slowdown", || {
+        e.lsm_stats().slowdowns > before_slow
+    });
+    clock.advance(Duration::from_secs(5));
+    writer1.join().unwrap();
+    let after1 = e.lsm_stats();
+    assert_eq!(after1.stalls, 0);
+    assert!(
+        after1.slowdown_nanos > nanos_before1,
+        "simulated slowdown delay recorded: {after1:?}"
+    );
+
+    // Second slowed commit: releasing the background flush wakes the writer early via
+    // `StorageProgress` without advancing `SimClock`.
+    let nanos_before2 = after1.slowdown_nanos;
+    let slow_before2 = after1.slowdowns;
+    let e2 = e.clone();
+    let k2 = next_k;
+    let writer2 = std::thread::spawn(move || {
+        insert(&e2, t, k2..k2 + 1);
+    });
+    eventually("writer2 enters slowdown", || {
+        e.lsm_stats().slowdowns > slow_before2
+    });
+    {
+        let (lock, cv) = &*gate;
+        let mut st = lock.lock().unwrap();
+        st.1 = true;
+        cv.notify_all();
+    }
+    writer2.join().unwrap();
+    e.set_lsm_flush_hook(t, None).unwrap();
+    let after2 = e.lsm_stats();
+    assert_eq!(after2.stalls, 0);
+    assert_eq!(
+        after2.slowdown_nanos, nanos_before2,
+        "early wake on flush progress did not advance SimClock"
+    );
+}
+
+/// Stalled or slowed secondary trees (`Tree::Index`) take compaction priority over a lower-L0
+/// `Tree::Rows` compaction (`compaction_trees`, ADR-0014).
+#[test]
+fn compaction_prioritizes_pressured_secondary_tree_ahead_of_rows_l1() {
+    let mut cfg = config(64 << 10);
+    cfg.lsm.l0_trigger = 2;
+    cfg.lsm.l0_slowdown = 3;
+    cfg.lsm.l0_stop = 4;
+    let e = Arc::new(Engine::create(Arc::new(SimVfs::new(54)), cfg).unwrap());
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+
+    insert(&e, t, 0..30);
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    assert!(e.lsm_drain_level0(t).unwrap());
+
+    let (idx, _) = e
+        .create_ordered_index("t_v", t, vec![ColumnId::new(1)], false)
+        .unwrap();
+    e.wait_index_ready(idx, Duration::from_secs(10)).unwrap();
+
+    // Flush 2 updates, then compact ONLY the first tree in natural order (`Tree::Rows`) via
+    // `lsm_compact(t)`, leaving `Tree::Index` with 2 L0 runs and `Tree::Rows` with < 2.
+    for round in 0..2i64 {
+        let mut tx = e.begin();
+        let rid = tx.get_by_pk(t, &[Value::Int64(round)]).unwrap().unwrap().0;
+        tx.update(
+            t,
+            rid,
+            Row::new(vec![
+                Value::Int64(round),
+                Value::text(&format!("updated-a-{round}")),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    assert!(e.lsm_compact(t).unwrap());
+    let rows_mid = e.lsm_status(t).unwrap().row_runs[0];
+    assert!(rows_mid < 2, "Tree::Rows L0 compacted: {rows_mid}");
+    assert_eq!(lsm_entry(&e, t).indexes[0].tree.levels[0].len(), 2);
+
+    // Flush 2 more updates so `Tree::Index` reaches `l0_stop = 4` while `Tree::Rows` has
+    // `rows_mid + 2` (`>= l0_trigger = 2` and `< l0_stop = 4`), so BOTH trees have eligible L0
+    // compactions.
+    for round in 2..4i64 {
+        let mut tx = e.begin();
+        let rid = tx.get_by_pk(t, &[Value::Int64(round)]).unwrap().unwrap().0;
+        tx.update(
+            t,
+            rid,
+            Row::new(vec![
+                Value::Int64(round),
+                Value::text(&format!("updated-b-{round}")),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    let before = e.lsm_status(t).unwrap();
+    let rows_before = before.row_runs[0];
+    let idx_runs_before = before.index_runs;
+    assert!((2..4).contains(&rows_before), "rows_before={rows_before}");
+    assert_eq!(lsm_entry(&e, t).indexes[0].tree.levels[0].len(), 4);
+
+    // Record `(row_runs[0], index_runs)` just before each compaction install's root swap:
+    // before install #1 (`Tree::Index`) swaps, status shows `(rows_before, idx_runs_before)`;
+    // before install #2 (`Tree::Rows`) swaps, status shows install #1's result — `index_runs`
+    // already reduced while `row_runs[0]` is STILL `rows_before`.
+    let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let snap_ref = snapshots.clone();
+    let engine_ref = e.clone();
+    e.set_lsm_install_hook(
+        t,
+        Some(Arc::new(move || {
+            let st = engine_ref.lsm_status(t).unwrap();
+            snap_ref
+                .lock()
+                .unwrap()
+                .push((st.row_runs[0], st.index_runs));
+        })),
+    )
+    .unwrap();
+    assert!(e.maintain_storage_for(t));
+    e.set_lsm_install_hook(t, None).unwrap();
+
+    let snaps = snapshots.lock().unwrap().clone();
+    assert!(
+        snaps.len() >= 2,
+        "expected both Tree::Index and Tree::Rows compactions to install, got {snaps:?}"
+    );
+    assert_eq!(snaps[0], (rows_before, idx_runs_before));
+    assert_eq!(
+        snaps[1].0, rows_before,
+        "first compaction install must leave Tree::Rows L0 untouched while compacting Tree::Index: {snaps:?}"
+    );
+    assert!(
+        snaps[1].1 < idx_runs_before,
+        "first compaction install must reduce Tree::Index runs: {snaps:?}"
+    );
+}

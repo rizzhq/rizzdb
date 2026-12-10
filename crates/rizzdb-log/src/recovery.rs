@@ -916,7 +916,9 @@ fn replay_record(
                 CatalogChange::CreateIndex(def) if def.is_ordered() => {
                     target.create_index(def, ts).map_err(RecordFailure::Fatal)?;
                 }
-                CatalogChange::DropIndex { index } => target.drop_index(*index, ts),
+                CatalogChange::DropIndex { index } | CatalogChange::IndexFailed { index, .. } => {
+                    target.drop_index(*index, ts)
+                }
                 CatalogChange::DropTable { table } => target.drop_table(*table, ts),
                 _ => {}
             }

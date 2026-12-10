@@ -428,8 +428,9 @@ impl IndexWriter {
         Ok(containers)
     }
 
-    /// The root to publish; also stores the writer tables' and published root's O(1) heap
-    /// estimates beside it ([`IndexShared::tables_bytes`], [`IndexShared::root_bytes`]).
+    /// The root to publish; also stores the writer tables', published root's, and dirty-set O(1)
+    /// heap estimates beside it ([`IndexShared::tables_bytes`], [`IndexShared::root_bytes`],
+    /// [`IndexShared::dirty_bytes`]).
     fn live_root(&self) -> Arc<Root<IndexRoot>> {
         self.shared.tables_bytes.store(
             u64::try_from(self.tables_bytes()).unwrap_or(u64::MAX),
@@ -437,6 +438,10 @@ impl IndexWriter {
         );
         self.shared.root_bytes.store(
             u64::try_from(self.root.approx_heap_bytes()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.shared.dirty_bytes.store(
+            u64::try_from(self.dirty_bytes()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
         Arc::new(Root::Live(self.root.clone()))
@@ -838,6 +843,21 @@ impl IndexWriter {
                     + p.codes.heap_bytes()
                     + p.dirty_since.len() * 64
                     + p.dirty_values.len() * 100
+            })
+            .sum()
+    }
+
+    /// O(1) heap estimate of the dirty-set structures across all positions (`dirty_since` +
+    /// `dirty_values` writer maps + `PositionRoot::{dirty, dirty_by_ts}`).
+    pub(crate) fn dirty_bytes(&self) -> usize {
+        self.positions
+            .iter()
+            .zip(self.root.positions.iter())
+            .map(|(p, r)| {
+                p.dirty_since.len() * 64
+                    + p.dirty_values.len() * 100
+                    + r.dirty.approx_heap_bytes()
+                    + r.dirty_by_ts.approx_node_bytes()
             })
             .sum()
     }
@@ -1290,16 +1310,12 @@ impl SyncWriter for IndexWriter {
     fn disconnect(&self, locks: &LockStats, retired: &mut Retired) {
         bump(&self.stats.disconnects, 1);
         bump(&self.stats.resets, 1);
-        self.shared
-            .tables_bytes
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.shared
-            .root_bytes
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.shared.clear_cached_bytes();
         retired.push(self.shared.rep.disconnect(locks));
     }
 
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp) {
+        self.shared.reset_pruned_through();
         retired.push(self.shared.rep.attach(locks, self.live_root(), applied));
     }
 

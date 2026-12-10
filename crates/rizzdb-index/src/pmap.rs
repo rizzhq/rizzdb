@@ -42,6 +42,7 @@ struct Leaf<K, V> {
 struct Internal<K, V> {
     keys: Vec<K>,
     children: Vec<Arc<Node<K, V>>>,
+    total: usize,
 }
 
 impl<K, V> Node<K, V> {
@@ -49,6 +50,13 @@ impl<K, V> Node<K, V> {
         match self {
             Node::Leaf(l) => l.keys.len(),
             Node::Internal(n) => n.children.len(),
+        }
+    }
+
+    fn total_keys(&self) -> usize {
+        match self {
+            Node::Leaf(l) => l.keys.len(),
+            Node::Internal(n) => n.total,
         }
     }
 }
@@ -90,7 +98,16 @@ impl<K: Ord + Clone, V: Clone> Internal<K, V> {
             .keys
             .pop()
             .expect("an internal node has a separator per extra child");
-        Some((sep, Arc::new(Node::Internal(Internal { keys, children }))))
+        let right_total: usize = children.iter().map(|c| c.total_keys()).sum();
+        self.total -= right_total;
+        Some((
+            sep,
+            Arc::new(Node::Internal(Internal {
+                keys,
+                children,
+                total: right_total,
+            })),
+        ))
     }
 
     /// Restores `MIN_ENTRIES` in `children[i]` after a removal: borrows from a sibling with
@@ -121,6 +138,9 @@ impl<K: Ord + Clone, V: Clone> Internal<K, V> {
             }
             (Node::Internal(l), Node::Internal(c)) => {
                 let child = l.children.pop().expect("sibling above the minimum");
+                let moved = child.total_keys();
+                l.total -= moved;
+                c.total += moved;
                 let key = l.keys.pop().expect("sibling above the minimum");
                 let sep = std::mem::replace(&mut self.keys[i - 1], key);
                 c.keys.insert(0, sep);
@@ -142,6 +162,9 @@ impl<K: Ord + Clone, V: Clone> Internal<K, V> {
             }
             (Node::Internal(c), Node::Internal(r)) => {
                 let child = r.children.remove(0);
+                let moved = child.total_keys();
+                r.total -= moved;
+                c.total += moved;
                 let key = r.keys.remove(0);
                 let sep = std::mem::replace(&mut self.keys[i], key);
                 c.keys.push(sep);
@@ -165,6 +188,7 @@ impl<K: Ord + Clone, V: Clone> Internal<K, V> {
                 l.vals.extend(r.vals);
             }
             (Node::Internal(l), Node::Internal(r)) => {
+                l.total += r.total;
                 l.keys.push(sep);
                 l.keys.extend(r.keys);
                 l.children.extend(r.children);
@@ -192,6 +216,9 @@ fn insert_rec<K: Ord + Clone, V: Clone>(
         Node::Internal(n) => {
             let i = n.child_index(&k);
             let (old, split) = insert_rec(&mut n.children[i], k, v, copies);
+            if old.is_none() {
+                n.total += 1;
+            }
             if let Some((sep, right)) = split {
                 n.keys.insert(i, sep);
                 n.children.insert(i + 1, right);
@@ -215,6 +242,9 @@ fn remove_rec<K: Ord + Clone, V: Clone>(
         Node::Internal(n) => {
             let i = n.child_index(k);
             let old = remove_rec(&mut n.children[i], k, copies);
+            if old.is_some() {
+                n.total -= 1;
+            }
             if n.children[i].entries() < MIN_ENTRIES {
                 n.rebalance(i, copies);
             }
@@ -336,9 +366,11 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
         let (old, split) = insert_rec(root, k, v, &mut self.copies);
         if let Some((sep, right)) = split {
             let left = Arc::clone(root);
+            let total = left.total_keys() + right.total_keys();
             *root = Arc::new(Node::Internal(Internal {
                 keys: vec![sep],
                 children: vec![left, right],
+                total,
             }));
         }
         if old.is_none() {
@@ -393,6 +425,33 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
             *v = w;
         }
         r
+    }
+
+    /// Number of entries with key `<= upper`, computed in `O(log N)` using internal subtree
+    /// totals without allocating or iterating leaves.
+    pub fn count_le(&self, upper: &K) -> usize {
+        let Some(mut node) = self.root.as_deref() else {
+            return 0;
+        };
+        let mut count = 0;
+        loop {
+            match node {
+                Node::Internal(n) => {
+                    let i = n.child_index(upper);
+                    for c in &n.children[..i] {
+                        count += c.total_keys();
+                    }
+                    node = &n.children[i];
+                }
+                Node::Leaf(l) => {
+                    let n = match l.keys.binary_search(upper) {
+                        Ok(i) => i + 1,
+                        Err(i) => i,
+                    };
+                    return count + n;
+                }
+            }
+        }
     }
 
     /// The entries with keys in `r`, in key order (empty if the range is inverted).
@@ -611,6 +670,7 @@ fn check_node<K: Ord + fmt::Debug, V>(
         }
         Node::Internal(n) => {
             assert_eq!(n.keys.len() + 1, n.children.len(), "separators per child");
+            let before = *count;
             for (i, child) in n.children.iter().enumerate() {
                 let child_lo = if i == 0 { lo } else { Some(&n.keys[i - 1]) };
                 let child_hi = if i + 1 == n.children.len() {
@@ -628,6 +688,7 @@ fn check_node<K: Ord + fmt::Debug, V>(
                     count,
                 );
             }
+            assert_eq!(*count - before, n.total, "internal subtree total");
         }
     }
 }
@@ -733,11 +794,21 @@ mod tests {
 
     fn assert_same(m: &PMap<u32, u32>, model: &BTreeMap<u32, u32>) {
         assert_eq!(m.len(), model.len());
+        assert_eq!(m.count_le(&u32::MAX), model.len());
         assert!(
             m.iter()
                 .map(|(k, v)| (*k, *v))
                 .eq(model.iter().map(|(k, v)| (*k, *v)))
         );
+        if let Some(&first) = model.keys().next() {
+            assert_eq!(m.count_le(&first), 1);
+            if first > 0 {
+                assert_eq!(m.count_le(&(first - 1)), 0);
+            }
+        }
+        if let Some(&last) = model.keys().next_back() {
+            assert_eq!(m.count_le(&last), model.len());
+        }
     }
 
     /// A map of `n` distinct random keys from `0..10 n`, built in random order.
@@ -881,5 +952,44 @@ mod tests {
         m.update(absent, |_| (None, ()));
         assert_eq!(m.copies(), before);
         assert_eq!(m.len(), shared.len());
+    }
+
+    #[test]
+    fn count_le_matches_btreemap_across_splits_and_merges() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x51_51);
+        let mut m = PMap::new();
+        let mut model = BTreeMap::new();
+        for _ in 0..350 {
+            let k = rng.random_range(1..180u32);
+            if rng.random_bool(0.65) {
+                m.insert(k, k);
+                model.insert(k, k);
+            } else {
+                m.remove(&k);
+                model.remove(&k);
+            }
+            m.check_invariants();
+        }
+        assert_eq!(m.count_le(&0), 0);
+        assert_eq!(m.count_le(&u32::MAX), model.len());
+        for probe in 0..=185u32 {
+            assert_eq!(
+                m.count_le(&probe),
+                model.range(..=probe).count(),
+                "count_le mismatch at probe={probe}"
+            );
+        }
+        let remaining: Vec<u32> = model.keys().copied().collect();
+        for (idx, k) in remaining.into_iter().enumerate() {
+            m.remove(&k);
+            model.remove(&k);
+            if idx % 7 == 0 {
+                m.check_invariants();
+                for probe in [0, k.saturating_sub(1), k, k + 1, 185, u32::MAX] {
+                    assert_eq!(m.count_le(&probe), model.range(..=probe).count());
+                }
+            }
+        }
+        assert_eq!(m.count_le(&u32::MAX), 0);
     }
 }

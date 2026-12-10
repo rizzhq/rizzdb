@@ -99,6 +99,38 @@ impl LsmAuthority {
             .collect()
     }
 
+    /// The table's trees ordered for compaction stepping (`ADR-0014`): stalled trees
+    /// (`>= l0_stop`) first, then slowdown trees (`>= effective_l0_slowdown()`), then trees at or
+    /// above `l0_trigger` (each tier ordered by level-0 run count descending, tie-broken by list
+    /// order), followed by remaining trees in list order.
+    pub(crate) fn compaction_trees(&self) -> Vec<Tree> {
+        let root = self.load();
+        let stop = self.config.l0_stop.max(1);
+        let slowdown = self.config.effective_l0_slowdown();
+        let trigger = self.config.l0_trigger.max(1);
+        let mut ordered: Vec<(u8, std::cmp::Reverse<usize>, usize, Tree)> = root
+            .version
+            .trees()
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| {
+                let l0 = t.level(0).len();
+                let (tier, prio) = if l0 >= stop {
+                    (0, l0)
+                } else if slowdown.is_some_and(|s| l0 >= s) {
+                    (1, l0)
+                } else if l0 >= trigger {
+                    (2, l0)
+                } else {
+                    (3, 0)
+                };
+                (tier, std::cmp::Reverse(prio), idx, Levels::tree(t))
+            })
+            .collect();
+        ordered.sort_unstable();
+        ordered.into_iter().map(|(_, _, _, tree)| tree).collect()
+    }
+
     /// Level-0 runs of `tree` in the published root (0 for a tree the table lacks).
     pub(crate) fn level0_runs(&self, tree: Tree) -> usize {
         self.load()

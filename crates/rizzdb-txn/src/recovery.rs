@@ -199,6 +199,7 @@ impl<'a> EngineReplay<'a> {
                 if def.table != id
                     || !def.is_ordered()
                     || catalog.lifecycle.index_dropped.contains_key(&def.id)
+                    || catalog.lifecycle.index_failed.contains_key(&def.id)
                 {
                     continue;
                 }
@@ -208,8 +209,8 @@ impl<'a> EngineReplay<'a> {
             let replay_from = table.replay_from;
             // An LSM entry lists every index created at or below its `replay_from` (an
             // install at or above `T0` names every tree of the table). A tree left out
-            // because the index was dropped after the checkpoint is valid; the check waits
-            // for the end of replay (`missing_trees`).
+            // because the index was dropped or failed after the checkpoint is valid; the check
+            // waits for the end of replay (`missing_trees`).
             if let rizzdb_log::manifest::TableComponent::Lsm(e) = component {
                 table.missing_trees = table
                     .pending
@@ -219,8 +220,8 @@ impl<'a> EngineReplay<'a> {
                     .collect();
             }
             table.attach_pending(Some(replay_from.next()))?;
-            // The tree of an index dropped at or below the checkpoint leaves the table (the
-            // entry may still list it: the drop came after its last edit). An index the
+            // The tree of an index dropped or failed at or below the checkpoint leaves the table
+            // (the entry may still list it: the detach came after its last edit). An index the
             // checkpoint's catalog does not list at all was created after the checkpoint, and
             // an install at or above its `T0` named its tree: the tree stays (its flushed
             // entries with it) for the replayed `CreateIndex`, which the end of replay
@@ -232,14 +233,17 @@ impl<'a> EngineReplay<'a> {
                     if known {
                         continue;
                     }
-                    // Only a dropped ordered index of this table leaves silently; a tree for
-                    // an index the catalog holds for another table, or as a bitmap index, is
-                    // corruption.
+                    // Only a dropped or failed ordered index of this table leaves silently; a
+                    // tree for an index the catalog holds for another table, or as a bitmap index,
+                    // is corruption.
                     let ours = catalog
                         .indexes
                         .get(&index)
                         .is_some_and(|(def, _)| def.table == id && def.is_ordered());
-                    if ours && catalog.lifecycle.index_dropped.contains_key(&index) {
+                    if ours
+                        && (catalog.lifecycle.index_dropped.contains_key(&index)
+                            || catalog.lifecycle.index_failed.contains_key(&index))
+                    {
                         table
                             .table
                             .sink

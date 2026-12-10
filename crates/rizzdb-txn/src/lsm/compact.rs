@@ -120,6 +120,19 @@ impl LsmAuthority {
         (state.failures > 0).then_some(state.retry_at)
     }
 
+    /// Non-blocking read of [`Self::compaction_retry_at`] for writer slowdown admission: returns
+    /// `None` when a compaction is actively holding `tree`'s mutex.
+    pub(crate) fn try_compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
+        let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
+        let slot = self.compaction_state(tree);
+        let state = match slot.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        (state.failures > 0).then_some(state.retry_at)
+    }
+
     /// Whether `tree` has a compaction job in memory (picked, not yet installed or retired).
     pub(crate) fn compaction_in_progress(&self, tree: Tree) -> bool {
         let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);

@@ -731,3 +731,147 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
         );
     }
 }
+
+/// A permanent non-retryable error during an online ordered-index build (`StorageCorrupted`)
+/// commits `CatalogChange::IndexFailed`, detaches the index tree immediately so table writes do
+/// not accumulate index deltas, survives both WAL replay and checkpoint reopen without restarting
+/// the build, surfaces `Error::IndexBuildFailed` from `wait_index_ready`, and cleans up cleanly
+/// on `drop_index` and `truncate_table` (ADR-0030).
+#[test]
+fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reopen() {
+    use rizzdb_txn::testing::ReadFaults;
+
+    for checkpoint_before_reopen in [false, true] {
+        let faults = ReadFaults::new("t");
+        let mut cfg = config(RowStorage::Lsm);
+        cfg.test.read_faults = Some(faults.clone());
+        let vfs = SimVfs::new(5151);
+        let e = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 40);
+
+        let (failed_ix, _) = e
+            .create_ordered_index("t_team_bad", t, vec![TEAM], false)
+            .unwrap();
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 1);
+
+        // Inject permanent `StorageCorrupted` during `Phase::Scan`.
+        faults.fail_reads(true);
+        let in_session_err = e.wait_index_ready(failed_ix, WAIT).unwrap_err();
+        assert!(
+            matches!(in_session_err, Error::StorageCorrupted { .. }),
+            "expected StorageCorrupted in-session, got {in_session_err:?}"
+        );
+        faults.fail_reads(false);
+
+        // Tree is detached immediately; table writes succeed without feeding any index tree,
+        // while the failed index definition still blocks duplicate names and `DROP COLUMN`.
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 0);
+        assert!(e.index_build_state(failed_ix).is_none());
+        {
+            let mut tx = e.begin();
+            tx.insert(t, row(1_000, Some(3), 99)).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 0);
+        assert!(matches!(
+            e.create_ordered_index("t_team_bad", t, vec![TEAM], false),
+            Err(Error::TableExists { .. })
+        ));
+        assert!(matches!(
+            e.drop_column(t, TEAM),
+            Err(Error::ColumnInUse { .. })
+        ));
+
+        if checkpoint_before_reopen {
+            e.checkpoint_flushing().unwrap();
+        }
+        drop(e);
+
+        // Reopen with faults off: the failed build MUST NOT restart, `wait_index_ready` returns
+        // `Error::IndexBuildFailed` immediately, reads report `NotCovered`, and `drop_index`
+        // releases the name and column.
+        let reopen_cfg = config(RowStorage::Lsm);
+        let e = Engine::open(Arc::new(vfs.clone()), reopen_cfg.clone()).unwrap();
+        assert!(
+            e.index_build_state(failed_ix).is_none(),
+            "failed build must not restart on open (checkpoint={checkpoint_before_reopen})"
+        );
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 0);
+        assert!(!e.begin_read_only().index_readable(failed_ix));
+        assert!(matches!(
+            e.begin_read_only()
+                .index_range(failed_ix, &all_teams(), None),
+            Err(Error::NotCovered { .. })
+        ));
+        let reopened_err = e.wait_index_ready(failed_ix, WAIT).unwrap_err();
+        assert!(
+            matches!(
+                reopened_err,
+                Error::IndexBuildFailed { index, ref reason }
+                    if index == failed_ix && reason.contains("corrupted")
+            ),
+            "expected IndexBuildFailed after reopen, got {reopened_err:?}"
+        );
+        assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 41);
+
+        if checkpoint_before_reopen {
+            // Exercise `truncate_table` on a table holding both a failed ordered index and a
+            // healthy ordered index: only the healthy index is recreated as ready.
+            let (good_ix, _) = e
+                .create_ordered_index("t_v_good", t, vec![ColumnId::new(2)], false)
+                .unwrap();
+            e.wait_index_ready(good_ix, WAIT).unwrap();
+            let (new_t, _, _) = e.truncate_table(t).unwrap();
+            let live_names: Vec<String> = e
+                .begin_read_only()
+                .indexes_of(new_t)
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            assert_eq!(live_names, vec!["t_v_good".to_owned()]);
+            drop(e);
+            let e = Engine::open(Arc::new(vfs.clone()), reopen_cfg).unwrap();
+            let ro = e.begin_read_only();
+            let reopened_t = ro.table("t").unwrap();
+            assert_eq!(ro.indexes_of(reopened_t).len(), 1);
+        } else {
+            // Exercise explicit `drop_index` cleanup: unblocks `drop_column` and name reuse.
+            e.drop_index(failed_ix).unwrap();
+            assert!(matches!(
+                e.wait_index_ready(failed_ix, WAIT),
+                Err(Error::UnknownIndex { index }) if index == failed_ix
+            ));
+            let (rebuilt, _) = e
+                .create_ordered_index("t_team_bad", t, vec![TEAM], false)
+                .unwrap();
+            e.wait_index_ready(rebuilt, WAIT).unwrap();
+            assert_fresh(&e, t, rebuilt);
+            e.drop_index(rebuilt).unwrap();
+            e.drop_column(t, TEAM).unwrap();
+        }
+    }
+
+    // Same-session explicit `drop_index` on a failed ordered index must clear `build_failures` so
+    // `wait_index_ready` immediately reports `UnknownIndex` without needing a reopen.
+    let faults = ReadFaults::new("t");
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.test.read_faults = Some(faults.clone());
+    let e = Engine::create(Arc::new(SimVfs::new(5152)), cfg).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    load(&e, t, 16);
+    let (ix, _) = e
+        .create_ordered_index("t_same_session", t, vec![TEAM], false)
+        .unwrap();
+    faults.fail_reads(true);
+    assert!(matches!(
+        e.wait_index_ready(ix, WAIT),
+        Err(Error::StorageCorrupted { .. })
+    ));
+    faults.fail_reads(false);
+    e.drop_index(ix).unwrap();
+    assert!(matches!(
+        e.wait_index_ready(ix, WAIT),
+        Err(Error::UnknownIndex { index }) if index == ix
+    ));
+}

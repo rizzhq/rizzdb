@@ -383,23 +383,17 @@ impl SnapshotRegistry {
         Timestamp::new(pin.state.horizon.load(Ordering::Relaxed))
     }
 
-    /// Revokes the read-only pins holding the version horizon if every pin at the horizon is a
-    /// read-only pin older than `guarantee` (ADR-0017 amendment 2). All of them go in one call
-    /// (revoking only some frees nothing; the one exception, a young pin registered at the
-    /// horizon between two holds, is described in the revoke loop), in registry holds of at
-    /// most [`WORK_BOUND`] pins:
-    /// first the holders are checked (a protected one ends the call with `HolderProtected`
-    /// and nothing revoked), then removed (review finding 2: O(K) for K holders, not O(K²)).
-    /// Callers loop while over budget.
-    pub fn revoke_horizon_holder(
+    /// Checks (in holds of at most [`WORK_BOUND`] pins, mutating nothing) whether every pin at the
+    /// current version horizon is a revocable read-only pin older than `guarantee`. Returns `Ok(v)`
+    /// with that horizon timestamp when revocable, or `Err(HolderProtected | NothingPinned)`.
+    fn check_horizon_holder(
         &self,
         visible: &AtomicU64,
         now: MonoTime,
         guarantee: Duration,
-    ) -> Revocation {
+    ) -> std::result::Result<u64, Revocation> {
         let protected =
             |e: &Entry| e.kind != PinKind::ReadOnly || now.saturating_since(e.created) <= guarantee;
-        // Check, at most WORK_BOUND holders per hold, resuming after the last id checked.
         let mut v = 0;
         let mut after: Option<u64> = None;
         loop {
@@ -417,11 +411,11 @@ impl SnapshotRegistry {
                     .is_some()
                 {
                     pins.work(1);
-                    return Revocation::HolderProtected;
+                    return Err(Revocation::HolderProtected);
                 }
                 if pins.other.range((v, 0)..=(v, u64::MAX)).next().is_none() {
                     pins.work(1);
-                    return Revocation::NothingPinned;
+                    return Err(Revocation::NothingPinned);
                 }
             }
             let start = after.map_or(0, |id| id.saturating_add(1));
@@ -434,15 +428,48 @@ impl SnapshotRegistry {
                 checked += 1;
                 if protected(e) {
                     pins.work(checked);
-                    return Revocation::HolderProtected;
+                    return Err(Revocation::HolderProtected);
                 }
                 after = Some(*id);
             }
             pins.work(checked.max(1));
             if !more {
-                break;
+                return Ok(v);
             }
         }
+    }
+
+    /// Whether the current version horizon is held solely by expired-guarantee read-only pins
+    /// eligible for revocation on the next `gc()` pass.
+    pub fn horizon_holder_revocable(
+        &self,
+        visible: &AtomicU64,
+        now: MonoTime,
+        guarantee: Duration,
+    ) -> bool {
+        self.check_horizon_holder(visible, now, guarantee).is_ok()
+    }
+
+    /// Revokes the read-only pins holding the version horizon if every pin at the horizon is a
+    /// read-only pin older than `guarantee` (ADR-0017 amendment 2). All of them go in one call
+    /// (revoking only some frees nothing; the one exception, a young pin registered at the
+    /// horizon between two holds, is described in the revoke loop), in registry holds of at
+    /// most [`WORK_BOUND`] pins:
+    /// first the holders are checked (a protected one ends the call with `HolderProtected`
+    /// and nothing revoked), then removed (review finding 2: O(K) for K holders, not O(K²)).
+    /// Callers loop while over budget.
+    pub fn revoke_horizon_holder(
+        &self,
+        visible: &AtomicU64,
+        now: MonoTime,
+        guarantee: Duration,
+    ) -> Revocation {
+        let v = match self.check_horizon_holder(visible, now, guarantee) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let protected =
+            |e: &Entry| e.kind != PinKind::ReadOnly || now.saturating_since(e.created) <= guarantee;
         // Revoke, at most WORK_BOUND per hold.
         loop {
             let mut pins = self.pins();

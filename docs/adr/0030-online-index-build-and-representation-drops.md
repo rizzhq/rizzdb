@@ -6,6 +6,7 @@ created: 2026-11-16
 superseded-in-part-by: [ADR-0035]
 amended-by: [ADR-0041]
 note: "(Phase 23); (Phase 29c)"
+issues: [ISS-0051]
 ---
 
 # ADR-0030 — Online index build, and dropping indexes and projections
@@ -151,3 +152,21 @@ The online build of an ordered index and the replay of its deltas stay in the en
 (`crates/rizzdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
 the deltas (`IndexDelta`, `replay_deltas`) are `rizzdb_index::ordered` since Phase 29c's I4,
 unchanged (ADR-0041 decisions 3 and 4).
+
+### 2026-12-10, ISS-0051
+
+Amends decision 5 and Consequences for permanent non-retryable ordered-index build errors (e.g.
+`StorageCorrupted`, excluding concurrent `UnknownIndex` / `UnknownTable` drop races):
+- Adds `CatalogChange::IndexFailed { index, reason }` (WAL / `.sys` catalog change tag `10`) and
+  `Error::IndexBuildFailed { index, reason }`.
+- When `build_step` encounters a permanent `!retryable` failure, it records the exact in-session
+  `Error` in `build_failures` and commits `CatalogChange::IndexFailed` in a drained DDL section,
+  detaching the failed index tree from the table (`ApplySink::index_dropped`, bumping
+  `Catalog::index_version`, and excluding failed indexes from `Catalog::ordered_indexes_of`) so
+  subsequent commits do not write uncompactable index deltas while keeping the index definition in
+  the catalog until `drop_index` (or `drop_table` / `truncate_table`, where `truncate_table` drops
+  the failed index without recreating it on the replacement table).
+- Across checkpoints, crashes, and `Engine::open`, recovery detaches any leftover tree of a failed
+  ordered index, `start_index_builds` does not restart the failing build, reads return `NotCovered`
+  for automatic table fallback, `wait_index_ready` immediately returns `Error::IndexBuildFailed`,
+  and `drop_index` removes the failed definition and releases its name and `ColumnInUse`.
