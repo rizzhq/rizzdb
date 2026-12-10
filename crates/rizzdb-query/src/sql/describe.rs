@@ -144,7 +144,24 @@ fn infer_expr_type(
     }
 }
 
-fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
+pub(super) fn infer_expr_type_in_meta(
+    expr: &SqlExpr,
+    base_cols: &[(String, DataType)],
+    quals: &[String],
+) -> Option<DataType> {
+    let scope: Vec<ScopeCol> = base_cols
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, dt))| ScopeCol {
+            qualifier: quals.get(idx).filter(|q| !q.is_empty()).cloned(),
+            name: name.clone(),
+            data_type: *dt,
+        })
+        .collect();
+    infer_expr_type(expr, &scope, &[])
+}
+
+pub(super) fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     match func {
         AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
         AggFunc::Avg | AggFunc::AvgDistinct => DataType::Float64,

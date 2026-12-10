@@ -45,4 +45,7 @@ rizzdb-demo-shop -> rizzdb-otel (normal)
 rizzdb-demo-shop -> rizzdb-txn (normal) // VIOLATION: demo-shop uses rizzdb and rizzdb-otel
 rizzdb-events -> rizzdb-txn (normal)
 rizzdb-events -> rizzdb-query (normal) // VIOLATION: events does not depend on query
+rizzdb-server -> rizzdb (normal)
+rizzdb -> rizzdb-server (normal) // VIOLATION: embedded facade must not depend on server
+rizzdb-server -> rizzdb-lsm (normal) // VIOLATION: server sits above facade/query/txn, not lsm
 xtask -> rizzdb-core (normal) // VIOLATION: xtask has no workspace deps

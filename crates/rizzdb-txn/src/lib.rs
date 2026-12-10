@@ -277,15 +277,15 @@ impl Drop for CommitGuard<'_> {
 /// shared state alive.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
-    /// `Engine::close` ran: the drop closes nothing.
-    closed: bool,
+    /// `Engine::close` or `Engine::close_shared` ran: the drop closes nothing.
+    closed: AtomicBool,
 }
 
 impl Drop for Engine {
     /// The close without [`Engine::close`]: the same steps, and its result goes to the event
     /// sink as [`Event::Closed`] instead of to a caller.
     fn drop(&mut self) {
-        if self.closed {
+        if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
         let error = self.inner.shut_down().err();
@@ -356,7 +356,7 @@ impl Engine {
         inner.start_index_builds();
         Self {
             inner,
-            closed: false,
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -376,9 +376,26 @@ impl Engine {
     /// (`Poisoned` for a poisoned engine, which is not sealed), and the first unresolved
     /// background failure ([`EngineInner::background_errors`]). The engine is closed in every
     /// case; a next open recovers as after a crash where the seal failed.
-    pub fn close(mut self) -> Result<()> {
-        self.closed = true;
+    pub fn close(self) -> Result<()> {
+        self.close_shared()
+    }
+
+    /// Idempotently closes the engine through a shared reference (used by facade handles such as
+    /// `Database::close` when `Engine` is wrapped in an `Arc`). Subsequent calls return `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Engine::close`].
+    pub fn close_shared(&self) -> Result<()> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.inner.shut_down()
+    }
+
+    /// Whether the engine has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.inner.close.is_closed()
     }
 
     /// A handle for owned transactions (ADR-0039 decision 2): it does not borrow the engine,

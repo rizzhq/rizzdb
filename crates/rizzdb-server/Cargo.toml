@@ -1,0 +1,27 @@
+[package]
+name = "rizzdb-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-pki-types"]
+
+[dependencies]
+rizzdb.workspace = true
+rizzdb-core.workspace = true
+rizzdb-log.workspace = true
+rizzdb-query.workspace = true
+rizzdb-txn.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

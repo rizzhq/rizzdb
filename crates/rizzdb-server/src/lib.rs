@@ -1,10 +1,10 @@
 //! Standalone PostgreSQL v3.0 wire protocol server with Extended Query (`Parse`/`Bind`/`Describe`/
 //! `Execute`/`Close`/`Flush`/`Sync`), authentication, TLS (`rustls`), connection and
-//! idle-in-transaction timeouts, online `BACKUP`, and an HTTP metrics endpoint.
+//! idle-in-transaction timeouts, gated online `BACKUP`, and an HTTP metrics endpoint.
 //!
-//! Each client connection owns a [`crate::Connection`] (`rizzdb_txn::Session`). Disconnecting or
-//! hitting the idle-in-transaction timeout rolls back any open transaction and releases its MVCC
-//! snapshot pin immediately.
+//! Each client connection owns a `rizzdb_txn::Session`. Disconnecting or hitting the
+//! idle-in-transaction timeout rolls back any open transaction and releases its MVCC snapshot pin
+//! immediately.
 
 mod protocol;
 mod wire;
@@ -12,12 +12,13 @@ mod wire;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rizzdb::{Database, DatabaseMetrics};
 use rizzdb_core::{Error, Result};
 use rizzdb_query::QueryMemoryPool;
 use rizzdb_txn::Engine;
@@ -26,7 +27,9 @@ use rustls::ServerConfig as RustlsServerConfig;
 #[cfg(feature = "tls")]
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-use crate::{Database, DatabaseMetrics};
+/// Maximum concurrent short-lived threads handling `max_connections` rejection handshakes
+/// (so `SSLRequest` is answered cleanly without allowing unbounded thread creation).
+const MAX_CONCURRENT_REJECTORS: usize = 16;
 
 /// Password authentication settings for [`ServerConfig`].
 #[derive(Clone, Debug)]
@@ -117,6 +120,11 @@ pub struct ServerConfig {
     pub max_connections: Option<usize>,
     /// Optional cooperative statement timeout for wire queries (`None` inherits `DatabaseConfig::statement_timeout`).
     pub statement_timeout: Option<Duration>,
+    /// Optional root directory allowing online `BACKUP TO '<path>'` over `pgwire`.
+    ///
+    /// Defaults to `None` (disabled over the wire). When set, backup targets must resolve inside
+    /// the canonicalized `backup_root` without parent-directory traversal or escaping symlinks.
+    pub backup_root: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -130,6 +138,7 @@ impl Default for ServerConfig {
             metrics_addr: None,
             max_connections: None,
             statement_timeout: None,
+            backup_root: None,
         }
     }
 }
@@ -187,20 +196,21 @@ impl ServerMetrics {
     }
 }
 
-pub(super) struct ServerRuntime {
-    pub(super) engine: Arc<Engine>,
-    pub(super) query_pool: Option<Arc<QueryMemoryPool>>,
-    pub(super) shutdown: Arc<AtomicBool>,
-    pub(super) auth: Option<AuthConfig>,
+pub(crate) struct ServerRuntime {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) query_pool: Option<Arc<QueryMemoryPool>>,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) auth: Option<AuthConfig>,
     #[cfg(feature = "tls")]
-    pub(super) tls_config: Option<Arc<RustlsServerConfig>>,
-    pub(super) require_tls: bool,
-    pub(super) connection_timeout: Option<Duration>,
-    pub(super) idle_in_transaction_timeout: Option<Duration>,
-    pub(super) statement_timeout: Option<Duration>,
-    pub(super) active_cancels:
+    pub(crate) tls_config: Option<Arc<RustlsServerConfig>>,
+    pub(crate) require_tls: bool,
+    pub(crate) connection_timeout: Option<Duration>,
+    pub(crate) idle_in_transaction_timeout: Option<Duration>,
+    pub(crate) statement_timeout: Option<Duration>,
+    pub(crate) backup_root: Option<PathBuf>,
+    pub(crate) active_cancels:
         std::sync::Mutex<std::collections::HashMap<(u32, u32), Arc<AtomicBool>>>,
-    pub(super) metrics: ServerMetrics,
+    pub(crate) metrics: ServerMetrics,
 }
 
 impl ServerRuntime {
@@ -326,6 +336,7 @@ impl Server {
             connection_timeout: config.connection_timeout,
             idle_in_transaction_timeout: config.idle_in_transaction_timeout,
             statement_timeout: config.statement_timeout.or_else(|| db.statement_timeout()),
+            backup_root: config.backup_root,
             active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
             metrics: ServerMetrics::default(),
         });
@@ -362,10 +373,17 @@ impl Server {
                             .fetch_sub(1, Ordering::Relaxed);
                     }
                 }
+                struct RejectGuard(Arc<AtomicUsize>);
+                impl Drop for RejectGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let rejecting = Arc::new(AtomicUsize::new(0));
                 let mut clients: Vec<JoinHandle<()>> = Vec::new();
                 while !accept_runtime.shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((mut stream, _peer)) => {
+                        Ok((stream, _peer)) => {
                             if let Some(cap) = max_connections
                                 && accept_runtime
                                     .metrics
@@ -377,9 +395,25 @@ impl Server {
                                     .metrics
                                     .connections_rejected
                                     .fetch_add(1, Ordering::Relaxed);
-                                let _ =
-                                    wire::write_fatal(&mut stream, "53300", "too many connections");
-                                let _ = stream.flush();
+                                if rejecting.fetch_add(1, Ordering::Relaxed)
+                                    < MAX_CONCURRENT_REJECTORS
+                                {
+                                    let rej_count = Arc::clone(&rejecting);
+                                    let rej_shutdown = Arc::clone(&accept_runtime.shutdown);
+                                    if let Ok(h) = thread::Builder::new()
+                                        .name("rizzdb-reject".to_owned())
+                                        .spawn(move || {
+                                            let _guard = RejectGuard(rej_count);
+                                            reject_too_many_connections(stream, &rej_shutdown);
+                                        })
+                                    {
+                                        clients.push(h);
+                                    } else {
+                                        rejecting.fetch_sub(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    rejecting.fetch_sub(1, Ordering::Relaxed);
+                                }
                                 continue;
                             }
                             let pid = next_pid.fetch_add(1, Ordering::Relaxed);
@@ -433,10 +467,39 @@ impl Server {
             local_addr,
             metrics_addr,
             shutdown,
-            runtime,
+            runtime: Some(runtime),
             accept_thread: Some(accept_thread),
             metrics_thread,
         })
+    }
+}
+
+/// Answers a client when `max_connections` is reached, handling an initial `SSLRequest` cleanly
+/// (`'N'`) before returning PostgreSQL SQLSTATE `53300` so `sslmode=prefer/require` clients
+/// receive a valid protocol error instead of framing corruption.
+#[allow(clippy::disallowed_methods)]
+fn reject_too_many_connections(tcp: TcpStream, shutdown: &AtomicBool) {
+    let _ = tcp.set_nonblocking(false);
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut stream = wire::ClientStream::plain(tcp);
+    let deadline = Some(Instant::now() + Duration::from_secs(2));
+    // Handle at most one SSLRequest negotiation round before emitting 53300 FATAL.
+    for _ in 0..2 {
+        match wire::read_startup_packet(&mut stream, shutdown, deadline) {
+            Ok(wire::StartupPacket::SslRequest) => {
+                if stream.write_all(b"N").is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
+            Ok(wire::StartupPacket::Startup { .. }) => {
+                let _ = wire::write_fatal(&mut stream, "53300", "too many connections");
+                let _ = stream.flush();
+                return;
+            }
+            _ => return,
+        }
     }
 }
 
@@ -446,7 +509,7 @@ pub struct ServerHandle {
     local_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
     shutdown: Arc<AtomicBool>,
-    runtime: Arc<ServerRuntime>,
+    runtime: Option<Arc<ServerRuntime>>,
     accept_thread: Option<JoinHandle<()>>,
     metrics_thread: Option<JoinHandle<()>>,
 }
@@ -464,17 +527,21 @@ impl ServerHandle {
 
     /// Captures a live snapshot of [`DatabaseMetrics`] for the server's database.
     pub fn database_metrics(&self) -> DatabaseMetrics {
-        self.runtime.db_metrics()
+        self.runtime
+            .as_ref()
+            .map_or_else(DatabaseMetrics::default, |r| r.db_metrics())
     }
 
     /// Captures a live snapshot of [`ServerMetricsSnapshot`].
     pub fn server_metrics(&self) -> ServerMetricsSnapshot {
-        self.runtime.metrics.snapshot()
+        self.runtime
+            .as_ref()
+            .map_or_else(ServerMetricsSnapshot::default, |r| r.metrics.snapshot())
     }
 
     /// Stops accepting new connections, joins all client and metrics threads (rolling back any
-    /// uncommitted transactions and releasing their session pins), and closes the underlying
-    /// [`Database`].
+    /// uncommitted transactions and releasing their session pins), drops the shared runtime, and
+    /// closes the underlying [`Database`] so `LOCK` is released immediately.
     pub fn shutdown(mut self) -> Result<()> {
         self.shutdown.store(true, Ordering::Release);
         if let Some(t) = self.accept_thread.take() {
@@ -483,6 +550,8 @@ impl ServerHandle {
         if let Some(t) = self.metrics_thread.take() {
             let _ = t.join();
         }
+        // Drop the server's Arc<Engine> reference before closing Database so LOCK releases now.
+        let _ = self.runtime.take();
         if let Some(db) = self.db.take() {
             db.close()?;
         }
@@ -499,6 +568,7 @@ impl Drop for ServerHandle {
         if let Some(t) = self.metrics_thread.take() {
             let _ = t.join();
         }
+        let _ = self.runtime.take();
     }
 }
 
@@ -507,6 +577,7 @@ fn serve_metrics_loop(listener: TcpListener, runtime: Arc<ServerRuntime>) {
     while !runtime.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
                 let _ = handle_metrics_http(&mut stream, &runtime);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -519,6 +590,7 @@ fn serve_metrics_loop(listener: TcpListener, runtime: Arc<ServerRuntime>) {
 
 fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 2048];
     let n = stream.read(&mut buf)?;
     if n == 0 {
@@ -556,7 +628,7 @@ fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::R
     stream.flush()
 }
 
-pub(super) fn io_err(op: &'static str, err: io::Error) -> Error {
+pub(crate) fn io_err(op: &'static str, err: io::Error) -> Error {
     Error::Io {
         op,
         file: String::new(),

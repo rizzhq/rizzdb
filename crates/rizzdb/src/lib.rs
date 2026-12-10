@@ -1,4 +1,4 @@
-//! Public embedding facade and standalone PostgreSQL-wire server for RizzDB.
+//! Public embedding facade for RizzDB.
 //!
 //! Hides internal crates (`rizzdb-lsm`, `rizzdb-base`, `rizzdb-index`) and `EngineInner`
 //! behind an ergonomic SQL + session API:
@@ -21,10 +21,9 @@
 //! ```
 
 pub mod metrics;
-pub mod server;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
@@ -82,11 +81,11 @@ pub struct DatabaseConfig {
     /// databases compact on disk).
     pub wal_segment_size: Option<u64>,
     /// The bytes the read queries of [`Database`], [`Connection`], [`PreparedStatement`], and
-    /// [`server::Server`] may hold at once, together ([`QueryMemoryPool`]); a query that would
+    /// `rizzdb-server` may hold at once, together ([`QueryMemoryPool`]); a query that would
     /// take more fails with `MemoryBudgetExceeded`. `None`: no limit.
     pub query_memory_limit: Option<usize>,
     /// Optional cooperative statement timeout for queries executed through [`Database`],
-    /// [`Connection`], [`PreparedStatement`], or [`server::Server`]. `None`: no timeout.
+    /// [`Connection`], [`PreparedStatement`], or `rizzdb-server`. `None`: no timeout.
     pub statement_timeout: Option<Duration>,
 }
 
@@ -345,7 +344,7 @@ impl Database {
     /// repeated execution without re-parsing.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         Ok(PreparedStatement {
-            engine: Arc::clone(&self.engine),
+            engine: Arc::downgrade(&self.engine),
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
             inner: rizzdb_query::prepare_sql(sql)?,
@@ -355,10 +354,9 @@ impl Database {
     /// Opens a new owned [`Connection`] (session) for multi-statement transactions.
     pub fn connect(&self) -> Connection {
         Connection {
-            engine: Arc::clone(&self.engine),
+            engine: Arc::downgrade(&self.engine),
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
-            session: self.engine.session(),
             txn: None,
         }
     }
@@ -671,23 +669,22 @@ impl Database {
         }
     }
 
-    /// Closes the database cleanly, returning any background or WAL-seal error.
+    /// Closes the database cleanly, sealing the WAL, stopping background workers, and releasing
+    /// the directory `LOCK`.
     ///
-    /// If any [`Connection`] still holds a reference to the database, this waits for background
-    /// maintenance to settle and returns `Ok(())`; when this is the last handle, it invokes
-    /// `Engine::close()`.
+    /// Surviving [`PreparedStatement`] and idle [`Connection`] handles do not block shutdown or
+    /// hold `LOCK`; subsequent calls on them fail cleanly with [`Error::Closed`]. If a
+    /// [`Connection`] still holds an uncommitted transaction, the engine still shuts down
+    /// immediately and `LOCK` releases as soon as that transaction drops (ADR-0039).
     pub fn close(self) -> Result<()> {
-        match Arc::try_unwrap(self.engine) {
-            Ok(engine) => engine.close(),
-            Err(shared) => {
-                let _ = shared.settle(Duration::from_secs(30))?;
-                Ok(())
-            }
-        }
+        let res = self.engine.close_shared();
+        drop(self.engine);
+        res
     }
 
-    /// Accessor used by [`server::Server`] to share the underlying engine across connection threads.
-    pub(crate) fn engine_arc(&self) -> Arc<Engine> {
+    /// Accessor used by `rizzdb-server` to share the underlying engine across connection threads.
+    #[doc(hidden)]
+    pub fn engine_arc(&self) -> Arc<Engine> {
         Arc::clone(&self.engine)
     }
 }
@@ -695,16 +692,25 @@ impl Database {
 /// A pre-parsed SQL statement supporting positional `$1, $2, ...` parameters.
 ///
 /// Created via [`Database::prepare`] or [`Connection::prepare`] and safe to reuse across calls
-/// (and across threads).
+/// (and across threads). Does not prevent [`Database::close`] from shutting down the database;
+/// calls after close return [`Error::Closed`].
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
-    engine: Arc<Engine>,
+    engine: Weak<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
     inner: rizzdb_query::PreparedSql,
 }
 
 impl PreparedStatement {
+    fn engine(&self) -> Result<Arc<Engine>> {
+        let engine = self.engine.upgrade().ok_or(Error::Closed)?;
+        if engine.is_closed() {
+            return Err(Error::Closed);
+        }
+        Ok(engine)
+    }
+
     #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
     fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let deadline = self
@@ -724,12 +730,14 @@ impl PreparedStatement {
 
     /// Executes the statement with `params` against the database (DML auto-commits).
     pub fn execute(&self, params: &[Value]) -> Result<SqlResult> {
-        self.metered(|| self.inner.execute(&self.engine, params))
+        let engine = self.engine()?;
+        self.metered(|| self.inner.execute(&engine, params))
     }
 
     /// Executes a prepared `SELECT` with `params` and returns [`QueryRows`].
     pub fn query(&self, params: &[Value]) -> Result<QueryRows> {
-        let ro = self.engine.begin_read_only();
+        let engine = self.engine()?;
+        let ro = engine.session().begin_read_only()?;
         let rs = self.metered(|| self.inner.query(&ro, params))?;
         Ok(QueryRows::from_result_set(rs))
     }
@@ -738,16 +746,24 @@ impl PreparedStatement {
 /// An owned client session supporting explicit `BEGIN` / `COMMIT` / `ROLLBACK` transactions.
 ///
 /// Dropping a [`Connection`] while a transaction is active automatically rolls it back and
-/// releases its snapshot pin.
+/// releases its snapshot pin. An idle [`Connection`] does not prevent [`Database::close`] from
+/// shutting down the database or releasing `LOCK`; subsequent calls return [`Error::Closed`].
 pub struct Connection {
-    engine: Arc<Engine>,
+    engine: Weak<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
-    session: Session,
     txn: Option<OwnedTxn>,
 }
 
 impl Connection {
+    fn engine(&self) -> Result<Arc<Engine>> {
+        let engine = self.engine.upgrade().ok_or(Error::Closed)?;
+        if engine.is_closed() {
+            return Err(Error::Closed);
+        }
+        Ok(engine)
+    }
+
     #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
     fn run_metered<T>(
         pool: &Option<Arc<QueryMemoryPool>>,
@@ -774,7 +790,8 @@ impl Connection {
                 message: "a transaction is already active on this connection".to_owned(),
             });
         }
-        self.txn = Some(self.session.begin()?);
+        let engine = self.engine()?;
+        self.txn = Some(engine.session().begin()?);
         Ok(())
     }
 
@@ -809,13 +826,14 @@ impl Connection {
     /// Makes every commit assigned so far durable (ADR-0023 decision 4) via this connection's
     /// [`Session::sync`] and returns `durable_ts`.
     pub fn sync(&self) -> Result<Timestamp> {
-        self.session.sync()
+        self.engine()?.session().sync()
     }
 
     /// Executes a read-only SQL `SELECT` at historical snapshot timestamp `ts` via this
     /// connection's [`Session::read_at`].
     pub fn read_at(&self, ts: Timestamp, sql: &str) -> Result<QueryRows> {
-        let ro = self.session.read_at(ts)?;
+        let engine = self.engine()?;
+        let ro = engine.session().read_at(ts)?;
         let rs = Self::run_metered(&self.query_pool, self.statement_timeout, || {
             rizzdb_query::execute_sql_query(&ro, sql)
         })?;
@@ -824,14 +842,19 @@ impl Connection {
 
     /// The highest commit timestamp visible to new snapshots.
     pub fn visible_ts(&self) -> Timestamp {
-        self.session.visible_ts()
+        self.engine
+            .upgrade()
+            .map_or(Timestamp::ZERO, |e| e.visible_ts())
     }
 
     /// Captures a unified point-in-time [`DatabaseMetrics`] snapshot via this connection's
     /// session.
     pub fn metrics(&self) -> DatabaseMetrics {
+        let Some(engine) = self.engine.upgrade() else {
+            return DatabaseMetrics::default();
+        };
         DatabaseMetrics {
-            engine: self.session.metrics(),
+            engine: engine.metrics(),
             query_memory_used_bytes: self.query_pool.as_ref().map_or(0, |p| p.used() as u64),
             query_memory_limit_bytes: self.query_pool.as_ref().map(|p| p.limit() as u64),
         }
@@ -839,8 +862,9 @@ impl Connection {
 
     /// Prepares a SQL statement with optional `$1, $2, ...` positional parameters.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        let _ = self.engine()?;
         Ok(PreparedStatement {
-            engine: Arc::clone(&self.engine),
+            engine: Weak::clone(&self.engine),
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
             inner: rizzdb_query::prepare_sql(sql)?,
@@ -852,13 +876,14 @@ impl Connection {
     /// If an explicit transaction is active, DML and `SELECT` run inside it; otherwise each
     /// statement auto-commits. DDL statements are rejected while inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
+        let engine = self.engine()?;
         let pool = self.query_pool.clone();
         let timeout = self.statement_timeout;
         Self::run_metered(&pool, timeout, || {
             if let Some(tx) = self.txn.as_mut() {
                 rizzdb_query::execute_sql_in_txn(tx, sql)
             } else {
-                rizzdb_query::execute_sql(&self.engine, sql)
+                rizzdb_query::execute_sql(&engine, sql)
             }
         })
     }
@@ -870,13 +895,14 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
+        let engine = self.engine()?;
         let pool = self.query_pool.clone();
         let timeout = self.statement_timeout;
         Self::run_metered(&pool, timeout, || {
             if let Some(tx) = self.txn.as_mut() {
                 stmt.inner.execute_in_txn(tx, params)
             } else {
-                stmt.inner.execute(&self.engine, params)
+                stmt.inner.execute(&engine, params)
             }
         })
     }

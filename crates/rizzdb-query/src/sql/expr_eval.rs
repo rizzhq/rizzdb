@@ -2436,19 +2436,20 @@ pub(super) fn infer_empty_meta(
                 let name = alias.clone().unwrap_or_else(|| base_cols[idx].0.clone());
                 meta.push((name, base_cols[idx].1));
             }
-            SelectItem::Agg { func, .. } => {
-                meta.push((select_item_name(item, i), default_agg_type(*func)));
+            SelectItem::Agg { func, col, .. } => {
+                let input = col.as_ref().and_then(|c| {
+                    resolve_col_in_meta(c, base_cols, quals)
+                        .ok()
+                        .map(|idx| base_cols[idx].1)
+                });
+                meta.push((
+                    select_item_name(item, i),
+                    super::describe::agg_output_type(*func, input),
+                ));
             }
             SelectItem::Expr { expr, .. } => {
-                let dt = match expr {
-                    SqlExpr::Func { name, .. } if name == "BM25" => DataType::Float64,
-                    SqlExpr::Func { name, .. }
-                        if matches!(name.as_str(), "FTS_MATCH" | "FTS_MATCH_COLS") =>
-                    {
-                        DataType::Bool
-                    }
-                    _ => DataType::Int64,
-                };
+                let dt = super::describe::infer_expr_type_in_meta(expr, base_cols, quals)
+                    .unwrap_or(DataType::Int64);
                 meta.push((select_item_name(item, i), dt));
             }
         }

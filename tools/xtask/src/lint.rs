@@ -556,7 +556,7 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// Complete allowed workspace-to-workspace dependency DAG (ADR-0041): `(crate, normal_deps,
 /// dev_deps)`. Every workspace member must appear here; any new crate or edge requires updating
 /// this table and amending `ADR-0041`.
-const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
@@ -603,6 +603,17 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
         &[
             "rizzdb-core",
             "rizzdb-events",
+            "rizzdb-log",
+            "rizzdb-query",
+            "rizzdb-txn",
+        ],
+        &[],
+    ),
+    (
+        "rizzdb-server",
+        &[
+            "rizzdb",
+            "rizzdb-core",
             "rizzdb-log",
             "rizzdb-query",
             "rizzdb-txn",

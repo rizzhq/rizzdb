@@ -423,8 +423,6 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-query",
  "rizzdb-txn",
- "rustls",
- "rustls-pki-types",
  "tempfile",
 ]
 
@@ -581,6 +579,20 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rand",
+]
+
+[[package]]
+name = "rizzdb-server"
+version = "0.1.0"
+dependencies = [
+ "rizzdb",
+ "rizzdb-core",
+ "rizzdb-log",
+ "rizzdb-query",
+ "rizzdb-txn",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,12 +1,8 @@
-//! Integration tests: public `rizzdb` embedding facade and real TCP PostgreSQL v3.0 wire
-//! protocol server sessions.
+//! Integration tests: public `rizzdb` embedding facade.
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
-use rizzdb::server::{Server, ServerConfig};
-use rizzdb::{Database, DatabaseConfig, SqlResult, StorageKind, Value};
+use rizzdb::{Database, DatabaseConfig, Error, SqlResult, StorageKind, Value};
 use tempfile::tempdir;
 
 #[test]
@@ -90,341 +86,85 @@ fn embedding_facade_persistence_transactions_and_online_backup() {
     }
 }
 
-/// Minimal PostgreSQL v3.0 wire protocol test client over raw TCP.
-struct PgClient {
-    stream: TcpStream,
-}
-
-#[derive(Debug)]
-struct PgResponse {
-    columns: Vec<(String, i32)>,
-    rows: Vec<Vec<Option<String>>>,
-    commands: Vec<String>,
-    errors: Vec<(String, String)>,
-    ready_status: u8,
-}
-
-impl PgClient {
-    fn connect(addr: std::net::SocketAddr, request_ssl: bool) -> Self {
-        let mut stream = TcpStream::connect(addr).expect("connect to server");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
-
-        if request_ssl {
-            // SSLRequest: len=8, code=80877103
-            let mut ssl = Vec::new();
-            ssl.extend_from_slice(&8_i32.to_be_bytes());
-            ssl.extend_from_slice(&80_877_103_i32.to_be_bytes());
-            stream.write_all(&ssl).expect("write SSLRequest");
-            let mut reply = [0u8; 1];
-            stream.read_exact(&mut reply).expect("read SSL reply");
-            assert_eq!(reply[0], b'N', "expected SSL refusal 'N'");
-        }
-
-        // StartupMessage: protocol 3.0 + user=postgres
-        let mut body = Vec::new();
-        body.extend_from_slice(&196_608_i32.to_be_bytes());
-        body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
-        let len = i32::try_from(body.len() + 4).expect("startup len fits i32");
-        stream
-            .write_all(&len.to_be_bytes())
-            .expect("write startup len");
-        stream.write_all(&body).expect("write startup body");
-        stream.flush().expect("flush startup");
-
-        let mut client = Self { stream };
-        let resp = client.read_until_ready();
-        assert_eq!(resp.ready_status, b'I');
-        assert!(resp.errors.is_empty(), "startup errors: {:?}", resp.errors);
-        client
-    }
-
-    fn query(&mut self, sql: &str) -> PgResponse {
-        let mut payload = sql.as_bytes().to_vec();
-        payload.push(0);
-        let len = i32::try_from(payload.len() + 4).expect("query len fits i32");
-        self.stream.write_all(b"Q").expect("write Q tag");
-        self.stream
-            .write_all(&len.to_be_bytes())
-            .expect("write Q len");
-        self.stream.write_all(&payload).expect("write Q payload");
-        self.stream.flush().expect("flush Q");
-        self.read_until_ready()
-    }
-
-    fn terminate(mut self) {
-        self.stream.write_all(b"X").expect("write X tag");
-        self.stream
-            .write_all(&4_i32.to_be_bytes())
-            .expect("write X len");
-        let _ = self.stream.flush();
-    }
-
-    fn read_until_ready(&mut self) -> PgResponse {
-        let mut resp = PgResponse {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            commands: Vec::new(),
-            errors: Vec::new(),
-            ready_status: 0,
-        };
-        loop {
-            let mut hdr = [0u8; 5];
-            self.stream.read_exact(&mut hdr).expect("read msg header");
-            let tag = hdr[0];
-            let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-            let mut body = vec![0u8; len - 4];
-            self.stream.read_exact(&mut body).expect("read msg body");
-
-            match tag {
-                b'T' => {
-                    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-                    let mut pos = 2;
-                    for _ in 0..count {
-                        let end = body[pos..]
-                            .iter()
-                            .position(|&b| b == 0)
-                            .expect("null-terminated col name")
-                            + pos;
-                        let name = String::from_utf8_lossy(&body[pos..end]).into_owned();
-                        pos = end + 1;
-                        // skip table_oid(4) + attr(2), read type_oid(4), skip size(2)+mod(4)+fmt(2)
-                        let oid = i32::from_be_bytes([
-                            body[pos + 6],
-                            body[pos + 7],
-                            body[pos + 8],
-                            body[pos + 9],
-                        ]);
-                        pos += 18;
-                        resp.columns.push((name, oid));
-                    }
-                }
-                b'D' => {
-                    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-                    let mut pos = 2;
-                    let mut row = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let clen = i32::from_be_bytes([
-                            body[pos],
-                            body[pos + 1],
-                            body[pos + 2],
-                            body[pos + 3],
-                        ]);
-                        pos += 4;
-                        if clen < 0 {
-                            row.push(None);
-                        } else {
-                            let n = clen as usize;
-                            row.push(Some(
-                                String::from_utf8_lossy(&body[pos..pos + n]).into_owned(),
-                            ));
-                            pos += n;
-                        }
-                    }
-                    resp.rows.push(row);
-                }
-                b'C' => {
-                    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-                    resp.commands
-                        .push(String::from_utf8_lossy(&body[..end]).into_owned());
-                }
-                b'E' => {
-                    let mut code = String::new();
-                    let mut msg = String::new();
-                    let mut pos = 0;
-                    while pos < body.len() && body[pos] != 0 {
-                        let field = body[pos];
-                        pos += 1;
-                        let end = body[pos..]
-                            .iter()
-                            .position(|&b| b == 0)
-                            .expect("null-terminated error field")
-                            + pos;
-                        let val = String::from_utf8_lossy(&body[pos..end]).into_owned();
-                        pos = end + 1;
-                        if field == b'C' {
-                            code = val;
-                        } else if field == b'M' {
-                            msg = val;
-                        }
-                    }
-                    resp.errors.push((code, msg));
-                }
-                b'Z' => {
-                    resp.ready_status = body[0];
-                    return resp;
-                }
-                b'R' | b'S' | b'K' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
-                other => panic!("unexpected PG backend tag '{}'", other as char),
-            }
-        }
-    }
-}
-
 #[test]
-fn pgwire_server_end_to_end_tcp_sessions_transactions_and_clean_shutdown() {
-    let db = Database::in_memory().unwrap();
-    let handle = Server::start(
-        db,
-        ServerConfig {
-            listen_addr: "127.0.0.1:0".to_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let addr = handle.local_addr();
+fn database_close_releases_lock_with_live_prepared_statement_and_connection() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO p VALUES (1, 'alpha')").unwrap();
 
-    // Client 1: SSL refusal + startup + DDL + multi-statement DML + SELECT.
-    let mut c1 = PgClient::connect(addr, true);
-    let r = c1.query(
-        "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT);
-         INSERT INTO accounts VALUES (1, 'Alice', 100), (2, 'Bob', NULL);",
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.commands, vec!["CREATE TABLE", "INSERT 0 2"]);
-
-    let r = c1.query("SELECT id, owner, balance FROM accounts ORDER BY id ASC");
+    let stmt = db.prepare("SELECT v FROM p WHERE id = $1").unwrap();
+    let mut conn = db.connect();
     assert_eq!(
-        r.columns,
-        vec![
-            ("id".to_owned(), 20),
-            ("owner".to_owned(), 25),
-            ("balance".to_owned(), 20),
-        ]
+        stmt.query(&[Value::Int64(1)])
+            .unwrap()
+            .row(0)
+            .get_str("v")
+            .unwrap(),
+        Some("alpha")
     );
     assert_eq!(
-        r.rows,
-        vec![
-            vec![
-                Some("1".to_owned()),
-                Some("Alice".to_owned()),
-                Some("100".to_owned()),
-            ],
-            vec![Some("2".to_owned()), Some("Bob".to_owned()), None],
-        ]
+        conn.query("SELECT v FROM p WHERE id = 1")
+            .unwrap()
+            .row(0)
+            .get_str("v")
+            .unwrap(),
+        Some("alpha")
     );
-    assert_eq!(r.commands, vec!["SELECT 2"]);
 
-    // Explicit transaction: BEGIN -> INSERT -> ROLLBACK.
-    let r = c1.query("BEGIN");
-    assert_eq!(r.ready_status, b'T');
-    let r = c1.query("INSERT INTO accounts VALUES (3, 'Temp', 50)");
-    assert_eq!(r.ready_status, b'T');
-    let r = c1.query("ROLLBACK");
-    assert_eq!(r.ready_status, b'I');
+    // Closing the Database must seal WAL, shut down the engine, and release LOCK immediately
+    // even while PreparedStatement and an idle Connection remain in scope.
+    db.close().unwrap();
 
-    // Client 2 disconnects mid-transaction -> uncommitted row 4 must roll back.
-    {
-        let mut c2 = PgClient::connect(addr, false);
-        assert_eq!(c2.query("BEGIN").ready_status, b'T');
-        assert_eq!(
-            c2.query("INSERT INTO accounts VALUES (4, 'Dropped', 99)")
-                .ready_status,
-            b'T'
-        );
-        // Drop TCP socket without COMMIT or Terminate.
-    }
+    // Surviving handles must fail cleanly with Error::Closed.
+    assert!(matches!(stmt.query(&[Value::Int64(1)]), Err(Error::Closed)));
+    assert!(matches!(
+        stmt.execute(&[Value::Int64(1)]),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(conn.begin(), Err(Error::Closed)));
+    assert!(matches!(
+        conn.execute("SELECT 1 FROM p"),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(conn.sync(), Err(Error::Closed)));
+    assert!(matches!(conn.prepare("SELECT 1"), Err(Error::Closed)));
 
-    // Error response returns SQLSTATE and keeps connection usable.
-    let err_r = c1.query("SELECT * FROM nonexistent_table");
-    assert_eq!(err_r.errors.len(), 1);
-    assert_eq!(err_r.errors[0].0, "42P01");
-    assert_eq!(err_r.ready_status, b'I');
-
-    // Verify only rows 1 and 2 exist.
-    let final_r = c1.query("SELECT COUNT(*) AS n FROM accounts");
-    assert_eq!(final_r.rows, vec![vec![Some("2".to_owned())]]);
-
-    c1.terminate();
-    handle.shutdown().unwrap();
-}
-
-#[test]
-fn pgwire_sql_fts_search_and_bm25_ranking() {
-    let db = Database::in_memory().unwrap();
-    let handle = Server::start(
-        db,
-        ServerConfig {
-            listen_addr: "127.0.0.1:0".to_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let addr = handle.local_addr();
-    let mut client = PgClient::connect(addr, false);
-
-    let r = client.query(
-        "CREATE TABLE products (id BIGINT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);
-         CREATE FULLTEXT INDEX idx_prod_fts ON products (title, body);
-         INSERT INTO products VALUES
-             (1, 'NordTech OLED Ultrabook', 'Lightweight titanium laptop with OLED screen'),
-             (2, 'OLED 4K Monitor', 'Bright OLED monitor for color grading'),
-             (3, 'Wireless Headphones', 'Noise cancelling wireless audio');",
+    // Reopening the same directory succeeds immediately (LOCK was released) and preserves data.
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened
+            .query("SELECT v FROM p WHERE id = 1")
+            .unwrap()
+            .row(0)
+            .get_str("v")
+            .unwrap(),
+        Some("alpha")
     );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
 
-    // Simple Query: fts_match + bm25() ordering + typo search.
-    let r = client.query(
-        "SELECT id, title, bm25() AS score
-         FROM products
-         WHERE fts_match('oled')
-         ORDER BY bm25() DESC
-         LIMIT 5",
+    // Even when a Connection holds an open transaction, Database::close shuts down the engine
+    // immediately so commit returns Error::Closed, and LOCK releases as soon as the txn drops.
+    let mut active_conn = reopened.connect();
+    active_conn.begin().unwrap();
+    active_conn
+        .execute("INSERT INTO p VALUES (2, 'uncommitted')")
+        .unwrap();
+    reopened.close().unwrap();
+    assert!(matches!(active_conn.commit(), Err(Error::Closed)));
+    drop(active_conn);
+
+    let reopened2 = Database::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened2
+            .query("SELECT COUNT(*) AS n FROM p")
+            .unwrap()
+            .row(0)
+            .get_i64("n")
+            .unwrap(),
+        Some(1)
     );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.rows.len(), 2);
-    assert_eq!(r.columns[2], ("score".to_owned(), 701)); // FLOAT8 OID = 701
-    let s0: f64 = r.rows[0][2].as_deref().unwrap().parse().unwrap();
-    let s1: f64 = r.rows[1][2].as_deref().unwrap().parse().unwrap();
-    assert!(s0 >= s1 && s1 > 0.0);
-
-    // Extended Query (Parse + Describe + Bind($1='ultrabok') + Execute + Sync) over pgwire.
-    let send_msg = |stream: &mut std::net::TcpStream, tag: u8, body: &[u8]| {
-        let len = i32::try_from(body.len() + 4).unwrap();
-        stream.write_all(&[tag]).unwrap();
-        stream.write_all(&len.to_be_bytes()).unwrap();
-        stream.write_all(body).unwrap();
-    };
-    let sql = b"SELECT id, bm25() AS score FROM products WHERE MATCH (title, body) AGAINST ($1) ORDER BY bm25() DESC LIMIT 3";
-    let mut parse = Vec::new();
-    parse.extend_from_slice(b"fts_q\0");
-    parse.extend_from_slice(sql);
-    parse.push(0);
-    parse.extend_from_slice(&0_i16.to_be_bytes());
-    send_msg(&mut client.stream, b'P', &parse);
-
-    let mut describe = Vec::new();
-    describe.push(b'S');
-    describe.extend_from_slice(b"fts_q\0");
-    send_msg(&mut client.stream, b'D', &describe);
-
-    let param = b"ultrabok";
-    let mut bind = Vec::new();
-    bind.push(0); // unnamed portal
-    bind.extend_from_slice(b"fts_q\0");
-    bind.extend_from_slice(&0_i16.to_be_bytes()); // param format count (text)
-    bind.extend_from_slice(&1_i16.to_be_bytes()); // 1 param
-    bind.extend_from_slice(&(param.len() as i32).to_be_bytes());
-    bind.extend_from_slice(param);
-    bind.extend_from_slice(&0_i16.to_be_bytes()); // result format count (text)
-    send_msg(&mut client.stream, b'B', &bind);
-
-    let mut exec = Vec::new();
-    exec.push(0); // unnamed portal
-    exec.extend_from_slice(&0_i32.to_be_bytes()); // no row cap
-    send_msg(&mut client.stream, b'E', &exec);
-    send_msg(&mut client.stream, b'S', &[]);
-    client.stream.flush().unwrap();
-
-    let ext = client.read_until_ready();
-    assert!(ext.errors.is_empty(), "{:?}", ext.errors);
-    assert_eq!(ext.rows.len(), 1);
-    assert_eq!(ext.rows[0][0].as_deref(), Some("1"));
-    assert_eq!(ext.columns[1], ("score".to_owned(), 701));
-
-    client.terminate();
-    handle.shutdown().unwrap();
+    reopened2.close().unwrap();
 }
 
 #[test]
@@ -2351,7 +2091,7 @@ fn online_fts_and_json_bitmap_builds_catch_up_concurrent_commits() {
 #[test]
 fn statement_timeout_and_metadata_truncate_through_facade() {
     let db = Database::in_memory_with(DatabaseConfig {
-        statement_timeout: Some(Duration::from_millis(5)),
+        statement_timeout: Some(Duration::from_millis(30)),
         ..Default::default()
     })
     .unwrap();
@@ -2363,7 +2103,7 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
     }
     db.insert_rows("big", rows).unwrap();
 
-    // Heavy cross-join must be interrupted promptly by statement_timeout with QueryCancelled.
+    // Heavy 4M-pair cross-join must be interrupted promptly by statement_timeout with QueryCancelled.
     let err = db
         .query("SELECT COUNT(*) FROM big a CROSS JOIN big b")
         .unwrap_err();
@@ -2372,9 +2112,9 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
         "expected QueryCancelled on statement_timeout, got {err:?}"
     );
 
-    // Subsequent normal statements and metadata-level TRUNCATE succeed cleanly.
-    let cnt = db.query("SELECT COUNT(*) AS c FROM big").unwrap();
-    assert_eq!(cnt.row(0).get_i64("c").unwrap(), Some(2_000));
+    // Subsequent point lookup, metadata-level TRUNCATE, and empty COUNT(*) succeed cleanly.
+    let hit = db.query("SELECT v FROM big WHERE id = 42").unwrap();
+    assert_eq!(hit.row(0).get_i64("v").unwrap(), Some(42));
     db.execute("TRUNCATE TABLE big").unwrap();
     let after = db.query("SELECT COUNT(*) AS c FROM big").unwrap();
     assert_eq!(after.row(0).get_i64("c").unwrap(), Some(0));

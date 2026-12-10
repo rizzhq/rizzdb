@@ -5,21 +5,23 @@ use std::net::TcpStream;
 #[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "tls")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rizzdb_core::{DataType, Error, Result, Value};
 #[cfg(feature = "tls")]
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 
-pub(super) const PG_PROTOCOL_V3: i32 = 196_608; // 3 << 16
-pub(super) const PG_SSL_REQUEST: i32 = 80_877_103; // (1234 << 16) | 5679
-pub(super) const PG_CANCEL_REQUEST: i32 = 80_877_102; // (1234 << 16) | 5678
-pub(super) const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024; // 16 MiB cap per wire message
+pub(crate) const PG_PROTOCOL_V3: i32 = 196_608; // 3 << 16
+pub(crate) const PG_SSL_REQUEST: i32 = 80_877_103; // (1234 << 16) | 5679
+pub(crate) const PG_CANCEL_REQUEST: i32 = 80_877_102; // (1234 << 16) | 5678
+/// Pre-auth / startup packet cap (64 KiB) to prevent unauthenticated memory exhaustion.
+pub(crate) const MAX_STARTUP_MESSAGE_LEN: usize = 64 * 1024;
+/// Post-auth wire message cap (16 MiB).
+pub(crate) const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
 const READ_BUF_CAP: usize = 8 * 1024;
 const WRITE_BUF_CAP: usize = 16 * 1024;
+const READ_CHUNK_CAP: usize = 8 * 1024;
 
 enum Transport {
     Plain(TcpStream),
@@ -61,7 +63,7 @@ impl Write for Transport {
 /// an internal read buffer without per-header syscalls, and backend messages (`RowDescription`,
 /// `DataRow`s, `CommandComplete`, `ReadyForQuery`) are coalesced in an internal write buffer
 /// flushed explicitly at protocol sync points.
-pub(super) struct ClientStream {
+pub(crate) struct ClientStream {
     inner: Transport,
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -70,7 +72,7 @@ pub(super) struct ClientStream {
 }
 
 impl ClientStream {
-    pub(super) fn plain(tcp: TcpStream) -> Self {
+    pub(crate) fn plain(tcp: TcpStream) -> Self {
         Self {
             inner: Transport::Plain(tcp),
             read_buf: vec![0u8; READ_BUF_CAP],
@@ -82,7 +84,7 @@ impl ClientStream {
 
     /// Clones the underlying `TcpStream` (if available) so a long-running query can perform
     /// non-blocking `peek` checks to detect peer disconnects without consuming buffered bytes.
-    pub(super) fn try_clone_tcp(&self) -> Option<TcpStream> {
+    pub(crate) fn try_clone_tcp(&self) -> Option<TcpStream> {
         let tcp = match &self.inner {
             Transport::Plain(s) => s,
             #[cfg(feature = "tls")]
@@ -94,30 +96,36 @@ impl ClientStream {
     }
 
     #[cfg(feature = "tls")]
-    pub(super) fn is_tls(&self) -> bool {
+    pub(crate) fn is_tls(&self) -> bool {
         matches!(self.inner, Transport::Tls(_))
     }
 
     #[cfg(not(feature = "tls"))]
-    pub(super) fn is_tls(&self) -> bool {
+    pub(crate) fn is_tls(&self) -> bool {
         false
     }
 
     #[cfg(feature = "tls")]
-    pub(super) fn upgrade_tls(mut self, tls_cfg: Arc<RustlsServerConfig>) -> io::Result<Self> {
+    pub(crate) fn upgrade_tls(
+        mut self,
+        tls_cfg: Arc<RustlsServerConfig>,
+        write_timeout: Duration,
+    ) -> io::Result<Self> {
         self.flush()?;
         match self.inner {
             Transport::Plain(tcp) => {
                 let conn = ServerConnection::new(tls_cfg)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                // Complete the TLS handshake with a reasonable read timeout so a stalled peer
+                // Complete the TLS handshake with a bounded read/write timeout so a stalled peer
                 // cannot block forever.
                 let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
                 let mut tls = StreamOwned::new(conn, tcp);
                 while tls.conn.is_handshaking() {
                     tls.conn.complete_io(&mut tls.sock)?;
                 }
                 let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = tls.sock.set_write_timeout(Some(write_timeout));
                 Ok(Self {
                     inner: Transport::Tls(Box::new(tls)),
                     read_buf: self.read_buf,
@@ -182,50 +190,34 @@ impl Write for ClientStream {
 }
 
 /// Outcome of reading a startup packet on a newly accepted connection.
-pub(super) enum StartupPacket {
+pub(crate) enum StartupPacket {
     SslRequest,
     CancelRequest { pid: u32, secret_key: u32 },
     Startup { params: Vec<(String, String)> },
     Closed,
 }
 
-/// Reads the next startup packet (with idle/shutdown awareness).
+/// Reads the next startup packet, preserving partial 4-byte length prefixes across `SO_RCVTIMEO`
+/// ticks and capping pre-auth payload allocation to [`MAX_STARTUP_MESSAGE_LEN`].
 // Network socket deadline sits outside the deterministic engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
-pub(super) fn read_startup_packet(
+pub(crate) fn read_startup_packet(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
     deadline: Option<Instant>,
 ) -> io::Result<StartupPacket> {
     let mut len_buf = [0u8; 4];
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(StartupPacket::Closed);
-        }
-        if let Some(d) = deadline
-            && Instant::now() >= d
-        {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "startup timeout"));
-        }
-        match stream.read_exact(&mut len_buf) {
-            Ok(()) => break,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return Ok(StartupPacket::Closed),
-        }
+    match read_exact_polling(stream, &mut len_buf, shutdown, deadline) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(e),
+        Err(_) => return Ok(StartupPacket::Closed),
     }
     let len = i32::from_be_bytes(len_buf);
-    if len < 8 || (len as usize) > MAX_MESSAGE_LEN {
+    if len < 8 || (len as usize) > MAX_STARTUP_MESSAGE_LEN {
         return Ok(StartupPacket::Closed);
     }
-    let mut rest = vec![0u8; (len as usize) - 4];
-    read_exact_polling(stream, &mut rest, shutdown, deadline)?;
+    let body_len = (len as usize) - 4;
+    let rest = read_incremental_polling(stream, body_len, shutdown, deadline)?;
     let code = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
     if code == PG_SSL_REQUEST {
         return Ok(StartupPacket::SslRequest);
@@ -259,10 +251,10 @@ pub(super) fn read_startup_packet(
     Ok(StartupPacket::Startup { params })
 }
 
-/// Reads `buf.len()` bytes while tolerating short read timeouts for shutdown polling.
+/// Reads `buf.len()` bytes while preserving partial reads across short `SO_RCVTIMEO` poll ticks.
 // Network socket deadline sits outside the deterministic engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
-pub(super) fn read_exact_polling(
+pub(crate) fn read_exact_polling(
     stream: &mut ClientStream,
     buf: &mut [u8],
     shutdown: &AtomicBool,
@@ -305,15 +297,45 @@ pub(super) fn read_exact_polling(
     Ok(())
 }
 
-/// Reads a single regular frontend message `(tag, body)`. Returns `Ok(None)` on a poll timeout
-/// (so caller can enforce idle / idle-in-transaction timeouts and shutdown).
-pub(super) fn try_read_message(
+/// Reads `total_len` bytes incrementally in bounded chunks so a spoofed length prefix never
+/// allocates the declared payload upfront before bytes arrive from the peer.
+#[allow(clippy::disallowed_methods)]
+fn read_incremental_polling(
+    stream: &mut ClientStream,
+    total_len: usize,
+    shutdown: &AtomicBool,
+    deadline: Option<Instant>,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(total_len.min(READ_CHUNK_CAP));
+    let mut chunk = [0u8; READ_CHUNK_CAP];
+    while out.len() < total_len {
+        let want = (total_len - out.len()).min(READ_CHUNK_CAP);
+        read_exact_polling(stream, &mut chunk[..want], shutdown, deadline)?;
+        out.extend_from_slice(&chunk[..want]);
+    }
+    Ok(out)
+}
+
+/// Reads a single regular frontend message `(tag, body)`. Returns `Ok(None)` on an idle poll
+/// timeout before any byte of the frame arrives. Once the tag byte arrives, the remaining header
+/// and body must complete before `body_deadline` (preventing stalled-byte timeout bypass) and
+/// must not exceed `max_len`.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn try_read_message(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
+    max_len: usize,
+    body_timeout: Duration,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut tag = [0u8; 1];
-    match stream.read_exact(&mut tag) {
-        Ok(()) => {}
+    match stream.read(&mut tag) {
+        Ok(0) => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "client disconnected",
+            ));
+        }
+        Ok(_) => {}
         Err(e)
             if matches!(
                 e.kind(),
@@ -324,22 +346,23 @@ pub(super) fn try_read_message(
         }
         Err(e) => return Err(e),
     }
+    let body_deadline = Some(Instant::now() + body_timeout);
     let mut len_buf = [0u8; 4];
-    read_exact_polling(stream, &mut len_buf, shutdown, None)?;
+    read_exact_polling(stream, &mut len_buf, shutdown, body_deadline)?;
     let len = i32::from_be_bytes(len_buf);
-    if len < 4 || (len as usize) > MAX_MESSAGE_LEN {
+    if len < 4 || (len as usize) > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid PostgreSQL message length {len}"),
+            format!("invalid PostgreSQL message length {len} (max {max_len})"),
         ));
     }
-    let mut body = vec![0u8; (len as usize) - 4];
-    read_exact_polling(stream, &mut body, shutdown, None)?;
+    let body_len = (len as usize) - 4;
+    let body = read_incremental_polling(stream, body_len, shutdown, body_deadline)?;
     Ok(Some((tag[0], body)))
 }
 
 /// Reads a NUL-terminated UTF-8 string starting at `offset`, advancing `offset` past the NUL.
-pub(super) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
+pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
     let start = *offset;
     let rel = buf
         .get(start..)
@@ -352,7 +375,7 @@ pub(super) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
     Ok(s)
 }
 
-pub(super) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
+pub(crate) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
     let end = *offset + 2;
     let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
         message: "truncated wire i16".to_owned(),
@@ -361,7 +384,7 @@ pub(super) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
     Ok(i16::from_be_bytes([slice[0], slice[1]]))
 }
 
-pub(super) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
+pub(crate) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
     let end = *offset + 4;
     let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
         message: "truncated wire i32".to_owned(),
@@ -372,7 +395,7 @@ pub(super) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
 
 /// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`) wire
 /// representation into a RizzDB [`Value`].
-pub(super) fn decode_param(
+pub(crate) fn decode_param(
     raw: Option<&[u8]>,
     format: i16,
     declared_oid: i32,
@@ -403,6 +426,11 @@ fn decode_binary_param(
     match inferred_ty {
         Some(dt) => dt.decode_pg_binary(bytes),
         None => {
+            if bytes.contains(&0) {
+                return Err(Error::InvalidValue {
+                    message: "binary parameter with unspecified OID cannot be decoded as text (contains NUL byte); specify a parameter type OID or use text format".to_owned(),
+                });
+            }
             let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidValue {
                 message: format!("invalid UTF-8 binary param: {e}"),
             })?;
@@ -419,23 +447,27 @@ fn decode_text_param(
     let text = std::str::from_utf8(bytes).map_err(|e| Error::InvalidValue {
         message: format!("invalid UTF-8 parameter: {e}"),
     })?;
-    let target = inferred_ty.or_else(|| DataType::from_pg_oid(declared_oid));
-    match target {
-        Some(DataType::Bool) => match text.to_ascii_lowercase().as_str() {
-            "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
-            "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
-            _ => Err(Error::InvalidValue {
-                message: format!("{text:?} is not a valid Bool"),
-            }),
-        },
+    let parse_bool = |s: &str| match s.to_ascii_lowercase().as_str() {
+        "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
+        "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
+        _ => Err(Error::InvalidValue {
+            message: format!("{s:?} is not a valid Bool"),
+        }),
+    };
+    match inferred_ty {
+        Some(DataType::Bool) => parse_bool(text),
         Some(dt) => dt.parse_value(text),
-        None => Ok(Value::text(text)),
+        None if declared_oid == 16 => parse_bool(text),
+        None => match DataType::decode_pg_text_oid(declared_oid, text) {
+            Some(res) => res,
+            None => Ok(Value::text(text)),
+        },
     }
 }
 
 /// Effective wire format code sent in `RowDescription` for column type `dt` given requested
 /// format `req`.
-pub(super) fn effective_result_format(dt: DataType, req: i16) -> i16 {
+pub(crate) fn effective_result_format(dt: DataType, req: i16) -> i16 {
     if req == 1 && dt.pg_supports_binary() {
         1
     } else {
@@ -443,22 +475,22 @@ pub(super) fn effective_result_format(dt: DataType, req: i16) -> i16 {
     }
 }
 
-pub(super) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
+pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
     let len = i32::try_from(payload.len() + 4).expect("wire message fits in i32");
     stream.write_all(&[tag])?;
     stream.write_all(&len.to_be_bytes())?;
     stream.write_all(payload)
 }
 
-pub(super) fn write_auth_ok(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_auth_ok(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'R', &0_i32.to_be_bytes())
 }
 
-pub(super) fn write_auth_cleartext(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_auth_cleartext(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'R', &3_i32.to_be_bytes())
 }
 
-pub(super) fn write_param_status(
+pub(crate) fn write_param_status(
     stream: &mut impl Write,
     key: &str,
     value: &str,
@@ -471,53 +503,71 @@ pub(super) fn write_param_status(
     write_msg(stream, b'S', &buf)
 }
 
-pub(super) fn write_backend_key(stream: &mut impl Write, pid: u32, secret: u32) -> io::Result<()> {
+pub(crate) fn write_backend_key(stream: &mut impl Write, pid: u32, secret: u32) -> io::Result<()> {
     let mut key_data = [0u8; 8];
     key_data[0..4].copy_from_slice(&pid.to_be_bytes());
     key_data[4..8].copy_from_slice(&secret.to_be_bytes());
     write_msg(stream, b'K', &key_data)
 }
 
-pub(super) fn write_ready(stream: &mut impl Write, status: u8) -> io::Result<()> {
+pub(crate) fn write_ready(stream: &mut impl Write, status: u8) -> io::Result<()> {
     write_msg(stream, b'Z', &[status])
 }
 
-pub(super) fn write_empty_query(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_empty_query(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'I', &[])
 }
 
-pub(super) fn write_parse_complete(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_parse_complete(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'1', &[])
 }
 
-pub(super) fn write_bind_complete(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_bind_complete(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'2', &[])
 }
 
-pub(super) fn write_close_complete(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_close_complete(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'3', &[])
 }
 
-pub(super) fn write_no_data(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_no_data(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'n', &[])
 }
 
-pub(super) fn write_portal_suspended(stream: &mut impl Write) -> io::Result<()> {
+pub(crate) fn write_portal_suspended(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b's', &[])
 }
 
-pub(super) fn write_command_complete(stream: &mut impl Write, tag: &str) -> io::Result<()> {
+pub(crate) fn write_command_complete(stream: &mut impl Write, tag: &str) -> io::Result<()> {
     let mut buf = Vec::with_capacity(tag.len() + 1);
     buf.extend_from_slice(tag.as_bytes());
     buf.push(0);
     write_msg(stream, b'C', &buf)
 }
 
-pub(super) fn write_error(stream: &mut impl Write, code: &str, message: &str) -> io::Result<()> {
+pub(crate) fn write_notice(stream: &mut impl Write, code: &str, message: &str) -> io::Result<()> {
+    let mut buf = Vec::new();
+    buf.push(b'S');
+    buf.extend_from_slice(b"WARNING");
+    buf.push(0);
+    buf.push(b'V');
+    buf.extend_from_slice(b"WARNING");
+    buf.push(0);
+    buf.push(b'C');
+    buf.extend_from_slice(code.as_bytes());
+    buf.push(0);
+    buf.push(b'M');
+    buf.extend_from_slice(message.as_bytes());
+    buf.push(0);
+    buf.push(0);
+    write_msg(stream, b'N', &buf)
+}
+
+pub(crate) fn write_error(stream: &mut impl Write, code: &str, message: &str) -> io::Result<()> {
     write_error_severity(stream, "ERROR", code, message)
 }
 
-pub(super) fn write_fatal(stream: &mut impl Write, code: &str, message: &str) -> io::Result<()> {
+pub(crate) fn write_fatal(stream: &mut impl Write, code: &str, message: &str) -> io::Result<()> {
     write_error_severity(stream, "FATAL", code, message)
 }
 
@@ -544,7 +594,7 @@ fn write_error_severity(
     write_msg(stream, b'E', &buf)
 }
 
-pub(super) fn write_param_description(stream: &mut impl Write, oids: &[i32]) -> io::Result<()> {
+pub(crate) fn write_param_description(stream: &mut impl Write, oids: &[i32]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(2 + 4 * oids.len());
     let count = i16::try_from(oids.len()).expect("param count fits in i16");
     buf.extend_from_slice(&count.to_be_bytes());
@@ -554,7 +604,7 @@ pub(super) fn write_param_description(stream: &mut impl Write, oids: &[i32]) -> 
     write_msg(stream, b't', &buf)
 }
 
-pub(super) fn write_row_description(
+pub(crate) fn write_row_description(
     stream: &mut impl Write,
     cols: &[(String, DataType)],
     formats: &[i16],
@@ -577,7 +627,7 @@ pub(super) fn write_row_description(
     write_msg(stream, b'T', &buf)
 }
 
-pub(super) fn write_row_view(
+pub(crate) fn write_row_view(
     stream: &mut impl Write,
     row: rizzdb_core::result::RowView<'_>,
     formats: &[i16],
@@ -606,7 +656,7 @@ pub(super) fn write_row_view(
     write_msg(stream, b'D', scratch)
 }
 
-pub(super) fn sqlstate(err: &Error) -> &'static str {
+pub(crate) fn sqlstate(err: &Error) -> &'static str {
     match err {
         Error::UnknownTableName { .. } => "42P01",
         Error::UnknownColumnName { .. } => "42703",
