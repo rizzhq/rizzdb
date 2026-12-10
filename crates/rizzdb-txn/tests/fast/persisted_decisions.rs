@@ -531,9 +531,10 @@ fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
         );
         let since = now - written;
         let task = now - captured > cwb;
-        // The worst point: this commit keeps `since` below the threshold, the next one (of
-        // the same size) would not.
-        let worst = !worst_done && since < threshold && since + last_commit >= threshold;
+        // The worst point: this commit keeps `since` below the threshold, while the next one
+        // (including a 1 KiB segment rollover header if one lands next) could reach or cross it.
+        let next_commit = max_commit.max(last_commit + rizzdb_log::wal::HEADER_LEN as u64);
+        let worst = !worst_done && since < threshold && since + next_commit >= threshold;
         let random = since < threshold && rng.random_bool(0.02);
         if !(task || worst || random) {
             continue;
@@ -544,7 +545,7 @@ fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
         if persisted(&e, KP) == entry {
             assert!(since < threshold, "kept below the threshold only");
             keeps += 1;
-            if worst && !task {
+            if worst {
                 worst_keeps += 1;
                 worst_done = true;
             }
