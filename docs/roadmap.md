@@ -13,12 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0019 — Production hardening: correctness, resource bounds & architecture consolidation](milestones/0019-production-hardening-correctness-resource-bounds.md):
-  fix every P0/P1 defect from the three 2026-12-09 independent reviews (bulk load, `RowCache`,
-  `JsonShredded`/`JsonBitmap`, `.fts`/`.jbm` lifecycle & MVCC, SQL aborts/memory bounds,
-  `Database::close` & `pgwire`), consolidate SQL onto `LogicalPlan` + `rizzdb-sql`, extract
-  `rizzdb-server` and `rizzdb-http`, enforce full workspace DAG/lock lints, and speed up DX
-  tooling.
+*(No active milestone — awaiting user activation of `MS-0009`.)*
 
 ## Next
 
@@ -88,6 +83,14 @@ scripts/records.py issue next                       # what to work on
   preallocation cutting fresh small-DB WAL from `32.0 MiB` to `2.00 MiB`, and pure-Rust `Delta2` /
   `FloatXor` + Format-4 key/index delta compression cutting non-WAL density from `138 B/rec` to
   `46.6 B/rec`, verified live on `rizzdb-demo-shop`).
+- [MS-0019 — Production hardening: correctness, resource bounds & architecture consolidation](milestones/0019-production-hardening-correctness-resource-bounds.md):
+  closed on 2026-12-10; E1–E4 met (11/11 issues done: direct `bulk_load`, `RowCache` SeqCst/loom,
+  `JsonShredded`/`JsonBitmap`, `.fts`/`.jbm` under `ManifestV2`, SQL memory/deadline bounds,
+  `Database::close` + `pgwire`, FTS recall, unified `LogicalPlan` + `rizzdb-sql`, `rizzdb-server`,
+  `rizzdb-http` across 18-crate enforced DAG, WAL `O_RDONLY`, atomic `DROP TABLE` reclamation,
+  SHA-pinned CI + non-root Docker, Format-4 header CRC32C, and 100% green hosted `ci.yml` +
+  `nightly.yml` + `crash-campaign.yml`).
+
 
 
 

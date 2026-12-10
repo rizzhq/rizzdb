@@ -1,8 +1,9 @@
 ---
 id: MS-0019
 title: "Production hardening: correctness, resource bounds & architecture consolidation"
-status: in-review
+status: done
 created: 2026-12-09
+closed: 2026-12-10
 ---
 
 # MS-0019 — Production hardening: correctness, resource bounds & architecture consolidation
@@ -70,3 +71,83 @@ Out: Heavy verification infrastructure (randomized SQL differential generator, `
 multi-writer crash campaigns, `.config/nextest.toml` tier overhaul, `ISS-0017`/`ISS-0043`/
 `ISS-0051`/`ISS-0072`/`ISS-0080` — all in `MS-0009` immediately after) and scaling features
 (`MS-0010`).
+
+## Outcome
+
+All four exit criteria (`E1`–`E4`) met across 11/11 delivered issues (`ISS-qxqz`, `ISS-5w3w`,
+`ISS-8hv1`, `ISS-fee0`, `ISS-zdnj`, `ISS-ky3t`, `ISS-6gqb`, `ISS-0cx5`, `ISS-0rvc`, `ISS-zmzj`,
+`ISS-mgeg`), with zero cuts:
+
+- **E1 (Zero reproduced P0/P1 defects) — MET:**
+  - `ISS-5w3w`: Direct `bulk_load` hardened under concurrent writers and crashes via `bulk_gate`
+    coordination, uniqueness/conflict checking, and durable manifest handoff (`ADR-0051` amended).
+  - `ISS-8hv1`: Fixed `RowCache` empty-cache fast-path MVCC coherency race using a `SeqCst`
+    Dekker fence handshake with an exhaustive `loom` proof.
+  - `ISS-fee0`: Fixed join filter pushdown after `DROP COLUMN`, delete-only commits into dropped
+    tables, and 10× `Decimal` scale corruption in `CASE`/`COALESCE`.
+  - `ISS-zdnj`: Fixed `JsonShredded` `u64` precision, nested parent paths, float-text parity, and
+    `JsonBitmap` overflow tracking.
+  - `ISS-ky3t`: Put `.fts` and `.jbm` sidecar indexes under `ManifestV2` online build + catch-up,
+    MVCC snapshot reads, boolean projection fixes, and strict error propagation (`ADR-0046` amended).
+  - `ISS-6gqb`: Bounded single-statement SQL memory (`QueryMemoryPool`), `Txn` write buffers,
+    `IN`-subquery recursion, parameter counts, metadata `TRUNCATE`, type-mismatch handling, and
+    cooperative statement deadlines/cancellation.
+  - `ISS-0cx5`: Fixed `Database::close` `LOCK` leak and hardened `pgwire` framing, state machine,
+    and `BACKUP TO` path confinement.
+  - `ISS-zmzj`: Fixed FTS `-ies` over-stemming, explicit prefix stemming, Turkish `İ` folding, and
+    non-Latin Unicode tokenization.
+  - `ISS-mgeg`: Hardened `rizzdb-events` (fallible queries, `MAX_RANGE_BUCKETS = 100_000`,
+    background maintenance, `NotADatabase`-only create), `rizzdb-otel` (SQL-pushed `query_logs`),
+    and `rizzdb-demo-shop` (slice-range panic fixes, `RIZZDB_ADMIN_TOKEN`-gated retention, 60 s
+    sweeper, 128 KiB OTLP cap, input length caps), plus atomic `DROP TABLE` reclamation.
+  - **Closeout-gate (`in-review`) fixes:** Aligned commit `SchemaChanged` check order with the
+    normative model (`cf0995c`), added non-zero `CRC32C` protection for Format-4 run headers
+    against Hamming-1 bit flips into legacy Format-0 (`42ebb0e`, `ADR-0014` amended), reused
+    `recovery::open` directory listings for sidecar orphan sweeps (`cab8f86`), and fixed a
+    `--cfg loom` `std::sync::Arc::clone` mismatch in `ddl.rs` (`41722d9`).
+- **E2 (Architectural consolidation & crate boundaries) — MET:**
+  - Extracted `rizzdb-sql` (`ISS-0rvc`), `rizzdb-server` (`ISS-0cx5`), and shared zero-dep
+    bounded `rizzdb-http` (`ISS-mgeg`), expanding the enforced `WORKSPACE_DAG` to 18 crates
+    (`ADR-0041` amended) and banning unranked `std::sync::{Mutex, RwLock}` in engine crates
+    (`ISS-qxqz`, `ADR-0019` amended).
+  - Unified SQL evaluation onto `LogicalPlan` + vectorized execution (`ISS-0rvc`), and brought
+    `.fts`/`.jbm` under `ManifestV2` (`ISS-ky3t`).
+- **E3 (Production resource bounds & wire/ops safety) — MET:**
+  - Bounded SQL, `pgwire`, and `rizzdb-http` memory/frame/time budgets; `Database::close(self)`
+    reliably releases the engine and `LOCK`; sealed WAL and report reads open `O_RDONLY`
+    (`open_read`); atomic `DROP TABLE` reclaims memory and runs after MVCC horizon advance; all 9
+    GitHub Actions SHA-pinned across all 9 workflows with explicit `permissions:`; `demo-shop`
+    Dockerfile runs non-root (`USER rizzdb`, UID 10001).
+- **E4 (Fast DX & green full verification gate) — MET:**
+  - `ISS-qxqz`: Unified `rustix`/`rustls` workspace features, kept `check-closeout.py --changed`
+    warm without recompiling upstream crates, parallelized `check-scripts.py` (`<10 s`).
+  - **Hosted verification gates (all green):**
+    - `nightly.yml` run `48495545192` on `41722d9`: `full` (including 47/47 `loom` tests,
+      `clippy --release`, `rustdoc --all-features`, `bench-plain`, `--no-default-features`,
+      per-crate checks, doctests, full workspace nextest), `lsm-tiny`, `differentials`, and
+      `storage-column` — **4/4 success**.
+    - Push workflows on `41722d9`: `CI` (`48495519940`), `Deploy demo` (`48495825062`), `Records`
+      (`48495519872`), `Scripts` (`48495519876`) — **4/4 success**; `PG Drivers E2E` (`48492077124`
+      on `cab8f86`) — **success**.
+    - `Crash campaign` (`48447203172` on `9f5ecab`) — **success** (9m 0s).
+- **ADRs amended:** `ADR-0014`, `ADR-0019`, `ADR-0041`, `ADR-0046`, `ADR-0051`.
+
+## Retrospective
+
+- **What went well:** Starting with `ISS-qxqz` (warm `--changed`, unified features, full DAG and
+  lock lints) paid off across all 10 subsequent hardening issues. Requiring a 100% green hosted
+  `nightly.yml` + `crash-campaign.yml` gate before closing caught 4 real cross-cutting regressions
+  that fast CI alone does not run — most notably a real Format-4 header Hamming-1 bit-flip
+  integrity bug (`42ebb0e`) and a `--cfg loom` compile break in `ddl.rs` (`41722d9`).
+- **Friction & process improvement:** Running multi-iteration closeout fixes after all 11 issues
+  were `done` exposed a missing lifecycle state between `active` and `done`. We added milestone
+  `in-review` status plus `scripts/records.py milestone review` / `milestone close` (`d948cff`)
+  so closeout verification and user sign-off are explicitly tracked. Triaged 1 open suggestion
+  (fragile magic seeds in `crash_loop.rs`) into `ISS-0017` (`suggestions: 0 open`).
+- **DX / CI / monolith / ADR check:** Workspace DAG (18 crates), lock rules, and 5 ADRs are in
+  sync with the code; `scripts/check-scripts.py` is fast (`~4 s` parallel); warm `--pre-push`
+  remains ~104 s (target `≤ 75 s`), which `MS-0009`'s test-tier overhaul (`ISS-0072` /
+  `.config/nextest.toml`) will address directly.
+- **Recommendation:** Proceed straight to `MS-0009` (`Verification gaps closed`) — no extra
+  cooldown needed after a dedicated hardening and consolidation milestone.
+

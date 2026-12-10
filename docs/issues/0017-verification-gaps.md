@@ -22,7 +22,9 @@ depends: []
 - Stronger `SimVfs` fault injection (bit rot on synced data, persistent `ENOSPC`, errors on
   create/rename/read/open, and fixing `SimFile::name` across `wal-spare -> wal-` renames so
   `fail_syncs_matching("wal-")` covers spare-rolled WAL segments); self-maintaining crash-loop
-  seeds.
+  seeds (replace the 6 fragile magic seeds in `crash_loop.rs` — `SEED_LSM`, `PIN_REFERENCE*`,
+  `PIN_LSM*`, backup — that shift whenever VFS/engine op counts change with deterministic
+  halt-targeting or a built-in `--find-pin` mode in `rizzdb-experiment`).
 - From the suggestion box (2026-11-26 to 2026-11-29):
   - ADR-0011 decides a seeded deterministic executor for all simulation concurrency; none
     exists (tests call `Engine::maintain` or step manual executors): build it, or supersede
