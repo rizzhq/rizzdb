@@ -2,32 +2,29 @@
 //! `SELECT`, `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`,
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
-pub(crate) mod binder;
-mod describe;
 mod expr_eval;
 mod fts_pushdown;
 mod json_pushdown;
-mod lexer;
-mod parser;
 mod subquery;
 mod vec_expr;
 
 use std::ops::Bound;
 
 use rizzdb_core::{ColumnId, Error, Key, KeyRange, Result, Row, TableDefInput, Value};
+pub(crate) use rizzdb_sql::{binder, describe, parser};
 use rizzdb_txn::{Engine, Txn};
 
 use crate::join::execute_logical;
 use crate::logical::LogicalPlan;
 use crate::plan::plan_logical;
-use crate::reader::Reader;
+use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
-pub use describe::PreparedDescription;
-pub use parser::{
-    AlterTableOp, ColRef, CteDef, JoinClause, MAX_EXPR_DEPTH, OrderItem, OrderTarget, SelectItem,
-    SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+pub use rizzdb_sql::{
+    AlterTableOp, ColRef, CteDef, JoinClause, MAX_EXPR_DEPTH, OrderItem, OrderTarget,
+    PreparedDescription, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr,
+    Statement, TableRef, parse_sql,
 };
 
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
@@ -164,7 +161,7 @@ impl PreparedSql {
     /// Describes this prepared statement's parameter types and output columns against `reader`
     /// without executing it (used by PostgreSQL Extended Query `Describe`).
     pub fn describe(&self, reader: &impl Reader) -> Result<PreparedDescription> {
-        describe::describe_stmt(reader, &self.stmt, self.param_count)
+        describe::describe_stmt(&ReaderCatalog(reader), &self.stmt, self.param_count)
     }
 
     /// Formats the PostgreSQL `CommandComplete` tag for this statement and its execution result.
@@ -430,11 +427,9 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             drop(ro);
             let mut col_ids = Vec::with_capacity(columns.len());
             for col_name in columns {
-                let id =
-                    def.live_column_named(col_name)
-                        .ok_or_else(|| Error::UnknownColumnName {
-                            name: col_name.clone(),
-                        })?;
+                let id = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
                 col_ids.push(id);
             }
             let res = if *fulltext {
@@ -510,20 +505,20 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             drop(ro);
             match op {
                 AlterTableOp::AddColumn { column, default } => {
-                    let _ = engine.add_column(table_id, column.clone(), default.clone())?;
+                    let coerced_default =
+                        default.clone().coerce_numeric_literal(column.data_type)?;
+                    let _ = engine.add_column(table_id, column.clone(), coerced_default)?;
                 }
                 AlterTableOp::DropColumn { name } => {
-                    let cid = def
-                        .live_column_named(name)
+                    let cid = live_col_ci(&def, name)
                         .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                     let _ = engine.drop_column(table_id, cid)?;
                 }
                 AlterTableOp::RenameColumn { old_name, new_name } => {
-                    let cid = def.live_column_named(old_name).ok_or_else(|| {
-                        Error::UnknownColumnName {
+                    let cid =
+                        live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
                             name: old_name.clone(),
-                        }
-                    })?;
+                        })?;
                     let _ = engine.rename_column(table_id, cid, new_name)?;
                 }
             }
@@ -537,6 +532,13 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             ))
         }
     }
+}
+
+/// Case-insensitive live column lookup shared across SQL DML/DDL and fast-path planners.
+pub(super) fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<ColumnId> {
+    def.live_columns()
+        .find(|(_, col)| col.name.eq_ignore_ascii_case(name))
+        .map(|(id, _)| id)
 }
 
 fn contains_join(plan: &LogicalPlan) -> bool {
@@ -573,7 +575,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     use rizzdb_core::profile::{self, Phase};
     // Single-table queries without joins go through the fast physical planner when possible.
     let (opt, physical) = profile::timed(Phase::Plan, || {
-        let opt = optimize(binder::bind_select(reader, select)?);
+        let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
         let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
             plan_logical(reader, &opt).ok()
         } else {
@@ -627,7 +629,7 @@ impl PlainPlan {
     pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
         use rizzdb_core::profile::{self, Phase};
         let (opt, physical) = profile::timed(Phase::Plan, || {
-            let opt = optimize(binder::bind_select(reader, select)?);
+            let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
             let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
                 plan_logical(reader, &opt).ok()
             } else {
@@ -767,7 +769,7 @@ fn exec_explain(
     if let Some(plan) = fts_pushdown::explain_fts_select(reader, select)? {
         return Ok(plan);
     }
-    let logical = optimize(binder::bind_select(reader, select)?);
+    let logical = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
     if logical_only || contains_join(&logical) {
         return Ok(logical.to_string());
     }
@@ -808,8 +810,7 @@ fn exec_insert(
         Some(names) => {
             let mut ids = Vec::with_capacity(names.len());
             for name in names {
-                let id = def
-                    .live_column_named(name)
+                let id = live_col_ci(&def, name)
                     .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                 ids.push(id);
             }
@@ -827,9 +828,19 @@ fn exec_insert(
                 ),
             });
         }
-        let mut full = vec![Value::Null; def.columns.len()];
+        let mut full: Vec<Value> = (0..def.columns.len())
+            .map(|i| {
+                let cid = ColumnId::new(u16::try_from(i).expect("columns fit in u16"));
+                if def.is_dropped(cid) {
+                    Value::Null
+                } else {
+                    def.default_of(cid).clone()
+                }
+            })
+            .collect();
         for (&slot, arg) in target_slots.iter().zip(row_vals) {
-            full[slot.index()] = resolve_arg(arg, params)?;
+            let raw = resolve_arg(arg, params)?;
+            full[slot.index()] = raw.coerce_numeric_literal(def.columns[slot.index()].data_type)?;
         }
         txn.insert(table_id, Row::new(full))?;
     }
@@ -853,7 +864,7 @@ fn single_pk_eq_literal(def: &rizzdb_core::TableDef, filter: Option<&SqlExpr>) -
         _ => return None,
     };
     if col_ref.table.is_none()
-        && col_ref.column == pk_col.name
+        && col_ref.column.eq_ignore_ascii_case(&pk_col.name)
         && !matches!(lit, Value::Null)
         && pk_col.data_type.admits(lit)
     {
@@ -886,8 +897,7 @@ fn bind_update_expr(
             Ok(BoundUpdateExpr::Literal(v))
         }
         SqlUpdateExpr::Column(name) => {
-            let id = def
-                .live_column_named(name)
+            let id = live_col_ci(def, name)
                 .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
             Ok(BoundUpdateExpr::Column(id))
         }
@@ -970,7 +980,7 @@ fn eval_bound_update_expr(
 /// beyond what the predicate itself needs.
 fn first_filter_column<'a>(expr: &'a SqlExpr, def: &rizzdb_core::TableDef) -> Option<&'a str> {
     match expr {
-        SqlExpr::Column(c) => def.live_column_named(&c.column).map(|_| c.column.as_str()),
+        SqlExpr::Column(c) => live_col_ci(def, &c.column).map(|_| c.column.as_str()),
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -1081,7 +1091,7 @@ fn plan_dml_target(
         offset: None,
     };
     if !subquery::select_has_subqueries(&select) && !expr_eval::select_needs_expr_eval(&select) {
-        let opt = optimize(binder::bind_select(txn, &select)?);
+        let opt = optimize(binder::bind_select(&ReaderCatalog(txn), &select)?);
         if matches!(opt, LogicalPlan::Empty { .. }) {
             return Ok(DmlTarget::Empty);
         }
@@ -1157,8 +1167,7 @@ fn exec_update(
     let def = txn.table_def(table_id)?;
     let mut updates: Vec<(ColumnId, BoundUpdateExpr)> = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
-        let id = def
-            .live_column_named(name)
+        let id = live_col_ci(&def, name)
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
         updates.push((id, bind_update_expr(expr, &def, params)?));
     }
@@ -1185,8 +1194,9 @@ fn exec_update(
             DmlTarget::Empty => 0,
             DmlTarget::RowIds(ids) => {
                 txn.update_batch_with(table_id, &ids, &changed_cols, |row, out| {
-                    for ((_, expr), &pos) in updates.iter().zip(&slot_pos) {
-                        out[pos] = eval_bound_update_expr(expr, &def, row)?;
+                    for ((id, expr), &pos) in updates.iter().zip(&slot_pos) {
+                        let v = eval_bound_update_expr(expr, &def, row)?;
+                        out[pos] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
                     }
                     Ok(())
                 })?
@@ -1200,8 +1210,9 @@ fn exec_update(
                 &pushdown,
                 |row| eval_row_filter(bound_filter.as_ref(), &def, row),
                 |row, out| {
-                    for ((_, expr), &pos) in updates.iter().zip(&slot_pos) {
-                        out[pos] = eval_bound_update_expr(expr, &def, row)?;
+                    for ((id, expr), &pos) in updates.iter().zip(&slot_pos) {
+                        let v = eval_bound_update_expr(expr, &def, row)?;
+                        out[pos] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
                     }
                     Ok(())
                 },
@@ -1221,7 +1232,8 @@ fn exec_update(
             })
             .collect();
         for (id, expr) in &updates {
-            values[id.index()] = eval_bound_update_expr(expr, &def, &row)?;
+            let v = eval_bound_update_expr(expr, &def, &row)?;
+            values[id.index()] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
         }
         txn.update(table_id, row_id, Row::new(values))?;
         affected += 1;
@@ -1320,7 +1332,7 @@ fn try_exec_pk_select(
         return Ok(None);
     }
     let pk_col = &def.columns[def.primary_key[0].index()];
-    if pk_col.name != fp.key_col {
+    if !pk_col.name.eq_ignore_ascii_case(&fp.key_col) {
         return Ok(None);
     }
     let key_val = resolve_arg(&fp.key_arg, params)?;
@@ -1460,7 +1472,7 @@ fn try_exec_pk_in_list(
         return Ok(None);
     }
     let pk_col = &def.columns[def.primary_key[0].index()];
-    if pk_col.name != fp.key_col {
+    if !pk_col.name.eq_ignore_ascii_case(&fp.key_col) {
         return Ok(None);
     }
     let mut keys = Vec::with_capacity(fp.key_args.len());
@@ -1610,7 +1622,10 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         let OrderTarget::Col(ref col) = o.target else {
             return None;
         };
-        if o.order != Order::Asc || !col_matches_table(col, from) || col.column != key_col {
+        if o.order != Order::Asc
+            || !col_matches_table(col, from)
+            || !col.column.eq_ignore_ascii_case(&key_col)
+        {
             return None;
         }
     }
@@ -1654,7 +1669,7 @@ fn try_exec_pk_range(
         return Ok(None);
     }
     let pk_col = &def.columns[def.primary_key[0].index()];
-    if pk_col.name != fp.key_col {
+    if !pk_col.name.eq_ignore_ascii_case(&fp.key_col) {
         return Ok(None);
     }
     let encode_bound = |b: &ArgBound| -> Result<Option<Option<Bound<Key>>>> {
@@ -1767,12 +1782,17 @@ fn resolve_fast_path_columns(
         Some(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (col_name, out_name) in items {
-                let id =
-                    def.live_column_named(col_name)
-                        .ok_or_else(|| Error::UnknownColumnName {
-                            name: col_name.clone(),
-                        })?;
-                out.push((id, out_name.clone(), def.columns[id.index()].data_type));
+                let id = live_col_ci(def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
+                let display = if out_name.eq_ignore_ascii_case(&def.columns[id.index()].name)
+                    && out_name == col_name
+                {
+                    def.columns[id.index()].name.clone()
+                } else {
+                    out_name.clone()
+                };
+                out.push((id, display, def.columns[id.index()].data_type));
             }
             Ok(out)
         }
@@ -2050,6 +2070,7 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     for j in &select.joins {
         joins.push(JoinClause {
             kind: j.kind,
+            natural: j.natural,
             table: subst_table_ref(&j.table, params)?,
             on: j.on.as_ref().map(|e| subst_expr(e, params)).transpose()?,
         });
@@ -2092,275 +2113,11 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     })
 }
 
-/// Rewrites 2-part JSON dot-path references `json_col.key` to `JSON_TEXT(json_col, 'key')` when
-/// `json_col` does not match any table or alias in scope and uniquely names a live `DataType::Json`
-/// column (ADR-0049). Returns `None` if no rewrite is needed.
+/// Rewrites 2-part JSON dot-path references `json_col.key` to `JSON_TEXT(json_col, 'key')` via
+/// `rizzdb-sql` (ADR-0049). Returns `None` if no rewrite is needed.
 pub(super) fn rewrite_json_dot_paths(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Option<SelectStmt> {
-    let from = select.from.as_ref()?;
-    let mut qualifiers: Vec<String> = Vec::new();
-    let mut json_cols: Vec<String> = Vec::new();
-    let mut inspect_tref = |tr: &TableRef| {
-        qualifiers.push(tr.alias.clone().unwrap_or_else(|| tr.name.clone()));
-        if tr.subquery.is_none()
-            && let Ok(tid) = reader.table_id(&tr.name)
-            && let Ok(def) = reader.table_def(tid)
-        {
-            for (_, col) in def.live_columns() {
-                if col.data_type == rizzdb_core::DataType::Json {
-                    json_cols.push(col.name.clone());
-                }
-            }
-        }
-    };
-    inspect_tref(from);
-    for j in &select.joins {
-        inspect_tref(&j.table);
-    }
-    if json_cols.is_empty() {
-        return None;
-    }
-
-    let is_json_dot = |c: &ColRef| -> bool {
-        let Some(prefix) = &c.table else {
-            return false;
-        };
-        if qualifiers.iter().any(|q| q.eq_ignore_ascii_case(prefix)) {
-            return false;
-        }
-        json_cols
-            .iter()
-            .filter(|jc| jc.eq_ignore_ascii_case(prefix))
-            .count()
-            == 1
-    };
-
-    let mut changed = false;
-    let rewrite_col = |c: &ColRef, changed: &mut bool| -> SqlExpr {
-        if is_json_dot(c) {
-            *changed = true;
-            SqlExpr::Func {
-                name: "JSON_TEXT".to_owned(),
-                args: vec![
-                    SqlExpr::Column(ColRef {
-                        table: None,
-                        column: c.table.clone().expect("checked"),
-                    }),
-                    SqlExpr::Literal(Value::text(&c.column)),
-                ],
-            }
-        } else {
-            SqlExpr::Column(c.clone())
-        }
-    };
-
-    fn rewrite_expr(
-        expr: &SqlExpr,
-        is_json_dot: &dyn Fn(&ColRef) -> bool,
-        rc: &dyn Fn(&ColRef, &mut bool) -> SqlExpr,
-        changed: &mut bool,
-    ) -> SqlExpr {
-        match expr {
-            SqlExpr::Column(c) => rc(c, changed),
-            SqlExpr::Agg { func, arg } => SqlExpr::Agg {
-                func: *func,
-                arg: arg
-                    .as_deref()
-                    .map(|a| Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
-            },
-            SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
-            SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
-                *op,
-                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
-                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
-            ),
-            SqlExpr::And(a, b) => SqlExpr::And(
-                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
-                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
-            ),
-            SqlExpr::Or(a, b) => SqlExpr::Or(
-                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
-                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
-            ),
-            SqlExpr::Not(a) => SqlExpr::Not(Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
-            SqlExpr::IsNull(a) => {
-                SqlExpr::IsNull(Box::new(rewrite_expr(a, is_json_dot, rc, changed)))
-            }
-            SqlExpr::Like {
-                expr,
-                pattern,
-                negated,
-            } => SqlExpr::Like {
-                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
-                pattern: Box::new(rewrite_expr(pattern, is_json_dot, rc, changed)),
-                negated: *negated,
-            },
-            SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
-                *op,
-                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
-                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
-            ),
-            SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
-            SqlExpr::Case {
-                operand,
-                branches,
-                else_expr,
-            } => SqlExpr::Case {
-                operand: operand
-                    .as_deref()
-                    .map(|e| Box::new(rewrite_expr(e, is_json_dot, rc, changed))),
-                branches: branches
-                    .iter()
-                    .map(|(w, t)| {
-                        (
-                            rewrite_expr(w, is_json_dot, rc, changed),
-                            rewrite_expr(t, is_json_dot, rc, changed),
-                        )
-                    })
-                    .collect(),
-                else_expr: else_expr
-                    .as_deref()
-                    .map(|e| Box::new(rewrite_expr(e, is_json_dot, rc, changed))),
-            },
-            SqlExpr::Func { name, args } => {
-                if name == "JSON_TEXT"
-                    && args.len() == 2
-                    && let SqlExpr::Column(c) = &args[0]
-                    && let SqlExpr::Literal(Value::Text(rest)) = &args[1]
-                    && is_json_dot(c)
-                {
-                    *changed = true;
-                    return SqlExpr::Func {
-                        name: name.clone(),
-                        args: vec![
-                            SqlExpr::Column(ColRef {
-                                table: None,
-                                column: c.table.clone().expect("checked"),
-                            }),
-                            SqlExpr::Literal(Value::text(&format!("{}.{}", c.column, rest))),
-                        ],
-                    };
-                }
-                SqlExpr::Func {
-                    name: name.clone(),
-                    args: args
-                        .iter()
-                        .map(|a| rewrite_expr(a, is_json_dot, rc, changed))
-                        .collect(),
-                }
-            }
-            SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
-                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
-                data_type: *data_type,
-            },
-            SqlExpr::InSet {
-                expr,
-                values,
-                negated,
-            } => SqlExpr::InSet {
-                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
-                values: std::sync::Arc::clone(values),
-                negated: *negated,
-            },
-            SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
-                expr.clone()
-            }
-        }
-    }
-
-    let items: Vec<SelectItem> = select
-        .items
-        .iter()
-        .map(|it| match it {
-            SelectItem::Column { col, alias } if is_json_dot(col) => {
-                let expr = rewrite_col(col, &mut changed);
-                SelectItem::Expr {
-                    expr,
-                    alias: alias.clone().or_else(|| Some(col.column.clone())),
-                }
-            }
-            SelectItem::Agg {
-                func,
-                col: Some(c),
-                alias,
-            } if is_json_dot(c) => {
-                let inner = rewrite_col(c, &mut changed);
-                SelectItem::Expr {
-                    expr: SqlExpr::Agg {
-                        func: *func,
-                        arg: Some(Box::new(inner)),
-                    },
-                    alias: alias.clone(),
-                }
-            }
-            SelectItem::Expr { expr, alias } => SelectItem::Expr {
-                expr: rewrite_expr(expr, &is_json_dot, &rewrite_col, &mut changed),
-                alias: alias.clone(),
-            },
-            other => other.clone(),
-        })
-        .collect();
-    let filter = select
-        .filter
-        .as_ref()
-        .map(|f| rewrite_expr(f, &is_json_dot, &rewrite_col, &mut changed));
-    let group_by: Vec<SqlExpr> = select
-        .group_by
-        .iter()
-        .map(|g| rewrite_expr(g, &is_json_dot, &rewrite_col, &mut changed))
-        .collect();
-    let having = select
-        .having
-        .as_ref()
-        .map(|h| rewrite_expr(h, &is_json_dot, &rewrite_col, &mut changed));
-    let order_by: Vec<OrderItem> = select
-        .order_by
-        .iter()
-        .map(|o| {
-            let target = match &o.target {
-                OrderTarget::Col(c) if is_json_dot(c) => {
-                    OrderTarget::Expr(rewrite_col(c, &mut changed))
-                }
-                OrderTarget::Expr(e) => {
-                    OrderTarget::Expr(rewrite_expr(e, &is_json_dot, &rewrite_col, &mut changed))
-                }
-                other => other.clone(),
-            };
-            OrderItem {
-                target,
-                order: o.order,
-            }
-        })
-        .collect();
-    let joins: Vec<JoinClause> = select
-        .joins
-        .iter()
-        .map(|j| JoinClause {
-            kind: j.kind,
-            table: j.table.clone(),
-            on: j
-                .on
-                .as_ref()
-                .map(|e| rewrite_expr(e, &is_json_dot, &rewrite_col, &mut changed)),
-        })
-        .collect();
-
-    if !changed {
-        return None;
-    }
-    Some(SelectStmt {
-        ctes: select.ctes.clone(),
-        distinct: select.distinct,
-        items,
-        from: select.from.clone(),
-        joins,
-        filter,
-        group_by,
-        having,
-        order_by,
-        limit: select.limit,
-        offset: select.offset,
-    })
+    rizzdb_sql::rewrite_json_dot_paths(&ReaderCatalog(reader), select)
 }

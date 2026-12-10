@@ -1,14 +1,13 @@
 //! SQL binder: lowers parsed [`SelectStmt`] into a typed [`LogicalPlan`] under
 //! ADR-0010 / ADR-0026 type rules.
 
+use rizzdb_core::ast::{AggFunc, BoundAgg, BoundExpr, CmpOp, InList, Order, eval_like};
 use rizzdb_core::types::TypeKind;
 use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, Value};
 
 use crate::logical::{JoinKind, LogicalPlan, Schema};
-use crate::reader::Reader;
-use crate::rewrite::combine_conjuncts;
-use crate::sql::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef};
-use crate::{AggFunc, BoundAgg, BoundExpr, CmpOp, Order};
+use crate::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef};
+use crate::{CatalogLookup, combine_conjuncts};
 
 #[derive(Clone, Debug)]
 struct ScopeCol {
@@ -16,6 +15,9 @@ struct ScopeCol {
     name: String,
     col_id: ColumnId,
     data_type: DataType,
+    /// True for the right-hand common column of a `NATURAL JOIN`, hidden from `SELECT *` and
+    /// unqualified column resolution (still accessible when qualified with its table/alias).
+    natural_shadow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,7 @@ impl BindScope {
                     id
                 },
                 data_type: col.data_type,
+                natural_shadow: false,
             })
             .collect();
         Self { cols }
@@ -48,10 +51,11 @@ impl BindScope {
             .cols
             .iter()
             .filter(|c| {
-                c.name == r.column
-                    && r.table
-                        .as_ref()
-                        .is_none_or(|t| c.qualifier.eq_ignore_ascii_case(t))
+                c.name.eq_ignore_ascii_case(&r.column)
+                    && match &r.table {
+                        Some(t) => c.qualifier.eq_ignore_ascii_case(t),
+                        None => !c.natural_shadow,
+                    }
             })
             .collect();
         match matches.as_slice() {
@@ -256,9 +260,7 @@ where
             if values.has_null() {
                 list_vals.push(Value::Null);
             }
-            let il = BoundExpr::InList(std::sync::Arc::new(crate::InList::new(
-                col_id, col_dt, list_vals,
-            )));
+            let il = BoundExpr::InList(std::sync::Arc::new(InList::new(col_id, col_dt, list_vals)));
             if *negated {
                 BoundExpr::Not(Box::new(il))
             } else {
@@ -281,7 +283,7 @@ where
 }
 
 /// Binds a parsed [`SelectStmt`] into a typed [`LogicalPlan`].
-pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<LogicalPlan> {
+pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<LogicalPlan> {
     let from = stmt
         .from
         .as_ref()
@@ -301,7 +303,7 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
     for jc in &stmt.joins {
         let right_id = reader.table_id(&jc.table.name)?;
         let right_def = reader.table_def(right_id)?;
-        let left_len = scope.cols.len();
+        let left_len = plan.schema().len();
         let right_scope_raw = BindScope::from_table(&jc.table, &right_def, true);
         let right_plan = LogicalPlan::TableScan {
             table: right_id,
@@ -311,20 +313,52 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
             force: None,
         };
 
+        let mut on_pairs = Vec::new();
+        let mut extra_filters = Vec::new();
+        let mut natural_matched_right = vec![false; right_scope_raw.cols.len()];
+
+        if jc.natural {
+            for (r_idx, rc) in right_scope_raw.cols.iter().enumerate() {
+                let left_matches: Vec<&ScopeCol> = scope
+                    .cols
+                    .iter()
+                    .filter(|lc| !lc.natural_shadow && lc.name.eq_ignore_ascii_case(&rc.name))
+                    .collect();
+                match left_matches.as_slice() {
+                    [] => {}
+                    [lc] => {
+                        if !DataType::comparable(lc.data_type, rc.data_type) {
+                            return Err(invalid(format!(
+                                "NATURAL JOIN column {:?} has incompatible types {:?} and {:?}",
+                                rc.name, lc.data_type, rc.data_type
+                            )));
+                        }
+                        on_pairs.push((lc.col_id.index(), r_idx));
+                        natural_matched_right[r_idx] = true;
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "NATURAL JOIN column {:?} is ambiguous on left side",
+                            rc.name
+                        )));
+                    }
+                }
+            }
+        }
+
         // Combined scope for binding the ON clause: left at 0..L, right at L..L+R.
         let mut combined_cols = scope.cols.clone();
-        for mut rc in right_scope_raw.cols.clone() {
+        for (r_idx, mut rc) in right_scope_raw.cols.into_iter().enumerate() {
             rc.col_id = ColumnId::new(
                 u16::try_from(left_len + rc.col_id.index()).expect("join columns fit in u16"),
             );
+            rc.natural_shadow = natural_matched_right[r_idx];
             combined_cols.push(rc);
         }
         let combined_scope = BindScope {
-            cols: combined_cols.clone(),
+            cols: combined_cols,
         };
 
-        let mut on_pairs = Vec::new();
-        let mut extra_filters = Vec::new();
         if let Some(on_expr) = &jc.on {
             let bound_on = bind_sql_expr(on_expr, &combined_scope)?;
             if !is_boolean(&bound_on) {
@@ -481,7 +515,7 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                         .iter()
                         .enumerate()
                         .filter(|(_, (name, qual, _))| {
-                            name == &col.column
+                            name.eq_ignore_ascii_case(&col.column)
                                 && col.table.as_ref().is_none_or(|t| {
                                     qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
                                 })
@@ -495,7 +529,7 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, (_, name, qual, _))| {
-                                    name == &col.column
+                                    name.eq_ignore_ascii_case(&col.column)
                                         && col.table.as_ref().is_none_or(|t| {
                                             qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
                                         })
@@ -663,99 +697,113 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
             };
         }
         return Ok(plan);
-    } else {
-        let mut proj_cols = Vec::new();
-        let mut proj_schema: Schema = Vec::new();
-        for item in &stmt.items {
-            match item {
-                SelectItem::Wildcard => {
-                    for sc in &scope.cols {
-                        proj_cols.push(sc.col_id);
-                        proj_schema.push((sc.name.clone(), sc.data_type));
-                        output_meta.push((
-                            sc.name.clone(),
-                            Some(sc.qualifier.clone()),
-                            sc.data_type,
-                        ));
-                    }
-                }
-                SelectItem::Column { col, alias } => {
-                    let sc = scope.resolve(col)?;
-                    let out_name = alias.clone().unwrap_or_else(|| sc.name.clone());
-                    proj_cols.push(sc.col_id);
-                    proj_schema.push((out_name.clone(), sc.data_type));
-                    output_meta.push((out_name, Some(sc.qualifier.clone()), sc.data_type));
-                }
-                SelectItem::Agg { .. } => unreachable!("handled in is_agg branch"),
-                SelectItem::Expr { .. } => {
-                    return Err(invalid(
-                        "expression projection items are evaluated outside the plain planner",
-                    ));
-                }
-            }
-        }
-        plan = LogicalPlan::Project {
-            columns: proj_cols,
-            schema: proj_schema,
-            input: Box::new(plan),
-        };
     }
 
-    if !stmt.order_by.is_empty() {
-        let mut keys: Vec<(usize, Order)> = Vec::with_capacity(stmt.order_by.len());
-        for item in &stmt.order_by {
-            let pos = match &item.target {
-                OrderTarget::Col(col) => {
-                    let matches: Vec<usize> = output_meta
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (name, qual, _))| {
-                            name == &col.column
-                                && col.table.as_ref().is_none_or(|t| {
-                                    qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
-                                })
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    match matches.as_slice() {
-                        [one] => *one,
-                        [] => {
-                            return Err(Error::UnknownColumnName {
-                                name: col.column.clone(),
-                            });
-                        }
-                        _ => {
-                            return Err(invalid(format!(
-                                "ambiguous ORDER BY column {:?}",
-                                col.column
-                            )));
+    let mut proj_cols = Vec::new();
+    let mut proj_schema: Schema = Vec::new();
+    for item in &stmt.items {
+        match item {
+            SelectItem::Wildcard => {
+                for sc in &scope.cols {
+                    if sc.natural_shadow {
+                        continue;
+                    }
+                    proj_cols.push(sc.col_id);
+                    proj_schema.push((sc.name.clone(), sc.data_type));
+                    output_meta.push((sc.name.clone(), Some(sc.qualifier.clone()), sc.data_type));
+                }
+            }
+            SelectItem::Column { col, alias } => {
+                let sc = scope.resolve(col)?;
+                let out_name = alias.clone().unwrap_or_else(|| sc.name.clone());
+                proj_cols.push(sc.col_id);
+                proj_schema.push((out_name.clone(), sc.data_type));
+                output_meta.push((out_name, Some(sc.qualifier.clone()), sc.data_type));
+            }
+            SelectItem::Agg { .. } => unreachable!("handled in is_agg branch"),
+            SelectItem::Expr { .. } => {
+                return Err(invalid(
+                    "expression projection items are evaluated outside the plain planner",
+                ));
+            }
+        }
+    }
+
+    let out_len = proj_cols.len();
+    let mut pre_sort_cols = proj_cols.clone();
+    let mut pre_sort_schema = proj_schema.clone();
+    let mut keys: Vec<(usize, Order)> = Vec::with_capacity(stmt.order_by.len());
+
+    for item in &stmt.order_by {
+        let (pos, dt) = match &item.target {
+            OrderTarget::Col(col) => {
+                let matches: Vec<usize> = output_meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, qual, _))| {
+                        name.eq_ignore_ascii_case(&col.column)
+                            && col.table.as_ref().is_none_or(|t| {
+                                qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
+                            })
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                match matches.as_slice() {
+                    [one] => (*one, output_meta[*one].2),
+                    [] => {
+                        let sc = scope.resolve(col)?;
+                        if let Some(existing) = pre_sort_cols.iter().position(|&id| id == sc.col_id)
+                        {
+                            (existing, sc.data_type)
+                        } else {
+                            let idx = pre_sort_cols.len();
+                            pre_sort_cols.push(sc.col_id);
+                            pre_sort_schema.push((sc.name.clone(), sc.data_type));
+                            (idx, sc.data_type)
                         }
                     }
-                }
-                OrderTarget::Ordinal(n) => {
-                    if *n == 0 || *n > output_meta.len() {
+                    _ => {
                         return Err(invalid(format!(
-                            "ORDER BY position {n} is not in select list"
+                            "ambiguous ORDER BY column {:?}",
+                            col.column
                         )));
                     }
-                    *n - 1
                 }
-                OrderTarget::Agg { .. } => {
-                    return Err(invalid(
-                        "aggregate in ORDER BY requires GROUP BY or an aggregate query",
-                    ));
-                }
-                OrderTarget::Expr(_) => {
-                    return Err(invalid(
-                        "ORDER BY expression is evaluated outside the plain planner",
-                    ));
-                }
-            };
-            if !output_meta[pos].2.is_orderable() {
-                return Err(invalid("ORDER BY on Json"));
             }
-            keys.push((pos, item.order));
+            OrderTarget::Ordinal(n) => {
+                if *n == 0 || *n > output_meta.len() {
+                    return Err(invalid(format!(
+                        "ORDER BY position {n} is not in select list"
+                    )));
+                }
+                let pos = *n - 1;
+                (pos, output_meta[pos].2)
+            }
+            OrderTarget::Agg { .. } => {
+                return Err(invalid(
+                    "aggregate in ORDER BY requires GROUP BY or an aggregate query",
+                ));
+            }
+            OrderTarget::Expr(_) => {
+                return Err(invalid(
+                    "ORDER BY expression is evaluated outside the plain planner",
+                ));
+            }
+        };
+        if !dt.is_orderable() {
+            return Err(invalid("ORDER BY on Json"));
         }
+        keys.push((pos, item.order));
+    }
+
+    let has_extra_order_cols = pre_sort_cols.len() > out_len;
+    plan = LogicalPlan::Project {
+        columns: pre_sort_cols,
+        schema: pre_sort_schema,
+        input: Box::new(plan),
+    };
+
+    if !keys.is_empty() {
         plan = LogicalPlan::Sort {
             keys,
             input: Box::new(plan),
@@ -768,6 +816,16 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
         let fetch = count.saturating_add(stmt.offset.unwrap_or(0));
         plan = LogicalPlan::Limit {
             count: fetch,
+            input: Box::new(plan),
+        };
+    }
+
+    if has_extra_order_cols {
+        plan = LogicalPlan::Project {
+            columns: (0..out_len)
+                .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
+                .collect(),
+            schema: proj_schema,
             input: Box::new(plan),
         };
     }
@@ -812,7 +870,7 @@ fn bind_agg_item(
 }
 
 /// Evaluates a bound single-table expression against a [`rizzdb_core::Row`] (used by `UPDATE` / `DELETE`).
-pub(crate) fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_core::Row) -> Value {
+pub fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_core::Row) -> Value {
     match e {
         BoundExpr::Column(c, _) => row.slot(def, *c).clone(),
         BoundExpr::Literal(v) => v.clone(),
@@ -822,21 +880,21 @@ pub(crate) fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_co
                 Some(ord) => Value::Bool(op.holds(ord)),
             }
         }
-        BoundExpr::And(a, b) => match (
-            eval_table_row_expr(a, def, row),
-            eval_table_row_expr(b, def, row),
-        ) {
-            (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
-            (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-            _ => Value::Null,
+        BoundExpr::And(a, b) => match eval_table_row_expr(a, def, row) {
+            Value::Bool(false) => Value::Bool(false),
+            lv => match (lv, eval_table_row_expr(b, def, row)) {
+                (_, Value::Bool(false)) => Value::Bool(false),
+                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+                _ => Value::Null,
+            },
         },
-        BoundExpr::Or(a, b) => match (
-            eval_table_row_expr(a, def, row),
-            eval_table_row_expr(b, def, row),
-        ) {
-            (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
-            (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-            _ => Value::Null,
+        BoundExpr::Or(a, b) => match eval_table_row_expr(a, def, row) {
+            Value::Bool(true) => Value::Bool(true),
+            lv => match (lv, eval_table_row_expr(b, def, row)) {
+                (_, Value::Bool(true)) => Value::Bool(true),
+                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+                _ => Value::Null,
+            },
         },
         BoundExpr::Not(a) => match eval_table_row_expr(a, def, row) {
             Value::Bool(b) => Value::Bool(!b),
@@ -848,7 +906,7 @@ pub(crate) fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_co
             expr,
             pattern,
             negated,
-        } => crate::ast::eval_like(
+        } => eval_like(
             &eval_table_row_expr(expr, def, row),
             &eval_table_row_expr(pattern, def, row),
             *negated,

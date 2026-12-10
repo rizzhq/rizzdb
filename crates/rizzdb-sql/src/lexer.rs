@@ -10,8 +10,8 @@ pub(crate) enum Token {
     Ident(String),
     /// Double-quoted identifier (`"my col"`).
     QuotedIdent(String),
-    /// Integer literal (unsigned digits; unary `-` handled in parser).
-    Int(i64),
+    /// Integer literal (unsigned magnitude; unary `-` and `i64::MIN` handled in parser).
+    Int(u64),
     /// Floating-point literal.
     Float(f64),
     /// Single-quoted string literal (`'hello'`, `''` escapes `'`).
@@ -62,7 +62,8 @@ fn lex_err(msg: impl Into<String>) -> Error {
     }
 }
 
-/// Tokenizes `sql` into a flat token stream (ignoring whitespace and `--` line comments).
+/// Tokenizes `sql` into a flat token stream (ignoring whitespace, `--` line comments, and
+/// `/* ... */` block comments).
 pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -79,6 +80,26 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
+            }
+            continue;
+        }
+        // `/* ... */` block comment (supports standard nested SQL comments).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return Err(lex_err("unterminated block comment"));
             }
             continue;
         }
@@ -246,7 +267,7 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                         .map_err(|_| lex_err(format!("invalid float literal {text:?}")))?;
                     out.push(Token::Float(f));
                 } else {
-                    let n: i64 = text
+                    let n: u64 = text
                         .parse()
                         .map_err(|_| lex_err(format!("invalid integer literal {text:?}")))?;
                     out.push(Token::Int(n));

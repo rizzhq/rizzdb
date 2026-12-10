@@ -1256,6 +1256,115 @@ impl Value {
         }
     }
 
+    /// Coerces numeric literals (`Int64`, `Float64`, or wider/narrower `Decimal`) to a target
+    /// `Decimal` column type during SQL `INSERT`/`UPDATE`. Non-numeric or already-admitted values
+    /// are returned unchanged so normal schema validation reports `TypeMismatch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidValue` if a numeric literal overflows the target `Decimal` precision/scale.
+    pub fn coerce_numeric_literal(self, target: DataType) -> Result<Value> {
+        if self == Value::Null || target.admits(&self) {
+            return Ok(self);
+        }
+        match (self, target) {
+            (Value::Int64(n), DataType::Decimal { .. }) => target.parse_value(&n.to_string()),
+            (Value::Float64(f), DataType::Decimal { scale, .. }) => {
+                let s = f.get().to_string();
+                if s.contains(['e', 'E']) {
+                    let fixed = format!("{:.*}", usize::from(scale), f.get());
+                    target.parse_value(&fixed)
+                } else {
+                    target.parse_value(&s)
+                }
+            }
+            (Value::Decimal(d), DataType::Decimal { .. }) => {
+                Value::Decimal(d).coerce_to_type(target)
+            }
+            (other, _) => Ok(other),
+        }
+    }
+
+    /// Accumulates a non-null numeric value (`Int64`, `Float64`, or `Decimal`) into a running
+    /// `SUM` accumulator (`ADR-0026` type dispatch).
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for non-numeric inputs, mixed numeric families, or overflow.
+    pub fn sum_accum(acc: Option<Value>, val: &Value) -> Result<Value> {
+        let err = |msg: String| Error::InvalidQuery { message: msg };
+        match (acc, val) {
+            (None, Value::Int64(x)) => Ok(Value::Int64(*x)),
+            (Some(Value::Int64(a)), Value::Int64(x)) => a
+                .checked_add(*x)
+                .map(Value::Int64)
+                .ok_or_else(|| err("SUM integer overflow".to_owned())),
+            (None, Value::Float64(f)) => Ok(Value::float(f.get())),
+            (Some(Value::Float64(a)), Value::Float64(f)) => Ok(Value::float(a.get() + f.get())),
+            (None, Value::Decimal(d)) => Ok(Value::Decimal(*d)),
+            (Some(Value::Decimal(a)), Value::Decimal(b)) => {
+                let target_scale = a.scale().max(b.scale());
+                let aa = a
+                    .rescale(target_scale)
+                    .map_err(|e| err(format!("SUM decimal overflow: {e}")))?;
+                let bb = b
+                    .rescale(target_scale)
+                    .map_err(|e| err(format!("SUM decimal overflow: {e}")))?;
+                aa.checked_add(bb)
+                    .map(Value::Decimal)
+                    .ok_or_else(|| err("SUM decimal overflow".to_owned()))
+            }
+            (Some(_), Value::Int64(_) | Value::Float64(_) | Value::Decimal(_)) => {
+                Err(err("SUM expression produced mixed numeric types".to_owned()))
+            }
+            (_, other) => Err(err(format!(
+                "SUM requires numeric expression, found {other:?}"
+            ))),
+        }
+    }
+
+    /// Converts a numeric [`Value`] (`Int64`, `Float64`, or `Decimal`) to `f64` for `AVG`.
+    pub fn as_numeric_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int64(x) => Some(*x as f64),
+            Value::Float64(f) => Some(f.get()),
+            Value::Decimal(d) => Some(d.units() as f64 / 10_f64.powi(i32::from(d.scale()))),
+            _ => None,
+        }
+    }
+
+    /// Negates a `Decimal` value if `self` is `Value::Decimal`, else returns `None`.
+    pub fn try_neg_decimal(&self) -> Option<Result<Value>> {
+        match self {
+            Value::Decimal(d) => Some(
+                d.units()
+                    .checked_neg()
+                    .and_then(|u| Decimal::new(u, d.scale()).ok())
+                    .map(Value::Decimal)
+                    .ok_or_else(|| Error::InvalidQuery {
+                        message: "decimal negation overflow".to_owned(),
+                    }),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Absolute value of a `Decimal` value if `self` is `Value::Decimal`, else returns `None`.
+    pub fn try_abs_decimal(&self) -> Option<Result<Value>> {
+        match self {
+            Value::Decimal(d) => Some(
+                d.units()
+                    .checked_abs()
+                    .and_then(|u| Decimal::new(u, d.scale()).ok())
+                    .map(Value::Decimal)
+                    .ok_or_else(|| Error::InvalidQuery {
+                        message: "decimal ABS overflow".to_owned(),
+                    }),
+            ),
+            _ => None,
+        }
+    }
+
     /// The date value `y-m-d`.
     ///
     /// # Errors

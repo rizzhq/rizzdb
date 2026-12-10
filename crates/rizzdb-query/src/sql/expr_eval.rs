@@ -279,10 +279,15 @@ pub(super) fn eval_sql_expr_with(
                 .map(Value::Int64)
                 .ok_or_else(|| invalid("integer negation overflow")),
             Value::Float64(f) => Ok(Value::float(-f.get())),
-            other => Err(invalid(format!(
-                "unary '-' requires numeric operand, found {:?}",
-                value_data_type(&other)
-            ))),
+            other => {
+                if let Some(res) = other.try_neg_decimal() {
+                    return res;
+                }
+                Err(invalid(format!(
+                    "unary '-' requires numeric operand, found {:?}",
+                    value_data_type(&other)
+                )))
+            }
         },
         SqlExpr::Cmp(op, a, b) => {
             let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
@@ -294,9 +299,15 @@ pub(super) fn eval_sql_expr_with(
         }
         SqlExpr::And(a, b) => {
             let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
+            if lv == Value::Bool(false) {
+                return Ok(Value::Bool(false));
+            }
+            if !matches!(lv, Value::Bool(true) | Value::Null) {
+                return Err(invalid("AND needs boolean operands"));
+            }
             let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
             Ok(match (lv, rv) {
-                (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+                (_, Value::Bool(false)) => Value::Bool(false),
                 (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
                 (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
                 _ => return Err(invalid("AND needs boolean operands")),
@@ -304,9 +315,15 @@ pub(super) fn eval_sql_expr_with(
         }
         SqlExpr::Or(a, b) => {
             let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
+            if lv == Value::Bool(true) {
+                return Ok(Value::Bool(true));
+            }
+            if !matches!(lv, Value::Bool(false) | Value::Null) {
+                return Err(invalid("OR needs boolean operands"));
+            }
             let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
             Ok(match (lv, rv) {
-                (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+                (_, Value::Bool(true)) => Value::Bool(true),
                 (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
                 (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
                 _ => return Err(invalid("OR needs boolean operands")),
@@ -570,10 +587,15 @@ fn eval_scalar_func(
                     .map(Value::Int64)
                     .ok_or_else(|| invalid("ABS integer overflow")),
                 Value::Float64(f) => Ok(Value::float(f.get().abs())),
-                other => Err(invalid(format!(
-                    "ABS requires numeric argument, found {:?}",
-                    value_data_type(&other)
-                ))),
+                other => {
+                    if let Some(res) = other.try_abs_decimal() {
+                        return res;
+                    }
+                    Err(invalid(format!(
+                        "ABS requires numeric argument, found {:?}",
+                        value_data_type(&other)
+                    )))
+                }
             }
         }
         "LOWER" | "UPPER" | "TRIM" => {
@@ -596,15 +618,15 @@ fn eval_scalar_func(
                 ))),
             }
         }
-        "LENGTH" => {
+        "LENGTH" | "CHAR_LENGTH" => {
             if args.len() != 1 {
-                return Err(invalid("LENGTH requires exactly 1 argument"));
+                return Err(invalid(format!("{name} requires exactly 1 argument")));
             }
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
                 other => Err(invalid(format!(
-                    "LENGTH requires Text argument, found {:?}",
+                    "{name} requires Text argument, found {:?}",
                     value_data_type(&other)
                 ))),
             }
@@ -630,25 +652,44 @@ fn eval_scalar_func(
                 return Err(invalid(format!("{name} start argument must be Int64")));
             };
             let chars: Vec<char> = text.chars().collect();
-            // 1-based SQL indexing (start <= 1 starts at index 0).
-            let begin = if start_i <= 1 {
-                0usize
-            } else {
-                usize::try_from(start_i - 1).unwrap_or(chars.len())
-            };
-            if begin >= chars.len() {
-                return Ok(Value::text(""));
-            }
-            let slice = match len {
-                None => &chars[begin..],
-                Some(Value::Int64(n)) if n <= 0 => &[],
-                Some(Value::Int64(n)) => {
-                    let take = usize::try_from(n).unwrap_or(chars.len());
-                    let end = begin.saturating_add(take).min(chars.len());
-                    &chars[begin..end]
+            // 1-based SQL indexing (PostgreSQL/SQLite): start <= 0 begins before character 1, so
+            // any explicit length consumes positions [start, start + len - 1] intersected with
+            // [1, chars.len()].
+            let slice = if start_i <= 0 {
+                match len {
+                    None => &chars[..],
+                    Some(Value::Int64(n)) => {
+                        let end_1based = i128::from(start_i) + i128::from(n) - 1;
+                        if end_1based <= 0 {
+                            &[]
+                        } else {
+                            let end = usize::try_from(end_1based)
+                                .unwrap_or(chars.len())
+                                .min(chars.len());
+                            &chars[..end]
+                        }
+                    }
+                    Some(_) => {
+                        return Err(invalid(format!("{name} length argument must be Int64")));
+                    }
                 }
-                Some(_) => {
-                    return Err(invalid(format!("{name} length argument must be Int64")));
+            } else {
+                let begin = usize::try_from(start_i - 1).unwrap_or(chars.len());
+                if begin >= chars.len() {
+                    &[]
+                } else {
+                    match len {
+                        None => &chars[begin..],
+                        Some(Value::Int64(n)) if n <= 0 => &[],
+                        Some(Value::Int64(n)) => {
+                            let take = usize::try_from(n).unwrap_or(chars.len());
+                            let end = begin.saturating_add(take).min(chars.len());
+                            &chars[begin..end]
+                        }
+                        Some(_) => {
+                            return Err(invalid(format!("{name} length argument must be Int64")));
+                        }
+                    }
                 }
             };
             let out: String = slice.iter().collect();
@@ -973,15 +1014,12 @@ pub(super) enum ExprAggState {
     CountDistinct(HashSet<Value>),
     Sum {
         distinct: Option<HashSet<Value>>,
-        int_sum: i64,
-        float_sum: f64,
-        is_float: Option<bool>,
+        acc: Option<Value>,
     },
     Avg {
         distinct: Option<HashSet<Value>>,
         int_sum: i128,
         float_sum: f64,
-        is_float: Option<bool>,
         count: u64,
     },
     Extreme {
@@ -997,28 +1035,22 @@ impl ExprAggState {
             AggFunc::CountDistinct => Self::CountDistinct(HashSet::new()),
             AggFunc::Sum => Self::Sum {
                 distinct: None,
-                int_sum: 0,
-                float_sum: 0.0,
-                is_float: None,
+                acc: None,
             },
             AggFunc::SumDistinct => Self::Sum {
                 distinct: Some(HashSet::new()),
-                int_sum: 0,
-                float_sum: 0.0,
-                is_float: None,
+                acc: None,
             },
             AggFunc::Avg => Self::Avg {
                 distinct: None,
                 int_sum: 0,
                 float_sum: 0.0,
-                is_float: None,
                 count: 0,
             },
             AggFunc::AvgDistinct => Self::Avg {
                 distinct: Some(HashSet::new()),
                 int_sum: 0,
                 float_sum: 0.0,
-                is_float: None,
                 count: 0,
             },
             AggFunc::Min => Self::Extreme {
@@ -1056,12 +1088,7 @@ impl ExprAggState {
                     crate::budget::charge_checked(bytes)?;
                 }
             }
-            Self::Sum {
-                distinct,
-                int_sum,
-                float_sum,
-                is_float,
-            } => {
+            Self::Sum { distinct, acc } => {
                 if let Some(set) = distinct {
                     let bytes = if crate::budget::metered() {
                         crate::budget::value_bytes(&val) + 16
@@ -1075,36 +1102,12 @@ impl ExprAggState {
                         crate::budget::charge_checked(bytes)?;
                     }
                 }
-                match val {
-                    Value::Int64(x) => {
-                        if *is_float == Some(true) {
-                            return Err(invalid("SUM expression produced mixed Int64 and Float64"));
-                        }
-                        *is_float = Some(false);
-                        *int_sum = int_sum
-                            .checked_add(x)
-                            .ok_or_else(|| invalid("SUM integer overflow"))?;
-                    }
-                    Value::Float64(f) => {
-                        if *is_float == Some(false) {
-                            return Err(invalid("SUM expression produced mixed Int64 and Float64"));
-                        }
-                        *is_float = Some(true);
-                        *float_sum += f.get();
-                    }
-                    other => {
-                        return Err(invalid(format!(
-                            "SUM requires numeric expression, found {:?}",
-                            value_data_type(&other)
-                        )));
-                    }
-                }
+                *acc = Some(Value::sum_accum(acc.take(), &val)?);
             }
             Self::Avg {
                 distinct,
                 int_sum,
                 float_sum,
-                is_float,
                 count,
             } => {
                 if let Some(set) = distinct {
@@ -1122,26 +1125,18 @@ impl ExprAggState {
                 }
                 match val {
                     Value::Int64(x) => {
-                        if *is_float == Some(true) {
-                            return Err(invalid("AVG expression produced mixed Int64 and Float64"));
-                        }
-                        *is_float = Some(false);
                         *int_sum += i128::from(x);
                         *count += 1;
                     }
-                    Value::Float64(f) => {
-                        if *is_float == Some(false) {
-                            return Err(invalid("AVG expression produced mixed Int64 and Float64"));
-                        }
-                        *is_float = Some(true);
-                        *float_sum += f.get();
-                        *count += 1;
-                    }
                     other => {
-                        return Err(invalid(format!(
-                            "AVG requires numeric expression, found {:?}",
-                            value_data_type(&other)
-                        )));
+                        let Some(f) = other.as_numeric_f64() else {
+                            return Err(invalid(format!(
+                                "AVG requires numeric expression, found {:?}",
+                                value_data_type(&other)
+                            )));
+                        };
+                        *float_sum += f;
+                        *count += 1;
                     }
                 }
             }
@@ -1169,31 +1164,17 @@ impl ExprAggState {
         match self {
             Self::Count(n) => Value::Int64(n),
             Self::CountDistinct(set) => Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)),
-            Self::Sum {
-                int_sum,
-                float_sum,
-                is_float,
-                ..
-            } => match is_float {
-                None => Value::Null,
-                Some(false) => Value::Int64(int_sum),
-                Some(true) => Value::float(float_sum),
-            },
+            Self::Sum { acc, .. } => acc.unwrap_or(Value::Null),
             Self::Avg {
                 int_sum,
                 float_sum,
-                is_float,
                 count,
                 ..
             } => {
                 if count == 0 {
                     Value::Null
                 } else {
-                    let total = match is_float {
-                        Some(true) => float_sum,
-                        _ => int_sum as f64,
-                    };
-                    Value::float(total / count as f64)
+                    Value::float((int_sum as f64 + float_sum) / count as f64)
                 }
             }
             Self::Extreme { best, .. } => best.unwrap_or(Value::Null),
@@ -1849,6 +1830,110 @@ pub(super) fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {
     }
 }
 
+/// Validates that every column referenced outside aggregates in `expr` appears in
+/// `effective_group_by` (or matches a SELECT output alias when allowed by `HAVING`/`ORDER BY`).
+fn validate_grouped_expr(
+    expr: &SqlExpr,
+    effective_group_by: &[SqlExpr],
+    select_items: &[SelectItem],
+    allow_all_aliases: bool,
+) -> Result<()> {
+    if effective_group_by
+        .iter()
+        .any(|g| group_expr_matches(expr, g))
+    {
+        return Ok(());
+    }
+    match expr {
+        SqlExpr::Agg { .. }
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => Ok(()),
+        SqlExpr::Column(c) => {
+            if effective_group_by
+                .iter()
+                .any(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(c, gc)))
+            {
+                return Ok(());
+            }
+            if c.table.is_none() {
+                if allow_all_aliases {
+                    let alias_hit = select_items
+                        .iter()
+                        .enumerate()
+                        .any(|(i, it)| select_item_name(it, i).eq_ignore_ascii_case(&c.column));
+                    if alias_hit {
+                        return Ok(());
+                    }
+                } else {
+                    let group_alias_hit = select_items.iter().any(|it| {
+                        matches!(
+                            it,
+                            SelectItem::Expr {
+                                expr,
+                                alias: Some(a)
+                            } if a.eq_ignore_ascii_case(&c.column)
+                                && effective_group_by
+                                    .iter()
+                                    .any(|g| group_expr_matches(expr, g))
+                        )
+                    });
+                    if group_alias_hit {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(invalid(format!(
+                "column {:?} must appear in GROUP BY",
+                c.column
+            )))
+        }
+        SqlExpr::BinOp(_, a, b)
+        | SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b) => {
+            validate_grouped_expr(a, effective_group_by, select_items, allow_all_aliases)?;
+            validate_grouped_expr(b, effective_group_by, select_items, allow_all_aliases)
+        }
+        SqlExpr::Neg(a)
+        | SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => {
+            validate_grouped_expr(a, effective_group_by, select_items, allow_all_aliases)
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            validate_grouped_expr(expr, effective_group_by, select_items, allow_all_aliases)?;
+            validate_grouped_expr(pattern, effective_group_by, select_items, allow_all_aliases)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_grouped_expr(op, effective_group_by, select_items, allow_all_aliases)?;
+            }
+            for (w, t) in branches {
+                validate_grouped_expr(w, effective_group_by, select_items, allow_all_aliases)?;
+                validate_grouped_expr(t, effective_group_by, select_items, allow_all_aliases)?;
+            }
+            if let Some(el) = else_expr {
+                validate_grouped_expr(el, effective_group_by, select_items, allow_all_aliases)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Func { args, .. } => {
+            for a in args {
+                validate_grouped_expr(a, effective_group_by, select_items, allow_all_aliases)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn finish_agg_rows(
     select: &SelectStmt,
     aggs: &[(AggFunc, Option<SqlExpr>)],
@@ -1856,6 +1941,47 @@ pub(super) fn finish_agg_rows(
     base_rows: &[Vec<Value>],
     effective_group_by: &[SqlExpr],
 ) -> Result<ResultSet> {
+    // Validate ungrouped column references up front so queries with 0 matching groups
+    // (empty input or restrictive HAVING) still fail with the same error as non-empty ones.
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => {
+                return Err(invalid("SELECT * cannot be used with aggregates"));
+            }
+            SelectItem::Column { col, .. } => {
+                validate_grouped_expr(
+                    &SqlExpr::Column(col.clone()),
+                    effective_group_by,
+                    &select.items,
+                    false,
+                )?;
+            }
+            SelectItem::Agg { .. } => {}
+            SelectItem::Expr { expr, .. } => {
+                validate_grouped_expr(expr, effective_group_by, &select.items, false)?;
+            }
+        }
+    }
+    if let Some(h) = &select.having {
+        validate_grouped_expr(h, effective_group_by, &select.items, true)?;
+    }
+    for o in &select.order_by {
+        match &o.target {
+            OrderTarget::Expr(e) => {
+                validate_grouped_expr(e, effective_group_by, &select.items, true)?;
+            }
+            OrderTarget::Col(c) => {
+                validate_grouped_expr(
+                    &SqlExpr::Column(c.clone()),
+                    effective_group_by,
+                    &select.items,
+                    true,
+                )?;
+            }
+            OrderTarget::Ordinal(_) | OrderTarget::Agg { .. } => {}
+        }
+    }
+
     let gb_len = effective_group_by.len();
     let eval_order_keys = select
         .order_by
@@ -2203,6 +2329,13 @@ pub(super) fn build_scan_schema(
                 .unwrap_or(&jc.table.name)
                 .to_owned();
             for (_, col) in rdef.live_columns() {
+                if jc.natural
+                    && schema
+                        .iter()
+                        .any(|(_, name, _)| name.eq_ignore_ascii_case(&col.name))
+                {
+                    continue;
+                }
                 schema.push((rq.clone(), col.name.clone(), col.data_type));
             }
         }

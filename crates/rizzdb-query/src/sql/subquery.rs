@@ -766,6 +766,7 @@ fn exec_in_virtual<R: Reader>(
                 .transpose()?;
             joins.push(JoinClause {
                 kind: jc.kind,
+                natural: jc.natural,
                 table,
                 on,
             });
@@ -986,7 +987,12 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         }
         _ => return None,
     };
-    if !inner.order_by.is_empty() || inner.limit.is_some() || inner.offset.is_some() {
+    if !inner.order_by.is_empty()
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+        || super::fts_pushdown::select_has_fts_expr(inner)
+        || super::fts_pushdown::select_has_fts_expr(select)
+    {
         return None;
     }
     if select.filter.is_some() && (inner.distinct || inner.from.is_none()) {
@@ -1302,6 +1308,8 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         || inner.offset.is_some()
         || inner.items.iter().any(item_has_agg)
         || select_has_subqueries(inner)
+        || super::fts_pushdown::select_has_fts_expr(inner)
+        || super::fts_pushdown::select_has_fts_expr(select)
     {
         return None;
     }

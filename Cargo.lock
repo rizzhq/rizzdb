@@ -570,6 +570,7 @@ dependencies = [
  "rizzdb-model",
  "rizzdb-query",
  "rizzdb-seed",
+ "rizzdb-sql",
  "rizzdb-txn",
 ]
 
@@ -593,6 +594,13 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "tempfile",
+]
+
+[[package]]
+name = "rizzdb-sql"
+version = "0.1.0"
+dependencies = [
+ "rizzdb-core",
 ]
 
 [[package]]

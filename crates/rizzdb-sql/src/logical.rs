@@ -4,11 +4,10 @@
 
 use std::fmt;
 
+use rizzdb_core::ast::{AccessPath, BoundAgg, BoundExpr, BoundQuery, Order, Query};
 use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, TableId};
 
-use crate::plan::expr_text;
-use crate::reader::Reader;
-use crate::{AccessPath, BoundAgg, BoundExpr, BoundQuery, Order, Query};
+use crate::{CatalogLookup, expr_text};
 
 /// An output schema: `(column_name, data_type)` per output position.
 pub type Schema = Vec<(String, DataType)>;
@@ -367,24 +366,18 @@ impl fmt::Display for LogicalPlan {
     }
 }
 
-/// Binds `query` against `reader` and lowers it to an unoptimized [`LogicalPlan`].
-pub fn logical_plan(reader: &impl Reader, query: &Query) -> Result<LogicalPlan> {
-    let table = reader.table_id(&query.table)?;
-    let def = reader.table_def(table)?;
+/// Binds `query` against `catalog` and lowers it to an unoptimized [`LogicalPlan`].
+pub fn logical_plan(catalog: &impl CatalogLookup, query: &Query) -> Result<LogicalPlan> {
+    let table = catalog.table_id(&query.table)?;
+    let def = catalog.table_def(table)?;
     let bound = query.bind(&def)?;
     Ok(LogicalPlan::from_bound(table, def, &bound, query.force))
-}
-
-/// Binds, lowers, optimizes and formats `query` as a logical plan tree.
-pub fn explain_logical(reader: &impl Reader, query: &Query) -> Result<String> {
-    let plan = crate::rewrite::optimize(logical_plan(reader, query)?);
-    Ok(plan.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{col, count_star, lit, sum};
+    use rizzdb_core::ast::{col, count_star, lit, sum};
     use rizzdb_core::schema::ColumnDef;
 
     fn table(id: u32, name: &str, cols: &[(&str, DataType)]) -> TableDef {
