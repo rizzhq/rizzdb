@@ -793,3 +793,165 @@ fn overlay_search_matches_rebuilt_snapshot_corpus_exactly() {
         assert_eq!(tk_typo, exp.used_typo_fallback);
     }
 }
+
+#[test]
+fn ies_stemming_word_list_oracle_and_explicit_prefix_no_overstem() {
+    // 1. `-ie` + `s` plurals agree with their singulars on both sides (and never produce `*y`).
+    for (plural, singular) in [
+        ("movies", "movie"),
+        ("cookies", "cookie"),
+        ("hoodies", "hoodie"),
+        ("brownies", "brownie"),
+        ("calories", "calorie"),
+        ("zombies", "zombie"),
+        ("smoothies", "smoothie"),
+        ("selfies", "selfie"),
+        ("rookies", "rookie"),
+        ("beanies", "beanie"),
+        ("veggies", "veggie"),
+        ("neckties", "necktie"),
+        ("prairies", "prairie"),
+        ("ties", "tie"),
+        ("pies", "pie"),
+        ("lies", "lie"),
+        ("dies", "die"),
+    ] {
+        assert_eq!(
+            tokenize(plural, false),
+            vec![singular.to_owned()],
+            "{plural}"
+        );
+        assert_eq!(
+            tokenize(singular, false),
+            vec![singular.to_owned()],
+            "{singular}"
+        );
+    }
+
+    // 2. Consonant+`y` plurals continue to stem to `-y` and agree with singulars.
+    for (plural, singular) in [
+        ("batteries", "battery"),
+        ("categories", "category"),
+        ("accessories", "accessory"),
+        ("stories", "story"),
+        ("cities", "city"),
+        ("queries", "query"),
+        ("companies", "company"),
+        ("deliveries", "delivery"),
+        ("warranties", "warranty"),
+        ("flies", "fly"),
+    ] {
+        assert_eq!(
+            tokenize(plural, false),
+            vec![singular.to_owned()],
+            "{plural}"
+        );
+        assert_eq!(
+            tokenize(singular, false),
+            vec![singular.to_owned()],
+            "{singular}"
+        );
+    }
+
+    // 3. Invariant `-ies` nouns stay unchanged.
+    for w in [
+        "series",
+        "species",
+        "miniseries",
+        "subspecies",
+        "timeseries",
+        "rabies",
+    ] {
+        assert_eq!(tokenize(w, false), vec![w.to_owned()], "{w}");
+    }
+
+    // 4. End-to-end search & explicit prefix queries (prefixes must NOT be stemmed).
+    let mut idx = FtsIndex::new();
+    idx.insert_doc(
+        1,
+        "Classic Movies & Cookies",
+        "watch movie night with cookie",
+    );
+    idx.insert_doc(
+        2,
+        "TV Series Guide",
+        "documentary miniseries and wildlife species",
+    );
+    idx.insert_doc(3, "Astronomical Telescope", "optical lens");
+    idx.insert_doc(4, "Smart Television", "4k oled display");
+
+    assert_eq!(idx.search("movie", None, 10).unwrap().total_hits, 1);
+    assert_eq!(idx.search("movies", None, 10).unwrap().total_hits, 1);
+    assert_eq!(idx.search("cookie", None, 10).unwrap().total_hits, 1);
+    assert_eq!(idx.search("cookies", None, 10).unwrap().total_hits, 1);
+    assert_eq!(idx.search("series", None, 10).unwrap().total_hits, 1);
+    assert_eq!(idx.search("species", None, 10).unwrap().total_hits, 1);
+
+    // Explicit prefix `teles*` must match ONLY `telescope` (doc 3), NOT `television` (doc 4).
+    let r_teles = idx.search("teles*", None, 10).unwrap();
+    assert_eq!(r_teles.total_hits, 1);
+    assert_eq!(r_teles.top_docs[0].0, 3);
+
+    // Explicit prefixes `movi*`, `movie*`, `cooki*`, `seri*`, `series*` all hit accurately.
+    for (q, expected_doc) in [
+        ("movi*", 1),
+        ("movie*", 1),
+        ("cooki*", 1),
+        ("seri*", 2),
+        ("series*", 2),
+    ] {
+        let r = idx.search(q, None, 10).unwrap();
+        assert_eq!(r.total_hits, 1, "query {q:?}");
+        assert_eq!(r.top_docs[0].0, expected_doc, "query {q:?}");
+    }
+}
+
+#[test]
+fn turkish_dotted_i_nfd_diacritics_and_non_latin_unicode_roundtrip() {
+    // Turkish uppercase 'İ' (U+0130) and lowercase 'ı' (U+0131), plus NFD combining marks.
+    assert_eq!(tokenize("İstanbul", false), vec!["istanbul"]);
+    assert_eq!(tokenize("Işık", false), vec!["isik"]);
+    assert_eq!(tokenize("Cafe\u{0301}", false), vec!["cafe"]);
+
+    // Non-Latin scripts: Cyrillic, Greek, Arabic, whitespace-delimited CJK.
+    assert_eq!(tokenize("東京 Москва", false), vec!["東京", "москва"]);
+    assert_eq!(tokenize("Αθήνα القاهرة", false), vec!["αθήνα", "القاهرة"]);
+
+    // Verify in-memory, bulk-built (TokenizeScratch), and lazy disk .fts segment all agree.
+    let docs: Vec<(u32, &str, &str)> = vec![
+        (1, "İstanbul Guide", "Bosphorus coffee"),
+        (2, "Москва Новости", "столица"),
+        (3, "東京 タワー", "日本"),
+        (4, "Αθήνα Ελλάδα", "ιστορία"),
+        (5, "القاهرة مصر", "النيل"),
+    ];
+
+    let mut mem = FtsIndex::new();
+    let mut bulk = FtsBulkBuilder::new();
+    for &(id, title, body) in &docs {
+        mem.insert_doc(id, title, body);
+        bulk.add_doc(id, title, body);
+    }
+    let encoded = bulk.encode_with_ts(9);
+    assert_eq!(encoded, mem.encode_with_ts(9));
+    let (_, decoded) = FtsIndex::decode_with_ts("unicode.fts", &encoded).unwrap();
+    let reader: Box<dyn VfsReadFile> = Box::new(CountingReadFile::new(encoded));
+    let (_, lazy) = FtsIndex::open_reader("unicode.fts", reader).unwrap();
+
+    for (name, idx) in [("mem", &mem), ("decoded", &decoded), ("lazy", &lazy)] {
+        for (query, expected_doc) in [
+            ("istanbul", 1),
+            ("İstanbul", 1),
+            ("москва", 2),
+            ("МОСКВА", 2),
+            ("москв", 2), // Unicode edit-distance-1 / prefix recall
+            ("東京", 3),
+            ("αθήνα", 4),
+            ("القاهرة", 5),
+        ] {
+            let r = idx.search(query, None, 10).unwrap();
+            assert_eq!(r.total_hits, 1, "{name}: query {query:?}");
+            assert_eq!(r.top_docs[0].0, expected_doc, "{name}: query {query:?}");
+        }
+    }
+}

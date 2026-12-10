@@ -1,10 +1,95 @@
-//! FTS text normalization, Latin diacritics folding, stemming, and edit-distance-1 matching.
+//! FTS text normalization, Latin diacritics folding, Unicode script preservation, stemming,
+//! and Damerau-Levenshtein edit-distance-1 matching.
 
 use super::bulk::hash_term32;
 
 /// Maximum byte length of a single normalized FTS token (guarantees all terms fit comfortably
 /// inside the on-disk `u16` length fields of `.fts` dictionary blocks and sparse indexes).
 pub(super) const MAX_TOKEN_BYTES: usize = 1024;
+
+/// English nouns ending in `-ies` whose singular and plural share the same `-ies` form (must not
+/// be stemmed to `-y` or `-ie`).
+const INVARIANT_IES: &[&str] = &[
+    "caries",
+    "docuseries",
+    "facies",
+    "miniseries",
+    "rabies",
+    "scabies",
+    "series",
+    "species",
+    "subspecies",
+    "timeseries",
+];
+
+/// Sorted English `-ie` + `s` plurals whose singular ends in `-ie` rather than `-y` (e.g.
+/// `"movies"` → `"movie"`, `"cookies"` → `"cookie"`). Binary-searched in O(log n) only for tokens
+/// ending in `"ies"`.
+const IE_PLURALS: &[&str] = &[
+    "aunties",
+    "baddies",
+    "barbies",
+    "beanies",
+    "besties",
+    "birdies",
+    "bogies",
+    "boogies",
+    "bookies",
+    "bougies",
+    "brasseries",
+    "brownies",
+    "caddies",
+    "calories",
+    "camaraderies",
+    "charcuteries",
+    "collies",
+    "cookies",
+    "curies",
+    "cuties",
+    "eeries",
+    "foodies",
+    "freebies",
+    "genies",
+    "goalies",
+    "goodies",
+    "groupies",
+    "hippies",
+    "hoodies",
+    "indies",
+    "junkies",
+    "kiddies",
+    "lingeries",
+    "meanies",
+    "menageries",
+    "movies",
+    "neckties",
+    "newbies",
+    "oldies",
+    "onesies",
+    "patisseries",
+    "pinkies",
+    "pixies",
+    "prairies",
+    "quickies",
+    "reveries",
+    "rookies",
+    "rotisseries",
+    "selfies",
+    "sharpies",
+    "smoothies",
+    "softies",
+    "sorties",
+    "sweeties",
+    "talkies",
+    "techies",
+    "toughies",
+    "undies",
+    "valkyries",
+    "veggies",
+    "walkies",
+    "yuppies",
+    "zombies",
+];
 
 #[inline]
 fn truncate_token(buf: &mut String, start: usize) {
@@ -18,9 +103,10 @@ fn truncate_token(buf: &mut String, start: usize) {
     }
 }
 
-/// Folds common Latin characters with diacritics to their ASCII base (lowercased).
+/// Folds ASCII alphanumerics and common Latin diacritics (including Turkish `'ı'` and `'İ'`)
+/// to their lowercase ASCII base.
 #[inline]
-fn fold_char(c: char) -> Option<char> {
+fn fold_latin_char(c: char) -> Option<char> {
     if c.is_ascii_alphanumeric() {
         return Some(c.to_ascii_lowercase());
     }
@@ -33,13 +119,13 @@ fn fold_char(c: char) -> Option<char> {
         | 'Ė' | 'Ę' | 'Ě' => 'e',
         'ğ' | 'ĝ' | 'ġ' | 'ģ' | 'Ğ' | 'Ĝ' | 'Ġ' | 'Ģ' => 'g',
         'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī'
-        | 'Ĭ' | 'Į' => 'i',
+        | 'Ĭ' | 'Į' | 'İ' => 'i',
         'ĺ' | 'ļ' | 'ľ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ł' => 'l',
         'ñ' | 'ń' | 'ņ' | 'ň' | 'Ñ' | 'Ń' | 'Ņ' | 'Ň' => 'n',
         'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø'
         | 'Ō' | 'Ŏ' | 'Ő' => 'o',
         'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' => 'r',
-        'ś' | 'ŝ' | 'ş' | 'š' | 'ß' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' => 's',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ß' | 'ẞ' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' => 's',
         'ţ' | 'ť' | 'ŧ' | 'Ţ' | 'Ť' | 'Ŧ' => 't',
         'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ'
         | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'u',
@@ -50,9 +136,47 @@ fn fold_char(c: char) -> Option<char> {
     Some(folded)
 }
 
+enum FoldAction {
+    /// Character appended to the active token buffers.
+    Token,
+    /// Combining diacritical mark ignored inside an active token without breaking it.
+    CombiningSkip,
+    /// Hyphen/dash joining compound parts.
+    Hyphen,
+    /// Word separator.
+    Separator,
+}
+
+#[inline]
+fn fold_into(c: char, a: &mut String, b: &mut String) -> FoldAction {
+    if let Some(fc) = fold_latin_char(c) {
+        a.push(fc);
+        b.push(fc);
+        return FoldAction::Token;
+    }
+    if ('\u{0300}'..='\u{036F}').contains(&c) {
+        return FoldAction::CombiningSkip;
+    }
+    if c == '-' || c == '–' || c == '—' {
+        return FoldAction::Hyphen;
+    }
+    if c.is_alphanumeric() {
+        for lc in c.to_lowercase() {
+            if lc != '\u{0307}' {
+                a.push(lc);
+                b.push(lc);
+            }
+        }
+        return FoldAction::Token;
+    }
+    FoldAction::Separator
+}
+
 /// Normalizes and tokenizes text for indexing or querying.
 ///
-/// - Lowercases ASCII and folds common Latin diacritics (`á→a`, `č→c`, `ř→r`, `ü→u`, …).
+/// - Lowercases ASCII and folds common Latin diacritics (`á→a`, `č→c`, `ř→r`, `ü→u`, `İ→i`, `ı→i`, …).
+/// - Preserves non-Latin Unicode alphanumeric scripts (Cyrillic, Greek, Arabic, Hebrew, Hangul,
+///   whitespace-delimited CJK, …) in lowercased UTF-8 form.
 /// - Splits on whitespace and punctuation.
 /// - For hyphenated compounds (e.g. `"Wi-Fi"`, `"USB-C"`, `"2-in-1"`):
 ///   - When `emit_parts` is `true` (indexing), emits BOTH the individual parts (`"wi"`, `"fi"`)
@@ -94,15 +218,16 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
     };
 
     for ch in text.chars() {
-        if let Some(fc) = fold_char(ch) {
-            cur.push(fc);
-            compound.push(fc);
-        } else if ch == '-' || ch == '–' || ch == '—' {
-            if !cur.is_empty() {
-                parts.push(std::mem::take(&mut cur));
+        match fold_into(ch, &mut cur, &mut compound) {
+            FoldAction::Token | FoldAction::CombiningSkip => {}
+            FoldAction::Hyphen => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
             }
-        } else {
-            flush(&mut out, &mut compound, &mut parts, &mut cur);
+            FoldAction::Separator => {
+                flush(&mut out, &mut compound, &mut parts, &mut cur);
+            }
         }
     }
     flush(&mut out, &mut compound, &mut parts, &mut cur);
@@ -115,6 +240,9 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
 
 /// Tokenizes a search query identically to [`tokenize`] with `emit_parts = false`, while also
 /// recording whether each normalized token was explicitly suffixed with `'*'` (e.g. `"pro*"`).
+///
+/// Tokens with an explicit `'*'` prefix marker are NOT stemmed so prefix lookups like `"teles*"`,
+/// `"series*"`, or `"movie*"` match the exact indexed prefix instead of an over-stemmed stem.
 pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut compound = String::new();
@@ -145,37 +273,40 @@ pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
     };
 
     for ch in text.chars() {
-        if let Some(fc) = fold_char(ch) {
-            cur.push(fc);
-            compound.push(fc);
-        } else if ch == '-' || ch == '–' || ch == '—' {
-            if !cur.is_empty() {
-                parts.push(std::mem::take(&mut cur));
+        match fold_into(ch, &mut cur, &mut compound) {
+            FoldAction::Token | FoldAction::CombiningSkip => {}
+            FoldAction::Hyphen => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
             }
-        } else {
-            flush(&mut out, &mut compound, &mut parts, &mut cur, ch == '*');
+            FoldAction::Separator => {
+                flush(&mut out, &mut compound, &mut parts, &mut cur, ch == '*');
+            }
         }
     }
     flush(&mut out, &mut compound, &mut parts, &mut cur, false);
-    for (t, _) in &mut out {
+    for (t, explicit_prefix) in &mut out {
         truncate_token(t, 0);
-        stem(t);
+        if !*explicit_prefix {
+            stem(t);
+        }
     }
     out
 }
 
-/// A light English plural stemmer (after Harman's S-stemmer), applied to every token
-/// at indexing and at query time, so `"laptops"` finds `"laptop"` and `"batteries"` finds
-/// `"battery"`. Only alphabetic tokens of at least 4 letters change (`"ssds"` → `"ssd"`; model
-/// numbers, units and `"gps"` stay):
+/// A light English plural stemmer (after Harman's S-stemmer), applied to every non-prefix token
+/// at indexing and at query time, so `"laptops"` finds `"laptop"`, `"movies"` finds `"movie"`,
+/// and `"batteries"` finds `"battery"`. Only ASCII alphabetic tokens of at least 4 letters change
+/// (`"ssds"` → `"ssd"`; model numbers, units, non-Latin scripts, and `"gps"` stay):
 ///
-/// - `-ies` → `-y`, except `-eies` and `-aies`;
+/// - invariant `-ies` nouns (`"series"`, `"species"`, …) stay unchanged;
+/// - `-ie` + `s` plurals (4-letter `Cies` like `"ties"`/`"pies"` and common `-ie` words like
+///   `"movies"`/`"cookies"`/`"hoodies"`) → drop `-s` (`"movie"`, `"cookie"`, `"hoodie"`);
+/// - remaining `-ies` → `-y`, except `-eies` and `-aies` (`"batteries"` → `"battery"`);
 /// - `-sses`, `-xes`, `-zes`, `-ches`, `-shes` → drop `-es` (`"classes"`, `"boxes"`,
 ///   `"switches"`);
 /// - `-s` → drop, except `-ss`, `-us` and `-is` (`"glass"`, `"bus"`, `"axis"` stay).
-///
-/// The same word always stems the same way, so an index and its queries agree; a query token is
-/// also expanded by prefix, so a partly typed word still finds the stemmed term.
 pub fn stem(t: &mut String) {
     stem_tail(t, 0);
 }
@@ -186,8 +317,19 @@ fn stem_tail(buf: &mut String, start: usize) {
         return;
     }
     if slice.ends_with("ies") && !slice.ends_with("eies") && !slice.ends_with("aies") {
-        buf.truncate(buf.len() - 3);
-        buf.push('y');
+        if INVARIANT_IES.binary_search(&slice).is_ok()
+            || slice.ends_with("series")
+            || slice.ends_with("species")
+        {
+            return;
+        }
+        if slice.len() == 4 || IE_PLURALS.binary_search(&slice).is_ok() {
+            // `-ie` + `s` plural (e.g. `ties` -> `tie`, `movies` -> `movie`, `cookies` -> `cookie`).
+            buf.truncate(buf.len() - 1);
+        } else {
+            buf.truncate(buf.len() - 3);
+            buf.push('y');
+        }
     } else if ["sses", "xes", "zes", "ches", "shes"]
         .iter()
         .any(|e| slice.ends_with(e))
@@ -203,10 +345,19 @@ fn stem_tail(buf: &mut String, start: usize) {
 /// Returns `true` if `a` and `b` are within Damerau-Levenshtein distance ≤ 1
 /// (1 insertion, 1 deletion, 1 substitution, or 1 adjacent transposition).
 ///
-/// Operates directly on ASCII bytes (all normalized tokens are ASCII).
+/// Uses a zero-allocation byte fast path for ASCII tokens and falls back to Unicode scalar
+/// comparison for non-Latin tokens.
 pub fn within_edit_distance_one(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
+    if a.is_ascii() && b.is_ascii() {
+        return within_edit_distance_one_slice(a.as_bytes(), b.as_bytes());
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    within_edit_distance_one_slice(&ac, &bc)
+}
+
+#[inline]
+fn within_edit_distance_one_slice<T: Eq>(ab: &[T], bb: &[T]) -> bool {
     let la = ab.len();
     let lb = bb.len();
     if la.abs_diff(lb) > 1 {
@@ -232,7 +383,6 @@ pub fn within_edit_distance_one(a: &str, b: &str) -> bool {
             (None, Some(_)) => unreachable!(),
         }
     } else {
-        // Ensure `short` is 1 byte shorter than `long`.
         let (short, long) = if la < lb { (ab, bb) } else { (bb, ab) };
         let (mut i, mut j) = (0, 0);
         let mut skipped = false;
@@ -338,16 +488,19 @@ impl TokenizeScratch {
             }
         } else {
             for ch in text.chars() {
-                if let Some(fc) = fold_char(ch) {
-                    self.parts_buf.push(fc);
-                    self.compound.push(fc);
-                } else if ch == '-' || ch == '–' || ch == '—' {
-                    if self.parts_buf.len() > cur_start {
-                        self.part_ranges.push((cur_start, self.parts_buf.len()));
-                        cur_start = self.parts_buf.len();
+                match fold_into(ch, &mut self.parts_buf, &mut self.compound) {
+                    FoldAction::Token | FoldAction::CombiningSkip => {}
+                    FoldAction::Hyphen => {
+                        if self.parts_buf.len() > cur_start {
+                            self.part_ranges.push((cur_start, self.parts_buf.len()));
+                            cur_start = self.parts_buf.len();
+                        }
                     }
-                } else if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
-                    self.flush_word(&mut cur_start, is_title);
+                    FoldAction::Separator => {
+                        if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
+                            self.flush_word(&mut cur_start, is_title);
+                        }
+                    }
                 }
             }
         }

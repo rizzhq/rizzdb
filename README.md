@@ -50,9 +50,12 @@ synchronized systems.
     [ADR-0044](docs/adr/0044-a-facet-request-s-range-answered-by-a-banded.md)).
   - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`, over `TEXT` and `JSON` columns)
     backed by lazy disk-backed blocked term dictionaries with per-block Bloom filters, roaring
-    bitmaps, exact Block-Max WAND BM25 ranking, plural stemming, hyphen folding, automaton-guided
-    typo search, facet-query integration, and SQL `fts_match` / `MATCH ... AGAINST` / `bm25()`
-    pushdown ([ADR-0046](docs/adr/0046-persistent-full-text-indexes-and-lazy-disk.md),
+    bitmaps, exact Block-Max WAND BM25 ranking, plural stemming, Latin diacritics folding
+    (including Turkish `İ`/`ı`), non-Latin Unicode tokenization (Cyrillic, Greek, Arabic, and
+    whitespace-delimited CJK; dictionary-based unspaced CJK word segmentation is out of scope),
+    hyphen folding, automaton-guided typo search, facet-query integration, and SQL `fts_match` /
+    `MATCH ... AGAINST` / `bm25()` pushdown
+    ([ADR-0046](docs/adr/0046-persistent-full-text-indexes-and-lazy-disk.md),
     [ADR-0052](docs/adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md)).
 
 ```sql
