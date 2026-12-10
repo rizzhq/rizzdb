@@ -4,7 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
-issues: [ISS-0145]
+issues: [ISS-0145, ISS-mgeg]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -211,3 +211,11 @@ zigzag-delta varints from the previous entry (`Tree::Keys` prefix-compresses the
 zigzag-delta-encodes `commit_ts` and the 8-byte owner). `RunHandle` continues to open format 0
 and format 3 runs unchanged alongside format 4.
 
+### 2026-12-10, ISS-mgeg
+
+Format-4 runs (`header[17] = 4`, `ENTRIES_DELTA_FORMAT`) now store a non-zero `CRC32C` of
+`header[0..28]` (`max(1, crc32c)`) in the formerly reserved `header[28..32]` bytes (verified at
+`RunHandle::open`), while formats 0, 2, and 3 continue to require zero padding `[0; 4]`. Because
+`4` (`0b100`) and legacy format `0` (`0b000`) are Hamming distance 1 apart on bit 2 of byte 17,
+the non-zero header CRC guarantees that every single-bit flip in `header[0..32]` — including
+`4 <-> 0` — is rejected immediately at open (`every_bit_flip_is_rejected`).

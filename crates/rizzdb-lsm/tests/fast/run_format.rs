@@ -569,7 +569,8 @@ fn layout_and_retire_hook() {
     assert_eq!(&data[..8], b"RZRUN\0\0\x01");
     assert_eq!(u64_at(&data, 8), 5);
     assert_eq!(&data[16..24], &[2, 4, 0, 0, 7, 0, 0, 0]);
-    assert_eq!(&data[24..32], &[0; 8], "index id 0 and padding");
+    assert_eq!(&data[24..28], &[0; 4], "index id 0");
+    assert_ne!(&data[28..32], &[0; 4], "format 4 header CRC");
     let n = data.len();
     assert_eq!(&data[n - 8..n - 4], b"RZRF");
     assert_eq!(u64_at(&data, n - 16), 5);
@@ -698,7 +699,8 @@ fn index_tree_runs() {
         .unwrap();
     assert_eq!(data[16], 3, "tree tag 3");
     assert_eq!(data[17], 4, "format 4 delta-compressed index entries");
-    assert_eq!(&data[24..32], &[3, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&data[24..28], &[3, 0, 0, 0]);
+    assert_ne!(&data[28..32], &[0; 4], "format 4 header CRC");
     let h = RunHandle::open(&vfs, &run, tree, TABLE).unwrap();
     for prefix in [&b"aa"[..], b"ab", b"b"] {
         assert!(h.may_contain_prefix(prefix, key_hash(prefix)));

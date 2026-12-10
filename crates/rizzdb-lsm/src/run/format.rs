@@ -19,6 +19,12 @@ pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
 /// Format byte of a delta-encoded (tuple-prefix + zigzag owner/ts delta + LZ4) key/index run
 /// (ADR-0014 amendment).
 pub const ENTRIES_DELTA_FORMAT: u8 = 4;
+/// Non-zero CRC32C stored in bytes 28..32 of a Format-4 run header so single-bit flips between
+/// Format-4 (`0b100`) and legacy Format-0 (`0b000`) are always rejected at open.
+pub fn format4_header_crc(prefix: &[u8]) -> [u8; 4] {
+    let crc = crate::sum::crc32c(prefix);
+    (if crc == 0 { 1 } else { crc }).to_le_bytes()
+}
 /// Entries between full-key restart points inside a compressed entries block.
 pub const RESTART_INTERVAL: usize = 16;
 /// High bit of the Format-3 block count word marking an LZ4-compressed payload.
