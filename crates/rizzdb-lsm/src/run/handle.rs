@@ -316,7 +316,11 @@ impl RunHandle {
                 format!("index {index} instead of {}", tree.index_id()),
             ));
         }
-        if header[28..32] != [0; 4] {
+        if header[17] == ENTRIES_DELTA_FORMAT {
+            if header[28..32] != super::format::format4_header_crc(&header[..28]) {
+                return Err(corrupt(0, "header CRC".into()));
+            }
+        } else if header[28..32] != [0; 4] {
             return Err(corrupt(0, "header padding".into()));
         }
         let f = footer;
