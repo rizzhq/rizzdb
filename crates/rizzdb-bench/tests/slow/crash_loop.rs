@@ -10,7 +10,7 @@ use rizzdb_seed as seed;
 /// `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm`, 14 crash points); any
 /// change to VFS/driver operation counts can shift it, in which case search forward with a
 /// `release-checked` run of `rizzdb-experiment crash --rows 5000 --iterations 8 --storage lsm`.
-const SEED_LSM: u64 = 1001;
+const SEED_LSM: u64 = 1015;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -136,28 +136,28 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 30 tears a group, loses an `Async` suffix, checkpoints and loads
-/// `side_v` from its file at a recovery (first match of a `release-checked` search from 0).
+/// Reference storage: seed 58 tears a group, loses an `Async` suffix, checkpoints and loads
+/// `side_v` from its file at a recovery (first match of a `release` search from 0).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 30,
+    seed: 58,
     torn: true,
 };
-/// Reference storage, preallocated: seed 0 tears (inside the zeros' sectors), loses an `Async`
-/// suffix, checkpoints and loads `side_v` (first match of a `release-checked` search from 0).
+/// Reference storage, preallocated: seed 10 tears (inside the zeros' sectors), loses an `Async`
+/// suffix, checkpoints and loads `side_v` (first match of a `release` search from 0).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 0,
+    seed: 10,
     torn: true,
 };
-/// LSM storage: seed 70 tears a group, loses an `Async` suffix, checkpoints and loads `side_v`
-/// (first match of a `release-checked` search from 0).
+/// LSM storage: seed 154 tears a group, loses an `Async` suffix, checkpoints and loads `side_v`
+/// (first match of a `release` search from 0).
 const PIN_LSM: Pinned = Pinned {
-    seed: 70,
+    seed: 154,
     torn: true,
 };
-/// LSM storage, preallocated: seed 38 tears (inside the zeros' sectors), loses an `Async`
-/// suffix, checkpoints and loads `side_v` (first match of a `release-checked` search from 0).
+/// LSM storage, preallocated: seed 37 tears (inside the zeros' sectors), loses an `Async`
+/// suffix, checkpoints and loads `side_v` (first match of a `release` search from 0).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 38,
+    seed: 37,
     torn: true,
 };
 
@@ -394,12 +394,12 @@ fn backup_crash_points() {
 /// The crash loop with its backup stream (LSM storage, half the commits `Async`): backups into a
 /// second file system at random points, the driver's halt landing in one and the stream's own
 /// halts in the destinations; each crashed destination was refused as an interrupted backup or
-/// recovered to the model at `T` (asserted inside the loop). Seed 3 is the first of a
-/// `release-checked` search from 1 whose driver halt lands on both sides of a backup;
+/// recovered to the model at `T` (asserted inside the loop). Seed 14 is the first of a
+/// `release` search from 1 whose driver halt lands on both sides of a backup;
 /// `backup_crash_points` covers every operation of both sides deterministically.
 #[test]
 fn crash_loop_with_backup_stream() {
-    let seed = seed::env_seed().unwrap_or(3);
+    let seed = seed::env_seed().unwrap_or(14);
     let stats = crash_loop_durability(
         1_000,
         4,

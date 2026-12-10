@@ -1157,6 +1157,10 @@ impl VfsReadFile for SimFile {
         VfsFile::read_at(self, offset, len)
     }
 
+    fn read_all(&self) -> Result<Vec<u8>> {
+        VfsFile::read_all(self)
+    }
+
     /// One `read_at` operation (rule 1), copying from the file's current content.
     fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let mut inner = self.vfs.state();

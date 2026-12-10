@@ -29,3 +29,5 @@ open stays here. The git history holds the closed entries, and the entries up to
 are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-10 (ISS-mgeg): crash_loop.rs pins 6 magic seeds (SEED_LSM, PIN_REFERENCE*, PIN_LSM*, backup) that shift whenever VFS/engine op counts change across commits; consider deterministic halt-targeting or a built-in --find-pin mode in rizzdb-experiment (for MS-0009).
