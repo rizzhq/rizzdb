@@ -823,8 +823,30 @@ impl DataType {
             700 | 701 => Some(Self::Float64),
             1082 => Some(Self::Date),
             1114 | 1184 => Some(Self::Timestamp),
+            1700 => Some(Self::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale: 6,
+            }),
             _ => None,
         }
+    }
+
+    /// Decodes a PostgreSQL v3 text parameter cell from an explicit wire type `oid` when the
+    /// SQL statement did not constrain the parameter's exact [`DataType`]. Preserves the literal's
+    /// fractional scale for `NUMERICOID` (1700). Returns `None` if `oid` is `0` or unrecognized.
+    pub fn decode_pg_text_oid(oid: i32, text: &str) -> Option<Result<Value>> {
+        if oid == 1700 {
+            let scale = text.split_once('.').map_or(0usize, |(_, f)| f.len());
+            let res = u8::try_from(scale)
+                .map_err(|_| {
+                    invalid_value(format!(
+                        "{text:?} has too many fractional digits for Decimal"
+                    ))
+                })
+                .and_then(|s| Decimal::parse(text, s).map(Value::Decimal));
+            return Some(res);
+        }
+        Self::from_pg_oid(oid).map(|dt| dt.parse_value(text))
     }
 
     /// Fixed PostgreSQL `RowDescription` type size (`-1` for variable-length types).

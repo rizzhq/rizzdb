@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-#[cfg(feature = "tls")]
-use rizzdb::server::{AuthConfig, TlsConfig};
-use rizzdb::server::{Server, ServerConfig};
 use rizzdb::{Database, DatabaseConfig};
+#[cfg(feature = "tls")]
+use rizzdb_server::{AuthConfig, TlsConfig};
+use rizzdb_server::{Server, ServerConfig};
 #[cfg(feature = "tls")]
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 #[cfg(feature = "tls")]
@@ -804,6 +804,7 @@ fn online_backup_command_and_metrics_http_endpoint() {
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
             metrics_addr: Some("127.0.0.1:0".to_owned()),
+            backup_root: Some(backup_dir.path().to_path_buf()),
             ..Default::default()
         },
     )

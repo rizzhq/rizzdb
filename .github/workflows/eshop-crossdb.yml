@@ -45,7 +45,7 @@ jobs:
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
       - name: Build release rizzdb-server and rizzdb-otel
-        run: cargo build --release -p rizzdb --bin rizzdb-server -p rizzdb-otel --bin rizzdb-otel
+        run: cargo build --release -p rizzdb-server --bin rizzdb-server -p rizzdb-otel --bin rizzdb-otel
       - name: Run 3-way e-shop cross-DB benchmark with live rizzdb-otel collector
         env:
           PGHOST: 127.0.0.1

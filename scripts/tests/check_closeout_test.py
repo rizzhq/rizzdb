@@ -298,7 +298,10 @@ class CloseoutPlanTest(unittest.TestCase):
         affected, _ = mod.affected_packages(
             ["crates/rizzdb-query/src/lib.rs"], pkg_dirs, normal_rdeps, dev_rdeps
         )
-        self.assertEqual(affected, ["rizzdb", "rizzdb-demo-shop", "rizzdb-otel", "rizzdb-query"])
+        self.assertEqual(
+            affected,
+            ["rizzdb", "rizzdb-demo-shop", "rizzdb-otel", "rizzdb-query", "rizzdb-server"],
+        )
         affected_demo, _ = mod.affected_packages(
             ["crates/rizzdb-demo-shop/src/seed.rs"], pkg_dirs, normal_rdeps, dev_rdeps
         )

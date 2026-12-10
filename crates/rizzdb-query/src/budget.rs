@@ -199,6 +199,23 @@ pub(crate) fn check_cancel_now() -> Result<()> {
     })
 }
 
+/// RAII reservation of `bytes` held against a [`QueryMemoryPool`] outside a single
+/// [`QueryMemoryPool::run`] scope (for example, a suspended `pgwire` portal retaining a
+/// materialized [`crate::ResultSet`]). Released automatically when dropped.
+#[derive(Debug)]
+pub struct MemoryReservation {
+    pool: Arc<QueryMemoryPool>,
+    bytes: usize,
+}
+
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.pool.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 impl QueryMemoryPool {
     /// A pool of `limit` bytes.
     pub fn new(limit: usize) -> Arc<Self> {
@@ -216,6 +233,43 @@ impl QueryMemoryPool {
     /// The bytes the running queries hold.
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// Reserves `bytes` directly against this pool until the returned [`MemoryReservation`] is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded` if adding `bytes` would exceed [`Self::limit`].
+    pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation> {
+        if bytes == 0 {
+            return Ok(MemoryReservation {
+                pool: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > self.limit {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.limit,
+                });
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    return Ok(MemoryReservation {
+                        pool: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Runs one query under this pool. A query already metered on this thread (a nested call)
@@ -475,6 +529,14 @@ pub(crate) fn charge_result(batch: &ResultBatch) {
     if metered() {
         charge(columns_bytes(batch.columns(), batch.len()));
     }
+}
+
+/// Estimates the heap + inline byte footprint of a materialized [`crate::ResultSet`].
+pub fn estimate_result_set_bytes(rs: &crate::ResultSet) -> usize {
+    rs.batches()
+        .iter()
+        .map(|b| columns_bytes(b.columns(), b.len()))
+        .sum()
 }
 
 /// The bytes charged per aggregate group (its key, slots and index entry).

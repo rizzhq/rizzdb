@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -12,23 +13,25 @@ use std::time::{Duration, Instant};
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::{CatalogVersion, DataType, Error, Result, Value};
 use rizzdb_log::{StdVfs, Vfs};
-use rizzdb_query::{PreparedDescription, PreparedSql, SqlResult};
-use rizzdb_txn::{BackupOptions, Engine};
-
-use crate::Connection;
-
-use super::wire::{
-    ClientStream, StartupPacket, decode_param, effective_result_format, read_cstr, read_i16,
-    read_i32, read_startup_packet, sqlstate, try_read_message, write_auth_cleartext, write_auth_ok,
-    write_backend_key, write_bind_complete, write_close_complete, write_command_complete,
-    write_empty_query, write_error, write_fatal, write_no_data, write_param_description,
-    write_param_status, write_parse_complete, write_portal_suspended, write_ready,
-    write_row_description, write_row_view,
+use rizzdb_query::{
+    MemoryReservation, PreparedDescription, PreparedSql, QueryMemoryPool, SqlResult,
+    estimate_result_set_bytes,
 };
-use super::{AuthConfig, ServerRuntime};
+use rizzdb_txn::{BackupOptions, Engine, OwnedTxn, Session};
+
+use crate::wire::{
+    ClientStream, MAX_MESSAGE_LEN, MAX_STARTUP_MESSAGE_LEN, StartupPacket, decode_param,
+    effective_result_format, read_cstr, read_i16, read_i32, read_startup_packet, sqlstate,
+    try_read_message, write_auth_cleartext, write_auth_ok, write_backend_key, write_bind_complete,
+    write_close_complete, write_command_complete, write_empty_query, write_error, write_fatal,
+    write_no_data, write_notice, write_param_description, write_param_status, write_parse_complete,
+    write_portal_suspended, write_ready, write_row_description, write_row_view,
+};
+use crate::{AuthConfig, ServerRuntime};
 
 const MAX_STATEMENTS_PER_CONN: usize = 256;
 const MAX_PORTALS_PER_CONN: usize = 64;
+const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 enum ControlCommand {
@@ -42,6 +45,12 @@ enum ControlCommand {
     Backup(String),
 }
 
+impl ControlCommand {
+    fn is_txn_end(&self) -> bool {
+        matches!(self, Self::Commit | Self::Rollback)
+    }
+}
+
 enum StatementKind {
     Empty,
     Control(ControlCommand),
@@ -51,6 +60,12 @@ enum StatementKind {
         /// Cached `(catalog_version, param_types, desc)` to avoid re-binding on every Bind/Describe.
         cached_desc: Option<(CatalogVersion, Vec<Option<DataType>>, StatementDesc)>,
     },
+}
+
+impl StatementKind {
+    fn is_txn_end(&self) -> bool {
+        matches!(self, Self::Control(cmd) if cmd.is_txn_end())
+    }
 }
 
 struct StoredStatement {
@@ -67,6 +82,11 @@ enum PortalResult {
         tag: String,
     },
     Command(String),
+    NoticeAndCommand {
+        code: &'static str,
+        notice: &'static str,
+        tag: String,
+    },
     Empty,
 }
 
@@ -76,10 +96,15 @@ struct StoredPortal {
     result_formats: Vec<i16>,
     /// Populated lazily on first `Execute` (or resumed across `PortalSuspended` batches).
     executed: Option<PortalResult>,
+    /// Memory reservation held against `QueryMemoryPool` while this portal is suspended.
+    _mem: Option<MemoryReservation>,
 }
 
 struct SessionState {
-    conn: Connection,
+    session: Session,
+    engine: Arc<Engine>,
+    query_pool: Option<Arc<QueryMemoryPool>>,
+    txn: Option<OwnedTxn>,
     statements: HashMap<String, StoredStatement>,
     portals: HashMap<String, StoredPortal>,
     /// Reusable per-row wire encoding buffer.
@@ -99,18 +124,22 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn in_transaction(&self) -> bool {
+        self.txn.is_some()
+    }
+
     fn current_catalog_version(&self) -> CatalogVersion {
-        if let Some(tx) = self.conn.txn.as_ref() {
+        if let Some(tx) = self.txn.as_ref() {
             tx.snapshot().catalog_version
         } else {
-            self.conn.engine.catalog_version()
+            self.engine.catalog_version()
         }
     }
 
     fn ready_status(&self) -> u8 {
         if self.txn_aborted {
             b'E'
-        } else if self.conn.in_transaction() {
+        } else if self.in_transaction() {
             b'T'
         } else {
             b'I'
@@ -118,27 +147,36 @@ impl SessionState {
     }
 
     fn mark_error(&mut self) {
-        if self.conn.in_transaction() {
+        if self.in_transaction() {
             // Roll back immediately so the MVCC snapshot pin is released right away, while
             // keeping `txn_aborted = true` until the client issues ROLLBACK/COMMIT.
-            let _ = self.conn.rollback();
+            self.txn = None;
             self.txn_aborted = true;
+            // Destroy suspended portals on transaction abort and release their pool reservations.
+            self.portals.clear();
         }
     }
 }
 
 // Network connection timeouts sit outside the deterministic engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
-pub(super) fn handle_client(
+pub(crate) fn handle_client(
     tcp: TcpStream,
     runtime: Arc<ServerRuntime>,
     pid: u32,
 ) -> io::Result<()> {
+    // Clear O_NONBLOCK inherited from the non-blocking listener on macOS/*BSD so SO_RCVTIMEO works
+    // instead of busy-spinning at 100% CPU.
+    let _ = tcp.set_nonblocking(false);
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+    let frame_timeout = runtime
+        .connection_timeout
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+    let _ = tcp.set_write_timeout(Some(frame_timeout));
 
     let mut stream = ClientStream::plain(tcp);
-    let startup_deadline = runtime.connection_timeout.map(|t| Instant::now() + t);
+    let startup_deadline = Some(Instant::now() + frame_timeout);
 
     // 1. Startup & optional TLS upgrade.
     let startup_params = loop {
@@ -148,7 +186,7 @@ pub(super) fn handle_client(
                 if let Some(tls_cfg) = &runtime.tls_config {
                     stream.write_all(b"S")?;
                     stream.flush()?;
-                    stream = stream.upgrade_tls(Arc::clone(tls_cfg))?;
+                    stream = stream.upgrade_tls(Arc::clone(tls_cfg), frame_timeout)?;
                 } else {
                     stream.write_all(b"N")?;
                     stream.flush()?;
@@ -247,13 +285,10 @@ pub(super) fn handle_client(
 
     let disconnect_tcp = stream.try_clone_tcp();
     let mut state = SessionState {
-        conn: Connection {
-            session: runtime.engine.session(),
-            engine: Arc::clone(&runtime.engine),
-            query_pool: runtime.query_pool.clone(),
-            statement_timeout: runtime.statement_timeout,
-            txn: None,
-        },
+        session: runtime.engine.session(),
+        engine: Arc::clone(&runtime.engine),
+        query_pool: runtime.query_pool.clone(),
+        txn: None,
         statements: HashMap::new(),
         portals: HashMap::new(),
         row_scratch: Vec::with_capacity(256),
@@ -271,7 +306,12 @@ pub(super) fn handle_client(
         if runtime.shutdown.load(Ordering::Acquire) {
             break;
         }
-        let msg = match try_read_message(&mut stream, &runtime.shutdown) {
+        let msg = match try_read_message(
+            &mut stream,
+            &runtime.shutdown,
+            MAX_MESSAGE_LEN,
+            frame_timeout,
+        ) {
             Ok(Some(m)) => {
                 last_activity = Instant::now();
                 m
@@ -279,11 +319,12 @@ pub(super) fn handle_client(
             Ok(None) => {
                 let idle = last_activity.elapsed();
                 if let Some(txn_timeout) = runtime.idle_in_transaction_timeout
-                    && (state.conn.in_transaction() || state.txn_aborted)
+                    && (state.in_transaction() || state.txn_aborted)
                     && idle >= txn_timeout
                 {
-                    let _ = state.conn.rollback();
+                    state.txn = None;
                     state.txn_aborted = false;
+                    state.portals.clear();
                     runtime
                         .metrics
                         .idle_txn_timeouts
@@ -299,7 +340,8 @@ pub(super) fn handle_client(
                 if let Some(conn_timeout) = runtime.connection_timeout
                     && idle >= conn_timeout
                 {
-                    let _ = state.conn.rollback();
+                    state.txn = None;
+                    state.portals.clear();
                     runtime
                         .metrics
                         .connection_timeouts
@@ -313,6 +355,21 @@ pub(super) fn handle_client(
                     break;
                 }
                 continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                state.txn = None;
+                state.portals.clear();
+                runtime
+                    .metrics
+                    .connection_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = write_fatal(
+                    &mut stream,
+                    "57P01",
+                    "terminating connection due to frame read timeout",
+                );
+                let _ = stream.flush();
+                break;
             }
             Err(_) => break,
         };
@@ -361,9 +418,10 @@ pub(super) fn handle_client(
                     false
                 }
                 Ok(Err(err)) => {
+                    let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, sqlstate(&err), &err.to_string())?;
+                    write_error(&mut stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
@@ -376,9 +434,10 @@ pub(super) fn handle_client(
                     false
                 }
                 Ok(Err(err)) => {
+                    let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, sqlstate(&err), &err.to_string())?;
+                    write_error(&mut stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
@@ -388,9 +447,10 @@ pub(super) fn handle_client(
             })) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
+                    let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, sqlstate(&err), &err.to_string())?;
+                    write_error(&mut stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
@@ -416,9 +476,10 @@ pub(super) fn handle_client(
                     false
                 }
                 Ok(Err(err)) => {
+                    let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
-                    write_error(&mut stream, sqlstate(&err), &err.to_string())?;
+                    write_error(&mut stream, code, &err.to_string())?;
                     false
                 }
                 Err(_) => true,
@@ -459,13 +520,18 @@ pub(super) fn handle_client(
         }
     }
 
-    // Dropping `state` drops `Connection`, rolling back any active txn and releasing its pin.
+    // Dropping `state` drops any active `OwnedTxn` (releasing its pin) and any `MemoryReservation`.
     Ok(())
 }
 
+/// Constant-time byte-slice comparison iterating across `max(a.len(), b.len())` bytes so timing
+/// does not leak secret length through early `zip` termination.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
         diff |= usize::from(x ^ y);
     }
     diff == 0
@@ -488,27 +554,30 @@ fn authenticate(
     write_auth_cleartext(stream)?;
     stream.flush()?;
 
-    // Wait for PasswordMessage ('p').
+    // Wait for PasswordMessage ('p') within startup deadline and 64 KiB cap.
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if let Some(d) = deadline
-            && Instant::now() >= d
-        {
-            return Ok(false);
-        }
-        match try_read_message(stream, shutdown)? {
-            None => continue,
-            Some((b'p', body)) => {
+        let remaining = if let Some(d) = deadline {
+            let now = Instant::now();
+            if now >= d {
+                return Ok(false);
+            }
+            d.saturating_duration_since(now)
+        } else {
+            DEFAULT_FRAME_AND_WRITE_TIMEOUT
+        };
+        match try_read_message(stream, shutdown, MAX_STARTUP_MESSAGE_LEN, remaining) {
+            Ok(None) => continue,
+            Ok(Some((b'p', body))) => {
                 let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
                 let pw = &body[..end];
-                let user_ok = auth
-                    .user
-                    .as_deref()
-                    .is_none_or(|expected| expected == client_user);
+                let user_ok = auth.user.as_deref().is_none_or(|expected| {
+                    constant_time_eq(client_user.as_bytes(), expected.as_bytes())
+                });
                 let pw_ok = constant_time_eq(pw, auth.password.as_bytes());
-                if user_ok && pw_ok {
+                if user_ok & pw_ok {
                     return Ok(true);
                 }
                 write_fatal(
@@ -519,11 +588,12 @@ fn authenticate(
                 stream.flush()?;
                 return Ok(false);
             }
-            Some(_) => {
+            Ok(Some(_)) => {
                 write_fatal(stream, "08P01", "expected password message")?;
                 stream.flush()?;
                 return Ok(false);
             }
+            Err(_) => return Ok(false),
         }
     }
 }
@@ -534,13 +604,16 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
         return Ok(None);
     }
     let upper = trimmed.to_ascii_uppercase();
-    let mut words = upper.split_whitespace();
-    let first = words.next().unwrap_or("");
+    let words: Vec<&str> = upper.split_whitespace().collect();
+    let first = words.first().copied().unwrap_or("");
     match first {
-        "BEGIN" | "START" => Ok(Some(ControlCommand::Begin)),
-        "COMMIT" | "END" => Ok(Some(ControlCommand::Commit)),
-        "ROLLBACK" | "ABORT" => Ok(Some(ControlCommand::Rollback)),
-        "SET" => Ok(Some(ControlCommand::Set)),
+        "BEGIN" | "START" => parse_begin_command(&words).map(Some),
+        "COMMIT" | "END" => parse_commit_command(&words).map(Some),
+        "ROLLBACK" | "ABORT" => parse_rollback_command(&words).map(Some),
+        "SAVEPOINT" | "RELEASE" => Err(Error::Unsupported {
+            message: format!("savepoints are not supported: {trimmed}"),
+        }),
+        "SET" => parse_set_command(&words, trimmed).map(Some),
         "SHOW" => {
             let what = trimmed
                 .split_whitespace()
@@ -576,6 +649,120 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
         }
         _ => Ok(None),
     }
+}
+
+fn parse_begin_command(words: &[&str]) -> Result<ControlCommand> {
+    let mut idx = 1;
+    if words[0] == "START" {
+        if words.get(idx).copied() != Some("TRANSACTION") {
+            return Err(Error::Unsupported {
+                message: "expected START TRANSACTION".to_owned(),
+            });
+        }
+        idx += 1;
+    } else if matches!(words.get(idx).copied(), Some("WORK" | "TRANSACTION")) {
+        idx += 1;
+    }
+    while idx < words.len() {
+        let tok = words[idx].trim_end_matches(',');
+        if tok.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if tok == "READ" {
+            let next = words
+                .get(idx + 1)
+                .copied()
+                .unwrap_or("")
+                .trim_end_matches(',');
+            if next == "WRITE" {
+                idx += 2;
+                continue;
+            }
+            return Err(Error::Unsupported {
+                message: "READ ONLY transactions are not supported (RizzDB executes Snapshot Isolation read-write transactions)".to_owned(),
+            });
+        }
+        if tok == "ISOLATION" {
+            let level = words.get(idx + 1).copied().unwrap_or("");
+            let a = words
+                .get(idx + 2)
+                .copied()
+                .unwrap_or("")
+                .trim_end_matches(',');
+            let b = words
+                .get(idx + 3)
+                .copied()
+                .unwrap_or("")
+                .trim_end_matches(',');
+            if level == "LEVEL" && a == "REPEATABLE" && b == "READ" {
+                idx += 4;
+                continue;
+            }
+            return Err(Error::Unsupported {
+                message: "unsupported transaction isolation level (only REPEATABLE READ / Snapshot Isolation is supported)".to_owned(),
+            });
+        }
+        return Err(Error::Unsupported {
+            message: format!("unsupported BEGIN/START TRANSACTION option {tok:?}"),
+        });
+    }
+    Ok(ControlCommand::Begin)
+}
+
+fn parse_commit_command(words: &[&str]) -> Result<ControlCommand> {
+    match words.get(1..) {
+        Some([]) | Some(["WORK"]) | Some(["TRANSACTION"]) => Ok(ControlCommand::Commit),
+        _ => Err(Error::Unsupported {
+            message: format!("unsupported COMMIT/END clause: {}", words.join(" ")),
+        }),
+    }
+}
+
+fn parse_rollback_command(words: &[&str]) -> Result<ControlCommand> {
+    match words.get(1..) {
+        Some([]) | Some(["WORK"]) | Some(["TRANSACTION"]) => Ok(ControlCommand::Rollback),
+        Some(["TO", ..]) | Some(["WORK" | "TRANSACTION", "TO", ..]) => Err(Error::Unsupported {
+            message: "ROLLBACK TO SAVEPOINT is not supported".to_owned(),
+        }),
+        _ => Err(Error::Unsupported {
+            message: format!("unsupported ROLLBACK/ABORT clause: {}", words.join(" ")),
+        }),
+    }
+}
+
+fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
+    let target = words.get(1).copied().unwrap_or("");
+    // Reject transaction-level / session-characteristics SETs that alter isolation or read-only mode.
+    if matches!(target, "TRANSACTION" | "LOCAL")
+        || (target == "SESSION" && words.get(2).copied() == Some("CHARACTERISTICS"))
+    {
+        return Err(Error::Unsupported {
+            message: format!("unsupported SET statement: {raw}"),
+        });
+    }
+    // Strip optional `SET SESSION <param> ...` prefix.
+    let param_idx = if target == "SESSION" { 2 } else { 1 };
+    let param_raw = words.get(param_idx).copied().unwrap_or("");
+    let param = param_raw.split('=').next().unwrap_or("").trim_matches('"');
+    let allowed = matches!(
+        param,
+        "CLIENT_ENCODING"
+            | "APPLICATION_NAME"
+            | "EXTRA_FLOAT_DIGITS"
+            | "DATESTYLE"
+            | "TIMEZONE"
+            | "STANDARD_CONFORMING_STRINGS"
+            | "SEARCH_PATH"
+            | "CLIENT_MIN_MESSAGES"
+            | "BYTEA_OUTPUT"
+    ) || (param == "TIME" && words.get(param_idx + 1).copied() == Some("ZONE"));
+    if !allowed {
+        return Err(Error::Unsupported {
+            message: format!("unsupported SET parameter {param_raw:?}"),
+        });
+    }
+    Ok(ControlCommand::Set)
 }
 
 /// Parses `BACKUP [DATABASE] TO '<path>'`.
@@ -624,6 +811,62 @@ fn parse_backup_dest(stmt: &str) -> Result<String> {
     }
 }
 
+/// Resolves and validates a `pgwire` `BACKUP TO '<dest>'` path against the configured
+/// `backup_root`, blocking `..` traversal and symlinks escaping `backup_root`.
+#[allow(clippy::disallowed_methods)] // filesystem canonicalization sits at server boundary (ADR-0011)
+fn resolve_backup_dest(backup_root: Option<&Path>, dest: &str) -> Result<PathBuf> {
+    let Some(root) = backup_root else {
+        return Err(Error::Unsupported {
+            message: "BACKUP over pgwire is disabled (configure ServerConfig::backup_root or --backup-root to enable)".to_owned(),
+        });
+    };
+    if dest.contains('\0') {
+        return Err(Error::InvalidValue {
+            message: "BACKUP destination contains NUL byte".to_owned(),
+        });
+    }
+    let raw = Path::new(dest);
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(Error::InvalidValue {
+            message: "BACKUP destination must not contain '..' components".to_owned(),
+        });
+    }
+    let canon_root = std::fs::canonicalize(root).map_err(|e| crate::io_err("backup_root", e))?;
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        canon_root.join(raw)
+    };
+    // Canonicalize the deepest existing ancestor to ensure no symlink escapes `canon_root`.
+    let mut existing = candidate.as_path();
+    let mut suffix_parts = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(Error::InvalidValue {
+                message: "BACKUP destination escapes configured backup_root".to_owned(),
+            });
+        };
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(Error::InvalidValue {
+                message: "BACKUP destination escapes configured backup_root".to_owned(),
+            });
+        };
+        existing = parent;
+    }
+    let mut resolved =
+        std::fs::canonicalize(existing).map_err(|e| crate::io_err("backup_dest", e))?;
+    if !resolved.starts_with(&canon_root) {
+        return Err(Error::InvalidValue {
+            message: "BACKUP destination escapes configured backup_root".to_owned(),
+        });
+    }
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 fn check_not_aborted(state: &SessionState, is_rollback_or_commit: bool) -> Result<()> {
     if state.txn_aborted && !is_rollback_or_commit {
         return Err(Error::InvalidQuery {
@@ -659,7 +902,7 @@ fn handle_simple_query(
             .metrics
             .queries_total
             .fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = execute_simple_statement(stream, state, &runtime.engine, &stmt) {
+        if let Err(err) = execute_simple_statement(stream, state, runtime, &stmt) {
             let code = aborted_sqlstate(state, &err);
             state.mark_error();
             write_error(stream, code, &err.to_string())?;
@@ -671,36 +914,42 @@ fn handle_simple_query(
 
 fn execute_control(
     state: &mut SessionState,
-    engine: &Arc<Engine>,
+    runtime: &ServerRuntime,
     cmd: &ControlCommand,
     result_formats: &[i16],
 ) -> Result<PortalResult> {
-    let is_end = matches!(cmd, ControlCommand::Commit | ControlCommand::Rollback);
-    check_not_aborted(state, is_end)?;
+    check_not_aborted(state, cmd.is_txn_end())?;
 
     match cmd {
         ControlCommand::Begin => {
-            state.conn.begin()?;
+            if state.in_transaction() {
+                return Ok(PortalResult::NoticeAndCommand {
+                    code: "25001",
+                    notice: "there is already a transaction in progress",
+                    tag: "BEGIN".to_owned(),
+                });
+            }
+            state.txn = Some(state.session.begin()?);
             Ok(PortalResult::Command("BEGIN".to_owned()))
         }
         ControlCommand::Commit => {
+            state.portals.clear();
             if state.txn_aborted {
                 state.txn_aborted = false;
                 return Ok(PortalResult::Command("ROLLBACK".to_owned()));
             }
-            if state.conn.in_transaction() {
-                state.conn.commit()?;
+            if let Some(tx) = state.txn.take() {
+                tx.commit()?;
             }
             Ok(PortalResult::Command("COMMIT".to_owned()))
         }
         ControlCommand::Rollback => {
+            state.portals.clear();
             if state.txn_aborted {
                 state.txn_aborted = false;
                 return Ok(PortalResult::Command("ROLLBACK".to_owned()));
             }
-            if state.conn.in_transaction() {
-                state.conn.rollback()?;
-            }
+            state.txn = None;
             Ok(PortalResult::Command("ROLLBACK".to_owned()))
         }
         ControlCommand::Set => Ok(PortalResult::Command("SET".to_owned())),
@@ -731,13 +980,27 @@ fn execute_control(
             Ok(PortalResult::Command("DISCARD ALL".to_owned()))
         }
         ControlCommand::Backup(dest) => {
-            if state.conn.in_transaction() {
+            if state.in_transaction() {
                 return Err(Error::InvalidQuery {
                     message: "BACKUP cannot run inside a transaction block".to_owned(),
                 });
             }
-            let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dest)?);
-            let report = engine.backup(vfs, BackupOptions::default())?;
+            let resolved = resolve_backup_dest(runtime.backup_root.as_deref(), dest)?;
+            let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(&resolved)?);
+            // Post-creation canonicalization check against TOCTOU symlink races.
+            #[allow(clippy::disallowed_methods)]
+            if let Some(root) = runtime.backup_root.as_deref() {
+                let canon_root =
+                    std::fs::canonicalize(root).map_err(|e| crate::io_err("backup_root", e))?;
+                let canon_dest = std::fs::canonicalize(&resolved)
+                    .map_err(|e| crate::io_err("backup_dest", e))?;
+                if !canon_dest.starts_with(&canon_root) {
+                    return Err(Error::InvalidValue {
+                        message: "BACKUP destination escapes configured backup_root".to_owned(),
+                    });
+                }
+            }
+            let report = runtime.engine.backup(vfs, BackupOptions::default())?;
             let cols = vec![
                 ("backup_ts".to_owned(), DataType::Int64),
                 ("files".to_owned(), DataType::Int64),
@@ -785,20 +1048,20 @@ fn show_value(what: &str) -> &'static str {
 fn execute_simple_statement(
     stream: &mut ClientStream,
     state: &mut SessionState,
-    engine: &Arc<Engine>,
+    runtime: &ServerRuntime,
     stmt: &str,
 ) -> Result<()> {
     let trimmed = stmt.trim();
     if let Some(cmd) = parse_control_command(trimmed)? {
-        let res = execute_control(state, engine, &cmd, &[])?;
+        let res = execute_control(state, runtime, &cmd, &[])?;
         return emit_portal_result_all(stream, &mut state.row_scratch, res)
-            .map_err(|e| super::io_err("pgwire_write", e));
+            .map_err(|e| crate::io_err("pgwire_write", e));
     }
     check_not_aborted(state, false)?;
     let prepared = rizzdb_query::prepare_sql(trimmed)?;
     let res = execute_prepared_sql(state, &prepared, &[], &[])?;
     emit_portal_result_all(stream, &mut state.row_scratch, res)
-        .map_err(|e| super::io_err("pgwire_write", e))
+        .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
 #[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
@@ -809,7 +1072,7 @@ fn execute_prepared_sql(
     result_formats: &[i16],
 ) -> Result<PortalResult> {
     check_not_aborted(state, false)?;
-    let pool = state.conn.query_pool.clone();
+    let pool = state.query_pool.clone();
     let deadline = state.statement_timeout.map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let shutdown = Arc::clone(&state.shutdown);
@@ -843,10 +1106,10 @@ fn execute_prepared_sql(
     }));
     let run = || {
         let mut exec = || {
-            if let Some(tx) = state.conn.txn.as_mut() {
+            if let Some(tx) = state.txn.as_mut() {
                 prepared.execute_in_txn(tx, params)
             } else {
-                prepared.execute(&state.conn.engine, params)
+                prepared.execute(&state.engine, params)
             }
         };
         match &pool {
@@ -892,6 +1155,10 @@ fn emit_portal_result_all(
     match res {
         PortalResult::Empty => write_empty_query(stream),
         PortalResult::Command(tag) => write_command_complete(stream, &tag),
+        PortalResult::NoticeAndCommand { code, notice, tag } => {
+            write_notice(stream, code, notice)?;
+            write_command_complete(stream, &tag)
+        }
         PortalResult::Rows {
             rs, formats, tag, ..
         } => {
@@ -930,6 +1197,17 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         declared_param_oids.push(read_i32(body, &mut off)?);
     }
 
+    let trimmed = query.trim().trim_end_matches(';').trim();
+    // Enforce 25P02 in aborted transactions, permitting only ROLLBACK/COMMIT/ABORT/END so
+    // Extended Query clients can terminate the failed transaction block.
+    if state.txn_aborted {
+        let allowed_end = matches!(
+            parse_control_command(trimmed),
+            Ok(Some(ref cmd)) if cmd.is_txn_end()
+        );
+        check_not_aborted(state, allowed_end)?;
+    }
+
     if !stmt_name.is_empty()
         && !state.statements.contains_key(&stmt_name)
         && state.statements.len() >= MAX_STATEMENTS_PER_CONN
@@ -939,7 +1217,6 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         });
     }
 
-    let trimmed = query.trim().trim_end_matches(';').trim();
     let kind = if trimmed.is_empty() {
         StatementKind::Empty
     } else if let Some(cmd) = parse_control_command(trimmed)? {
@@ -1000,10 +1277,10 @@ fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Resul
         _ => unreachable!("handled above"),
     };
 
-    let desc: PreparedDescription = if let Some(tx) = state.conn.txn.as_ref() {
+    let desc: PreparedDescription = if let Some(tx) = state.txn.as_ref() {
         prepared.describe(tx)?
     } else {
-        let ro = state.conn.engine.begin_read_only();
+        let ro = state.engine.begin_read_only();
         prepared.describe(&ro)?
     };
     let n = desc.param_types.len().max(declared_param_oids.len());
@@ -1035,6 +1312,15 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
     let mut off = 0;
     let portal_name = read_cstr(body, &mut off)?;
     let stmt_name = read_cstr(body, &mut off)?;
+
+    // Enforce 25P02 across Bind (allowing only ROLLBACK/COMMIT statements).
+    if state.txn_aborted {
+        let allowed_end = state
+            .statements
+            .get(&stmt_name)
+            .is_some_and(|s| s.kind.is_txn_end());
+        check_not_aborted(state, allowed_end)?;
+    }
 
     let num_param_fmts =
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
@@ -1133,6 +1419,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
             params,
             result_formats,
             executed: None,
+            _mem: None,
         },
     );
     Ok(())
@@ -1146,16 +1433,23 @@ fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[
     let name = read_cstr(body, &mut off)?;
     match kind {
         b'S' => {
+            if state.txn_aborted {
+                let allowed_end = state
+                    .statements
+                    .get(&name)
+                    .is_some_and(|s| s.kind.is_txn_end());
+                check_not_aborted(state, allowed_end)?;
+            }
             let (param_oids, columns) = describe_statement_cached(state, &name)?;
             write_param_description(stream, &param_oids)
-                .map_err(|e| super::io_err("pgwire_write", e))?;
+                .map_err(|e| crate::io_err("pgwire_write", e))?;
             match columns {
                 Some(cols) => {
                     let text_fmts = vec![0i16; cols.len()];
                     write_row_description(stream, &cols, &text_fmts)
-                        .map_err(|e| super::io_err("pgwire_write", e))?;
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
                 }
-                None => write_no_data(stream).map_err(|e| super::io_err("pgwire_write", e))?,
+                None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
             }
             Ok(())
         }
@@ -1164,17 +1458,32 @@ fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[
                 .portals
                 .get(&name)
                 .map(|p| (p.stmt_name.clone(), p.result_formats.clone()))
-                .ok_or_else(|| Error::InvalidQuery {
-                    message: format!("portal {name:?} does not exist"),
+                .ok_or_else(|| {
+                    if state.txn_aborted {
+                        Error::InvalidQuery {
+                            message: "current transaction is aborted, commands ignored until end of transaction block".to_owned(),
+                        }
+                    } else {
+                        Error::InvalidQuery {
+                            message: format!("portal {name:?} does not exist"),
+                        }
+                    }
                 })?;
+            if state.txn_aborted {
+                let allowed_end = state
+                    .statements
+                    .get(&stmt_name)
+                    .is_some_and(|s| s.kind.is_txn_end());
+                check_not_aborted(state, allowed_end)?;
+            }
             let (_, columns) = describe_statement_cached(state, &stmt_name)?;
             match columns {
                 Some(cols) => {
                     let fmts = resolve_result_formats(&cols, &result_formats);
                     write_row_description(stream, &cols, &fmts)
-                        .map_err(|e| super::io_err("pgwire_write", e))?;
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
                 }
-                None => write_no_data(stream).map_err(|e| super::io_err("pgwire_write", e))?,
+                None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
             }
             Ok(())
         }
@@ -1204,13 +1513,20 @@ fn handle_execute(
         .queries_total
         .fetch_add(1, Ordering::Relaxed);
 
-    // Take portal out temporarily so we can mutate `state.conn` cleanly, then re-insert if suspended.
-    let mut portal = state
-        .portals
-        .remove(&portal_name)
-        .ok_or_else(|| Error::InvalidQuery {
-            message: format!("portal {portal_name:?} does not exist"),
-        })?;
+    // Take portal out temporarily so we can mutate `state` cleanly, then re-insert if suspended.
+    let mut portal = state.portals.remove(&portal_name).ok_or_else(|| {
+        if state.txn_aborted {
+            Error::InvalidQuery {
+                message:
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .to_owned(),
+            }
+        } else {
+            Error::InvalidQuery {
+                message: format!("portal {portal_name:?} does not exist"),
+            }
+        }
+    })?;
 
     if portal.executed.is_none() {
         let exec_res = match state.statements.get(&portal.stmt_name) {
@@ -1224,7 +1540,7 @@ fn handle_execute(
                 kind: StatementKind::Control(cmd),
             }) => {
                 let cmd = cmd.clone();
-                execute_control(state, &runtime.engine, &cmd, &portal.result_formats)
+                execute_control(state, runtime, &cmd, &portal.result_formats)
             }
             Some(StoredStatement {
                 kind: StatementKind::Sql { prepared, .. },
@@ -1236,19 +1552,27 @@ fn handle_execute(
         match exec_res {
             Ok(res) => portal.executed = Some(res),
             Err(err) => {
-                state.portals.insert(portal_name, portal);
+                // Only re-insert unexecuted portal if transaction didn't clear portals.
+                if !state.txn_aborted {
+                    state.portals.insert(portal_name, portal);
+                }
                 return Err(err);
             }
         }
     }
 
     let mut done = true;
+    let mut suspended_bytes = 0usize;
     match portal.executed.as_mut().expect("populated above") {
         PortalResult::Empty => {
-            write_empty_query(stream).map_err(|e| super::io_err("pgwire_write", e))?;
+            write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
         }
         PortalResult::Command(tag) => {
-            write_command_complete(stream, tag).map_err(|e| super::io_err("pgwire_write", e))?;
+            write_command_complete(stream, tag).map_err(|e| crate::io_err("pgwire_write", e))?;
+        }
+        PortalResult::NoticeAndCommand { code, notice, tag } => {
+            write_notice(stream, code, notice).map_err(|e| crate::io_err("pgwire_write", e))?;
+            write_command_complete(stream, tag).map_err(|e| crate::io_err("pgwire_write", e))?;
         }
         PortalResult::Rows {
             rs,
@@ -1261,20 +1585,27 @@ fn handle_execute(
             let take = remaining.min(max_rows);
             for row in rs.rows().skip(*cursor).take(take) {
                 write_row_view(stream, row, formats, &mut state.row_scratch)
-                    .map_err(|e| super::io_err("pgwire_write", e))?;
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
             }
             *cursor += take;
             if *cursor < total {
-                write_portal_suspended(stream).map_err(|e| super::io_err("pgwire_write", e))?;
+                suspended_bytes = estimate_result_set_bytes(rs);
                 done = false;
             } else {
                 write_command_complete(stream, tag)
-                    .map_err(|e| super::io_err("pgwire_write", e))?;
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
             }
         }
     }
 
     if !done {
+        // Reserve retained portal memory under QueryMemoryPool before parking it across Execute calls.
+        if portal._mem.is_none()
+            && let Some(pool) = &state.query_pool
+        {
+            portal._mem = Some(pool.reserve(suspended_bytes)?);
+        }
+        write_portal_suspended(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
         state.portals.insert(portal_name, portal);
     }
     Ok(())

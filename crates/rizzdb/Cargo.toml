@@ -11,8 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["tls", "events"]
-tls = ["dep:rustls", "dep:rustls-pki-types"]
+default = ["events"]
 events = ["dep:rizzdb-events"]
 
 [dependencies]
@@ -21,8 +20,6 @@ rizzdb-log.workspace = true
 rizzdb-query.workspace = true
 rizzdb-txn.workspace = true
 rizzdb-events = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
-rustls-pki-types = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

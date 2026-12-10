@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz]
+issues: [ISS-qxqz, ISS-0cx5]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -208,3 +208,14 @@ dev edges; a crate's dev edge to itself remains excepted, and `rizzdb-base`/`riz
 their external-dependency allow-lists). Any unrecognized workspace crate or unapproved cross-layer
 edge now fails `xtask` with a pointer to update `WORKSPACE_DAG` and amend this ADR, proven by
 `tests/fixtures/deps/edges.txt`.
+
+### 2026-12-10, ISS-0cx5
+
+Extracted the PostgreSQL v3.0 wire protocol server, HTTP `/metrics` exporter, TLS (`rustls`)
+feature, and `rizzdb-server` binary out of `crates/rizzdb` into a dedicated `crates/rizzdb-server`
+crate layered above `rizzdb` (`rizzdb-server -> {rizzdb, rizzdb-core, rizzdb-log, rizzdb-query,
+rizzdb-txn}`), leaving `rizzdb` purely embedded with zero TLS/server dependencies (`DatabaseMetrics`
+stays in `rizzdb` for embedded observability and ecosystem crates `rizzdb-otel` /
+`rizzdb-demo-shop`). Updated `WORKSPACE_DAG` in `tools/xtask/src/lint.rs` and
+`tests/fixtures/deps/edges.txt` so `rizzdb -> rizzdb-server` and `rizzdb-server -> rizzdb-lsm`
+are statically rejected.

@@ -446,6 +446,8 @@ def main() -> int:
             backup_dir.mkdir()
             pg_port = free_port()
             metrics_port = free_port()
+            env = os.environ.copy()
+            env["RIZZDB_PASSWORD"] = "secret-password"
             proc = subprocess.Popen(
                 [
                     str(args.server_bin),
@@ -455,18 +457,19 @@ def main() -> int:
                     f"127.0.0.1:{pg_port}",
                     "--user",
                     "rizz",
-                    "--password",
-                    "secret-password",
                     "--tls-cert",
                     str(srv_cert),
                     "--tls-key",
                     str(srv_key),
                     "--require-tls",
+                    "--backup-root",
+                    str(backup_dir),
                     "--metrics-listen",
                     f"127.0.0.1:{metrics_port}",
                     "--idle-in-txn-timeout-secs",
                     "10",
-                ]
+                ],
+                env=env,
             )
             try:
                 wait_port("127.0.0.1", pg_port)
@@ -480,6 +483,8 @@ def main() -> int:
             data_dir = root / "data-tcp"
             data_dir.mkdir()
             pg_port = free_port()
+            pw_file = root / "server.pw"
+            pw_file.write_text("secret-password\n", encoding="utf-8")
             proc = subprocess.Popen(
                 [
                     str(args.server_bin),
@@ -489,8 +494,8 @@ def main() -> int:
                     f"127.0.0.1:{pg_port}",
                     "--user",
                     "rizz",
-                    "--password",
-                    "secret-password",
+                    "--password-file",
+                    str(pw_file),
                 ]
             )
             try:

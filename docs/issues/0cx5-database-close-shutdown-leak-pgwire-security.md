@@ -1,12 +1,14 @@
 ---
 id: ISS-0cx5
 title: "Database::close shutdown leak, pgwire security/protocol hardening, and rizzdb-server crate split"
-status: planned
+status: done
 priority: P0
 milestone: MS-0019
 depends: []
 split-from: ISS-xre9
 created: 2026-12-09
+adrs: [ADR-0041]
+closed: 2026-12-10
 ---
 
 # ISS-0cx5 — Database::close shutdown leak, pgwire security/protocol hardening, and rizzdb-server crate split
@@ -55,3 +57,58 @@ When this closes: all items above have deterministic fast/suite regression tests
 malformed-frame / partial-read / `25P02` / `SAVEPOINT` / empty-result OID / `Database::close`
 with live `PreparedStatement`), `rizzdb-server` builds cleanly as a separate crate, and `ADR-0041`
 / `README.md` are updated.
+
+## Outcome
+
+- **`Database::close(self)` shutdown & `LOCK` leak (`rizzdb-txn`, `rizzdb`):**
+  - Made `Engine::closed` atomic and added `Engine::close_shared(&self)` and `Engine::is_closed(&self)`
+    so shared facade handles can idempotently shut down workers, persist dirty FTS/JSON bitmaps,
+    and seal the WAL.
+  - Changed `PreparedStatement` and `Connection` to hold `Weak<Engine>` (dropping idle strong
+    `Arc<Engine>` / `Session` clones). `Database::close(self)` now always shuts down the engine
+    and releases `LOCK` immediately even when `PreparedStatement` or idle `Connection` handles
+    remain in scope; subsequent calls on surviving handles return `Error::Closed`. Active
+    uncommitted `OwnedTxn`s still preserve ADR-0039 decision 4 while immediately observing
+    `Error::Closed` on commit and releasing `LOCK` upon drop.
+  - `ServerHandle::shutdown` now drops `ServerRuntime` before closing `Database`, releasing `LOCK`
+    immediately on server stop.
+- **`pgwire` security & DoS bounds (`crates/rizzdb-server`):**
+  - Disabled `BACKUP TO '<path>'` over `pgwire` by default (`0A000`); enabled only when
+    `ServerConfig::backup_root` / `--backup-root` is set, with NUL/`..` rejection and pre- and
+    post-creation canonicalized containment checks.
+  - Added `MAX_STARTUP_MESSAGE_LEN` (`64 KiB`) for startup and pre-auth `PasswordMessage`,
+    replaced upfront `vec![0u8; len]` with incremental `8 KiB` chunked reading, enforced frame
+    body read deadlines (closing stalled-byte timeout bypass) and socket write timeouts (closing
+    stalled-receiver MVCC pin), and cleared `O_NONBLOCK` (`tcp.set_nonblocking(false)`) on accepted
+    client and metrics sockets.
+  - Buffered partial 4-byte startup length prefixes across `SO_RCVTIMEO` ticks; handled
+    `SSLRequest` cleanly (`'N'`) before `53300` rejection under `max_connections` via bounded
+    rejection concurrency; fixed length-leaking `zip` in `constant_time_eq`; added
+    `--password-file`, `RIZZDB_PASSWORD`, `--backup-root`, and `--statement-timeout-secs` to
+    `rizzdb-server` CLI.
+- **`pgwire` transaction state machine & wire types (`rizzdb-server`, `rizzdb-core`, `rizzdb-query`):**
+  - Rejected unsupported `BEGIN` modes (`SERIALIZABLE`, `READ ONLY`, `READ COMMITTED`),
+    `SAVEPOINT`/`RELEASE`/`ROLLBACK TO SAVEPOINT`, and unsupported `SET` statements with SQLSTATE
+    `0A000` (while keeping benign driver `SET` parameters and PostgreSQL-compatible nested `BEGIN`
+    notice).
+  - Enforced `25P02` across `Parse`, `Bind`, `Describe`, and `Execute` (permitting only
+    `ROLLBACK`/`COMMIT` to terminate an aborted transaction).
+  - Cleared suspended portals on `COMMIT`, `ROLLBACK`, `mark_error()`, and `DISCARD ALL`, and
+    added `QueryMemoryPool::reserve` (`MemoryReservation`) + `estimate_result_set_bytes` to meter
+    suspended portal `ResultSet`s while retained.
+  - Added `DataType::from_pg_oid(1700)` for `Decimal` (with exact-scale text decoding when
+    uninferred) and wired `infer_empty_meta` to `describe::infer_expr_type_in_meta` and
+    `describe::agg_output_type` so empty results and `LIMIT 0` emit identical `RowDescription` OIDs
+    to non-empty hits.
+- **`rizzdb-server` crate split (`ADR-0041` amended):**
+  - Extracted `crates/rizzdb-server` (server library, `rizzdb-server` binary, `tls` feature, and
+    `pgwire` integration suite) above `rizzdb`; removed `rustls`/`rustls-pki-types` from `rizzdb`
+    (`DatabaseMetrics` stays in `rizzdb` for embedded consumers, `rizzdb-otel`, and
+    `rizzdb-demo-shop`).
+  - Updated `Cargo.toml`, `WORKSPACE_DAG`, `tests/fixtures/deps/edges.txt`,
+    `.github/workflows/pg-drivers.yml`, `.github/workflows/eshop-crossdb.yml`,
+    `scripts/test-pg-drivers.py`, `ADR-0041`, and `README.md`.
+- **Verification:** `cargo nextest run -p rizzdb -p rizzdb-server` (all tests passed, including 6
+  new `ISS-0cx5` regression tests), `cargo check -p rizzdb --no-default-features --all-targets`,
+  `cargo check -p rizzdb-server --no-default-features --all-targets`, `scripts/check-scripts.py`,
+  `scripts/check-closeout.py --pre-push`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.

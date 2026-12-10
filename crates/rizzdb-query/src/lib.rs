@@ -69,7 +69,10 @@ mod reader;
 mod rewrite;
 pub mod sql;
 
-pub use budget::{QueryMemoryPool, with_query_control, with_query_control_hook};
+pub use budget::{
+    MemoryReservation, QueryMemoryPool, estimate_result_set_bytes, with_query_control,
+    with_query_control_hook,
+};
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{
     FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows,

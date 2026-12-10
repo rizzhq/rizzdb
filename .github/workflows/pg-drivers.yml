@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "crates/rizzdb/**"
+      - "crates/rizzdb-server/**"
       - "crates/rizzdb-query/**"
       - "crates/rizzdb-core/**"
       - "scripts/test-pg-drivers.py"
@@ -29,6 +30,6 @@ jobs:
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
       - name: Build rizzdb-server
-        run: cargo build -p rizzdb --bin rizzdb-server
+        run: cargo build -p rizzdb-server --bin rizzdb-server
       - name: Run psycopg, tokio-postgres, and sqlx E2E tests
         run: python3 scripts/test-pg-drivers.py --server-bin target/debug/rizzdb-server
