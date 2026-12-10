@@ -27,26 +27,9 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
 
 /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
 /// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
-/// are losslessly widened via `common_type` + `coerce_to_type`).
+/// compare exactly via 128-bit rescaling; ADR-0026).
 fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
-    if *a == Value::Null || *b == Value::Null {
-        return Ok(None);
-    }
-    let (Some(at), Some(bt)) = (value_data_type(a), value_data_type(b)) else {
-        return Ok(None);
-    };
-    if !DataType::comparable(at, bt) {
-        return Err(invalid(format!("comparison of {at:?} with {bt:?}")));
-    }
-    if at == bt {
-        return Ok(a.sql_cmp(b));
-    }
-    let common = at
-        .common_type(bt)
-        .ok_or_else(|| invalid(format!("comparison of {at:?} with {bt:?}")))?;
-    let ca = a.clone().coerce_to_type(common)?;
-    let cb = b.clone().coerce_to_type(common)?;
-    Ok(ca.sql_cmp(&cb))
+    a.sql_cmp_mixed(b)
 }
 
 /// Returns `true` if `expr` uses computed expression constructs (`BinOp`, `Neg`, `Case`, `Func`,
@@ -292,6 +275,11 @@ pub(super) fn eval_sql_expr_with(
         SqlExpr::Cmp(op, a, b) => {
             let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
             let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
+            if (matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)))
+                && !matches!(op, crate::CmpOp::Eq | crate::CmpOp::Ne)
+            {
+                return Err(invalid("Json supports only = and <>"));
+            }
             Ok(match safe_sql_cmp(&lv, &rv)? {
                 None => Value::Null,
                 Some(ord) => Value::Bool(op.holds(ord)),
@@ -779,17 +767,12 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
     if let Some(f) = &select.filter
         && eval_sql_expr(f, &no_col, &no_agg)? != Value::Bool(true)
     {
-        let meta = select
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| (select_item_name(it, i), DataType::Int64))
-            .collect();
+        let meta = infer_empty_meta(&select.items, &[], &[])?;
         return Ok(ResultSet::new(meta, Vec::new()));
     }
+    let mut meta = infer_empty_meta(&select.items, &[], &[])?;
     let mut row = Vec::with_capacity(select.items.len());
-    let mut meta = Vec::with_capacity(select.items.len());
-    for (i, item) in select.items.iter().enumerate() {
+    for item in &select.items {
         let val = match item {
             SelectItem::Wildcard => return Err(invalid("SELECT * requires a FROM clause")),
             SelectItem::Column { col, .. } => no_col(col)?,
@@ -799,8 +782,6 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
             }
             SelectItem::Expr { expr, .. } => eval_sql_expr(expr, &no_col, &no_agg)?,
         };
-        let dt = value_data_type(&val).unwrap_or(DataType::Int64);
-        meta.push((select_item_name(item, i), dt));
         row.push(val);
     }
     let no_group = |_: &SqlExpr| -> Option<Value> { None };
@@ -897,10 +878,10 @@ fn exec_scan_with_exprs(
     };
     let no_group = |_: &SqlExpr| -> Option<Value> { None };
 
+    let mut meta = infer_empty_meta(&select.items, &base_cols, &col_qualifiers)?;
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let eval_order_keys = !pushed_order_limit && !select.order_by.is_empty();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
-    let mut out_meta: Option<Vec<(String, DataType)>> = None;
     let metered = crate::budget::metered();
     let mut pending_bytes = 0usize;
 
@@ -915,51 +896,31 @@ fn exec_scan_with_exprs(
             continue;
         }
         let mut out_row = Vec::new();
-        let mut meta_builder = if out_meta.is_none() {
-            Some(Vec::new())
-        } else {
-            None
-        };
-        for (i, item) in select.items.iter().enumerate() {
+        for item in &select.items {
             match item {
                 SelectItem::Wildcard => {
-                    for (ci, val) in row.iter().enumerate() {
+                    for val in row {
                         out_row.push(val.clone());
-                        if let Some(mb) = meta_builder.as_mut() {
-                            mb.push(base_cols[ci].clone());
-                        }
                     }
                 }
-                SelectItem::Column { col, alias } => {
+                SelectItem::Column { col, .. } => {
                     let idx = resolve_col_in_meta(col, &base_cols, &col_qualifiers)?;
                     out_row.push(row[idx].clone());
-                    if let Some(mb) = meta_builder.as_mut() {
-                        let name = alias.clone().unwrap_or_else(|| base_cols[idx].0.clone());
-                        mb.push((name, base_cols[idx].1));
-                    }
                 }
                 SelectItem::Agg { .. } => {
                     return Err(invalid("unexpected aggregate in non-aggregate query"));
                 }
-                SelectItem::Expr { expr, alias } => {
+                SelectItem::Expr { expr, .. } => {
                     let val = eval_sql_expr(expr, &resolve_col, &no_agg)?;
-                    if let Some(mb) = meta_builder.as_mut() {
-                        let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                        mb.push((name, value_data_type(&val).unwrap_or(DataType::Int64)));
-                    }
                     out_row.push(val);
                 }
             }
         }
-        if let Some(mb) = meta_builder {
-            out_meta = Some(mb);
-        }
         if eval_order_keys {
-            let cur_meta = out_meta.as_deref().unwrap_or(&[]);
             sort_keys.push(eval_row_order_keys(
                 &select.order_by,
                 &out_row,
-                cur_meta,
+                &meta,
                 &resolve_col,
                 &no_agg,
                 &no_group,
@@ -981,19 +942,6 @@ fn exec_scan_with_exprs(
     if metered && pending_bytes > 0 {
         crate::budget::charge_checked(pending_bytes)?;
     }
-
-    let mut meta = match out_meta {
-        Some(mut m) => {
-            // Refine any column whose first row was NULL using later non-NULL rows.
-            for (ci, (_, dt)) in m.iter_mut().enumerate() {
-                if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-                    *dt = found;
-                }
-            }
-            m
-        }
-        None => infer_empty_meta(&select.items, &base_cols, &col_qualifiers)?,
-    };
 
     if !pushed_order_limit {
         apply_post_ops_with_keys(
@@ -1355,9 +1303,9 @@ fn exec_scan_with_json_pushdown(
         Err(invalid("aggregate functions are not allowed here"))
     };
 
+    let mut meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
-    let mut out_meta: Option<Vec<(String, DataType)>> = None;
     let metered = crate::budget::metered();
     let mut pending_bytes = 0usize;
 
@@ -1386,55 +1334,33 @@ fn exec_scan_with_json_pushdown(
                     continue;
                 }
                 let mut out_row = Vec::new();
-                let mut meta_builder = if out_meta.is_none() {
-                    Some(Vec::new())
-                } else {
-                    None
-                };
-                for (i, item) in select.items.iter().enumerate() {
+                for item in &select.items {
                     match item {
                         SelectItem::Wildcard => {
-                            for (ci, col_meta) in plan.needed_meta.iter().enumerate() {
+                            for ci in 0..plan.needed_meta.len() {
                                 out_row.push(batch.columns[ci].get(ri));
-                                if let Some(mb) = meta_builder.as_mut() {
-                                    mb.push(col_meta.clone());
-                                }
                             }
                         }
-                        SelectItem::Column { col, alias } => {
+                        SelectItem::Column { col, .. } => {
                             let idx =
                                 resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
                             out_row.push(batch.columns[idx].get(ri));
-                            if let Some(mb) = meta_builder.as_mut() {
-                                let name = alias
-                                    .clone()
-                                    .unwrap_or_else(|| plan.needed_meta[idx].0.clone());
-                                mb.push((name, plan.needed_meta[idx].1));
-                            }
                         }
                         SelectItem::Agg { .. } => {
                             return Err(invalid("unexpected aggregate in non-aggregate query"));
                         }
-                        SelectItem::Expr { expr, alias } => {
+                        SelectItem::Expr { expr, .. } => {
                             let val =
                                 eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_json)?;
-                            if let Some(mb) = meta_builder.as_mut() {
-                                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                                mb.push((name, value_data_type(&val).unwrap_or(DataType::Int64)));
-                            }
                             out_row.push(val);
                         }
                     }
                 }
-                if let Some(mb) = meta_builder {
-                    out_meta = Some(mb);
-                }
                 if eval_order_keys {
-                    let cur_meta = out_meta.as_deref().unwrap_or(&[]);
                     sort_keys.push(eval_row_order_keys(
                         &select.order_by,
                         &out_row,
-                        cur_meta,
+                        &meta,
                         &resolve_col,
                         &no_agg,
                         &resolve_json,
@@ -1461,18 +1387,6 @@ fn exec_scan_with_json_pushdown(
     if metered && pending_bytes > 0 {
         crate::budget::charge_checked(pending_bytes)?;
     }
-
-    let mut meta = match out_meta {
-        Some(mut m) => {
-            for (ci, (_, dt)) in m.iter_mut().enumerate() {
-                if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-                    *dt = found;
-                }
-            }
-            m
-        }
-        None => infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?,
-    };
 
     apply_post_ops_with_keys(
         &mut out_rows,
@@ -1634,21 +1548,6 @@ fn exec_agg_from_rows(
         groups.push((Vec::new(), states));
     }
 
-    let gb_len = effective_group_by.len();
-    let mut agg_cols: Vec<(String, DataType)> = Vec::with_capacity(gb_len + aggs.len());
-    for (gi, g) in effective_group_by.iter().enumerate() {
-        if let SqlExpr::Column(c) = g
-            && let Ok(idx) = resolve_col_in_meta(c, &scan_cols, &col_qualifiers)
-        {
-            agg_cols.push(scan_cols[idx].clone());
-        } else {
-            agg_cols.push((format!("group_{gi}"), DataType::Int64));
-        }
-    }
-    for (i, (func, _)) in aggs.iter().enumerate() {
-        agg_cols.push((format!("agg_{i}"), default_agg_type(*func)));
-    }
-
     let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (mut key, states) in groups {
         for state in states {
@@ -1657,14 +1556,185 @@ fn exec_agg_from_rows(
         agg_rows.push(key);
     }
 
-    // Refine group and aggregate column metadata from observed non-null values.
-    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate() {
-        if let Some(found) = agg_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-            *dt = found;
-        }
-    }
+    let agg_cols = build_agg_base_cols(
+        &effective_group_by,
+        aggs,
+        &scan_cols,
+        &col_qualifiers,
+        &agg_rows,
+    );
 
     finish_agg_rows(select, aggs, &agg_cols, &agg_rows, &effective_group_by)
+}
+
+pub(super) fn build_agg_base_cols(
+    effective_group_by: &[SqlExpr],
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    scan_cols: &[(String, DataType)],
+    col_qualifiers: &[String],
+    agg_rows: &[Vec<Value>],
+) -> Vec<(String, DataType)> {
+    let mut agg_cols: Vec<(String, DataType)> =
+        Vec::with_capacity(effective_group_by.len() + aggs.len());
+    for (gi, g) in effective_group_by.iter().enumerate() {
+        if let SqlExpr::Column(c) = g
+            && let Ok(idx) = resolve_col_in_meta(c, scan_cols, col_qualifiers)
+        {
+            agg_cols.push(scan_cols[idx].clone());
+        } else {
+            let dt = super::describe::infer_expr_type_in_meta(g, scan_cols, col_qualifiers)
+                .unwrap_or(DataType::Int64);
+            agg_cols.push((format!("group_{gi}"), dt));
+        }
+    }
+    for (i, (func, arg)) in aggs.iter().enumerate() {
+        let input_dt = arg
+            .as_ref()
+            .and_then(|e| super::describe::infer_expr_type_in_meta(e, scan_cols, col_qualifiers));
+        agg_cols.push((
+            format!("agg_{i}"),
+            super::describe::agg_output_type(*func, input_dt),
+        ));
+    }
+    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate() {
+        let mut obs: Option<DataType> = None;
+        for r in agg_rows {
+            if let Some(vdt) = value_data_type(&r[ci]) {
+                obs = Some(match obs {
+                    None => vdt,
+                    Some(prev) => prev.common_type(vdt).unwrap_or(vdt),
+                });
+            }
+        }
+        if let Some(obs_dt) = obs
+            && !agg_rows
+                .iter()
+                .all(|r| r[ci] == Value::Null || dt.admits(&r[ci]))
+        {
+            *dt = dt.common_type(obs_dt).unwrap_or(obs_dt);
+        }
+    }
+    agg_cols
+}
+
+fn fold_common_dt(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<DataType> {
+    let mut acc: Option<DataType> = None;
+    for dt in iter.into_iter().flatten() {
+        acc = Some(match acc {
+            None => dt,
+            Some(prev) => prev.common_type(dt)?,
+        });
+    }
+    acc
+}
+
+fn infer_agg_expr_dt(
+    expr: &SqlExpr,
+    effective_group_by: &[SqlExpr],
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    base_cols: &[(String, DataType)],
+) -> Option<DataType> {
+    let gb_len = effective_group_by.len();
+    if let Some(p) = effective_group_by
+        .iter()
+        .position(|g| group_expr_matches(expr, g))
+    {
+        return Some(base_cols[p].1);
+    }
+    match expr {
+        SqlExpr::Column(col) => effective_group_by
+            .iter()
+            .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))
+            .map(|p| base_cols[p].1),
+        SqlExpr::Literal(v) => value_data_type(v),
+        SqlExpr::Agg { func, arg } => {
+            let arg_expr = arg.as_deref().cloned();
+            aggs.iter()
+                .position(|(f, a)| f == func && a == &arg_expr)
+                .map(|p| base_cols[gb_len + p].1)
+                .or_else(|| Some(default_agg_type(*func)))
+        }
+        SqlExpr::Cmp(..)
+        | SqlExpr::And(..)
+        | SqlExpr::Or(..)
+        | SqlExpr::Not(_)
+        | SqlExpr::IsNull(_)
+        | SqlExpr::Like { .. }
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::InSet { .. }
+        | SqlExpr::Exists { .. } => Some(DataType::Bool),
+        SqlExpr::Neg(a) => infer_agg_expr_dt(a, effective_group_by, aggs, base_cols),
+        SqlExpr::BinOp(_, a, b) => fold_common_dt([
+            infer_agg_expr_dt(a, effective_group_by, aggs, base_cols),
+            infer_agg_expr_dt(b, effective_group_by, aggs, base_cols),
+        ]),
+        SqlExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => fold_common_dt(
+            branches
+                .iter()
+                .map(|(_, t)| infer_agg_expr_dt(t, effective_group_by, aggs, base_cols))
+                .chain(
+                    else_expr
+                        .as_deref()
+                        .map(|e| infer_agg_expr_dt(e, effective_group_by, aggs, base_cols)),
+                ),
+        ),
+        SqlExpr::Func { name, args } => match name.as_str() {
+            "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
+            "JSON_FLOAT" | "BM25" => Some(DataType::Float64),
+            "JSON_BOOL" | "FTS_MATCH" | "FTS_MATCH_COLS" => Some(DataType::Bool),
+            "JSON_EXTRACT" => Some(DataType::Json),
+            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" => {
+                Some(DataType::Text)
+            }
+            "COALESCE" => fold_common_dt(
+                args.iter()
+                    .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
+            ),
+            "ABS" | "NULLIF" => args
+                .first()
+                .and_then(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
+            _ => None,
+        },
+        SqlExpr::Cast { data_type, .. } => Some(*data_type),
+        SqlExpr::Param(_) | SqlExpr::ScalarSubquery(_) => None,
+    }
+}
+
+fn infer_agg_select_meta(
+    items: &[SelectItem],
+    effective_group_by: &[SqlExpr],
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    base_cols: &[(String, DataType)],
+) -> Vec<(String, DataType)> {
+    let gb_len = effective_group_by.len();
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let dt = match it {
+                SelectItem::Column { col, .. } => effective_group_by
+                    .iter()
+                    .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))
+                    .map_or(DataType::Int64, |p| base_cols[p].1),
+                SelectItem::Agg { func, col, .. } => {
+                    let arg = col.clone().map(SqlExpr::Column);
+                    aggs.iter()
+                        .position(|(f, a)| f == func && a == &arg)
+                        .map_or_else(|| default_agg_type(*func), |p| base_cols[gb_len + p].1)
+                }
+                SelectItem::Expr { expr, .. } => {
+                    infer_agg_expr_dt(expr, effective_group_by, aggs, base_cols)
+                        .unwrap_or(DataType::Int64)
+                }
+                SelectItem::Wildcard => DataType::Int64,
+            };
+            (select_item_name(it, i), dt)
+        })
+        .collect()
 }
 
 fn exec_agg_with_json_pushdown(
@@ -1791,21 +1861,6 @@ fn exec_agg_with_json_pushdown(
         groups.push((Vec::new(), states));
     }
 
-    let gb_len = effective_group_by.len();
-    let mut agg_cols: Vec<(String, DataType)> = Vec::with_capacity(gb_len + aggs.len());
-    for (gi, g) in effective_group_by.iter().enumerate() {
-        if let SqlExpr::Column(c) = g
-            && let Ok(idx) = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)
-        {
-            agg_cols.push(plan.needed_meta[idx].clone());
-        } else {
-            agg_cols.push((format!("group_{gi}"), DataType::Int64));
-        }
-    }
-    for (i, (func, _)) in aggs.iter().enumerate() {
-        agg_cols.push((format!("agg_{i}"), default_agg_type(*func)));
-    }
-
     let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (mut key, states) in groups {
         for state in states {
@@ -1814,11 +1869,13 @@ fn exec_agg_with_json_pushdown(
         agg_rows.push(key);
     }
 
-    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate() {
-        if let Some(found) = agg_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-            *dt = found;
-        }
-    }
+    let agg_cols = build_agg_base_cols(
+        effective_group_by,
+        aggs,
+        &plan.needed_meta,
+        &plan.needed_quals,
+        &agg_rows,
+    );
 
     finish_agg_rows(select, aggs, &agg_cols, &agg_rows, effective_group_by)
 }
@@ -1989,7 +2046,7 @@ pub(super) fn finish_agg_rows(
         .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
-    let mut out_meta: Option<Vec<(String, DataType)>> = None;
+    let mut meta = infer_agg_select_meta(&select.items, effective_group_by, aggs, base_cols);
 
     for row in base_rows {
         let resolve_group = |expr: &SqlExpr| -> Option<Value> {
@@ -2084,12 +2141,7 @@ pub(super) fn finish_agg_rows(
         }
 
         let mut out_row = Vec::with_capacity(select.items.len());
-        let mut meta_builder = if out_meta.is_none() {
-            Some(Vec::with_capacity(select.items.len()))
-        } else {
-            None
-        };
-        for (i, item) in select.items.iter().enumerate() {
+        for item in &select.items {
             let val = match item {
                 SelectItem::Wildcard => unreachable!(),
                 SelectItem::Column { col, .. } => resolve_col(col)?,
@@ -2101,28 +2153,13 @@ pub(super) fn finish_agg_rows(
                     eval_sql_expr_with(expr, &resolve_col, &resolve_agg, &resolve_group)?
                 }
             };
-            if let Some(mb) = meta_builder.as_mut() {
-                let dt = value_data_type(&val).unwrap_or_else(|| match item {
-                    SelectItem::Agg { func, .. } => default_agg_type(*func),
-                    SelectItem::Expr {
-                        expr: SqlExpr::Agg { func, .. },
-                        ..
-                    } => default_agg_type(*func),
-                    _ => DataType::Int64,
-                });
-                mb.push((select_item_name(item, i), dt));
-            }
             out_row.push(val);
         }
-        if let Some(mb) = meta_builder {
-            out_meta = Some(mb);
-        }
         if eval_order_keys {
-            let cur_meta = out_meta.as_deref().unwrap_or(&[]);
             sort_keys.push(eval_row_order_keys(
                 &select.order_by,
                 &out_row,
-                cur_meta,
+                &meta,
                 &resolve_col,
                 &resolve_agg,
                 &resolve_group,
@@ -2130,46 +2167,6 @@ pub(super) fn finish_agg_rows(
         }
         out_rows.push(out_row);
     }
-
-    let mut meta = match out_meta {
-        Some(mut m) => {
-            for (ci, (_, dt)) in m.iter_mut().enumerate() {
-                if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-                    *dt = found;
-                }
-            }
-            m
-        }
-        None => select
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| {
-                let dt = match it {
-                    SelectItem::Column { col, .. } => effective_group_by
-                        .iter()
-                        .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))
-                        .map_or(DataType::Int64, |p| base_cols[p].1),
-                    SelectItem::Agg { func, col, .. } => {
-                        let arg = col.clone().map(SqlExpr::Column);
-                        aggs.iter()
-                            .position(|(f, a)| f == func && a == &arg)
-                            .map_or_else(|| default_agg_type(*func), |p| base_cols[gb_len + p].1)
-                    }
-                    SelectItem::Expr {
-                        expr: SqlExpr::Agg { func, .. },
-                        ..
-                    } => default_agg_type(*func),
-                    SelectItem::Expr { expr, .. } => effective_group_by
-                        .iter()
-                        .position(|g| group_expr_matches(expr, g))
-                        .map_or(DataType::Int64, |p| base_cols[p].1),
-                    _ => DataType::Int64,
-                };
-                (select_item_name(it, i), dt)
-            })
-            .collect(),
-    };
 
     apply_post_ops_with_keys(
         &mut out_rows,
@@ -2654,7 +2651,9 @@ fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
-        (x, y) if x.same_type(y) => x.sql_cmp(y).unwrap_or(Ordering::Equal),
+        (x, y) if x.kind().is_some() && x.kind() == y.kind() => {
+            x.sql_cmp(y).unwrap_or(Ordering::Equal)
+        }
         _ => Ordering::Equal,
     };
     match order {
@@ -2699,6 +2698,7 @@ pub(super) fn reconcile_result_columns(
             .iter()
             .all(|r| r[ci] == Value::Null || col_dt.admits(&r[ci]));
         if !keep_declared {
+            let target = col_dt.common_type(target).unwrap_or(target);
             *col_dt = target;
             for row in rows.iter_mut() {
                 if row[ci] != Value::Null && !target.admits(&row[ci]) {

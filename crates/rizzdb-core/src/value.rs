@@ -215,6 +215,9 @@ impl Value {
         if matches!(self, Self::Null) || matches!(other, Self::Null) {
             return None;
         }
+        if let (Self::Decimal(a), Self::Decimal(b)) = (self, other) {
+            return Some(a.cmp_mixed(*b));
+        }
         assert!(
             self.same_type(other),
             "SQL comparison of different types: {self:?}, {other:?}"

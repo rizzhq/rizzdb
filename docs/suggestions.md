@@ -31,3 +31,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 ## Open
 
 - 2026-12-10 (ISS-0072): Fresh cloud devboxes lack preinstalled mold/lld (requiring manual apt-get install mold to reach the 2-vCPU + mold budgets in docs/testing.md), and scripts/check-scripts.py flags 3 pre-existing Python test modules >= 1.0 s (compare_test.py 3.97 s, gce_startup_test.py 2.32 s, demo_measure_test.py 1.16 s); preinstalling mold in env-setup and converting subprocess-heavy cases in those 3 script tests to in-process calls would avoid both.
+- 2026-12-10 (ISS-a1d5): check-closeout.py classifies --fast/--pre-push runs as (warm) whenever target/debug exists, even when editing a root crate like rizzdb-core triggers ~80s of test/doctest recompilation and emits a false-positive warm budget warning

@@ -74,7 +74,9 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
     // An `I64` column (`Int64`, `Decimal`, `Date`, `Timestamp`) compares its integers: the
     // binder checked that the literal's type is comparable with the column's (ADR-0026: a
     // decimal at the column's scale), so physical order is the logical order.
-    if let (ColumnVec::Int64(v), Physical::I64(x)) = (col.data(), lit.physical()) {
+    if DataType::of_literal(lit).is_some_and(|lt| DataType::comparable(col.data_type(), lt))
+        && let (ColumnVec::Int64(v), Physical::I64(x)) = (col.data(), lit.physical())
+    {
         return Some(map(v, col.validity(), |a| a.cmp(&x), op));
     }
     Some(match (col.data(), lit) {

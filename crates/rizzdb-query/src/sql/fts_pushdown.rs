@@ -15,10 +15,9 @@ use crate::reader::Reader;
 use crate::{AggFunc, Order, ResultSet};
 
 use super::expr_eval::{
-    ExprAggState, apply_post_ops_with_keys, build_scan_schema, collect_aggs, default_agg_type,
+    ExprAggState, apply_post_ops_with_keys, build_agg_base_cols, build_scan_schema, collect_aggs,
     eval_row_order_keys, eval_sql_expr_with, expand_group_by_aliases, expr_contains_agg,
     finish_agg_rows, infer_empty_meta, resolve_col_in_meta, rows_to_result_set, select_item_name,
-    value_data_type,
 };
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
@@ -890,8 +889,8 @@ pub(super) fn try_exec_fts_select(
             }
         }
 
+        let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
         let mut out_rows = Vec::with_capacity(page.len());
-        let mut out_meta: Option<Vec<(String, DataType)>> = None;
         for &(row_id, _) in page {
             let Some(&ri) = id_to_row.get(&row_id) else {
                 continue;
@@ -903,50 +902,29 @@ pub(super) fn try_exec_fts_select(
             let resolve_fts =
                 |e: &SqlExpr| eval_fts_override(e, row_id, &plan, &match_sets, &bm25_maps);
             let mut out_row = Vec::new();
-            let mut meta_builder = out_meta.is_none().then(Vec::new);
-            for (i, item) in select.items.iter().enumerate() {
+            for item in &select.items {
                 match item {
                     SelectItem::Wildcard => {
-                        for (ci, col_meta) in plan.needed_meta.iter().enumerate() {
+                        for ci in 0..plan.needed_meta.len() {
                             out_row.push(batch.columns[ci].get(ri));
-                            if let Some(mb) = meta_builder.as_mut() {
-                                mb.push(col_meta.clone());
-                            }
                         }
                     }
-                    SelectItem::Column { col, alias } => {
+                    SelectItem::Column { col, .. } => {
                         let idx = resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
                         out_row.push(batch.columns[idx].get(ri));
-                        if let Some(mb) = meta_builder.as_mut() {
-                            let name = alias
-                                .clone()
-                                .unwrap_or_else(|| plan.needed_meta[idx].0.clone());
-                            mb.push((name, plan.needed_meta[idx].1));
-                        }
                     }
                     SelectItem::Agg { .. } => {
                         return Err(invalid("unexpected aggregate in non-aggregate query"));
                     }
-                    SelectItem::Expr { expr, alias } => {
+                    SelectItem::Expr { expr, .. } => {
                         let val = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                        if let Some(mb) = meta_builder.as_mut() {
-                            let name = alias.clone().unwrap_or_else(|| select_item_name(item, i));
-                            mb.push((name, value_data_type(&val).unwrap_or(DataType::Float64)));
-                        }
                         out_row.push(val);
                     }
                 }
             }
-            if let Some(mb) = meta_builder {
-                out_meta = Some(mb);
-            }
             out_rows.push(out_row);
         }
 
-        let meta = match out_meta {
-            Some(m) => m,
-            None => infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?,
-        };
         return Ok(Some(rows_to_result_set(meta, out_rows)?));
     }
 
@@ -1062,9 +1040,9 @@ pub(super) fn try_exec_fts_select(
         None
     };
 
+    let mut meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
-    let mut out_meta: Option<Vec<(String, DataType)>> = None;
     let metered = crate::budget::metered();
     let mut pending_bytes = 0usize;
 
@@ -1089,52 +1067,33 @@ pub(super) fn try_exec_fts_select(
                     continue;
                 }
                 let mut out_row = Vec::new();
-                let mut meta_builder = out_meta.is_none().then(Vec::new);
-                for (i, item) in select.items.iter().enumerate() {
+                for item in &select.items {
                     match item {
                         SelectItem::Wildcard => {
-                            for (ci, col_meta) in plan.needed_meta.iter().enumerate() {
+                            for ci in 0..plan.needed_meta.len() {
                                 out_row.push(batch.columns[ci].get(ri));
-                                if let Some(mb) = meta_builder.as_mut() {
-                                    mb.push(col_meta.clone());
-                                }
                             }
                         }
-                        SelectItem::Column { col, alias } => {
+                        SelectItem::Column { col, .. } => {
                             let idx =
                                 resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
                             out_row.push(batch.columns[idx].get(ri));
-                            if let Some(mb) = meta_builder.as_mut() {
-                                let name = alias
-                                    .clone()
-                                    .unwrap_or_else(|| plan.needed_meta[idx].0.clone());
-                                mb.push((name, plan.needed_meta[idx].1));
-                            }
                         }
                         SelectItem::Agg { .. } => {
                             return Err(invalid("unexpected aggregate in non-aggregate query"));
                         }
-                        SelectItem::Expr { expr, alias } => {
+                        SelectItem::Expr { expr, .. } => {
                             let val =
                                 eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                            if let Some(mb) = meta_builder.as_mut() {
-                                let name =
-                                    alias.clone().unwrap_or_else(|| select_item_name(item, i));
-                                mb.push((name, value_data_type(&val).unwrap_or(DataType::Float64)));
-                            }
                             out_row.push(val);
                         }
                     }
                 }
-                if let Some(mb) = meta_builder {
-                    out_meta = Some(mb);
-                }
                 if eval_order_keys {
-                    let cur_meta = out_meta.as_deref().unwrap_or(&[]);
                     let keys = eval_row_order_keys(
                         &select.order_by,
                         &out_row,
-                        cur_meta,
+                        &meta,
                         &resolve_col,
                         &no_agg,
                         &resolve_fts,
@@ -1170,18 +1129,6 @@ pub(super) fn try_exec_fts_select(
     drop(batch_guard);
     drop(bm25_maps);
     drop(fts_guard);
-
-    let mut meta = match out_meta {
-        Some(mut m) => {
-            for (ci, (_, dt)) in m.iter_mut().enumerate() {
-                if let Some(found) = out_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-                    *dt = found;
-                }
-            }
-            m
-        }
-        None => infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?,
-    };
 
     apply_post_ops_with_keys(
         &mut out_rows,
@@ -1315,21 +1262,6 @@ fn exec_fts_agg_from_batches(
         groups.push((Vec::new(), states));
     }
 
-    let mut agg_cols: Vec<(String, DataType)> =
-        Vec::with_capacity(effective_group_by.len() + aggs.len());
-    for (gi, g) in effective_group_by.iter().enumerate() {
-        if let SqlExpr::Column(c) = g
-            && let Ok(idx) = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)
-        {
-            agg_cols.push(plan.needed_meta[idx].clone());
-        } else {
-            agg_cols.push((format!("group_{gi}"), DataType::Int64));
-        }
-    }
-    for (i, (func, _)) in aggs.iter().enumerate() {
-        agg_cols.push((format!("agg_{i}"), default_agg_type(*func)));
-    }
-
     let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (mut key, states) in groups {
         for state in states {
@@ -1337,11 +1269,13 @@ fn exec_fts_agg_from_batches(
         }
         agg_rows.push(key);
     }
-    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate() {
-        if let Some(found) = agg_rows.iter().find_map(|r| value_data_type(&r[ci])) {
-            *dt = found;
-        }
-    }
+    let agg_cols = build_agg_base_cols(
+        &effective_group_by,
+        &aggs,
+        &plan.needed_meta,
+        &plan.needed_quals,
+        &agg_rows,
+    );
 
     finish_agg_rows(select, &aggs, &agg_cols, &agg_rows, &effective_group_by)
 }
