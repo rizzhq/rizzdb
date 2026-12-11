@@ -24,27 +24,78 @@ impl Drop for BulkFileGuard {
     }
 }
 
+/// Atomicity and execution policy for [`EngineInner::bulk_load_with_mode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BulkLoadMode {
+    /// Attempt the single-atomic-manifest direct-run path (`ADR-0051`) and fall back to
+    /// WAL-logged 5,000-row transactions if the table is ineligible or a concurrent write races.
+    /// The fallback commits in multiple transactions and is therefore not all-or-nothing atomic.
+    #[default]
+    BestEffort,
+    /// Require the single-atomic-manifest direct-run path. Returns `Error::Unsupported` if the
+    /// table/engine is ineligible (non-empty, indexed, `Reference`, or in-memory),
+    /// `Error::UnknownTable` if concurrently dropped, or `Error::WriteConflict` if a concurrent
+    /// commit, schema change, active backup hold, or large commit-stream subscription prevents
+    /// direct install — leaving zero rows committed.
+    DirectOnly,
+}
+
+/// Which execution path [`EngineInner::bulk_load_with_mode`] used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkLoadPath {
+    /// All rows were installed atomically at one timestamp via a single manifest edit.
+    DirectAtomic,
+    /// Rows were replayed through WAL-logged 5,000-row transactions (non-atomic across batches).
+    BatchedNonAtomic,
+}
+
+/// Outcome of [`EngineInner::bulk_load_with_mode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BulkLoadReport {
+    /// Number of rows loaded.
+    pub rows: usize,
+    /// Whether the load ran on the atomic direct path or the non-atomic batched fallback.
+    pub path: BulkLoadPath,
+}
+
 impl EngineInner {
-    /// Bulk-loads `rows` into `table`, returning the number of rows loaded.
+    /// Bulk-loads `rows` into `table` using [`BulkLoadMode::BestEffort`], returning the number of
+    /// rows loaded.
     ///
-    /// When `table` is an empty LSM or column-primary table with storage active, no indexes on
-    /// `table`, no persisted derived bitmap entries in the manifest, and no active online backup
-    /// hold (`ADR-0040`, `ADR-0051`), rows are validated and streamed directly into sorted
-    /// deep-level (`LEVELS - 1`) `Tree::Rows` and `Tree::Keys` runs and installed atomically
-    /// through the manifest (skipping WAL row frames, memtable inserts, L0 flushes, and L0→L1
-    /// compaction) while preserving full crash atomicity and MVCC snapshot isolation. Otherwise
-    /// falls back to WAL-logged batched transactions of 5,000 rows each.
+    /// On an eligible empty, unindexed LSM or column-primary table with no active backup hold,
+    /// rows are installed atomically in one manifest edit (`ADR-0051`). Otherwise falls back to
+    /// WAL-logged 5,000-row transactions (non-atomic across batches). Callers that require
+    /// all-or-nothing atomicity or need to observe which path ran should use
+    /// [`EngineInner::bulk_load_with_mode`].
     ///
     /// # Errors
     ///
     /// `UnknownTable`, `Closed`, `Poisoned`, `DuplicateKey`, `ArityMismatch`, `TypeMismatch`,
-    /// `NullViolation`, `WriteConflict` (if a concurrent commit or online backup hold raced during
-    /// a direct bulk load), or a storage/manifest I/O error.
+    /// `NullViolation`, or a storage/manifest I/O error.
     pub fn bulk_load(
         &self,
         table: TableId,
         rows: impl IntoIterator<Item = rizzdb_core::Row>,
     ) -> Result<usize> {
+        self.bulk_load_with_mode(table, rows, BulkLoadMode::BestEffort)
+            .map(|r| r.rows)
+    }
+
+    /// Bulk-loads `rows` into `table` under `mode`, returning both the loaded row count and the
+    /// execution path ([`BulkLoadPath::DirectAtomic`] vs [`BulkLoadPath::BatchedNonAtomic`]).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `Closed`, `Poisoned`, `DuplicateKey`, `ArityMismatch`, `TypeMismatch`,
+    /// `NullViolation`, `Unsupported` (under [`BulkLoadMode::DirectOnly`] when the table/storage
+    /// is ineligible), `WriteConflict` (under [`BulkLoadMode::DirectOnly`] when a concurrent
+    /// commit or backup hold races before install), or a storage/manifest I/O error.
+    pub fn bulk_load_with_mode(
+        &self,
+        table: TableId,
+        rows: impl IntoIterator<Item = rizzdb_core::Row>,
+        mode: BulkLoadMode,
+    ) -> Result<BulkLoadReport> {
         let gate = self.close.enter()?;
         let eligible_lsm = {
             let snap = self.catalog_snapshot();
@@ -63,7 +114,18 @@ impl EngineInner {
         };
         let Some((def, lsm)) = eligible_lsm else {
             drop(gate);
-            return self.bulk_load_batched(table, rows);
+            if mode == BulkLoadMode::DirectOnly {
+                return Err(Error::Unsupported {
+                    message: "direct atomic bulk_load requires an empty unindexed LSM table"
+                        .to_owned(),
+                });
+            }
+            return self
+                .bulk_load_batched(table, rows)
+                .map(|rows| BulkLoadReport {
+                    rows,
+                    path: BulkLoadPath::BatchedNonAtomic,
+                });
         };
         // Avoid an unnecessary flushing checkpoint when a backup hold is already active.
         if lock_manifest(&self.checkpoint.manifest)
@@ -71,7 +133,18 @@ impl EngineInner {
             .has_active_holds()
         {
             drop(gate);
-            return self.bulk_load_batched(table, rows);
+            if mode == BulkLoadMode::DirectOnly {
+                return Err(Error::WriteConflict {
+                    table,
+                    target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
+                });
+            }
+            return self
+                .bulk_load_batched(table, rows)
+                .map(|rows| BulkLoadReport {
+                    rows,
+                    path: BulkLoadPath::BatchedNonAtomic,
+                });
         }
 
         // Bring all existing tables and manifest entries up to a clean checkpoint before
@@ -85,7 +158,17 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let (t0, load_ts, history, next_txn_id, still_ok) = {
+        let (
+            t0,
+            load_ts,
+            history,
+            next_txn_id,
+            still_ok,
+            has_index,
+            table_dropped,
+            cur_def_matches,
+            can_bulk,
+        ) = {
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
             };
@@ -94,8 +177,10 @@ impl EngineInner {
             }
             let meta = section.durable.meta();
             let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
-            let cur_def_matches = meta.tables.get(&table).is_some_and(|m| m.def == def)
-                && !meta.lifecycle.table_dropped.contains_key(&table);
+            let table_dropped = meta.lifecycle.table_dropped.contains_key(&table)
+                || !meta.tables.contains_key(&table);
+            let cur_def_matches =
+                !table_dropped && meta.tables.get(&table).is_some_and(|m| m.def == def);
             let t0 = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
             let live_other_tables: Vec<TableId> = meta
                 .tables
@@ -124,14 +209,51 @@ impl EngineInner {
             // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
             // manifest or any other table lags `t0` in the manifest (raising its `replay_from`
             // would skip WAL-only commits); fall back to WAL-logged `bulk_load_batched` instead.
-            let ok = manifest_ok && !has_index && cur_def_matches && lsm.can_bulk_load();
-            (t0, t0.next(), history, next_txn_id, ok)
+            let can_bulk = lsm.can_bulk_load();
+            let ok = manifest_ok && !has_index && cur_def_matches && can_bulk;
+            (
+                t0,
+                t0.next(),
+                history,
+                next_txn_id,
+                ok,
+                has_index,
+                table_dropped,
+                cur_def_matches,
+                can_bulk,
+            )
         };
         if !still_ok {
             drop(_run);
             drop(_rank);
             drop(gate);
-            return self.bulk_load_batched(table, rows);
+            if mode == BulkLoadMode::DirectOnly {
+                if table_dropped {
+                    return Err(Error::UnknownTable { table });
+                }
+                if !cur_def_matches {
+                    return Err(Error::WriteConflict {
+                        table,
+                        target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
+                    });
+                }
+                if has_index || !can_bulk {
+                    return Err(Error::Unsupported {
+                        message: "direct atomic bulk_load requires an empty unindexed LSM table"
+                            .to_owned(),
+                    });
+                }
+                return Err(Error::WriteConflict {
+                    table,
+                    target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
+                });
+            }
+            return self
+                .bulk_load_batched(table, rows)
+                .map(|rows| BulkLoadReport {
+                    rows,
+                    path: BulkLoadPath::BatchedNonAtomic,
+                });
         }
 
         let retire_queue = lock_manifest(&self.checkpoint.manifest).0.retire_queue();
@@ -156,7 +278,10 @@ impl EngineInner {
         );
         let built = write_res?;
         if built.count == 0 {
-            return Ok(0);
+            return Ok(BulkLoadReport {
+                rows: 0,
+                path: BulkLoadPath::DirectAtomic,
+            });
         }
 
         const MAX_DIRECT_PUBLISH_ROWS: u64 = 5_000;
@@ -298,7 +423,20 @@ impl EngineInner {
                             },
                         });
                     }
-                    manifest.install_edit(&ManifestEdit::new(ops))?;
+                    if let Err(e) = manifest.install_edit(&ManifestEdit::new(ops)) {
+                        // A failed manifest install for a non-replayable direct bulk load may have
+                        // persisted on disk (for example `sync_data` returning EIO after bytes
+                        // reached media). Keep stranded files unretired and poison the engine so
+                        // no later commit can reuse `load_ts` and be silently lost on recovery
+                        // (ADR-0051).
+                        if manifest.deletions_suspended() {
+                            guard.installed = true;
+                        }
+                        drop(manifest);
+                        drop(_mrank);
+                        self.poison();
+                        return Err(e);
+                    }
                     guard.installed = true;
                     let snap = self.catalog_snapshot();
                     for (&other_id, t) in &snap.tables {
@@ -342,7 +480,10 @@ impl EngineInner {
                         .visible_ts
                         .store(load_ts.get(), Ordering::Release);
                     self.poison();
-                    return Ok(usize::try_from(built.count).expect("row count fits usize"));
+                    return Ok(BulkLoadReport {
+                        rows: usize::try_from(built.count).expect("row count fits usize"),
+                        path: BulkLoadPath::DirectAtomic,
+                    });
                 };
                 let wal_advance = section.durable.advance_for_bulk_load(
                     table,
@@ -371,7 +512,10 @@ impl EngineInner {
                 }
                 drop(section);
                 self.reconcile_memory_budget();
-                return Ok(usize::try_from(built.count).expect("row count fits usize"));
+                return Ok(BulkLoadReport {
+                    rows: usize::try_from(built.count).expect("row count fits usize"),
+                    path: BulkLoadPath::DirectAtomic,
+                });
             }
             // Fall through with `version` intact to replay the already-validated rows through
             // WAL-logged batched transactions (ADR-0051).
@@ -379,15 +523,28 @@ impl EngineInner {
         };
 
         // Direct install raced with a concurrent commit, backup hold, or sequence allocation:
+        // under `DirectOnly`, fail atomically with zero rows committed; under `BestEffort`,
         // release the checkpoint lock, stream the staged runs into normal MVCC batches, then
         // retire the unused temporary files on drop of `guard`.
         drop(_run);
         drop(_rank);
+        if mode == BulkLoadMode::DirectOnly {
+            drop(installed_entry);
+            drop(guard);
+            drop(gate);
+            return Err(Error::WriteConflict {
+                table,
+                target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
+            });
+        }
         let loaded = self.bulk_load_batched_from_version(table, &installed_entry, load_ts);
         drop(installed_entry);
         drop(guard);
         drop(gate);
-        loaded
+        loaded.map(|rows| BulkLoadReport {
+            rows,
+            path: BulkLoadPath::BatchedNonAtomic,
+        })
     }
 
     fn bulk_load_batched_from_version(

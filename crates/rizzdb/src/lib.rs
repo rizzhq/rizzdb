@@ -49,9 +49,9 @@ pub use rizzdb_query::{
     SqlQueryStats, SqlResult, col, lit,
 };
 pub use rizzdb_txn::{
-    BackupReport, BlockCacheMetrics, Durability, EngineMetrics, FacetCounts, FtsIndex,
-    FtsSearchResult, FtsStats, Horizons, IndexMetrics, JsonBitmapStats, LsmStats, PinAge, PinAges,
-    RetentionStats, ScanStats, Session, fts_tokenize,
+    BackupReport, BlockCacheMetrics, BulkLoadMode, BulkLoadPath, BulkLoadReport, Durability,
+    EngineMetrics, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, Horizons, IndexMetrics,
+    JsonBitmapStats, LsmStats, PinAge, PinAges, RetentionStats, ScanStats, Session, fts_tokenize,
 };
 
 /// Default physical storage layout for newly created tables.
@@ -428,18 +428,42 @@ impl Database {
         self.engine.lsm_compact_all(table_id)
     }
 
-    /// Bulk-loads rows (one [`Value`] per live column of `table`, in schema order) into `table`,
-    /// returning the number of rows loaded.
+    /// Bulk-loads rows (one [`Value`] per live column of `table`, in schema order) into `table`
+    /// using [`BulkLoadMode::BestEffort`], returning the number of rows loaded.
     ///
-    /// On an empty LSM or column-primary table with no indexes, rows are validated and streamed
-    /// directly into sorted deep-level runs and installed atomically through the manifest (no
-    /// per-row WAL or memtable overhead). Otherwise falls back to batched transactions.
+    /// On an empty LSM or column-primary table with no indexes and no active online backup hold,
+    /// rows are validated and streamed directly into sorted deep-level runs and installed
+    /// atomically through the manifest (no per-row WAL or memtable overhead). Otherwise falls back
+    /// to WAL-logged 5,000-row transactions (non-atomic across batches). Callers that require
+    /// all-or-nothing atomicity or need to observe which path ran should use
+    /// [`Database::bulk_load_with_mode`].
     ///
     /// # Errors
     ///
     /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`, or a
     /// storage/transaction error.
     pub fn bulk_load<I>(&self, table: &str, rows: I) -> Result<usize>
+    where
+        I: IntoIterator<Item = Vec<Value>>,
+    {
+        self.bulk_load_with_mode(table, rows, BulkLoadMode::BestEffort)
+            .map(|r| r.rows)
+    }
+
+    /// Bulk-loads rows into `table` under `mode`, returning both the loaded row count and the
+    /// execution path ([`BulkLoadPath::DirectAtomic`] vs [`BulkLoadPath::BatchedNonAtomic`]).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`,
+    /// `Unsupported` / `WriteConflict` under [`BulkLoadMode::DirectOnly`], or a
+    /// storage/transaction error.
+    pub fn bulk_load_with_mode<I>(
+        &self,
+        table: &str,
+        rows: I,
+        mode: BulkLoadMode,
+    ) -> Result<BulkLoadReport>
     where
         I: IntoIterator<Item = Vec<Value>>,
     {
@@ -454,8 +478,11 @@ impl Database {
         let all_live =
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
         if all_live {
-            self.engine
-                .bulk_load(table_id, rows.into_iter().map(rizzdb_core::Row::new))
+            self.engine.bulk_load_with_mode(
+                table_id,
+                rows.into_iter().map(rizzdb_core::Row::new),
+                mode,
+            )
         } else {
             let mut mapped = Vec::new();
             for vals in rows {
@@ -471,7 +498,7 @@ impl Database {
                 }
                 mapped.push(rizzdb_core::Row::new(full));
             }
-            self.engine.bulk_load(table_id, mapped)
+            self.engine.bulk_load_with_mode(table_id, mapped, mode)
         }
     }
 

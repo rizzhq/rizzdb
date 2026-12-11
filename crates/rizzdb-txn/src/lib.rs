@@ -61,6 +61,7 @@ pub use backup::{BackupHook, BackupPoint};
 pub use backup::{BackupOptions, BackupReport};
 pub use batch_stream::BatchStream;
 pub use build::IndexBuildState;
+pub use bulk_load::{BulkLoadMode, BulkLoadPath, BulkLoadReport};
 pub use catalog::{GcStats, PruneStep};
 #[cfg(feature = "testing")]
 pub(crate) use checkpoint_capture::CaptureProbeCell;

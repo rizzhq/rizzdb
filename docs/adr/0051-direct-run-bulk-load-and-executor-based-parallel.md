@@ -3,7 +3,7 @@ id: ADR-0051
 title: "Direct-run bulk load and Executor-based parallel encoding and index builds"
 status: accepted
 created: 2026-12-09
-issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w]
+issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w, ISS-t4bf]
 ---
 
 # ADR-0051 — Direct-run bulk load and Executor-based parallel encoding and index builds
@@ -82,3 +82,20 @@ Hardened direct-run `bulk_load` under concurrent writers and crashes:
    already-validated rows out of the staged `Rows` runs into WAL-logged 5,000-row MVCC batches,
    and retires the temporary files rather than failing with `WriteConflict` after consuming the
    caller's iterator.
+
+### 2026-12-11, ISS-t4bf
+
+Hardened manifest sync failure safety and made bulk-load atomicity explicit:
+
+1. **Poison on failed non-replayable manifest edit:** when `manifest.install_edit` returns an error
+   during direct `bulk_load`, the edit may have persisted on disk even though `sync_data` returned
+   an I/O error. The engine now keeps stranded run/system files unretired (whenever deletions are
+   suspended) and calls `self.poison()` so no subsequent ordinary commit can reuse `load_ts` and
+   be silently skipped on recovery.
+2. **Explicit atomicity policy and path reporting:** added `BulkLoadMode` (`BestEffort` vs.
+   `DirectOnly`), `BulkLoadPath` (`DirectAtomic` vs. `BatchedNonAtomic`), `BulkLoadReport`, and
+   `bulk_load_with_mode` on `Engine` and `Database`. Callers needing all-or-nothing atomicity use
+   `BulkLoadMode::DirectOnly`, which rejects ineligible tables (`Unsupported`) or concurrent races
+   (`WriteConflict`) with zero rows committed; `BestEffort` (`bulk_load`) continues to fall back
+   to non-atomic 5,000-row batches and reports `BatchedNonAtomic`.
+

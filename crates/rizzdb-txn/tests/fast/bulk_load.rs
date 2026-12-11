@@ -696,3 +696,158 @@ fn bulk_load_poison_and_post_install_wal_rollover_failure_stay_consistent() {
     assert_eq!(ro.scan(t1).unwrap().len(), 12);
     assert_eq!(ro.scan(t2).unwrap().len(), 0);
 }
+
+/// When `manifest.install_edit` fails on `sync_data` during direct `bulk_load` while the manifest
+/// frame actually survives on disk ("sync failed, data survived"), the engine must poison itself
+/// so no later ordinary commit can reuse `load_ts` and be silently lost on recovery (`ADR-0051`).
+#[test]
+fn bulk_load_manifest_sync_survived_poisons_and_prevents_lost_commit() {
+    for (force_roll, close_cleanly) in [(false, false), (false, true), (true, false)] {
+        let vfs = SimVfs::new(0x5160 + u64::from(close_cleanly) + 2 * u64::from(force_roll));
+        let make_cfg = || EngineConfig {
+            row_storage: RowStorage::Lsm,
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+            lsm: if force_roll {
+                LsmConfig::tiny()
+            } else {
+                LsmConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(shared(&vfs), make_cfg()).unwrap();
+        let (t1, _) = e.create_table(kv_table("other_tbl")).unwrap();
+        let (t2, _) = e.create_table(kv_table("bulk_tbl")).unwrap();
+        {
+            let mut tx = e.begin();
+            tx.insert(t1, kv_row(1, 100)).unwrap();
+            tx.commit().unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+
+        // Inject "sync failed, data survived" on `MANIFEST-*` during the direct bulk_load edit
+        // (armed on the first yielded row, after `bulk_load`'s initial `checkpoint_flushing`).
+        // With an open manifest log (`force_roll == false`), `append_frame` writes the edit frame
+        // and persists it despite returning `Error::Io`. With a closed log (`force_roll == true`),
+        // `install_edit` takes the `roll` path and unlinks the failed new manifest.
+        let mut armed = false;
+        let err = e
+            .bulk_load(
+                t2,
+                (1..=100i64).map(|k| {
+                    if !armed {
+                        armed = true;
+                        if force_roll {
+                            e.close_manifest_log();
+                        }
+                        vfs.fail_syncs_survived_matching("MANIFEST-");
+                    }
+                    kv_row(k, k * 10)
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Io { .. }),
+            "expected manifest sync Io error, got {err:?}"
+        );
+        assert!(
+            e.poisoned(),
+            "ambiguous non-replayable bulk_load manifest sync must poison engine"
+        );
+
+        // Clear faults: any subsequent commit must be rejected with `Poisoned` rather than
+        // reusing `load_ts` and being silently dropped after restart.
+        vfs.clear_faults();
+        let mut tx = e.begin();
+        tx.insert(t1, kv_row(2, 200)).unwrap();
+        assert!(
+            matches!(tx.commit(), Err(Error::Poisoned)),
+            "subsequent commit on poisoned engine must fail"
+        );
+
+        let reopened_vfs = if close_cleanly {
+            let _ = e.close();
+            shared(&vfs)
+        } else {
+            drop(e);
+            shared(&vfs.crash(0x5161))
+        };
+        let reopened = Engine::open(reopened_vfs, make_cfg()).unwrap();
+        let ro = reopened.begin_read_only();
+        let t1_rows = ro.scan(t1).unwrap();
+        assert_eq!(t1_rows.len(), 1, "original committed row must survive");
+        assert_eq!(t1_rows[0].1.values()[0], Value::Int64(1));
+        let expected_t2 = if force_roll { 0 } else { 100 };
+        assert_eq!(ro.scan(t2).unwrap().len(), expected_t2);
+    }
+}
+
+/// `bulk_load_with_mode` explicitly reports whether the atomic direct path or the non-atomic
+/// batched fallback ran, and `BulkLoadMode::DirectOnly` rejects ineligible tables or mid-stream
+/// races without committing partial batches (`ADR-0051`).
+#[test]
+fn bulk_load_with_mode_reports_path_and_enforces_direct_only() {
+    use rizzdb_txn::{BulkLoadMode, BulkLoadPath};
+
+    let vfs = SimVfs::new(0x5170);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (empty_t, _) = e.create_table(kv_table("direct_ok")).unwrap();
+    let (race_t, _) = e.create_table(kv_table("direct_race")).unwrap();
+    let (other_t, _) = e.create_table(kv_table("other")).unwrap();
+
+    // 1. Eligible empty table succeeds on `DirectOnly` and reports `DirectAtomic`.
+    let report = e
+        .bulk_load_with_mode(
+            empty_t,
+            (1..=30i64).map(|k| kv_row(k, k)),
+            BulkLoadMode::DirectOnly,
+        )
+        .unwrap();
+    assert_eq!(report.rows, 30);
+    assert_eq!(report.path, BulkLoadPath::DirectAtomic);
+
+    // 2. Now that `empty_t` is non-empty, `DirectOnly` rejects with `Unsupported` and zero new
+    // rows, while `BestEffort` succeeds and reports `BatchedNonAtomic`.
+    let err = e
+        .bulk_load_with_mode(
+            empty_t,
+            (31..=40i64).map(|k| kv_row(k, k)),
+            BulkLoadMode::DirectOnly,
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Unsupported { .. }), "got {err:?}");
+    assert_eq!(e.begin_read_only().scan(empty_t).unwrap().len(), 30);
+
+    let report2 = e
+        .bulk_load_with_mode(
+            empty_t,
+            (31..=40i64).map(|k| kv_row(k, k)),
+            BulkLoadMode::BestEffort,
+        )
+        .unwrap();
+    assert_eq!(report2.rows, 10);
+    assert_eq!(report2.path, BulkLoadPath::BatchedNonAtomic);
+
+    // 3. A concurrent commit on another table mid-stream aborts `DirectOnly` atomically with
+    // `WriteConflict` and leaves zero rows in `race_t`.
+    let mut fired = false;
+    let racing_rows = (1..=25i64).map(|k| {
+        if k == 10 && !fired {
+            fired = true;
+            let mut tx = e.begin();
+            tx.insert(other_t, kv_row(999, 1)).unwrap();
+            tx.commit().unwrap();
+        }
+        kv_row(k, k * 2)
+    });
+    let err = e
+        .bulk_load_with_mode(race_t, racing_rows, BulkLoadMode::DirectOnly)
+        .unwrap_err();
+    assert!(matches!(err, Error::WriteConflict { .. }), "got {err:?}");
+    assert_eq!(e.begin_read_only().scan(race_t).unwrap().len(), 0);
+}
