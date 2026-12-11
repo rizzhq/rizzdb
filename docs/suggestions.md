@@ -29,3 +29,5 @@ open stays here. The git history holds the closed entries, and the entries up to
 are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-11 (ISS-pntd): scripts/records.py subcommands (e.g. 'milestone new --help') treat '--help' as the positional title and create a stray record file like docs/milestones/0020-help.md; handle -h/--help on subcommands or reject titles starting with '-'.

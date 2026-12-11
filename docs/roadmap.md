@@ -17,6 +17,10 @@ scripts/records.py issue next                       # what to work on
 
 ## Next
 
+- [MS-0020 — PostgreSQL SQL and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
+  `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `pg_catalog` &
+  `information_schema` introspection (`ISS-c4ve`), views / set operations / `WITH RECURSIVE`
+  (`ISS-hxbe`), and window functions (`ISS-tqcm`).
 - [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel scan execution (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
   `ISS-0105`), whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`),

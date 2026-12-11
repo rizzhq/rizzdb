@@ -94,9 +94,10 @@ RizzDB still needs:
 - **Format stability & cloud durability:** Stable, versioned on-disk format with upgrade paths,
   primary-follower replication / HA ([MS-0010](milestones/0010-scaling-on-one-node-and-beyond.md),
   `ISS-0021`), and point-in-time recovery (PITR) on top of existing online backup.
-- **PostgreSQL SQL & ORM compatibility:** `FOREIGN KEY` constraints, `ON CONFLICT` (UPSERT),
-  `RETURNING`, `VIEW`, window functions (`OVER (...)`), `UNION`/`INTERSECT`/`EXCEPT`, and enough
-  `pg_catalog` introspection for mainstream ORMs and migration tools.
+- **PostgreSQL SQL & ORM compatibility ([MS-0020](milestones/0020-postgresql-sql-and-orm-compatibility.md)):**
+  `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `VIEW`, window
+  functions (`ISS-tqcm`), `UNION`/`INTERSECT`/`EXCEPT` (`ISS-hxbe`), and `pg_catalog` introspection
+  (`ISS-c4ve`) required by mainstream ORMs and migration tools.
 - **Analytical scaling:** Pipelined multi-way joins and spilling (`ISS-0019`, `ISS-0105`),
   multi-core parallel scans (`ISS-0016`), and whole-buffer SIMD `LIKE` / zero-copy high-cardinality
   text `GROUP BY` (`ISS-0146`).
@@ -104,13 +105,12 @@ RizzDB still needs:
 ## Evaluation Agenda: RizzDB vs. PostgreSQL + Extensions
 
 Because **PostgreSQL + extensions** (not vanilla PostgreSQL alone) is the most realistic alternative
-a cloud engineering team would adopt today, a key next validation benchmark is a head-to-head
-comparison on one realistic application workload (such as the e-shop / SaaS domain schema):
+a cloud engineering team would adopt today, we benchmarked RizzDB head-to-head against PostgreSQL 16,
+**ParadeDB (`pg_search 0.28.0`)**, **`pg_duckdb 1.2.2`**, and **`pg_mooncake 0.3.0`** on a 400k-row
+e-shop / SaaS HTAP + Search + JSON workload — see the full results and analysis in
+[docs/experiments/pg-extensions-eval.md](experiments/pg-extensions-eval.md) (`ISS-pntd`).
 
-- **Competitor stack to test:** PostgreSQL 16/17 with search and analytical extensions — e.g.
-  **ParadeDB (`pg_search`)** for BM25/faceted search and **`pg_duckdb` / `pg_mooncake` (or
-  TimescaleDB)** for columnar analytics — alongside vanilla PostgreSQL as a baseline.
-- **Dimensions to measure:**
+Key dimensions tracked in ongoing evaluations against PostgreSQL + extensions:
   1. **Transactional OLTP latency & throughput** under concurrent writers (hot-SKU checkout,
      updates, inserts) — including write-amplification impact of maintaining search/columnar
      extensions.
