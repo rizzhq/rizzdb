@@ -13,14 +13,10 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- *(Between milestones — `MS-0009` closed on 2026-12-11; pick the next milestone from `## Next`.)*
+- *(Between milestones — `MS-0021` closed on 2026-12-11; pick the next milestone from `## Next`.)*
 
 ## Next
 
-- [MS-0021 — Review P0 fixes, core correctness and server hardening](milestones/0021-review-p0-fixes-core-correctness-and-server.md):
-  fix the 5 reproduced P0 defects from the 2026-12-11 review (`ISS-t4bf`, `ISS-rsef`, `ISS-0zdm`,
-  `ISS-d3zt`), SCRAM-SHA-256 & default server limits, exact `DECIMAL` & statement rollback
-  (`ISS-njcv`), and push-gate mutation killers + wide SQL differentials (`ISS-57jg`).
 - [MS-0020 — PostgreSQL SQL and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
   `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), ordinary SQL
   breadth (`ISS-ts8q`), `pg_catalog` & `information_schema` introspection (`ISS-c4ve`),
@@ -108,6 +104,15 @@ scripts/records.py issue next                       # what to work on
   dirty-set shedding, extended `tests/model` + SI concurrency checker + multi-writer crash loop +
   `SimVfs` bit-rot/`ENOSPC`/faults + `55` `loom` models across 4 crates, and 100% green hosted
   `ci.yml`, 7/7 `nightly.yml`, and 300-run `crash-campaign.yml`).
+- [MS-0021 — Review P0 fixes, core correctness and server hardening](milestones/0021-review-p0-fixes-core-correctness-and-server.md):
+  closed on 2026-12-11; all 6 issues done (`ISS-0zdm` row `GROUP BY` dict-extra & column `LIKE`
+  512-row rank panics, `ISS-t4bf` `SimVfs` sync-survived fault & `bulk_load` poisoning/reporting via
+  `ADR-0051`, `ISS-rsef` `DROP INDEX` vs. compaction race / missing-WAL / backup WAL CRC,
+  `ISS-d3zt` `SCRAM-SHA-256` default auth & safe server defaults via `ADR-0055` + demo admin API
+  auth/bounds, `ISS-njcv` exact `DECIMAL` literals / `TxnSavepoint` statement rollback / SQL
+  validation / streaming join `statement_timeout`, and `ISS-57jg` push-gate compaction/CRC
+  mutation killers, 4,500-row wide SQL differential, `PROPTEST_CASES=256` fix, and doc alignment),
+  verified with 7/7 green `nightly.yml` (`48792304922`).
 
 
 

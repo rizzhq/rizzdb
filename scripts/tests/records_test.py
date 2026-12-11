@@ -540,6 +540,29 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(records._is_structural_path(".github/workflows/ci.yml"))
         self.assertFalse(records._is_structural_path("docs/issues/4k9m-a.md"))
 
+    def test_help_and_flag_like_titles_never_create_files(self) -> None:
+        before = set(self.ms.iterdir())
+        with self.assertRaises(ValueError):
+            records.new(records.MILESTONE, [], "--help", {}, directory=self.ms)
+        with self.assertRaises(ValueError):
+            records.new(records.MILESTONE, [], "   ", {}, directory=self.ms)
+        self.assertEqual(set(self.ms.iterdir()), before)
+
+        for argv in (
+            ["--help"],
+            ["-h"],
+            ["milestone", "--help"],
+            ["milestone", "new", "--help"],
+            ["issue", "new", "-h"],
+            ["suggest", "--help"],
+        ):
+            self.assertEqual(records.main(argv), 0, argv)
+        # Unknown flag on `new` exits with error 2 and creates nothing.
+        self.assertEqual(records.main(["milestone", "new", "--bogus"]), 2)
+        self.assertEqual(set(self.ms.iterdir()), before)
+        # `suggest` text containing "--help" as its message body is not hijacked as help.
+        self.assertFalse(records._wants_help(["suggest", "ISS-0001", "mentions --help in text"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
 ---
 id: MS-0021
 title: "Review P0 fixes, core correctness and server hardening"
-status: in-review
+status: done
 created: 2026-12-11
+closed: 2026-12-11
 ---
 
 # MS-0021 — Review P0 fixes, core correctness and server hardening

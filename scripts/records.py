@@ -794,6 +794,8 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
         issues_records: list[Record] | None = None,
         extra_names: Iterable[str] = (),
         rng: Callable[[str], str] = secrets.choice) -> Path:
+    if not title.strip() or title.startswith("-"):
+        raise ValueError(f"invalid title {title!r} (empty or starts with '-')")
     rid = next_id(kind, records, extra_names=extra_names, rng=rng)
     code = rid.split("-", 1)[1]
     title = title.replace('"', "'")
@@ -866,8 +868,21 @@ def _remote_names_for_alloc(kind: Kind, records: list[Record]) -> list[str]:
     return remote_names
 
 
+def _wants_help(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    if argv[0] in ("-h", "--help"):
+        return True
+    if argv[0] == "suggest":
+        return len(argv) == 2 and argv[1] in ("-h", "--help")
+    return any(a in ("-h", "--help") for a in argv[1:])
+
+
 def main(argv: list[str]) -> int:
     try:
+        if _wants_help(argv):
+            print(__doc__)
+            return 0
         if argv[:1] == ["check"]:
             records = load_all()
             errors = check(records) + check_open_goals(records) + check_adr_placeholders(records)
@@ -1006,6 +1021,9 @@ def main(argv: list[str]) -> int:
                     options[name] = value
             if options.get("milestone") and options["milestone"] not in {r.id for r in load(MILESTONE)}:
                 raise ValueError(f"milestone {options['milestone']!r} does not exist")
+            unknown = [a for a in args if a.startswith("-")]
+            if unknown:
+                raise ValueError(f"unknown option {unknown[0]!r}")
             if len(args) != 1:
                 raise ValueError("new takes one TITLE")
             issues_records = load(ISSUE) if kind is ADR and options.get("issue") else None
