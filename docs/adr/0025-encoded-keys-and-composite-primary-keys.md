@@ -5,6 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029]
 note: "(Phase 22); amended in Phase 29a (another format is `UnsupportedFormat`)"
+issues: [ISS-b5rm]
 ---
 
 # ADR-0025 — Encoded keys, composite primary keys and a `RowId` without a partition
@@ -148,3 +149,9 @@ while preserving prefix-free framing, and nullable `DESC` `NULL`s encode as `0xF
 in forward `DESC` scans and first in reverse `ASC` scans, matching `Order::Desc`). Primary keys
 remain ascending.
 
+### 2026-12-11, ISS-b5rm
+
+Decision 3 is amended by `ADR-0059`: `TableDef::primary_key` now permits `0` to `16` columns
+(empty for tables without a primary key), persisted via additive `CATALOG_KIND_VERSION_5`.
+`Key::of_row` and `TableDef::key_of` return `Option<Key>` (`None` when keyless), and `Key::encode`
+rejects keyless tables with `Error::InvalidQuery`.

@@ -1890,7 +1890,7 @@ fn compile_on_conflict(
             target_ids.sort();
             let mut pk_sorted = def.primary_key.clone();
             pk_sorted.sort();
-            if target_ids == pk_sorted {
+            if !pk_sorted.is_empty() && target_ids == pk_sorted {
                 ConflictArbiter::PrimaryKey
             } else if let Some(ix) = unique_ixs.iter().find(|ix| {
                 let mut ix_cols = ix.columns().to_vec();
@@ -1955,6 +1955,9 @@ fn probe_conflict_row(
     proposed: &Row,
 ) -> Result<Option<rizzdb_core::RowId>> {
     let probe_pk = || -> Result<Option<rizzdb_core::RowId>> {
+        if !def.has_primary_key() {
+            return Ok(None);
+        }
         let mut pk_vals = Vec::with_capacity(def.primary_key.len());
         for &cid in &def.primary_key {
             let v = proposed.slot(def, cid);
@@ -2402,6 +2405,90 @@ fn keys_matching(
     Ok(exec_select(txn, &select)?.to_rows())
 }
 
+fn row_ids_matching_keyless(
+    txn: &Txn<'_>,
+    table_id: rizzdb_core::TableId,
+    table: &str,
+    def: &rizzdb_core::TableDef,
+    filter: Option<&SqlExpr>,
+) -> Result<Vec<rizzdb_core::RowId>> {
+    let scanned = txn.scan(table_id)?;
+    if scanned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if filter.is_none() {
+        return Ok(scanned.into_iter().map(|(id, _)| id).collect());
+    }
+    let live: Vec<(ColumnId, String, rizzdb_core::DataType)> = def
+        .live_columns()
+        .map(|(cid, col)| (cid, col.name.clone(), col.data_type))
+        .collect();
+    let mut rid_col = "__rizzdb_rowid".to_owned();
+    let mut suffix = 0usize;
+    while live
+        .iter()
+        .any(|(_, name, _)| name.eq_ignore_ascii_case(&rid_col))
+    {
+        suffix += 1;
+        rid_col = format!("__rizzdb_rowid_{suffix}");
+    }
+    let mut meta: Vec<(String, rizzdb_core::DataType)> = Vec::with_capacity(live.len() + 1);
+    meta.push((rid_col.clone(), rizzdb_core::DataType::Int64));
+    for (_, name, dt) in &live {
+        meta.push((name.clone(), *dt));
+    }
+    let mut rows = Vec::with_capacity(scanned.len());
+    for (id, row) in scanned {
+        let mut vals = Vec::with_capacity(live.len() + 1);
+        vals.push(Value::Int64(id.sequence.cast_signed()));
+        for (cid, _, _) in &live {
+            vals.push(row.slot(def, *cid).clone());
+        }
+        rows.push(vals);
+    }
+    let vtable_name = format!("__rizzdb_dml_src_{}", table_id.get());
+    let select = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        items: vec![SelectItem::Column {
+            col: ColRef {
+                table: None,
+                column: rid_col,
+            },
+            alias: None,
+        }],
+        from: Some(TableRef {
+            name: vtable_name.clone(),
+            alias: Some(table.to_owned()),
+            subquery: None,
+            table_func: None,
+        }),
+        joins: Vec::new(),
+        filter: filter.cloned(),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_expr: None,
+        offset_expr: None,
+        unions: Vec::new(),
+    };
+    let rs = subquery::exec_select_with_virtual_table(
+        txn,
+        &vtable_name,
+        ResultSet::from_rows(meta, rows),
+        &select,
+    )?;
+    let mut ids = Vec::new();
+    for r in rs.to_rows() {
+        if let Some(Value::Int64(seq)) = r.first() {
+            ids.push(rizzdb_core::RowId::new(seq.cast_unsigned()));
+        }
+    }
+    Ok(ids)
+}
+
 enum DmlTarget {
     Empty,
     RowIds(Vec<rizzdb_core::RowId>),
@@ -2416,7 +2503,8 @@ enum DmlTarget {
 /// - Full-table scans on row-primary tables return `DmlTarget::RowScan` so the write executes
 ///   in one pass without re-reading evicted blocks.
 /// - Column-primary scans and selective index/range scans return matching `RowId`s directly.
-/// - Subqueries and expression filters outside the physical planner fall back to `keys_matching`.
+/// - Subqueries and expression filters outside the physical planner fall back to `keys_matching`
+///   (or `row_ids_matching_keyless` when the table has no primary key).
 fn plan_dml_target(
     txn: &Txn<'_>,
     table_id: rizzdb_core::TableId,
@@ -2433,7 +2521,15 @@ fn plan_dml_target(
     }
     let probe_col = filter
         .and_then(|f| first_filter_column(f, def))
-        .unwrap_or_else(|| def.columns[def.primary_key[0].index()].name.as_str());
+        .or_else(|| {
+            def.primary_key
+                .first()
+                .map(|c| def.columns[c.index()].name.as_str())
+        })
+        .or_else(|| def.live_columns().next().map(|(_, c)| c.name.as_str()))
+        .ok_or_else(|| Error::InvalidSchema {
+            message: format!("table {:?} has no live columns", def.name),
+        })?;
     let select = SelectStmt {
         ctes: Vec::new(),
         distinct: false,
@@ -2501,6 +2597,14 @@ fn plan_dml_target(
                 DmlTarget::RowIds(ids)
             });
         }
+    }
+    if !def.has_primary_key() {
+        let ids = row_ids_matching_keyless(txn, table_id, table, def, filter)?;
+        return Ok(if ids.is_empty() {
+            DmlTarget::Empty
+        } else {
+            DmlTarget::RowIds(ids)
+        });
     }
     let keys = keys_matching(txn, table, def, filter)?;
     let mut ids = Vec::with_capacity(keys.len());

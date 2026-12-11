@@ -77,7 +77,16 @@ pub(super) fn resolve_create_table_fks(
         let is_self_ref = pfk.parent_table.eq_ignore_ascii_case(table_name);
         let (parent_table, parent_cols, parent_types) = if is_self_ref {
             let pcols = match &pfk.parent_columns {
-                None => pk_ids.to_vec(),
+                None => {
+                    if pk_ids.is_empty() {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "there is no primary key for referenced table {table_name:?}"
+                            ),
+                        });
+                    }
+                    pk_ids.to_vec()
+                }
                 Some(names) => {
                     if names.is_empty() {
                         return Err(Error::InvalidQuery {
@@ -107,7 +116,7 @@ pub(super) fn resolve_create_table_fks(
                 }
             };
             let p_sorted = sorted_cols(&pcols);
-            let matches_unique = p_sorted == pk_sorted
+            let matches_unique = (!pk_sorted.is_empty() && p_sorted == pk_sorted)
                 || resolved_uniques
                     .iter()
                     .any(|(_, ucols)| sorted_cols(ucols) == p_sorted);
@@ -128,7 +137,17 @@ pub(super) fn resolve_create_table_fks(
             let parent_tid = ro.table(&pfk.parent_table)?;
             let parent_def = ro.table_def(parent_tid)?;
             let pcols = match &pfk.parent_columns {
-                None => parent_def.primary_key.clone(),
+                None => {
+                    if !parent_def.has_primary_key() {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "there is no primary key for referenced table {:?}",
+                                parent_def.name
+                            ),
+                        });
+                    }
+                    parent_def.primary_key.clone()
+                }
                 Some(names) => {
                     if names.is_empty() {
                         return Err(Error::InvalidQuery {
@@ -157,7 +176,7 @@ pub(super) fn resolve_create_table_fks(
             };
             let p_sorted = sorted_cols(&pcols);
             let parent_pk_sorted = sorted_cols(&parent_def.primary_key);
-            let matches_unique = p_sorted == parent_pk_sorted
+            let matches_unique = (!parent_pk_sorted.is_empty() && p_sorted == parent_pk_sorted)
                 || ro
                     .indexes_of(parent_tid)
                     .iter()
@@ -287,7 +306,7 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
         return Ok(());
     }
     let target_sorted = sorted_cols(&idx.columns());
-    if sorted_cols(&parent_def.primary_key) == target_sorted {
+    if parent_def.has_primary_key() && sorted_cols(&parent_def.primary_key) == target_sorted {
         return Ok(());
     }
     let other_unique_exists = txn.indexes_of(parent_def.id).iter().any(|other| {
@@ -340,7 +359,7 @@ fn parent_key_exists(
 ) -> Result<bool> {
     let parent_def = txn.table_def(parent_table)?;
     // Fast path 1: referenced columns match the parent's PRIMARY KEY (in any permutation).
-    if parent_columns.len() == parent_def.primary_key.len() {
+    if parent_def.has_primary_key() && parent_columns.len() == parent_def.primary_key.len() {
         let mut pk_vals = Vec::with_capacity(parent_def.primary_key.len());
         let mut all_matched = true;
         for &pk_col in &parent_def.primary_key {

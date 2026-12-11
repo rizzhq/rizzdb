@@ -198,7 +198,7 @@ fn commit(
         return; // a commit that does not touch the table applies nothing
     }
     let now = crate::table::coverage_of(reference).upper;
-    let prevs: Vec<Option<(u32, Key)>> = mutations
+    let prevs: Vec<Option<(u32, Option<Key>)>> = mutations
         .iter()
         .map(|m| {
             let old = reference.get(now, m.row_id).unwrap()?;
@@ -212,7 +212,10 @@ fn commit(
         .map(|(m, p)| Applied {
             mutation: m,
             row: crate::authority::put_row(m),
-            prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
+            prev: p.as_ref().map(|(len, key)| Prev {
+                len: *len,
+                key: key.as_ref(),
+            }),
             index: &[],
         })
         .collect();
@@ -783,7 +786,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
             row: crate::authority::put_row(&m),
             prev: Some(Prev {
                 len: 3,
-                key: &other,
+                key: Some(&other),
             }),
             index: &[],
         }],

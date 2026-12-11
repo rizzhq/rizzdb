@@ -671,7 +671,9 @@ impl Model {
         for ((table, _), op) in &txn.writes {
             if let WriteOp::Insert(row) = op {
                 let def = self.table_def(txn.snapshot.catalog_version, *table)?;
-                inserted_keys.insert((*table, key_values(def, row)));
+                if def.has_primary_key() {
+                    inserted_keys.insert((*table, key_values(def, row)));
+                }
             }
         }
         for (table, key) in inserted_keys {
@@ -799,24 +801,28 @@ impl Model {
                     chain.last().unwrap().commit_ts <= self.visible_ts,
                     "{id:?}: version after visible_ts"
                 );
-                let key = self.key_of_row(def, *table, *id);
-                for v in chain {
-                    if let Some(row) = &v.row {
-                        assert_eq!(key_values(def, row), key, "{id:?}: key changed");
+                if def.has_primary_key() {
+                    let key = self.key_of_row(def, *table, *id);
+                    for v in chain {
+                        if let Some(row) = &v.row {
+                            assert_eq!(key_values(def, row), key, "{id:?}: key changed");
+                        }
                     }
                 }
             }
-            let mut ts = Timestamp::ZERO;
-            while ts <= self.visible_ts {
-                let live = self.committed_at(*table, ts);
-                let keys: BTreeSet<Vec<Value>> =
-                    live.values().map(|r| key_values(def, r)).collect();
-                assert_eq!(
-                    keys.len(),
-                    live.len(),
-                    "table {table}: duplicate key at {ts}"
-                );
-                ts = ts.next();
+            if def.has_primary_key() {
+                let mut ts = Timestamp::ZERO;
+                while ts <= self.visible_ts {
+                    let live = self.committed_at(*table, ts);
+                    let keys: BTreeSet<Vec<Value>> =
+                        live.values().map(|r| key_values(def, r)).collect();
+                    assert_eq!(
+                        keys.len(),
+                        live.len(),
+                        "table {table}: duplicate key at {ts}"
+                    );
+                    ts = ts.next();
+                }
             }
         }
     }
@@ -907,7 +913,7 @@ impl ModelTxn {
     pub fn insert(&mut self, m: &mut Model, table: TableId, row: Row) -> Result<RowId> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         def.check_row(&row)?;
-        if self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
+        if def.has_primary_key() && self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
         self.unique_check(m, table, None, &row)?;
@@ -928,7 +934,7 @@ impl ModelTxn {
     pub fn insert_as(&mut self, m: &mut Model, table: TableId, id: RowId, row: Row) -> Result<()> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         def.check_row(&row)?;
-        if self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
+        if def.has_primary_key() && self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
         self.unique_check(m, table, None, &row)?;
@@ -1256,7 +1262,7 @@ fn in_key_order(def: &TableDef, rows: Vec<(RowId, Row)>, range: &KeyRange) -> Ve
     }
     let mut rows: Vec<_> = rows
         .into_iter()
-        .filter(|(_, row)| range.contains(&def.key_of(row)))
+        .filter(|(_, row)| def.key_of(row).is_some_and(|k| range.contains(&k)))
         .collect();
     rows.sort_by_key(|(_, row)| key_values(def, row));
     rows

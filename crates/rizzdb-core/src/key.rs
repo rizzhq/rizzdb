@@ -215,10 +215,15 @@ impl Key {
     ///
     /// # Errors
     ///
-    /// `ArityMismatch` unless `values.len() == def.primary_key.len()`; `TypeMismatch` (naming
-    /// the key column) for a value its column's type does not admit; `NullViolation` (naming
-    /// it) for NULL.
+    /// `InvalidQuery` if `def` has no primary key; `ArityMismatch` unless
+    /// `values.len() == def.primary_key.len()`; `TypeMismatch` (naming the key column) for a value
+    /// its column's type does not admit; `NullViolation` (naming it) for NULL.
     pub fn encode(def: &TableDef, values: &[Value]) -> Result<Key> {
+        if def.primary_key.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: format!("table {:?} has no primary key", def.name),
+            });
+        }
         if values.len() != def.primary_key.len() {
             return Err(Error::ArityMismatch {
                 expected: def.primary_key.len(),
@@ -232,13 +237,17 @@ impl Key {
         Key::encode_checked(types, values).map_err(|e| key_column_error(def, e))
     }
 
-    /// The key of a row that passed `TableDef::check_row` (no checks beyond `debug_assert`s).
+    /// The key of a row that passed `TableDef::check_row` (no checks beyond `debug_assert`s), or
+    /// `None` if `def` has no primary key.
     ///
     /// # Panics
     ///
     /// Panics if the row is shorter than a key column's slot, or for a key slot that holds no
     /// key value (`NULL`, `Float64`, `Json`).
-    pub fn of_row(def: &TableDef, row: &Row) -> Key {
+    pub fn of_row(def: &TableDef, row: &Row) -> Option<Key> {
+        if def.primary_key.is_empty() {
+            return None;
+        }
         let values = row.values();
         let mut out = KeyBuf::new();
         for c in &def.primary_key {
@@ -249,12 +258,15 @@ impl Key {
             );
             push_component(&mut out, v);
         }
-        out.into_key()
+        Some(out.into_key())
     }
 
-    /// The key's values, one per key column of `def`; `None` if the bytes are not a key of
-    /// `def` (corruption reporting).
+    /// The key's values, one per key column of `def`; `None` if `def` has no primary key or the
+    /// bytes are not a key of `def` (corruption reporting).
     pub fn decode(&self, def: &TableDef) -> Option<Vec<Value>> {
+        if def.primary_key.is_empty() {
+            return None;
+        }
         self.decode_typed(&def.key_types())
     }
 

@@ -990,13 +990,15 @@ impl LsmAuthority {
                         reason,
                     })?;
                 group_data_bytes += rlen;
-                if keys_strictly_ascending
-                    && let Some((prev, _)) = keys.last()
-                    && key <= *prev
-                {
-                    keys_strictly_ascending = false;
+                if let Some(key) = key {
+                    if keys_strictly_ascending
+                        && let Some((prev, _)) = keys.last()
+                        && key <= *prev
+                    {
+                        keys_strictly_ascending = false;
+                    }
+                    keys.push((key, seq));
                 }
-                keys.push((key, seq));
                 seq += 1;
             }
             // Encode the final partial group inline while workers complete earlier groups.
@@ -1039,13 +1041,15 @@ impl LsmAuthority {
                 if w.bytes() >= target {
                     row_runs.push(row_writer.take().expect("open").finish()?);
                 }
-                if keys_strictly_ascending
-                    && let Some((prev, _)) = keys.last()
-                    && key <= *prev
-                {
-                    keys_strictly_ascending = false;
+                if let Some(key) = key {
+                    if keys_strictly_ascending
+                        && let Some((prev, _)) = keys.last()
+                        && key <= *prev
+                    {
+                        keys_strictly_ascending = false;
+                    }
+                    keys.push((key, seq));
                 }
-                keys.push((key, seq));
                 seq += 1;
             }
         }

@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: []
+issues: [ISS-b5rm]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -67,3 +67,12 @@ without leaking into the storage engine or causing SQL syntax conflicts with Riz
   move from planned to supported.
 - Non-goals are documented up front so users never confuse ORM-adapter convenience with PostgreSQL
   internals.
+
+## Amendments
+
+### 2026-12-11, ISS-b5rm
+
+Decision 2 no longer lists tables without `PRIMARY KEY` as a non-goal: RizzDB now supports keyless
+tables natively via optional `Tree::Keys` (`ADR-0059`), leaving `Tree::Keys` empty and preserving
+`RowId`-based MVCC Snapshot Isolation and multiset SQL semantics without introducing PostgreSQL
+`ctid` or hidden columns.

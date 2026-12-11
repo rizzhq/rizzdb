@@ -400,8 +400,7 @@ impl Reader for ScanOnlyReader<'_, '_> {
         let def = self.table_def(t)?;
         let target = Key::encode(&def, key)?;
         for (id, row) in self.scan(t)? {
-            let rk = Key::of_row(&def, &row);
-            if rk == target {
+            if Key::of_row(&def, &row).as_ref() == Some(&target) {
                 return Ok(Some((id, row)));
             }
         }
@@ -412,8 +411,9 @@ impl Reader for ScanOnlyReader<'_, '_> {
         let def = self.table_def(t)?;
         let mut matched: Vec<(Key, RowId, Row)> = Vec::new();
         for (id, row) in self.scan(t)? {
-            let rk = Key::of_row(&def, &row);
-            if range.contains(&rk) {
+            if let Some(rk) = Key::of_row(&def, &row)
+                && range.contains(&rk)
+            {
                 matched.push((rk, id, row));
             }
         }

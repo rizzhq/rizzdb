@@ -176,7 +176,7 @@ impl Versions {
         let key = chain
             .front()
             .and_then(|v| v.row.as_ref())
-            .map(|r| def.key_of(r));
+            .and_then(|r| def.key_of(r));
         stats.versions_removed += n;
         // A `VecDeque`: removing the prefix does not move the kept tail (review of items
         // 6b–10, finding 5).
@@ -253,7 +253,7 @@ impl Versions {
         // The engine's bookkeeping of the superseded version (`Applied::prev`).
         let expected = live.map(|old| (size(Some(old)), def.key_of(old)));
         assert_eq!(
-            prev.map(|p| (u64::from(p.len), p.key.clone())),
+            prev.map(|p| (u64::from(p.len), p.key.cloned())),
             expected,
             "engine bug: table {} {:?}: Applied::prev differs from the chain",
             def.id,
@@ -287,19 +287,20 @@ impl Versions {
                     def.id,
                     m.row_id
                 );
-                let key = def.key_of(row);
-                let owner = self.keys.get(&key).into_iter().flatten().find(|id| {
-                    self.rows
-                        .get(id)
-                        .and_then(VecDeque::back)
-                        .is_some_and(|v| v.row.is_some())
-                });
-                assert!(
-                    owner.is_none(),
-                    "engine bug: table {} insert of {:?} with key {key:?}, held by {owner:?}",
-                    def.id,
-                    m.row_id
-                );
+                if let Some(key) = def.key_of(row) {
+                    let owner = self.keys.get(&key).into_iter().flatten().find(|id| {
+                        self.rows
+                            .get(id)
+                            .and_then(VecDeque::back)
+                            .is_some_and(|v| v.row.is_some())
+                    });
+                    assert!(
+                        owner.is_none(),
+                        "engine bug: table {} insert of {:?} with key {key:?}, held by {owner:?}",
+                        def.id,
+                        m.row_id
+                    );
+                }
             }
         }
     }
@@ -421,10 +422,16 @@ impl RefAuthority {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
         let v = &mut **guard;
         let key = self.def.key_of(&row);
-        if v.rows.contains_key(&id) || v.owner(v.applied_through, &key).0.is_some() {
+        if v.rows.contains_key(&id)
+            || key
+                .as_ref()
+                .is_some_and(|k| v.owner(v.applied_through, k).0.is_some())
+        {
             return false;
         }
-        v.keys.entry(key).or_default().insert(id);
+        if let Some(key) = key {
+            v.keys.entry(key).or_default().insert(id);
+        }
         v.version_count += 1;
         v.live_bytes += size(Some(&row));
         v.rows.insert(
@@ -456,7 +463,7 @@ impl RefAuthority {
     /// **Tests:** [`ApplySink::apply`] with each mutation's `prev` read from the chains (what
     /// `Txn::prepare` computes from the transaction's reads).
     pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
-        let prevs: Vec<Option<(u32, rizzdb_core::Key)>> = {
+        let prevs: Vec<Option<(u32, Option<rizzdb_core::Key>)>> = {
             let v = rizzdb_base::sync::read(&self.versions);
             mutations
                 .iter()
@@ -473,7 +480,10 @@ impl RefAuthority {
             .map(|(m, p)| Applied {
                 mutation: m,
                 row: crate::authority::put_row(m),
-                prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
+                prev: p.as_ref().map(|(len, key)| Prev {
+                    len: *len,
+                    key: key.as_ref(),
+                }),
                 index: &[],
             })
             .collect();
@@ -997,10 +1007,9 @@ impl ApplySink for RefAuthority {
                 m.row_id
             );
             let row = applied.row.map(|row| {
-                v.keys
-                    .entry(self.def.key_of(row))
-                    .or_default()
-                    .insert(m.row_id);
+                if let Some(key) = self.def.key_of(row) {
+                    v.keys.entry(key).or_default().insert(m.row_id);
+                }
                 row.clone()
             });
             // The new entries (a detached index's delta is skipped).
@@ -1614,14 +1623,18 @@ mod tests {
         .unwrap();
         let key = a
             .def()
-            .key_of(&Row::new(vec![Value::Int64(0), Value::Int64(1)]));
+            .key_of(&Row::new(vec![Value::Int64(0), Value::Int64(1)]))
+            .unwrap();
         let second = put(2);
         a.apply(
             Timestamp::new(3),
             &[Applied {
                 mutation: &second,
                 row: crate::authority::put_row(&second),
-                prev: Some(Prev { len, key: &key }),
+                prev: Some(Prev {
+                    len,
+                    key: Some(&key),
+                }),
                 index: &[],
             }],
         );
@@ -1634,7 +1647,7 @@ mod tests {
                     row: crate::authority::put_row(&third),
                     prev: Some(Prev {
                         len: len + 1,
-                        key: &key,
+                        key: Some(&key),
                     }),
                     index: &[],
                 }],

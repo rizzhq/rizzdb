@@ -25,9 +25,10 @@ pub(crate) enum WriteOp {
     /// The new row and the encoded length of the committed version it supersedes (the one
     /// the transaction read at `read_ts`; passed to `Applied::prev`).
     Update(Row, u32),
-    /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR-0017,
-    /// 0025), and the encoded length of the committed version it supersedes.
-    Delete(Key, u32),
+    /// Carries the encoded key of the deleted row if the table has a primary key, read when the
+    /// transaction saw it (ADR-0017, ADR-0025), and the encoded length of the committed version
+    /// it supersedes.
+    Delete(Option<Key>, u32),
     /// A partial-column update of a committed row (ADR-0027). The after-image, the
     /// changed slots (ascending, no key column), the superseded version's encoded length and
     /// its commit timestamp (the record's `base_ts`).

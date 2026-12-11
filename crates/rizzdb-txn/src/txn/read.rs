@@ -9,6 +9,15 @@ use rizzdb_core::{
 use super::{Conformer, Overlaid, ProjectedRow, Txn, WriteOp, encoded_len, overlay, sorted_ids};
 use crate::table::{Projection, Table, TableReader};
 
+fn require_pk(def: &rizzdb_core::TableDef) -> Result<()> {
+    if def.has_primary_key() {
+        return Ok(());
+    }
+    Err(Error::InvalidQuery {
+        message: format!("table {:?} has no primary key", def.name),
+    })
+}
+
 impl<'e> Txn<'e> {
     /// The overlaid row with this id.
     ///
@@ -526,6 +535,7 @@ impl<'e> Txn<'e> {
     ) -> Result<Option<Vec<Value>>> {
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            require_pk(&def)?;
             if range.is_empty() {
                 return Ok(None);
             }
@@ -575,7 +585,9 @@ impl<'e> Txn<'e> {
                     | crate::txn::WriteOp::Patch(row, ..) => row,
                     crate::txn::WriteOp::Delete(..) => continue,
                 };
-                let key = def.key_of(row);
+                let Some(key) = def.key_of(row) else {
+                    continue;
+                };
                 if !range.contains(&key) {
                     continue;
                 }
@@ -648,7 +660,8 @@ impl<'e> Txn<'e> {
             return Ok(Some(Vec::new()));
         }
         self.guarded(Some(t), || {
-            let _ = self.def_of(t)?;
+            let def = self.def_of(t)?;
+            require_pk(def)?;
             let authority = self.reader_of(t);
             let mut cursor: Option<Key> = None;
             let mut chunk_size = limit.saturating_mul(8).clamp(256, 8192);
@@ -707,6 +720,7 @@ impl<'e> Txn<'e> {
         rev: bool,
         limit: Option<usize>,
     ) -> Result<Vec<(Key, RowId, Option<Row>)>> {
+        require_pk(def)?;
         if range.is_empty() || limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -749,8 +763,9 @@ impl<'e> Txn<'e> {
         {
             match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    let key = def.key_of(row);
-                    if range.contains(&key) {
+                    if let Some(key) = def.key_of(row)
+                        && range.contains(&key)
+                    {
                         committed.push((key, *id, Some(row.clone())));
                     }
                 }
@@ -1279,6 +1294,7 @@ impl<'e> Txn<'e> {
         }
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            require_pk(&def)?;
             crate::chunked::column_positions(&def, columns, &[])?;
             let mut out = Batch {
                 row_ids: Vec::new(),
@@ -1648,6 +1664,7 @@ impl<'e> Txn<'e> {
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         let store = &*self.catalog;
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        require_pk(def)?;
         if range.is_empty() {
             return Ok(Vec::new());
         }
@@ -1683,7 +1700,7 @@ impl<'e> Txn<'e> {
         }
         let def = self.def_of(t)?;
         let mut rows = overlay(committed, &self.writes, t, |row| {
-            range.contains(&def.key_of(row))
+            def.key_of(row).is_some_and(|k| range.contains(&k))
         });
         // Key order is the order of the key columns' value tuples (ADR-0025's order
         // property): sort by them, without encoding a key per row.

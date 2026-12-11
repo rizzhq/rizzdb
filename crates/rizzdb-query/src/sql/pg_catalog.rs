@@ -794,10 +794,12 @@ impl CatalogFnGuard {
         let mut snap = CatalogFnSnapshot::default();
         for def in &tables {
             snap.table_names.insert(table_oid(def.id), def.name.clone());
-            snap.index_defs
-                .insert(pk_index_oid(def.id), format_pk_indexdef(def));
-            snap.constraint_defs
-                .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
+            if def.has_primary_key() {
+                snap.index_defs
+                    .insert(pk_index_oid(def.id), format_pk_indexdef(def));
+                snap.constraint_defs
+                    .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
+            }
             for ix in reader.indexes_of(def.id) {
                 snap.index_defs
                     .insert(sec_index_oid(ix.id), format_sec_indexdef(def, &ix));
@@ -1085,12 +1087,14 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         Value::Null,
                     ]);
                     // Implicit primary-key index entry (`relkind = 'i'`).
-                    rows.push(pg_class_index_row(
-                        pk_index_oid(def.id),
-                        &format!("{}_pkey", def.name),
-                        def.primary_key.len() as i64,
-                        est,
-                    ));
+                    if def.has_primary_key() {
+                        rows.push(pg_class_index_row(
+                            pk_index_oid(def.id),
+                            &format!("{}_pkey", def.name),
+                            def.primary_key.len() as i64,
+                            est,
+                        ));
+                    }
                     // Secondary index entries (`relkind = 'i'`).
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(pg_class_index_row(
@@ -1147,15 +1151,17 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     let relid = table_oid(def.id);
-                    let pk_attnums: Vec<i64> =
-                        def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
-                    rows.push(pg_index_row(
-                        pk_index_oid(def.id),
-                        relid,
-                        &pk_attnums,
-                        true,
-                        true,
-                    ));
+                    if def.has_primary_key() {
+                        let pk_attnums: Vec<i64> =
+                            def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
+                        rows.push(pg_index_row(
+                            pk_index_oid(def.id),
+                            relid,
+                            &pk_attnums,
+                            true,
+                            true,
+                        ));
+                    }
                     for ix in self.inner.indexes_of(def.id) {
                         let attnums: Vec<i64> =
                             ix.columns().iter().map(|&c| attnum_of(def, c)).collect();
@@ -1175,32 +1181,34 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     let relid = table_oid(def.id);
-                    let pk_attnums: Vec<i64> =
-                        def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
-                    // PRIMARY KEY constraint (`contype = 'p'`).
-                    rows.push(vec![
-                        Value::Int64(pk_con_oid(def.id)),
-                        Value::text(&format!("{}_pkey", def.name)),
-                        Value::Int64(OID_NS_PUBLIC),
-                        Value::text("p"),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(true),
-                        Value::Int64(relid),
-                        Value::Int64(0),
-                        Value::Int64(pk_index_oid(def.id)),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::text(" "),
-                        Value::text(" "),
-                        Value::text(" "),
-                        Value::Bool(true),
-                        Value::Int64(0),
-                        Value::Bool(true),
-                        Value::text(&format_int2_array(&pk_attnums)),
-                        Value::Null,
-                        Value::Null,
-                    ]);
+                    if def.has_primary_key() {
+                        let pk_attnums: Vec<i64> =
+                            def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
+                        // PRIMARY KEY constraint (`contype = 'p'`).
+                        rows.push(vec![
+                            Value::Int64(pk_con_oid(def.id)),
+                            Value::text(&format!("{}_pkey", def.name)),
+                            Value::Int64(OID_NS_PUBLIC),
+                            Value::text("p"),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Bool(true),
+                            Value::Int64(relid),
+                            Value::Int64(0),
+                            Value::Int64(pk_index_oid(def.id)),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::text(" "),
+                            Value::text(" "),
+                            Value::text(" "),
+                            Value::Bool(true),
+                            Value::Int64(0),
+                            Value::Bool(true),
+                            Value::text(&format_int2_array(&pk_attnums)),
+                            Value::Null,
+                            Value::Null,
+                        ]);
+                    }
                     // UNIQUE constraints backed by unique indexes (`contype = 'u'`).
                     for ix in self.inner.indexes_of(def.id) {
                         if !ix.is_unique() {
@@ -1266,7 +1274,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     for (k, fk) in def.constraints.foreign_keys.iter().enumerate() {
                         let c_attnums: Vec<i64> =
                             fk.columns.iter().map(|&c| attnum_of(def, c)).collect();
-                        let p_attnums: Vec<i64> = match by_id.get(&fk.parent_table) {
+                        let pdef = by_id.get(&fk.parent_table).copied();
+                        let p_attnums: Vec<i64> = match pdef {
                             Some(pdef) => fk
                                 .parent_columns
                                 .iter()
@@ -1275,8 +1284,36 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             None => fk
                                 .parent_columns
                                 .iter()
-                                .map(|&c| i64::from(c.get()) + 1)
+                                .map(|c| i64::from(c.get()) + 1)
                                 .collect(),
+                        };
+                        let fk_indid = {
+                            let mut target_sorted = fk.parent_columns.clone();
+                            target_sorted.sort_unstable();
+                            let matches_pk = pdef.is_some_and(|p| {
+                                if !p.has_primary_key() {
+                                    return false;
+                                }
+                                let mut pk_s = p.primary_key.clone();
+                                pk_s.sort_unstable();
+                                pk_s == target_sorted
+                            });
+                            if matches_pk {
+                                pk_index_oid(fk.parent_table)
+                            } else {
+                                self.inner
+                                    .indexes_of(fk.parent_table)
+                                    .into_iter()
+                                    .find(|ix| {
+                                        if !ix.is_unique() {
+                                            return false;
+                                        }
+                                        let mut ix_s = ix.columns().to_vec();
+                                        ix_s.sort_unstable();
+                                        ix_s == target_sorted
+                                    })
+                                    .map_or(0, |ix| sec_index_oid(ix.id))
+                            }
                         };
                         rows.push(vec![
                             Value::Int64(fk_con_oid(def.id, k)),
@@ -1288,7 +1325,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Int64(relid),
                             Value::Int64(0),
-                            Value::Int64(pk_index_oid(fk.parent_table)),
+                            Value::Int64(fk_indid),
                             Value::Int64(0),
                             Value::Int64(table_oid(fk.parent_table)),
                             Value::text(fk_action_code(fk.on_update)),
@@ -1346,13 +1383,15 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgIndexes => {
                 let mut rows = Vec::new();
                 for def in &tables {
-                    rows.push(vec![
-                        Value::text("public"),
-                        Value::text(&def.name),
-                        Value::text(&format!("{}_pkey", def.name)),
-                        Value::Null,
-                        Value::text(&format_pk_indexdef(def)),
-                    ]);
+                    if def.has_primary_key() {
+                        rows.push(vec![
+                            Value::text("public"),
+                            Value::text(&def.name),
+                            Value::text(&format!("{}_pkey", def.name)),
+                            Value::Null,
+                            Value::text(&format_pk_indexdef(def)),
+                        ]);
+                    }
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(vec![
                             Value::text("public"),
@@ -1486,18 +1525,20 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoTableConstraints => {
                 let mut rows = Vec::new();
                 for def in &tables {
-                    rows.push(vec![
-                        Value::text("rizzdb"),
-                        Value::text("public"),
-                        Value::text(&format!("{}_pkey", def.name)),
-                        Value::text("rizzdb"),
-                        Value::text("public"),
-                        Value::text(&def.name),
-                        Value::text("PRIMARY KEY"),
-                        Value::text("NO"),
-                        Value::text("NO"),
-                        Value::text("YES"),
-                    ]);
+                    if def.has_primary_key() {
+                        rows.push(vec![
+                            Value::text("rizzdb"),
+                            Value::text("public"),
+                            Value::text(&format!("{}_pkey", def.name)),
+                            Value::text("rizzdb"),
+                            Value::text("public"),
+                            Value::text(&def.name),
+                            Value::text("PRIMARY KEY"),
+                            Value::text("NO"),
+                            Value::text("NO"),
+                            Value::text("YES"),
+                        ]);
+                    }
                     for ix in self.inner.indexes_of(def.id) {
                         if !ix.is_unique() {
                             continue;
@@ -1609,10 +1650,36 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     for fk in &def.constraints.foreign_keys {
-                        let parent_con = by_id
-                            .get(&fk.parent_table)
-                            .map(|p| format!("{}_pkey", p.name))
-                            .unwrap_or_else(|| "unknown_pkey".to_owned());
+                        let mut target_sorted = fk.parent_columns.clone();
+                        target_sorted.sort_unstable();
+                        let pdef = by_id.get(&fk.parent_table).copied();
+                        let matches_pk = pdef.is_some_and(|p| {
+                            if !p.has_primary_key() {
+                                return false;
+                            }
+                            let mut pk_s = p.primary_key.clone();
+                            pk_s.sort_unstable();
+                            pk_s == target_sorted
+                        });
+                        let parent_con = if matches_pk {
+                            pdef.map(|p| format!("{}_pkey", p.name))
+                                .unwrap_or_else(|| "unknown_pkey".to_owned())
+                        } else {
+                            self.inner
+                                .indexes_of(fk.parent_table)
+                                .into_iter()
+                                .find(|ix| {
+                                    if !ix.is_unique() {
+                                        return false;
+                                    }
+                                    let mut ix_s = ix.columns().to_vec();
+                                    ix_s.sort_unstable();
+                                    ix_s == target_sorted
+                                })
+                                .map(|ix| ix.name)
+                                .or_else(|| pdef.map(|p| format!("{}_pkey", p.name)))
+                                .unwrap_or_else(|| "unknown_pkey".to_owned())
+                        };
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text("public"),

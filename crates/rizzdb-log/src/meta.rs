@@ -230,6 +230,9 @@ impl CatalogView for DurableMeta {
 /// it knows it). The key is its column values' `Debug` forms, one bare and several in
 /// parentheses; a put whose row lacks a key slot (an invalid row) names none.
 pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) -> String {
+    if def.primary_key.is_empty() && key.is_none() {
+        return format!("table {} {:?}, {:?}", def.id, def.name, m.row_id);
+    }
     let key = key.map(|v| format!("{v:?}")).or(match &m.op {
         MutationOp::Put(row) => {
             let values: Option<Vec<String>> = def
