@@ -337,6 +337,8 @@ struct ExtraFaults {
     fail_read_prefix: Option<String>,
     fail_opens: f64,
     fail_open_prefix: Option<String>,
+    fail_syncs_survived: f64,
+    fail_sync_survived_prefix: Option<String>,
     halt_trigger: Option<(&'static str, String)>,
 }
 
@@ -698,6 +700,19 @@ impl SimVfs {
     /// Makes every `sync` of a file whose current name starts with `prefix` fail (test helper).
     pub fn fail_syncs_matching(&self, prefix: &str) {
         self.state().fail_sync_prefix = Some(prefix.to_owned());
+    }
+
+    /// Makes `sync`, `sync_data`, and `sync_dir` fail with probability `p` while still persisting
+    /// the written bytes / pending directory operations to durable state ("sync failed, data
+    /// survived"; `ADR-0011`).
+    pub fn fail_syncs_survived(&self, p: f64) {
+        self.state().extra.fail_syncs_survived = p;
+    }
+
+    /// Makes every `sync` / `sync_data` of a file whose current name starts with `prefix` fail
+    /// while still persisting the written bytes to durable state ("sync failed, data survived").
+    pub fn fail_syncs_survived_matching(&self, prefix: &str) {
+        self.state().extra.fail_sync_survived_prefix = Some(prefix.to_owned());
     }
 
     /// Simulates persistent `ENOSPC`: while `on`, every `create`, `create_preallocated`, and
@@ -1259,6 +1274,15 @@ impl Vfs for SimVfs {
     fn sync_dir(&self) -> Result<()> {
         let mut inner = self.state();
         Self::begin(&mut inner, "sync_dir", "")?;
+        let p_survived = inner.extra.fail_syncs_survived;
+        if p_survived > 0.0 && inner.rng.random_bool(p_survived) {
+            inner.apply_pending();
+            return Err(Error::Io {
+                op: "sync_dir",
+                file: String::new(),
+                message: "injected (data survived)".to_owned(),
+            });
+        }
         let p = inner.fail_syncs;
         if p > 0.0 && inner.rng.random_bool(p) {
             return Err(Error::Io {
@@ -1515,12 +1539,19 @@ fn sync_file(vfs: &SimVfs, id: FileId, op: &'static str) -> Result<()> {
     let mut inner = vfs.state();
     let name = inner.files[&id].name.clone();
     SimVfs::begin(&mut inner, op, &name)?;
+    let p_survived = inner.extra.fail_syncs_survived;
+    let matches_survived = inner
+        .extra
+        .fail_sync_survived_prefix
+        .as_ref()
+        .is_some_and(|prefix| name.starts_with(prefix));
+    let fail_survived = matches_survived || (p_survived > 0.0 && inner.rng.random_bool(p_survived));
     let p = inner.fail_syncs;
     let matches = inner
         .fail_sync_prefix
         .as_ref()
         .is_some_and(|prefix| name.starts_with(prefix));
-    let fail = matches || (p > 0.0 && inner.rng.random_bool(p));
+    let fail = !fail_survived && (matches || (p > 0.0 && inner.rng.random_bool(p)));
     let file = inner.files.get_mut(&id).expect("open file exists");
     if fail {
         let start = file
@@ -1551,6 +1582,13 @@ fn sync_file(vfs: &SimVfs, id: FileId, op: &'static str) -> Result<()> {
     }
     let len = file.current.len();
     inner.holds.len = len;
+    if fail_survived {
+        return Err(Error::Io {
+            op,
+            file: name,
+            message: "injected (data survived)".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -2241,5 +2279,38 @@ mod tests {
         assert!(vfs.halted());
         assert!(format!("{err}").contains("halted"));
         assert!(run.append(b"after-halt").is_err());
+    }
+
+    #[test]
+    fn sync_failed_data_survived_persists_bytes_across_crash() {
+        let vfs = SimVfs::new(43);
+        let mut f = vfs.create("MANIFEST-0001").unwrap();
+        f.append(b"header").unwrap();
+        f.sync_data().unwrap();
+        vfs.sync_dir().unwrap();
+
+        vfs.fail_syncs_survived_matching("MANIFEST-");
+        f.append(b"-survived-frame").unwrap();
+        let err = f.sync_data().unwrap_err();
+        assert!(matches!(err, Error::Io { .. }));
+        drop(f);
+
+        let crashed = vfs.crash(1);
+        let got = crashed
+            .open_read("MANIFEST-0001")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(got, b"header-survived-frame");
+
+        // Also verify sync_dir survived failure persists pending creates.
+        vfs.clear_faults();
+        let mut g = vfs.create("other.dat").unwrap();
+        g.append(b"ok").unwrap();
+        g.sync().unwrap();
+        vfs.fail_syncs_survived(1.0);
+        assert!(vfs.sync_dir().is_err());
+        let crashed2 = vfs.crash(2);
+        assert!(crashed2.exists("other.dat").unwrap());
     }
 }
