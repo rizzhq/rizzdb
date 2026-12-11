@@ -1255,6 +1255,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         }
     }
 
@@ -1572,6 +1573,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 0, std::sync::Arc::default());
         let put = RowMutation {

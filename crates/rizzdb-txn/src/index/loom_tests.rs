@@ -203,6 +203,7 @@ pub(crate) fn setup_with(
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let mut store = CatalogSnapshot::default();
     let authority = std::sync::Arc::new(crate::Table::new(

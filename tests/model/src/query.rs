@@ -403,6 +403,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         }
     }
 

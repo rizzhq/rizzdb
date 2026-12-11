@@ -845,6 +845,7 @@ fn fixture_index_files_load_as_the_model() {
         primary_key: vec![ColumnId::ZERO],
         storage: rizzdb_core::TableStorage::Reference,
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let index = IndexDef {
         id: IndexId::ZERO,

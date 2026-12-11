@@ -17,7 +17,7 @@ use rizzdb_query::{
     MemoryReservation, PreparedDescription, PreparedSql, QueryMemoryPool, SqlResult,
     estimate_result_set_bytes,
 };
-use rizzdb_txn::{BackupOptions, Engine, OwnedTxn, Session};
+use rizzdb_txn::{BackupOptions, Engine, OwnedTxn, Session, TxnSavepoint};
 
 use crate::scram::{ScramChallenge, constant_time_eq, random_cancel_key};
 use crate::wire::{
@@ -48,6 +48,9 @@ enum ControlCommand {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     Set {
         param: String,
         value: Option<String>,
@@ -64,7 +67,10 @@ enum ControlCommand {
 
 impl ControlCommand {
     fn is_txn_end(&self) -> bool {
-        matches!(self, Self::Commit | Self::Rollback)
+        matches!(
+            self,
+            Self::Commit | Self::Rollback | Self::RollbackToSavepoint(_)
+        )
     }
 }
 
@@ -487,6 +493,7 @@ struct SessionState {
     engine: Arc<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     txn: Option<OwnedTxn>,
+    savepoints: Vec<(String, TxnSavepoint)>,
     gucs: SessionGucs,
     statements: HashMap<String, StoredStatement>,
     portals: HashMap<String, StoredPortal>,
@@ -494,7 +501,8 @@ struct SessionState {
     row_scratch: Vec<u8>,
     /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.
     skip_until_sync: bool,
-    /// Inside a `BEGIN` block where a statement failed: reject everything until `ROLLBACK`/`COMMIT`.
+    /// Inside a `BEGIN` block where a statement failed: reject everything until `ROLLBACK`/`COMMIT`
+    /// or `ROLLBACK TO SAVEPOINT`.
     txn_aborted: bool,
     /// Per-connection cancellation flag set by PostgreSQL `CancelRequest`.
     cancel_flag: Arc<AtomicBool>,
@@ -535,9 +543,12 @@ impl SessionState {
 
     fn mark_error(&mut self) {
         if self.in_transaction() {
-            // Roll back immediately so the MVCC snapshot pin is released right away, while
-            // keeping `txn_aborted = true` until the client issues ROLLBACK/COMMIT.
-            self.txn = None;
+            // Keep `txn` alive while savepoints exist so `ROLLBACK TO SAVEPOINT` can recover from
+            // `E` -> `T`. Without savepoints, release the MVCC snapshot pin immediately while
+            // keeping `txn_aborted = true` until ROLLBACK/COMMIT.
+            if self.savepoints.is_empty() {
+                self.txn = None;
+            }
             self.txn_aborted = true;
             // Destroy suspended portals on transaction abort and release their pool reservations.
             self.portals.clear();
@@ -763,6 +774,7 @@ fn handle_post_startup(
         engine: Arc::clone(&runtime.engine),
         query_pool: runtime.query_pool.clone(),
         txn: None,
+        savepoints: Vec::new(),
         gucs,
         statements: HashMap::new(),
         portals: HashMap::new(),
@@ -796,6 +808,7 @@ fn handle_post_startup(
                     && idle >= txn_timeout
                 {
                     state.txn = None;
+                    state.savepoints.clear();
                     state.txn_aborted = false;
                     state.portals.clear();
                     runtime
@@ -814,6 +827,7 @@ fn handle_post_startup(
                     && idle >= conn_timeout
                 {
                     state.txn = None;
+                    state.savepoints.clear();
                     state.portals.clear();
                     runtime
                         .metrics
@@ -831,6 +845,7 @@ fn handle_post_startup(
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 state.txn = None;
+                state.savepoints.clear();
                 state.portals.clear();
                 runtime
                     .metrics
@@ -1110,10 +1125,9 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
     match first {
         "BEGIN" | "START" => parse_begin_command(&words).map(Some),
         "COMMIT" | "END" => parse_commit_command(&words).map(Some),
-        "ROLLBACK" | "ABORT" => parse_rollback_command(&words).map(Some),
-        "SAVEPOINT" | "RELEASE" => Err(Error::Unsupported {
-            message: format!("savepoints are not supported: {trimmed}"),
-        }),
+        "ROLLBACK" | "ABORT" => parse_rollback_command(&words, trimmed).map(Some),
+        "SAVEPOINT" => parse_savepoint_command(trimmed).map(Some),
+        "RELEASE" => parse_release_command(trimmed).map(Some),
         "LISTEN" | "UNLISTEN" | "NOTIFY" => Err(Error::Unsupported {
             message: "LISTEN/UNLISTEN/NOTIFY is not supported in RizzDB".to_owned(),
         }),
@@ -1221,12 +1235,80 @@ fn parse_commit_command(words: &[&str]) -> Result<ControlCommand> {
     }
 }
 
-fn parse_rollback_command(words: &[&str]) -> Result<ControlCommand> {
+fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidQuery {
+            message: format!("expected savepoint name in {ctx}"),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err(Error::InvalidQuery {
+                message: format!("unterminated quoted savepoint name in {ctx}"),
+            });
+        };
+        let unescaped = inner.replace("\"\"", "\"");
+        if unescaped.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: format!("savepoint name cannot be empty in {ctx}"),
+            });
+        }
+        return Ok(unescaped);
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return Err(Error::InvalidQuery {
+            message: format!("unexpected trailing tokens in {ctx}: {trimmed:?}"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_savepoint_command(raw: &str) -> Result<ControlCommand> {
+    let rest = strip_leading_keyword(raw, "SAVEPOINT").ok_or_else(|| Error::InvalidQuery {
+        message: format!("invalid SAVEPOINT statement: {raw}"),
+    })?;
+    Ok(ControlCommand::Savepoint(parse_savepoint_ident(
+        rest,
+        "SAVEPOINT",
+    )?))
+}
+
+fn parse_release_command(raw: &str) -> Result<ControlCommand> {
+    let mut rest = strip_leading_keyword(raw, "RELEASE").ok_or_else(|| Error::InvalidQuery {
+        message: format!("invalid RELEASE statement: {raw}"),
+    })?;
+    if let Some(after) = strip_leading_keyword(rest, "SAVEPOINT") {
+        rest = after;
+    }
+    Ok(ControlCommand::ReleaseSavepoint(parse_savepoint_ident(
+        rest,
+        "RELEASE SAVEPOINT",
+    )?))
+}
+
+fn parse_rollback_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
     match words.get(1..) {
         Some([]) | Some(["WORK"]) | Some(["TRANSACTION"]) => Ok(ControlCommand::Rollback),
-        Some(["TO", ..]) | Some(["WORK" | "TRANSACTION", "TO", ..]) => Err(Error::Unsupported {
-            message: "ROLLBACK TO SAVEPOINT is not supported".to_owned(),
-        }),
+        Some(["TO", ..]) | Some(["WORK" | "TRANSACTION", "TO", ..]) if words[0] == "ROLLBACK" => {
+            let mut rest = strip_leading_keyword(raw, "ROLLBACK").unwrap_or("");
+            if let Some(after) = strip_leading_keyword(rest, "WORK")
+                .or_else(|| strip_leading_keyword(rest, "TRANSACTION"))
+            {
+                rest = after;
+            }
+            let mut rest =
+                strip_leading_keyword(rest, "TO").ok_or_else(|| Error::InvalidQuery {
+                    message: format!("invalid ROLLBACK TO SAVEPOINT statement: {raw}"),
+                })?;
+            if let Some(after) = strip_leading_keyword(rest, "SAVEPOINT") {
+                rest = after;
+            }
+            Ok(ControlCommand::RollbackToSavepoint(parse_savepoint_ident(
+                rest,
+                "ROLLBACK TO SAVEPOINT",
+            )?))
+        }
         _ => Err(Error::Unsupported {
             message: format!("unsupported ROLLBACK/ABORT clause: {}", words.join(" ")),
         }),
@@ -1561,11 +1643,14 @@ fn execute_control(
                 });
             }
             state.txn = Some(state.session.begin()?);
+            state.savepoints.clear();
             Ok(PortalResult::command("BEGIN"))
         }
         ControlCommand::Commit => {
             state.portals.clear();
+            state.savepoints.clear();
             if state.txn_aborted {
+                state.txn = None;
                 state.txn_aborted = false;
                 return Ok(PortalResult::command("ROLLBACK"));
             }
@@ -1576,11 +1661,52 @@ fn execute_control(
         }
         ControlCommand::Rollback => {
             state.portals.clear();
+            state.savepoints.clear();
             if state.txn_aborted {
+                state.txn = None;
                 state.txn_aborted = false;
                 return Ok(PortalResult::command("ROLLBACK"));
             }
             state.txn = None;
+            Ok(PortalResult::command("ROLLBACK"))
+        }
+        ControlCommand::Savepoint(name) => {
+            let Some(tx) = state.txn.as_ref() else {
+                return Err(Error::NoActiveTransaction);
+            };
+            let sp = tx.savepoint();
+            state.savepoints.push((name.to_ascii_lowercase(), sp));
+            Ok(PortalResult::command("SAVEPOINT"))
+        }
+        ControlCommand::ReleaseSavepoint(name) => {
+            if !state.in_transaction() {
+                return Err(Error::NoActiveTransaction);
+            }
+            let key = name.to_ascii_lowercase();
+            let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == &key) else {
+                return Err(Error::InvalidSavepoint { name: name.clone() });
+            };
+            state.savepoints.truncate(idx);
+            Ok(PortalResult::command("RELEASE"))
+        }
+        ControlCommand::RollbackToSavepoint(name) => {
+            if !state.in_transaction() && !state.txn_aborted {
+                return Err(Error::NoActiveTransaction);
+            }
+            let key = name.to_ascii_lowercase();
+            let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == &key) else {
+                return Err(Error::InvalidSavepoint { name: name.clone() });
+            };
+            state.savepoints.truncate(idx + 1);
+            let (saved_name, sp) = state.savepoints.pop().expect("idx < len");
+            let tx = state
+                .txn
+                .as_mut()
+                .expect("txn kept alive while savepoints exist");
+            tx.rollback_to(sp);
+            state.savepoints.push((saved_name, tx.savepoint()));
+            state.txn_aborted = false;
+            state.portals.clear();
             Ok(PortalResult::command("ROLLBACK"))
         }
         ControlCommand::Set { param, value } => {

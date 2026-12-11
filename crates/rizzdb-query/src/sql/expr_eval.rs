@@ -188,12 +188,12 @@ thread_local! {
 }
 
 /// Captures a consistent UTC timestamp for the duration of one SQL statement.
-struct StatementClockGuard {
+pub(super) struct StatementClockGuard {
     prev: Option<i64>,
 }
 
 impl StatementClockGuard {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let prev = STMT_NOW_MICROS.with(|c| c.replace(Some(system_utc_micros())));
         Self { prev }
     }

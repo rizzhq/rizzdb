@@ -6,9 +6,10 @@
 use std::sync::Arc;
 
 use rizzdb_core::{
-    CatalogVersion, Column, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId,
-    IndexKind, Json, MAX_KEY_COLUMNS, Physical, Row, RowId, SchemaChange, TableDef, TableId,
-    TableStorage, TextFilter, Timestamp, TimestampMicros, TxnId, Value, ValueRange,
+    CatalogVersion, CheckConstraint, Column, ColumnDef, ColumnId, DataType, Date, Decimal, F64,
+    IndexDef, IndexId, IndexKind, Json, MAX_KEY_COLUMNS, Physical, Row, RowId, SchemaChange,
+    TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp, TimestampMicros,
+    TxnId, Value, ValueRange,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -27,6 +28,11 @@ pub const KIND_VERSION: u8 = 1;
 /// (decided by agent judgment (delegated 2026-11-02)); the other catalog changes keep version 1
 /// and decode under either version.
 pub const CATALOG_KIND_VERSION_2: u8 = 2;
+/// Version 3 of the catalog record kind (ADR-0056): a `CreateTable` is followed by its storage
+/// kind and its persisted [`TableConstraints`] (`default_exprs` and `checks`). Written only when
+/// `constraints` is non-empty, keeping v1/v2 records byte-identical for tables without SQL defaults
+/// or CHECK constraints.
+pub const CATALOG_KIND_VERSION_3: u8 = 3;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -987,6 +993,7 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
         primary_key,
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     })
 }
 
@@ -1179,8 +1186,12 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let has_constraints =
+                matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            w.u8(if lsm {
+            w.u8(if has_constraints {
+                CATALOG_KIND_VERSION_3
+            } else if lsm {
                 CATALOG_KIND_VERSION_2
             } else {
                 KIND_VERSION
@@ -1191,7 +1202,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                 CatalogChange::CreateTable(def) => {
                     w.u8(0);
                     put_table_def(&mut w, def);
-                    if lsm {
+                    if has_constraints {
+                        w.u8(storage_tag(def.storage));
+                        put_table_constraints(&mut w, &def.constraints);
+                    } else if lsm {
                         w.u8(storage_tag(def.storage));
                     }
                 }
@@ -1243,6 +1257,55 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
     w.into_bytes()
 }
 
+fn put_table_constraints(w: &mut Writer, c: &TableConstraints) {
+    w.len(c.default_exprs.len());
+    for (col, expr) in &c.default_exprs {
+        w.u16(col.get());
+        w.str(expr);
+    }
+    w.len(c.checks.len());
+    for ck in &c.checks {
+        match &ck.name {
+            None => w.u8(0),
+            Some(name) => {
+                w.u8(1);
+                w.str(name);
+            }
+        }
+        w.str(&ck.expr);
+    }
+}
+
+fn get_table_constraints(r: &mut Reader<'_>) -> DecodeResult<TableConstraints> {
+    let n_defaults = r.count(6)?;
+    let mut default_exprs = std::collections::BTreeMap::new();
+    let mut prev_col: Option<ColumnId> = None;
+    for _ in 0..n_defaults {
+        let col = ColumnId::new(r.u16()?);
+        if prev_col.is_some_and(|p| col <= p) {
+            return Err("default_exprs column ids not strictly ascending".to_owned());
+        }
+        prev_col = Some(col);
+        let expr = r.str()?;
+        default_exprs.insert(col, expr);
+    }
+    let n_checks = r.count(5)?;
+    let mut checks = Vec::with_capacity(n_checks);
+    for _ in 0..n_checks {
+        let name = match r.u8()? {
+            0 => None,
+            1 => Some(r.str()?),
+            t => return Err(format!("invalid check constraint name tag {t}")),
+        };
+        let expr = r.str()?;
+        checks.push(CheckConstraint { name, expr });
+    }
+    Ok(TableConstraints {
+        default_exprs,
+        checks,
+    })
+}
+
 /// Decodes a record payload of format [`FORMAT_VERSION`]; the whole input must be consumed. A
 /// payload of another format byte is an error (the WAL reader refuses one first), and
 /// so is an unknown `kind_version`. Catalog change tags 1 and 7 (removed column projections'
@@ -1256,7 +1319,8 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let kind = r.u8()?;
     let kind_version = r.u8()?;
     let known = kind_version == KIND_VERSION
-        || (kind == KIND_CATALOG && kind_version == CATALOG_KIND_VERSION_2);
+        || (kind == KIND_CATALOG
+            && (kind_version == CATALOG_KIND_VERSION_2 || kind_version == CATALOG_KIND_VERSION_3));
     if !known {
         return Err(format!(
             "unknown version {kind_version} of record kind {kind}"
@@ -1293,13 +1357,16 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
             let change = match r.u8()? {
                 0 => {
                     let mut def = get_table_def(&mut r)?;
-                    if kind_version == CATALOG_KIND_VERSION_2 {
+                    if kind_version >= CATALOG_KIND_VERSION_2 {
                         def.storage = match r.u8()? {
                             1 => TableStorage::Reference,
                             2 => TableStorage::Lsm,
                             3 => TableStorage::Column,
                             t => return Err(format!("invalid storage kind {t}")),
                         };
+                    }
+                    if kind_version == CATALOG_KIND_VERSION_3 {
+                        def.constraints = get_table_constraints(&mut r)?;
                     }
                     CatalogChange::CreateTable(def)
                 }
@@ -1443,6 +1510,7 @@ pub(crate) mod strategies {
                 primary_key,
                 storage: Default::default(),
                 evolution: Default::default(),
+                constraints: Default::default(),
             })
     }
 
@@ -1855,6 +1923,7 @@ mod tests {
                 primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
+                constraints: Default::default(),
             }),
         });
         let mut bytes = encode_record(&rec);
@@ -1987,6 +2056,7 @@ mod tests {
                 primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
+                constraints: Default::default(),
             }),
         });
         let mut expected = vec![6, 2, 1];
@@ -2020,6 +2090,7 @@ mod tests {
             primary_key: vec![ColumnId::new(2), ColumnId::ZERO, ColumnId::new(1)],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         };
         assert_eq!(def.validate(), Ok(()));
         let catalog = Record::Catalog(CatalogRecord {
@@ -2512,6 +2583,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
             storage,
             evolution: Default::default(),
+            constraints: Default::default(),
         };
         let rec = |storage| {
             Record::Catalog(CatalogRecord {
@@ -2565,6 +2637,59 @@ mod tests {
             get_value(&mut Reader::new(&w.into_bytes())),
             Err("non-canonical float".to_owned())
         );
+    }
+
+    #[test]
+    fn catalog_version_3_constraints_round_trip() {
+        let mut constraints = TableConstraints::default();
+        constraints
+            .default_exprs
+            .insert(ColumnId::new(1), "CURRENT_TIMESTAMP".to_owned());
+        constraints.checks.push(CheckConstraint {
+            name: Some("ck_pos".to_owned()),
+            expr: "id > 0".to_owned(),
+        });
+        constraints.checks.push(CheckConstraint {
+            name: None,
+            expr: "val >= 0".to_owned(),
+        });
+        let def = TableDef {
+            id: TableId::new(0),
+            name: "events".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "ts".to_owned(),
+                    data_type: DataType::Timestamp,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "val".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints,
+        };
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateTable(def),
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_3);
+        assert_eq!(decode_record(&bytes).unwrap(), rec);
+        // Truncated v3 record fails cleanly.
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(decode_record(&truncated).is_err());
     }
 
     proptest! {

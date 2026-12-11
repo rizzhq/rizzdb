@@ -68,9 +68,8 @@ fn lex_err(msg: impl Into<String>) -> Error {
     }
 }
 
-/// Tokenizes `sql` into a flat token stream (ignoring whitespace, `--` line comments, and
-/// `/* ... */` block comments).
-pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
+/// Tokenizes `sql` into a flat token stream with byte spans `(token, start, end)`.
+pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -109,93 +108,94 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
             }
             continue;
         }
-        match b {
+        let tok_start = i;
+        let tok = match b {
             b'(' => {
-                out.push(Token::LParen);
                 i += 1;
+                Token::LParen
             }
             b')' => {
-                out.push(Token::RParen);
                 i += 1;
+                Token::RParen
             }
             b',' => {
-                out.push(Token::Comma);
                 i += 1;
+                Token::Comma
             }
             b'.' => {
-                out.push(Token::Dot);
                 i += 1;
+                Token::Dot
             }
             b';' => {
-                out.push(Token::Semicolon);
                 i += 1;
+                Token::Semicolon
             }
             b'*' => {
-                out.push(Token::Star);
                 i += 1;
+                Token::Star
             }
             b'+' => {
-                out.push(Token::Plus);
                 i += 1;
+                Token::Plus
             }
             b'-' => {
                 if bytes.get(i + 1) == Some(&b'>') {
                     if bytes.get(i + 2) == Some(&b'>') {
-                        out.push(Token::ArrowText);
                         i += 3;
+                        Token::ArrowText
                     } else {
-                        out.push(Token::Arrow);
                         i += 2;
+                        Token::Arrow
                     }
                 } else {
-                    out.push(Token::Minus);
                     i += 1;
+                    Token::Minus
                 }
             }
             b':' if bytes.get(i + 1) == Some(&b':') => {
-                out.push(Token::DoubleColon);
                 i += 2;
+                Token::DoubleColon
             }
             b'/' => {
-                out.push(Token::Slash);
                 i += 1;
+                Token::Slash
             }
             b'%' => {
-                out.push(Token::Percent);
                 i += 1;
+                Token::Percent
             }
             b'|' if bytes.get(i + 1) == Some(&b'|') => {
-                out.push(Token::Concat);
                 i += 2;
+                Token::Concat
             }
             b'=' => {
-                out.push(Token::Eq);
                 i += 1;
+                Token::Eq
             }
             b'<' => {
                 if bytes.get(i + 1) == Some(&b'=') {
-                    out.push(Token::Le);
                     i += 2;
+                    Token::Le
                 } else if bytes.get(i + 1) == Some(&b'>') {
-                    out.push(Token::Ne);
                     i += 2;
+                    Token::Ne
                 } else {
-                    out.push(Token::Lt);
                     i += 1;
+                    Token::Lt
                 }
             }
             b'>' => {
                 if bytes.get(i + 1) == Some(&b'=') {
-                    out.push(Token::Ge);
                     i += 2;
+                    Token::Ge
                 } else {
-                    out.push(Token::Gt);
                     i += 1;
+                    Token::Gt
                 }
             }
             b'!' if bytes.get(i + 1) == Some(&b'=') => {
-                out.push(Token::Ne);
                 i += 2;
+                Token::Ne
             }
             b'\'' => {
                 i += 1;
@@ -220,7 +220,7 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 if !closed {
                     return Err(lex_err("unterminated string literal"));
                 }
-                out.push(Token::Str(s));
+                Token::Str(s)
             }
             b'"' => {
                 i += 1;
@@ -245,7 +245,7 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 if !closed {
                     return Err(lex_err("unterminated quoted identifier"));
                 }
-                out.push(Token::QuotedIdent(s));
+                Token::QuotedIdent(s)
             }
             b'0'..=b'9' => {
                 let start = i;
@@ -283,14 +283,14 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                     if !f.is_finite() {
                         return Err(lex_err(format!("float literal {text:?} out of range")));
                     }
-                    out.push(Token::Float(f));
+                    Token::Float(f)
                 } else if has_dot {
-                    out.push(Token::Decimal(text.to_owned()));
+                    Token::Decimal(text.to_owned())
                 } else {
                     let n: u64 = text
                         .parse()
                         .map_err(|_| lex_err(format!("invalid integer literal {text:?}")))?;
-                    out.push(Token::Int(n));
+                    Token::Int(n)
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -298,7 +298,7 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                out.push(Token::Ident(sql[start..i].to_owned()));
+                Token::Ident(sql[start..i].to_owned())
             }
             b'$' => {
                 i += 1;
@@ -321,13 +321,14 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                         "parameter index ${idx} exceeds maximum ({MAX_PARAM_INDEX})"
                     )));
                 }
-                out.push(Token::Param(idx));
+                Token::Param(idx)
             }
             _ => {
                 let ch = sql[i..].chars().next().expect("valid utf8");
                 return Err(lex_err(format!("unexpected character {ch:?}")));
             }
-        }
+        };
+        out.push((tok, tok_start, i));
     }
 
     Ok(out)

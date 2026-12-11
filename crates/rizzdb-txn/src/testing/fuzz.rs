@@ -1435,6 +1435,7 @@ pub fn seed_corpus_idx() -> Vec<(&'static str, Vec<u8>)> {
         primary_key: vec![ColumnId::ZERO],
         storage: TableStorage::Lsm,
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let rows = [
         Row::new(vec![
@@ -1516,6 +1517,7 @@ pub fn seed_corpus_wal() -> Vec<(&'static str, Vec<u8>)> {
         primary_key: vec![ColumnId::ZERO],
         storage: TableStorage::Lsm,
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let cat_rec = Record::Catalog(CatalogRecord {
         commit_ts: Timestamp::new(1),

@@ -20,9 +20,9 @@ pub use describe::{
 };
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
 pub use parser::{
-    AlterTableOp, ColRef, CteDef, InValueSet, JoinClause, MAX_EXPR_DEPTH, OrderItem, OrderTarget,
-    SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef,
-    parse_sql,
+    AlterTableOp, ColRef, CteDef, InValueSet, InsertSource, InsertValue, JoinClause,
+    MAX_EXPR_DEPTH, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr,
+    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
 };
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.
@@ -266,6 +266,7 @@ fn fuzz_sql_str(sql: &str) {
             primary_key: vec![ColumnId::ZERO],
             storage: TableStorage::Lsm,
             evolution: items_evo,
+            constraints: Default::default(),
         };
         let orders = TableDef {
             id: TableId::new(2),
@@ -305,6 +306,7 @@ fn fuzz_sql_str(sql: &str) {
             primary_key: vec![ColumnId::new(0), ColumnId::new(1)],
             storage: TableStorage::Lsm,
             evolution: Evolution::default(),
+            constraints: Default::default(),
         };
         FuzzCatalog { items, orders }
     });

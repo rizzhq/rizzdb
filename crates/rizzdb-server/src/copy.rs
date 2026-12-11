@@ -529,6 +529,7 @@ struct ResolvedCopyTarget {
     def: TableDef,
     target_slots: Vec<ColumnId>,
     row_defaults: Vec<Value>,
+    compiled: rizzdb_query::CompiledTableConstraints,
 }
 
 fn resolve_copy_target(
@@ -568,22 +569,30 @@ fn resolve_copy_target(
         }
     };
 
-    let row_defaults: Vec<Value> = (0..def.columns.len())
-        .map(|i| {
+    let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+    let mut specified = vec![false; def.columns.len()];
+    for &slot in &target_slots {
+        specified[slot.index()] = true;
+    }
+    let row_defaults: Vec<Value> = rizzdb_query::with_statement_clock(|| -> Result<Vec<Value>> {
+        let mut vals = Vec::with_capacity(def.columns.len());
+        for (i, &is_spec) in specified.iter().enumerate() {
             let cid = ColumnId::new(u16::try_from(i).expect("columns fit in u16"));
-            if def.is_dropped(cid) {
-                Value::Null
+            if def.is_dropped(cid) || is_spec {
+                vals.push(Value::Null);
             } else {
-                def.default_of(cid).clone()
+                vals.push(compiled.eval_default(&def, cid)?);
             }
-        })
-        .collect();
+        }
+        Ok(vals)
+    })?;
 
     Ok(ResolvedCopyTarget {
         table_id,
         def,
         target_slots,
         row_defaults,
+        compiled,
     })
 }
 
@@ -746,7 +755,13 @@ impl Iterator for CopyWireIter<'_> {
         }
         loop {
             match self.parser.next_row(self.target, self.done_on_wire) {
-                Ok(Some(row)) => return Some(Ok(row)),
+                Ok(Some(row)) => {
+                    if let Err(e) = self.target.compiled.check_row(&self.target.def, &row) {
+                        self.emitted_error = true;
+                        return Some(Err(e));
+                    }
+                    return Some(Ok(row));
+                }
                 Err(e) => {
                     self.emitted_error = true;
                     return Some(Err(e));

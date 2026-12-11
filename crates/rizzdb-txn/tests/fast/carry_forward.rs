@@ -112,6 +112,7 @@ fn an_idle_table_is_carried_forward() {
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let first_written = written_at(&vfs, &first, &idle_def, idle_created);
     assert_eq!(first_written, first.checkpoint_ts);

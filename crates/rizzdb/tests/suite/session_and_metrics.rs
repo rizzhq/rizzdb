@@ -168,3 +168,86 @@ fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn embedded_connection_sql_transactions_and_savepoints() -> rizzdb::Result<()> {
+    use rizzdb::Value;
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })?;
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL CHECK (v >= 0))")?;
+
+    let mut conn = db.connect();
+
+    // Transaction control outside active transaction returns NoActiveTransaction.
+    assert!(matches!(
+        conn.commit(),
+        Err(rizzdb::Error::NoActiveTransaction)
+    ));
+    assert!(matches!(
+        conn.rollback(),
+        Err(rizzdb::Error::NoActiveTransaction)
+    ));
+    assert!(matches!(
+        conn.execute("SAVEPOINT sp1"),
+        Err(rizzdb::Error::NoActiveTransaction)
+    ));
+    assert!(matches!(
+        conn.execute("ROLLBACK TO SAVEPOINT sp1"),
+        Err(rizzdb::Error::NoActiveTransaction)
+    ));
+
+    // SQL BEGIN / SAVEPOINT / nested SAVEPOINT / ROLLBACK TO / repeated ROLLBACK TO / RELEASE / COMMIT.
+    conn.execute("BEGIN")?;
+    assert!(conn.in_transaction());
+    conn.execute("INSERT INTO items VALUES (1, 10)")?;
+    conn.execute("SAVEPOINT s1")?;
+    conn.execute("INSERT INTO items VALUES (2, 20)")?;
+    conn.execute("SAVEPOINT s2")?;
+    conn.execute("INSERT INTO items VALUES (3, 30)")?;
+
+    // Roll back inner savepoint s2; row 3 gone, rows 1 and 2 remain.
+    conn.execute("ROLLBACK TO SAVEPOINT s2")?;
+    assert_eq!(conn.query("SELECT id FROM items ORDER BY id")?.len(), 2);
+
+    // s2 remains active after ROLLBACK TO; insert again and roll back to s1 (which discards s2 too).
+    conn.execute("INSERT INTO items VALUES (4, 40)")?;
+    conn.execute("ROLLBACK TO s1")?;
+    assert_eq!(conn.query("SELECT id FROM items ORDER BY id")?.len(), 1);
+    assert!(matches!(
+        conn.execute("RELEASE SAVEPOINT s2"),
+        Err(rizzdb::Error::InvalidSavepoint { .. })
+    ));
+
+    // Shadowed savepoint name targets most recent savepoint.
+    conn.execute("INSERT INTO items VALUES (5, 50)")?;
+    conn.savepoint("s1")?;
+    conn.execute("INSERT INTO items VALUES (6, 60)")?;
+    conn.rollback_to_savepoint("s1")?;
+    assert_eq!(
+        conn.query("SELECT id FROM items ORDER BY id")?.into_raw(),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(5)]]
+    );
+
+    // Release inner s1 then release outer s1, then COMMIT.
+    conn.release_savepoint("s1")?;
+    conn.execute("RELEASE SAVEPOINT s1")?;
+    conn.execute("COMMIT")?;
+    assert!(!conn.in_transaction());
+
+    // Committed rows visible on Database handle; SQL ROLLBACK discards writes.
+    assert_eq!(
+        db.query("SELECT id FROM items ORDER BY id")?.into_raw(),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(5)]]
+    );
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO items VALUES (7, 70)")?;
+    conn.execute("ROLLBACK")?;
+    assert!(!conn.in_transaction());
+    assert_eq!(db.query("SELECT id FROM items ORDER BY id")?.len(), 2);
+
+    drop(conn);
+    db.close()?;
+    Ok(())
+}

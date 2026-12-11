@@ -75,6 +75,22 @@ impl EngineInner {
         input: TableDefInput,
         storage_override: Option<rizzdb_core::TableStorage>,
     ) -> Result<(TableId, Timestamp)> {
+        self.create_table_with_options(
+            input,
+            storage_override,
+            rizzdb_core::TableConstraints::default(),
+        )
+    }
+
+    /// Creates a table with an optional explicit [`rizzdb_core::TableStorage`] override and
+    /// persisted SQL [`rizzdb_core::TableConstraints`] (`DEFAULT` expressions and `CHECK`
+    /// constraints; ADR-0056).
+    pub fn create_table_with_options(
+        &self,
+        input: TableDefInput,
+        storage_override: Option<rizzdb_core::TableStorage>,
+        constraints: rizzdb_core::TableConstraints,
+    ) -> Result<(TableId, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -109,6 +125,7 @@ impl EngineInner {
                 primary_key: input.primary_key,
                 storage,
                 evolution: Default::default(),
+                constraints,
             };
             def.validate()?;
             let latest = store.catalog.latest_catalog_version();
@@ -1204,6 +1221,7 @@ impl EngineInner {
                 primary_key: new_pk,
                 storage: old_def.storage,
                 evolution: Default::default(),
+                constraints: Default::default(),
             };
             new_def.validate()?;
 

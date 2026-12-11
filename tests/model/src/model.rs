@@ -241,6 +241,7 @@ impl Model {
             primary_key: input.primary_key,
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         };
         def.validate()?;
         let latest = self.latest_catalog_version();

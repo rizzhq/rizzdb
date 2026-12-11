@@ -1,0 +1,56 @@
+---
+id: ADR-0056
+title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
+status: accepted
+created: 2026-12-11
+issues: [ISS-fwmy]
+---
+
+# ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
+
+## Context
+
+Applications and ORMs rely on column `DEFAULT` expressions (including dynamic expressions such as
+`CURRENT_TIMESTAMP`), table/column `CHECK` constraints persisted across restarts, and nested
+transaction `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` over both embedded SQL and pgwire. RizzDB's
+storage crate (`rizzdb-core` / `rizzdb-log` / `rizzdb-txn`) sits below `rizzdb-sql` in the crate
+dependency DAG, so `TableDef` cannot embed parsed `rizzdb-sql` ASTs directly, and existing WAL and
+catalog records (versions 1 and 2) must remain readable without migration.
+
+## Decision
+
+1. **SQL expressions stored as canonical text in `TableDef::constraints`:** `rizzdb-core` defines
+   `CheckConstraint { name: Option<String>, expr: String }` and `TableConstraints { default_exprs:
+   BTreeMap<ColumnId, String>, checks: Vec<CheckConstraint> }` on `TableDef`, leaving `ColumnDef`
+   and `TableDefInput` unchanged. The SQL layer validates expressions at `CREATE TABLE` time and
+   evaluates defaults and `CHECK` predicates on writes (`INSERT`, `UPDATE`, `COPY FROM STDIN`).
+   `CHECK` evaluates to pass on `Bool(true)` or `Null` and fails with `Error::CheckViolation`
+   (PostgreSQL SQLSTATE `23514`) on `Bool(false)`.
+2. **Additive catalog record version 3 (`CATALOG_KIND_VERSION_3 = 3`):** `CatalogChange::CreateTable`
+   continues writing v1 (`Reference`) or v2 (`Lsm`/`Column`) records byte-identically when
+   `def.constraints.is_empty()`. When non-empty, `encode_record` emits `CATALOG_KIND_VERSION_3`
+   with `put_table_def`, `storage_tag`, `default_exprs`, and `checks`. Because `CatalogHistory`
+   replays `CatalogRecord`s, constraints automatically survive WAL replay, checkpoints, and reopen.
+3. **Named SQL savepoints on top of `TxnSavepoint`:** Both embedded `rizzdb::Connection` and
+   `rizzdb-server`'s `SessionState` maintain a `Vec<(String, TxnSavepoint)>` stack. `SAVEPOINT`
+   pushes a new entry (shadowing duplicates); `RELEASE` pops the matching entry and all newer ones;
+   `ROLLBACK TO` restores the topmost matching savepoint, re-captures it so it remains active for
+   repeated rollbacks, and clears `txn_aborted` in `rizzdb-server`. When a statement errors inside
+   a pgwire transaction, `state.txn` is kept alive only while savepoints exist, preserving immediate
+   snapshot pin release otherwise.
+
+## Alternatives considered
+
+- **Moving `SqlExpr` into `rizzdb-core`:** couples the storage/log crate to the SQL AST and makes
+  catalog binary format fragile whenever SQL expression variants change; storing SQL text also
+  directly feeds `pg_catalog` / `information_schema` (`pg_attrdef`, `pg_constraint`).
+- **Eagerly evaluating `DEFAULT` at `CREATE TABLE`:** breaks dynamic defaults like
+  `DEFAULT CURRENT_TIMESTAMP`.
+
+## Consequences
+
+- `rizzdb-core` and `rizzdb-log` stay decoupled from `rizzdb-sql`; future catalog metadata (such as
+  `FOREIGN KEY` constraints) can extend `TableConstraints` cleanly.
+- `CHECK` enforcement happens in the SQL / `COPY` write paths (raw `Txn::insert` callers bypass SQL
+  expression evaluation by design, keeping `rizzdb-txn` independent of `rizzdb-query`).
+

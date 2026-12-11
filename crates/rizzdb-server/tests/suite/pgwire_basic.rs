@@ -427,7 +427,7 @@ fn pgwire_backup_disabled_by_default_and_blocks_traversal_escape() {
 }
 
 #[test]
-fn pgwire_rejects_unsupported_txn_savepoint_and_set_with_0a000() {
+fn pgwire_rejects_unsupported_txn_and_set_with_0a000() {
     let db = Database::in_memory().unwrap();
     let handle = Server::start(
         db,
@@ -440,7 +440,7 @@ fn pgwire_rejects_unsupported_txn_savepoint_and_set_with_0a000() {
     let mut c = PgClient::connect(handle.local_addr(), false);
     c.query("CREATE TABLE s (id INT PRIMARY KEY, v INT NOT NULL)");
 
-    // Unsupported BEGIN modes rejected with 0A000 (not silently downgraded to SI RW).
+    // Unsupported BEGIN modes and SETs rejected with 0A000 (not silently downgraded to SI RW).
     for sql in [
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
         "BEGIN TRANSACTION READ ONLY",
@@ -449,9 +449,6 @@ fn pgwire_rejects_unsupported_txn_savepoint_and_set_with_0a000() {
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         "SET statement_timeout = '1s'",
         "SET default_transaction_read_only = on",
-        "SAVEPOINT sp1",
-        "RELEASE SAVEPOINT sp1",
-        "ROLLBACK TO SAVEPOINT sp1",
     ] {
         let r = c.query(sql);
         assert_eq!(r.errors.len(), 1, "expected error for {sql:?}, got {r:?}");
@@ -460,6 +457,18 @@ fn pgwire_rejects_unsupported_txn_savepoint_and_set_with_0a000() {
             "expected SQLSTATE 0A000 for {sql:?}, got {:?}",
             r.errors
         );
+        assert_eq!(r.ready_status, b'I');
+    }
+
+    // Savepoint commands outside a transaction return 25P01 (no active SQL transaction).
+    for sql in [
+        "SAVEPOINT sp1",
+        "RELEASE SAVEPOINT sp1",
+        "ROLLBACK TO SAVEPOINT sp1",
+    ] {
+        let r = c.query(sql);
+        assert_eq!(r.errors.len(), 1, "expected 25P01 for {sql:?}, got {r:?}");
+        assert_eq!(r.errors[0].0, "25P01", "{sql}: {:?}", r.errors);
         assert_eq!(r.ready_status, b'I');
     }
 
@@ -477,8 +486,8 @@ fn pgwire_rejects_unsupported_txn_savepoint_and_set_with_0a000() {
         );
     }
 
-    // Inside BEGIN: ROLLBACK TO SAVEPOINT must NOT silently commit/rollback the transaction as a
-    // clean 'I' state; it errors with 0A000 and enters aborted 'E' state until explicit ROLLBACK.
+    // Inside BEGIN: ROLLBACK TO an unknown savepoint errors with 3B001 and enters aborted 'E'
+    // state until explicit ROLLBACK (or rollback to a valid outer savepoint).
     assert_eq!(
         c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE")
             .ready_status,
@@ -493,7 +502,7 @@ fn pgwire_rejects_unsupported_txn_savepoint_and_set_with_0a000() {
     assert_eq!(c.query("INSERT INTO s VALUES (1, 10)").ready_status, b'T');
     let sp_err = c.query("ROLLBACK TO SAVEPOINT sp1");
     assert_eq!(sp_err.errors.len(), 1);
-    assert_eq!(sp_err.errors[0].0, "0A000");
+    assert_eq!(sp_err.errors[0].0, "3B001");
     assert_eq!(sp_err.ready_status, b'E');
     assert_eq!(c.query("ROLLBACK").ready_status, b'I');
 
@@ -1460,6 +1469,147 @@ fn pgwire_copy_from_stdin_text_csv_atomicity_and_errors() {
         assert_eq!(r.errors[0].0, "0A000", "{sql}: {:?}", r.errors);
         assert_eq!(r.ready_status, b'I');
     }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_savepoints_abort_recovery_and_check_constraints() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    let ddl = c.query(
+        "CREATE TABLE ledgers (
+            id INT PRIMARY KEY,
+            tag TEXT NOT NULL DEFAULT 'general',
+            amount INT NOT NULL CHECK (amount >= 0)
+        )",
+    );
+    assert!(ddl.errors.is_empty(), "{ddl:?}");
+
+    // 1. SAVEPOINT + CHECK violation (23514) puts txn in 'E'; ROLLBACK TO SAVEPOINT recovers to 'T'!
+    assert_eq!(c.query("BEGIN").ready_status, b'T');
+    assert_eq!(
+        c.query("INSERT INTO ledgers (id, amount) VALUES (1, 100)")
+            .ready_status,
+        b'T'
+    );
+    let sp = c.query("SAVEPOINT sp1");
+    assert!(sp.errors.is_empty(), "{sp:?}");
+    assert_eq!(sp.commands, vec!["SAVEPOINT"]);
+    assert_eq!(sp.ready_status, b'T');
+
+    assert_eq!(
+        c.query("INSERT INTO ledgers (id, tag, amount) VALUES (2, 'temp', 50)")
+            .ready_status,
+        b'T'
+    );
+    let bad_chk = c.query("INSERT INTO ledgers (id, amount) VALUES (3, -10)");
+    assert_eq!(bad_chk.errors.len(), 1, "{bad_chk:?}");
+    assert_eq!(bad_chk.errors[0].0, "23514");
+    assert_eq!(bad_chk.ready_status, b'E');
+
+    // Ordinary queries are rejected with 25P02 while aborted.
+    let ignored = c.query("SELECT * FROM ledgers");
+    assert_eq!(ignored.errors.len(), 1);
+    assert_eq!(ignored.errors[0].0, "25P02");
+    assert_eq!(ignored.ready_status, b'E');
+
+    // ROLLBACK TO SAVEPOINT recovers back to 'T' and discards row 2 while preserving row 1.
+    let rec = c.query("ROLLBACK TO SAVEPOINT sp1");
+    assert!(rec.errors.is_empty(), "{rec:?}");
+    assert_eq!(rec.commands, vec!["ROLLBACK"]);
+    assert_eq!(rec.ready_status, b'T');
+
+    // Duplicate key error inside sp1 -> recover again (savepoint stays active after ROLLBACK TO).
+    let dup = c.query("INSERT INTO ledgers (id, amount) VALUES (1, 999)");
+    assert_eq!(dup.errors.len(), 1);
+    assert_eq!(dup.errors[0].0, "23505");
+    assert_eq!(dup.ready_status, b'E');
+    let rec2 = c.query("ROLLBACK TO sp1");
+    assert!(rec2.errors.is_empty(), "{rec2:?}");
+    assert_eq!(rec2.ready_status, b'T');
+
+    // Insert row 4, RELEASE SAVEPOINT sp1, and COMMIT.
+    assert_eq!(
+        c.query("INSERT INTO ledgers (id, amount) VALUES (4, 250)")
+            .ready_status,
+        b'T'
+    );
+    let rel = c.query("RELEASE SAVEPOINT sp1");
+    assert!(rel.errors.is_empty(), "{rel:?}");
+    assert_eq!(rel.commands, vec!["RELEASE"]);
+    assert_eq!(rel.ready_status, b'T');
+    assert_eq!(c.query("COMMIT").ready_status, b'I');
+
+    let final_rows = c.query("SELECT id, tag, amount FROM ledgers ORDER BY id ASC");
+    assert!(final_rows.errors.is_empty(), "{final_rows:?}");
+    assert_eq!(
+        final_rows.rows,
+        vec![
+            vec![
+                Some("1".to_owned()),
+                Some("general".to_owned()),
+                Some("100".to_owned()),
+            ],
+            vec![
+                Some("4".to_owned()),
+                Some("general".to_owned()),
+                Some("250".to_owned()),
+            ],
+        ]
+    );
+
+    // 2. COPY FROM STDIN evaluates DEFAULT expressions for omitted columns and enforces CHECK (23514).
+    let ok_copy = c.copy_in(
+        "COPY ledgers (id, amount) FROM STDIN WITH CSV",
+        &[b"10,42\n11,99\n"],
+        None,
+    );
+    assert!(ok_copy.errors.is_empty(), "{ok_copy:?}");
+    assert_eq!(ok_copy.commands, vec!["COPY 2"]);
+    assert_eq!(
+        c.query("SELECT id, tag, amount FROM ledgers WHERE id >= 10 ORDER BY id ASC")
+            .rows,
+        vec![
+            vec![
+                Some("10".to_owned()),
+                Some("general".to_owned()),
+                Some("42".to_owned()),
+            ],
+            vec![
+                Some("11".to_owned()),
+                Some("general".to_owned()),
+                Some("99".to_owned()),
+            ],
+        ]
+    );
+
+    let bad_copy = c.copy_in(
+        "COPY ledgers (id, amount) FROM STDIN WITH CSV",
+        &[b"20,5\n21,-1\n"],
+        None,
+    );
+    assert_eq!(bad_copy.errors.len(), 1, "{bad_copy:?}");
+    assert_eq!(bad_copy.errors[0].0, "23514");
+    assert_eq!(bad_copy.ready_status, b'I');
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM ledgers WHERE id >= 20").rows,
+        vec![vec![Some("0".to_owned())]]
+    );
 
     c.terminate();
     handle.shutdown().unwrap();

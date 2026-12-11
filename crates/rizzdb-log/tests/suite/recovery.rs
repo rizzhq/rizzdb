@@ -50,6 +50,7 @@ fn create_table() -> Record {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         }),
     })
 }

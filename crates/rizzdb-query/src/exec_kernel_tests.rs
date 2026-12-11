@@ -31,6 +31,7 @@ fn table() -> TableDef {
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     }
 }
 
@@ -981,6 +982,7 @@ fn dense_grouped_extremes_and_float_sums_match_oracle() {
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let make_fbatch = |rows: &[(Option<i64>, Option<&str>, Option<f64>)], dict: &DictEntries| {
         let mut ck = Column::empty(DataType::Int64);

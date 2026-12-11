@@ -1303,6 +1303,7 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let mut s = DurableState {
         visible_ts: ts(at),
@@ -1558,6 +1559,7 @@ fn valid_state(rows: u64) -> DurableState {
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     };
     let mut records = vec![Record::Catalog(CatalogRecord {
         commit_ts: ts(1),
@@ -1660,6 +1662,7 @@ fn holds_data_uses_the_segment_salt() {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         }),
     }))
     .unwrap();

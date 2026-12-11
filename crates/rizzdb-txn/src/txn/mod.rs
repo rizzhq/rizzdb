@@ -495,6 +495,7 @@ mod loom_tests {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 2, std::sync::Arc::default());
         a.apply_rows(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);

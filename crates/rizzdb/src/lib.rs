@@ -27,7 +27,9 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
-use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage};
+use rizzdb_txn::{
+    BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage, TxnSavepoint,
+};
 
 /// The profile of a query — counters and exclusive phase times of what a closure did on the
 /// calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
@@ -376,6 +378,7 @@ impl Database {
             query_pool: self.query_pool.clone(),
             statement_timeout: self.statement_timeout,
             txn: None,
+            savepoints: Vec::new(),
         }
     }
 
@@ -780,6 +783,7 @@ pub struct Connection {
     query_pool: Option<Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
     txn: Option<OwnedTxn>,
+    savepoints: Vec<(String, TxnSavepoint)>,
 }
 
 impl Connection {
@@ -819,6 +823,7 @@ impl Connection {
         }
         let engine = self.engine()?;
         self.txn = Some(engine.session().begin()?);
+        self.savepoints.clear();
         Ok(())
     }
 
@@ -831,22 +836,65 @@ impl Connection {
     /// Commits the active explicit transaction and returns its commit timestamp (`None` if the
     /// transaction had an empty write set).
     pub fn commit_ts(&mut self) -> Result<Option<Timestamp>> {
+        self.savepoints.clear();
         let Some(tx) = self.txn.take() else {
-            return Err(Error::InvalidQuery {
-                message: "no active transaction to commit".to_owned(),
-            });
+            return Err(Error::NoActiveTransaction);
         };
         tx.commit()
     }
 
     /// Rolls back the active explicit transaction (releasing its snapshot pin).
     pub fn rollback(&mut self) -> Result<()> {
+        self.savepoints.clear();
         let Some(tx) = self.txn.take() else {
-            return Err(Error::InvalidQuery {
-                message: "no active transaction to roll back".to_owned(),
-            });
+            return Err(Error::NoActiveTransaction);
         };
         drop(tx);
+        Ok(())
+    }
+
+    /// Establishes a named savepoint inside the active explicit transaction.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(tx) = self.txn.as_ref() else {
+            return Err(Error::NoActiveTransaction);
+        };
+        let sp = tx.savepoint();
+        self.savepoints.push((name.to_ascii_lowercase(), sp));
+        Ok(())
+    }
+
+    /// Releases the most recent savepoint named `name` (and any savepoints established after it)
+    /// while keeping their writes in the active transaction.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        if self.txn.is_none() {
+            return Err(Error::NoActiveTransaction);
+        }
+        let key = name.to_ascii_lowercase();
+        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == &key) else {
+            return Err(Error::InvalidSavepoint {
+                name: name.to_owned(),
+            });
+        };
+        self.savepoints.truncate(idx);
+        Ok(())
+    }
+
+    /// Rolls back writes made after the most recent savepoint named `name`, keeping the savepoint
+    /// itself active for subsequent rollbacks (matching PostgreSQL semantics).
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(tx) = self.txn.as_mut() else {
+            return Err(Error::NoActiveTransaction);
+        };
+        let key = name.to_ascii_lowercase();
+        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == &key) else {
+            return Err(Error::InvalidSavepoint {
+                name: name.to_owned(),
+            });
+        };
+        self.savepoints.truncate(idx + 1);
+        let (saved_name, sp) = self.savepoints.pop().expect("idx < len");
+        tx.rollback_to(sp);
+        self.savepoints.push((saved_name, tx.savepoint()));
         Ok(())
     }
 
@@ -900,10 +948,51 @@ impl Connection {
 
     /// Executes a SQL statement on this connection.
     ///
-    /// If an explicit transaction is active, DML and `SELECT` run inside it; otherwise each
-    /// statement auto-commits. DDL statements are rejected while inside an explicit transaction.
+    /// Supports SQL transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
+    /// `ROLLBACK TO SAVEPOINT`). If an explicit transaction is active, DML and `SELECT` run
+    /// inside it; otherwise each statement auto-commits. DDL statements are rejected while inside
+    /// an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         let engine = self.engine()?;
+        let first_word = sql.split_whitespace().next().unwrap_or("");
+        let first_word = first_word.trim_end_matches(';');
+        if first_word.eq_ignore_ascii_case("BEGIN")
+            || first_word.eq_ignore_ascii_case("START")
+            || first_word.eq_ignore_ascii_case("COMMIT")
+            || first_word.eq_ignore_ascii_case("END")
+            || first_word.eq_ignore_ascii_case("ROLLBACK")
+            || first_word.eq_ignore_ascii_case("ABORT")
+            || first_word.eq_ignore_ascii_case("SAVEPOINT")
+            || first_word.eq_ignore_ascii_case("RELEASE")
+        {
+            match rizzdb_query::parse_sql(sql)? {
+                rizzdb_query::sql::Statement::Begin => {
+                    self.begin()?;
+                    return Ok(SqlResult::Ddl);
+                }
+                rizzdb_query::sql::Statement::Commit => {
+                    self.commit()?;
+                    return Ok(SqlResult::Ddl);
+                }
+                rizzdb_query::sql::Statement::Rollback => {
+                    self.rollback()?;
+                    return Ok(SqlResult::Ddl);
+                }
+                rizzdb_query::sql::Statement::Savepoint { name } => {
+                    self.savepoint(&name)?;
+                    return Ok(SqlResult::Ddl);
+                }
+                rizzdb_query::sql::Statement::ReleaseSavepoint { name } => {
+                    self.release_savepoint(&name)?;
+                    return Ok(SqlResult::Ddl);
+                }
+                rizzdb_query::sql::Statement::RollbackToSavepoint { name } => {
+                    self.rollback_to_savepoint(&name)?;
+                    return Ok(SqlResult::Ddl);
+                }
+                _ => {}
+            }
+        }
         let pool = self.query_pool.clone();
         let timeout = self.statement_timeout;
         Self::run_metered(&pool, timeout, || {
