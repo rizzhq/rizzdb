@@ -299,6 +299,8 @@ where
                     BoundExpr::Literal(v.clone())
                 } else if let Value::Text(s) = v {
                     BoundExpr::Literal(data_type.parse_value(s)?)
+                } else if let Some(res) = v.try_cast_special(*data_type) {
+                    BoundExpr::Literal(res?)
                 } else if let Ok(casted) = v.clone().coerce_to_type(*data_type) {
                     BoundExpr::Literal(casted)
                 } else {

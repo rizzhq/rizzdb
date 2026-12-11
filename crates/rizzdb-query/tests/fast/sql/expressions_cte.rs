@@ -2177,16 +2177,18 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
             Value::decimal(250, 2).unwrap(),
         ]]
     );
-    // Mixed Int64 + Float64 and Decimal + Float64 promote to Float64.
+    // Mixed Int64 + Float64 and Decimal + Float64 promote to Float64; Int64 * fixed-point literal
+    // stays exact Decimal, while scientific-notation float literal promotes to Float64.
     let promoted = query_rows(
         &engine,
-        "SELECT qty + rate, price + rate, qty * 0.5 FROM ledger WHERE id = 2",
+        "SELECT qty + rate, price + rate, qty * 0.5, qty * 5e-1 FROM ledger WHERE id = 2",
     );
     assert_eq!(
         promoted,
         vec![vec![
             Value::float(6.5),
             Value::float(21.5),
+            Value::decimal(25, 1).unwrap(),
             Value::float(2.5),
         ]]
     );
@@ -2323,17 +2325,19 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
         query_rows(
             &engine,
             "SELECT ROUND(DECIMAL '2.50'), ROUND(DECIMAL '-2.50'), ROUND(DECIMAL '123.456', 2),
-                    ROUND(125, -1), ROUND(1.23456, 2), FLOOR(DECIMAL '-1.20'), CEIL(DECIMAL '1.20'),
-                    CEILING(-1.2)"
+                    ROUND(125, -1), ROUND(1.23456, 2), ROUND(1.23456e0, 2), FLOOR(DECIMAL '-1.20'),
+                    CEIL(DECIMAL '1.20'), CEILING(-1.2), CEILING(-1.2e0)"
         ),
         vec![vec![
             Value::decimal(3, 0).unwrap(),
             Value::decimal(-3, 0).unwrap(),
             Value::decimal(12_346, 2).unwrap(),
             Value::Int64(130),
+            Value::decimal(123, 2).unwrap(),
             Value::float(1.23),
             Value::decimal(-2, 0).unwrap(),
             Value::decimal(2, 0).unwrap(),
+            Value::decimal(-1, 0).unwrap(),
             Value::float(-1.0),
         ]]
     );
@@ -2434,4 +2438,229 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
     assert_eq!(cols[2].1, rizzdb_core::DataType::Timestamp);
     assert_eq!(cols[3].1, rizzdb_core::DataType::Date);
     assert_eq!(cols[4].1, rizzdb_core::DataType::Float64);
+}
+
+#[test]
+fn decimal_predicates_stay_exact_across_select_update_delete_and_reopen() {
+    use rizzdb_log::Vfs;
+    use rizzdb_txn::RowStorage;
+
+    for (storage, indexed) in [
+        (RowStorage::Lsm, false),
+        (RowStorage::Lsm, true),
+        (RowStorage::Column, false),
+        (RowStorage::Column, true),
+    ] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0xDEC1_0001));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..Default::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        // 1. Bare fixed-point arithmetic and equality match exact decimal semantics.
+        assert_eq!(
+            query_rows(&engine, "SELECT 0.1 + 0.2 = 0.3, 1.25 * 2.40"),
+            vec![vec![Value::Bool(true), Value::decimal(30_000, 4).unwrap(),]]
+        );
+
+        // 2. Ordinary decimal prices: `n + 0.20 = 0.30` selects and updates id=1.
+        execute_sql(
+            &engine,
+            "CREATE TABLE prices (id BIGINT PRIMARY KEY, n DECIMAL(12, 2), hit BIGINT)",
+        )
+        .unwrap();
+        if indexed {
+            execute_sql(
+                &engine,
+                "CREATE INDEX idx_prices_n ON prices USING ORDERED (n ASC, id ASC)",
+            )
+            .unwrap();
+            assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
+        }
+        execute_sql(
+            &engine,
+            "INSERT INTO prices VALUES (1, 0.10, 0), (2, 0.20, 0), (3, NULL, 0)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT n + 0.20 FROM prices WHERE id = 1"),
+            vec![vec![Value::decimal(30, 2).unwrap()]]
+        );
+        let upd_prices = execute_sql(
+            &engine,
+            "UPDATE prices SET hit = 1 WHERE n + 0.20 = 0.30 RETURNING id",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = upd_prices else {
+            panic!("expected RETURNING result set");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(1)]]);
+        // Finer-scale / IS NULL wrapped predicate routes safely without type error.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM prices WHERE (n >= 0.15) IS NULL ORDER BY id"
+            ),
+            vec![vec![Value::Int64(3)]]
+        );
+
+        // 3. Binary64 integer-precision boundary in cents (positive and negative):
+        //    90071992547409.92 and .93 alias in f64, so SELECT/UPDATE/DELETE must stay exact
+        //    across bare literals, explicit casts, and bound parameters.
+        execute_sql(
+            &engine,
+            "CREATE TABLE bills (id BIGINT PRIMARY KEY, n DECIMAL(18, 2), hit BIGINT)",
+        )
+        .unwrap();
+        if indexed {
+            execute_sql(
+                &engine,
+                "CREATE INDEX idx_bills_n ON bills USING ORDERED (n ASC, id ASC)",
+            )
+            .unwrap();
+            assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
+        }
+        execute_sql(
+            &engine,
+            "INSERT INTO bills VALUES
+                (1,  90071992547409.91, 0),
+                (2,  90071992547409.92, 0),
+                (3,  90071992547409.93, 0),
+                (4, -90071992547409.91, 0),
+                (5, -90071992547409.92, 0),
+                (6, -90071992547409.93, 0)",
+        )
+        .unwrap();
+
+        // Bare literal SELECT (positive and negative) + finer-scale non-matching literal.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM bills WHERE n = 90071992547409.92 ORDER BY id"
+            ),
+            vec![vec![Value::Int64(2)]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM bills WHERE n = -90071992547409.92 ORDER BY id"
+            ),
+            vec![vec![Value::Int64(5)]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM bills WHERE n = 90071992547409.925 ORDER BY id"
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+        // Explicit cast SELECT.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM bills WHERE n = CAST('90071992547409.92' AS DECIMAL(18, 2)) ORDER BY id"
+            ),
+            vec![vec![Value::Int64(2)]]
+        );
+        // Bound parameter SELECT (exact scale and finer scale).
+        let prep_sel =
+            rizzdb_query::prepare_sql("SELECT id FROM bills WHERE n = $1 ORDER BY id").unwrap();
+        let p_exact = prep_sel
+            .execute(
+                &engine,
+                &[Value::decimal(9_007_199_254_740_992, 2).unwrap()],
+            )
+            .unwrap();
+        let SqlResult::Query(rs) = p_exact else {
+            panic!("expected query result");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]);
+        let p_finer = prep_sel
+            .execute(
+                &engine,
+                &[Value::decimal(90_071_992_547_409_925, 3).unwrap()],
+            )
+            .unwrap();
+        let SqlResult::Query(rs) = p_finer else {
+            panic!("expected query result");
+        };
+        assert!(rs.to_rows().is_empty());
+
+        // Bare literal UPDATE + RETURNING affects ONLY id=2 and id=5.
+        let upd_pos = execute_sql(
+            &engine,
+            "UPDATE bills SET hit = 1 WHERE n = 90071992547409.92 RETURNING id",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = upd_pos else {
+            panic!("expected RETURNING result");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]);
+        let upd_neg = execute_sql(
+            &engine,
+            "UPDATE bills SET hit = 2 WHERE n = -90071992547409.92 RETURNING id",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = upd_neg else {
+            panic!("expected RETURNING result");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(5)]]);
+        assert_eq!(
+            query_rows(&engine, "SELECT id, hit FROM bills ORDER BY id"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(0)],
+                vec![Value::Int64(2), Value::Int64(1)],
+                vec![Value::Int64(3), Value::Int64(0)],
+                vec![Value::Int64(4), Value::Int64(0)],
+                vec![Value::Int64(5), Value::Int64(2)],
+                vec![Value::Int64(6), Value::Int64(0)],
+            ]
+        );
+
+        // Bare literal DELETE + RETURNING deletes ONLY id=2 and id=5 (id=3 and id=6 survive!).
+        let del_pos = execute_sql(
+            &engine,
+            "DELETE FROM bills WHERE n = 90071992547409.92 RETURNING id",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = del_pos else {
+            panic!("expected RETURNING result");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]);
+        let del_neg = execute_sql(
+            &engine,
+            "DELETE FROM bills WHERE n = -90071992547409.92 RETURNING id",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = del_neg else {
+            panic!("expected RETURNING result");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(5)]]);
+
+        // Reopen engine and verify surviving exact rows.
+        drop(engine);
+        let reopened = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        assert_eq!(
+            query_rows(&reopened, "SELECT id, n FROM bills ORDER BY id"),
+            vec![
+                vec![
+                    Value::Int64(1),
+                    Value::decimal(9_007_199_254_740_991, 2).unwrap()
+                ],
+                vec![
+                    Value::Int64(3),
+                    Value::decimal(9_007_199_254_740_993, 2).unwrap()
+                ],
+                vec![
+                    Value::Int64(4),
+                    Value::decimal(-9_007_199_254_740_991, 2).unwrap()
+                ],
+                vec![
+                    Value::Int64(6),
+                    Value::decimal(-9_007_199_254_740_993, 2).unwrap()
+                ],
+            ]
+        );
+    }
 }

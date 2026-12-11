@@ -1423,3 +1423,88 @@ fn server_config_defaults_enforce_safe_resource_bounds() {
     );
     handle.shutdown().expect("ok");
 }
+
+#[test]
+fn pgwire_exact_decimal_literals_wire_oids_and_params() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizzdb", None).expect("connect");
+
+    // 1. Untyped fixed-point literal arithmetic returns NUMERIC (OID 1700), not FLOAT8 (701).
+    let (msgs, status) = c.simple_query("SELECT 0.1 + 0.2, 0.1 + 0.2 = 0.3");
+    assert_eq!(status, b'I');
+    let rd = msgs.iter().find(|m| m.tag == b'T').expect("RowDescription");
+    let cols = parse_row_desc(&rd.body);
+    assert_eq!(cols[0].1, 1700, "0.1 + 0.2 must report NUMERIC OID 1700");
+    assert_eq!(cols[1].1, 16, "0.1 + 0.2 = 0.3 must report BOOL OID 16");
+    let row = parse_data_row(&msgs.iter().find(|m| m.tag == b'D').unwrap().body);
+    assert_eq!(row[0].as_deref(), Some(b"0.3".as_slice()));
+    assert_eq!(row[1].as_deref(), Some(b"t".as_slice()));
+
+    // 2. Boundary DECIMAL(18,2) SELECT/UPDATE/DELETE with bare literals and NUMERIC ($1) params.
+    let (_, status) =
+        c.simple_query("CREATE TABLE bills (id BIGINT PRIMARY KEY, n DECIMAL(18, 2), hit BIGINT)");
+    assert_eq!(status, b'I');
+    let (_, status) = c.simple_query(
+        "INSERT INTO bills VALUES (1, 90071992547409.91, 0), (2, 90071992547409.92, 0), (3, 90071992547409.93, 0)",
+    );
+    assert_eq!(status, b'I');
+
+    // Bound parameter with exact value selects only id=2; finer-scale param selects 0 rows.
+    c.send_parse(
+        "sel_bill",
+        "SELECT id FROM bills WHERE n = $1 ORDER BY id",
+        &[1700],
+    );
+    c.send_bind("", "sel_bill", &[0], &[Some(b"90071992547409.92")], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let rows: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(rows, vec![vec![Some(b"2".to_vec())]]);
+
+    c.send_bind("", "sel_bill", &[0], &[Some(b"90071992547409.925")], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert_eq!(msgs.iter().filter(|m| m.tag == b'D').count(), 0);
+
+    // Bare literal DELETE removes only id=2; id=1 and id=3 survive.
+    let (msgs, status) =
+        c.simple_query("DELETE FROM bills WHERE n = 90071992547409.92 RETURNING id");
+    assert_eq!(status, b'I');
+    let deleted: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(deleted, vec![vec![Some(b"2".to_vec())]]);
+
+    let (msgs, status) = c.simple_query("SELECT id FROM bills ORDER BY id");
+    assert_eq!(status, b'I');
+    let surviving: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(
+        surviving,
+        vec![vec![Some(b"1".to_vec())], vec![Some(b"3".to_vec())]]
+    );
+
+    c.terminate();
+    handle.shutdown().expect("ok");
+}

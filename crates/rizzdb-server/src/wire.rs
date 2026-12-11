@@ -488,7 +488,7 @@ fn decode_text_param(
     };
     match inferred_ty {
         Some(DataType::Bool) => parse_bool(text),
-        Some(dt) => dt.parse_value(text),
+        Some(dt) => dt.parse_pg_text_param(text),
         None if declared_oid == 16 => parse_bool(text),
         None => match DataType::decode_pg_text_oid(declared_oid, text) {
             Some(res) => res,

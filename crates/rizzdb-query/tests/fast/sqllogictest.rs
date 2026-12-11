@@ -40,7 +40,7 @@ fn format_cell(v: &Value) -> String {
         Value::Int64(n) => n.to_string(),
         Value::Float64(f) => format!("{}", f.get()),
         Value::Text(s) => s.to_string(),
-        other => format!("{other:?}"),
+        other => other.pg_text().unwrap_or_else(|| format!("{other:?}")),
     }
 }
 

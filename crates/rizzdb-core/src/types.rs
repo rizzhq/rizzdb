@@ -341,6 +341,66 @@ impl Decimal {
         Decimal::new(if negative { -units } else { units }, scale)
     }
 
+    /// Parses an untyped SQL fixed-point decimal literal `[-+][digits][.digits]` at its exact
+    /// natural scale (up to 18 digits), trimming leading integer zeros and trimming excess
+    /// trailing fractional zeros only when required to fit the 18-digit bound without precision
+    /// loss (`ADR-0026`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for malformed text or literals exceeding 18 significant decimal digits.
+    pub fn parse_untyped(text: &str) -> Result<Decimal> {
+        Self::parse_untyped_signed(text, false)
+    }
+
+    /// Parses an untyped SQL fixed-point decimal literal, optionally negating the sign without
+    /// allocating a temporary string (`ADR-0026`).
+    pub fn parse_untyped_signed(text: &str, negate: bool) -> Result<Decimal> {
+        let bad = || invalid_value(format!("{text:?} is not a valid Decimal literal"));
+        let (sign_neg, rest) = match text.as_bytes().first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let negative = sign_neg ^ negate;
+        let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+        let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if (int_raw.is_empty() && frac_raw.is_empty())
+            || !all_digits(int_raw)
+            || !all_digits(frac_raw)
+            || (rest.contains('.') && frac_raw.is_empty())
+        {
+            return Err(bad());
+        }
+        let int_trimmed = int_raw.trim_start_matches('0');
+        let mut frac = frac_raw;
+        // Trim excess trailing fractional zeros only when the raw precision/scale exceeds 18,
+        // preserving the declared scale for ordinary literals like `0.20` or `1.50`.
+        let max_p = usize::from(MAX_DECIMAL_PRECISION);
+        if frac.len() > max_p || int_trimmed.len() + frac.len() > max_p {
+            let needed = int_trimmed
+                .len()
+                .saturating_add(frac.len())
+                .saturating_sub(max_p)
+                .max(frac.len().saturating_sub(max_p));
+            let trailing_zeros = frac.bytes().rev().take_while(|&b| b == b'0').count();
+            if trailing_zeros < needed {
+                return Err(bad());
+            }
+            frac = &frac[..frac.len() - needed];
+        }
+        let scale = u8::try_from(frac.len()).map_err(|_| bad())?;
+        let mut units: i64 = 0;
+        for b in int_trimmed.bytes().chain(frac.bytes()) {
+            units = units
+                .checked_mul(10)
+                .and_then(|u| u.checked_add(i64::from(b - b'0')))
+                .filter(|u| *u <= MAX_UNITS)
+                .ok_or_else(bad)?;
+        }
+        Decimal::new(if negative { -units } else { units }, scale)
+    }
+
     /// The sum of two decimals of one scale; `None` for different scales or more than 18 digits
     /// (used only by `SUM`, ADR-0026 decision 5).
     pub fn checked_add(self, o: Decimal) -> Option<Decimal> {
@@ -1427,17 +1487,22 @@ impl DataType {
     /// fractional scale for `NUMERICOID` (1700). Returns `None` if `oid` is `0` or unrecognized.
     pub fn decode_pg_text_oid(oid: i32, text: &str) -> Option<Result<Value>> {
         if oid == 1700 {
-            let scale = text.split_once('.').map_or(0usize, |(_, f)| f.len());
-            let res = u8::try_from(scale)
-                .map_err(|_| {
-                    invalid_value(format!(
-                        "{text:?} has too many fractional digits for Decimal"
-                    ))
-                })
-                .and_then(|s| Decimal::parse(text, s).map(Value::Decimal));
-            return Some(res);
+            return Some(Decimal::parse_untyped(text).map(Value::Decimal));
         }
         Self::from_pg_oid(oid).map(|dt| dt.parse_value(text))
+    }
+
+    /// Parses a PostgreSQL text-format bound parameter against an inferred column type.
+    /// For `Decimal` columns, accepts finer-scale numeric parameters via [`Decimal::parse_untyped`]
+    /// so `WHERE dec_col = $1` compares accurately while `INSERT`/`UPDATE` still enforce column
+    /// precision and scale (`ADR-0026`).
+    pub fn parse_pg_text_param(self, text: &str) -> Result<Value> {
+        match self {
+            DataType::Decimal { .. } => self
+                .parse_value(text)
+                .or_else(|_| Decimal::parse_untyped(text).map(Value::Decimal)),
+            _ => self.parse_value(text),
+        }
     }
 
     /// Fixed PostgreSQL `RowDescription` type size (`-1` for variable-length types).
@@ -1821,6 +1886,16 @@ impl Value {
         Decimal::new(units, scale).map(Value::Decimal)
     }
 
+    /// Parses an untyped SQL fixed-point decimal literal into `Value::Decimal` (`ADR-0026`).
+    pub fn parse_decimal_untyped(text: &str) -> Result<Value> {
+        Decimal::parse_untyped(text).map(Value::Decimal)
+    }
+
+    /// Parses an untyped SQL fixed-point decimal literal with optional negation (`ADR-0026`).
+    pub fn parse_decimal_untyped_signed(text: &str, negate: bool) -> Result<Value> {
+        Decimal::parse_untyped_signed(text, negate).map(Value::Decimal)
+    }
+
     /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed numeric values compare
     /// accurately across `Int64`, `Float64`, and `Decimal`, and incompatible types return
     /// [`Error::InvalidQuery`]; ADR-0026).
@@ -1970,6 +2045,7 @@ impl Value {
             (Value::Decimal(d), DataType::Int64) => {
                 d.rescale(0).ok().map(|r| Value::Int64(r.units()))
             }
+            (Value::Decimal(d), DataType::Float64) => Some(Value::float(d.to_f64())),
             (Value::Float64(f), DataType::Int64) => {
                 let x = f.get();
                 const MIN_F: f64 = -9_223_372_036_854_775_808.0;
@@ -3104,5 +3180,67 @@ mod tests {
         assert!((ts.extract_field("second").unwrap() - 45.123456).abs() < 1e-9);
         assert!(ts.date_trunc("bogus").is_err());
         assert!(ts.extract_field("bogus").is_err());
+    }
+
+    #[test]
+    fn decimal_parse_untyped_and_cmp_literal_coercion() {
+        let d = Decimal::parse_untyped("90071992547409.92").unwrap();
+        assert_eq!(d.units(), 9_007_199_254_740_992);
+        assert_eq!(d.scale(), 2);
+
+        let d_neg = Decimal::parse_untyped_signed("90071992547409.93", true).unwrap();
+        assert_eq!(d_neg.units(), -9_007_199_254_740_993);
+        assert_eq!(d_neg.scale(), 2);
+
+        // Leading integer zeros and excess trailing fractional zeros trim losslessly to fit 18 digits.
+        let lead = Decimal::parse_untyped("00000000000000000001.50").unwrap();
+        assert_eq!(lead, Decimal::new(150, 2).unwrap());
+        let trail = Decimal::parse_untyped("90071992547409.920000").unwrap();
+        assert_eq!(trail, Decimal::new(900_719_925_474_099_200, 4).unwrap());
+
+        // 18-digit positive and negative boundaries succeed; 19 significant digits fail cleanly.
+        assert_eq!(
+            Decimal::parse_untyped("9999999999999999.99").unwrap(),
+            Decimal::new(999_999_999_999_999_999, 2).unwrap()
+        );
+        assert_eq!(
+            Decimal::parse_untyped("-9999999999999999.99").unwrap(),
+            Decimal::new(-999_999_999_999_999_999, 2).unwrap()
+        );
+        assert!(Decimal::parse_untyped("90071992547409.92001").is_err());
+        assert!(Decimal::parse_untyped("10.").is_err());
+
+        // Comparison literal coercion: exact Decimal rescaling, lossy returns None, Float64 promotes.
+        let dec18_2 = DataType::decimal(18, 2).unwrap();
+        assert_eq!(
+            Value::decimal(15, 1)
+                .unwrap()
+                .try_coerce_cmp_literal(dec18_2),
+            Some(Value::decimal(150, 2).unwrap())
+        );
+        assert_eq!(
+            Value::decimal(90_071_992_547_409_925, 3)
+                .unwrap()
+                .try_coerce_cmp_literal(dec18_2),
+            None
+        );
+        assert_eq!(
+            Value::decimal(150, 2)
+                .unwrap()
+                .try_coerce_cmp_literal(DataType::Float64),
+            Some(Value::float(1.5))
+        );
+        assert_eq!(
+            Value::decimal(200, 2)
+                .unwrap()
+                .try_coerce_cmp_literal(DataType::Int64),
+            Some(Value::Int64(2))
+        );
+        assert_eq!(
+            Value::decimal(250, 2)
+                .unwrap()
+                .try_coerce_cmp_literal(DataType::Int64),
+            None
+        );
     }
 }
