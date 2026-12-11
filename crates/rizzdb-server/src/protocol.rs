@@ -35,21 +35,388 @@ const MAX_STATEMENTS_PER_CONN: usize = 256;
 const MAX_PORTALS_PER_CONN: usize = 64;
 const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscardKind {
+    All,
+    Plans,
+    Sequences,
+    Temp,
+}
+
 #[derive(Clone, Debug)]
 enum ControlCommand {
     Begin,
     Commit,
     Rollback,
-    Set,
+    Set {
+        param: String,
+        value: Option<String>,
+    },
+    Reset(Option<String>),
     Show(String),
+    ShowAll,
     Deallocate(Option<String>),
-    DiscardAll,
+    Discard(DiscardKind),
+    CloseAll,
     Backup(String),
 }
 
 impl ControlCommand {
     fn is_txn_end(&self) -> bool {
         matches!(self, Self::Commit | Self::Rollback)
+    }
+}
+
+/// Mutable PostgreSQL session GUC values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GucValues {
+    application_name: String,
+    client_encoding: String,
+    date_style: String,
+    interval_style: String,
+    time_zone: String,
+    search_path: String,
+    extra_float_digits: String,
+    client_min_messages: String,
+    bytea_output: String,
+}
+
+impl Default for GucValues {
+    fn default() -> Self {
+        Self {
+            application_name: String::new(),
+            client_encoding: "UTF8".to_owned(),
+            date_style: "ISO, MDY".to_owned(),
+            interval_style: "postgres".to_owned(),
+            time_zone: "UTC".to_owned(),
+            search_path: "\"$user\", public".to_owned(),
+            extra_float_digits: "1".to_owned(),
+            client_min_messages: "notice".to_owned(),
+            bytea_output: "hex".to_owned(),
+        }
+    }
+}
+
+/// Per-connection PostgreSQL session configuration parameters (GUCs), preserving connection
+/// startup `reset_val`s so `RESET` / `RESET ALL` / `DISCARD ALL` restore startup settings.
+#[derive(Clone, Debug, Default)]
+struct SessionGucs {
+    cur: GucValues,
+    defaults: GucValues,
+}
+
+impl SessionGucs {
+    fn from_startup(params: &[(String, String)]) -> Self {
+        let mut gucs = Self::default();
+        for (k, v) in params {
+            let _ = gucs.set_param(k, Some(v));
+        }
+        gucs.defaults = gucs.cur.clone();
+        gucs
+    }
+
+    /// Updates a supported session GUC (`value == None` resets to startup default). Returns
+    /// `Some((report_name, new_value))` when PostgreSQL GUC_REPORT requires a `ParameterStatus`.
+    fn set_param(
+        &mut self,
+        raw_param: &str,
+        value: Option<&str>,
+    ) -> Result<Option<(&'static str, String)>> {
+        let def = &self.defaults;
+        let key = raw_param.to_ascii_lowercase();
+        match key.as_str() {
+            "application_name" => {
+                let next = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.application_name.clone());
+                self.cur.application_name = next.clone();
+                Ok(Some(("application_name", next)))
+            }
+            "client_encoding" | "names" => {
+                let next = match value {
+                    None => def.client_encoding.clone(),
+                    Some(v)
+                        if v.eq_ignore_ascii_case("UTF8")
+                            || v.eq_ignore_ascii_case("UTF-8")
+                            || v.eq_ignore_ascii_case("UNICODE") =>
+                    {
+                        "UTF8".to_owned()
+                    }
+                    Some(other) => {
+                        return Err(Error::Unsupported {
+                            message: format!(
+                                "unsupported client_encoding {other:?} (only UTF8 is supported)"
+                            ),
+                        });
+                    }
+                };
+                self.cur.client_encoding = next.clone();
+                Ok(Some(("client_encoding", next)))
+            }
+            "datestyle" => {
+                let next = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.date_style.clone());
+                self.cur.date_style = next.clone();
+                Ok(Some(("DateStyle", next)))
+            }
+            "intervalstyle" => {
+                let next = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.interval_style.clone());
+                self.cur.interval_style = next.clone();
+                Ok(Some(("IntervalStyle", next)))
+            }
+            "timezone" | "time zone" => {
+                let next = match value {
+                    None => def.time_zone.clone(),
+                    Some(v) if v.eq_ignore_ascii_case("LOCAL") => def.time_zone.clone(),
+                    Some(v) => v.to_owned(),
+                };
+                self.cur.time_zone = next.clone();
+                Ok(Some(("TimeZone", next)))
+            }
+            "search_path" => {
+                self.cur.search_path = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.search_path.clone());
+                Ok(None)
+            }
+            "extra_float_digits" => {
+                self.cur.extra_float_digits = value
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| def.extra_float_digits.clone());
+                Ok(None)
+            }
+            "client_min_messages" => {
+                self.cur.client_min_messages = value
+                    .map(|v| v.to_ascii_lowercase())
+                    .unwrap_or_else(|| def.client_min_messages.clone());
+                Ok(None)
+            }
+            "bytea_output" => {
+                self.cur.bytea_output = value
+                    .map(|v| v.to_ascii_lowercase())
+                    .unwrap_or_else(|| def.bytea_output.clone());
+                Ok(None)
+            }
+            "standard_conforming_strings" => {
+                let is_on = value.is_none_or(|v| {
+                    v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v == "1"
+                });
+                if !is_on {
+                    return Err(Error::Unsupported {
+                        message: "standard_conforming_strings cannot be disabled in RizzDB"
+                            .to_owned(),
+                    });
+                }
+                Ok(Some(("standard_conforming_strings", "on".to_owned())))
+            }
+            "default_transaction_read_only" => {
+                let is_off = value.is_none_or(|v| {
+                    v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0"
+                });
+                if !is_off {
+                    return Err(Error::Unsupported {
+                        message: "default_transaction_read_only = on is not supported in RizzDB"
+                            .to_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            _ => Err(Error::Unsupported {
+                message: format!("unsupported SET/RESET parameter {raw_param:?}"),
+            }),
+        }
+    }
+
+    fn reset_all(&mut self) -> Vec<(&'static str, String)> {
+        let def = &self.defaults;
+        let mut updates = Vec::new();
+        if self.cur.application_name != def.application_name {
+            updates.push(("application_name", def.application_name.clone()));
+        }
+        if self.cur.client_encoding != def.client_encoding {
+            updates.push(("client_encoding", def.client_encoding.clone()));
+        }
+        if self.cur.date_style != def.date_style {
+            updates.push(("DateStyle", def.date_style.clone()));
+        }
+        if self.cur.interval_style != def.interval_style {
+            updates.push(("IntervalStyle", def.interval_style.clone()));
+        }
+        if self.cur.time_zone != def.time_zone {
+            updates.push(("TimeZone", def.time_zone.clone()));
+        }
+        self.cur = def.clone();
+        updates
+    }
+
+    fn format_timeout(timeout: Option<Duration>) -> String {
+        match timeout {
+            None => "0".to_owned(),
+            Some(d) => {
+                let ms = d.as_millis();
+                if ms == 0 {
+                    "0".to_owned()
+                } else if ms.is_multiple_of(1000) {
+                    format!("{}s", ms / 1000)
+                } else {
+                    format!("{ms}ms")
+                }
+            }
+        }
+    }
+
+    fn show_param(&self, what: &str, statement_timeout: Option<Duration>) -> Result<String> {
+        let key = what.to_ascii_lowercase();
+        let val = match key.as_str() {
+            "server_version" => "15.0 (RizzDB)".to_owned(),
+            "server_version_num" => "150000".to_owned(),
+            "transaction_isolation" | "default_transaction_isolation" => {
+                "repeatable read".to_owned()
+            }
+            "transaction_read_only" | "default_transaction_read_only" => "off".to_owned(),
+            "server_encoding" => "UTF8".to_owned(),
+            "client_encoding" => self.cur.client_encoding.clone(),
+            "standard_conforming_strings" | "integer_datetimes" => "on".to_owned(),
+            "datestyle" => self.cur.date_style.clone(),
+            "intervalstyle" => self.cur.interval_style.clone(),
+            "timezone" | "time zone" => self.cur.time_zone.clone(),
+            "application_name" => self.cur.application_name.clone(),
+            "search_path" => self.cur.search_path.clone(),
+            "extra_float_digits" => self.cur.extra_float_digits.clone(),
+            "client_min_messages" => self.cur.client_min_messages.clone(),
+            "bytea_output" => self.cur.bytea_output.clone(),
+            "statement_timeout" => Self::format_timeout(statement_timeout),
+            "max_identifier_length" => "63".to_owned(),
+            "is_superuser" => "on".to_owned(),
+            "in_hot_standby" => "off".to_owned(),
+            _ => {
+                return Err(Error::InvalidQuery {
+                    message: format!("unrecognized configuration parameter \"{what}\""),
+                });
+            }
+        };
+        Ok(val)
+    }
+
+    fn show_all(
+        &self,
+        statement_timeout: Option<Duration>,
+    ) -> Vec<(&'static str, String, &'static str)> {
+        vec![
+            (
+                "application_name",
+                self.cur.application_name.clone(),
+                "Sets the application name to be reported in statistics and logs.",
+            ),
+            (
+                "bytea_output",
+                self.cur.bytea_output.clone(),
+                "Sets the output format for bytea.",
+            ),
+            (
+                "client_encoding",
+                self.cur.client_encoding.clone(),
+                "Sets the client's character set encoding.",
+            ),
+            (
+                "client_min_messages",
+                self.cur.client_min_messages.clone(),
+                "Sets the message levels that are sent to the client.",
+            ),
+            (
+                "DateStyle",
+                self.cur.date_style.clone(),
+                "Sets the display format for date and time values.",
+            ),
+            (
+                "default_transaction_isolation",
+                "repeatable read".to_owned(),
+                "Sets the transaction isolation level of each new transaction.",
+            ),
+            (
+                "default_transaction_read_only",
+                "off".to_owned(),
+                "Sets the default read-only status of new transactions.",
+            ),
+            (
+                "extra_float_digits",
+                self.cur.extra_float_digits.clone(),
+                "Sets the number of digits displayed for floating-point values.",
+            ),
+            (
+                "in_hot_standby",
+                "off".to_owned(),
+                "Shows whether hot standby is currently active.",
+            ),
+            (
+                "integer_datetimes",
+                "on".to_owned(),
+                "Datetimes are integer based.",
+            ),
+            (
+                "IntervalStyle",
+                self.cur.interval_style.clone(),
+                "Sets the display format for interval values.",
+            ),
+            (
+                "is_superuser",
+                "on".to_owned(),
+                "Shows whether the current user is a superuser.",
+            ),
+            (
+                "max_identifier_length",
+                "63".to_owned(),
+                "Shows the maximum identifier length.",
+            ),
+            (
+                "search_path",
+                self.cur.search_path.clone(),
+                "Sets the schema search order for names that are not schema-qualified.",
+            ),
+            (
+                "server_encoding",
+                "UTF8".to_owned(),
+                "Sets the server (database) character set encoding.",
+            ),
+            (
+                "server_version",
+                "15.0 (RizzDB)".to_owned(),
+                "Shows the server version.",
+            ),
+            (
+                "server_version_num",
+                "150000".to_owned(),
+                "Shows the server version as an integer.",
+            ),
+            (
+                "standard_conforming_strings",
+                "on".to_owned(),
+                "Causes '...' strings to treat backslashes literally.",
+            ),
+            (
+                "statement_timeout",
+                Self::format_timeout(statement_timeout),
+                "Sets the maximum allowed duration of any statement.",
+            ),
+            (
+                "TimeZone",
+                self.cur.time_zone.clone(),
+                "Sets the time zone for displaying and interpreting time stamps.",
+            ),
+            (
+                "transaction_isolation",
+                "repeatable read".to_owned(),
+                "Sets the current transaction's isolation level.",
+            ),
+            (
+                "transaction_read_only",
+                "off".to_owned(),
+                "Sets the current transaction's read-only status.",
+            ),
+        ]
     }
 }
 
@@ -83,13 +450,25 @@ enum PortalResult {
         cursor: usize,
         tag: String,
     },
-    Command(String),
+    Command {
+        tag: String,
+        param_statuses: Vec<(&'static str, String)>,
+    },
     NoticeAndCommand {
         code: &'static str,
         notice: &'static str,
         tag: String,
     },
     Empty,
+}
+
+impl PortalResult {
+    fn command(tag: impl Into<String>) -> Self {
+        Self::Command {
+            tag: tag.into(),
+            param_statuses: Vec::new(),
+        }
+    }
 }
 
 struct StoredPortal {
@@ -107,6 +486,7 @@ struct SessionState {
     engine: Arc<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     txn: Option<OwnedTxn>,
+    gucs: SessionGucs,
     statements: HashMap<String, StoredStatement>,
     portals: HashMap<String, StoredPortal>,
     /// Reusable per-row wire encoding buffer.
@@ -359,14 +739,17 @@ fn handle_post_startup(
         pid,
     };
 
+    let gucs = SessionGucs::from_startup(&startup_params);
     write_auth_ok(stream)?;
     write_param_status(stream, "server_version", "15.0 (RizzDB)")?;
     write_param_status(stream, "server_encoding", "UTF8")?;
-    write_param_status(stream, "client_encoding", "UTF8")?;
+    write_param_status(stream, "client_encoding", &gucs.cur.client_encoding)?;
+    write_param_status(stream, "application_name", &gucs.cur.application_name)?;
     write_param_status(stream, "standard_conforming_strings", "on")?;
-    write_param_status(stream, "DateStyle", "ISO, MDY")?;
+    write_param_status(stream, "DateStyle", &gucs.cur.date_style)?;
+    write_param_status(stream, "IntervalStyle", &gucs.cur.interval_style)?;
     write_param_status(stream, "integer_datetimes", "on")?;
-    write_param_status(stream, "TimeZone", "UTC")?;
+    write_param_status(stream, "TimeZone", &gucs.cur.time_zone)?;
     write_backend_key(stream, pid, secret_key)?;
     write_ready(stream, b'I')?;
     stream.flush()?;
@@ -377,6 +760,7 @@ fn handle_post_startup(
         engine: Arc::clone(&runtime.engine),
         query_pool: runtime.query_pool.clone(),
         txn: None,
+        gucs,
         statements: HashMap::new(),
         portals: HashMap::new(),
         row_scratch: Vec::with_capacity(256),
@@ -726,15 +1110,12 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
         "SAVEPOINT" | "RELEASE" => Err(Error::Unsupported {
             message: format!("savepoints are not supported: {trimmed}"),
         }),
+        "LISTEN" | "UNLISTEN" | "NOTIFY" => Err(Error::Unsupported {
+            message: "LISTEN/UNLISTEN/NOTIFY is not supported in RizzDB".to_owned(),
+        }),
         "SET" => parse_set_command(&words, trimmed).map(Some),
-        "SHOW" => {
-            let what = trimmed
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("server_version")
-                .trim_end_matches(';');
-            Ok(Some(ControlCommand::Show(what.to_owned())))
-        }
+        "RESET" => parse_reset_command(&words, trimmed).map(Some),
+        "SHOW" => parse_show_command(&words, trimmed).map(Some),
         "DEALLOCATE" => {
             let rest = trimmed
                 .split_whitespace()
@@ -755,7 +1136,8 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
                 ))))
             }
         }
-        "DISCARD" => Ok(Some(ControlCommand::DiscardAll)),
+        "DISCARD" => parse_discard_command(&words).map(Some),
+        "CLOSE" => parse_close_command(&words, trimmed).map(Some),
         "BACKUP" => {
             let dest = parse_backup_dest(trimmed)?;
             Ok(Some(ControlCommand::Backup(dest)))
@@ -844,6 +1226,33 @@ fn parse_rollback_command(words: &[&str]) -> Result<ControlCommand> {
     }
 }
 
+fn strip_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let trimmed = s.trim_start();
+    if trimmed.len() < kw.len() || !trimmed[..kw.len()].eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &trimmed[kw.len()..];
+    if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn unquote_guc_value(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("DEFAULT") {
+        return None;
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        Some(v[1..v.len() - 1].replace("''", "'"))
+    } else if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        Some(v[1..v.len() - 1].replace("\"\"", "\""))
+    } else {
+        Some(v.to_owned())
+    }
+}
+
 fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
     let target = words.get(1).copied().unwrap_or("");
     // Reject transaction-level / session-characteristics SETs that alter isolation or read-only mode.
@@ -854,28 +1263,116 @@ fn parse_set_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
             message: format!("unsupported SET statement: {raw}"),
         });
     }
-    // Strip optional `SET SESSION <param> ...` prefix.
-    let param_idx = if target == "SESSION" { 2 } else { 1 };
-    let param_raw = words.get(param_idx).copied().unwrap_or("");
-    let param = param_raw.split('=').next().unwrap_or("").trim_matches('"');
-    let allowed = matches!(
-        param,
-        "CLIENT_ENCODING"
-            | "APPLICATION_NAME"
-            | "EXTRA_FLOAT_DIGITS"
-            | "DATESTYLE"
-            | "TIMEZONE"
-            | "STANDARD_CONFORMING_STRINGS"
-            | "SEARCH_PATH"
-            | "CLIENT_MIN_MESSAGES"
-            | "BYTEA_OUTPUT"
-    ) || (param == "TIME" && words.get(param_idx + 1).copied() == Some("ZONE"));
-    if !allowed {
-        return Err(Error::Unsupported {
-            message: format!("unsupported SET parameter {param_raw:?}"),
-        });
+    let mut rest = strip_leading_keyword(raw, "SET").unwrap_or("");
+    if let Some(after_session) = strip_leading_keyword(rest, "SESSION") {
+        rest = after_session;
     }
-    Ok(ControlCommand::Set)
+
+    let (param, val_raw) = if let Some(after_tz) =
+        strip_leading_keyword(rest, "TIME").and_then(|s| strip_leading_keyword(s, "ZONE"))
+    {
+        let after_op = after_tz
+            .strip_prefix('=')
+            .or_else(|| strip_leading_keyword(after_tz, "TO"))
+            .unwrap_or(after_tz);
+        ("timezone".to_owned(), after_op.trim())
+    } else if let Some(after_names) = strip_leading_keyword(rest, "NAMES") {
+        ("client_encoding".to_owned(), after_names.trim())
+    } else {
+        let eq_pos = rest.find('=');
+        let ws_pos = rest.find(char::is_whitespace);
+        let (p_raw, tail) = match (eq_pos, ws_pos) {
+            (Some(e), Some(w)) if e < w => (&rest[..e], rest[e + 1..].trim()),
+            (Some(e), None) => (&rest[..e], rest[e + 1..].trim()),
+            (_, Some(w)) => {
+                let p = &rest[..w];
+                let after_p = rest[w..].trim_start();
+                let tail = if let Some(s) = after_p.strip_prefix('=') {
+                    s.trim()
+                } else if let Some(s) = strip_leading_keyword(after_p, "TO") {
+                    s.trim()
+                } else {
+                    return Err(Error::InvalidQuery {
+                        message: format!("expected '=' or 'TO' in SET statement: {raw}"),
+                    });
+                };
+                (p, tail)
+            }
+            (None, None) => {
+                return Err(Error::InvalidQuery {
+                    message: format!("incomplete SET statement: {raw}"),
+                });
+            }
+        };
+        (p_raw.trim().trim_matches('"').to_owned(), tail)
+    };
+
+    let value = unquote_guc_value(val_raw);
+    // Validate parameter and value eagerly so unsupported SET fails cleanly at Parse or Simple Query.
+    let mut probe = SessionGucs::default();
+    probe.set_param(&param, value.as_deref())?;
+    Ok(ControlCommand::Set { param, value })
+}
+
+fn parse_reset_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
+    match words.get(1..) {
+        Some(["ALL"]) => Ok(ControlCommand::Reset(None)),
+        Some(["TIME", "ZONE"]) => Ok(ControlCommand::Reset(Some("timezone".to_owned()))),
+        Some([param]) => {
+            let name = raw
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or(param)
+                .trim_matches('"')
+                .to_owned();
+            let mut probe = SessionGucs::default();
+            probe.set_param(&name, None)?;
+            Ok(ControlCommand::Reset(Some(name)))
+        }
+        _ => Err(Error::InvalidQuery {
+            message: format!("invalid RESET statement: {raw}"),
+        }),
+    }
+}
+
+fn parse_show_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
+    match words.get(1..) {
+        Some(["ALL"]) => Ok(ControlCommand::ShowAll),
+        Some(["TIME", "ZONE"]) => Ok(ControlCommand::Show("TimeZone".to_owned())),
+        Some([_]) => {
+            let what = raw
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("server_version")
+                .trim_matches('"')
+                .trim_end_matches(';');
+            Ok(ControlCommand::Show(what.to_owned()))
+        }
+        _ => Err(Error::InvalidQuery {
+            message: format!("invalid SHOW statement: {raw}"),
+        }),
+    }
+}
+
+fn parse_discard_command(words: &[&str]) -> Result<ControlCommand> {
+    match words.get(1..) {
+        Some(["ALL"]) => Ok(ControlCommand::Discard(DiscardKind::All)),
+        Some(["PLANS"]) => Ok(ControlCommand::Discard(DiscardKind::Plans)),
+        Some(["SEQUENCES"]) => Ok(ControlCommand::Discard(DiscardKind::Sequences)),
+        Some(["TEMP" | "TEMPORARY"]) => Ok(ControlCommand::Discard(DiscardKind::Temp)),
+        _ => Err(Error::InvalidQuery {
+            message: format!("invalid DISCARD statement: {}", words.join(" ")),
+        }),
+    }
+}
+
+fn parse_close_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
+    match words.get(1..) {
+        Some(["ALL"]) => Ok(ControlCommand::CloseAll),
+        _ => Err(Error::Unsupported {
+            message: format!("SQL cursors are not supported: {raw}"),
+        }),
+    }
 }
 
 /// Parses `BACKUP [DATABASE] TO '<path>'`.
@@ -992,8 +1489,13 @@ fn check_not_aborted(state: &SessionState, is_rollback_or_commit: bool) -> Resul
 }
 
 fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static str {
-    if state.txn_aborted && err.to_string().contains("current transaction is aborted") {
+    let msg = err.to_string();
+    if state.txn_aborted && msg.contains("current transaction is aborted") {
         "25P02"
+    } else if msg.contains("cannot run inside a transaction block") {
+        "25001"
+    } else if msg.contains("unrecognized configuration parameter") {
+        "42704"
     } else {
         sqlstate(err)
     }
@@ -1016,6 +1518,15 @@ fn handle_simple_query(
             .queries_total
             .fetch_add(1, Ordering::Relaxed);
         if let Err(err) = execute_simple_statement(stream, state, runtime, &stmt) {
+            if matches!(
+                err,
+                Error::Io {
+                    op: "pgwire_write",
+                    ..
+                }
+            ) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+            }
             let code = aborted_sqlstate(state, &err);
             state.mark_error();
             write_error(stream, code, &err.to_string())?;
@@ -1043,34 +1554,50 @@ fn execute_control(
                 });
             }
             state.txn = Some(state.session.begin()?);
-            Ok(PortalResult::Command("BEGIN".to_owned()))
+            Ok(PortalResult::command("BEGIN"))
         }
         ControlCommand::Commit => {
             state.portals.clear();
             if state.txn_aborted {
                 state.txn_aborted = false;
-                return Ok(PortalResult::Command("ROLLBACK".to_owned()));
+                return Ok(PortalResult::command("ROLLBACK"));
             }
             if let Some(tx) = state.txn.take() {
                 tx.commit()?;
             }
-            Ok(PortalResult::Command("COMMIT".to_owned()))
+            Ok(PortalResult::command("COMMIT"))
         }
         ControlCommand::Rollback => {
             state.portals.clear();
             if state.txn_aborted {
                 state.txn_aborted = false;
-                return Ok(PortalResult::Command("ROLLBACK".to_owned()));
+                return Ok(PortalResult::command("ROLLBACK"));
             }
             state.txn = None;
-            Ok(PortalResult::Command("ROLLBACK".to_owned()))
+            Ok(PortalResult::command("ROLLBACK"))
         }
-        ControlCommand::Set => Ok(PortalResult::Command("SET".to_owned())),
+        ControlCommand::Set { param, value } => {
+            let status = state.gucs.set_param(param, value.as_deref())?;
+            Ok(PortalResult::Command {
+                tag: "SET".to_owned(),
+                param_statuses: status.into_iter().collect(),
+            })
+        }
+        ControlCommand::Reset(param) => {
+            let param_statuses = match param {
+                None => state.gucs.reset_all(),
+                Some(name) => state.gucs.set_param(name, None)?.into_iter().collect(),
+            };
+            Ok(PortalResult::Command {
+                tag: "RESET".to_owned(),
+                param_statuses,
+            })
+        }
         ControlCommand::Show(what) => {
-            let val = show_value(what);
-            let cols = vec![(what.clone(), DataType::Text)];
+            let val = state.gucs.show_param(what, state.statement_timeout)?;
+            let cols = vec![(what.to_ascii_lowercase(), DataType::Text)];
             let fmts = resolve_result_formats(&cols, result_formats);
-            let rs = ResultSet::from_rows(cols, vec![vec![Value::text(val)]]);
+            let rs = ResultSet::from_rows(cols, vec![vec![Value::text(&val)]]);
             Ok(PortalResult::Rows {
                 rs,
                 formats: fmts,
@@ -1078,19 +1605,62 @@ fn execute_control(
                 tag: "SHOW".to_owned(),
             })
         }
-        ControlCommand::Deallocate(name) => {
-            match name {
-                None => state.statements.clear(),
-                Some(n) => {
-                    state.statements.remove(n);
-                }
-            }
-            Ok(PortalResult::Command("DEALLOCATE".to_owned()))
+        ControlCommand::ShowAll => {
+            let cols = vec![
+                ("name".to_owned(), DataType::Text),
+                ("setting".to_owned(), DataType::Text),
+                ("description".to_owned(), DataType::Text),
+            ];
+            let fmts = resolve_result_formats(&cols, result_formats);
+            let rows = state
+                .gucs
+                .show_all(state.statement_timeout)
+                .into_iter()
+                .map(|(k, v, desc)| vec![Value::text(k), Value::text(&v), Value::text(desc)])
+                .collect();
+            let rs = ResultSet::from_rows(cols, rows);
+            Ok(PortalResult::Rows {
+                rs,
+                formats: fmts,
+                cursor: 0,
+                tag: "SHOW".to_owned(),
+            })
         }
-        ControlCommand::DiscardAll => {
-            state.statements.clear();
+        ControlCommand::Deallocate(name) => match name {
+            None => {
+                state.statements.clear();
+                Ok(PortalResult::command("DEALLOCATE ALL"))
+            }
+            Some(n) => {
+                state.statements.remove(n);
+                Ok(PortalResult::command("DEALLOCATE"))
+            }
+        },
+        ControlCommand::Discard(kind) => match kind {
+            DiscardKind::All => {
+                if state.in_transaction() {
+                    return Err(Error::InvalidQuery {
+                        message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
+                    });
+                }
+                state.statements.clear();
+                state.portals.clear();
+                let param_statuses = state.gucs.reset_all();
+                Ok(PortalResult::Command {
+                    tag: "DISCARD ALL".to_owned(),
+                    param_statuses,
+                })
+            }
+            DiscardKind::Plans => {
+                state.statements.clear();
+                Ok(PortalResult::command("DISCARD PLANS"))
+            }
+            DiscardKind::Sequences => Ok(PortalResult::command("DISCARD SEQUENCES")),
+            DiscardKind::Temp => Ok(PortalResult::command("DISCARD TEMP")),
+        },
+        ControlCommand::CloseAll => {
             state.portals.clear();
-            Ok(PortalResult::Command("DISCARD ALL".to_owned()))
+            Ok(PortalResult::command("CLOSE CURSOR"))
         }
         ControlCommand::Backup(dest) => {
             if state.in_transaction() {
@@ -1140,24 +1710,6 @@ fn execute_control(
     }
 }
 
-fn show_value(what: &str) -> &'static str {
-    if what.eq_ignore_ascii_case("server_version") {
-        "15.0 (RizzDB)"
-    } else if what.eq_ignore_ascii_case("transaction_isolation") {
-        "repeatable read"
-    } else if what.eq_ignore_ascii_case("server_encoding")
-        || what.eq_ignore_ascii_case("client_encoding")
-    {
-        "UTF8"
-    } else if what.eq_ignore_ascii_case("standard_conforming_strings")
-        || what.eq_ignore_ascii_case("integer_datetimes")
-    {
-        "on"
-    } else {
-        ""
-    }
-}
-
 fn execute_simple_statement(
     stream: &mut ClientStream,
     state: &mut SessionState,
@@ -1172,33 +1724,21 @@ fn execute_simple_statement(
     }
     check_not_aborted(state, false)?;
     let prepared = rizzdb_query::prepare_sql(trimmed)?;
+    if prepared.is_select() {
+        return stream_prepared_select(stream, state, &prepared, &[], &[], true);
+    }
     let res = execute_prepared_sql(state, &prepared, &[], &[])?;
     emit_portal_result_all(stream, &mut state.row_scratch, res)
         .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
-#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
-fn execute_prepared_sql(
-    state: &mut SessionState,
-    prepared: &PreparedSql,
-    params: &[Value],
-    result_formats: &[i16],
-) -> Result<PortalResult> {
-    check_not_aborted(state, false)?;
-    if prepared.is_maintenance() && !state.allow_maintenance {
-        return Err(Error::PermissionDenied {
-            message: "maintenance statements (CHECKPOINT, COMPACT) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
-        });
-    }
-    let pool = state.query_pool.clone();
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
-    let cancel_flag = Arc::clone(&state.cancel_flag);
+fn build_disconnect_hook(state: &SessionState) -> Option<Box<dyn Fn() -> bool>> {
     let shutdown = Arc::clone(&state.shutdown);
     let disconnect_tcp = state
         .disconnect_tcp
         .as_ref()
         .and_then(|s| s.try_clone().ok());
-    let disconnect_hook: Option<Box<dyn Fn() -> bool>> = Some(Box::new(move || {
+    Some(Box::new(move || {
         if shutdown.load(Ordering::Relaxed) {
             return true;
         }
@@ -1221,7 +1761,90 @@ fn execute_prepared_sql(
             }
         }
         false
-    }));
+    }))
+}
+
+/// Streams a prepared `SELECT` directly into `stream` one `ResultBatch` at a time, writing
+/// `DataRow` frames incrementally through `ClientStream`'s bounded write buffer instead of
+/// materializing the full result set in RAM.
+#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
+fn stream_prepared_select(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    prepared: &PreparedSql,
+    params: &[Value],
+    result_formats: &[i16],
+    send_row_description: bool,
+) -> Result<()> {
+    check_not_aborted(state, false)?;
+    let pool = state.query_pool.clone();
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let disconnect_hook = build_disconnect_hook(state);
+
+    let SessionState {
+        engine,
+        txn,
+        row_scratch,
+        ..
+    } = state;
+
+    let mut formats: Vec<i16> = Vec::new();
+    let run = || {
+        let mut exec = || {
+            let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
+                match item {
+                    rizzdb_query::StreamItem::Columns(cols) => {
+                        formats = resolve_result_formats(cols, result_formats);
+                        if send_row_description {
+                            write_row_description(stream, cols, &formats)
+                                .map_err(|e| crate::io_err("pgwire_write", e))?;
+                        }
+                    }
+                    rizzdb_query::StreamItem::Batch(batch) => {
+                        for row in batch.rows() {
+                            write_row_view(stream, row, &formats, row_scratch)
+                                .map_err(|e| crate::io_err("pgwire_write", e))?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if let Some(tx) = txn.as_ref() {
+                prepared.stream_query(tx, params, sink)
+            } else {
+                let ro = engine.begin_read_only();
+                prepared.stream_query(&ro, params, sink)
+            }
+        };
+        match &pool {
+            Some(p) => p.run(exec),
+            None => exec(),
+        }
+    };
+    let row_count =
+        rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)?;
+    write_command_complete(stream, &prepared.command_tag(Some(row_count)))
+        .map_err(|e| crate::io_err("pgwire_write", e))
+}
+
+#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
+fn execute_prepared_sql(
+    state: &mut SessionState,
+    prepared: &PreparedSql,
+    params: &[Value],
+    result_formats: &[i16],
+) -> Result<PortalResult> {
+    check_not_aborted(state, false)?;
+    if prepared.is_maintenance() && !state.allow_maintenance {
+        return Err(Error::PermissionDenied {
+            message: "maintenance statements (CHECKPOINT, COMPACT) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
+        });
+    }
+    let pool = state.query_pool.clone();
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let disconnect_hook = build_disconnect_hook(state);
     let run = || {
         let mut exec = || {
             if let Some(tx) = state.txn.as_mut() {
@@ -1260,8 +1883,8 @@ fn execute_prepared_sql(
                 tag: "EXPLAIN".to_owned(),
             }
         }
-        SqlResult::Affected(n) => PortalResult::Command(prepared.command_tag(Some(n))),
-        SqlResult::Ddl => PortalResult::Command(prepared.command_tag(None)),
+        SqlResult::Affected(n) => PortalResult::command(prepared.command_tag(Some(n))),
+        SqlResult::Ddl => PortalResult::command(prepared.command_tag(None)),
     })
 }
 
@@ -1272,7 +1895,15 @@ fn emit_portal_result_all(
 ) -> io::Result<()> {
     match res {
         PortalResult::Empty => write_empty_query(stream),
-        PortalResult::Command(tag) => write_command_complete(stream, &tag),
+        PortalResult::Command {
+            tag,
+            param_statuses,
+        } => {
+            for (k, v) in &param_statuses {
+                write_param_status(stream, k, v)?;
+            }
+            write_command_complete(stream, &tag)
+        }
         PortalResult::NoticeAndCommand { code, notice, tag } => {
             write_notice(stream, code, notice)?;
             write_command_complete(stream, &tag)
@@ -1358,7 +1989,20 @@ fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Resul
         match &stmt.kind {
             StatementKind::Empty => return Ok((Vec::new(), None)),
             StatementKind::Control(ControlCommand::Show(what)) => {
-                return Ok((Vec::new(), Some(vec![(what.clone(), DataType::Text)])));
+                return Ok((
+                    Vec::new(),
+                    Some(vec![(what.to_ascii_lowercase(), DataType::Text)]),
+                ));
+            }
+            StatementKind::Control(ControlCommand::ShowAll) => {
+                return Ok((
+                    Vec::new(),
+                    Some(vec![
+                        ("name".to_owned(), DataType::Text),
+                        ("setting".to_owned(), DataType::Text),
+                        ("description".to_owned(), DataType::Text),
+                    ]),
+                ));
             }
             StatementKind::Control(ControlCommand::Backup(_)) => {
                 return Ok((
@@ -1647,6 +2291,24 @@ fn handle_execute(
     })?;
 
     if portal.executed.is_none() {
+        // Fast streaming path: unbounded Execute (`max_rows == 0`) on a `SELECT` writes `DataRow`
+        // batches directly to the wire without materializing the full result set in RAM.
+        if max_rows == usize::MAX
+            && let Some(StoredStatement {
+                kind: StatementKind::Sql { prepared, .. },
+            }) = state.statements.get(&portal.stmt_name)
+            && prepared.is_select()
+        {
+            let prepared = Arc::clone(prepared);
+            return stream_prepared_select(
+                stream,
+                state,
+                &prepared,
+                &portal.params,
+                &portal.result_formats,
+                false,
+            );
+        }
         let exec_res = match state.statements.get(&portal.stmt_name) {
             None => Err(Error::InvalidQuery {
                 message: format!("prepared statement {:?} does not exist", portal.stmt_name),
@@ -1685,7 +2347,13 @@ fn handle_execute(
         PortalResult::Empty => {
             write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
         }
-        PortalResult::Command(tag) => {
+        PortalResult::Command {
+            tag,
+            param_statuses,
+        } => {
+            for (k, v) in param_statuses.iter() {
+                write_param_status(stream, k, v).map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
             write_command_complete(stream, tag).map_err(|e| crate::io_err("pgwire_write", e))?;
         }
         PortalResult::NoticeAndCommand { code, notice, tag } => {

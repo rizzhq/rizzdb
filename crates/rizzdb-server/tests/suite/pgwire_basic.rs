@@ -24,12 +24,22 @@ struct PgResponse {
     commands: Vec<String>,
     notices: Vec<(String, String)>,
     errors: Vec<(String, String)>,
+    param_statuses: Vec<(String, String)>,
     ready_status: u8,
 }
 
 impl PgClient {
     fn connect(addr: SocketAddr, request_ssl: bool) -> Self {
+        Self::connect_with_params(addr, request_ssl, &[])
+    }
+
+    fn connect_with_params(
+        addr: SocketAddr,
+        request_ssl: bool,
+        extra_params: &[(&str, &str)],
+    ) -> Self {
         let mut stream = TcpStream::connect(addr).expect("connect to server");
+        let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set read timeout");
@@ -46,7 +56,14 @@ impl PgClient {
 
         let mut body = Vec::new();
         body.extend_from_slice(&196_608_i32.to_be_bytes());
-        body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
+        body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0");
+        for (k, v) in extra_params {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
         let len = i32::try_from(body.len() + 4).expect("startup len fits i32");
         stream
             .write_all(&len.to_be_bytes())
@@ -90,6 +107,7 @@ impl PgClient {
             commands: Vec::new(),
             notices: Vec::new(),
             errors: Vec::new(),
+            param_statuses: Vec::new(),
             ready_status: 0,
         };
         loop {
@@ -177,11 +195,22 @@ impl PgClient {
                         resp.notices.push((code, msg));
                     }
                 }
+                b'S' => {
+                    let k_end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                    let k = String::from_utf8_lossy(&body[..k_end]).into_owned();
+                    let v_start = (k_end + 1).min(body.len());
+                    let v_end = body[v_start..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map_or(body.len(), |p| v_start + p);
+                    let v = String::from_utf8_lossy(&body[v_start..v_end]).into_owned();
+                    resp.param_statuses.push((k, v));
+                }
                 b'Z' => {
                     resp.ready_status = body[0];
                     return resp;
                 }
-                b'R' | b'S' | b'K' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
+                b'R' | b'K' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
                 other => panic!("unexpected PG backend tag '{}'", other as char),
             }
         }
@@ -962,4 +991,269 @@ fn pgwire_checkpoint_and_compact_gating_and_execution() {
         c.terminate();
         handle.shutdown().unwrap();
     }
+}
+
+#[test]
+fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
+    let budget = 512 * 1024;
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        query_memory_limit: Some(budget),
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, payload TEXT NOT NULL)")
+        .unwrap();
+    // 2,500 rows × ~1.5 KiB text = ~3.75 MiB total (> 7× the 512 KiB query memory limit).
+    let payload = "p".repeat(1_500);
+    for chunk_start in (1..=2_500_i64).step_by(500) {
+        let mut sql = String::from("INSERT INTO big VALUES ");
+        for i in chunk_start..(chunk_start + 500).min(2_501) {
+            if i > chunk_start {
+                sql.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(sql, "({i}, {}, '{payload}')", i * 2);
+        }
+        db.execute(&sql).unwrap();
+    }
+    // Checkpoint so the scan streams from LSM/column runs in bounded batches.
+    db.checkpoint().unwrap();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(budget),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Simple Query full scan streams past the 512 KiB budget cleanly.
+    let simple = c.query("SELECT id, v, payload FROM big");
+    assert!(
+        simple.errors.is_empty(),
+        "simple errors: {:?}",
+        simple.errors
+    );
+    assert_eq!(simple.rows.len(), 2_500);
+    assert_eq!(simple.commands, vec!["SELECT 2500".to_owned()]);
+    assert_eq!(simple.rows[0][2].as_deref().map(str::len), Some(1_500));
+
+    // 2. Extended Query unbounded Execute (max_rows = 0) streams cleanly.
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"scan_all\0SELECT id, v, payload FROM big\0");
+    parse.extend_from_slice(&0_i16.to_be_bytes());
+    c.send_msg(b'P', &parse);
+    let mut bind = Vec::new();
+    bind.extend_from_slice(b"\0scan_all\0");
+    bind.extend_from_slice(&0_i16.to_be_bytes());
+    bind.extend_from_slice(&0_i16.to_be_bytes());
+    bind.extend_from_slice(&0_i16.to_be_bytes());
+    c.send_msg(b'B', &bind);
+    let mut exec = Vec::new();
+    exec.push(0);
+    exec.extend_from_slice(&0_i32.to_be_bytes());
+    c.send_msg(b'E', &exec);
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+    let ext = c.read_until_ready();
+    assert!(ext.errors.is_empty(), "ext errors: {:?}", ext.errors);
+    assert_eq!(ext.rows.len(), 2_500);
+    assert_eq!(ext.commands, vec!["SELECT 2500".to_owned()]);
+
+    // 3. Vectorized expression streaming scan under the same 512 KiB budget.
+    let expr = c.query("SELECT id, v + 1 AS v1, payload FROM big WHERE v >= 0");
+    assert!(expr.errors.is_empty(), "expr errors: {:?}", expr.errors);
+    assert_eq!(expr.rows.len(), 2_500);
+    assert_eq!(expr.commands, vec!["SELECT 2500".to_owned()]);
+
+    // 4. Streaming LIMIT + OFFSET without ORDER BY.
+    let page = c.query("SELECT id, v FROM big LIMIT 250 OFFSET 100");
+    assert!(page.errors.is_empty(), "page errors: {:?}", page.errors);
+    assert_eq!(page.rows.len(), 250);
+    assert_eq!(page.commands, vec!["SELECT 250".to_owned()]);
+
+    // 5. Contrast: pipeline-breaking full sort on ~3.75 MiB still enforces the 512 KiB budget.
+    let oom = c.query("SELECT id, payload FROM big ORDER BY payload DESC");
+    assert_eq!(oom.errors.len(), 1, "expected 53200 OOM, got {oom:?}");
+    assert_eq!(oom.errors[0].0, "53200");
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect_with_params(
+        handle.local_addr(),
+        false,
+        &[("application_name", "pool-client")],
+    );
+
+    // Startup parameter is reflected by SHOW.
+    let r = c.query("SHOW application_name");
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.rows, vec![vec![Some("pool-client".to_owned())]]);
+
+    // SET updates GUC state and emits ParameterStatus for reported GUCs.
+    let r = c.query("SET application_name = 'worker-1'");
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.commands, vec!["SET"]);
+    assert!(
+        r.param_statuses
+            .contains(&("application_name".to_owned(), "worker-1".to_owned())),
+        "expected ParameterStatus for application_name, got {:?}",
+        r.param_statuses
+    );
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("worker-1".to_owned())]]
+    );
+
+    // SET TO / TIME ZONE / NAMES / search_path / IntervalStyle / DateStyle / extra_float_digits.
+    for (set_sql, show_sql, expected) in [
+        (
+            "SET search_path TO app, public",
+            "SHOW search_path",
+            "app, public",
+        ),
+        (
+            "SET TIME ZONE 'Europe/Prague'",
+            "SHOW TIME ZONE",
+            "Europe/Prague",
+        ),
+        ("SET DateStyle = 'ISO, YMD'", "SHOW DateStyle", "ISO, YMD"),
+        (
+            "SET IntervalStyle = 'iso_8601'",
+            "SHOW IntervalStyle",
+            "iso_8601",
+        ),
+        ("SET extra_float_digits = 3", "SHOW extra_float_digits", "3"),
+        ("SET NAMES 'UTF8'", "SHOW client_encoding", "UTF8"),
+        (
+            "SET default_transaction_read_only = off",
+            "SHOW default_transaction_read_only",
+            "off",
+        ),
+    ] {
+        let s = c.query(set_sql);
+        assert!(s.errors.is_empty(), "{set_sql}: {s:?}");
+        let sh = c.query(show_sql);
+        assert!(sh.errors.is_empty(), "{show_sql}: {sh:?}");
+        assert_eq!(sh.rows, vec![vec![Some(expected.to_owned())]], "{show_sql}");
+    }
+
+    // SHOW server_version_num, SHOW ALL, and unrecognized SHOW parameter -> 42704.
+    assert_eq!(
+        c.query("SHOW server_version_num").rows,
+        vec![vec![Some("150000".to_owned())]]
+    );
+    let all = c.query("SHOW ALL");
+    assert!(all.errors.is_empty(), "{all:?}");
+    assert_eq!(all.columns.len(), 3);
+    assert!(
+        all.rows
+            .iter()
+            .any(|row| row[0].as_deref() == Some("application_name")
+                && row[1].as_deref() == Some("worker-1"))
+    );
+    let bad_show = c.query("SHOW no_such_guc_xyz");
+    assert_eq!(bad_show.errors.len(), 1);
+    assert_eq!(bad_show.errors[0].0, "42704");
+
+    // RESET <param> and RESET ALL restore startup defaults and emit ParameterStatus.
+    let r = c.query("RESET application_name");
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.commands, vec!["RESET"]);
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("pool-client".to_owned())]]
+    );
+
+    let r = c.query("RESET ALL");
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.commands, vec!["RESET"]);
+    assert_eq!(
+        c.query("SHOW TimeZone").rows,
+        vec![vec![Some("UTC".to_owned())]]
+    );
+    assert_eq!(
+        c.query("SHOW search_path").rows,
+        vec![vec![Some("\"$user\", public".to_owned())]]
+    );
+
+    // Prepare statements, then test DEALLOCATE <name>, DEALLOCATE ALL, DISCARD PLANS/TEMP/ALL, CLOSE ALL.
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"ps1\0SELECT 1\0");
+    parse.extend_from_slice(&0_i16.to_be_bytes());
+    c.send_msg(b'P', &parse);
+    let mut parse2 = Vec::new();
+    parse2.extend_from_slice(b"ps2\0SELECT 2\0");
+    parse2.extend_from_slice(&0_i16.to_be_bytes());
+    c.send_msg(b'P', &parse2);
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+    assert!(c.read_until_ready().errors.is_empty());
+
+    assert_eq!(
+        c.query("DEALLOCATE PREPARE ps1").commands,
+        vec!["DEALLOCATE"]
+    );
+    assert_eq!(c.query("DEALLOCATE ALL").commands, vec!["DEALLOCATE ALL"]);
+    assert_eq!(c.query("DISCARD PLANS").commands, vec!["DISCARD PLANS"]);
+    assert_eq!(
+        c.query("DISCARD SEQUENCES").commands,
+        vec!["DISCARD SEQUENCES"]
+    );
+    assert_eq!(c.query("DISCARD TEMP").commands, vec!["DISCARD TEMP"]);
+    assert_eq!(c.query("CLOSE ALL").commands, vec!["CLOSE CURSOR"]);
+
+    c.query("SET application_name = 'before-discard'");
+    let disc = c.query("DISCARD ALL");
+    assert!(disc.errors.is_empty(), "{disc:?}");
+    assert_eq!(disc.commands, vec!["DISCARD ALL"]);
+    assert_eq!(
+        c.query("SHOW application_name").rows,
+        vec![vec![Some("pool-client".to_owned())]]
+    );
+
+    // DISCARD ALL inside a transaction block fails with 25001 and aborts until ROLLBACK.
+    assert_eq!(c.query("BEGIN").ready_status, b'T');
+    let disc_tx = c.query("DISCARD ALL");
+    assert_eq!(disc_tx.errors.len(), 1);
+    assert_eq!(disc_tx.errors[0].0, "25001");
+    assert_eq!(disc_tx.ready_status, b'E');
+    assert_eq!(c.query("ROLLBACK").ready_status, b'I');
+
+    // LISTEN / UNLISTEN / NOTIFY return clean 0A000 (not 42601 syntax error).
+    for sql in [
+        "LISTEN events",
+        "UNLISTEN events",
+        "UNLISTEN *",
+        "NOTIFY events, 'hi'",
+    ] {
+        let r = c.query(sql);
+        assert_eq!(r.errors.len(), 1, "{sql}: {r:?}");
+        assert_eq!(r.errors[0].0, "0A000", "{sql}: {:?}", r.errors);
+        assert_eq!(r.ready_status, b'I');
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
 }

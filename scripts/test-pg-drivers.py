@@ -266,6 +266,62 @@ def run_psycopg_tests(
             assert cur.fetchone() == (4,)
         conn.commit()
 
+    # 4. psycopg_pool.ConnectionPool: pool checkout/reset/return, SET/SHOW/RESET ALL/DISCARD ALL,
+    #    DEALLOCATE ALL, LISTEN/UNLISTEN clean 0A000 errors, and streaming multi-row SELECT.
+    from psycopg_pool import ConnectionPool
+
+    conninfo = (
+        f"host=localhost port={port} user=rizz password=secret-password dbname=rizzdb "
+        f"sslmode=verify-full sslrootcert={ca_cert} application_name=pool-e2e"
+    )
+
+    def reset_conn(conn: psycopg.Connection) -> None:
+        conn.execute("DISCARD ALL")
+
+    with ConnectionPool(
+        conninfo=conninfo,
+        min_size=2,
+        max_size=4,
+        reset=reset_conn,
+        kwargs={"autocommit": True},
+    ) as pool:
+        with pool.connection() as conn:
+            assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
+            conn.execute("SET application_name = 'worker-a'")
+            assert conn.execute("SHOW application_name").fetchone() == ("worker-a",)
+            assert conn.execute("SHOW server_version_num").fetchone() == ("150000",)
+            conn.execute("RESET ALL")
+            assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
+            conn.execute("SET application_name = 'dirty-before-return'")
+            conn.execute("DEALLOCATE ALL")
+
+            for unsupported_sql in ("LISTEN ch", "UNLISTEN *"):
+                try:
+                    conn.execute(unsupported_sql)
+                    raise AssertionError(f"{unsupported_sql} should fail with 0A000")
+                except psycopg.errors.FeatureNotSupported:
+                    pass
+
+            # Populate 1,500 rows and stream them over pgwire.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS stream_t (id INT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            payload = "x" * 256
+            batch_vals = ",".join(f"({i}, '{payload}')" for i in range(1, 1501))
+            conn.execute(f"INSERT INTO stream_t VALUES {batch_vals}")
+
+        # Next checkouts after pool reset (DISCARD ALL) see startup reset_val and stream all rows.
+        for _ in range(2):
+            with pool.connection() as conn:
+                assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id, payload FROM stream_t")
+                    count = 0
+                    for row in cur:
+                        assert len(row[1]) == 256
+                        count += 1
+                    assert count == 1500
+
     # Check HTTP metrics endpoint.
     with urllib.request.urlopen(f"http://127.0.0.1:{metrics_port}/metrics") as resp:
         assert resp.status == 200
@@ -276,7 +332,9 @@ def run_psycopg_tests(
         assert "rizzdb_server_queries_total" in text
         assert "rizzdb_server_auth_failures_total 2" in text
 
-    print("psycopg v3 E2E (TLS + auth + Extended Query + txns + backup + metrics): PASS")
+    print(
+        "psycopg v3 + psycopg_pool E2E (TLS + auth + Extended Query + poolers + streaming + txns + backup + metrics): PASS"
+    )
 
 
 RUST_HARNESS_CARGO_TOML = """\
@@ -399,8 +457,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     assert_eq!(cnt, 3);
 
+    // Pooler session commands (SET, SHOW, RESET ALL, DEALLOCATE ALL, DISCARD ALL) & streaming scan.
+    let mut conn = pool.acquire().await?;
+    sqlx::raw_sql("SET application_name = 'sqlx-pool-test'")
+        .execute(&mut *conn)
+        .await?;
+    let app: String = sqlx::query_scalar("SHOW application_name")
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(app, "sqlx-pool-test");
+    sqlx::raw_sql("RESET ALL").execute(&mut *conn).await?;
+    let app_reset: String = sqlx::query_scalar("SHOW application_name")
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(app_reset, "");
+    sqlx::raw_sql("DISCARD ALL").execute(&mut *conn).await?;
+    drop(conn);
+
+    // Concurrent pooled queries and multi-row streaming SELECT.
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS sqlx_stream (id INT PRIMARY KEY, body TEXT NOT NULL)")
+        .execute(&pool)
+        .await?;
+    let body = "s".repeat(200);
+    let mut vals = String::new();
+    for i in 1..=1_000_i64 {
+        if i > 1 {
+            vals.push(',');
+        }
+        vals.push_str(&format!("({i}, '{body}')"));
+    }
+    sqlx::raw_sql(&format!("INSERT INTO sqlx_stream VALUES {vals}"))
+        .execute(&pool)
+        .await?;
+    let rows = sqlx::query("SELECT id, body FROM sqlx_stream")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(rows.len(), 1_000);
+    assert_eq!(rows[0].try_get::<String, _>("body")?.len(), 200);
+
+    let mut tasks = Vec::new();
+    for worker in 0..4_i64 {
+        let p = pool.clone();
+        tasks.push(tokio::spawn(async move {
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlx_stream WHERE id > $1")
+                .bind(worker * 100)
+                .fetch_one(&p)
+                .await
+                .expect("pooled query");
+            assert_eq!(n, 1_000 - worker * 100);
+        }));
+    }
+    for t in tasks {
+        t.await?;
+    }
+
     pool.close().await;
-    println!("sqlx E2E: PASS");
+    println!("sqlx::PgPool E2E (txns + poolers + streaming + concurrency): PASS");
     Ok(())
 }
 """

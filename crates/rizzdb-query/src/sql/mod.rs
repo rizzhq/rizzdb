@@ -164,6 +164,45 @@ impl PreparedSql {
         describe::describe_stmt(&ReaderCatalog(reader), &self.stmt, self.param_count)
     }
 
+    /// Whether this prepared statement is a `SELECT` query.
+    pub fn is_select(&self) -> bool {
+        matches!(self.stmt, Statement::Select(_))
+    }
+
+    /// Executes a prepared `SELECT` against `reader` with `params`, delivering output column
+    /// metadata via [`StreamItem::Columns`] followed by [`StreamItem::Batch`] chunks without
+    /// materializing the full result set in memory when the plan streams.
+    ///
+    /// Returns the total number of rows emitted across all batches.
+    pub fn stream_query(
+        &self,
+        reader: &impl Reader,
+        params: &[Value],
+        mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
+    ) -> Result<usize> {
+        self.check_params(params)?;
+        if let Some(fp) = &self.fast_path
+            && let Some(rs) = try_exec_fast_path(reader, fp, params)?
+        {
+            sink(StreamItem::Columns(rs.columns()))?;
+            let mut total = 0usize;
+            for rb in rs.into_batches() {
+                if !rb.is_empty() {
+                    total += rb.len();
+                    sink(StreamItem::Batch(rb))?;
+                }
+            }
+            return Ok(total);
+        }
+        let Statement::Select(select) = &self.stmt else {
+            return Err(Error::InvalidQuery {
+                message: "PreparedSql::stream_query accepts SELECT statements only".to_owned(),
+            });
+        };
+        let bound = subst_select(select, params)?;
+        exec_select_stream(reader, &bound, sink)
+    }
+
     /// Whether this statement is an engine maintenance command (`CHECKPOINT` or `COMPACT`,
     /// ADR-0054).
     pub fn is_maintenance(&self) -> bool {
@@ -204,6 +243,14 @@ impl PreparedSql {
         }
         Ok(())
     }
+}
+
+/// Streaming query output item delivered by [`PreparedSql::stream_query`].
+pub enum StreamItem<'a> {
+    /// Output column names and types (delivered once, before any [`Self::Batch`]).
+    Columns(&'a [(String, rizzdb_core::DataType)]),
+    /// Next non-empty columnar batch of result rows.
+    Batch(rizzdb_core::ResultBatch),
 }
 
 /// The result of executing a SQL statement.
@@ -683,6 +730,46 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     )
 }
 
+fn exec_select_stream(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
+) -> Result<usize> {
+    if !subquery::select_has_subqueries(select) {
+        let rewritten = rewrite_json_dot_paths(reader, select);
+        let eff = rewritten.as_ref().unwrap_or(select);
+        if !expr_eval::select_needs_expr_eval(eff) {
+            let plain = PlainPlan::prepare(reader, eff)?;
+            if plain.can_stream() {
+                let cols = plain.schema();
+                sink(StreamItem::Columns(&cols))?;
+                let mut total = 0usize;
+                plain.stream(reader, |rb| {
+                    if !rb.is_empty() {
+                        total += rb.len();
+                        sink(StreamItem::Batch(rb))?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(total);
+            }
+        } else if let Some(total) = expr_eval::try_stream_select_with_exprs(reader, eff, &mut sink)?
+        {
+            return Ok(total);
+        }
+    }
+    let rs = exec_select(reader, select)?;
+    sink(StreamItem::Columns(rs.columns()))?;
+    let mut total = 0usize;
+    for rb in rs.into_batches() {
+        if !rb.is_empty() {
+            total += rb.len();
+            sink(StreamItem::Batch(rb))?;
+        }
+    }
+    Ok(total)
+}
+
 /// Pre-planned base scan for vectorized expression evaluation (`vec_expr`), avoiding duplicate
 /// binding/planning and enabling single-table batch streaming via [`crate::exec::run_each`].
 pub(super) struct PlainPlan {
@@ -721,6 +808,15 @@ impl PlainPlan {
         }
     }
 
+    /// Returns `true` when this plan can stream output batches one at a time via
+    /// [`crate::exec::run_each`] without full-result materialization.
+    pub(super) fn can_stream(&self) -> bool {
+        let Some(physical) = &self.physical else {
+            return false;
+        };
+        !physical.query.is_aggregate() && physical.query.order_by.is_empty() && !self.distinct
+    }
+
     /// Executes the planned base scan, streaming one [`rizzdb_core::ResultBatch`] at a time via
     /// [`crate::exec::run_each`] whenever the physical plan is an unaggregated, unordered scan.
     pub(super) fn stream(
@@ -746,12 +842,43 @@ impl PlainPlan {
             LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
             if !physical.query.is_aggregate()
                 && physical.query.order_by.is_empty()
-                && physical.query.limit.is_none()
                 && !self.distinct
-                && self.offset == 0
-                && self.limit.is_none()
             {
-                return crate::exec::run_each(reader, &physical, sink);
+                if self.limit == Some(0) {
+                    return Ok(());
+                }
+                if self.offset == 0 && self.limit.is_none() {
+                    return crate::exec::run_each(reader, &physical, sink);
+                }
+                let mut skip = self.offset;
+                let mut rem = self.limit;
+                return crate::exec::run_each(reader, &physical, |rb| {
+                    if rem == Some(0) {
+                        return Ok(());
+                    }
+                    let n = rb.len();
+                    if skip >= n {
+                        skip -= n;
+                        return Ok(());
+                    }
+                    let start = skip;
+                    skip = 0;
+                    let avail = n - start;
+                    let take = rem.map_or(avail, |r| r.min(avail));
+                    if let Some(r) = &mut rem {
+                        *r -= take;
+                    }
+                    if take == 0 {
+                        return Ok(());
+                    }
+                    if start == 0 && take == n {
+                        sink(rb)
+                    } else {
+                        let idx: Vec<usize> = (start..start + take).collect();
+                        let cols = rb.columns().iter().map(|c| c.gather(&idx)).collect();
+                        sink(rizzdb_core::ResultBatch::new(cols))
+                    }
+                });
             }
             let mut rs = run(reader, &physical)?;
             if self.distinct || self.offset > 0 {

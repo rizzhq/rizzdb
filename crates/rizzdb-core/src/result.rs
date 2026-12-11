@@ -208,6 +208,18 @@ impl fmt::Debug for RowView<'_> {
     }
 }
 
+impl ResultBatch {
+    /// Borrowed row views for this batch in row order (no allocation per row).
+    pub fn rows(&self) -> Rows<'_> {
+        Rows {
+            batches: std::slice::from_ref(self),
+            batch: 0,
+            row: 0,
+            remaining: self.len(),
+        }
+    }
+}
+
 /// Iterator over a result's rows in output order, batch by batch.
 #[derive(Clone)]
 pub struct Rows<'a> {

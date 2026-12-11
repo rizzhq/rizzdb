@@ -30,3 +30,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 
+- 2026-12-11 (ISS-2wpb): ExtClient in crates/rizzdb-server/tests/suite/pgwire_extended.rs omits set_nodelay(true) on its TcpStream (just like PgClient did before ISS-2wpb), causing ~40ms TCP delayed-ACK stalls per query and pushing tests near the 1s CI warning threshold; set_nodelay(true) there would cut pgwire_extended runtime similarly.

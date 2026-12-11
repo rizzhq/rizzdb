@@ -770,6 +770,80 @@ pub(crate) fn exec_select_with_exprs(
     }
 }
 
+/// Attempts to stream a non-aggregate expression `SELECT` directly through the vectorized
+/// batch evaluator without materializing the full result set. Returns `Ok(None)` when the query
+/// requires aggregation, JSON subcolumn pushdown, or row-level fallback.
+pub(crate) fn try_stream_select_with_exprs(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    sink: &mut impl FnMut(super::StreamItem<'_>) -> Result<()>,
+) -> Result<Option<usize>> {
+    if select.from.is_none() || !select.joins.is_empty() || select.distinct {
+        return Ok(None);
+    }
+    let is_agg = !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.items.iter().any(|it| match it {
+            SelectItem::Agg { .. } => true,
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        })
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Agg { .. } => true,
+            OrderTarget::Expr(e) => expr_contains_agg(e),
+            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => false,
+        });
+    if is_agg || !select.order_by.is_empty() {
+        return Ok(None);
+    }
+    if super::fts_pushdown::select_has_fts_expr(select) {
+        return Ok(None);
+    }
+    if super::json_pushdown::try_plan_json_subcol_scan(reader, select, &[], &[]).is_some() {
+        return Ok(None);
+    }
+
+    let (pushable_filter, post_filter) = split_pushable_filter(select.filter.as_ref());
+    let Ok((base_items, col_qualifiers, kept, schema)) =
+        build_pruned_base(reader, select, post_filter.as_ref(), &[], true)
+    else {
+        return Ok(None);
+    };
+    let pushed_order = try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
+    let pushed_order_limit = pushed_order.is_some();
+
+    let base_stmt = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        items: base_items,
+        from: select.from.clone(),
+        joins: select.joins.clone(),
+        filter: pushable_filter,
+        group_by: Vec::new(),
+        having: None,
+        order_by: pushed_order.unwrap_or_default(),
+        limit: if pushed_order_limit {
+            select.limit
+        } else {
+            None
+        },
+        offset: if pushed_order_limit {
+            select.offset
+        } else {
+            None
+        },
+    };
+    super::vec_expr::try_stream_scan_vectorized(
+        reader,
+        select,
+        &base_stmt,
+        post_filter.as_ref(),
+        &col_qualifiers,
+        pushed_order_limit,
+        sink,
+    )
+}
+
 fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
     if !select.joins.is_empty() || !select.group_by.is_empty() || select.having.is_some() {
         return Err(invalid("JOIN, GROUP BY, and HAVING require a FROM clause"));
