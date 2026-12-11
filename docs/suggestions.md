@@ -29,3 +29,5 @@ open stays here. The git history holds the closed entries, and the entries up to
 are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-11 (ISS-b5rm): scripts/check-closeout.py --fast does not compile-check #[cfg(loom)] or #[cfg(shuttle)] tests, so internal signature changes in rizzdb-txn (like ConflictTable::record) can slip past --fast and fail only in nightly.yml's loom step; consider a fast cargo check --lib --tests under --cfg loom / --cfg shuttle when rizzdb-log/lsm/index/txn change.

@@ -580,7 +580,11 @@ mod loom_tests {
             let pin = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
             // A commit at 2 changed row 0 after the transaction's read_ts 1.
             let mut table = ConflictTable::default();
-            table.record(Timestamp::new(2), [(T, id(0), Key::from_bytes(&[0]))], []);
+            table.record(
+                Timestamp::new(2),
+                [(T, id(0), Some(Key::from_bytes(&[0])))],
+                [],
+            );
             visible.store(2, Ordering::Release);
             let section = Arc::new(Mutex::new(table));
             let conflict_horizon = Arc::new(AtomicU64::new(1));
