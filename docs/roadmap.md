@@ -13,13 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0020 — PostgreSQL core SQL, poolers, and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
-  streaming pgwire & pooler compatibility (`ISS-2wpb`), `COPY FROM STDIN` (`ISS-e62k`),
-  `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `FOREIGN KEY` constraints (`ISS-47m6`), `DECIMAL`
-  arithmetic / coercion / scalar & date functions (`ISS-ts8q`), `INSERT ... SELECT` / `DEFAULT` /
-  `CHECK` / SQL `SAVEPOINT` / embedded transactions (`ISS-fwmy`), `pg_catalog` &
-  `information_schema` introspection (`ISS-c4ve`), and a real-world ORM & PostgreSQL software
-  compatibility suite (`ISS-gfb5`).
+*(No active milestone — pick the next milestone from `## Next` below.)*
 
 ## Next
 
@@ -128,6 +122,16 @@ scripts/records.py issue next                       # what to work on
   validation / streaming join `statement_timeout`, and `ISS-57jg` push-gate compaction/CRC
   mutation killers, 4,500-row wide SQL differential, `PROPTEST_CASES=256` fix, and doc alignment),
   verified with 7/7 green `nightly.yml` (`48792304922`).
+- [MS-0020 — PostgreSQL core SQL, poolers, and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
+  closed on 2026-12-11; E1–E4 met (all 8 issues done: streaming pgwire `DataRow` & pooler commands
+  with `sqlx::PgPool`/`psycopg_pool`, `COPY FROM STDIN` `6.33×`/`6.42×` faster than 500-row
+  `INSERT` batches, 128-bit `DECIMAL` arithmetic & date/scalar functions, `INSERT ... SELECT` /
+  `DEFAULT` / `CHECK` / `SAVEPOINT` via `ADR-0056`, `ON CONFLICT` & `RETURNING`, MVCC `FOREIGN KEY`
+  enforcement, virtual `pg_catalog`/`information_schema` overlay via `ADR-0057` & `psql 16`
+  introspection, repeatable 6-suite ORM harness `scripts/verify-orm-compat.py` passing 149/0 across
+  SQLAlchemy upstream+ORM, Drizzle, `sqlx`, `psql`, and `psycopg`, plus `O_NONBLOCK` streaming and
+  synchronous empty-table `UNIQUE` index fixes), verified with 7/7 green `nightly.yml`
+  (`48861088559`).
 
 
 

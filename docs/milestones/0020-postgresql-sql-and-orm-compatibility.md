@@ -1,8 +1,9 @@
 ---
 id: MS-0020
 title: "PostgreSQL core SQL, poolers, and ORM compatibility"
-status: in-review
+status: done
 created: 2026-12-11
+closed: 2026-12-11
 ---
 
 # MS-0020 — PostgreSQL core SQL, poolers, and ORM compatibility
@@ -75,7 +76,7 @@ Out of scope (deferred to `MS-0023`): `RIGHT`/`FULL` outer joins, correlated/`EX
 
 ## Outcome
 
-All four exit criteria are met (`status: in-review`, ready for user sign-off):
+All four exit criteria are met (`status: done`):
 
 - **E1 (All 8 milestone issues done) — MET:**
   - `ISS-2wpb` (`a90954b`): Streaming `DataRow` framing for `SELECT` (Simple & Extended Query),
@@ -127,7 +128,7 @@ All four exit criteria are met (`status: in-review`, ready for user sign-off):
     - **Total: 149 passed, 43 skipped, 0 failed.**
   - Remaining discovered gaps filed/mapped: `ISS-bkqg` (`MS-0023`, `array_agg(... ORDER BY ...)` +
     `unnest`/`generate_subscripts` SRFs) and `ISS-hxbe` (`MS-0023`, parenthesized `UNION` branches).
-- **E4 (Green closeout & triage) — MET (pending user sign-off on 2 suggestions):**
+- **E4 (Green closeout & triage) — MET:**
   - Push CI green on every commit through `bce95ed` (`CI` `48861061781`, `Deploy demo`
     `48861470883`, `PG Drivers E2E` `48861061862`; `Records` `48857929293` and `Scripts`
     `48857929379` on `a206f64`).
@@ -136,9 +137,9 @@ All four exit criteria are met (`status: in-review`, ready for user sign-off):
     `full` (20m54s, including `loom`, `clippy --release`, `rustdoc --all-features`, `bench-plain`,
     `--no-default-features`, single-crate checks), `storage-column` (24m14s), and `lsm-tiny`
     (24m21s).
-  - 2 open entries in [docs/suggestions.md](../suggestions.md) have proposed dispositions ready for
-    user triage at milestone close (`ExtClient` `set_nodelay(true)` quick fix; `CREATE TABLE UNIQUE`
-    race already resolved by `bce95ed`).
+  - Both open entries in [docs/suggestions.md](../suggestions.md) triaged and resolved
+    (`suggestions: 0 open`): added `set_nodelay(true)` to `ExtClient` in `pgwire_extended.rs`, and
+    closed the `CREATE TABLE (... UNIQUE ...)` async `IndexReady` race already fixed in `bce95ed`.
 - **ADRs added / amended:** Added `ADR-0056` (amended in `ISS-47m6`) and `ADR-0057`; amended
   `ADR-0010` and `ADR-0026`.
 
