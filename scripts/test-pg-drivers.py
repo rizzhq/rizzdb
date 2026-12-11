@@ -322,6 +322,61 @@ def run_psycopg_tests(
                         count += 1
                     assert count == 1500
 
+        # 5. COPY FROM STDIN via psycopg v3 copy() (text + CSV) and psql \copy.
+        with pool.connection() as conn:
+            conn.execute(
+                "CREATE TABLE copy_e2e ("
+                "id INT PRIMARY KEY, name TEXT, qty INT NOT NULL, active BOOL NOT NULL)"
+            )
+            with conn.cursor() as cur:
+                with cur.copy("COPY copy_e2e FROM STDIN") as copy:
+                    copy.write_row((1, "alpha\tline\n2", 10, True))
+                    copy.write_row((2, None, 20, False))
+                with cur.copy(
+                    "COPY copy_e2e (id, name, qty, active) FROM STDIN "
+                    "WITH (FORMAT csv, HEADER true)"
+                ) as copy:
+                    copy.write("id,name,qty,active\n3,\"beta, \"\"quoted\"\"\",30,true\n4,,40,false\n")
+                cur.execute("SELECT id, name, qty, active FROM copy_e2e ORDER BY id")
+                assert cur.fetchall() == [
+                    (1, "alpha\tline\n2", 10, True),
+                    (2, None, 20, False),
+                    (3, 'beta, "quoted"', 30, True),
+                    (4, None, 40, False),
+                ]
+
+    if shutil.which("psql"):
+        psql_env = os.environ.copy()
+        psql_env["PGPASSWORD"] = "secret-password"
+        psql_env["PGSSLMODE"] = "verify-full"
+        psql_env["PGSSLROOTCERT"] = str(ca_cert)
+        csv_data = "5,gamma,50,true\n6,delta,60,false\n"
+        res = subprocess.run(
+            [
+                "psql",
+                "-h",
+                "localhost",
+                "-p",
+                str(port),
+                "-U",
+                "rizz",
+                "-d",
+                "rizzdb",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                "\\copy copy_e2e FROM STDIN WITH (FORMAT csv)",
+            ],
+            input=csv_data,
+            text=True,
+            env=psql_env,
+            capture_output=True,
+            check=True,
+        )
+        assert "COPY 2" in res.stdout, f"unexpected psql output: {res.stdout!r}"
+        with psycopg.connect(conninfo) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM copy_e2e").fetchone() == (6,)
+
     # Check HTTP metrics endpoint.
     with urllib.request.urlopen(f"http://127.0.0.1:{metrics_port}/metrics") as resp:
         assert resp.status == 200

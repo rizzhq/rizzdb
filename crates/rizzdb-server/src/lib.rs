@@ -6,6 +6,7 @@
 //! idle-in-transaction timeout rolls back any open transaction and releases its MVCC snapshot pin
 //! immediately.
 
+mod copy;
 mod protocol;
 mod scram;
 mod wire;

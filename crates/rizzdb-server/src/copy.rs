@@ -1,0 +1,1314 @@
+//! PostgreSQL v3.0 `COPY ... FROM STDIN` parser, streaming `text`/`csv` decoder, and direct
+//! `bulk_load` / transactional ingest handler.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rizzdb_core::{ColumnId, DataType, Error, Result, Row, TableDef, TableId, Value};
+use rizzdb_txn::{BulkLoadMode, Engine, OwnedTxn, Session};
+
+use crate::wire::{
+    ClientStream, MAX_MESSAGE_LEN, try_read_message, write_command_complete, write_copy_in_response,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyFormat {
+    Text,
+    Csv,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopySpec {
+    pub(crate) table: String,
+    pub(crate) columns: Option<Vec<String>>,
+    pub(crate) format: CopyFormat,
+    pub(crate) delimiter: u8,
+    pub(crate) null_str: String,
+    pub(crate) header: bool,
+    pub(crate) quote: u8,
+    pub(crate) escape: u8,
+}
+
+/// Parses `COPY [public.]<table> [(cols)] FROM STDIN [WITH] [(options) | legacy options]`.
+pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
+    let mut p = CopySqlParser::new(raw);
+    p.expect_kw("COPY")?;
+    p.skip_ws();
+    if p.peek() == Some(b'(') {
+        return Err(Error::Unsupported {
+            message: "COPY (query) TO is not supported; use SELECT or COPY <table> FROM STDIN"
+                .to_owned(),
+        });
+    }
+
+    let first_ident = p.parse_ident()?;
+    p.skip_ws();
+    let table = if p.peek() == Some(b'.') {
+        p.pos += 1;
+        if !first_ident.eq_ignore_ascii_case("public") {
+            return Err(Error::UnknownTableName {
+                name: format!("{first_ident}.{}", p.parse_ident()?),
+            });
+        }
+        p.parse_ident()?
+    } else {
+        first_ident
+    };
+
+    p.skip_ws();
+    let columns = if p.peek() == Some(b'(') {
+        p.pos += 1;
+        let mut cols = Vec::new();
+        loop {
+            p.skip_ws();
+            if p.peek() == Some(b')') {
+                p.pos += 1;
+                break;
+            }
+            cols.push(p.parse_ident()?);
+            p.skip_ws();
+            match p.peek() {
+                Some(b',') => p.pos += 1,
+                Some(b')') => {
+                    p.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(Error::InvalidQuery {
+                        message: "expected ',' or ')' in COPY column list".to_owned(),
+                    });
+                }
+            }
+        }
+        if cols.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "COPY column list cannot be empty".to_owned(),
+            });
+        }
+        Some(cols)
+    } else {
+        None
+    };
+
+    p.skip_ws();
+    let dir = p.parse_word()?;
+    if dir.eq_ignore_ascii_case("TO") {
+        return Err(Error::Unsupported {
+            message: "COPY ... TO is not supported; use SELECT or COPY ... FROM STDIN".to_owned(),
+        });
+    }
+    if !dir.eq_ignore_ascii_case("FROM") {
+        return Err(Error::InvalidQuery {
+            message: format!("expected FROM in COPY statement, got {dir:?}"),
+        });
+    }
+
+    p.skip_ws();
+    if p.peek() == Some(b'\'') {
+        return Err(Error::Unsupported {
+            message: "COPY FROM file is not supported; use COPY ... FROM STDIN".to_owned(),
+        });
+    }
+    let src = p.parse_word()?;
+    if src.eq_ignore_ascii_case("PROGRAM") {
+        return Err(Error::Unsupported {
+            message: "COPY FROM PROGRAM is not supported; use COPY ... FROM STDIN".to_owned(),
+        });
+    }
+    if !src.eq_ignore_ascii_case("STDIN") {
+        return Err(Error::Unsupported {
+            message: format!("unsupported COPY source {src:?}; only FROM STDIN is supported"),
+        });
+    }
+
+    let mut format = CopyFormat::Text;
+    let mut delimiter: Option<u8> = None;
+    let mut null_str: Option<String> = None;
+    let mut header = false;
+    let mut quote: Option<u8> = None;
+    let mut escape: Option<u8> = None;
+
+    p.skip_ws();
+    // Optional `WITH` keyword.
+    if p.try_kw("WITH") {
+        p.skip_ws();
+    }
+
+    if p.peek() == Some(b'(') {
+        // Modern parenthesized option list: (FORMAT csv, HEADER true, DELIMITER ',', ...)
+        p.pos += 1;
+        loop {
+            p.skip_ws();
+            if p.peek() == Some(b')') {
+                p.pos += 1;
+                break;
+            }
+            let opt = p.parse_word()?.to_ascii_uppercase();
+            p.skip_ws();
+            match opt.as_str() {
+                "FORMAT" => {
+                    let f = p.parse_ident_or_string()?;
+                    format = parse_format_value(&f)?;
+                }
+                "DELIMITER" => {
+                    let s = p.parse_string()?;
+                    delimiter = Some(parse_single_ascii_byte("DELIMITER", &s, true)?);
+                }
+                "NULL" => {
+                    null_str = Some(p.parse_string()?);
+                }
+                "HEADER" => {
+                    if matches!(p.peek(), Some(b',' | b')') | None) {
+                        header = true;
+                    } else {
+                        let b = p.parse_ident_or_string()?;
+                        header = parse_bool_option("HEADER", &b)?;
+                    }
+                }
+                "QUOTE" => {
+                    let s = p.parse_string()?;
+                    quote = Some(parse_single_ascii_byte("QUOTE", &s, false)?);
+                }
+                "ESCAPE" => {
+                    let s = p.parse_string()?;
+                    escape = Some(parse_single_ascii_byte("ESCAPE", &s, false)?);
+                }
+                "ENCODING" => {
+                    let enc = p.parse_string()?;
+                    if !enc.eq_ignore_ascii_case("UTF8") && !enc.eq_ignore_ascii_case("UTF-8") {
+                        return Err(Error::Unsupported {
+                            message: format!("unsupported COPY ENCODING {enc:?} (only UTF8)"),
+                        });
+                    }
+                }
+                other => {
+                    return Err(Error::Unsupported {
+                        message: format!("unsupported COPY option {other:?}"),
+                    });
+                }
+            }
+            p.skip_ws();
+            match p.peek() {
+                Some(b',') => p.pos += 1,
+                Some(b')') => {
+                    p.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(Error::InvalidQuery {
+                        message: "expected ',' or ')' in COPY option list".to_owned(),
+                    });
+                }
+            }
+        }
+    } else {
+        // Legacy PostgreSQL option sequence: [BINARY] [CSV] [DELIMITER [AS] 'c'] [NULL [AS] 's']
+        // [HEADER] [QUOTE [AS] 'c'] [ESCAPE [AS] 'c'] [ENCODING 'UTF8']
+        while !p.is_eof() {
+            let opt = p.parse_word()?.to_ascii_uppercase();
+            p.skip_ws();
+            match opt.as_str() {
+                "BINARY" => {
+                    return Err(Error::Unsupported {
+                        message: "COPY FORMAT binary is not supported; use FORMAT text or csv"
+                            .to_owned(),
+                    });
+                }
+                "CSV" => format = CopyFormat::Csv,
+                "FORMAT" => {
+                    let f = p.parse_ident_or_string()?;
+                    format = parse_format_value(&f)?;
+                }
+                "DELIMITER" => {
+                    p.try_kw("AS");
+                    p.skip_ws();
+                    let s = p.parse_string()?;
+                    delimiter = Some(parse_single_ascii_byte("DELIMITER", &s, true)?);
+                }
+                "NULL" => {
+                    p.try_kw("AS");
+                    p.skip_ws();
+                    null_str = Some(p.parse_string()?);
+                }
+                "HEADER" => {
+                    header = true;
+                }
+                "QUOTE" => {
+                    p.try_kw("AS");
+                    p.skip_ws();
+                    let s = p.parse_string()?;
+                    quote = Some(parse_single_ascii_byte("QUOTE", &s, false)?);
+                }
+                "ESCAPE" => {
+                    p.try_kw("AS");
+                    p.skip_ws();
+                    let s = p.parse_string()?;
+                    escape = Some(parse_single_ascii_byte("ESCAPE", &s, false)?);
+                }
+                "ENCODING" => {
+                    let enc = p.parse_string()?;
+                    if !enc.eq_ignore_ascii_case("UTF8") && !enc.eq_ignore_ascii_case("UTF-8") {
+                        return Err(Error::Unsupported {
+                            message: format!("unsupported COPY ENCODING {enc:?} (only UTF8)"),
+                        });
+                    }
+                }
+                other => {
+                    return Err(Error::Unsupported {
+                        message: format!("unsupported COPY option {other:?}"),
+                    });
+                }
+            }
+            p.skip_ws();
+        }
+    }
+
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err(Error::InvalidQuery {
+            message: format!("unexpected trailing tokens in COPY: {:?}", p.rest()),
+        });
+    }
+
+    if format == CopyFormat::Text && (quote.is_some() || escape.is_some()) {
+        return Err(Error::InvalidQuery {
+            message: "COPY QUOTE and ESCAPE options require FORMAT csv".to_owned(),
+        });
+    }
+
+    let delimiter = delimiter.unwrap_or(match format {
+        CopyFormat::Text => b'\t',
+        CopyFormat::Csv => b',',
+    });
+    let null_str = null_str.unwrap_or_else(|| match format {
+        CopyFormat::Text => "\\N".to_owned(),
+        CopyFormat::Csv => String::new(),
+    });
+    let quote = quote.unwrap_or(b'"');
+    let escape = escape.unwrap_or(quote);
+    if format == CopyFormat::Csv && delimiter == quote {
+        return Err(Error::InvalidQuery {
+            message: "COPY DELIMITER cannot be the same as QUOTE".to_owned(),
+        });
+    }
+
+    Ok(CopySpec {
+        table,
+        columns,
+        format,
+        delimiter,
+        null_str,
+        header,
+        quote,
+        escape,
+    })
+}
+
+fn parse_format_value(v: &str) -> Result<CopyFormat> {
+    if v.eq_ignore_ascii_case("text") {
+        Ok(CopyFormat::Text)
+    } else if v.eq_ignore_ascii_case("csv") {
+        Ok(CopyFormat::Csv)
+    } else if v.eq_ignore_ascii_case("binary") {
+        Err(Error::Unsupported {
+            message: "COPY FORMAT binary is not supported; use FORMAT text or csv".to_owned(),
+        })
+    } else {
+        Err(Error::InvalidQuery {
+            message: format!("unknown COPY format {v:?}"),
+        })
+    }
+}
+
+fn parse_bool_option(name: &str, v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "t" | "yes" | "y" => Ok(true),
+        "false" | "off" | "0" | "f" | "no" | "n" => Ok(false),
+        _ => Err(Error::InvalidQuery {
+            message: format!("COPY {name} requires a boolean value, got {v:?}"),
+        }),
+    }
+}
+
+fn parse_single_ascii_byte(name: &str, s: &str, forbid_cr_lf: bool) -> Result<u8> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 1 || !bytes[0].is_ascii() {
+        return Err(Error::InvalidQuery {
+            message: format!("COPY {name} must be a single one-byte ASCII character"),
+        });
+    }
+    if forbid_cr_lf && matches!(bytes[0], b'\r' | b'\n') {
+        return Err(Error::InvalidQuery {
+            message: format!("COPY {name} cannot be newline or carriage return"),
+        });
+    }
+    Ok(bytes[0])
+}
+
+struct CopySqlParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CopySqlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        let trimmed = src.trim().trim_end_matches(';').trim();
+        Self {
+            src: trimmed,
+            bytes: trimmed.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_kw(&mut self, kw: &str) -> bool {
+        self.skip_ws();
+        let end = self.pos + kw.len();
+        if end > self.bytes.len() || !self.src[self.pos..end].eq_ignore_ascii_case(kw) {
+            return false;
+        }
+        if let Some(&next) = self.bytes.get(end)
+            && (next.is_ascii_alphanumeric() || next == b'_')
+        {
+            return false;
+        }
+        self.pos = end;
+        true
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+        if self.try_kw(kw) {
+            Ok(())
+        } else {
+            Err(Error::InvalidQuery {
+                message: format!("expected keyword {kw} in COPY statement"),
+            })
+        }
+    }
+
+    fn parse_word(&mut self) -> Result<&'a str> {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(Error::InvalidQuery {
+                message: format!("unexpected token in COPY near {:?}", self.rest()),
+            });
+        }
+        Ok(&self.src[start..self.pos])
+    }
+
+    fn parse_ident(&mut self) -> Result<String> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            self.pos += 1;
+            let mut out = String::new();
+            while let Some(b) = self.peek() {
+                if b == b'"' {
+                    self.pos += 1;
+                    if self.peek() == Some(b'"') {
+                        self.pos += 1;
+                        out.push('"');
+                    } else {
+                        return Ok(out);
+                    }
+                } else {
+                    let ch = self.src[self.pos..].chars().next().expect("valid utf8");
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            return Err(Error::InvalidQuery {
+                message: "unterminated quoted identifier in COPY".to_owned(),
+            });
+        }
+        Ok(self.parse_word()?.to_owned())
+    }
+
+    fn parse_string(&mut self) -> Result<String> {
+        self.skip_ws();
+        let escaped = if matches!(self.peek(), Some(b'E' | b'e'))
+            && self.bytes.get(self.pos + 1) == Some(&b'\'')
+        {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        if self.peek() != Some(b'\'') {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "expected single-quoted string in COPY near {:?}",
+                    self.rest()
+                ),
+            });
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                self.pos += 1;
+                if self.peek() == Some(b'\'') {
+                    self.pos += 1;
+                    out.push('\'');
+                } else {
+                    return Ok(out);
+                }
+            } else if escaped && b == b'\\' {
+                self.pos += 1;
+                let Some(next) = self.peek() else {
+                    return Err(Error::InvalidQuery {
+                        message: "unterminated escape in COPY string literal".to_owned(),
+                    });
+                };
+                self.pos += 1;
+                match next {
+                    b't' => out.push('\t'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b'\\' => out.push('\\'),
+                    b'\'' => out.push('\''),
+                    other => out.push(other as char),
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next().expect("valid utf8");
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(Error::InvalidQuery {
+            message: "unterminated string literal in COPY".to_owned(),
+        })
+    }
+
+    fn parse_ident_or_string(&mut self) -> Result<String> {
+        self.skip_ws();
+        if self.peek() == Some(b'\'')
+            || (matches!(self.peek(), Some(b'E' | b'e'))
+                && self.bytes.get(self.pos + 1) == Some(&b'\''))
+        {
+            self.parse_string()
+        } else {
+            self.parse_ident()
+        }
+    }
+}
+
+/// Resolved target table and column mapping validated before emitting `CopyInResponse`.
+struct ResolvedCopyTarget {
+    table_id: TableId,
+    def: TableDef,
+    target_slots: Vec<ColumnId>,
+    row_defaults: Vec<Value>,
+}
+
+fn resolve_copy_target(
+    engine: &Engine,
+    txn: Option<&OwnedTxn>,
+    spec: &CopySpec,
+) -> Result<ResolvedCopyTarget> {
+    let (table_id, def) = if let Some(tx) = txn {
+        let tid = tx.table(&spec.table)?;
+        let def = tx.table_def(tid)?;
+        (tid, def)
+    } else {
+        let ro = engine.begin_read_only();
+        let tid = ro.table(&spec.table)?;
+        let def = ro.table_def(tid)?;
+        (tid, def)
+    };
+
+    let target_slots: Vec<ColumnId> = match &spec.columns {
+        None => def.live_columns().map(|(id, _)| id).collect(),
+        Some(names) => {
+            let mut ids = Vec::with_capacity(names.len());
+            for name in names {
+                let id = def
+                    .live_columns()
+                    .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
+                    .map(|(id, _)| id)
+                    .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                if ids.contains(&id) {
+                    return Err(Error::InvalidQuery {
+                        message: format!("column {name:?} specified more than once in COPY"),
+                    });
+                }
+                ids.push(id);
+            }
+            ids
+        }
+    };
+
+    let row_defaults: Vec<Value> = (0..def.columns.len())
+        .map(|i| {
+            let cid = ColumnId::new(u16::try_from(i).expect("columns fit in u16"));
+            if def.is_dropped(cid) {
+                Value::Null
+            } else {
+                def.default_of(cid).clone()
+            }
+        })
+        .collect();
+
+    Ok(ResolvedCopyTarget {
+        table_id,
+        def,
+        target_slots,
+        row_defaults,
+    })
+}
+
+/// Executes a validated `COPY ... FROM STDIN` over `stream`, streaming `CopyData` chunks directly
+/// into `bulk_load_try_with_mode` (eligible empty unindexed LSM/column tables in autocommit mode)
+/// or an atomic transaction (`OwnedTxn` / `TxnSavepoint`).
+#[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
+pub(crate) fn handle_copy_from_stdin(
+    stream: &mut ClientStream,
+    engine: &Engine,
+    session: &mut Session,
+    txn: &mut Option<OwnedTxn>,
+    spec: &CopySpec,
+    shutdown: &AtomicBool,
+    frame_timeout: Duration,
+) -> Result<()> {
+    let target = resolve_copy_target(engine, txn.as_ref(), spec)?;
+
+    write_copy_in_response(stream, target.target_slots.len())
+        .map_err(|e| crate::io_err("pgwire_write", e))?;
+    stream
+        .flush()
+        .map_err(|e| crate::io_err("pgwire_write", e))?;
+
+    let mut wire_iter = CopyWireIter::new(stream, shutdown, frame_timeout, spec, &target);
+
+    let result: Result<usize> = if let Some(tx) = txn.as_mut() {
+        let sp = tx.savepoint();
+        let mut count = 0usize;
+        let mut err_opt = None;
+        for row_res in &mut wire_iter {
+            match row_res {
+                Ok(row) => match tx.insert(target.table_id, row) {
+                    Ok(_) => count += 1,
+                    Err(e) => {
+                        err_opt = Some(e);
+                        break;
+                    }
+                },
+                Err(e) => {
+                    err_opt = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = err_opt {
+            tx.rollback_to(sp);
+            Err(err)
+        } else {
+            Ok(count)
+        }
+    } else if engine.can_direct_bulk_load(target.table_id) {
+        engine
+            .bulk_load_try_with_mode(target.table_id, &mut wire_iter, BulkLoadMode::BestEffort)
+            .map(|r| r.rows)
+    } else {
+        let mut tx = session.begin()?;
+        let mut count = 0usize;
+        let mut err_opt = None;
+        for row_res in &mut wire_iter {
+            match row_res {
+                Ok(row) => match tx.insert(target.table_id, row) {
+                    Ok(_) => count += 1,
+                    Err(e) => {
+                        err_opt = Some(e);
+                        break;
+                    }
+                },
+                Err(e) => {
+                    err_opt = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = err_opt {
+            drop(tx);
+            Err(err)
+        } else {
+            tx.commit()?;
+            Ok(count)
+        }
+    };
+
+    // Keep the PostgreSQL v3.0 connection synchronized by draining any remaining CopyData frames
+    // until CopyDone ('c') or CopyFail ('f') before emitting ErrorResponse.
+    if result.is_err() {
+        wire_iter.drain_until_done();
+    }
+
+    let count = result?;
+    write_command_complete(stream, &format!("COPY {count}"))
+        .map_err(|e| crate::io_err("pgwire_write", e))
+}
+
+struct CopyWireIter<'a> {
+    stream: &'a mut ClientStream,
+    shutdown: &'a AtomicBool,
+    frame_timeout: Duration,
+    parser: CopyRecordParser,
+    target: &'a ResolvedCopyTarget,
+    done_on_wire: bool,
+    emitted_error: bool,
+}
+
+impl<'a> CopyWireIter<'a> {
+    fn new(
+        stream: &'a mut ClientStream,
+        shutdown: &'a AtomicBool,
+        frame_timeout: Duration,
+        spec: &CopySpec,
+        target: &'a ResolvedCopyTarget,
+    ) -> Self {
+        Self {
+            stream,
+            shutdown,
+            frame_timeout,
+            parser: CopyRecordParser::new(spec),
+            target,
+            done_on_wire: false,
+            emitted_error: false,
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn drain_until_done(&mut self) {
+        let deadline = Instant::now() + self.frame_timeout;
+        while !self.done_on_wire {
+            if self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                self.done_on_wire = true;
+                return;
+            }
+            match try_read_message(
+                self.stream,
+                self.shutdown,
+                MAX_MESSAGE_LEN,
+                self.frame_timeout,
+            ) {
+                Ok(Some((b'd' | b'H', _))) => continue,
+                Ok(Some((b'c' | b'f', _))) => {
+                    self.done_on_wire = true;
+                    return;
+                }
+                Ok(None) => continue,
+                _ => {
+                    self.done_on_wire = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for CopyWireIter<'_> {
+    type Item = Result<Row>;
+
+    #[allow(clippy::disallowed_methods)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.emitted_error {
+            return None;
+        }
+        loop {
+            match self.parser.next_row(self.target, self.done_on_wire) {
+                Ok(Some(row)) => return Some(Ok(row)),
+                Err(e) => {
+                    self.emitted_error = true;
+                    return Some(Err(e));
+                }
+                Ok(None) => {
+                    if self.done_on_wire {
+                        return None;
+                    }
+                }
+            }
+            let wait_start = Instant::now();
+            loop {
+                if self.shutdown.load(Ordering::Acquire) {
+                    self.done_on_wire = true;
+                    self.emitted_error = true;
+                    return Some(Err(Error::QueryCancelled {
+                        reason: "server shutting down during COPY".to_owned(),
+                    }));
+                }
+                match try_read_message(
+                    self.stream,
+                    self.shutdown,
+                    MAX_MESSAGE_LEN,
+                    self.frame_timeout,
+                ) {
+                    Ok(Some((b'd', body))) => {
+                        self.parser.push_chunk(&body);
+                        break;
+                    }
+                    Ok(Some((b'c', _))) => {
+                        self.done_on_wire = true;
+                        break;
+                    }
+                    Ok(Some((b'f', body))) => {
+                        self.done_on_wire = true;
+                        self.emitted_error = true;
+                        let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                        let reason = String::from_utf8_lossy(&body[..end]).into_owned();
+                        return Some(Err(Error::QueryCancelled {
+                            reason: if reason.is_empty() {
+                                "COPY from stdin failed".to_owned()
+                            } else {
+                                format!("COPY from stdin failed: {reason}")
+                            },
+                        }));
+                    }
+                    Ok(Some((b'H', _))) => continue,
+                    Ok(Some((tag, _))) => {
+                        self.done_on_wire = true;
+                        self.emitted_error = true;
+                        return Some(Err(Error::InvalidQuery {
+                            message: format!(
+                                "unexpected wire message '{}' during COPY FROM STDIN",
+                                tag as char
+                            ),
+                        }));
+                    }
+                    Ok(None) => {
+                        if wait_start.elapsed() >= self.frame_timeout {
+                            self.done_on_wire = true;
+                            self.emitted_error = true;
+                            return Some(Err(Error::QueryCancelled {
+                                reason: "COPY FROM STDIN read timeout".to_owned(),
+                            }));
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        self.done_on_wire = true;
+                        self.emitted_error = true;
+                        return Some(Err(crate::io_err("copy_read", e)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct CopyRecordParser {
+    format: CopyFormat,
+    delimiter: u8,
+    null_bytes: Vec<u8>,
+    header_pending: bool,
+    quote: u8,
+    escape: u8,
+    buf: Vec<u8>,
+    pos: usize,
+    saw_eof_marker: bool,
+    scratch: Vec<u8>,
+    line_num: usize,
+}
+
+impl CopyRecordParser {
+    fn new(spec: &CopySpec) -> Self {
+        Self {
+            format: spec.format,
+            delimiter: spec.delimiter,
+            null_bytes: spec.null_str.as_bytes().to_vec(),
+            header_pending: spec.header,
+            quote: spec.quote,
+            escape: spec.escape,
+            buf: Vec::with_capacity(64 * 1024),
+            pos: 0,
+            saw_eof_marker: false,
+            scratch: Vec::with_capacity(256),
+            line_num: 0,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if self.saw_eof_marker || chunk.is_empty() {
+            return;
+        }
+        if self.pos > 0 && (self.pos >= self.buf.len() || self.pos >= 64 * 1024) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn next_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
+        if self.saw_eof_marker {
+            return Ok(None);
+        }
+        match self.format {
+            CopyFormat::Text => self.next_text_row(target, eof),
+            CopyFormat::Csv => self.next_csv_row(target, eof),
+        }
+    }
+
+    fn next_text_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
+        loop {
+            let rem = &self.buf[self.pos..];
+            let (line_len, advance) = match rem.iter().position(|&b| b == b'\n') {
+                Some(nl) => (nl, nl + 1),
+                None => {
+                    if !eof || rem.is_empty() {
+                        if self.pos > 0 {
+                            self.buf.drain(..self.pos);
+                            self.pos = 0;
+                        }
+                        return Ok(None);
+                    }
+                    (rem.len(), rem.len())
+                }
+            };
+            let line_start = self.pos;
+            let mut line_end = line_start + line_len;
+            self.pos += advance;
+            if line_end > line_start && self.buf[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            let line = &self.buf[line_start..line_end];
+            if line == b"\\." {
+                self.saw_eof_marker = true;
+                return Ok(None);
+            }
+            self.line_num += 1;
+            if self.header_pending {
+                self.header_pending = false;
+                continue;
+            }
+
+            let mut full = target.row_defaults.clone();
+            let expected = target.target_slots.len();
+            let mut field_idx = 0usize;
+            let mut start = line_start;
+            loop {
+                let end = self.buf[start..line_end]
+                    .iter()
+                    .position(|&b| b == self.delimiter)
+                    .map_or(line_end, |p| start + p);
+                if field_idx >= expected {
+                    return Err(Error::InvalidValue {
+                        message: format!(
+                            "COPY line {}: extra data after last expected column (expected {expected})",
+                            self.line_num
+                        ),
+                    });
+                }
+                let raw_field = &self.buf[start..end];
+                let slot = target.target_slots[field_idx];
+                let dt = target.def.columns[slot.index()].data_type;
+                let val = if raw_field == self.null_bytes.as_slice() {
+                    Value::Null
+                } else if raw_field.contains(&b'\\') {
+                    unescape_pg_text(raw_field, &mut self.scratch)?;
+                    let s =
+                        std::str::from_utf8(&self.scratch).map_err(|e| Error::InvalidValue {
+                            message: format!("COPY line {}: invalid UTF-8: {e}", self.line_num),
+                        })?;
+                    parse_copy_value(dt, s, self.line_num)?
+                } else {
+                    let s = std::str::from_utf8(raw_field).map_err(|e| Error::InvalidValue {
+                        message: format!("COPY line {}: invalid UTF-8: {e}", self.line_num),
+                    })?;
+                    parse_copy_value(dt, s, self.line_num)?
+                };
+                full[slot.index()] = val;
+                field_idx += 1;
+                if end == line_end {
+                    break;
+                }
+                start = end + 1;
+            }
+            if field_idx != expected {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "COPY line {}: missing data for column {} (got {field_idx}, expected {expected})",
+                        self.line_num,
+                        field_idx + 1
+                    ),
+                });
+            }
+            return Ok(Some(Row::new(full)));
+        }
+    }
+
+    fn next_csv_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
+        loop {
+            if self.pos >= self.buf.len() {
+                if self.pos > 0 {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Ok(None);
+            }
+            // Locate complete CSV record respecting quotes and escapes.
+            let rec_start = self.pos;
+            let mut i = rec_start;
+            let mut in_quotes = false;
+            let mut rec_end: Option<(usize, usize)> = None;
+            while i < self.buf.len() {
+                let b = self.buf[i];
+                if in_quotes {
+                    if b == self.escape {
+                        if i + 1 < self.buf.len() {
+                            if self.escape == self.quote {
+                                if self.buf[i + 1] == self.quote {
+                                    i += 2;
+                                    continue;
+                                }
+                                in_quotes = false;
+                                i += 1;
+                                continue;
+                            } else {
+                                i += 2;
+                                continue;
+                            }
+                        } else if !eof {
+                            // Need next chunk to see whether escape/quote continues.
+                            break;
+                        } else if self.escape == self.quote {
+                            in_quotes = false;
+                            i += 1;
+                            continue;
+                        } else {
+                            return Err(Error::InvalidValue {
+                                message: format!(
+                                    "COPY CSV line {}: unterminated escape at end of input",
+                                    self.line_num + 1
+                                ),
+                            });
+                        }
+                    } else if b == self.quote {
+                        in_quotes = false;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                } else if b == self.quote {
+                    in_quotes = true;
+                    i += 1;
+                } else if b == b'\n' {
+                    let end_excl_cr = if i > rec_start && self.buf[i - 1] == b'\r' {
+                        i - 1
+                    } else {
+                        i
+                    };
+                    rec_end = Some((end_excl_cr, i + 1));
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+
+            let (end, next_pos) = match rec_end {
+                Some(pair) => pair,
+                None => {
+                    if !eof {
+                        if self.pos > 0 {
+                            self.buf.drain(..self.pos);
+                            self.pos = 0;
+                        }
+                        return Ok(None);
+                    }
+                    if in_quotes {
+                        return Err(Error::InvalidValue {
+                            message: format!(
+                                "COPY CSV line {}: unterminated quoted field",
+                                self.line_num + 1
+                            ),
+                        });
+                    }
+                    let mut end = self.buf.len();
+                    if end > rec_start && self.buf[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                    (end, self.buf.len())
+                }
+            };
+
+            self.pos = next_pos;
+            // Ignore PostgreSQL legacy `\.` sentinel line in CSV if unquoted.
+            if &self.buf[rec_start..end] == b"\\." {
+                self.saw_eof_marker = true;
+                return Ok(None);
+            }
+            self.line_num += 1;
+            if self.header_pending {
+                self.header_pending = false;
+                continue;
+            }
+
+            let mut full = target.row_defaults.clone();
+            let expected = target.target_slots.len();
+            let mut field_idx = 0usize;
+            let mut cur = rec_start;
+            loop {
+                if field_idx >= expected {
+                    return Err(Error::InvalidValue {
+                        message: format!(
+                            "COPY CSV line {}: extra data after last expected column (expected {expected})",
+                            self.line_num
+                        ),
+                    });
+                }
+                let slot = target.target_slots[field_idx];
+                let dt = target.def.columns[slot.index()].data_type;
+                let (was_quoted, field_slice_opt) = if cur < end && self.buf[cur] == self.quote {
+                    cur += 1;
+                    self.scratch.clear();
+                    let mut closed = false;
+                    while cur < end {
+                        let b = self.buf[cur];
+                        if b == self.escape {
+                            if self.escape == self.quote {
+                                if cur + 1 < end && self.buf[cur + 1] == self.quote {
+                                    self.scratch.push(self.quote);
+                                    cur += 2;
+                                } else {
+                                    cur += 1;
+                                    closed = true;
+                                    break;
+                                }
+                            } else if cur + 1 < end {
+                                self.scratch.push(self.buf[cur + 1]);
+                                cur += 2;
+                            } else {
+                                return Err(Error::InvalidValue {
+                                    message: format!(
+                                        "COPY CSV line {}: trailing escape in quoted field",
+                                        self.line_num
+                                    ),
+                                });
+                            }
+                        } else if b == self.quote {
+                            cur += 1;
+                            closed = true;
+                            break;
+                        } else {
+                            self.scratch.push(b);
+                            cur += 1;
+                        }
+                    }
+                    if !closed {
+                        return Err(Error::InvalidValue {
+                            message: format!(
+                                "COPY CSV line {}: unterminated CSV quoted field",
+                                self.line_num
+                            ),
+                        });
+                    }
+                    if cur < end && self.buf[cur] != self.delimiter {
+                        return Err(Error::InvalidValue {
+                            message: format!(
+                                "COPY CSV line {}: unexpected character after closing quote",
+                                self.line_num
+                            ),
+                        });
+                    }
+                    (true, None)
+                } else {
+                    let f_start = cur;
+                    while cur < end && self.buf[cur] != self.delimiter {
+                        cur += 1;
+                    }
+                    (false, Some((f_start, cur)))
+                };
+
+                let bytes = match field_slice_opt {
+                    Some((s, e)) => &self.buf[s..e],
+                    None => self.scratch.as_slice(),
+                };
+                let val = if !was_quoted && bytes == self.null_bytes.as_slice() {
+                    Value::Null
+                } else {
+                    let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidValue {
+                        message: format!("COPY CSV line {}: invalid UTF-8: {e}", self.line_num),
+                    })?;
+                    parse_copy_value(dt, s, self.line_num)?
+                };
+                full[slot.index()] = val;
+                field_idx += 1;
+                if cur >= end {
+                    break;
+                }
+                // Consume delimiter and continue to next field (even if trailing empty field).
+                cur += 1;
+            }
+            if field_idx != expected {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "COPY CSV line {}: missing data for column {} (got {field_idx}, expected {expected})",
+                        self.line_num,
+                        field_idx + 1
+                    ),
+                });
+            }
+            return Ok(Some(Row::new(full)));
+        }
+    }
+}
+
+fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    out.reserve(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= raw.len() {
+            out.push(b'\\');
+            break;
+        }
+        match raw[i] {
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0C);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0B);
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'x' => {
+                i += 1;
+                let mut val = 0u8;
+                let mut digits = 0;
+                while digits < 2 && i < raw.len() {
+                    if let Some(d) = hex_digit(raw[i]) {
+                        val = (val << 4) | d;
+                        i += 1;
+                        digits += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits == 0 {
+                    out.push(b'x');
+                } else {
+                    out.push(val);
+                }
+            }
+            c @ b'0'..=b'7' => {
+                let mut val = u16::from(c - b'0');
+                i += 1;
+                let mut digits = 1;
+                while digits < 3 && i < raw.len() && (b'0'..=b'7').contains(&raw[i]) {
+                    val = (val << 3) | u16::from(raw[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                if val > 0xFF {
+                    return Err(Error::InvalidValue {
+                        message: format!("invalid octal escape \\{val:o} in COPY text"),
+                    });
+                }
+                out.push(val as u8);
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Result<Value> {
+    match dt {
+        DataType::Bool => match text.to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
+            "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
+            _ => Err(Error::InvalidValue {
+                message: format!("COPY line {line_num}: {text:?} is not a valid Bool"),
+            }),
+        },
+        DataType::Float64 => {
+            let f: f64 = text.parse().map_err(|_| Error::InvalidValue {
+                message: format!("COPY line {line_num}: {text:?} is not a valid Float64"),
+            })?;
+            if !f.is_finite() {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "COPY line {line_num}: non-finite float {text:?} is not permitted"
+                    ),
+                });
+            }
+            Ok(Value::float(f))
+        }
+        other => other.parse_value(text).map_err(|e| match e {
+            Error::InvalidValue { message } => Error::InvalidValue {
+                message: format!("COPY line {line_num}: {message}"),
+            },
+            Error::InvalidJson { message } => Error::InvalidJson {
+                message: format!("COPY line {line_num}: {message}"),
+            },
+            other_err => other_err,
+        }),
+    }
+}

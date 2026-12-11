@@ -778,7 +778,7 @@ impl LsmAuthority {
         &self,
         def: &TableDef,
         load_ts: Timestamp,
-        rows: impl IntoIterator<Item = rizzdb_core::Row>,
+        rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
         manifest: &std::sync::Mutex<Checkpointer>,
         executor: Option<&dyn crate::Executor>,
         files: &mut Vec<FileId>,
@@ -876,6 +876,7 @@ impl LsmAuthority {
             };
 
             for row in rows {
+                let row = row?;
                 def.check_row(&row)?;
                 let rlen_usize = rizzdb_log::codec::row_len(&row);
                 // Match single-row WAL commit record framing (31-byte CommitRecord header + 17-byte
@@ -1007,6 +1008,7 @@ impl LsmAuthority {
             }
         } else {
             for row in rows {
+                let row = row?;
                 def.check_row(&row)?;
                 let rlen_usize = rizzdb_log::codec::row_len(&row);
                 let single_commit_size = 48usize.saturating_add(rlen_usize);
