@@ -1220,3 +1220,76 @@ fn delta2_and_float_xor_round_trip_select_and_corruption_rules() {
         );
     }
 }
+
+/// Nullable text selection across an exact `RANK_SLOTS` multiple (`512`, `1024`) must not
+/// index past the rank table when resolving `r.end == puts`.
+#[test]
+fn select_text_and_codes_at_rank_slots_multiples() {
+    let s = spec(DataType::Text, true);
+    let tf = TextFilter::like(rizzdb_core::ColumnId::ZERO, "a%", false);
+    let range = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::text("a")),
+        upper: Bound::Excluded(Value::text("b")),
+    };
+
+    for n in [RANK_SLOTS, 2 * RANK_SLOTS] {
+        // Low-cardinality (Dict) and high-cardinality (Plain/Fsst) nullable chunks.
+        let dict_vals: Vec<Value> = (0..n)
+            .map(|i| {
+                if i == 0 || i % 127 == 0 {
+                    Value::Null
+                } else {
+                    Value::text(match i % 4 {
+                        0 => "alpha",
+                        1 => "apricot",
+                        2 => "beta",
+                        _ => "gamma",
+                    })
+                }
+            })
+            .collect();
+        let unique_vals: Vec<Value> = (0..n)
+            .map(|i| {
+                if i == 17 {
+                    Value::Null
+                } else if i % 3 == 0 {
+                    Value::text(&format!("a_row_{i:04}"))
+                } else {
+                    Value::text(&format!("z_row_{i:04}"))
+                }
+            })
+            .collect();
+
+        for (label, vals) in [("dict", &dict_vals), ("unique", &unique_vals)] {
+            let (_enc, bytes) = encode(s, vals);
+            let chunk = ValueChunk::structural(bytes, s, u32::try_from(n).unwrap()).unwrap();
+            let want_like: Vec<usize> = vals
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| tf.matches(v).then_some(i))
+                .collect();
+            let mut kept = Vec::new();
+            let mut out = Column::empty(DataType::Text);
+            chunk
+                .select_text(0..n, &tf, None, None, &mut kept, Some(&mut out))
+                .unwrap();
+            assert_eq!(kept, want_like, "{label} n={n} select_text");
+
+            let mut range_kept = Vec::new();
+            chunk
+                .select_text_range(0..n, &range, None, &mut range_kept, None)
+                .unwrap();
+            assert_eq!(range_kept, want_like, "{label} n={n} select_text_range");
+
+            if let Some(dict) = chunk.text_dict().unwrap() {
+                let mut code_kept = Vec::new();
+                let mut code_col = dict.column(n);
+                chunk
+                    .select_text_codes(0..n, &tf, &dict, None, None, &mut code_kept, &mut code_col)
+                    .unwrap();
+                assert_eq!(code_kept, want_like, "{label} n={n} select_text_codes");
+            }
+        }
+    }
+}

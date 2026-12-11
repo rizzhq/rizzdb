@@ -1000,3 +1000,170 @@ fn high_cardinality_text_and_wide_int_group_by_with_nulls_and_repeats() {
         .sum();
     assert_eq!(total_alpha, 165);
 }
+
+/// Two-column `GROUP BY` over a flushed dictionary text column after updates introduce text
+/// values outside the flushed dictionary (non-empty `Dict::extra`) must not panic and must match
+/// exact group counts on both row and column storage.
+#[test]
+fn two_column_group_by_with_dict_extra_on_both_storages() {
+    use std::collections::BTreeMap;
+
+    for row_storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(4410));
+        let cfg = EngineConfig {
+            row_storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, c TEXT)",
+        )
+        .unwrap();
+
+        // Insert 3,000 rows so scanning spans multiple batches sharing the flushed dictionary.
+        let total = 3_000i64;
+        let mut expected_ac: BTreeMap<(Option<i64>, Option<String>), i64> = BTreeMap::new();
+        let mut expected_bc: BTreeMap<(String, Option<String>), i64> = BTreeMap::new();
+        for start in (0..total).step_by(500) {
+            let mut sql = String::from("INSERT INTO t VALUES ");
+            for id in start..start + 500 {
+                if id > start {
+                    sql.push(',');
+                }
+                let a = (id != 0).then_some(id % 13);
+                let b = format!("grp_{:02}", id % 7);
+                let c = (id != 1).then(|| format!("cat_{:02}", id % 10));
+                let a_lit = a.map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+                let c_lit = c
+                    .as_ref()
+                    .map_or_else(|| "NULL".to_owned(), |v| format!("'{v}'"));
+                sql.push_str(&format!("({id}, {a_lit}, '{b}', {c_lit})"));
+                *expected_ac.entry((a, c.clone())).or_insert(0) += 1;
+                *expected_bc.entry((b, c)).or_insert(0) += 1;
+            }
+            execute_sql(&engine, &sql).unwrap();
+        }
+        engine.checkpoint().unwrap();
+
+        // Update rows in the second half so early batches keep `extra().is_empty()` while later
+        // batches share the same dictionary Arc with non-empty `extra()`.
+        for i in 0..40i64 {
+            let id = 1_500 + i * 31;
+            let a = Some(id % 13);
+            let b = format!("grp_{:02}", id % 7);
+            let old_c = Some(format!("cat_{:02}", id % 10));
+            let new_c = Some(format!("fresh_{i:02}"));
+            execute_sql(
+                &engine,
+                &format!(
+                    "UPDATE t SET c = '{}' WHERE id = {id}",
+                    new_c.as_ref().unwrap()
+                ),
+            )
+            .unwrap();
+            let entry = expected_ac.get_mut(&(a, old_c.clone())).unwrap();
+            *entry -= 1;
+            if *entry == 0 {
+                expected_ac.remove(&(a, old_c.clone()));
+            }
+            *expected_ac.entry((a, new_c.clone())).or_insert(0) += 1;
+
+            let entry_b = expected_bc.get_mut(&(b.clone(), old_c.clone())).unwrap();
+            *entry_b -= 1;
+            if *entry_b == 0 {
+                expected_bc.remove(&(b.clone(), old_c));
+            }
+            *expected_bc.entry((b, new_c)).or_insert(0) += 1;
+        }
+
+        let rows_ac = query_rows(&engine, "SELECT a, c, COUNT(*) FROM t GROUP BY a, c");
+        let mut got_ac: BTreeMap<(Option<i64>, Option<String>), i64> = BTreeMap::new();
+        for row in rows_ac {
+            let a = match &row[0] {
+                Value::Null => None,
+                Value::Int64(v) => Some(*v),
+                other => panic!("unexpected a {other:?}"),
+            };
+            let c = match &row[1] {
+                Value::Null => None,
+                Value::Text(s) => Some(s.to_string()),
+                other => panic!("unexpected c {other:?}"),
+            };
+            let Value::Int64(cnt) = &row[2] else {
+                panic!("unexpected count {:?}", row[2]);
+            };
+            got_ac.insert((a, c), *cnt);
+        }
+        assert_eq!(got_ac, expected_ac, "(a, c) storage={row_storage:?}");
+
+        let rows_bc = query_rows(
+            &engine,
+            "SELECT b, c, COUNT(*) FROM t WHERE id >= 0 GROUP BY b, c",
+        );
+        let mut got_bc: BTreeMap<(String, Option<String>), i64> = BTreeMap::new();
+        for row in rows_bc {
+            let Value::Text(b) = &row[0] else {
+                panic!("unexpected b {:?}", row[0]);
+            };
+            let c = match &row[1] {
+                Value::Null => None,
+                Value::Text(s) => Some(s.to_string()),
+                other => panic!("unexpected c {other:?}"),
+            };
+            let Value::Int64(cnt) = &row[2] else {
+                panic!("unexpected count {:?}", row[2]);
+            };
+            got_bc.insert((b.to_string(), c), *cnt);
+        }
+        assert_eq!(got_bc, expected_bc, "(b, c) storage={row_storage:?}");
+    }
+}
+
+/// Nullable `TEXT` `LIKE` and range predicates across exact 512- and 1,024-row `RANK_SLOTS`
+/// multiples after `CHECKPOINT` must not panic on either row or column storage.
+#[test]
+fn nullable_like_at_rank_slots_multiple_on_both_storages() {
+    for row_storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        for n in [512i64, 1024] {
+            let vfs = Arc::new(SimVfs::new(4411 + n as u64));
+            let cfg = EngineConfig {
+                row_storage,
+                ..EngineConfig::default()
+            };
+            let engine = Engine::create(vfs, cfg).unwrap();
+            execute_sql(&engine, "CREATE TABLE p (id INT PRIMARY KEY, c TEXT)").unwrap();
+
+            let mut want_a = 0i64;
+            for start in (0..n).step_by(256) {
+                let mut sql = String::from("INSERT INTO p VALUES ");
+                for id in start..start + 256 {
+                    if id > start {
+                        sql.push(',');
+                    }
+                    if id == 0 || id == n - 1 {
+                        sql.push_str(&format!("({id}, NULL)"));
+                    } else if id % 3 == 0 {
+                        want_a += 1;
+                        sql.push_str(&format!("({id}, 'a_{}')", id % 7));
+                    } else {
+                        sql.push_str(&format!("({id}, 'b_{}')", id % 7));
+                    }
+                }
+                execute_sql(&engine, &sql).unwrap();
+            }
+            engine.checkpoint().unwrap();
+
+            assert_eq!(
+                query_rows(&engine, "SELECT COUNT(*) FROM p WHERE c LIKE 'a%'"),
+                vec![vec![Value::Int64(want_a)]],
+                "LIKE storage={row_storage:?} n={n}"
+            );
+            assert_eq!(
+                query_rows(&engine, "SELECT COUNT(*) FROM p WHERE c >= 'a' AND c < 'b'"),
+                vec![vec![Value::Int64(want_a)]],
+                "range storage={row_storage:?} n={n}"
+            );
+        }
+    }
+}

@@ -1340,8 +1340,13 @@ impl ValueChunk {
         self.validity.is_none_or(|v| bit(self.body(), v * 8 + i))
     }
 
-    /// The data index of slot `i` (non-NULL slots before it).
+    /// The data index of slot `i` (non-NULL slots before it). Valid for `i <= self.puts`;
+    /// `data_index(self.puts)` returns `self.q`.
     fn data_index(&self, i: usize) -> usize {
+        debug_assert!(i <= self.puts, "slot {i} of {}", self.puts);
+        if i == self.puts {
+            return self.q;
+        }
         let Some(v) = self.validity else {
             return i;
         };
