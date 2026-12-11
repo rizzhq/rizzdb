@@ -15,14 +15,14 @@ use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use binder::bind_select;
 pub use describe::{
-    PreparedDescription, agg_output_type, describe_stmt, infer_expr_type_in_meta,
-    rewrite_json_dot_paths,
+    PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
+    infer_expr_type_in_meta, rewrite_json_dot_paths,
 };
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
 pub use parser::{
-    AlterTableOp, ColRef, CteDef, InValueSet, InsertSource, InsertValue, JoinClause,
-    MAX_EXPR_DEPTH, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr,
-    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
+    AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
+    JoinClause, MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, SelectItem, SelectStmt,
+    SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
 };
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.

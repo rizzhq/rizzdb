@@ -1614,3 +1614,108 @@ fn pgwire_savepoints_abort_recovery_and_check_constraints() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_on_conflict_and_returning_simple_and_extended() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    let ddl = c.query("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT NOT NULL DEFAULT 0)");
+    assert!(ddl.errors.is_empty(), "{ddl:?}");
+
+    // 1. Simple Query INSERT ... RETURNING * emits RowDescription + DataRows + "INSERT 0 2".
+    let ins = c.query("INSERT INTO kv (k, v) VALUES ('a', 1), ('b', 2) RETURNING k, v");
+    assert!(ins.errors.is_empty(), "{ins:?}");
+    assert_eq!(
+        ins.columns,
+        vec![("k".to_owned(), 25), ("v".to_owned(), 20)]
+    );
+    assert_eq!(
+        ins.rows,
+        vec![
+            vec![Some("a".to_owned()), Some("1".to_owned())],
+            vec![Some("b".to_owned()), Some("2".to_owned())],
+        ]
+    );
+    assert_eq!(ins.commands, vec!["INSERT 0 2"]);
+
+    // 2. Extended Query Parse + Describe('S') + Bind + Describe('P') + Execute + Sync on UPSERT RETURNING.
+    let mut parse = Vec::new();
+    parse.extend_from_slice(
+        b"upsert_kv\0INSERT INTO kv (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = kv.v + EXCLUDED.v RETURNING k, v\0",
+    );
+    parse.extend_from_slice(&0_i16.to_be_bytes());
+    c.send_msg(b'P', &parse);
+    c.send_msg(b'D', b"Supsert_kv\0");
+    let mut bind = Vec::new();
+    bind.extend_from_slice(b"\0upsert_kv\0");
+    bind.extend_from_slice(&0_i16.to_be_bytes()); // default text param formats
+    bind.extend_from_slice(&2_i16.to_be_bytes()); // 2 params
+    bind.extend_from_slice(&1_i32.to_be_bytes());
+    bind.extend_from_slice(b"a");
+    bind.extend_from_slice(&2_i32.to_be_bytes());
+    bind.extend_from_slice(b"10");
+    bind.extend_from_slice(&0_i16.to_be_bytes()); // text result format
+    c.send_msg(b'B', &bind);
+    c.send_msg(b'D', b"P\0");
+    let mut exec = Vec::new();
+    exec.push(0);
+    exec.extend_from_slice(&0_i32.to_be_bytes());
+    c.send_msg(b'E', &exec);
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+    let ext = c.read_until_ready();
+    assert!(ext.errors.is_empty(), "{ext:?}");
+    // Both Describe('S') and Describe('P') emit RowDescription [("k", 25), ("v", 20)].
+    assert_eq!(
+        ext.columns,
+        vec![
+            ("k".to_owned(), 25),
+            ("v".to_owned(), 20),
+            ("k".to_owned(), 25),
+            ("v".to_owned(), 20),
+        ]
+    );
+    assert_eq!(
+        ext.rows,
+        vec![vec![Some("a".to_owned()), Some("11".to_owned())]]
+    );
+    assert_eq!(ext.commands, vec!["INSERT 0 1"]);
+
+    // 3. UPDATE ... RETURNING and DELETE ... RETURNING emit UPDATE N and DELETE N tags.
+    let upd = c.query("UPDATE kv SET v = v * 2 WHERE k = 'b' RETURNING k, v");
+    assert!(upd.errors.is_empty(), "{upd:?}");
+    assert_eq!(
+        upd.rows,
+        vec![vec![Some("b".to_owned()), Some("4".to_owned())]]
+    );
+    assert_eq!(upd.commands, vec!["UPDATE 1"]);
+
+    let del = c.query("DELETE FROM kv WHERE k = 'a' RETURNING k, v");
+    assert!(del.errors.is_empty(), "{del:?}");
+    assert_eq!(
+        del.rows,
+        vec![vec![Some("a".to_owned()), Some("11".to_owned())]]
+    );
+    assert_eq!(del.commands, vec!["DELETE 1"]);
+
+    // 4. Invalid ON CONFLICT target returns PostgreSQL SQLSTATE 42P10.
+    let bad = c.query("INSERT INTO kv VALUES ('c', 1) ON CONFLICT (v) DO NOTHING");
+    assert_eq!(bad.errors.len(), 1, "{bad:?}");
+    assert_eq!(bad.errors[0].0, "42P10");
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

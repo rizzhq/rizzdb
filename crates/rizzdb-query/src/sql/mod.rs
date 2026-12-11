@@ -26,9 +26,10 @@ use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
 pub use rizzdb_sql::{
-    AlterTableOp, ColRef, CteDef, InsertSource, InsertValue, JoinClause, MAX_EXPR_DEPTH, OrderItem,
-    OrderTarget, PreparedDescription, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr,
-    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
+    AlterTableOp, ColRef, ConflictAction, CteDef, InsertSource, InsertValue, JoinClause,
+    MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, PreparedDescription, SelectItem,
+    SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+    parse_sql_expr,
 };
 
 /// Runs `f` with a consistent statement-scoped UTC timestamp for SQL `CURRENT_TIMESTAMP` /
@@ -382,16 +383,35 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             table,
             columns,
             source,
+            on_conflict,
+            returning,
         } => {
-            let needs_savepoint = match source {
-                InsertSource::Values(rows) => rows.len() > 1,
-                InsertSource::Select(_) => true,
-            };
+            let needs_savepoint = on_conflict.is_some()
+                || match source {
+                    InsertSource::Values(rows) => rows.len() > 1,
+                    InsertSource::Select(_) => true,
+                };
             if !needs_savepoint {
-                exec_insert(txn, table, columns.as_deref(), source, params)
+                exec_insert(
+                    txn,
+                    table,
+                    columns.as_deref(),
+                    source,
+                    on_conflict.as_ref(),
+                    returning.as_deref(),
+                    params,
+                )
             } else {
                 let sp = txn.savepoint();
-                match exec_insert(txn, table, columns.as_deref(), source, params) {
+                match exec_insert(
+                    txn,
+                    table,
+                    columns.as_deref(),
+                    source,
+                    on_conflict.as_ref(),
+                    returning.as_deref(),
+                    params,
+                ) {
                     Ok(res) => Ok(res),
                     Err(e) => {
                         txn.rollback_to(sp);
@@ -404,10 +424,18 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             table,
             assignments,
             filter,
+            returning,
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let sp = txn.savepoint();
-            match exec_update(txn, table, assignments, bound_filter.as_ref(), params) {
+            match exec_update(
+                txn,
+                table,
+                assignments,
+                bound_filter.as_ref(),
+                returning.as_deref(),
+                params,
+            ) {
                 Ok(res) => Ok(res),
                 Err(e) => {
                     txn.rollback_to(sp);
@@ -415,10 +443,20 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
                 }
             }
         }
-        Statement::Delete { table, filter } => {
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let sp = txn.savepoint();
-            match exec_delete(txn, table, bound_filter.as_ref()) {
+            match exec_delete(
+                txn,
+                table,
+                bound_filter.as_ref(),
+                returning.as_deref(),
+                params,
+            ) {
                 Ok(res) => Ok(res),
                 Err(e) => {
                     txn.rollback_to(sp);
@@ -428,7 +466,7 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
         }
         Statement::Truncate { table } => {
             let sp = txn.savepoint();
-            match exec_delete(txn, table, None) {
+            match exec_delete(txn, table, None, None, &[]) {
                 Ok(res) => Ok(res),
                 Err(e) => {
                     txn.rollback_to(sp);
@@ -479,9 +517,19 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             table,
             columns,
             source,
+            on_conflict,
+            returning,
         } => {
             let mut tx = engine.begin();
-            let res = exec_insert(&mut tx, table, columns.as_deref(), source, params)?;
+            let res = exec_insert(
+                &mut tx,
+                table,
+                columns.as_deref(),
+                source,
+                on_conflict.as_ref(),
+                returning.as_deref(),
+                params,
+            )?;
             tx.commit()?;
             Ok(res)
         }
@@ -489,17 +537,35 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             table,
             assignments,
             filter,
+            returning,
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let mut tx = engine.begin();
-            let res = exec_update(&mut tx, table, assignments, bound_filter.as_ref(), params)?;
+            let res = exec_update(
+                &mut tx,
+                table,
+                assignments,
+                bound_filter.as_ref(),
+                returning.as_deref(),
+                params,
+            )?;
             tx.commit()?;
             Ok(res)
         }
-        Statement::Delete { table, filter } => {
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let mut tx = engine.begin();
-            let res = exec_delete(&mut tx, table, bound_filter.as_ref())?;
+            let res = exec_delete(
+                &mut tx,
+                table,
+                bound_filter.as_ref(),
+                returning.as_deref(),
+                params,
+            )?;
             tx.commit()?;
             Ok(res)
         }
@@ -511,6 +577,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             storage,
             default_exprs,
             checks,
+            unique_constraints,
         } => {
             let mut pk_ids = Vec::with_capacity(primary_key.len());
             for pk_name in primary_key {
@@ -524,6 +591,47 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                     u16::try_from(pos).expect("columns fit in u16"),
                 ));
             }
+            // Validate UNIQUE constraints before creating the table so invalid column lists never
+            // leave a partial table behind.
+            let mut resolved_uniques: Vec<(String, Vec<ColumnId>)> =
+                Vec::with_capacity(unique_constraints.len());
+            for (opt_name, cols) in unique_constraints {
+                if cols.is_empty() {
+                    return Err(Error::InvalidQuery {
+                        message: "UNIQUE constraint must specify at least one column".to_owned(),
+                    });
+                }
+                let mut col_ids = Vec::with_capacity(cols.len());
+                let mut canonical_names = Vec::with_capacity(cols.len());
+                for col_name in cols {
+                    let pos = columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                        .ok_or_else(|| Error::UnknownColumnName {
+                            name: col_name.clone(),
+                        })?;
+                    let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+                    if col_ids.contains(&cid) {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "column {col_name:?} specified more than once in UNIQUE constraint"
+                            ),
+                        });
+                    }
+                    col_ids.push(cid);
+                    canonical_names.push(columns[pos].name.as_str());
+                }
+                let base_name = opt_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{name}_{}_key", canonical_names.join("_")));
+                let mut idx_name = base_name.clone();
+                let mut suffix = 1usize;
+                while resolved_uniques.iter().any(|(prev, _)| prev == &idx_name) {
+                    idx_name = format!("{base_name}_{suffix}");
+                    suffix += 1;
+                }
+                resolved_uniques.push((idx_name, col_ids));
+            }
             let constraints = build_table_constraints(name, columns, default_exprs, checks)?;
             match engine.create_table_with_options(
                 TableDefInput {
@@ -534,7 +642,15 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                 *storage,
                 constraints,
             ) {
-                Ok(_) => Ok(SqlResult::Ddl),
+                Ok((table_id, _)) => {
+                    for (idx_name, col_ids) in resolved_uniques {
+                        let desc = vec![false; col_ids.len()];
+                        engine.create_ordered_index_with_desc(
+                            &idx_name, table_id, col_ids, desc, true,
+                        )?;
+                    }
+                    Ok(SqlResult::Ddl)
+                }
                 Err(Error::TableExists { .. }) if *if_not_exists => Ok(SqlResult::Ddl),
                 Err(e) => Err(e),
             }
@@ -1494,17 +1610,400 @@ fn init_insert_row(
     Ok(full)
 }
 
+fn validate_conflict_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Result<()> {
+    match expr {
+        SqlExpr::Column(c) => {
+            if let Some(t) = &c.table
+                && !t.eq_ignore_ascii_case(&def.name)
+                && !t.eq_ignore_ascii_case("EXCLUDED")
+            {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "table qualifier {t:?} does not match target table {:?} or EXCLUDED in {ctx}",
+                        def.name
+                    ),
+                });
+            }
+            if live_col_ci(def, &c.column).is_none() {
+                return Err(Error::UnknownColumnName {
+                    name: c.column.clone(),
+                });
+            }
+        }
+        SqlExpr::Agg { .. } => {
+            return Err(Error::InvalidQuery {
+                message: format!("aggregate functions are not allowed in {ctx}"),
+            });
+        }
+        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+            return Err(Error::InvalidQuery {
+                message: format!("subqueries are not allowed in {ctx}"),
+            });
+        }
+        SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            validate_conflict_row_expr(a, def, ctx)?;
+            validate_conflict_row_expr(b, def, ctx)?;
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => {
+            validate_conflict_row_expr(a, def, ctx)?;
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            validate_conflict_row_expr(expr, def, ctx)?;
+            validate_conflict_row_expr(pattern, def, ctx)?;
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_conflict_row_expr(op, def, ctx)?;
+            }
+            for (w, t) in branches {
+                validate_conflict_row_expr(w, def, ctx)?;
+                validate_conflict_row_expr(t, def, ctx)?;
+            }
+            if let Some(el) = else_expr {
+                validate_conflict_row_expr(el, def, ctx)?;
+            }
+        }
+        SqlExpr::Func { args, .. } => {
+            for a in args {
+                validate_conflict_row_expr(a, def, ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_conflict_row_sql_expr(
+    expr: &SqlExpr,
+    def: &TableDef,
+    existing: &Row,
+    excluded: &Row,
+) -> Result<Value> {
+    expr_eval::eval_sql_expr(
+        expr,
+        &|c| {
+            let cid = live_col_ci(def, &c.column).ok_or_else(|| Error::UnknownColumnName {
+                name: c.column.clone(),
+            })?;
+            match c.table.as_deref() {
+                Some(t) if t.eq_ignore_ascii_case("EXCLUDED") => {
+                    Ok(excluded.slot(def, cid).clone())
+                }
+                Some(t) if !t.eq_ignore_ascii_case(&def.name) => Err(Error::InvalidQuery {
+                    message: format!(
+                        "table qualifier {t:?} does not match target table {:?} or EXCLUDED",
+                        def.name
+                    ),
+                }),
+                _ => Ok(existing.slot(def, cid).clone()),
+            }
+        },
+        &|_, _| {
+            Err(Error::InvalidQuery {
+                message: "aggregate functions are not allowed in ON CONFLICT".to_owned(),
+            })
+        },
+    )
+}
+
+enum ConflictArbiter {
+    PrimaryKey,
+    UniqueIndex(rizzdb_core::IndexId),
+    Any(Vec<rizzdb_core::IndexId>),
+}
+
+enum BoundConflictAction {
+    DoNothing,
+    DoUpdate {
+        assignments: Vec<(ColumnId, BoundUpdateExpr)>,
+        filter: Option<SqlExpr>,
+    },
+}
+
+struct CompiledOnConflict {
+    arbiter: ConflictArbiter,
+    action: BoundConflictAction,
+}
+
+fn bind_conflict_update_expr(
+    expr: &SqlUpdateExpr,
+    def: &TableDef,
+    target_type: DataType,
+    params: &[Value],
+) -> Result<BoundUpdateExpr> {
+    match expr {
+        SqlUpdateExpr::Default => Ok(BoundUpdateExpr::Default),
+        SqlUpdateExpr::DecimalLiteral(s) => {
+            if let Some(val) = target_type.parse_decimal_literal(s)? {
+                return Ok(BoundUpdateExpr::Literal(val));
+            }
+            Ok(BoundUpdateExpr::Literal(parse_finite_float_text(s)?))
+        }
+        SqlUpdateExpr::Expr(e) => {
+            let bound = subst_expr(e, params)?;
+            validate_conflict_row_expr(&bound, def, "ON CONFLICT DO UPDATE SET")?;
+            if let SqlExpr::Literal(v) = &bound {
+                return Ok(BoundUpdateExpr::Literal(check_finite_float(v.clone())?));
+            }
+            Ok(BoundUpdateExpr::Expr(bound))
+        }
+    }
+}
+
+fn compile_on_conflict(
+    txn: &Txn<'_>,
+    table_id: rizzdb_core::TableId,
+    def: &TableDef,
+    clause: &OnConflictClause,
+    params: &[Value],
+) -> Result<CompiledOnConflict> {
+    let unique_ixs: Vec<rizzdb_core::IndexDef> = txn
+        .indexes_of(table_id)
+        .into_iter()
+        .filter(|ix| ix.is_unique())
+        .collect();
+    let arbiter = match &clause.target_columns {
+        None => ConflictArbiter::Any(unique_ixs.iter().map(|ix| ix.id).collect()),
+        Some(cols) => {
+            if cols.is_empty() {
+                return Err(Error::InvalidQuery {
+                    message: "ON CONFLICT column list cannot be empty".to_owned(),
+                });
+            }
+            let mut target_ids = Vec::with_capacity(cols.len());
+            for name in cols {
+                let cid = live_col_ci(def, name)
+                    .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                if target_ids.contains(&cid) {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "column {name:?} specified more than once in ON CONFLICT target"
+                        ),
+                    });
+                }
+                target_ids.push(cid);
+            }
+            target_ids.sort();
+            let mut pk_sorted = def.primary_key.clone();
+            pk_sorted.sort();
+            if target_ids == pk_sorted {
+                ConflictArbiter::PrimaryKey
+            } else if let Some(ix) = unique_ixs.iter().find(|ix| {
+                let mut ix_cols = ix.columns().to_vec();
+                ix_cols.sort();
+                ix_cols == target_ids
+            }) {
+                ConflictArbiter::UniqueIndex(ix.id)
+            } else {
+                return Err(Error::InvalidQuery {
+                    message:
+                        "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                            .to_owned(),
+                });
+            }
+        }
+    };
+
+    let action = match &clause.action {
+        ConflictAction::DoNothing => BoundConflictAction::DoNothing,
+        ConflictAction::DoUpdate {
+            assignments,
+            filter,
+        } => {
+            let mut bound_assignments = Vec::with_capacity(assignments.len());
+            for (col_name, expr) in assignments {
+                let cid = live_col_ci(def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
+                if bound_assignments.iter().any(|(prev, _)| *prev == cid) {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "column {col_name:?} assigned more than once in ON CONFLICT DO UPDATE"
+                        ),
+                    });
+                }
+                let ty = def.columns[cid.index()].data_type;
+                bound_assignments.push((cid, bind_conflict_update_expr(expr, def, ty, params)?));
+            }
+            let bound_filter = filter
+                .as_ref()
+                .map(|f| -> Result<SqlExpr> {
+                    let b = subst_expr(f, params)?;
+                    validate_conflict_row_expr(&b, def, "ON CONFLICT WHERE")?;
+                    Ok(b)
+                })
+                .transpose()?;
+            BoundConflictAction::DoUpdate {
+                assignments: bound_assignments,
+                filter: bound_filter,
+            }
+        }
+    };
+
+    Ok(CompiledOnConflict { arbiter, action })
+}
+
+fn probe_conflict_row(
+    txn: &Txn<'_>,
+    table_id: rizzdb_core::TableId,
+    def: &TableDef,
+    arbiter: &ConflictArbiter,
+    proposed: &Row,
+) -> Result<Option<rizzdb_core::RowId>> {
+    let probe_pk = || -> Result<Option<rizzdb_core::RowId>> {
+        let mut pk_vals = Vec::with_capacity(def.primary_key.len());
+        for &cid in &def.primary_key {
+            let v = proposed.slot(def, cid);
+            if matches!(v, Value::Null) {
+                return Ok(None);
+            }
+            pk_vals.push(v.clone());
+        }
+        txn.row_id_by_pk(table_id, &pk_vals)
+    };
+    match arbiter {
+        ConflictArbiter::PrimaryKey => probe_pk(),
+        ConflictArbiter::UniqueIndex(ix_id) => {
+            txn.row_id_by_unique_index(table_id, *ix_id, proposed)
+        }
+        ConflictArbiter::Any(ix_ids) => {
+            if let Some(rid) = probe_pk()? {
+                return Ok(Some(rid));
+            }
+            for &ix_id in ix_ids {
+                if let Some(rid) = txn.row_id_by_unique_index(table_id, ix_id, proposed)? {
+                    return Ok(Some(rid));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+enum BoundReturningItem {
+    Wildcard,
+    Column(ColumnId),
+    Expr(SqlExpr),
+}
+
+fn project_returning_rows(
+    def: &TableDef,
+    items: &[SelectItem],
+    rows: &[Row],
+    params: &[Value],
+) -> Result<ResultSet> {
+    let mut param_types: Vec<Option<DataType>> =
+        params.iter().map(expr_eval::value_data_type).collect();
+    let mut meta = describe::describe_returning_items(def, items, &mut param_types)?;
+    let mut bound_items = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            SelectItem::Wildcard => bound_items.push(BoundReturningItem::Wildcard),
+            SelectItem::Column { col, .. } => {
+                if let Some(t) = &col.table
+                    && !t.eq_ignore_ascii_case(&def.name)
+                {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "table qualifier {t:?} does not match target table {:?} in RETURNING",
+                            def.name
+                        ),
+                    });
+                }
+                let cid =
+                    live_col_ci(def, &col.column).ok_or_else(|| Error::UnknownColumnName {
+                        name: col.column.clone(),
+                    })?;
+                bound_items.push(BoundReturningItem::Column(cid));
+            }
+            SelectItem::Agg { .. } => {
+                return Err(Error::InvalidQuery {
+                    message: "aggregate functions are not allowed in RETURNING".to_owned(),
+                });
+            }
+            SelectItem::Expr { expr, .. } => {
+                let bound = subst_expr(expr, params)?;
+                validate_live_row_expr(&bound, def, "RETURNING")?;
+                bound_items.push(BoundReturningItem::Expr(bound));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(ResultSet::new(meta, Vec::new()));
+    }
+    let live_ids: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut vals = Vec::with_capacity(meta.len());
+        for item in &bound_items {
+            match item {
+                BoundReturningItem::Wildcard => {
+                    for &cid in &live_ids {
+                        vals.push(row.slot(def, cid).clone());
+                    }
+                }
+                BoundReturningItem::Column(cid) => vals.push(row.slot(def, *cid).clone()),
+                BoundReturningItem::Expr(expr) => {
+                    let v = check_finite_float(eval_table_row_sql_expr(expr, def, row)?)?;
+                    vals.push(v);
+                }
+            }
+        }
+        out_rows.push(vals);
+    }
+    // Reconcile output column types with actual evaluated values (for untyped/polymorphic
+    // expressions where static inference defaulted to Int64).
+    for (col_idx, (_, col_dt)) in meta.iter_mut().enumerate() {
+        let mut inferred: Option<DataType> = None;
+        for row in &out_rows {
+            if let Some(vt) = expr_eval::value_data_type(&row[col_idx]) {
+                inferred = Some(match inferred {
+                    None => vt,
+                    Some(prev) => prev.common_type(vt).unwrap_or(prev),
+                });
+            }
+        }
+        if let Some(actual_dt) = inferred {
+            *col_dt = actual_dt;
+            for row in &mut out_rows {
+                if row[col_idx] != Value::Null && !actual_dt.admits(&row[col_idx]) {
+                    let v = std::mem::replace(&mut row[col_idx], Value::Null);
+                    row[col_idx] = v.coerce_numeric_literal(actual_dt)?;
+                }
+            }
+        }
+    }
+    Ok(ResultSet::from_rows(meta, out_rows))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_insert(
     txn: &mut Txn<'_>,
     table: &str,
     columns: Option<&[String]>,
     source: &InsertSource,
+    on_conflict: Option<&OnConflictClause>,
+    returning: Option<&[SelectItem]>,
     params: &[Value],
 ) -> Result<SqlResult> {
     let _clock = expr_eval::StatementClockGuard::enter();
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
     let compiled = CompiledTableConstraints::compile(&def)?;
+    let compiled_conflict = on_conflict
+        .map(|oc| compile_on_conflict(txn, table_id, &def, oc, params))
+        .transpose()?;
     let target_slots: Vec<ColumnId> = match columns {
         None => def.live_columns().map(|(id, _)| id).collect(),
         Some(names) => {
@@ -1526,6 +2025,71 @@ fn exec_insert(
     for &slot in &target_slots {
         specified[slot.index()] = true;
     }
+
+    let mut affected = 0usize;
+    let mut returned_rows: Vec<Row> = Vec::new();
+    let collect_returning = returning.is_some();
+
+    let mut insert_one = |txn: &mut Txn<'_>, proposed: Row| -> Result<()> {
+        if let Some(oc) = &compiled_conflict
+            && let Some(existing_rid) =
+                probe_conflict_row(txn, table_id, &def, &oc.arbiter, &proposed)?
+        {
+            match &oc.action {
+                BoundConflictAction::DoNothing => return Ok(()),
+                BoundConflictAction::DoUpdate {
+                    assignments,
+                    filter,
+                } => {
+                    let Some(existing) = txn.get(table_id, existing_rid)? else {
+                        return Err(Error::InvalidQuery {
+                            message: "conflicting row disappeared during ON CONFLICT DO UPDATE"
+                                .to_owned(),
+                        });
+                    };
+                    if let Some(cond) = filter {
+                        let v = eval_conflict_row_sql_expr(cond, &def, &existing, &proposed)?;
+                        if !expr_eval::expect_bool_condition(v, "ON CONFLICT WHERE")? {
+                            return Ok(());
+                        }
+                    }
+                    let mut values: Vec<Value> = (0..def.columns.len())
+                        .map(|i| {
+                            existing
+                                .slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
+                                .clone()
+                        })
+                        .collect();
+                    for (cid, expr) in assignments {
+                        let v = match expr {
+                            BoundUpdateExpr::Default => compiled.eval_default(&def, *cid)?,
+                            BoundUpdateExpr::Literal(lit) => lit.clone(),
+                            BoundUpdateExpr::Expr(e) => check_finite_float(
+                                eval_conflict_row_sql_expr(e, &def, &existing, &proposed)?,
+                            )?,
+                        };
+                        values[cid.index()] =
+                            v.coerce_numeric_literal(def.columns[cid.index()].data_type)?;
+                    }
+                    let updated = Row::new(values);
+                    compiled.check_row(&def, &updated)?;
+                    if collect_returning {
+                        returned_rows.push(updated.clone());
+                    }
+                    txn.update(table_id, existing_rid, updated)?;
+                    affected += 1;
+                    return Ok(());
+                }
+            }
+        }
+        compiled.check_row(&def, &proposed)?;
+        if collect_returning {
+            returned_rows.push(proposed.clone());
+        }
+        txn.insert(table_id, proposed)?;
+        affected += 1;
+        Ok(())
+    };
 
     match source {
         InsertSource::Values(rows) => {
@@ -1550,11 +2114,8 @@ fn exec_insert(
                         params,
                     )?;
                 }
-                let row = Row::new(full);
-                compiled.check_row(&def, &row)?;
-                txn.insert(table_id, row)?;
+                insert_one(txn, Row::new(full))?;
             }
-            Ok(SqlResult::Affected(rows.len()))
         }
         InsertSource::Select(sel) => {
             let bound_sel = subst_select(sel, params)?;
@@ -1571,7 +2132,6 @@ fn exec_insert(
             // Materialize the source query before mutating the target table so self-insert
             // (`INSERT INTO t SELECT ... FROM t`) reads a stable snapshot.
             let src_rows = rs.to_rows();
-            let count = src_rows.len();
             for src_row in src_rows {
                 let mut full = init_insert_row(&def, &compiled, &specified)?;
                 for (&slot, val) in target_slots.iter().zip(src_row) {
@@ -1579,12 +2139,19 @@ fn exec_insert(
                     full[slot.index()] =
                         v.coerce_numeric_literal(def.columns[slot.index()].data_type)?;
                 }
-                let row = Row::new(full);
-                compiled.check_row(&def, &row)?;
-                txn.insert(table_id, row)?;
+                insert_one(txn, Row::new(full))?;
             }
-            Ok(SqlResult::Affected(count))
         }
+    }
+    if let Some(ret_items) = returning {
+        Ok(SqlResult::Query(project_returning_rows(
+            &def,
+            ret_items,
+            &returned_rows,
+            params,
+        )?))
+    } else {
+        Ok(SqlResult::Affected(affected))
     }
 }
 
@@ -1848,6 +2415,7 @@ fn exec_update(
     table: &str,
     assignments: &[(String, SqlUpdateExpr)],
     filter: Option<&SqlExpr>,
+    returning: Option<&[SelectItem]>,
     params: &[Value],
 ) -> Result<SqlResult> {
     let _clock = expr_eval::StatementClockGuard::enter();
@@ -1869,7 +2437,16 @@ fn exec_update(
     let any_pk = updates.iter().any(|(id, _)| def.is_key_column(*id));
     let target = plan_dml_target(txn, table_id, table, &def, filter, !any_pk)?;
     if matches!(target, DmlTarget::Empty) {
-        return Ok(SqlResult::Affected(0));
+        return if let Some(ret_items) = returning {
+            Ok(SqlResult::Query(project_returning_rows(
+                &def,
+                ret_items,
+                &[],
+                params,
+            )?))
+        } else {
+            Ok(SqlResult::Affected(0))
+        };
     }
     if !any_pk {
         let mut changed_cols: Vec<ColumnId> = Vec::with_capacity(updates.len());
@@ -1885,12 +2462,14 @@ fn exec_update(
             };
             slot_pos.push(pos);
         }
+        let collect_returning = returning.is_some();
+        let returned_rows: std::cell::RefCell<Vec<Row>> = std::cell::RefCell::new(Vec::new());
         let eval_and_check = |row: &Row, out: &mut [Value]| -> Result<()> {
             for ((id, expr), &pos) in updates.iter().zip(&slot_pos) {
                 let v = eval_bound_update_expr(expr, &def, &compiled, *id, row)?;
                 out[pos] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
             }
-            if compiled.has_checks() {
+            if compiled.has_checks() || collect_returning {
                 let mut candidate: Vec<Value> = (0..def.columns.len())
                     .map(|i| {
                         row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
@@ -1900,7 +2479,13 @@ fn exec_update(
                 for ((id, _), &pos) in updates.iter().zip(&slot_pos) {
                     candidate[id.index()] = out[pos].clone();
                 }
-                compiled.check_row(&def, &Row::new(candidate))?;
+                let candidate_row = Row::new(candidate);
+                if compiled.has_checks() {
+                    compiled.check_row(&def, &candidate_row)?;
+                }
+                if collect_returning {
+                    returned_rows.borrow_mut().push(candidate_row);
+                }
             }
             Ok(())
         };
@@ -1920,12 +2505,22 @@ fn exec_update(
                 eval_and_check,
             )?,
         };
-        return Ok(SqlResult::Affected(affected));
+        return if let Some(ret_items) = returning {
+            Ok(SqlResult::Query(project_returning_rows(
+                &def,
+                ret_items,
+                &returned_rows.into_inner(),
+                params,
+            )?))
+        } else {
+            Ok(SqlResult::Affected(affected))
+        };
     }
     let DmlTarget::RowIds(ids) = target else {
         unreachable!("allow_row_scan is false when any_pk is true");
     };
     let mut affected = 0;
+    let mut returned_rows = Vec::new();
     for (row_id, row) in txn.get_many(table_id, &ids)? {
         let mut values: Vec<Value> = (0..def.columns.len())
             .map(|i| {
@@ -1939,16 +2534,58 @@ fn exec_update(
         }
         let new_row = Row::new(values);
         compiled.check_row(&def, &new_row)?;
+        if returning.is_some() {
+            returned_rows.push(new_row.clone());
+        }
         txn.update(table_id, row_id, new_row)?;
         affected += 1;
     }
-    Ok(SqlResult::Affected(affected))
+    if let Some(ret_items) = returning {
+        Ok(SqlResult::Query(project_returning_rows(
+            &def,
+            ret_items,
+            &returned_rows,
+            params,
+        )?))
+    } else {
+        Ok(SqlResult::Affected(affected))
+    }
 }
 
-fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Result<SqlResult> {
+fn exec_delete(
+    txn: &mut Txn<'_>,
+    table: &str,
+    filter: Option<&SqlExpr>,
+    returning: Option<&[SelectItem]>,
+    params: &[Value],
+) -> Result<SqlResult> {
+    let _clock = expr_eval::StatementClockGuard::enter();
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
-    let affected = match plan_dml_target(txn, table_id, table, &def, filter, true)? {
+    let target = plan_dml_target(txn, table_id, table, &def, filter, returning.is_none())?;
+    if let Some(ret_items) = returning {
+        let rows = match target {
+            DmlTarget::Empty => Vec::new(),
+            DmlTarget::RowIds(ids) => {
+                let fetched = txn.get_many(table_id, &ids)?;
+                let del_ids: Vec<rizzdb_core::RowId> = fetched.iter().map(|(id, _)| *id).collect();
+                let deleted_rows: Vec<Row> = fetched.into_iter().map(|(_, r)| r).collect();
+                if del_ids.len() == 1 {
+                    txn.delete(table_id, del_ids[0])?;
+                } else if !del_ids.is_empty() {
+                    txn.delete_batch(table_id, &del_ids)?;
+                }
+                deleted_rows
+            }
+            DmlTarget::RowScan { .. } => {
+                unreachable!("allow_row_scan is false when returning is Some")
+            }
+        };
+        return Ok(SqlResult::Query(project_returning_rows(
+            &def, ret_items, &rows, params,
+        )?));
+    }
+    let affected = match target {
         DmlTarget::Empty => 0,
         DmlTarget::RowIds(ids) if ids.len() == 1 => {
             txn.delete(table_id, ids[0])?;
@@ -2592,29 +3229,75 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
     m
 }
 
+fn max_param_in_returning(returning: Option<&[SelectItem]>) -> usize {
+    returning
+        .into_iter()
+        .flatten()
+        .filter_map(|it| match it {
+            SelectItem::Expr { expr, .. } => Some(max_param_in_expr(expr)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 fn max_param_in_stmt(stmt: &Statement) -> usize {
     match stmt {
         Statement::Select(s) | Statement::Explain { query: s, .. } => max_param_in_select(s),
-        Statement::Insert { source, .. } => match source {
-            InsertSource::Values(rows) => rows
-                .iter()
-                .flat_map(|r| r.iter())
-                .map(max_param_in_insert_value)
-                .max()
-                .unwrap_or(0),
-            InsertSource::Select(s) => max_param_in_select(s),
-        },
+        Statement::Insert {
+            source,
+            on_conflict,
+            returning,
+            ..
+        } => {
+            let mut m = match source {
+                InsertSource::Values(rows) => rows
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .map(max_param_in_insert_value)
+                    .max()
+                    .unwrap_or(0),
+                InsertSource::Select(s) => max_param_in_select(s),
+            };
+            if let Some(OnConflictClause {
+                action:
+                    ConflictAction::DoUpdate {
+                        assignments,
+                        filter,
+                    },
+                ..
+            }) = on_conflict
+            {
+                m = m
+                    .max(
+                        assignments
+                            .iter()
+                            .map(|(_, a)| max_param_in_update_expr(a))
+                            .max()
+                            .unwrap_or(0),
+                    )
+                    .max(filter.as_ref().map_or(0, max_param_in_expr));
+            }
+            m.max(max_param_in_returning(returning.as_deref()))
+        }
         Statement::Update {
             assignments,
             filter,
+            returning,
             ..
         } => assignments
             .iter()
             .map(|(_, a)| max_param_in_update_expr(a))
             .max()
             .unwrap_or(0)
-            .max(filter.as_ref().map_or(0, max_param_in_expr)),
-        Statement::Delete { filter, .. } => filter.as_ref().map_or(0, max_param_in_expr),
+            .max(filter.as_ref().map_or(0, max_param_in_expr))
+            .max(max_param_in_returning(returning.as_deref())),
+        Statement::Delete {
+            filter, returning, ..
+        } => filter
+            .as_ref()
+            .map_or(0, max_param_in_expr)
+            .max(max_param_in_returning(returning.as_deref())),
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::DropIndex { .. }

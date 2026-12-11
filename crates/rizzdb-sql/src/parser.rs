@@ -39,7 +39,7 @@ pub enum Statement {
         /// The explained query.
         query: SelectStmt,
     },
-    /// `INSERT INTO table [(cols)] VALUES (...), ...` or `INSERT INTO table [(cols)] SELECT ...`
+    /// `INSERT INTO table [(cols)] (VALUES ... | SELECT ...) [ON CONFLICT ...] [RETURNING ...]`
     Insert {
         /// Target table name.
         table: String,
@@ -47,8 +47,12 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         /// Row source (`VALUES` or `SELECT`).
         source: InsertSource,
+        /// Optional `ON CONFLICT (...) DO NOTHING | DO UPDATE SET ...` clause.
+        on_conflict: Option<OnConflictClause>,
+        /// Optional `RETURNING <items>` projection.
+        returning: Option<Vec<SelectItem>>,
     },
-    /// `UPDATE table SET col = expr, ... [WHERE expr]`
+    /// `UPDATE table SET col = expr, ... [WHERE expr] [RETURNING ...]`
     Update {
         /// Target table name.
         table: String,
@@ -56,13 +60,17 @@ pub enum Statement {
         assignments: Vec<(String, SqlUpdateExpr)>,
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
+        /// Optional `RETURNING <items>` projection.
+        returning: Option<Vec<SelectItem>>,
     },
-    /// `DELETE FROM table [WHERE expr]`
+    /// `DELETE FROM table [WHERE expr] [RETURNING ...]`
     Delete {
         /// Target table name.
         table: String,
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
+        /// Optional `RETURNING <items>` projection.
+        returning: Option<Vec<SelectItem>>,
     },
     /// `CREATE TABLE [IF NOT EXISTS] name (...) [WITH (storage = 'row'|'column')]`
     CreateTable {
@@ -80,6 +88,8 @@ pub enum Statement {
         default_exprs: Vec<(String, String)>,
         /// Table-level and column-level `CHECK (...)` constraints (ADR-0056).
         checks: Vec<CheckConstraint>,
+        /// Table-level and column-level `UNIQUE (...)` constraints `(optional_name, columns)`.
+        unique_constraints: Vec<(Option<String>, Vec<String>)>,
     },
     /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING ORDERED|BITMAP|FULLTEXT] (cols)`
     /// (also accepts the shorthand `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (cols)`);
@@ -179,6 +189,29 @@ pub enum AlterTableOp {
         old_name: String,
         /// New column name.
         new_name: String,
+    },
+}
+
+/// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]` clause on `INSERT`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnConflictClause {
+    /// Conflict arbiter columns (`None` only permitted with [`ConflictAction::DoNothing`]).
+    pub target_columns: Option<Vec<String>>,
+    /// Conflict resolution action.
+    pub action: ConflictAction,
+}
+
+/// Resolution action for `INSERT ... ON CONFLICT`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConflictAction {
+    /// `DO NOTHING`: skip conflicting rows.
+    DoNothing,
+    /// `DO UPDATE SET col = expr, ... [WHERE cond]`: update conflicting row in place.
+    DoUpdate {
+        /// Column assignments (`EXCLUDED.<col>` refers to the proposed incoming row).
+        assignments: Vec<(String, SqlUpdateExpr)>,
+        /// Optional `WHERE` predicate evaluated against target row and `EXCLUDED`.
+        filter: Option<SqlExpr>,
     },
 }
 
@@ -1172,11 +1205,88 @@ impl<'a> Parser<'a> {
                 self.peek()
             )));
         };
+        let on_conflict = if self.eat_kw("ON") {
+            Some(self.parse_on_conflict()?)
+        } else {
+            None
+        };
+        let returning = if self.eat_kw("RETURNING") {
+            Some(self.parse_returning_list()?)
+        } else {
+            None
+        };
         Ok(Statement::Insert {
             table,
             columns,
             source,
+            on_conflict,
+            returning,
         })
+    }
+
+    fn parse_on_conflict(&mut self) -> Result<OnConflictClause> {
+        self.expect_kw("CONFLICT")?;
+        let target_columns = if self.consume_if(&Token::LParen) {
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            Some(cols)
+        } else {
+            None
+        };
+        self.expect_kw("DO")?;
+        let action = if self.eat_kw("NOTHING") {
+            ConflictAction::DoNothing
+        } else if self.eat_kw("UPDATE") {
+            if target_columns.is_none() {
+                return Err(self.err("ON CONFLICT DO UPDATE requires inference specification"));
+            }
+            self.expect_kw("SET")?;
+            let mut assignments = Vec::new();
+            loop {
+                let col = self.parse_ident()?;
+                self.expect(&Token::Eq)?;
+                let val = self.parse_update_expr()?;
+                assignments.push((col, val));
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            let filter = if self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            ConflictAction::DoUpdate {
+                assignments,
+                filter,
+            }
+        } else {
+            return Err(self.err(format!(
+                "expected NOTHING or UPDATE after ON CONFLICT DO, found {:?}",
+                self.peek()
+            )));
+        };
+        Ok(OnConflictClause {
+            target_columns,
+            action,
+        })
+    }
+
+    fn parse_returning_list(&mut self) -> Result<Vec<SelectItem>> {
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     fn parse_insert_value(&mut self) -> Result<InsertValue> {
@@ -1211,10 +1321,16 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let returning = if self.eat_kw("RETURNING") {
+            Some(self.parse_returning_list()?)
+        } else {
+            None
+        };
         Ok(Statement::Update {
             table,
             assignments,
             filter,
+            returning,
         })
     }
 
@@ -1226,7 +1342,8 @@ impl<'a> Parser<'a> {
         if let Some(dec) = self.try_take_decimal_text()
             && (self.is_eof()
                 || matches!(self.peek(), Some(Token::Comma | Token::Semicolon))
-                || self.is_kw("WHERE"))
+                || self.is_kw("WHERE")
+                || self.is_kw("RETURNING"))
         {
             return Ok(SqlUpdateExpr::DecimalLiteral(dec));
         }
@@ -1242,7 +1359,16 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::Delete { table, filter })
+        let returning = if self.eat_kw("RETURNING") {
+            Some(self.parse_returning_list()?)
+        } else {
+            None
+        };
+        Ok(Statement::Delete {
+            table,
+            filter,
+            returning,
+        })
     }
 
     fn parse_create(&mut self) -> Result<Statement> {
@@ -1261,6 +1387,7 @@ impl<'a> Parser<'a> {
             let mut pk_clauses = 0usize;
             let mut default_exprs: Vec<(String, String)> = Vec::new();
             let mut checks: Vec<CheckConstraint> = Vec::new();
+            let mut unique_constraints: Vec<(Option<String>, Vec<String>)> = Vec::new();
             loop {
                 let constraint_name = if self.eat_kw("CONSTRAINT") {
                     Some(self.parse_ident()?)
@@ -1282,6 +1409,17 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(&Token::RParen)?;
+                } else if self.eat_kw("UNIQUE") {
+                    self.expect(&Token::LParen)?;
+                    let mut cols = Vec::new();
+                    loop {
+                        cols.push(self.parse_ident()?);
+                        if !self.consume_if(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    unique_constraints.push((constraint_name, cols));
                 } else if self.eat_kw("CHECK") {
                     self.expect(&Token::LParen)?;
                     let start = self.pos;
@@ -1294,7 +1432,7 @@ impl<'a> Parser<'a> {
                     });
                 } else if constraint_name.is_some() {
                     return Err(self.err(format!(
-                        "expected PRIMARY KEY or CHECK after CONSTRAINT, found {:?}",
+                        "expected PRIMARY KEY, UNIQUE, or CHECK after CONSTRAINT, found {:?}",
                         self.peek()
                     )));
                 } else {
@@ -1329,6 +1467,8 @@ impl<'a> Parser<'a> {
                             }
                             nullable = false;
                             primary_key.push(col_name.clone());
+                        } else if self.eat_kw("UNIQUE") {
+                            unique_constraints.push((col_constraint_name, vec![col_name.clone()]));
                         } else if self.eat_kw("DEFAULT") {
                             if has_default {
                                 return Err(self.err(format!(
@@ -1415,6 +1555,7 @@ impl<'a> Parser<'a> {
                 storage,
                 default_exprs,
                 checks,
+                unique_constraints,
             });
         }
         let unique = self.eat_kw("UNIQUE");
@@ -2305,10 +2446,43 @@ fn fuse_json_step(lhs: SqlExpr, key: SqlExpr, func_name: &str) -> SqlExpr {
 
 fn is_clause_keyword(s: &str) -> bool {
     [
-        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN",
-        "NATURAL", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND",
-        "OR", "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE", "BETWEEN", "CASE", "WHEN",
-        "THEN", "ELSE", "END", "WITH", "EXISTS",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "DISTINCT",
+        "JOIN",
+        "NATURAL",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "OUTER",
+        "CROSS",
+        "SEMI",
+        "ANTI",
+        "ON",
+        "AND",
+        "OR",
+        "ASC",
+        "DESC",
+        "AS",
+        "SET",
+        "VALUES",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "WITH",
+        "EXISTS",
+        "RETURNING",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))
