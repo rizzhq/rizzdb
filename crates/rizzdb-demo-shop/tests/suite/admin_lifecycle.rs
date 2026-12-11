@@ -20,15 +20,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+const TEST_ADMIN_TOKEN: &str = "test-admin-secret";
+
+fn bind_admin_test_server(app: Arc<ShopApp>) -> DemoHttpServer {
+    DemoHttpServer::bind_with_options(
+        "127.0.0.1:0",
+        app,
+        rizzdb_demo_shop::http::default_assets_dir(),
+        Some(TEST_ADMIN_TOKEN.to_owned()),
+    )
+    .unwrap()
+}
+
 fn send_http(
     reader: &mut BufReader<TcpStream>,
     writer: &mut TcpStream,
     method: &str,
     path: &str,
     body_str: &str,
+    extra_header: Option<&str>,
 ) -> std::io::Result<(u16, String)> {
+    let extra = extra_header.map_or_else(String::new, |h| format!("{h}\r\n"));
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_str}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_str}",
         body_str.len()
     );
     writer.write_all(req.as_bytes())?;
@@ -68,18 +82,19 @@ fn send_http(
     Ok((status, String::from_utf8(buf).unwrap()))
 }
 
-fn http_json(
+fn http_json_with_header(
     addr: std::net::SocketAddr,
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
+    extra_header: Option<&str>,
 ) -> (u16, serde_json::Value) {
     let body_str = body.map(ToString::to_string).unwrap_or_default();
     let (status, text) = KEEP_ALIVE.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some((cached_addr, reader, writer)) = guard.as_mut()
             && *cached_addr == addr
-            && let Ok(res) = send_http(reader, writer, method, path, &body_str)
+            && let Ok(res) = send_http(reader, writer, method, path, &body_str, extra_header)
         {
             return res;
         }
@@ -88,11 +103,34 @@ fn http_json(
         stream.set_nodelay(true).unwrap();
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
-        let res = send_http(&mut reader, &mut writer, method, path, &body_str).unwrap();
+        let res = send_http(
+            &mut reader,
+            &mut writer,
+            method,
+            path,
+            &body_str,
+            extra_header,
+        )
+        .unwrap();
         *guard = Some((addr, reader, writer));
         res
     });
     (status, serde_json::from_str(&text).unwrap())
+}
+
+fn http_json(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    http_json_with_header(
+        addr,
+        method,
+        path,
+        body,
+        Some("X-Admin-Token: test-admin-secret"),
+    )
 }
 
 #[test]
@@ -100,7 +138,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let srv = bind_admin_test_server(Arc::clone(&app));
     let addr = srv.local_addr();
 
     // 0. Legacy /api/admin/* namespace is completely removed (404).
@@ -485,7 +523,7 @@ fn admin_keyset_pagination() {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let srv = bind_admin_test_server(Arc::clone(&app));
     let addr = srv.local_addr();
 
     let (st_ev, _) = http_json(
@@ -591,7 +629,7 @@ fn admin_dashboard_drilldowns() {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let srv = bind_admin_test_server(Arc::clone(&app));
     let addr = srv.local_addr();
 
     let (st_ev, _) = http_json(
@@ -725,7 +763,7 @@ fn check_dashboard_parity_window(win: &str, all_funnel_stages: bool) {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let srv = bind_admin_test_server(Arc::clone(&app));
     let addr = srv.local_addr();
 
     // Seed a live online storefront session so online_users > 0 and all 5 funnel stages are populated.
@@ -984,7 +1022,7 @@ fn admin_full_editing_and_category_facets() {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let srv = bind_admin_test_server(Arc::clone(&app));
     let addr = srv.local_addr();
 
     // 2. Full Product editing (including brand/manufacturer, SKU, category, color, warranty, tags, JSON specs, stock).
@@ -1138,6 +1176,168 @@ fn admin_full_editing_and_category_facets() {
         found_error_span,
         "expected failing POST /api/sql HTTP 400 trace to include a rizzdb.sql DB span"
     );
+
+    KEEP_ALIVE.with(|s| *s.borrow_mut() = None);
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
+}
+
+#[test]
+fn admin_write_auth_bounds_url_validation_and_sql_limits() {
+    let (db, events) = crate::open_in_memory();
+    seed_database(&db, &events, Scale::Tiny).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+
+    // 1. Fail-closed when no admin token is configured: every admin write route returns 403.
+    let srv_closed = DemoHttpServer::bind_with_options(
+        "127.0.0.1:0",
+        Arc::clone(&app),
+        rizzdb_demo_shop::http::default_assets_dir(),
+        None,
+    )
+    .unwrap();
+    let closed_addr = srv_closed.local_addr();
+    for (method, path, body) in [
+        ("PATCH", "/api/products/1", json!({"name": "Hacked"})),
+        ("PATCH", "/api/customers/42", json!({"role": "admin"})),
+        (
+            "POST",
+            "/api/orders/1/transition",
+            json!({"to_status": "paid"}),
+        ),
+        (
+            "POST",
+            "/api/inventory/adjust",
+            json!({"product_id": 1, "delta_qty": 1}),
+        ),
+        (
+            "POST",
+            "/api/shipments/1/status",
+            json!({"status": "delivered"}),
+        ),
+        (
+            "POST",
+            "/api/reviews/1/moderate",
+            json!({"status": "hidden"}),
+        ),
+    ] {
+        let (st, resp) = http_json_with_header(
+            closed_addr,
+            method,
+            path,
+            Some(&body),
+            Some("X-Admin-Token: any"),
+        );
+        assert_eq!(st, 403, "{method} {path} must fail closed: {resp}");
+    }
+    KEEP_ALIVE.with(|s| *s.borrow_mut() = None);
+    srv_closed.shutdown();
+
+    // 2. With an admin token configured: missing/wrong token returns 403; valid Bearer token works
+    //    and strict length bounds reject oversized fields with 400.
+    let srv = bind_admin_test_server(Arc::clone(&app));
+    let addr = srv.local_addr();
+    let (st_no_tok, _) = http_json_with_header(
+        addr,
+        "PATCH",
+        "/api/products/1",
+        Some(&json!({"name": "NoToken"})),
+        None,
+    );
+    assert_eq!(st_no_tok, 403);
+    let (st_bad_tok, _) = http_json_with_header(
+        addr,
+        "PATCH",
+        "/api/products/1",
+        Some(&json!({"name": "BadToken"})),
+        Some("X-Admin-Token: wrong-token"),
+    );
+    assert_eq!(st_bad_tok, 403);
+
+    let bearer = format!("Authorization: Bearer {TEST_ADMIN_TOKEN}");
+    let (st_ok, _) = http_json_with_header(
+        addr,
+        "PATCH",
+        "/api/products/1",
+        Some(&json!({"name": "Authorized Rename"})),
+        Some(&bearer),
+    );
+    assert_eq!(st_ok, 200);
+
+    // Oversized fields are rejected with 400 even when authorized.
+    let (st_big_name, _) = http_json_with_header(
+        addr,
+        "PATCH",
+        "/api/products/1",
+        Some(&json!({"name": "a".repeat(250)})),
+        Some(&bearer),
+    );
+    assert_eq!(st_big_name, 400);
+    let (st_big_addr, _) = http_json_with_header(
+        addr,
+        "PATCH",
+        "/api/customers/42",
+        Some(&json!({"address": "x".repeat(600)})),
+        Some(&bearer),
+    );
+    assert_eq!(st_big_addr, 400);
+    let (st_big_reason, _) = http_json_with_header(
+        addr,
+        "POST",
+        "/api/inventory/adjust",
+        Some(&json!({"product_id": 1, "delta_qty": 1, "reason": "r".repeat(250)})),
+        Some(&bearer),
+    );
+    assert_eq!(st_big_reason, 400);
+
+    // 3. Unsafe page_path URLs (javascript:, protocol-relative, external) are blocked with 400.
+    for bad_path in [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "//evil.example/phish",
+        "https://evil.example/x",
+        "/ok\nSet-Cookie: bad=1",
+        "/ok\"onclick=alert(1)",
+    ] {
+        let (st, resp) = http_json_with_header(
+            addr,
+            "POST",
+            "/api/events/track",
+            Some(&json!({
+                "session_id": "sess-sec",
+                "event_type": "page_view",
+                "page_path": bad_path,
+            })),
+            None,
+        );
+        assert_eq!(
+            st, 400,
+            "disallowed page_path {bad_path:?} must be rejected: {resp}"
+        );
+    }
+    let (st_good_path, _) = http_json_with_header(
+        addr,
+        "POST",
+        "/api/events/track",
+        Some(&json!({
+            "session_id": "sess-sec",
+            "event_type": "page_view",
+            "page_path": "/p/1?ref=home",
+        })),
+        None,
+    );
+    assert_eq!(st_good_path, 200);
+
+    // 4. SQL playground enforces max query length (16 KiB).
+    let huge_sql = format!("SELECT '{}'", "a".repeat(20_000));
+    let (st_sql_big, _) = http_json_with_header(
+        addr,
+        "POST",
+        "/api/sql",
+        Some(&json!({"sql": huge_sql})),
+        None,
+    );
+    assert_eq!(st_sql_big, 400);
 
     KEEP_ALIVE.with(|s| *s.borrow_mut() = None);
     srv.shutdown();

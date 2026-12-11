@@ -7,6 +7,7 @@
 //! immediately.
 
 mod protocol;
+mod scram;
 mod wire;
 
 use std::fmt::Write as _;
@@ -31,13 +32,52 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 /// (so `SSLRequest` is answered cleanly without allowing unbounded thread creation).
 const MAX_CONCURRENT_REJECTORS: usize = 16;
 
+/// Default cap on concurrent client connections for [`ServerConfig::default`].
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+/// Default cooperative statement timeout for [`ServerConfig::default`].
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default shared query memory limit for [`ServerConfig::default`] (256 MiB).
+pub const DEFAULT_QUERY_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+
+/// PostgreSQL wire authentication method for [`AuthConfig`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// RFC 5802 / RFC 7677 PostgreSQL `SCRAM-SHA-256` challenge-response authentication (default).
+    #[default]
+    ScramSha256,
+    /// Legacy PostgreSQL `AuthenticationCleartextPassword` (only recommended over TLS).
+    Cleartext,
+}
+
 /// Password authentication settings for [`ServerConfig`].
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     /// Optional required PostgreSQL username (`None` accepts any username with the right password).
     pub user: Option<String>,
-    /// Required cleartext password (verified in constant time).
+    /// Required password (verified via `SCRAM-SHA-256` by default, or constant-time cleartext).
     pub password: String,
+    /// Wire authentication method (defaults to [`AuthMethod::ScramSha256`]).
+    pub method: AuthMethod,
+}
+
+impl AuthConfig {
+    /// Creates a `SCRAM-SHA-256` authentication config.
+    pub fn scram_sha256(user: Option<String>, password: impl Into<String>) -> Self {
+        Self {
+            user,
+            password: password.into(),
+            method: AuthMethod::ScramSha256,
+        }
+    }
+
+    /// Creates a legacy cleartext password authentication config.
+    pub fn cleartext(user: Option<String>, password: impl Into<String>) -> Self {
+        Self {
+            user,
+            password: password.into(),
+            method: AuthMethod::Cleartext,
+        }
+    }
 }
 
 /// TLS certificate and policy for [`ServerConfig`].
@@ -106,7 +146,7 @@ impl TlsConfig {
 pub struct ServerConfig {
     /// Socket address to bind (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:0"` for an ephemeral port).
     pub listen_addr: String,
-    /// Optional password authentication.
+    /// Optional password authentication (`SCRAM-SHA-256` by default).
     pub auth: Option<AuthConfig>,
     /// Optional TLS configuration (`SSLRequest` -> `'S'`).
     pub tls: Option<TlsConfig>,
@@ -116,10 +156,15 @@ pub struct ServerConfig {
     pub idle_in_transaction_timeout: Option<Duration>,
     /// Optional HTTP metrics endpoint address (serves `/metrics`, `/metrics.json`, `/healthz`).
     pub metrics_addr: Option<String>,
-    /// Optional cap on concurrent client connections (`None` = unlimited).
+    /// Optional cap on concurrent client connections (defaults to [`DEFAULT_MAX_CONNECTIONS`];
+    /// `None` = unlimited).
     pub max_connections: Option<usize>,
-    /// Optional cooperative statement timeout for wire queries (`None` inherits `DatabaseConfig::statement_timeout`).
+    /// Optional cooperative statement timeout for wire queries (defaults to
+    /// [`DEFAULT_STATEMENT_TIMEOUT`]; combined with `DatabaseConfig::statement_timeout` via min).
     pub statement_timeout: Option<Duration>,
+    /// Optional shared query memory limit for wire queries when `DatabaseConfig::query_memory_limit`
+    /// is unset (defaults to [`DEFAULT_QUERY_MEMORY_LIMIT`]; `None` = unlimited).
+    pub query_memory_limit: Option<usize>,
     /// Optional root directory allowing online `BACKUP TO '<path>'` over `pgwire`.
     ///
     /// Defaults to `None` (disabled over the wire). When set, backup targets must resolve inside
@@ -142,8 +187,9 @@ impl Default for ServerConfig {
             connection_timeout: None,
             idle_in_transaction_timeout: None,
             metrics_addr: None,
-            max_connections: None,
-            statement_timeout: None,
+            max_connections: Some(DEFAULT_MAX_CONNECTIONS),
+            statement_timeout: Some(DEFAULT_STATEMENT_TIMEOUT),
+            query_memory_limit: Some(DEFAULT_QUERY_MEMORY_LIMIT),
             backup_root: None,
             allow_maintenance: false,
         }
@@ -217,7 +263,7 @@ pub(crate) struct ServerRuntime {
     pub(crate) backup_root: Option<PathBuf>,
     pub(crate) allow_maintenance: bool,
     pub(crate) active_cancels:
-        std::sync::Mutex<std::collections::HashMap<(u32, u32), Arc<AtomicBool>>>,
+        std::sync::Mutex<std::collections::HashMap<u32, (u32, Arc<AtomicBool>)>>,
     pub(crate) metrics: ServerMetrics,
 }
 
@@ -331,11 +377,28 @@ impl Server {
             .set_nonblocking(true)
             .map_err(|e| io_err("tcp_nonblocking", e))?;
 
+        if !local_addr.ip().is_loopback() && config.auth.is_none() {
+            eprintln!(
+                "WARNING: rizzdb-server is bound to non-loopback address {local_addr} without authentication; configure AuthConfig / RIZZDB_PASSWORD and TLS before exposing to a network"
+            );
+        }
+
+        let query_pool = db
+            .query_memory_pool()
+            .cloned()
+            .or_else(|| config.query_memory_limit.map(QueryMemoryPool::new));
+        let statement_timeout = match (config.statement_timeout, db.statement_timeout()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
         let shutdown = Arc::new(AtomicBool::new(false));
         let next_pid = Arc::new(AtomicU32::new(1));
         let runtime = Arc::new(ServerRuntime {
             engine: db.engine_arc(),
-            query_pool: db.query_memory_pool().cloned(),
+            query_pool,
             shutdown: Arc::clone(&shutdown),
             auth: config.auth,
             #[cfg(feature = "tls")]
@@ -343,7 +406,7 @@ impl Server {
             require_tls,
             connection_timeout: config.connection_timeout,
             idle_in_transaction_timeout: config.idle_in_transaction_timeout,
-            statement_timeout: config.statement_timeout.or_else(|| db.statement_timeout()),
+            statement_timeout,
             backup_root: config.backup_root,
             allow_maintenance: config.allow_maintenance,
             active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -696,10 +759,13 @@ pub fn fuzz_pgwire_standalone(data: &[u8]) -> Vec<u8> {
     }
     let (auth, allow_maintenance, wire_bytes) = if data[0] == 0xFE && data.len() >= 2 {
         let flags = data[1];
-        let auth = ((flags & 1) != 0).then(|| AuthConfig {
-            user: Some("rizz".to_owned()),
-            password: "secret".to_owned(),
-        });
+        let auth = if (flags & 4) != 0 {
+            Some(AuthConfig::scram_sha256(Some("rizz".to_owned()), "secret"))
+        } else if (flags & 1) != 0 {
+            Some(AuthConfig::cleartext(Some("rizz".to_owned()), "secret"))
+        } else {
+            None
+        };
         let allow_maint = (flags & 2) != 0;
         (auth, allow_maint, &data[2..])
     } else {
@@ -729,8 +795,9 @@ pub fn fuzz_pgwire_standalone(data: &[u8]) -> Vec<u8> {
 }
 
 /// Builds baseline `pgwire` v3.0 client transcripts covering `SSLRequest` + startup, cleartext
-/// password authentication, `CancelRequest`, Simple Query (`BEGIN`/`SELECT`/`COMMIT`), and
-/// pipelined Extended Query (`Parse`/`Bind` text+binary/`Describe`/`Execute` partial portal/`Close`/`Flush`/`Sync`/`Terminate`).
+/// and `SCRAM-SHA-256` authentication, `CancelRequest`, Simple Query (`BEGIN`/`SELECT`/`COMMIT`),
+/// and pipelined Extended Query (`Parse`/`Bind` text+binary/`Describe`/`Execute` partial portal/
+/// `Close`/`Flush`/`Sync`/`Terminate`).
 #[doc(hidden)]
 pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
     fn pg_startup(params: &[(&str, &str)]) -> Vec<u8> {
@@ -836,7 +903,7 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
     ext.extend_from_slice(&pg_msg(b'S', &[]));
     ext.extend_from_slice(&pg_msg(b'X', &[]));
 
-    // 3. Authenticated + maintenance-allowed transcript (`0xFE` mode prefix, flags = 0b11).
+    // 3. Authenticated (cleartext) + maintenance-allowed transcript (`0xFE` mode prefix, flags = 0b11).
     let mut authed = vec![0xFE, 0x03];
     authed.extend_from_slice(&pg_startup(&[("user", "rizz")]));
     authed.extend_from_slice(&pg_msg(b'p', b"secret\0"));
@@ -844,7 +911,21 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
     authed.extend_from_slice(&pg_msg(b'Q', b"COMPACT TABLE items\0"));
     authed.extend_from_slice(&pg_msg(b'X', &[]));
 
-    // 4. CancelRequest packet.
+    // 4. SCRAM-SHA-256 initial/final message framing transcript (`0xFE` mode prefix, flags = 0b100).
+    let mut scram = vec![0xFE, 0x04];
+    scram.extend_from_slice(&pg_startup(&[("user", "rizz")]));
+    let client_first = b"n,,n=rizz,r=rOprNGfwEbeRWgbNEkqO";
+    let mut sasl_init = Vec::new();
+    sasl_init.extend_from_slice(b"SCRAM-SHA-256\0");
+    sasl_init.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+    sasl_init.extend_from_slice(client_first);
+    scram.extend_from_slice(&pg_msg(b'p', &sasl_init));
+    scram.extend_from_slice(&pg_msg(
+        b'p',
+        b"c=biws,r=rOprNGfwEbeRWgbNEkqOinvalid,p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ));
+
+    // 5. CancelRequest packet.
     let mut cancel = Vec::new();
     cancel.extend_from_slice(&16i32.to_be_bytes());
     cancel.extend_from_slice(&80_877_102i32.to_be_bytes());
@@ -855,6 +936,7 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
         ("pgwire_simple_ssl", simple),
         ("pgwire_extended_portal", ext),
         ("pgwire_auth_maintenance", authed),
+        ("pgwire_scram_sha256", scram),
         ("pgwire_cancel_request", cancel),
     ]
 }

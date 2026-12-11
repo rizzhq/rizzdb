@@ -31,3 +31,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 ## Open
 
 - 2026-12-11 (ISS-pntd): scripts/records.py subcommands (e.g. 'milestone new --help') treat '--help' as the positional title and create a stray record file like docs/milestones/0020-help.md; handle -h/--help on subcommands or reject titles starting with '-'.
+- 2026-12-11 (ISS-d3zt): xtask check-disallowed unsafe-code scanner matches the word 'unsafe' inside string literals in test assertions (e.g. "unsafe page_path ..."), causing a false positive.

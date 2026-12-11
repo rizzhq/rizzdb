@@ -15,8 +15,11 @@ use std::time::Duration;
 
 use rizzdb::{Database, DatabaseConfig};
 #[cfg(feature = "tls")]
-use rizzdb_server::{AuthConfig, TlsConfig};
-use rizzdb_server::{Server, ServerConfig};
+use rizzdb_server::TlsConfig;
+use rizzdb_server::{
+    AuthConfig, AuthMethod, DEFAULT_MAX_CONNECTIONS, DEFAULT_QUERY_MEMORY_LIMIT,
+    DEFAULT_STATEMENT_TIMEOUT, Server, ServerConfig,
+};
 #[cfg(feature = "tls")]
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 #[cfg(feature = "tls")]
@@ -64,6 +67,7 @@ struct WireMsg {
 
 struct ExtClient {
     stream: TestStream,
+    backend_key: Option<(u32, u32)>,
 }
 
 impl ExtClient {
@@ -73,6 +77,7 @@ impl ExtClient {
             .expect("ok");
         let mut client = Self {
             stream: TestStream::Plain(tcp),
+            backend_key: None,
         };
         client.startup(user, password)?;
         Ok(client)
@@ -122,6 +127,7 @@ impl ExtClient {
         }
         let mut client = Self {
             stream: TestStream::Tls(Box::new(tls)),
+            backend_key: None,
         };
         client.startup(user, password)?;
         Ok(client)
@@ -139,18 +145,73 @@ impl ExtClient {
         self.stream.write_all(&payload).expect("ok");
         self.stream.flush().expect("ok");
 
+        let mut scram_client_first_bare = String::new();
+        let mut expected_server_sig: Option<String> = None;
+        let mut saw_sasl_final = false;
+
         loop {
             let msg = self.read_msg().map_err(|e| e.to_string())?;
             match msg.tag {
                 b'R' => {
                     let code = i32::from_be_bytes(msg.body[0..4].try_into().expect("ok"));
-                    if code == 3 {
-                        let pw = password.unwrap_or("");
-                        let mut pw_body = pw.as_bytes().to_vec();
-                        pw_body.push(0);
-                        self.send_msg(b'p', &pw_body);
-                        self.stream.flush().expect("ok");
+                    match code {
+                        0 => {
+                            if let Some(exp) = &expected_server_sig {
+                                assert!(
+                                    saw_sasl_final,
+                                    "server sent AuthenticationOk without AuthenticationSASLFinal ({exp})"
+                                );
+                            }
+                        }
+                        3 => {
+                            let pw = password.unwrap_or("");
+                            let mut pw_body = pw.as_bytes().to_vec();
+                            pw_body.push(0);
+                            self.send_msg(b'p', &pw_body);
+                            self.stream.flush().expect("ok");
+                        }
+                        10 => {
+                            let mechs = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            assert!(
+                                mechs.split('\0').any(|m| m == "SCRAM-SHA-256"),
+                                "expected SCRAM-SHA-256 mechanism, got {mechs:?}"
+                            );
+                            scram_client_first_bare = format!("n={user},r=testClientNonce12345");
+                            let client_first = format!("n,,{scram_client_first_bare}");
+                            let mut body = Vec::new();
+                            body.extend_from_slice(b"SCRAM-SHA-256\0");
+                            body.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+                            body.extend_from_slice(client_first.as_bytes());
+                            self.send_msg(b'p', &body);
+                            self.stream.flush().expect("ok");
+                        }
+                        11 => {
+                            let server_first = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            let (client_final, server_v) = scram_compute_client_final(
+                                &scram_client_first_bare,
+                                server_first,
+                                password.unwrap_or(""),
+                            );
+                            expected_server_sig = Some(server_v);
+                            self.send_msg(b'p', client_final.as_bytes());
+                            self.stream.flush().expect("ok");
+                        }
+                        12 => {
+                            let server_final = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            assert_eq!(
+                                Some(server_final),
+                                expected_server_sig.as_deref(),
+                                "server SCRAM-SHA-256 signature mismatch"
+                            );
+                            saw_sasl_final = true;
+                        }
+                        other => panic!("unexpected auth code {other}"),
                     }
+                }
+                b'K' => {
+                    let pid = u32::from_be_bytes(msg.body[0..4].try_into().expect("ok"));
+                    let key = u32::from_be_bytes(msg.body[4..8].try_into().expect("ok"));
+                    self.backend_key = Some((pid, key));
                 }
                 b'E' => return Err(parse_error_code_and_msg(&msg.body)),
                 b'Z' => return Ok(()),
@@ -684,10 +745,10 @@ fn auth_tls_handshake_and_require_tls_enforcement() {
         db,
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
-            auth: Some(AuthConfig {
-                user: Some("rizz".to_owned()),
-                password: "super-secret-password".to_owned(),
-            }),
+            auth: Some(AuthConfig::scram_sha256(
+                Some("rizz".to_owned()),
+                "super-secret-password",
+            )),
             tls: Some(tls),
             ..Default::default()
         },
@@ -967,5 +1028,396 @@ fn prepared_in_list_and_statement_cache_invalidation_on_ddl() {
     assert_eq!(cols_after[3].0, "note");
 
     c.terminate();
+    handle.shutdown().expect("ok");
+}
+
+fn scram_sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_len = (64 - ((data.len() + 9) % 64)) % 64;
+    let mut msg = Vec::with_capacity(data.len() + 1 + pad_len + 8);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    msg.resize(msg.len() + pad_len, 0);
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut w = [0u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (slot, bytes) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for (&ki, &wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn scram_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut kb = [0u8; 64];
+    if key.len() > 64 {
+        kb[..32].copy_from_slice(&scram_sha256(key));
+    } else {
+        kb[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = Vec::with_capacity(64 + data.len());
+    let mut opad = [0u8; 96];
+    for i in 0..64 {
+        ipad.push(kb[i] ^ 0x36);
+        opad[i] = kb[i] ^ 0x5c;
+    }
+    ipad.extend_from_slice(data);
+    opad[64..].copy_from_slice(&scram_sha256(&ipad));
+    scram_sha256(&opad)
+}
+
+fn scram_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn scram_b64_decode(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> u32 {
+        match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a') + 26,
+            b'0'..=b'9' => u32::from(b - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("invalid base64 byte {b}"),
+        }
+    };
+    let mut out = Vec::new();
+    for chunk in input.as_bytes().as_chunks::<4>().0 {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]);
+            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]);
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    out
+}
+
+fn scram_compute_client_final(
+    client_first_bare: &str,
+    server_first: &str,
+    password: &str,
+) -> (String, String) {
+    let mut full_nonce = "";
+    let mut salt_b64 = "";
+    let mut iterations = 0u32;
+    for attr in server_first.split(',') {
+        if let Some(v) = attr.strip_prefix("r=") {
+            full_nonce = v;
+        } else if let Some(v) = attr.strip_prefix("s=") {
+            salt_b64 = v;
+        } else if let Some(v) = attr.strip_prefix("i=") {
+            iterations = v.parse().expect("valid iterations");
+        }
+    }
+    let salt = scram_b64_decode(salt_b64);
+    let mut sb = Vec::with_capacity(salt.len() + 4);
+    sb.extend_from_slice(&salt);
+    sb.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = scram_hmac(password.as_bytes(), &sb);
+    let mut salted = u;
+    for _ in 1..iterations {
+        u = scram_hmac(password.as_bytes(), &u);
+        for (dst, src) in salted.iter_mut().zip(u.iter()) {
+            *dst ^= *src;
+        }
+    }
+    let without_proof = format!("c=biws,r={full_nonce}");
+    let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
+    let client_key = scram_hmac(&salted, b"Client Key");
+    let stored_key = scram_sha256(&client_key);
+    let client_sig = scram_hmac(&stored_key, auth_msg.as_bytes());
+    let mut proof = [0u8; 32];
+    for (p, (&ck, &cs)) in proof
+        .iter_mut()
+        .zip(client_key.iter().zip(client_sig.iter()))
+    {
+        *p = ck ^ cs;
+    }
+    let server_key = scram_hmac(&salted, b"Server Key");
+    let server_sig = scram_hmac(&server_key, auth_msg.as_bytes());
+    (
+        format!("{without_proof},p={}", scram_b64_encode(&proof)),
+        format!("v={}", scram_b64_encode(&server_sig)),
+    )
+}
+
+#[test]
+fn scram_sha256_and_cleartext_auth_wire_handshake() {
+    // 1. Default AuthMethod::ScramSha256 rejects wrong password/user and authenticates valid creds.
+    let db = Database::in_memory().expect("ok");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig::scram_sha256(
+                Some("rizz".to_owned()),
+                "pencil-secret",
+            )),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    let addr = handle.local_addr();
+
+    let err = ExtClient::connect_plain(addr, "rizz", Some("wrong"))
+        .err()
+        .expect("wrong password must fail");
+    assert!(err.starts_with("28P01:"), "got {err}");
+
+    let err = ExtClient::connect_plain(addr, "eve", Some("pencil-secret"))
+        .err()
+        .expect("wrong user must fail");
+    assert!(err.starts_with("28P01:"), "got {err}");
+
+    let mut c = ExtClient::connect_plain(addr, "rizz", Some("pencil-secret")).expect("scram ok");
+    let (msgs, status) = c.simple_query("SELECT 42");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+    assert_eq!(handle.server_metrics().auth_failures, 2);
+    c.terminate();
+    handle.shutdown().expect("ok");
+
+    // 2. Explicit AuthMethod::Cleartext remains supported when requested.
+    let db2 = Database::in_memory().expect("ok");
+    let handle2 = Server::start(
+        db2,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig {
+                user: Some("legacy".to_owned()),
+                password: "pw".to_owned(),
+                method: AuthMethod::Cleartext,
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    let addr2 = handle2.local_addr();
+    assert!(ExtClient::connect_plain(addr2, "legacy", Some("bad")).is_err());
+    let mut c2 = ExtClient::connect_plain(addr2, "legacy", Some("pw")).expect("cleartext ok");
+    let (_, status) = c2.simple_query("SELECT 1");
+    assert_eq!(status, b'I');
+    c2.terminate();
+    handle2.shutdown().expect("ok");
+}
+
+#[test]
+fn cancel_keys_are_random_and_wrong_key_is_ignored() {
+    let db = Database::in_memory().expect("ok");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    let addr = handle.local_addr();
+
+    let mut keys = std::collections::HashSet::new();
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let c = ExtClient::connect_plain(addr, "app", None).expect("connect");
+        let (pid, key) = c.backend_key.expect("BackendKeyData");
+        assert_ne!(key, 0);
+        // Must not equal the old predictable formula `0x52495A5A ^ pid.wrapping_mul(0x9E3779B9)`.
+        let legacy_predictable = 0x52_49_5A_5A_u32 ^ pid.wrapping_mul(0x9E37_79B9);
+        assert_ne!(
+            key, legacy_predictable,
+            "cancel key must not be predictable"
+        );
+        keys.insert(key);
+        clients.push(c);
+    }
+    assert!(keys.len() >= 7, "cancel keys must be random: {keys:?}");
+
+    // Send a CancelRequest with the wrong secret_key for client 0 and verify client 0 stays healthy.
+    let (target_pid, target_key) = clients[0].backend_key.expect("key");
+    let mut cancel_tcp = TcpStream::connect(addr).expect("connect cancel");
+    let mut pkt = Vec::with_capacity(16);
+    pkt.extend_from_slice(&16_i32.to_be_bytes());
+    pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+    pkt.extend_from_slice(&target_pid.to_be_bytes());
+    pkt.extend_from_slice(&(target_key ^ 1).to_be_bytes());
+    cancel_tcp.write_all(&pkt).expect("write cancel");
+    cancel_tcp.flush().expect("flush cancel");
+    drop(cancel_tcp);
+
+    let (msgs, status) = clients[0].simple_query("SELECT 7");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+
+    for c in clients {
+        c.terminate();
+    }
+    handle.shutdown().expect("ok");
+}
+
+#[test]
+fn server_config_defaults_enforce_safe_resource_bounds() {
+    let cfg = ServerConfig::default();
+    assert_eq!(cfg.max_connections, Some(DEFAULT_MAX_CONNECTIONS));
+    assert_eq!(cfg.statement_timeout, Some(DEFAULT_STATEMENT_TIMEOUT));
+    assert_eq!(cfg.query_memory_limit, Some(DEFAULT_QUERY_MEMORY_LIMIT));
+
+    let db = Database::in_memory().expect("ok");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    assert_eq!(
+        handle.database_metrics().query_memory_limit_bytes,
+        Some(DEFAULT_QUERY_MEMORY_LIMIT as u64)
+    );
     handle.shutdown().expect("ok");
 }
