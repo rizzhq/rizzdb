@@ -13,10 +13,6 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-*(No active milestone — pick the next milestone from `## Next` below.)*
-
-## Next
-
 - [MS-0026 — PostgreSQL correctness, isolation, and differential verification](milestones/0026-postgresql-correctness-isolation-and.md):
   6 P0 SQL integrity & isolation fixes (`ISS-7yc5` concurrent FKs, `ISS-6y3w` exact `DECIMAL`
   predicates, `ISS-taen` upsert validation/`21000`, `ISS-epex` `TRUNCATE` constraints, `ISS-xymt`
@@ -25,6 +21,8 @@ scripts/records.py issue next                       # what to work on
   FIRST`/`LAST` (`ISS-mstp`), invalid-regex `2201B` & core PG scalar gaps (`ISS-yt0r`), `pgwire`
   binary `NUMERIC` encoding & `SQLSTATE` parity (`ISS-dkt4`), and permanent live PostgreSQL 16
   differential + TLP/4-way + Hermitage isolation suite (`ISS-3ect`).
+
+## Next
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
   true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown
   (`ISS-t53m`), and ordered-index + JSON-filter Top-N pushdown & multi-index concurrent checkout

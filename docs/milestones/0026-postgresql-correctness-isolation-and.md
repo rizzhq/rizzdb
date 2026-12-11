@@ -1,7 +1,7 @@
 ---
 id: MS-0026
 title: "PostgreSQL correctness, isolation, and differential verification"
-status: planned
+status: active
 created: 2026-12-11
 ---
 
@@ -49,4 +49,22 @@ that probe into a permanent nightly verification gate:
   oracle, Hermitage + concurrent `FK`/`UNIQUE`/`ON CONFLICT`/`SAVEPOINT` isolation suite, and
   `pgwire` binary/pipelining/`25P02`/`SQLSTATE` checks) and wire it into `nightly.yml`.
 
-Exit criteria and a protocol are set with the user before the milestone becomes active.
+## Exit criteria
+
+1. All 11 milestone issues (`ISS-6y3w`, `ISS-7yc5`, `ISS-epex`, `ISS-taen`, `ISS-xymt`, `ISS-yebh`,
+   `ISS-0n52`, `ISS-mstp`, `ISS-yt0r`, `ISS-dkt4`, `ISS-3ect`) are `done` with regression tests
+   covering every reproduced finding across both `row` and `column` storage.
+2. `scripts/verify-pg-compat.py` passes with 0 failures against live PostgreSQL 16 locally and in
+   hosted `nightly.yml`.
+3. Push CI (`CI`, `PG Drivers E2E`, `Deploy demo`, `Records`) passes on every commit, and a full
+   `nightly.yml` run passes on the milestone's final code commit.
+4. Open entries in [docs/suggestions.md](../suggestions.md) are triaged at milestone close.
+
+## Protocol
+
+- Verify each issue with `scripts/check-closeout.py --fast`, targeted regression/differential/
+  `shuttle`/`loom` tests as applicable, and `scripts/watch-ci.py` after push; run an independent
+  subagent code review on every issue touching concurrency, durability, or recovery.
+- Run `scripts/verify-pg-compat.py` locally against PostgreSQL 16 and trigger
+  `gh workflow run nightly.yml` on the milestone's final code commit, requiring all matrix jobs
+  green before requesting milestone close sign-off.
