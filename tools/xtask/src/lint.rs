@@ -232,14 +232,13 @@ pub(crate) fn dispatch_uses(src: &Source, exempt_fns: &[&str]) -> BTreeSet<usize
     out
 }
 
-/// ADR-0028: the word `unsafe` or `unsafe_code`, anywhere on a line (comments included).
+/// ADR-0028: the identifier/keyword `unsafe` or `unsafe_code` in Rust tokens (ignoring string/char
+/// literals and comments).
 pub(crate) fn unsafe_words(src: &Source) -> BTreeSet<usize> {
-    (1..=src.lines.len())
-        .filter(|&l| {
-            ["unsafe", "unsafe_code"]
-                .iter()
-                .any(|w| has_word(&src.lines[l - 1], w, ""))
-        })
+    src.toks
+        .iter()
+        .filter(|t| matches!(t.ident(), Some("unsafe" | "unsafe_code")))
+        .map(|t| t.line)
         .collect()
 }
 
@@ -1173,7 +1172,7 @@ impl<'a> Lint<'a> {
         })?;
         let mut report = Vec::new();
         for path in &paths {
-            let src = Source::text(self.root, path)?;
+            let src = Source::rust(self.root, path)?;
             report.extend(unsafe_words(&src).into_iter().map(|l| src.report(l)));
         }
         if !report.is_empty() {
@@ -1737,5 +1736,28 @@ mod tests {
         assert!(!has_word("rizzdb-base-x", "rizzdb-base", "-"));
         assert!(!has_word("my_unsafe", "unsafe", ""));
         assert!(has_word("x(unsafe)", "unsafe", ""));
+    }
+
+    #[test]
+    fn unsafe_words_ignores_strings_and_comments_and_flags_code() {
+        let code = r##"
+// unsafe and unsafe_code in a comment are ignored
+/// doc comment mentioning unsafe_code
+fn ok() {
+    let _a = "unsafe page_path rejected";
+    let _b = r#"allow(unsafe_code)"#;
+}
+#[allow(unsafe_code)]
+fn bad_attr() {}
+unsafe fn bad_fn() {}
+fn bad_block() { unsafe {} }
+macro_rules! bad_mac { () => { unsafe {} }; }
+"##;
+        let src = Source::from_rust("sample.rs", code).unwrap();
+        assert_eq!(
+            unsafe_words(&src),
+            BTreeSet::from([8, 10, 11, 12]),
+            "expected only code/attribute/macro lines to be flagged"
+        );
     }
 }
