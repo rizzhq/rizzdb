@@ -318,20 +318,21 @@ fn the_freshness_check_reports_a_bit_count_that_differs() {
 }
 
 /// Saturation test for bitmap index attach and prune installs. W = 16 unpaced writers commit
-/// 100-row
-/// updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
+/// 100-row updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
 /// commit), on the reference authority (with tiny LSM memtables the writers would mostly
 /// wait in the write stall). Under that load an index on `t.k` and one on `u.g` attach
-/// through the handover. Two churn writers then change `g` of the same 100 rows of `u` on
-/// every commit, so GC's prune installs run against commits that change the very rows they
-/// install (`prune_rows_skipped`), with committers yielding to the waiting install
-/// (maintenance priority).
+/// through the handover. Two churn writers then change `g` of 100 rows of `u` on every commit
+/// while another 50 rows of `u` dirtied once before churn stay at a fixed `dirty_ts`, so GC's
+/// prune install is guaranteed to become eligible once in-flight transactions roll past that
+/// timestamp (without relying on scheduler preemption of the faster `u` writers), running under
+/// full 19-writer saturation with committers yielding to the waiting install (maintenance
+/// priority).
 ///
-/// The progress bound counts rounds per phase, not time (spec note 19): at most 10 000
-/// `maintain()` rounds to each attach, and at most 10 000 `gc()` rounds to the first prune
-/// install, one round per newly visible commit. The deleted test's 10-s wall clock,
-/// started with the whole test, failed under machine load (row 26); a 60-s wall clock
-/// stays only as a hang guard.
+/// The progress bound counts real work rounds per phase, not wall-clock polls: at most 10 000
+/// real handover attempts (`maintain_one` returning `Step::Progress`; `Step::Idle` polls during
+/// `rebuild_backoff` after an attach overflow do not count) to each attach, and at most 10 000
+/// `gc()` rounds to the first prune install, one round per newly visible commit. A 60-s wall
+/// clock stays only as a hang guard.
 #[test]
 #[allow(clippy::disallowed_methods)] // ADR-0011: real threads and a hang guard in a test
 fn slow_prune_installs_under_saturation() {
@@ -372,7 +373,9 @@ fn slow_prune_installs_under_saturation() {
     for k in 0..KEYS {
         tx.insert(t, pair(k, 0)).unwrap();
     }
-    let u_ids: Vec<RowId> = (0..100)
+    // 100 rows churned continuously by two writers + 50 rows dirtied once before churn so
+    // `select_batch` always has rows at `dirty_ts <= horizon` once in-flight transactions end.
+    let u_ids: Vec<RowId> = (0..150)
         .map(|k| tx.insert(u, pair(k, 0)).unwrap())
         .collect();
     tx.commit().unwrap();
@@ -407,45 +410,68 @@ fn slow_prune_installs_under_saturation() {
         );
         std::thread::yield_now();
     }
-    // Each phase gets `ROUNDS` rounds of its own; the wall clock is a hang guard only.
     let mut rounds = Vec::new();
-    let mut phase = |what: &'static str, mut round: Box<dyn FnMut() -> bool + '_>| {
-        let mut n = 0u32;
-        while !round() {
-            n += 1;
-            assert!(
-                n <= ROUNDS,
-                "{what}: no progress in {ROUNDS} rounds under saturation"
-            );
+    // Drive one target index until attached, counting only actual handover attempts
+    // (`Step::Progress`). `Step::Idle` while waiting out `rebuild_backoff` after an attach
+    // overflow does not consume the attempt budget and sleeps briefly instead of spinning a core.
+    let mut attach_index = |what: &'static str, idx: rizzdb_core::IndexId| {
+        let mut attempts = 0u32;
+        loop {
+            match e.inner.maintain_one(crate::RepId::Index(idx)) {
+                crate::Step::Progress => {
+                    if e.index_lifecycle(idx) == Some(Lifecycle::Attached) {
+                        rounds.push((what, attempts));
+                        return;
+                    }
+                    attempts += 1;
+                    assert!(
+                        attempts <= ROUNDS,
+                        "{what}: no progress in {ROUNDS} handover attempts under saturation"
+                    );
+                }
+                crate::Step::Idle => {
+                    let lc = e.index_lifecycle(idx);
+                    if lc == Some(Lifecycle::Attached) {
+                        rounds.push((what, attempts));
+                        return;
+                    }
+                    assert_ne!(
+                        lc,
+                        Some(Lifecycle::Failed),
+                        "{what}: index entered Failed lifecycle"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                crate::Step::Done => {
+                    panic!("{what}: maintain_one returned Done before attach");
+                }
+            }
             assert!(
                 started.elapsed() < HANG,
-                "hang guard: {what} after {n} rounds"
+                "hang guard: {what} after {attempts} handover attempts"
             );
-            std::thread::yield_now();
         }
-        rounds.push((what, n));
     };
     let (i, _) = e.create_index("i", t, ColumnId::ZERO).unwrap();
-    phase(
-        "attach of i",
-        Box::new(|| {
-            e.maintain();
-            e.index_lifecycle(i) == Some(Lifecycle::Attached)
-        }),
-    );
+    attach_index("attach of i", i);
     let (iu, _) = e.create_index("iu", u, ColumnId::new(1)).unwrap();
-    phase(
-        "attach of iu",
-        Box::new(|| {
-            e.maintain();
-            e.index_lifecycle(iu) == Some(Lifecycle::Attached)
-        }),
-    );
+    attach_index("attach of iu", iu);
+    // Dirty all 150 rows of `u` once so `u_ids[100..150]` retain a fixed `dirty_ts` that
+    // `horizon` is guaranteed to overtake regardless of how fast the two churn writers commit
+    // relative to the 300-row `t` writer.
+    let mut tx = e.begin();
+    for id in &u_ids {
+        tx.update_columns(u, *id, &[(ColumnId::new(1), Value::Int64(1))])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let churn_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for w in 0..2_usize {
-        let (inner, done) = (e.inner.clone(), done.clone());
+        let (inner, done, churn_ready) = (e.inner.clone(), done.clone(), churn_ready.clone());
         let ids = u_ids[w * 50..(w + 1) * 50].to_vec();
         writers.push(std::thread::spawn(move || {
             let mut g = 0;
+            let mut signaled = false;
             while !done.load(StdRelaxed) {
                 g += 1;
                 let mut tx = inner.begin();
@@ -453,25 +479,47 @@ fn slow_prune_installs_under_saturation() {
                     tx.update_columns(u, *id, &[(ColumnId::new(1), Value::Int64(g % 7))])
                         .unwrap();
                 }
-                let _ = tx.commit();
+                if tx.commit().is_ok() && !signaled {
+                    signaled = true;
+                    churn_ready.fetch_add(1, StdRelaxed);
+                }
             }
         }));
     }
+    while churn_ready.load(StdRelaxed) < 2 {
+        assert!(
+            started.elapsed() < HANG,
+            "hang guard: the churn writers did not start"
+        );
+        std::thread::yield_now();
+    }
     let skipped = e.reps.index_stats.prune_rows_skipped.load(StdRelaxed);
     let installs = e.reps.sync_stats.prune_installs.load(StdRelaxed);
-    phase(
-        "first prune install",
-        Box::new(|| {
+    {
+        let mut n = 0u32;
+        loop {
             // One round per newly visible commit: the count measures progress in the
             // writers' commits, not in how fast this thread can call `gc()`.
             let seen = e.visible_ts();
             e.gc();
+            if e.reps.sync_stats.prune_installs.load(StdRelaxed) > installs {
+                rounds.push(("first prune install", n));
+                break;
+            }
+            n += 1;
+            assert!(
+                n <= ROUNDS,
+                "first prune install: no progress in {ROUNDS} rounds under saturation"
+            );
+            assert!(
+                started.elapsed() < HANG,
+                "hang guard: first prune install after {n} rounds"
+            );
             while e.visible_ts() == seen && started.elapsed() < HANG {
                 std::thread::yield_now();
             }
-            e.reps.sync_stats.prune_installs.load(StdRelaxed) > installs
-        }),
-    );
+        }
+    }
     done.store(true, StdRelaxed);
     for w in writers {
         w.join().unwrap();
@@ -479,11 +527,12 @@ fn slow_prune_installs_under_saturation() {
     let st = &e.reps.sync_stats;
     let stat = |c: &std::sync::atomic::AtomicU64| c.load(StdRelaxed);
     eprintln!(
-        "rounds {rounds:?}; attaches {}, attach retries {}, forced attaches {} (max {} \
-         mutations), priority waits {}, prune installs {}, prune rows skipped under the \
-         churn {}; {:?}",
+        "rounds {rounds:?}; attaches {}, attach retries {}, attach overflows {}, forced attaches \
+         {} (max {} mutations), priority waits {}, prune installs {}, prune rows skipped under \
+         the churn {}; {:?}",
         stat(&st.attaches),
         stat(&st.attach_retries),
+        stat(&st.attach_overflows),
         stat(&st.forced_attaches),
         stat(&st.max_forced_attach_mutations),
         stat(&st.priority_waits),
@@ -496,7 +545,7 @@ fn slow_prune_installs_under_saturation() {
     // A forced attach applies at most 4 N mutations under the commit section.
     assert!(stat(&st.max_forced_attach_mutations) <= 4 * 64);
     let tx = e.begin_read_only();
-    for (index, value) in [(i, 7), (i, KEYS - 1), (iu, 3), (iu, 0)] {
+    for (index, value) in [(i, 7), (i, KEYS - 1), (iu, 3), (iu, 1), (iu, 0)] {
         assert_eq!(
             tx.index_lookup(index, &Value::Int64(value)).unwrap(),
             tx.lookup_by_scan(index, &Value::Int64(value)).unwrap(),
