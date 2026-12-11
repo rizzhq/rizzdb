@@ -631,7 +631,11 @@ impl FixtureBuilder {
             .filter(|r| (from..=through).contains(&r.commit_ts().get()))
             .cloned()
             .collect();
-        write_wal(vfs, &wal, self.per_segment, self.cut)?;
+        if wal.is_empty() && self.wal_through.is_none() {
+            crate::wal::write_empty_segment(vfs, ts(from))?;
+        } else {
+            write_wal(vfs, &wal, self.per_segment, self.cut)?;
+        }
         Ok(manifest)
     }
 }

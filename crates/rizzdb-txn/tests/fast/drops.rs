@@ -412,3 +412,56 @@ fn dropping_table_is_atomic_and_reclaims_memory_and_runs() {
         }
     }
 }
+
+/// Concurrent `DROP INDEX` racing background LSM flushes and compactions must not panic the
+/// table's background storage task or cause `Engine::close()` to return `TaskPanicked`.
+#[test]
+#[allow(clippy::disallowed_methods)] // client writer thread exercising concurrent DDL vs background compaction
+fn drop_index_racing_background_compaction_does_not_panic_storage_task() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let vfs = SimVfs::new(0xD209);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig::tiny(),
+        maintenance: rizzdb_txn::Maintenance::Background { workers: 2 },
+        ..EngineConfig::default()
+    };
+    let e = Arc::new(Engine::create(Arc::new(vfs.clone()), cfg).unwrap());
+    let (t, _) = e.create_table(table()).unwrap();
+    load(&e, t, 80);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_engine = Arc::clone(&e);
+    let writer_stop = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        let mut next_k = 80i64;
+        while !writer_stop.load(Ordering::Acquire) {
+            let mut tx = writer_engine.begin();
+            for _ in 0..8 {
+                let _ = tx.insert(t, row(next_k));
+                next_k += 1;
+            }
+            let _ = tx.commit();
+        }
+        next_k
+    });
+
+    for round in 0..16 {
+        let name = format!("idx_race_{round}");
+        let (ix, _) = e.create_ordered_index(&name, t, vec![A], false).unwrap();
+        let _ = e.wait_index_ready(ix, Duration::from_secs(5));
+        // Let background flushes/compactions pick up the new index tree, then drop it mid-flight.
+        std::thread::yield_now();
+        e.drop_index(ix).unwrap();
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = writer.join().unwrap();
+
+    // If the storage task panicked on a dropped index tree, `close()` returns `TaskPanicked`.
+    Arc::try_unwrap(e)
+        .expect("sole engine handle")
+        .close()
+        .unwrap();
+}

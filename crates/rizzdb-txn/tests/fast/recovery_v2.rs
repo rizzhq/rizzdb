@@ -2284,3 +2284,68 @@ fn a_file_sequence_above_the_recovered_table_rebuilds() {
         check_loaded_representations(&e, &r.derived_loaded, &format!("{key:?}"));
     }
 }
+
+/// Deleting every `wal-*` segment from a database directory must fail open with `WalCorrupted`
+/// rather than silently reopening at checkpoint state and losing committed tail writes.
+#[test]
+fn opening_database_with_all_wal_segments_deleted_returns_wal_corrupted() {
+    for checkpoint_before_tail in [false, true] {
+        let vfs = SimVfs::new(0xAA01 + u64::from(checkpoint_before_tail));
+        let cfg = EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+        let (tbl, _) = e
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "v".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        if checkpoint_before_tail {
+            let mut tx = e.begin();
+            tx.insert(tbl, Row::new(vec![Value::Int64(0), Value::Int64(0)]))
+                .unwrap();
+            tx.commit().unwrap();
+            e.checkpoint_flushing().unwrap();
+        }
+        for i in 1..=20i64 {
+            let mut tx = e.begin();
+            tx.insert(tbl, Row::new(vec![Value::Int64(i), Value::Int64(i * 10)]))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        e.close().unwrap();
+
+        let wal_files: Vec<String> = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| rizzdb_log::wal::parse_segment_name(n).is_some())
+            .collect();
+        assert!(!wal_files.is_empty());
+        for name in &wal_files {
+            vfs.remove(name).unwrap();
+        }
+        vfs.sync_dir().unwrap();
+
+        let reason = wal_corrupted(Engine::open(Arc::new(vfs.clone()), cfg));
+        assert!(
+            reason.contains("no WAL segments"),
+            "checkpoint={checkpoint_before_tail}: unexpected reason {reason:?}"
+        );
+    }
+}

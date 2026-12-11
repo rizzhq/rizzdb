@@ -185,9 +185,28 @@ impl EngineInner {
             report.files += 1;
         }
         for name in &chosen {
-            // A sealed segment without its preallocated zero tail.
-            let len = rizzdb_log::wal::frames_end(&*self.vfs, name)?;
+            // Verify header, frame lengths, CRCs, and zero tail before exporting so corrupt
+            // sealed segments cannot silently produce truncated backups.
+            let len = rizzdb_log::wal::verified_frames_end(&*self.vfs, name)?;
             export(name, len, &mut report)?;
+            report.wal_segments += 1;
+        }
+        if chosen.is_empty() {
+            if hold.min_replay_from() < backup_ts {
+                return Err(Error::WalCorrupted {
+                    file: String::new(),
+                    offset: 0,
+                    reason: format!(
+                        "missing WAL segments covering ({}, {}]",
+                        hold.min_replay_from(),
+                        backup_ts
+                    ),
+                });
+            }
+            let next_ts = backup_ts.next();
+            created.push(rizzdb_log::wal::segment_name(next_ts));
+            let (_seg_name, seg_len) = rizzdb_log::wal::write_empty_segment(dest, next_ts)?;
+            report.copied_bytes += seg_len;
             report.wal_segments += 1;
         }
         dest.sync_dir()?;

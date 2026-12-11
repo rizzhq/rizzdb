@@ -42,7 +42,6 @@ use crate::state::{DurableState, TableState};
 use crate::vfs::Vfs;
 use crate::wal::{
     HEADER_LEN, WalReader, WalWriter, list_segments, parse_segment_name, segment_format_error,
-    segment_name,
 };
 
 /// What recovery found and did.
@@ -773,6 +772,13 @@ pub fn replay(
         }
     }
     let mut reader = WalReader::new(vfs, from)?;
+    if !reader.has_segments() && plan.pending.is_empty() {
+        return Err(Error::WalCorrupted {
+            file: String::new(),
+            offset: 0,
+            reason: "no WAL segments found".to_owned(),
+        });
+    }
     let mut last = None::<Timestamp>;
     let mut replayed = 0usize;
     let mut stopped: Option<(Truncation, Timestamp)> = None;
@@ -1181,22 +1187,17 @@ pub fn finish(
         }
         quarantine(fs, first, replayed.lost_segment.unwrap_or(first))?;
     }
-    for (name, first, k) in to_acknowledge {
-        let done = report_name(first, k, "done");
-        fs.rename(&name, &done)?;
-        fs.sync_dir()?;
-    }
-
-    let next = segment_name(replayed.visible_ts.next());
-    if fs.list()?.contains(&next) {
-        fs.remove(&next)?;
-    }
     let wal = WalWriter::create_with(
         vfs.clone(),
         replayed.visible_ts.next(),
         segment_size,
         preallocate,
     )?;
+    for (name, first, k) in to_acknowledge {
+        let done = report_name(first, k, "done");
+        fs.rename(&name, &done)?;
+        fs.sync_dir()?;
+    }
     // Cleanup deletes covered segments from the writer's list, never listing.
     checkpointer.set_segments(wal.segment_list());
 

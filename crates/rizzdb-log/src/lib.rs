@@ -42,7 +42,6 @@ use std::sync::Arc;
 
 use rizzdb_core::{Error, Result, Timestamp};
 
-use crate::checkpoint::bootstrap;
 use crate::wal::WalWriter;
 
 /// Configuration of a [`Durable`] database.
@@ -98,13 +97,14 @@ impl Durable {
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
         #[cfg(feature = "testing")]
         probe::mark(config.phase_probe.as_ref(), Phase::Create);
-        let mut checkpointer = bootstrap(vfs.clone())?;
-        let wal = WalWriter::create_with(
-            vfs,
-            Timestamp::new(1),
-            config.segment_size,
-            config.preallocate,
-        )?;
+        let (mut checkpointer, wal) = checkpoint::bootstrap_with(vfs.clone(), || {
+            WalWriter::create_with(
+                vfs,
+                Timestamp::new(1),
+                config.segment_size,
+                config.preallocate,
+            )
+        })?;
         #[cfg(feature = "testing")]
         checkpointer.set_probe(config.phase_probe.clone());
         #[cfg(feature = "testing")]
