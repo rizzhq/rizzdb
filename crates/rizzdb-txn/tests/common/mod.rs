@@ -62,6 +62,18 @@ pub struct EngineTarget<'e> {
     pub lines_rebuilds: usize,
     /// Engine-answered `lines` facet ops after a `lines(sku)` rebuild.
     pub lines_reads_after_rebuild: usize,
+    /// Latest `items` FTS index (`Some((id, dropped))`).
+    pub items_fts: Option<(IndexId, bool)>,
+    /// `fts_search` queries answered by the engine.
+    pub fts_searches: usize,
+    /// Latest `items` JSON bitmap index (`Some((id, created, dropped))`).
+    pub items_json_bitmap: Option<(IndexId, Timestamp, bool)>,
+    /// `json_bitmap_eval` queries answered by the index.
+    pub json_bitmap_reads: usize,
+    /// `json_bitmap_eval` queries that fell back on `NotCovered` while live.
+    pub json_bitmap_fallbacks: usize,
+    /// `Engine::bulk_load` calls completed.
+    pub bulk_loads: usize,
 }
 
 /// A uniform draw in [0, 1) from a splitmix64 counter.
@@ -114,6 +126,12 @@ impl<'e> EngineTarget<'e> {
             lines_one_dirty: 0,
             lines_rebuilds: 0,
             lines_reads_after_rebuild: 0,
+            items_fts: None,
+            fts_searches: 0,
+            items_json_bitmap: None,
+            json_bitmap_reads: 0,
+            json_bitmap_fallbacks: 0,
+            bulk_loads: 0,
         }
     }
 
@@ -330,10 +348,32 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         self.engine.gc();
     }
     fn table_def(&self, txn: &Txn<'e>, table: TableId) -> Option<rizzdb_core::TableDef> {
-        Some(
-            txn.table_def(table)
-                .expect("the history's table at the snapshot"),
-        )
+        txn.table_def(table).ok()
+    }
+    fn latest_table_def(&self, table: TableId) -> Option<rizzdb_core::TableDef> {
+        self.engine.begin_read_only().table_def(table).ok()
+    }
+    fn resolve_table(&self, txn: &Txn<'e>, name: &str) -> Result<TableId, Error> {
+        txn.table(name)
+    }
+    fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error> {
+        let ts = self.engine.drop_table(table)?;
+        self.validator.drain();
+        Ok(ts)
+    }
+    fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp), Error> {
+        let (new_id, _approx, ts) = self.engine.truncate_table(table)?;
+        self.validator.drain();
+        Ok((new_id, ts))
+    }
+    fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize, Error> {
+        let count = self.engine.bulk_load(table, rows)?;
+        self.validator.drain();
+        self.bulk_loads += 1;
+        if self.storage_roll() && self.engine.maintain_storage() {
+            self.storage_steps += 1;
+        }
+        Ok(count)
     }
     fn alter_table(
         &mut self,
@@ -602,6 +642,88 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             })
             .collect())
     }
+    fn create_fts(&mut self, items: TableId) -> Result<(), Error> {
+        let (id, _) = self.engine.create_fulltext_index(
+            rizzdb_model::history::ITEMS_FTS,
+            items,
+            vec![ColumnId::new(1), ColumnId::new(3)],
+        )?;
+        self.validator.drain();
+        self.items_fts = Some((id, false));
+        Ok(())
+    }
+    fn drop_fts(&mut self) -> Result<(), Error> {
+        let (id, _) = self.items_fts.expect("an FTS index");
+        self.engine.drop_index(id)?;
+        self.validator.drain();
+        self.items_fts = Some((id, true));
+        Ok(())
+    }
+    fn fts_search(
+        &mut self,
+        txn: &Txn<'e>,
+        _items: TableId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RowId>, Error> {
+        let hits = txn.fts_search(rizzdb_model::history::ITEMS_FTS, query, None, limit)?;
+        let ids: Vec<RowId> = hits
+            .matched
+            .iter()
+            .map(|d| RowId::new(u64::from(d)))
+            .collect();
+        assert_eq!(hits.total_hits, ids.len() as u64, "fts total_hits");
+        assert_eq!(hits.ids.len(), ids.len().min(limit), "fts top-k ids len");
+        assert_eq!(hits.rows.len(), hits.ids.len(), "fts top-k rows len");
+        self.fts_searches += 1;
+        Ok(ids)
+    }
+    fn create_json_bitmap(&mut self, items: TableId) -> Result<(), Error> {
+        let (id, ts) = self.engine.create_json_bitmap_index(
+            rizzdb_model::history::ITEMS_JBM,
+            items,
+            ColumnId::new(3),
+        )?;
+        self.validator.drain();
+        self.items_json_bitmap = Some((id, ts, false));
+        Ok(())
+    }
+    fn drop_json_bitmap(&mut self) -> Result<(), Error> {
+        let (id, ts, _) = self.items_json_bitmap.expect("a json bitmap index");
+        self.engine.drop_index(id)?;
+        self.validator.drain();
+        self.items_json_bitmap = Some((id, ts, true));
+        Ok(())
+    }
+    fn json_bitmap_query(
+        &mut self,
+        txn: &Txn<'e>,
+        items: TableId,
+        path: &str,
+        values: &[Value],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let (id, created, dropped) = self.items_json_bitmap.expect("a json bitmap index");
+        match txn.json_bitmap_eval(id, &[rizzdb_txn::JsonBitmapPred::Values { path, values }]) {
+            Ok(cands) => {
+                self.json_bitmap_reads += 1;
+                let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
+                txn.get_many(items, &ids)
+            }
+            Err(Error::NotCovered { .. }) if !dropped && txn.snapshot().read_ts >= created => {
+                self.json_bitmap_fallbacks += 1;
+                Ok(txn
+                    .scan(items)?
+                    .into_iter()
+                    .filter(|(_, row)| {
+                        row.values().get(3).is_some_and(|v| {
+                            rizzdb_model::history::json_values_match_row(v, path, values)
+                        })
+                    })
+                    .collect())
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Column blocks of at most 16 entries or 256 bytes, so the small tables of the
@@ -614,3 +736,5 @@ pub fn small_column_blocks(cfg: &mut rizzdb_txn::EngineConfig) {
     cfg.lsm.group_bytes = [256, 256];
     cfg.lsm.max_group_entries = 16;
 }
+
+pub mod si_checker;

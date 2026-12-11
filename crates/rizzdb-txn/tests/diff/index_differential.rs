@@ -198,7 +198,9 @@ fn indexes_rebuild_after_crash() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let engine = Engine::create(Arc::new(vfs.clone()), config(3)).unwrap();
+        let mut run_cfg = config(3);
+        run_cfg.clock = rizzdb_txn::testing::SimHaltClock::new(vfs.clone());
+        let engine = Engine::create(Arc::new(vfs.clone()), run_cfg).unwrap();
         vfs.halt_after(rng.random_range(20..200));
         execute(&mut common::EngineTarget::new(&engine), &ops);
         drop(engine);
@@ -225,7 +227,9 @@ fn crashes_around_index_ddl_and_checkpoints() {
     for s in 0..200u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(s);
         let vfs = SimVfs::new(rng.random());
-        let engine = Engine::create(Arc::new(vfs.clone()), config(65_536)).unwrap();
+        let mut run_cfg = config(65_536);
+        run_cfg.clock = rizzdb_txn::testing::SimHaltClock::new(vfs.clone());
+        let engine = Engine::create(Arc::new(vfs.clone()), run_cfg).unwrap();
         let mut model = Model::new();
         engine.create_table(items_table()).unwrap();
         model.create_table(items_table()).unwrap();

@@ -190,10 +190,10 @@ impl RepControl {
         mut done: impl FnMut() -> Option<R>,
     ) -> Option<R> {
         let (mutex, condvar) = &self.changed;
-        let mut guard = mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
+            let guard = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(answer) = done() {
                 return Some(answer);
             }
@@ -201,10 +201,26 @@ impl RepControl {
             if now >= deadline {
                 return None;
             }
-            guard = condvar
-                .wait_timeout(guard, deadline.saturating_since(now))
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            let rem = deadline.saturating_since(now);
+            // Release `mutex` before `clock.before_wait` because `SimClock::advance` invokes
+            // registered `on_advance` wake hooks (which lock `self.changed.0` in `notify`).
+            drop(guard);
+            let slice = clock.before_wait(rem);
+            if slice.is_zero() {
+                continue;
+            }
+            let guard = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(answer) = done() {
+                return Some(answer);
+            }
+            if clock.now() >= deadline {
+                return None;
+            }
+            let _ = condvar
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 

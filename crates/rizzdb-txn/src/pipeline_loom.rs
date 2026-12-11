@@ -146,7 +146,7 @@ impl Model {
 fn loom_leader_handoff_loses_no_wakeup() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
-    builder.check(|| {
+    rizzdb_base::sync::check_builder("leader_handoff_loses_no_wakeup", builder, 4, || {
         let m = Arc::new(Model::new());
         let waiters: Vec<_> = [Durability::Sync, Durability::Sync]
             .into_iter()
@@ -179,7 +179,7 @@ fn loom_leader_handoff_loses_no_wakeup() {
 fn loom_flat_combining_publishes_in_ts_order() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(2);
-    builder.check(|| {
+    rizzdb_base::sync::check_builder("flat_combining_publishes_in_ts_order", builder, 4, || {
         let m = Arc::new(Model::new());
         let threads: Vec<_> = [Durability::Sync, Durability::Async, Durability::Sync]
             .into_iter()
@@ -207,7 +207,7 @@ fn loom_flat_combining_publishes_in_ts_order() {
 fn loom_failed_sync_wakes_every_waiter() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
-    builder.check(|| {
+    rizzdb_base::sync::check_builder("failed_sync_wakes_every_waiter", builder, 4, || {
         let m = Arc::new(Model::new());
         let a = m.sequence(Durability::Sync);
         let b = m.sequence(Durability::Sync);
@@ -231,4 +231,122 @@ fn loom_failed_sync_wakes_every_waiter() {
             "frozen after the failure"
         );
     });
+}
+
+/// `CommitPipeline::bulk_gate` (`ADR-0051`): shared committers (`read(&bulk_gate)`) and an
+/// exclusive direct-run `bulk_load` (`write(&bulk_gate)`) never interleave across `load_ts`,
+/// draining any in-flight `Async` commits before direct install and publishing strictly dense
+/// timestamps `1..=3`.
+#[test]
+fn loom_bulk_gate_excludes_commits_and_preserves_dense_watermarks() {
+    use rizzdb_base::sync::{RwLock, read, write};
+
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    rizzdb_base::sync::check_builder(
+        "bulk_gate_excludes_commits_and_preserves_dense_watermarks",
+        builder,
+        4,
+        || {
+            let m = Arc::new(Model::new());
+            let bulk_gate = Arc::new(RwLock::new(()));
+
+            // Match `EngineInner`: committers hold `read(&bulk_gate)` only during `sequence` and
+            // `publish`, releasing it while `await_visible` drives `DurabilityLeader` syncs so
+            // `write(&bulk_gate)` can enter with in-flight queued commits and drain them directly.
+            let commit_under_gate = |m: &Model, gate: &RwLock<()>, d: Durability| -> u64 {
+                let ts = {
+                    let _shared = read(gate);
+                    m.sequence(d)
+                };
+                let marks = Watermarks {
+                    visible: &m.visible,
+                    durable: &m.durable,
+                    lowest_pending_sync: &m.lowest_pending_sync,
+                    poisoned: &m.poisoned,
+                };
+                assert!(await_visible(
+                    ts,
+                    &marks,
+                    &m.leader,
+                    &m.locks,
+                    |p| m.sync(*p),
+                    || {
+                        let _shared = read(gate);
+                        m.publish()
+                    },
+                ));
+                assert!(m.visible.load(Ordering::Acquire) >= ts);
+                if d == Durability::Sync {
+                    assert!(m.durable.load(Ordering::Acquire) >= ts);
+                }
+                ts
+            };
+
+            let (m1, g1) = (m.clone(), bulk_gate.clone());
+            let c1 = loom::thread::spawn(move || commit_under_gate(&m1, &g1, Durability::Async));
+
+            let (m2, g2) = (m.clone(), bulk_gate.clone());
+            let c2 = loom::thread::spawn(move || commit_under_gate(&m2, &g2, Durability::Sync));
+
+            // Exclusive `bulk_load`: holds `bulk_gate` write lock across `commit_section` drain
+            // (performing its own direct sync + wake_all + queue publish without waiting on an
+            // outside leader), manifest install outside `m.section`, and watermark advancement.
+            let bulk_ts = {
+                let _excl = write(&bulk_gate);
+                let assigned = {
+                    let mut s = lock(&m.section);
+                    let assigned = s.assigned;
+                    if m.durable.load(Ordering::Acquire) < assigned
+                        && let Some(through) = m.sync(assigned)
+                    {
+                        m.durable.fetch_max(through, Ordering::AcqRel);
+                        m.leader.wake_all(&m.locks);
+                    }
+                    while let Some(e) = next_publishable(&mut s.queue, &m.durable) {
+                        assert_eq!(e.ts, m.visible.load(Ordering::Relaxed) + 1);
+                        s.published.push(e.ts);
+                        m.visible.store(e.ts, Ordering::Release);
+                    }
+                    refresh_pending_sync(&s.queue, &m.lowest_pending_sync);
+                    assigned
+                };
+                assert_eq!(m.visible.load(Ordering::Acquire), assigned);
+                assert_eq!(m.durable.load(Ordering::Acquire), assigned);
+                let load_ts = assigned + 1;
+
+                // Manifest install occurs here outside `m.section` while `_excl` prevents any new
+                // commit from entering `sequence` or `publish`.
+                loom::thread::yield_now();
+
+                let mut s = lock(&m.section);
+                assert_eq!(s.assigned, assigned, "no committer entered under bulk_gate");
+                assert!(s.queue.is_empty());
+                s.assigned = load_ts;
+                m.leader.set_point(&m.locks, load_ts);
+                m.durable.fetch_max(load_ts, Ordering::AcqRel);
+                s.published.push(load_ts);
+                m.visible.store(load_ts, Ordering::Release);
+                load_ts
+            };
+
+            let t1 = c1.join().unwrap();
+            let t2 = c2.join().unwrap();
+            // Drain any trailing `Async` commit for final durability check.
+            let final_assigned = lock(&m.section).assigned;
+            m.leader
+                .await_durable(&m.locks, &m.durable, &m.poisoned, final_assigned, |p| {
+                    m.sync(*p)
+                });
+
+            let mut all = vec![t1, t2, bulk_ts];
+            all.sort_unstable();
+            assert_eq!(all, vec![1, 2, 3], "dense non-colliding timestamps");
+            let s = lock(&m.section);
+            assert_eq!(s.published, vec![1, 2, 3], "published strictly in ts order");
+            assert!(s.queue.is_empty());
+            assert_eq!(m.visible.load(Ordering::Acquire), 3);
+            assert_eq!(m.durable.load(Ordering::Acquire), 3);
+        },
+    );
 }

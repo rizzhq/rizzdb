@@ -242,6 +242,7 @@ impl LsmAuthority {
         state: &mut FlushState,
         manifest: &std::sync::Mutex<Checkpointer>,
     ) -> Result<FlushStep> {
+        rizzdb_base::locks::assert_held(rank::MAINTENANCE, "flush_step_locked");
         let root = self.load();
         let Some(f) = root.frozen.last().cloned() else {
             return Ok(FlushStep::Nothing);

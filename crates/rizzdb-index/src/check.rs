@@ -255,3 +255,249 @@ pub fn compare_with_fresh(
     }
     Ok(())
 }
+
+/// **Test support**: compares `writer` against `fresh` (a writer just built from `index`'s table
+/// at `ts`) after ordinary commits where `D` may still hold unpruned dirty rows (`ADR-0008`).
+/// Verifies at every position:
+/// - equal row count and exact internal bit counters (`bits == expected_bits`),
+/// - for every clean row (`seq ∉ D_p`), exact bitmap membership, exact `latest` value, and no
+///   unresolved `unknown` entry, and
+/// - for every dirty row (`seq ∈ D_p`), superset coverage of its live value at `ts` (if live)
+///   and agreement of `latest` whenever resolved.
+///
+/// # Errors
+///
+/// Human-readable description of the first divergence found.
+#[cfg(feature = "testing")]
+pub fn compare_clean_rows_with_fresh(
+    writer: &IndexWriter,
+    fresh: &IndexWriter,
+    index: IndexId,
+    ts: Timestamp,
+) -> std::result::Result<(), String> {
+    let upto = writer
+        .positions()
+        .iter()
+        .chain(fresh.positions())
+        .map(|p| p.latest().page_bound())
+        .max()
+        .unwrap_or(0);
+    if writer.positions().len() != fresh.positions().len()
+        || writer.root().positions.len() != fresh.root().positions.len()
+    {
+        return Err(format!(
+            "index {index}: the writer has {} positions, a fresh build {}",
+            writer.positions().len(),
+            fresh.positions().len()
+        ));
+    }
+    for p in 0..fresh.positions().len() {
+        let (got, want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
+        if got.rows != want.rows {
+            return Err(format!(
+                "index {index} position {p} at {ts}: row count {} != fresh {}",
+                got.rows, want.rows
+            ));
+        }
+        let (bits, expected_bits) = (
+            writer.positions()[p].bits(),
+            writer.positions()[p].expected_bits(),
+        );
+        if bits != expected_bits {
+            return Err(format!(
+                "index {index} position {p} at {ts}: bit counter {bits} != expected {expected_bits}"
+            ));
+        }
+        let dirty: BTreeSet<u64> = got.dirty.iter().copied().collect();
+        if let Some(seq) = got.unknown.iter().copied().find(|s| !dirty.contains(s)) {
+            return Err(format!(
+                "index {index} position {p} at {ts}: clean row {seq} has unresolved latest"
+            ));
+        }
+        let unknown: BTreeSet<u64> = got.unknown.iter().copied().collect();
+        let clean_bitmaps = |bm: &BTreeMap<Value, Vec<u64>>| -> BTreeMap<Value, Vec<u64>> {
+            bm.iter()
+                .filter_map(|(v, rows)| {
+                    let clean: Vec<u64> = rows
+                        .iter()
+                        .copied()
+                        .filter(|s| !dirty.contains(s))
+                        .collect();
+                    (!clean.is_empty()).then(|| (v.clone(), clean))
+                })
+                .collect()
+        };
+        let (got_clean_bm, want_clean_bm) =
+            (clean_bitmaps(&got.bitmaps), clean_bitmaps(&want.bitmaps));
+        if got_clean_bm != want_clean_bm {
+            return Err(format!(
+                "index {index} position {p} at {ts}: clean-row bitmaps {got_clean_bm:?} != fresh {want_clean_bm:?}"
+            ));
+        }
+        let clean_latest = |lt: &BTreeMap<u64, Value>| -> BTreeMap<u64, Value> {
+            lt.iter()
+                .filter(|(s, _)| !dirty.contains(s))
+                .map(|(s, v)| (*s, v.clone()))
+                .collect()
+        };
+        let (got_clean_lt, want_clean_lt) = (clean_latest(&got.latest), clean_latest(&want.latest));
+        if got_clean_lt != want_clean_lt {
+            return Err(format!(
+                "index {index} position {p} at {ts}: clean-row latest {got_clean_lt:?} != fresh {want_clean_lt:?}"
+            ));
+        }
+        for &seq in &dirty {
+            let actual_dirty_vals: BTreeSet<Value> = got
+                .bitmaps
+                .iter()
+                .filter(|(_, rows)| rows.binary_search(&seq).is_ok())
+                .map(|(v, _)| v.clone())
+                .collect();
+            if got.dirty_values.get(&seq) != Some(&actual_dirty_vals) {
+                return Err(format!(
+                    "index {index} position {p} at {ts}: dirty row {seq} dirty_values {:?} != bitmap bits {actual_dirty_vals:?}",
+                    got.dirty_values.get(&seq)
+                ));
+            }
+            let live_val = want.latest.get(&seq);
+            if let Some(v) = live_val {
+                let has_bit = got
+                    .bitmaps
+                    .get(v)
+                    .is_some_and(|rows| rows.binary_search(&seq).is_ok());
+                if !has_bit {
+                    return Err(format!(
+                        "index {index} position {p} at {ts}: dirty row {seq} missing live bit for {v:?}"
+                    ));
+                }
+            }
+            if !unknown.contains(&seq) && got.latest.get(&seq) != live_val {
+                return Err(format!(
+                    "index {index} position {p} at {ts}: dirty row {seq} latest {:?} != fresh {:?}",
+                    got.latest.get(&seq),
+                    live_val
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::file::{IndexFileHeader, LoadedIndex, LoadedPosition, PositionHeader};
+    use crate::pbitmap::PBitmap;
+    use crate::shared::IndexStats;
+    use crate::sync_rep::SyncWriter;
+    use crate::testing::fixture::{INDEXES, SLOTS, T, index_def, shared};
+    use crate::writer::LoadedIndexWriter;
+    use rizzdb_core::{DataType, Row, RowId, TxnId};
+    use rizzdb_log::{CommitRecord, MutationOp, Record, RowMutation};
+
+    fn loaded_writer(
+        rows: u64,
+        dirty_seqs: &[u64],
+        values: &[(i64, &[u64])],
+        ts: Timestamp,
+    ) -> IndexWriter {
+        let idx = INDEXES[0].0;
+        let def = index_def(idx);
+        let header = IndexFileHeader {
+            written_at: ts,
+            index: idx,
+            table: T,
+            next_sequence: rows,
+            positions: vec![PositionHeader {
+                column: def.bitmap_column().expect("bitmap").column,
+                data_type: DataType::Int64,
+                bands: def.bitmap_positions()[0].bands.clone(),
+            }],
+            schema_columns: SLOTS,
+        };
+        let mut dirty = PBitmap::new();
+        for &s in dirty_seqs {
+            dirty.insert(s);
+        }
+        let values = values
+            .iter()
+            .map(|(v, seqs)| {
+                let mut bm = PBitmap::new();
+                for &s in *seqs {
+                    bm.insert(s);
+                }
+                (Value::Int64(*v), bm)
+            })
+            .collect();
+        LoadedIndexWriter::from_loaded(
+            shared(idx),
+            std::sync::Arc::new(IndexStats::default()),
+            u32::MAX - 1,
+            LoadedIndex {
+                header,
+                lower: Timestamp::ZERO,
+                rows,
+                positions: vec![LoadedPosition { values, dirty }],
+            },
+        )
+        .expect("valid loaded index")
+        .into_writer_for_test()
+    }
+
+    fn put_commit(ts: u64, seq: u64, val: i64) -> Record {
+        Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(ts),
+            txn_id: TxnId::new(ts),
+            catalog_version: rizzdb_core::CatalogVersion::ZERO,
+            mutations: vec![RowMutation {
+                table: T,
+                row_id: RowId::new(seq),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(seq as i64), Value::Int64(val)])),
+            }],
+        })
+    }
+
+    #[test]
+    fn compare_clean_rows_with_fresh_accepts_unpruned_dirty_and_catches_corruptions() {
+        let idx = INDEXES[0].0;
+        let ts = Timestamp::new(3);
+
+        // Build `writer` through ordinary commits so row 0 stays clean (`10`) and row 1 enters `D`
+        // with both old bit `10` and live bit `20` (`latest = 20`).
+        let mut writer = loaded_writer(0, &[], &[], Timestamp::ZERO);
+        writer
+            .try_apply_private(&put_commit(1, 0, 10), &[None])
+            .expect("put row 0");
+        writer
+            .try_apply_private(&put_commit(2, 1, 10), &[None])
+            .expect("put row 1");
+        writer
+            .try_apply_private(&put_commit(3, 1, 20), &[None])
+            .expect("update row 1");
+
+        // Fresh build at `ts = 3`: row 0 -> 10, row 1 -> 20, `D` empty.
+        let fresh = loaded_writer(2, &[], &[(10, &[0]), (20, &[1])], ts);
+
+        assert!(
+            compare_with_fresh(&writer, &fresh, idx, ts).is_err(),
+            "strict compare_with_fresh must reject unpruned dirty row 1"
+        );
+        compare_clean_rows_with_fresh(&writer, &fresh, idx, ts)
+            .expect("clean-row comparison accepts unpruned dirty row retaining live bit");
+
+        // Negative 1: corrupted clean-row bitmap (clean row 0 holds value 99 instead of 10).
+        let bad_clean = loaded_writer(2, &[1], &[(10, &[1]), (20, &[1]), (99, &[0])], ts);
+        let err_clean = compare_clean_rows_with_fresh(&bad_clean, &fresh, idx, ts)
+            .expect_err("must reject corrupted clean-row bitmap");
+        assert!(err_clean.contains("clean-row bitmaps"), "{err_clean}");
+
+        // Negative 2: dirty row 1 missing its live bit `20` (holds only stale bit `10`).
+        let bad_dirty = loaded_writer(2, &[1], &[(10, &[0, 1])], ts);
+        let err_dirty = compare_clean_rows_with_fresh(&bad_dirty, &fresh, idx, ts)
+            .expect_err("must reject dirty row missing its live bit");
+        assert!(
+            err_dirty.contains("dirty row 1 missing live bit"),
+            "{err_dirty}"
+        );
+    }
+}

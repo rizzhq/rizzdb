@@ -239,6 +239,7 @@ impl LsmAuthority {
     /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
     /// sequenced, unpublished commit at or below a later freeze point.
     pub(crate) fn freeze_at(&self, at: Timestamp) -> bool {
+        rizzdb_base::locks::assert_held(rizzdb_base::locks::rank::COMMIT, "freeze_at");
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         if w.is_empty() {
             return false;
@@ -254,6 +255,7 @@ impl LsmAuthority {
     /// **Tests:** [`LsmAuthority::freeze_at`] the last applied commit.
     #[cfg(all(test, not(loom)))]
     pub(crate) fn freeze(&self) -> bool {
+        let _commit = rizzdb_base::locks::ranked(rizzdb_base::locks::rank::COMMIT);
         self.freeze_at(Timestamp::new(self.applied.load(Ordering::Relaxed)))
     }
 
@@ -276,6 +278,7 @@ impl LsmAuthority {
     /// caller holds the commit section, maintenance priority; O(runs)). A merge of a memtable
     /// frozen meanwhile does not install. Returns whether one did.
     pub(crate) fn install_memtable_merge(&self, merged: MemMerge) -> bool {
+        rizzdb_base::locks::assert_held(rizzdb_base::locks::rank::COMMIT, "install_memtable_merge");
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         let mut installed = false;
         if let Some(m) = merged.rows {

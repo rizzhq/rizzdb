@@ -811,3 +811,306 @@ fn an_ordered_index_is_built_and_dropped_through_the_faulted_table() {
     );
     assert!(!e.poisoned());
 }
+
+/// Method-scoped `ReadFaults`: arming `ReadOp::KeyOwner` (and `ReadOp::IndexProbe` on a unique
+/// ordered index) faults only the uniqueness probe while scans, point gets, and PK lookups on
+/// the same table succeed, leaves no partial mutation, and succeeds once the one-shot fault
+/// expires.
+#[test]
+fn single_method_read_fault_fails_uniqueness_probe_alone() {
+    use rizzdb_txn::testing::ReadOp;
+    let vfs = Arc::new(SimVfs::new(11));
+    let faults = rizzdb_txn::testing::ReadFaults::new("faulty");
+    let clock = rizzdb_txn::SimClock::new();
+    let mut cfg = config(&faults, &clock);
+    cfg.row_storage = rizzdb_txn::RowStorage::Lsm;
+    let e = Engine::create(vfs, cfg).unwrap();
+    let (f, _) = e.create_table(kv("faulty")).unwrap();
+    for k in 0..3 {
+        let mut tx = e.begin();
+        tx.insert(f, row(k, k * 10)).unwrap();
+        tx.commit().unwrap();
+    }
+    let (u_idx, _) = e
+        .create_ordered_index("faulty_u_v", f, vec![ColumnId::new(1)], true)
+        .unwrap();
+    e.wait_index_ready(u_idx, std::time::Duration::from_secs(10))
+        .unwrap();
+
+    // Arm a one-shot fault on `KeyOwner` alone: scans and `get_by_pk` still succeed.
+    faults.fail_op_times(ReadOp::KeyOwner, 1);
+    assert_eq!(e.begin().scan(f).unwrap().len(), 3);
+    assert!(
+        e.begin()
+            .get_by_pk(f, &[Value::Int64(1)])
+            .unwrap()
+            .is_some()
+    );
+    let mut tx = e.begin();
+    let err = tx.insert(f, row(99, 990)).unwrap_err();
+    assert!(is_injected(&err), "KeyOwner probe faulted: {err:?}");
+    tx.abort();
+    // Next insert succeeds immediately because the 1-shot fault was consumed.
+    let mut tx = e.begin();
+    tx.insert(f, row(99, 990)).unwrap();
+    tx.commit().unwrap();
+
+    // Arm a one-shot fault on `IndexProbe` (unique secondary-index check) alone.
+    faults.fail_op_times(ReadOp::IndexProbe, 1);
+    assert_eq!(e.begin().scan(f).unwrap().len(), 4);
+    let mut tx = e.begin();
+    let err = tx.insert(f, row(100, 1000)).unwrap_err();
+    assert!(is_injected(&err), "IndexProbe faulted at insert: {err:?}");
+    tx.abort();
+    // Retry succeeds cleanly.
+    let mut tx = e.begin();
+    tx.insert(f, row(100, 1000)).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(e.begin().scan(f).unwrap().len(), 5);
+}
+
+/// `TestHooks::before_attach` exercises both a non-empty attach tail and an `attach_overflows`
+/// restart in a single real index build end-to-end without internal `LogBuild` mocks.
+#[test]
+fn before_attach_hook_drives_attach_tail_and_attach_overflow_end_to_end() {
+    let vfs = Arc::new(SimVfs::new(17));
+    let clock = rizzdb_txn::SimClock::new();
+    let before_attach = rizzdb_txn::testing::BeforeAttachHook::new();
+    let cfg = EngineConfig {
+        clock: clock.clone(),
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        test: TestHooks {
+            work_batch: 2,
+            before_attach: Some(before_attach.clone()),
+            ..TestHooks::default()
+        },
+        ..EngineConfig::default()
+    };
+    let e = Arc::new(Engine::create(vfs, cfg).unwrap());
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    for k in 0..4 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, k % 2)).unwrap();
+        tx.commit().unwrap();
+    }
+    let (idx, _) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
+
+    // 1. Non-empty attach tail in one build: commit 2 rows right before attach attempt 1.
+    let e_tail = e.clone();
+    let fired = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let fired_clone = fired.clone();
+    before_attach.set(Some(Arc::new(move |_rep, attempt| {
+        if attempt == 1 && fired_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            for k in 10..12 {
+                let mut tx = e_tail.begin();
+                tx.insert(t, row(k, 1)).unwrap();
+                tx.commit().unwrap();
+            }
+        }
+    })));
+    assert_eq!(e.maintain(), rizzdb_txn::Step::Progress);
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        e.begin().index_lookup(idx, &Value::Int64(1)).unwrap().len(),
+        4
+    );
+
+    // 2. Attach overflow in one build: exceed `FORCED_ATTACH_FACTOR * work_batch` (4 * 2 = 8)
+    // right before the 3rd (final) attach attempt.
+    e.rebuild_index(idx);
+    let e_ovf = e.clone();
+    let next_k = Arc::new(std::sync::atomic::AtomicI64::new(100));
+    before_attach.set(Some(Arc::new(move |_rep, attempt| {
+        let count = if attempt < 3 { 3 } else { 9 };
+        for _ in 0..count {
+            let k = next_k.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut tx = e_ovf.begin();
+            tx.insert(t, row(k, 0)).unwrap();
+            tx.commit().unwrap();
+        }
+    })));
+    assert_eq!(e.maintain(), rizzdb_txn::Step::Progress);
+    assert_eq!(
+        e.sync_stats()
+            .attach_overflows
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "overflow restarted the handover in one build"
+    );
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Registered));
+    before_attach.set(None);
+    clock.advance(std::time::Duration::from_secs(1));
+    assert_eq!(e.maintain(), rizzdb_txn::Step::Progress);
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+    e.check_bitmap_index_fresh(idx).unwrap();
+}
+
+/// `check_bitmap_index_clean_rows` validates an attached bitmap index right after ordinary
+/// updates and deletes (while `D` is non-empty and `check_bitmap_index_fresh` rejects it).
+#[test]
+fn check_bitmap_index_clean_rows_verifies_after_ordinary_commits() {
+    let vfs = Arc::new(SimVfs::new(23));
+    let cfg = EngineConfig {
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(vfs, cfg).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    let mut ids = Vec::new();
+    for k in 0..6 {
+        let mut tx = e.begin();
+        ids.push(tx.insert(t, row(k, k % 3)).unwrap());
+        tx.commit().unwrap();
+    }
+    let (idx, _) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
+    assert!(e.wait_for_index(idx, e.visible_ts(), std::time::Duration::from_secs(5)));
+    e.check_bitmap_index_fresh(idx).unwrap();
+    e.check_bitmap_index_clean_rows(idx).unwrap();
+
+    // Hold an older snapshot so GC cannot prune the dirty mutations, then update row 0 and delete row 1.
+    let _pin = e.begin_read_only();
+    let mut tx = e.begin();
+    tx.update(t, ids[0], row(0, 2)).unwrap();
+    tx.delete(t, ids[1]).unwrap();
+    tx.commit().unwrap();
+
+    assert!(
+        e.check_bitmap_index_fresh(idx).is_err(),
+        "dirty rows differ from an empty-D fresh build"
+    );
+    e.check_bitmap_index_clean_rows(idx).unwrap();
+}
+
+/// `SimHaltClock` resolves the full `60 s` LSM `stall_timeout` on a halted `SimVfs` without
+/// real-time sleeping.
+#[test]
+fn sim_halt_clock_finishes_60s_stall_timeout_on_halted_device_immediately() {
+    let vfs = SimVfs::new(29);
+    let cfg = EngineConfig {
+        clock: rizzdb_txn::testing::SimHaltClock::new(vfs.clone()),
+        row_storage: rizzdb_txn::RowStorage::Lsm,
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        lsm: rizzdb_txn::LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    assert_eq!(cfg.lsm.stall_timeout, std::time::Duration::from_secs(60));
+    let e = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    let (idx, _) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
+    let mut k = 0;
+    while e.lsm_status(t).unwrap().frozen < 2 {
+        let mut tx = e.begin();
+        for i in 0..8 {
+            tx.insert(t, row(k + i, i)).unwrap();
+        }
+        tx.commit().unwrap();
+        k += 8;
+    }
+    vfs.halt_after(0);
+    let mut tx = e.begin();
+    tx.insert(t, row(99_999, 1)).unwrap();
+    let err = tx.commit().unwrap_err();
+    assert!(
+        matches!(err, Error::WriteStalled { table, .. } if table == t),
+        "expected WriteStalled after simulated 60 s timeout, got {err:?}"
+    );
+    assert!(vfs.halted());
+    assert!(
+        !e.wait_for_index(
+            idx,
+            e.visible_ts().next(),
+            std::time::Duration::from_secs(60)
+        ),
+        "60 s wait_for_index must time out immediately on halted SimVfs without deadlocking"
+    );
+    let stats = e.lsm_stats();
+    assert_eq!(stats.stall_timeouts, 1);
+    assert!(stats.stall_nanos >= 60_000_000_000, "{stats:?}");
+}
+
+/// Engine end-to-end safety under `SimVfs` persistent `ENOSPC`, `create`/`rename`/`open`/`read`
+/// faults, `wal-spare -> wal-*.log` post-rename sync faults, and synced-data bit rot.
+#[test]
+fn sim_vfs_enospc_bit_rot_spare_rename_and_vfs_faults_keep_engine_safe() {
+    let vfs = SimVfs::new(37);
+    let make_cfg = || EngineConfig {
+        row_storage: rizzdb_txn::RowStorage::Lsm,
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        wal_preallocation: rizzdb_txn::WalPreallocation::On,
+        durable: rizzdb_log::DurableConfig {
+            segment_size: 2048,
+            ..rizzdb_log::DurableConfig::default()
+        },
+        lsm: rizzdb_txn::LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(vfs.clone()), make_cfg()).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    for k in 0..10 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, k * 2)).unwrap();
+        tx.commit().unwrap();
+    }
+    // Prepare a WAL spare (`wal-spare-*.spare`) and roll over onto it (`-> wal-*.log`).
+    e.maintain_storage();
+    for k in 10..45 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, k * 2)).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(e.wal_spares_used().unwrap() >= 1);
+
+    // 1. Persistent ENOSPC during flush/checkpoint fails cleanly without corrupting durable data;
+    // clearing ENOSPC lets the flush + checkpoint succeed.
+    vfs.set_enospc(true);
+    assert!(e.checkpoint_flushing().is_err());
+    assert!(!e.poisoned(), "failed checkpoint/flush does not poison");
+    vfs.clear_faults();
+
+    // 2. Rename / create / open / read faults during checkpoint fail cleanly and recover.
+    vfs.fail_creates_matching("00");
+    assert!(e.checkpoint_flushing().is_err());
+    vfs.clear_faults();
+    vfs.fail_renames_matching("MANIFEST");
+    let _ = e.checkpoint_flushing();
+    vfs.clear_faults();
+    e.checkpoint_flushing().unwrap();
+
+    // 3. Open & read faults on `.run` files surface I/O errors without panicking.
+    let run_file = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ends_with(".run"))
+        .expect("flushed .run file");
+    vfs.fail_reads_matching(&run_file);
+    assert!(e.begin().scan(t).is_err());
+    vfs.clear_faults();
+    assert_eq!(e.begin().scan(t).unwrap().len(), 45);
+
+    // 4. `fail_syncs_matching("wal-0")` hits the spare-rolled active WAL segment (`wal-0*.log`).
+    vfs.fail_syncs_matching("wal-0");
+    let mut tx = e.begin();
+    tx.insert(t, row(999, 1)).unwrap();
+    assert!(tx.commit().is_err(), "post-rename spare WAL sync must fail");
+    drop(e);
+
+    // Recover from crash before bit-rot: all 45 durable rows are intact.
+    let crashed = vfs.crash(1);
+    let e2 = Engine::open(Arc::new(crashed.clone()), make_cfg()).unwrap();
+    assert_eq!(e2.begin().scan(t).unwrap().len(), 45);
+    drop(e2);
+
+    // 5. Synced-data bit rot on the `.run` file's payload is caught by checksum verification
+    // (`StorageCorrupted`) with zero panics.
+    let len = crashed.durable_content(&run_file).unwrap().len();
+    assert!(crashed.corrupt_synced_bit(&run_file, len / 2, 3));
+    if let Ok(e3) = Engine::open(Arc::new(crashed.clone()), make_cfg()) {
+        let err = e3.begin().scan(t).unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { .. }),
+            "bit rot must surface StorageCorrupted, got {err:?}"
+        );
+    }
+}

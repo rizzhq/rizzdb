@@ -356,6 +356,10 @@ pub struct TestHooks {
     /// **Test only:** runs after each index root a facet read captures
     /// ([`testing::FacetCaptureHook`]); `None` (the default) runs nothing.
     pub facet_capture: Option<std::sync::Arc<testing::FacetCaptureHook>>,
+    /// **Test only:** runs outside every lock immediately before each attach attempt of a
+    /// synchronous representation handover ([`testing::BeforeAttachHook`]); `None` (the default)
+    /// runs nothing.
+    pub before_attach: Option<std::sync::Arc<testing::BeforeAttachHook>>,
 }
 
 #[cfg(feature = "testing")]
@@ -372,6 +376,7 @@ impl Default for TestHooks {
             read_faults: None,
             load_representations: true,
             facet_capture: None,
+            before_attach: None,
         }
     }
 }
@@ -390,6 +395,7 @@ impl std::fmt::Debug for TestHooks {
             .field("read_faults", &self.read_faults)
             .field("load_representations", &self.load_representations)
             .field("facet_capture", &self.facet_capture)
+            .field("before_attach", &self.before_attach)
             .finish()
     }
 }

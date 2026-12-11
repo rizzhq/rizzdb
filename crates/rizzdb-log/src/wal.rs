@@ -1,7 +1,6 @@
 //! WAL segments: writer and reader (ADR-0002, ADR-0018).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use rizzdb_core::{Error, Result, Timestamp};
@@ -13,6 +12,7 @@ use crate::codec::{
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
+use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
 /// Maximum encoded record size.
@@ -210,11 +210,17 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
 /// rollover, and pruned by [`crate::Checkpointer::cleanup`], which deletes covered segments
 /// from it instead of listing the directory. A leaf lock: every hold is O(segments) at most,
 /// and nothing is locked under it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SegmentList(Arc<Mutex<Vec<(Timestamp, String)>>>);
 
+impl Default for SegmentList {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
 impl SegmentList {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Timestamp, String)>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Timestamp, String)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1333,7 +1339,7 @@ impl SyncStats {
 
 /// What a writer shares with its sync points (ADR-0023 decision 2.3): the permanent failure
 /// flag, the synced-through timestamp and the sync statistics.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WalShared {
     /// Set by any failed write or sync: every later append, sync point and sync fails with
     /// `CommitOutcomeUnknown`, and `durable` never rises again (a later `fsync` may succeed
@@ -1367,6 +1373,24 @@ struct WalShared {
     /// Target size (bytes) for the next preallocated segment / spare, doubling on rollover up
     /// to `WalWriter::segment_size`.
     next_segment_size: AtomicU64,
+}
+
+impl Default for WalShared {
+    fn default() -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            durable: AtomicU64::new(0),
+            stats: Mutex::new(SyncStats::default()),
+            sync_lock: Mutex::new(()),
+            spare: Mutex::new(None),
+            spare_seq: AtomicU64::new(0),
+            spares_used: AtomicU64::new(0),
+            segments: SegmentList::default(),
+            spare_failures: AtomicU64::new(0),
+            spare_skip: AtomicU64::new(0),
+            next_segment_size: AtomicU64::new(0),
+        }
+    }
 }
 
 impl WalShared {
@@ -1745,15 +1769,14 @@ impl WalWriter {
             self.shared
                 .sync(self.handle.as_ref(), self.appended_through)?;
         }
-        self.next_segment(synced_ts.next()).map_err(|_| {
-            self.shared.fail();
-            Error::CommitOutcomeUnknown
-        })?;
         self.appended_through = synced_ts;
         self.shared
             .durable
             .fetch_max(synced_ts.get(), Ordering::Release);
-        Ok(())
+        self.next_segment(synced_ts.next()).map_err(|_| {
+            self.shared.fail();
+            Error::CommitOutcomeUnknown
+        })
     }
 
     /// Starts the segment at `first_commit_ts` (the old one is synced): a preallocated spare
@@ -2025,9 +2048,16 @@ impl SpareMaker {
 /// atomic update: two callers that both saw one skip left would otherwise wrap a
 /// separate load and decrement to `u64::MAX`, which stopped preallocation for good.
 fn take_skip(skip: &AtomicU64) -> bool {
-    let taken = skip
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_ok();
+    let mut cur = skip.load(Ordering::Relaxed);
+    let taken = loop {
+        let Some(next) = cur.checked_sub(1) else {
+            break false;
+        };
+        match skip.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break true,
+            Err(actual) => cur = actual,
+        }
+    };
     #[cfg(test)]
     SKIPS_TAKEN.with(|n| n.set(n.get() + u64::from(taken)));
     taken
@@ -4366,5 +4396,111 @@ mod review_b4_tests {
         let (remaining, last_ts) = reader2.count_remaining_frames().unwrap();
         assert_eq!(remaining, 5); // frames 2..=6 before torn frame 7
         assert_eq!(last_ts, Some(Timestamp::new(6)));
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::sync::check_model;
+
+    struct ErrseqHandle {
+        calls: AtomicU64,
+        fail_on_call: Option<u64>,
+    }
+
+    impl SyncHandle for ErrseqHandle {
+        fn sync_data(&self) -> Result<()> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if self.fail_on_call == Some(n) {
+                return Err(Error::Io {
+                    op: "sync_data",
+                    file: "wal-loom.log".to_owned(),
+                    message: "injected errseq sync error".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// ADR-0023 decision 2.3: two concurrent `SyncPoint::sync` calls on the same open file
+    /// description never allow a post-error `Ok` (`errseq` consumed by the first `fdatasync`) to
+    /// raise `durable` past a failed sync, and when all syncs succeed a higher point's completion
+    /// lets a concurrent lower point skip redundant I/O while raising `durable` monotonically.
+    #[test]
+    fn loom_sync_point_errseq_failure_freezes_durable_and_skips_covered() {
+        check_model(
+            "wal_sync_point_errseq_failure_freezes_durable",
+            3,
+            4,
+            || {
+                let shared = Arc::new(WalShared::default());
+                let handle: Arc<dyn SyncHandle> = Arc::new(ErrseqHandle {
+                    calls: AtomicU64::new(0),
+                    fail_on_call: Some(1),
+                });
+                let p1 = SyncPoint {
+                    through: Timestamp::new(5),
+                    file: Arc::clone(&handle),
+                    shared: Arc::clone(&shared),
+                };
+                let p2 = SyncPoint {
+                    through: Timestamp::new(8),
+                    file: Arc::clone(&handle),
+                    shared: Arc::clone(&shared),
+                };
+                let t1 = loom::thread::spawn(move || p1.sync());
+                let t2 = loom::thread::spawn(move || p2.sync());
+                let r1 = t1.join().unwrap();
+                let r2 = t2.join().unwrap();
+                assert!(matches!(r1, Err(Error::CommitOutcomeUnknown)));
+                assert!(matches!(r2, Err(Error::CommitOutcomeUnknown)));
+                assert!(shared.failed());
+                assert_eq!(shared.durable.load(Ordering::Acquire), 0);
+            },
+        );
+
+        check_model("wal_sync_point_higher_covers_lower", 3, 4, || {
+            let shared = Arc::new(WalShared::default());
+            let raw = Arc::new(ErrseqHandle {
+                calls: AtomicU64::new(0),
+                fail_on_call: None,
+            });
+            let handle: Arc<dyn SyncHandle> = raw.clone();
+            let p_lo = SyncPoint {
+                through: Timestamp::new(3),
+                file: Arc::clone(&handle),
+                shared: Arc::clone(&shared),
+            };
+            let p_hi = SyncPoint {
+                through: Timestamp::new(7),
+                file: handle,
+                shared: Arc::clone(&shared),
+            };
+            let t_lo = loom::thread::spawn(move || p_lo.sync());
+            let t_hi = loom::thread::spawn(move || p_hi.sync());
+            assert_eq!(t_lo.join().unwrap().unwrap(), Timestamp::new(3));
+            assert_eq!(t_hi.join().unwrap().unwrap(), Timestamp::new(7));
+            assert_eq!(shared.durable.load(Ordering::Acquire), 7);
+            let calls = raw.calls.load(Ordering::Acquire);
+            assert!((1..=2).contains(&calls), "calls={calls}");
+        });
+    }
+
+    /// Concurrent `SpareMaker` backoff callers racing on `take_skip` with `skip = 1` consume the
+    /// single skip token at most once and never underflow to `u64::MAX`.
+    #[test]
+    fn loom_spare_take_skip_never_underflows_or_double_takes() {
+        check_model("wal_spare_take_skip_never_underflows", 3, 4, || {
+            let skip = Arc::new(AtomicU64::new(1));
+            let s1 = Arc::clone(&skip);
+            let s2 = Arc::clone(&skip);
+            let a = loom::thread::spawn(move || take_skip(&s1));
+            let b = loom::thread::spawn(move || take_skip(&s2));
+            let taken = u64::from(a.join().unwrap()) + u64::from(b.join().unwrap());
+            assert_eq!(taken, 1, "exactly one caller consumes the single skip");
+            assert_eq!(skip.load(Ordering::Relaxed), 0);
+            assert!(!take_skip(&skip));
+        });
     }
 }

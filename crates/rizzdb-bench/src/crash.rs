@@ -152,6 +152,9 @@ pub struct CrashStats {
     /// Halts that hit a backup: on the source (the driver's halt) and on the destination (the
     /// stream's own halt).
     pub backup_halts: [usize; 2],
+    /// Attached bitmap indexes verified after ordinary commits via
+    /// `EngineInner::check_bitmap_index_clean_rows` while `D` holds unpruned dirty rows.
+    pub clean_row_index_checks: usize,
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -418,58 +421,16 @@ fn check_filtered_counts(
 }
 
 /// The crash driver's write-stall timeout: a stall before the halt is waited out this long on
-/// the real clock, so help steps slowed by a loaded machine do not end a run in `WriteStalled`,
-/// while a stall that never clears still fails the run. After the halt [`HaltClock`] runs
-/// [`HALT_SPEEDUP`] times as fast.
+/// the real clock, while after the halt [`rizzdb_txn::testing::SimHaltClock`] advances simulated
+/// time directly in `Clock::before_wait` without real-time sleep.
 const DRIVER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// How much faster the [`HaltClock`] runs after the halt: a stalled commit then times out in
-/// 0.3 s of real time, and the read-write pin limit (15 minutes) is 4.5 s away, far beyond a
-/// run's last operations after its halt.
-const HALT_SPEEDUP: u64 = 200;
-
-/// The crash driver's clock: the system clock until the engine's device halts, then
-/// [`HALT_SPEEDUP`] times as fast from the moment it first saw the halt (so it never goes back).
-/// After the halt every help step of a stalled commit fails for good, and the commit would wait
-/// out the whole timeout (an engine is poisoned only once it writes the WAL); nothing after the
-/// halt is durable.
-struct HaltClock {
-    system: rizzdb_txn::SystemClock,
-    vfs: SimVfs,
-    halted_at: std::sync::OnceLock<rizzdb_txn::MonoTime>,
-}
-
-impl std::fmt::Debug for HaltClock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HaltClock")
-            .field("halted_at", &self.halted_at)
-            .finish_non_exhaustive()
-    }
-}
-
-impl rizzdb_txn::Clock for HaltClock {
-    fn now(&self) -> rizzdb_txn::MonoTime {
-        let now = self.system.now();
-        let at = match self.halted_at.get() {
-            Some(at) => *at,
-            None if self.vfs.halted() => *self.halted_at.get_or_init(|| now),
-            None => return now,
-        };
-        let since = now.0.saturating_sub(at.0);
-        rizzdb_txn::MonoTime(at.0.saturating_add(since.saturating_mul(HALT_SPEEDUP)))
-    }
-}
 
 /// The crash loop's engine over `vfs`: small WAL segments, so rollovers (and segment deletions
 /// by checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
-/// interleave with them (checkpoint/WAL interleaving); uses the [`HaltClock`] of `vfs`.
+/// interleave with them (checkpoint/WAL interleaving); uses [`rizzdb_txn::testing::SimHaltClock`].
 fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineConfig {
     let mut config = engine_config(None);
-    config.clock = Arc::new(HaltClock {
-        system: rizzdb_txn::SystemClock::new(),
-        vfs: vfs.clone(),
-        halted_at: std::sync::OnceLock::new(),
-    });
+    config.clock = rizzdb_txn::testing::SimHaltClock::new(vfs.clone());
     // Preallocated (zero-filled) WAL segments.
     config.wal_preallocation = if preallocate {
         rizzdb_txn::WalPreallocation::On
@@ -1308,6 +1269,101 @@ impl Unsynced {
     }
 }
 
+/// Picks a deterministic crash seed near `base_seed` that keeps the in-flight WAL frame above
+/// `acknowledged` (`A + 1` recovery; `ADR-0011`).
+fn find_in_flight_crash_seed(
+    vfs: &SimVfs,
+    durable: Timestamp,
+    acknowledged: Timestamp,
+    base_seed: u64,
+) -> Option<u64> {
+    (0..512u64).map(|k| base_seed.wrapping_add(k)).find(|&s| {
+        let crashed = vfs.crash(s);
+        rizzdb_log::wal::read_wal(&crashed, durable).is_ok_and(|scan| {
+            scan.entries
+                .last()
+                .is_some_and(|e| e.record.commit_ts() > acknowledged)
+        })
+    })
+}
+
+/// Picks a deterministic crash seed near `base_seed` that produces a torn unsynced `Async` group
+/// (`lost_after_tear > 0`) while dropping an acknowledged `Async` suffix (`ADR-0023`).
+fn find_torn_group_crash_seed(
+    vfs: &SimVfs,
+    durable: Timestamp,
+    acknowledged: Timestamp,
+    base_seed: u64,
+) -> Option<u64> {
+    (0..512u64).map(|k| base_seed.wrapping_add(k)).find(|&s| {
+        let crashed = vfs.crash(s);
+        rizzdb_log::wal::read_wal(&crashed, durable).is_ok_and(|scan| {
+            let last = scan
+                .entries
+                .last()
+                .map_or(durable, |e| e.record.commit_ts());
+            scan.lost_after_tear > 0 && last < acknowledged
+        })
+    })
+}
+
+/// Searches forward from `start_seed` for an untargeted [`crash_loop_durability`] seed that covers
+/// the regime's full set of crash/recovery edges (`--find-pin` in `rizzdb-experiment crash`).
+pub fn find_pin(
+    rows: i64,
+    iterations: usize,
+    start_seed: u64,
+    storage: RowStorage,
+    async_ratio: f64,
+    preallocate: bool,
+    backups: bool,
+) -> (u64, CrashStats) {
+    for offset in 0..10_000u64 {
+        let seed = start_seed.wrapping_add(offset);
+        let stats = crash_loop_durability(
+            rows,
+            iterations,
+            seed,
+            storage,
+            async_ratio,
+            preallocate,
+            backups,
+        );
+        let covered = if backups {
+            stats.backups_restored > 0
+                && stats.backups_refused > 0
+                && stats.backup_halts[0] > 0
+                && stats.backup_halts[1] > 0
+        } else if async_ratio > 0.0 {
+            stats.async_commits > 0
+                && stats.async_lost > 0
+                && stats.checkpoints > 0
+                && stats.torn_groups > 0
+                && stats.side_v_loaded > 0
+        } else {
+            let base = stats.with_in_flight >= 1
+                && stats.at_acknowledged >= 1
+                && stats.checkpoints >= 1
+                && stats.repersists >= 1
+                && stats.item_patches > 0
+                && stats.line_inserts > 0
+                && stats.line_patches > 0
+                && stats.index_creates > 0
+                && stats.index_drops > 0
+                && stats.side_updates > 0
+                && stats.side_deletes > 0
+                && stats.side_v_loaded >= 1
+                && stats.items_both_loaded >= 1;
+            base && (!storage.is_lsm()
+                || (stats.flushes > 0 && stats.compactions > 0 && stats.intra_l0_merges > 0))
+        };
+        if covered {
+            return (seed, stats);
+        }
+    }
+    panic!("no pin found within 10,000 seeds from {start_seed}");
+}
+
 /// [`crash_loop_with`] where each driver commit is `Durability::Async` with probability
 /// `async_ratio`: a recovery lands on a prefix `k` of the commit order between the last commit
 /// known durable (every acknowledged `Sync` commit included) and the last acknowledged one (or
@@ -1320,7 +1376,6 @@ impl Unsynced {
 /// # Panics
 ///
 /// On any recovery or content divergence.
-#[allow(clippy::too_many_lines)]
 pub fn crash_loop_durability(
     rows: i64,
     iterations: usize,
@@ -1329,6 +1384,59 @@ pub fn crash_loop_durability(
     async_ratio: f64,
     preallocate: bool,
     backups: bool,
+) -> CrashStats {
+    crash_loop_inner(
+        rows,
+        iterations,
+        seed,
+        storage,
+        async_ratio,
+        preallocate,
+        backups,
+        false,
+    )
+}
+
+/// Self-maintaining [`crash_loop_durability`] variant that uses phase-targeted `SimVfs` halts on
+/// iteration 0 (and a deterministic final-iteration acknowledged boundary if needed) so every
+/// recovery outcome (`A`, `A + 1`, torn `Async` group, backup source/destination halts), persisted
+/// representation load, re-persist, clean-row bitmap check, and index DDL path is covered
+/// deterministically on any `seed` without depending on internal VFS operation counts (`ADR-0011`).
+pub fn crash_loop_targeted(
+    rows: i64,
+    iterations: usize,
+    seed: u64,
+    storage: RowStorage,
+    async_ratio: f64,
+    preallocate: bool,
+    backups: bool,
+) -> CrashStats {
+    crash_loop_inner(
+        rows,
+        iterations,
+        seed,
+        storage,
+        async_ratio,
+        preallocate,
+        backups,
+        true,
+    )
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity
+)]
+fn crash_loop_inner(
+    rows: i64,
+    iterations: usize,
+    seed: u64,
+    storage: RowStorage,
+    async_ratio: f64,
+    preallocate: bool,
+    backups: bool,
+    target_coverage: bool,
 ) -> CrashStats {
     let lsm = storage.is_lsm();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -1370,16 +1478,39 @@ pub fn crash_loop_durability(
     let mut checked = 0;
     let mut file_states = FileStates::new();
     check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
-    for _ in 0..iterations {
+    for iter in 0..iterations {
+        let targeting_iter0 = target_coverage && iter == 0;
+        let targeting_last_ack = target_coverage
+            && !backups
+            && async_ratio == 0.0
+            && iter > 0
+            && iter + 1 == iterations
+            && stats.at_acknowledged == 0;
         // LSM storage does many more operations per commit (flushes, compactions): a
         // longer budget gives each iteration a comparable number of commits.
         let budget = if lsm { 20_000 } else { 2_000 };
-        vfs.halt_after(rng.random_range(20..budget));
+        if !targeting_iter0 && !targeting_last_ack {
+            let min_ops = if target_coverage && iterations >= 8 {
+                if lsm { 3_000 } else { 300 }
+            } else {
+                20
+            };
+            vfs.halt_after(rng.random_range(min_ops..budget));
+        }
         let mut acknowledged = engine.visible_ts();
         let mut in_flight: Option<Commit> = None;
         let mut unsynced = Unsynced::default();
+        let mut iter_commits = 0usize;
+        let mut commits_since_checkpoint: Option<usize> = None;
+        let mut override_crash_seed: Option<u64> = None;
+        let mut async_burst_commits: Option<usize> = None;
         'run: loop {
-            if rng.random_bool(0.05) {
+            if targeting_last_ack && iter_commits >= 10 {
+                vfs.halt_after(0);
+                break 'run;
+            }
+            let in_async_burst = async_burst_commits.is_some();
+            if !in_async_burst && rng.random_bool(0.05) {
                 // A halt inside this round hits the builds in their current steps.
                 let phases = build_phases(&engine, ordered.iter().copied().chain(run_time));
                 let halted = vfs.halted();
@@ -1400,7 +1531,14 @@ pub fn crash_loop_durability(
                     break 'run;
                 }
             }
-            if ddl_rng.random_bool(0.01) && !engine.poisoned() {
+            let force_sync_ddl = targeting_iter0
+                && !backups
+                && async_ratio == 0.0
+                && (stats.index_creates == 0 || stats.index_drops == 0);
+            if !in_async_burst
+                && (force_sync_ddl || ddl_rng.random_bool(0.01))
+                && !engine.poisoned()
+            {
                 // A unique build that failed dropped its index.
                 let live = find_run_time_index(&engine, &ddl_tables);
                 if run_time.is_some() && live.is_none() {
@@ -1413,8 +1551,11 @@ pub fn crash_loop_durability(
                         stats.index_drops += 1;
                     }),
                     None => {
-                        let (table, columns, unique) =
-                            DDL_TARGETS[ddl_rng.random_range(0..DDL_TARGETS.len())];
+                        let (table, columns, unique) = if force_sync_ddl {
+                            DDL_TARGETS[0]
+                        } else {
+                            DDL_TARGETS[ddl_rng.random_range(0..DDL_TARGETS.len())]
+                        };
                         engine
                             .create_ordered_index(
                                 DDL_NAME,
@@ -1445,19 +1586,44 @@ pub fn crash_loop_durability(
                     Err(e) => panic!("index DDL: {e:?}"),
                 }
             }
-            if lsm && rng.random_bool(0.02) {
+            if !in_async_burst && lsm && rng.random_bool(0.02) {
                 engine.maintain_storage();
             }
-            if rng.random_bool(0.01) {
+            if !in_async_burst && rng.random_bool(0.01) {
                 engine.gc();
             }
-            if lsm && !engine.poisoned() {
+            if !in_async_burst && lsm && !engine.poisoned() {
+                check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
+            }
+            let sync_ready_for_checkpoint = targeting_iter0
+                && !backups
+                && async_ratio == 0.0
+                && commits_since_checkpoint.is_none()
+                && stats.item_patches > 0
+                && stats.line_inserts > 0
+                && stats.line_patches > 0
+                && stats.side_updates > 0
+                && stats.side_deletes > 0
+                && stats.index_creates > 0
+                && stats.index_drops > 0
+                && stats.clean_row_index_checks > 0;
+            let async_ready_for_checkpoint = targeting_iter0
+                && !backups
+                && async_ratio > 0.0
+                && async_burst_commits.is_none()
+                && iter_commits >= 2
+                && !side_writes.is_empty();
+            let force_checkpoint = sync_ready_for_checkpoint || async_ready_for_checkpoint;
+            if force_checkpoint && lsm && !engine.poisoned() {
+                engine.maintain_storage();
                 check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
             }
             // An LSM loop checkpoints ten times as often, so most recoveries find persisted
             // representations (loaded after every such recovery) and halts land in
             // representation writes; the reference loop keeps the lower rate.
-            if rng.random_bool(if lsm { 0.03 } else { 0.003 }) {
+            if !in_async_burst
+                && (force_checkpoint || rng.random_bool(if lsm { 0.03 } else { 0.003 }))
+            {
                 // The state the checkpoint must hold: the header is captured before the hook's
                 // first commit, so at the current `visible_ts`.
                 validator.drain();
@@ -1488,6 +1654,7 @@ pub fn crash_loop_durability(
                     unsynced.0.push(commit);
                     stats.commits += 1;
                     stats.interleaved_commits += 1;
+                    iter_commits += 1;
                 }
                 unsynced.fold(&mut contents, engine.durable_ts());
                 if let Some(commit) = interleaved.in_flight {
@@ -1514,15 +1681,37 @@ pub fn crash_loop_durability(
                 checked = engine.checkpoint_stats().installs;
                 stats.installs_checked += 1;
                 stats.checkpoints += 1;
+                if sync_ready_for_checkpoint {
+                    commits_since_checkpoint = Some(0);
+                }
+                if async_ready_for_checkpoint {
+                    async_burst_commits = Some(0);
+                    continue 'run;
+                }
             }
             // The backup stream, on its own random stream. A backup into a second file system,
             // halted on either side: the driver's halt may land in it, and half of the backups
             // also halt their destination. The crashed destination is refused or recovers to the
             // model at `T` (`check_backup_restore`).
-            if backups && backup_rng.random_bool(0.01) && !engine.poisoned() && !vfs.halted() {
+            let targeted_backup = targeting_iter0 && backups && iter_commits >= 2;
+            if backups
+                && (targeted_backup || backup_rng.random_bool(0.01))
+                && !engine.poisoned()
+                && !vfs.halted()
+            {
                 stats.backups += 1;
                 let dest = SimVfs::new(backup_rng.random());
-                if backup_rng.random_bool(0.5) {
+                if targeted_backup {
+                    if stats.backups_restored == 0 {
+                        // First targeted backup: complete backup restored to `T`.
+                    } else if stats.backup_halts[1] == 0 {
+                        // Second targeted backup: halt destination before manifest sync.
+                        dest.halt_after(1);
+                    } else if stats.backup_halts[0] == 0 {
+                        // Third targeted backup: halt source inside `Vfs::export`.
+                        vfs.halt_on_next("export", "");
+                    }
+                } else if backup_rng.random_bool(0.5) {
                     dest.halt_after(backup_rng.random_range(0..200));
                 }
                 let result =
@@ -1570,13 +1759,31 @@ pub fn crash_loop_durability(
                 if vfs.halted() || engine.poisoned() {
                     break 'run;
                 }
+                if targeted_backup
+                    && (stats.backups_restored == 0
+                        || stats.backup_halts[1] == 0
+                        || stats.backup_halts[0] == 0)
+                {
+                    continue 'run;
+                }
             }
             let mut tx = engine.begin();
             let mut changes = Vec::new();
             let mut item_patches = 0;
-            for _ in 0..rng.random_range(1..=10) {
-                let key = rng.random_range(0..next_id);
-                let result = if rng.random_bool(0.2) {
+            let force_item_patch =
+                targeting_iter0 && !backups && async_ratio == 0.0 && stats.item_patches == 0;
+            let item_ops = if in_async_burst {
+                rng.random_range(1..=2)
+            } else {
+                rng.random_range(1..=10)
+            };
+            for step in 0..item_ops {
+                let key = if force_item_patch && step == 0 {
+                    0
+                } else {
+                    rng.random_range(0..next_id)
+                };
+                let result = if !(force_item_patch && step == 0) && rng.random_bool(0.2) {
                     let row = gen_row(&mut rng, &zipf, next_id);
                     next_id += 1;
                     changes.push(change_of(&row));
@@ -1589,7 +1796,9 @@ pub fn crash_loop_durability(
                         Err(Error::Io { .. }) if vfs.halted() => break 'run,
                         Err(e) => panic!("read: {e:?}"),
                         Ok(None) => Ok(()),
-                        Ok(Some((rid, _))) if rng.random_bool(0.15) => {
+                        Ok(Some((rid, _)))
+                            if !(force_item_patch && step == 0) && rng.random_bool(0.15) =>
+                        {
                             changes.push((key, None));
                             tx.delete(ITEMS, rid)
                         }
@@ -1603,7 +1812,7 @@ pub fn crash_loop_durability(
                             let row = rizzdb_core::Row::new(values);
                             changes.push(change_of(&row));
                             // Half of the updates are patches of the changed slots.
-                            if patch_rng.random_bool(0.5) {
+                            if (force_item_patch && step == 0) || patch_rng.random_bool(0.5) {
                                 let mut slots = Vec::new();
                                 if named {
                                     slots.push((
@@ -1634,33 +1843,51 @@ pub fn crash_loop_durability(
             // Multi-table transaction (single driver: the commit's timestamp is the next one).
             // Half of the side writes insert; the others update `w` (crossing the bands at 3 and
             // 10), `v`, both, or delete a live row.
-            let mut side_write = side_rng.random_bool(0.3).then(|| {
+            let mut side_write = if targeting_iter0 && !backups && !in_async_burst {
                 let live = side_state(&side_writes);
-                let pick = |rng: &mut ChaCha8Rng| {
-                    let n = rng.random_range(0..live.len());
-                    *live.keys().nth(n).expect("a live key")
-                };
-                match side_rng.random_range(0..10) {
-                    _ if live.is_empty() => SideWrite::Insert,
-                    0..5 => SideWrite::Insert,
-                    5 => SideWrite::Update(
-                        pick(&mut side_rng),
-                        None,
-                        Some(side_rng.random_range(0..SIDE_W_VALUES)),
-                    ),
-                    6 => SideWrite::Update(
-                        pick(&mut side_rng),
-                        Some(side_rng.random_range(0..SIDE_VALUES)),
-                        None,
-                    ),
-                    7 => SideWrite::Update(
-                        pick(&mut side_rng),
-                        Some(side_rng.random_range(0..SIDE_VALUES)),
-                        Some(side_rng.random_range(0..SIDE_W_VALUES)),
-                    ),
-                    _ => SideWrite::Delete(pick(&mut side_rng)),
+                if live.len() < 2 {
+                    Some(SideWrite::Insert)
+                } else if async_ratio == 0.0 && stats.side_updates == 0 {
+                    let k = *live.keys().next().expect("a live key");
+                    Some(SideWrite::Update(k, Some(1), Some(5)))
+                } else if async_ratio == 0.0 && stats.side_deletes == 0 {
+                    let k = *live.keys().next().expect("a live key");
+                    Some(SideWrite::Delete(k))
+                } else {
+                    None
                 }
-            });
+            } else {
+                None
+            };
+            if side_write.is_none() {
+                side_write = side_rng.random_bool(0.3).then(|| {
+                    let live = side_state(&side_writes);
+                    let pick = |rng: &mut ChaCha8Rng| {
+                        let n = rng.random_range(0..live.len());
+                        *live.keys().nth(n).expect("a live key")
+                    };
+                    match side_rng.random_range(0..10) {
+                        _ if live.is_empty() => SideWrite::Insert,
+                        0..5 => SideWrite::Insert,
+                        5 => SideWrite::Update(
+                            pick(&mut side_rng),
+                            None,
+                            Some(side_rng.random_range(0..SIDE_W_VALUES)),
+                        ),
+                        6 => SideWrite::Update(
+                            pick(&mut side_rng),
+                            Some(side_rng.random_range(0..SIDE_VALUES)),
+                            None,
+                        ),
+                        7 => SideWrite::Update(
+                            pick(&mut side_rng),
+                            Some(side_rng.random_range(0..SIDE_VALUES)),
+                            Some(side_rng.random_range(0..SIDE_W_VALUES)),
+                        ),
+                        _ => SideWrite::Delete(pick(&mut side_rng)),
+                    }
+                });
+            }
             if let Some(write) = side_write {
                 let key = ts_key(acknowledged.next());
                 let written = match write {
@@ -1703,7 +1930,21 @@ pub fn crash_loop_durability(
             }
             // The lines of this commit, or a patch of an earlier line.
             let order = i64::try_from(acknowledged.next().get()).expect("timestamp fits i64");
-            let line_write = match patch_rng.random_range(0..10) {
+            let forced_line = if targeting_iter0 && !backups && async_ratio == 0.0 {
+                if stats.line_inserts == 0 {
+                    Some(LineWrite::Insert)
+                } else if stats.line_patches == 0 {
+                    line_writes
+                        .iter()
+                        .find(|(_, w)| matches!(w, LineWrite::Insert))
+                        .map(|(o, _)| LineWrite::Patch(*o, 0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let line_write = forced_line.or_else(|| match patch_rng.random_range(0..10) {
                 0 | 1 => Some(LineWrite::Insert),
                 // Any inserted order (not only the first 8).
                 2 | 3 => {
@@ -1719,7 +1960,7 @@ pub fn crash_loop_durability(
                         .map(|(o, _)| LineWrite::Patch(*o, patch_rng.random_range(0..2)))
                 }
                 _ => None,
-            };
+            });
             let written = match line_write {
                 Some(LineWrite::Insert) => {
                     (0..2).try_for_each(|line| tx.insert(lines, line_row(order, line)).map(|_| ()))
@@ -1738,20 +1979,32 @@ pub fn crash_loop_durability(
                 Err(Error::Io { .. }) if vfs.halted() => break 'run,
                 Err(e) => panic!("lines write: {e:?}"),
             }
-            let durability = if async_ratio > 0.0 && rng.random_bool(async_ratio) {
-                rizzdb_txn::Durability::Async
-            } else {
-                rizzdb_txn::Durability::Sync
-            };
+            let durability =
+                if in_async_burst || (async_ratio > 0.0 && rng.random_bool(async_ratio)) {
+                    rizzdb_txn::Durability::Async
+                } else {
+                    rizzdb_txn::Durability::Sync
+                };
             tx.set_durability(durability);
+            if targeting_iter0
+                && !backups
+                && async_ratio == 0.0
+                && commits_since_checkpoint.is_some_and(|n| n >= 1)
+            {
+                vfs.halt_on_next("sync_data", "wal-");
+            }
             let committed = tx.commit();
-            if lsm && !engine.poisoned() {
+            if !in_async_burst && lsm && !engine.poisoned() {
                 check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
             }
             match committed {
                 Ok(Some(ts)) => {
                     assert_eq!(ts, acknowledged.next(), "dense commits");
                     acknowledged = ts;
+                    iter_commits += 1;
+                    if let Some(n) = &mut commits_since_checkpoint {
+                        *n += 1;
+                    }
                     if let Some(w) = side_write {
                         side_writes.insert(ts_key(ts), w);
                         match w {
@@ -1777,6 +2030,43 @@ pub fn crash_loop_durability(
                             engine.durable_ts() >= ts,
                             "an acknowledged Sync commit is durable"
                         );
+                    }
+                    if let Some(burst) = &mut async_burst_commits {
+                        *burst += 1;
+                        if *burst >= 4
+                            && let Some(chosen) = find_torn_group_crash_seed(
+                                &vfs,
+                                engine.durable_ts(),
+                                acknowledged,
+                                seed ^ 0x7ea4_5eed,
+                            )
+                        {
+                            override_crash_seed = Some(chosen);
+                            vfs.halt_after(0);
+                            break 'run;
+                        }
+                        if *burst >= 18 {
+                            vfs.halt_after(0);
+                            break 'run;
+                        }
+                    } else if !vfs.halted()
+                        && !engine.poisoned()
+                        && (stats.commits % 32 == 16
+                            || (targeting_iter0
+                                && !backups
+                                && async_ratio == 0.0
+                                && stats.clean_row_index_checks == 0))
+                    {
+                        for idx in [INDEX, items_id, side_tables.side_index] {
+                            match engine.check_bitmap_index_clean_rows(idx) {
+                                Ok(()) => stats.clean_row_index_checks += 1,
+                                Err(msg) if msg == "the index is not attached" => {}
+                                Err(_) if vfs.halted() => break 'run,
+                                Err(msg) => {
+                                    panic!("clean-row bitmap check of {idx:?} at {ts}: {msg}")
+                                }
+                            }
+                        }
                     }
                 }
                 // The write set's net effect was empty (an insert deleted again): nothing was
@@ -1805,6 +2095,10 @@ pub fn crash_loop_durability(
         // Everything at or below `durable_ts` survives the crash.
         let durable = engine.durable_ts();
         unsynced.fold(&mut contents, durable);
+        if targeting_iter0 && override_crash_seed.is_none() && in_flight.is_some() {
+            override_crash_seed =
+                find_in_flight_crash_seed(&vfs, durable, acknowledged, seed ^ 0xa11_f119);
+        }
         // Kept until the recovery's re-persist is checked: a file the crashed manifest names
         // may have a `written_at` only this history covers.
         let previous = validator;
@@ -1833,7 +2127,8 @@ pub fn crash_loop_durability(
             );
         }
         drop(engine);
-        vfs = vfs.crash(rng.random());
+        let crash_seed = override_crash_seed.unwrap_or_else(|| rng.random());
+        vfs = vfs.crash(crash_seed);
         let (_, persisted) = recovered_entries(&vfs);
         engine = Engine::open(
             Arc::new(vfs.clone()),
@@ -2364,5 +2659,613 @@ pub fn backup_crash_points(
             k += stride;
         }
     }
+    stats
+}
+
+/// Outcomes of [`multi_writer_crash_loop`].
+#[derive(Debug, Default)]
+pub struct MultiWriterCrashStats {
+    /// Crash/recover rounds completed.
+    pub iterations: usize,
+    /// Acknowledged `Durability::Sync` writer commits across all threads.
+    pub sync_commits: usize,
+    /// Acknowledged `Durability::Async` writer commits across all threads.
+    pub async_commits: usize,
+    /// Acknowledged `Engine::bulk_load` table loads across all rounds.
+    pub bulk_loads: usize,
+    /// Dynamic index `CREATE` / `DROP` DDL operations committed.
+    pub index_ddl: usize,
+    /// `ALTER TABLE` operations committed on `items`.
+    pub schema_alters: usize,
+    /// Checkpoints completed before a halt.
+    pub checkpoints: usize,
+    /// Clean-row bitmap checks completed on `items_category` with live dirty rows.
+    pub clean_row_checks: usize,
+    /// Ready ordered indexes verified against a fresh scan after recovery.
+    pub ordered_checked: usize,
+    /// Full-text index recovery verifications completed.
+    pub fts_checked: usize,
+    /// Dynamic JSON bitmap index recovery verifications completed.
+    pub json_bitmap_checked: usize,
+}
+
+fn mw_json_payload(word_idx: usize, tier_idx: usize, n: i64) -> rizzdb_core::Json {
+    const WORDS: [&str; 4] = ["quartz", "falcon", "velvet", "cobalt"];
+    const TIERS: [&str; 3] = ["gold", "silver", "bronze"];
+    let w = WORDS[word_idx % WORDS.len()];
+    let t = TIERS[tier_idx % TIERS.len()];
+    let raw = if n % 11 == 0 {
+        // Periodic JSON schema shift (mixed type on `extra`, nested array/object) to exercise
+        // shredded JSON column blocks across flushes and compactions (`ADR-0048`).
+        format!(r#"{{"word":"{w}","tier":"{t}","n":{n},"nested":{{"flag":true}},"extra":"shift"}}"#)
+    } else {
+        format!(r#"{{"word":"{w}","tier":"{t}","n":{n},"nested":{{"flag":false}},"extra":{n}}}"#)
+    };
+    rizzdb_core::Json::parse(&raw).expect("valid multi-writer JSON payload")
+}
+
+/// Multi-writer crash/recover campaign (`ADR-0006`, `ADR-0011`, `ADR-0046`, `ADR-0049`, `ADR-0051`):
+/// `writers` concurrent threads execute `Sync` and `Async` group-commit transactions (including
+/// column patches) alongside a concurrent DDL/maintenance worker executing `Engine::bulk_load`,
+/// `CREATE`/`DROP INDEX` (ordered, FTS, JSON bitmap), `ALTER TABLE`, and `checkpoint` until a
+/// `SimVfs` halt, followed by power-loss crash recovery and full state + index verification.
+///
+/// # Panics
+///
+/// On any lost acknowledged `Sync` commit, `ShadowValidator` violation, or post-crash row/index
+/// divergence.
+pub fn multi_writer_crash_loop(
+    rows: i64,
+    writers: usize,
+    iterations: usize,
+    seed: u64,
+    storage: RowStorage,
+) -> MultiWriterCrashStats {
+    use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, Value};
+    use rizzdb_txn::{Durability, JsonBitmapPred};
+    use std::sync::{Barrier, Mutex};
+
+    assert!(rows >= 32, "rows ({rows}) must be >= 32");
+    assert!(writers >= 2, "writers ({writers}) must be >= 2");
+
+    let mw_config = |vfs: &SimVfs| {
+        let mut cfg = crash_config(storage, false, vfs);
+        if storage == RowStorage::Column {
+            cfg.lsm.group_entries = [16, 16];
+            cfg.lsm.group_bytes = [256, 256];
+            cfg.lsm.max_group_entries = 16;
+        }
+        cfg
+    };
+
+    let mut vfs = SimVfs::new(seed);
+    let mut engine =
+        Arc::new(Engine::create(Arc::new(vfs.clone()), mw_config(&vfs)).expect("create"));
+    engine
+        .create_table(crate::data::items_table())
+        .expect("create items");
+
+    // Partition keys `16..rows` across writers so each key has a single `Sync` owner (exact
+    // ground-truth durability oracle without serializing group commit), while keys `0..16` are
+    // contested across all writers (`Sync` + `Async`).
+    type FourCols = [Value; 4];
+    type OracleMap = BTreeMap<i64, (FourCols, Option<FourCols>)>;
+    let mut initial_oracle: OracleMap = BTreeMap::new();
+    {
+        let mut tx = engine.begin();
+        for k in 0..rows {
+            let cat = format!("c{:02}", k % 8);
+            let payload = Value::Json(mw_json_payload(k as usize, (k as usize) / 2, k));
+            let vals = [
+                Value::Int64(k),
+                Value::text(&cat),
+                Value::Int64(k * 10),
+                payload,
+            ];
+            tx.insert(ITEMS, Row::new(vals.to_vec()))
+                .expect("seed insert");
+            if k >= 16 {
+                initial_oracle.insert(k, (vals, None));
+            }
+        }
+        tx.commit().expect("seed commit");
+    }
+
+    // Base indexes spanning every engine index family: bitmap, ordered, full-text, and JSON bitmap.
+    let (bmp_id, _) = engine
+        .create_index("items_category", ITEMS, ColumnId::new(1))
+        .expect("create bitmap index");
+    assert_eq!(bmp_id, INDEX);
+    let (base_ord, _) = engine
+        .create_ordered_index(
+            "items_cat_val",
+            ITEMS,
+            vec![ColumnId::new(1), ColumnId::new(2)],
+            false,
+        )
+        .expect("create ordered index");
+    engine
+        .wait_index_ready(base_ord, Duration::from_secs(60))
+        .expect("ordered ready");
+    engine
+        .create_fulltext_index("items_fts", ITEMS, vec![ColumnId::new(1), ColumnId::new(3)])
+        .expect("create fts index");
+    engine
+        .create_json_bitmap_index("items_jbm", ITEMS, ColumnId::new(3))
+        .expect("create json bitmap index");
+
+    let oracle = Arc::new(Mutex::new(initial_oracle));
+    let acked_bulk: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut added_col: Option<ColumnId> = None;
+    let mut dyn_index: Option<rizzdb_core::IndexId> = None;
+    let mut stats = MultiWriterCrashStats::default();
+    let mut master_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x4d57_c2a5);
+
+    for iter in 0..iterations {
+        let mut validator = ShadowValidator::attach(&engine).expect("attach shadow validator");
+        let barrier = Arc::new(Barrier::new(writers + 1));
+        let sync_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let async_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(writers);
+        for wid in 0..writers {
+            let e = Arc::clone(&engine);
+            let vfs_w = vfs.clone();
+            let bar = Arc::clone(&barrier);
+            let orc = Arc::clone(&oracle);
+            let sc = Arc::clone(&sync_count);
+            let ac = Arc::clone(&async_count);
+            let w_seed = seed
+                .wrapping_add((iter as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .wrapping_add((wid as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+
+            handles.push(std::thread::spawn(move || {
+                let mut rng = ChaCha8Rng::seed_from_u64(w_seed);
+                let owned: Vec<i64> = (16..rows)
+                    .filter(|&k| (k as usize) % writers == wid)
+                    .collect();
+                bar.wait();
+
+                for step in 0..24usize {
+                    if vfs_w.halted() {
+                        break;
+                    }
+                    if !owned.is_empty() && rng.random_bool(0.7) {
+                        let k = owned[rng.random_range(0..owned.len())];
+                        let mut tx = e.begin();
+                        tx.set_durability(Durability::Sync);
+                        let Ok(def) = tx.table_def(ITEMS) else {
+                            break;
+                        };
+                        let ncols = def.columns.len();
+                        let fetched = match tx.get_by_pk(ITEMS, &[Value::Int64(k)]) {
+                            Ok(Some(pair)) => pair,
+                            Ok(None) => panic!("partitioned key {k} missing before crash"),
+                            Err(_) if vfs_w.halted() => break,
+                            Err(err) => panic!("unexpected get_by_pk error: {err:?}"),
+                        };
+                        let (rid, old_row) = fetched;
+                        let new_cat = format!("c{:02}", (k + step as i64 + wid as i64) % 8);
+                        let new_val = (iter as i64 * 10_000) + (step as i64 * 100) + k;
+                        let new_json = Value::Json(mw_json_payload(
+                            step + wid + iter,
+                            step + (k as usize),
+                            new_val,
+                        ));
+                        let four: FourCols = [
+                            Value::Int64(k),
+                            Value::text(&new_cat),
+                            Value::Int64(new_val),
+                            new_json,
+                        ];
+
+                        let write_res = if rng.random_bool(0.35) {
+                            tx.update_columns(
+                                ITEMS,
+                                rid,
+                                &[
+                                    (ColumnId::new(1), four[1].clone()),
+                                    (ColumnId::new(2), four[2].clone()),
+                                    (ColumnId::new(3), four[3].clone()),
+                                ],
+                            )
+                        } else {
+                            let mut full = four.to_vec();
+                            for slot in 4..ncols {
+                                full.push(
+                                    old_row
+                                        .values()
+                                        .get(slot)
+                                        .cloned()
+                                        .unwrap_or(Value::Int64(0)),
+                                );
+                            }
+                            tx.update(ITEMS, rid, Row::new(full))
+                        };
+                        if write_res.is_err() {
+                            break;
+                        }
+
+                        orc.lock().expect("oracle").get_mut(&k).expect("key").1 =
+                            Some(four.clone());
+                        match tx.commit() {
+                            Ok(Some(_)) => {
+                                let mut g = orc.lock().expect("oracle");
+                                let entry = g.get_mut(&k).expect("key");
+                                entry.0 = four;
+                                entry.1 = None;
+                                sc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(None) => {
+                                orc.lock().expect("oracle").get_mut(&k).expect("key").1 = None;
+                            }
+                            Err(Error::WriteConflict { .. } | Error::SchemaChanged { .. }) => {
+                                orc.lock().expect("oracle").get_mut(&k).expect("key").1 = None;
+                            }
+                            Err(
+                                Error::CommitOutcomeUnknown
+                                | Error::Io { .. }
+                                | Error::Poisoned
+                                | Error::WriteStalled { .. },
+                            ) if vfs_w.halted() => {
+                                break;
+                            }
+                            Err(err) => panic!("unexpected partitioned Sync commit error: {err:?}"),
+                        }
+                    } else {
+                        // Contested key `0..16` mixing `Async` and `Sync` commits.
+                        let k = rng.random_range(0..16i64);
+                        let is_async = rng.random_bool(0.5);
+                        let mut tx = e.begin();
+                        tx.set_durability(if is_async {
+                            Durability::Async
+                        } else {
+                            Durability::Sync
+                        });
+                        let Ok(def) = tx.table_def(ITEMS) else {
+                            break;
+                        };
+                        let ncols = def.columns.len();
+                        let cur = match tx.get_by_pk(ITEMS, &[Value::Int64(k)]) {
+                            Ok(v) => v,
+                            Err(_) if vfs_w.halted() => break,
+                            Err(err) => panic!("contested get_by_pk: {err:?}"),
+                        };
+                        let mut vals = vec![
+                            Value::Int64(k),
+                            Value::text(&format!("c{:02}", (k + step as i64) % 8)),
+                            Value::Int64(step as i64),
+                            Value::Json(mw_json_payload(step, wid, k)),
+                        ];
+                        while vals.len() < ncols {
+                            vals.push(Value::Int64(0));
+                        }
+                        let wres = match cur {
+                            None => tx.insert(ITEMS, Row::new(vals)).map(|_| ()),
+                            Some((rid, _)) if rng.random_bool(0.25) => tx.delete(ITEMS, rid),
+                            Some((rid, _)) => tx.update(ITEMS, rid, Row::new(vals)),
+                        };
+                        if wres.is_err() {
+                            continue;
+                        }
+                        match tx.commit() {
+                            Ok(Some(_)) => {
+                                if is_async {
+                                    ac.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    sc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            Ok(None)
+                            | Err(
+                                Error::WriteConflict { .. }
+                                | Error::DuplicateKey { .. }
+                                | Error::SchemaChanged { .. },
+                            ) => {}
+                            Err(
+                                Error::CommitOutcomeUnknown
+                                | Error::Io { .. }
+                                | Error::Poisoned
+                                | Error::WriteStalled { .. },
+                            ) if vfs_w.halted() => {
+                                break;
+                            }
+                            Err(err) => panic!("unexpected contested commit error: {err:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Coordinator / DDL / bulk_load / checkpoint thread running concurrently with writers.
+        // Round 0 completes one guaranteed cycle of `bulk_load`, `ALTER TABLE`, and index DDL
+        // before halting mid-checkpoint; subsequent rounds arm `halt_after` immediately after
+        // releasing the writer barrier and rotate coordinator op order across `iter % 4` so
+        // simulated power losses hit mid-`bulk_load`, mid-`ALTER TABLE`, mid-index-DDL, and
+        // mid-group-commit.
+        barrier.wait();
+        if iter > 0 {
+            vfs.halt_after(master_rng.random_range(4..65));
+        }
+
+        for step in 0..4usize {
+            if vfs.halted() {
+                break;
+            }
+            match (iter + step) % 4 {
+                0 => {
+                    let bulk_name = format!("mw_bulk_{iter}");
+                    if let Ok((bt, _)) = engine.create_table(small_table(&bulk_name)) {
+                        let load_rows = (0..32i64)
+                            .map(|k| Row::new(vec![Value::Int64(k), Value::Int64(k * 3)]));
+                        if let Ok(n) = engine.bulk_load(bt, load_rows) {
+                            assert_eq!(n, 32);
+                            acked_bulk.lock().expect("bulk").push((bulk_name, n));
+                            stats.bulk_loads += 1;
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(col_id) = added_col
+                        && iter % 2 == 1
+                    {
+                        if engine
+                            .rename_column(ITEMS, col_id, &format!("mw_renamed_{iter}"))
+                            .is_ok()
+                        {
+                            stats.schema_alters += 1;
+                        }
+                    } else if let Ok((cid, _)) = engine.add_column(
+                        ITEMS,
+                        ColumnDef {
+                            name: format!("mw_extra_{iter}"),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        Value::Int64(iter as i64),
+                    ) {
+                        added_col = Some(cid);
+                        stats.schema_alters += 1;
+                    }
+                }
+                2 => {
+                    if let Some(old_id) = dyn_index.take() {
+                        if engine.drop_index(old_id).is_ok() {
+                            stats.index_ddl += 1;
+                        }
+                    } else {
+                        let created = match iter % 3 {
+                            0 => engine
+                                .create_ordered_index(
+                                    &format!("mw_dyn_ord_{iter}"),
+                                    ITEMS,
+                                    vec![ColumnId::new(2)],
+                                    false,
+                                )
+                                .map(|(id, _)| id),
+                            1 => engine
+                                .create_fulltext_index(
+                                    &format!("mw_dyn_fts_{iter}"),
+                                    ITEMS,
+                                    vec![ColumnId::new(3)],
+                                )
+                                .map(|(id, _)| id),
+                            _ => engine
+                                .create_json_bitmap_index(
+                                    &format!("mw_dyn_jbm_{iter}"),
+                                    ITEMS,
+                                    ColumnId::new(3),
+                                )
+                                .map(|(id, _)| id),
+                        };
+                        if created.is_ok() {
+                            stats.index_ddl += 1;
+                        }
+                    }
+                }
+                _ => {
+                    if engine.checkpoint().is_ok() {
+                        stats.checkpoints += 1;
+                    }
+                }
+            }
+        }
+
+        if iter == 0 {
+            vfs.halt_after(master_rng.random_range(12..90));
+        }
+        if !vfs.halted() {
+            let _ = engine.checkpoint();
+        }
+
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+        stats.sync_commits += sync_count.load(std::sync::atomic::Ordering::Relaxed);
+        stats.async_commits += async_count.load(std::sync::atomic::Ordering::Relaxed);
+
+        validator.drain();
+        drop(validator);
+        drop(engine);
+
+        // Crash and recover!
+        vfs = vfs.crash(master_rng.random());
+        engine = Arc::new(
+            Engine::open(Arc::new(vfs.clone()), mw_config(&vfs))
+                .expect("recover multi-writer crash"),
+        );
+
+        // Wait for any surviving ordered indexes to finish building.
+        let ordered_ids: Vec<rizzdb_core::IndexId> = engine
+            .begin_read_only()
+            .indexes_of(ITEMS)
+            .into_iter()
+            .filter(|d| matches!(d.kind, rizzdb_core::IndexKind::Ordered { .. }))
+            .map(|d| d.id)
+            .collect();
+        for oid in ordered_ids {
+            let _ = engine.wait_index_ready(oid, Duration::from_secs(60));
+        }
+
+        // Refresh `dyn_index`, `added_col`, and `jbm_id` from recovered catalog.
+        let jbm_id = {
+            let ro = engine.begin_read_only();
+            dyn_index = ro
+                .indexes_of(ITEMS)
+                .into_iter()
+                .find(|d| d.name.starts_with("mw_dyn_"))
+                .map(|d| d.id);
+            added_col = ro.table_def(ITEMS).ok().and_then(|def| {
+                def.columns
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, c)| c.name.starts_with("mw_"))
+                    .map(|(idx, _)| ColumnId::new(idx as u16))
+            });
+            ro.index("items_jbm").expect("items_jbm durable")
+        };
+
+        // 1. Verify every partitioned `Sync` commit survived (`acked` or `in_flight`) and schema
+        // slot count matches the recovered table definition.
+        {
+            let ro = engine.begin_read_only();
+            let def = ro.table_def(ITEMS).expect("items table_def");
+            let expected_cols = def.columns.len();
+            let scanned = ro.scan(ITEMS).expect("scan items");
+            let mut by_key: BTreeMap<i64, (RowId, Row)> = BTreeMap::new();
+            for (rid, r) in scanned {
+                assert_eq!(r.values().len(), expected_cols, "recovered row width");
+                let Value::Int64(k) = r.values()[0] else {
+                    panic!("expected Int64 PK");
+                };
+                assert!(by_key.insert(k, (rid, r)).is_none(), "duplicate PK {k}");
+            }
+
+            let mut g = oracle.lock().expect("oracle");
+            for (&k, entry) in g.iter_mut() {
+                let (_, row) = by_key
+                    .get(&k)
+                    .unwrap_or_else(|| panic!("partitioned key {k} lost on crash iter {iter}"));
+                let got: FourCols = [
+                    row.values()[0].clone(),
+                    row.values()[1].clone(),
+                    row.values()[2].clone(),
+                    row.values()[3].clone(),
+                ];
+                assert!(
+                    got == entry.0 || entry.1.as_ref() == Some(&got),
+                    "key {k} diverged after crash iter {iter}: got={got:?}, acked={:?}, in_flight={:?}",
+                    entry.0,
+                    entry.1
+                );
+                entry.0 = got;
+                entry.1 = None;
+            }
+
+            // 2. Verify every acknowledged `bulk_load` auxiliary table survived intact.
+            for (bname, blen) in acked_bulk.lock().expect("bulk").iter() {
+                let btid = ro
+                    .table(bname)
+                    .unwrap_or_else(|e| panic!("acked bulk table {bname} missing: {e:?}"));
+                assert_eq!(ro.scan(btid).expect("scan bulk").len(), *blen);
+            }
+
+            // 3. Verify `items_fts` exact document set against full scan.
+            let fts_hits = ro
+                .fts_search("items_fts", "quartz", None, 128)
+                .expect("fts_search");
+            let got_fts: Vec<RowId> = fts_hits
+                .matched
+                .iter()
+                .map(|d| RowId::new(u64::from(d)))
+                .collect();
+            let want_fts: Vec<RowId> = by_key
+                .values()
+                .filter(|(_, r)| {
+                    let Value::Json(j) = &r.values()[3] else {
+                        return false;
+                    };
+                    rizzdb_core::json_extract_typed(j, "word", DataType::Text).ok()
+                        == Some(Value::text("quartz"))
+                })
+                .map(|(rid, _)| *rid)
+                .collect();
+            let mut sorted_want_fts = want_fts;
+            sorted_want_fts.sort();
+            assert_eq!(got_fts, sorted_want_fts, "FTS post-crash mismatch");
+            stats.fts_checked += 1;
+
+            // 4. Verify `items_jbm` exact candidate set against full scan.
+            let gold = [Value::text("gold")];
+            let jbm_cands = ro
+                .json_bitmap_eval(
+                    jbm_id,
+                    &[JsonBitmapPred::Values {
+                        path: "tier",
+                        values: &gold,
+                    }],
+                )
+                .expect("json_bitmap_eval");
+            let got_jbm: Vec<RowId> = jbm_cands.iter().map(RowId::new).collect();
+            let mut want_jbm: Vec<RowId> = by_key
+                .values()
+                .filter(|(_, r)| {
+                    let Value::Json(j) = &r.values()[3] else {
+                        return false;
+                    };
+                    rizzdb_core::json_extract_typed(j, "tier", DataType::Text).ok()
+                        == Some(Value::text("gold"))
+                })
+                .map(|(rid, _)| *rid)
+                .collect();
+            want_jbm.sort();
+            assert_eq!(got_jbm, want_jbm, "JSON bitmap post-crash mismatch");
+            stats.json_bitmap_checked += 1;
+        }
+
+        // 5. Verify ready ordered indexes against a fresh table scan.
+        let (ord_n, _) = check_ordered_indexes(&engine, &[ITEMS]);
+        assert!(ord_n >= 1, "base ordered index must be ready and checked");
+        stats.ordered_checked += ord_n;
+
+        // 6. Attach `items_category` bitmap index, check full freshness, then hold a snapshot,
+        // commit one partitioned mutation so a live dirty row exists, and check
+        // `check_bitmap_index_clean_rows`!
+        assert!(engine.wait_for_index(INDEX, engine.visible_ts(), Duration::from_secs(60)));
+        engine
+            .check_bitmap_index_fresh(INDEX)
+            .expect("bitmap fresh after recovery");
+        {
+            let _pin = engine.begin_read_only();
+            let mut tx = engine.begin();
+            let (rid, old_row) = tx
+                .get_by_pk(ITEMS, &[Value::Int64(16)])
+                .expect("pk 16")
+                .expect("row 16");
+            let mut vals = old_row.values().to_vec();
+            vals[1] = Value::text(&format!("c{:02}", (iter + 3) % 8));
+            let updated_four: FourCols = [
+                vals[0].clone(),
+                vals[1].clone(),
+                vals[2].clone(),
+                vals[3].clone(),
+            ];
+            tx.update(ITEMS, rid, Row::new(vals)).expect("dirty update");
+            tx.commit().expect("dirty commit");
+            oracle
+                .lock()
+                .expect("oracle")
+                .insert(16, (updated_four, None));
+            assert!(engine.wait_for_index(INDEX, engine.visible_ts(), Duration::from_secs(60)));
+            engine
+                .check_bitmap_index_clean_rows(INDEX)
+                .expect("clean-row bitmap check with pinned dirty row");
+            stats.clean_row_checks += 1;
+        }
+
+        stats.iterations += 1;
+    }
+
     stats
 }

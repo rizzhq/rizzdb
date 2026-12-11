@@ -81,14 +81,48 @@ pub fn for_each_seed(count: usize, f: impl FnMut(u64)) {
     for_seeds(history_seeds(count), f);
 }
 
+/// Environment variable overriding the per-seed slow-history warning threshold in seconds
+/// (floating-point allowed, default `5.0`; `0` or negative disables slow-seed logging).
+pub const SLOW_SEED_SECS_VAR: &str = "RIZZDB_SLOW_SEED_SECS";
+
+fn slow_seed_threshold() -> Option<std::time::Duration> {
+    match std::env::var(SLOW_SEED_SECS_VAR).ok() {
+        Some(raw) => {
+            let secs: f64 = raw
+                .parse()
+                .unwrap_or_else(|_| panic!("{SLOW_SEED_SECS_VAR}={raw:?} is not a valid f64"));
+            (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs))
+        }
+        None => Some(std::time::Duration::from_secs(5)),
+    }
+}
+
 /// Runs `f` for each of `seeds` (including a [`fixed_seeds`] set). On a panic, prints how to
-/// reproduce the failing seed (`RIZZDB_SEED`) and re-raises the panic.
+/// reproduce the failing seed (`RIZZDB_SEED`) and re-raises the panic. If a single seed runs at
+/// or above the slow-history threshold (`5 s` by default, or [`SLOW_SEED_SECS_VAR`]), prints its
+/// seed and elapsed wall time so long-running histories remain reproducible even when they pass.
+#[allow(clippy::disallowed_methods)] // wall-clock diagnostic for slow test seeds (ADR-0011)
 pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
+    let slow = slow_seed_threshold();
     for seed in seeds {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(seed))) {
-            let test = std::thread::current().name().unwrap_or("<test>").to_owned();
-            eprintln!("failing seed={seed} reproduce: {SEED_VAR}={seed} cargo nextest run {test}");
-            resume_unwind(panic);
+        let started = std::time::Instant::now();
+        match catch_unwind(AssertUnwindSafe(|| f(seed))) {
+            Ok(()) => {
+                let elapsed = started.elapsed();
+                if slow.is_some_and(|limit| elapsed >= limit) {
+                    let test = std::thread::current().name().unwrap_or("<test>").to_owned();
+                    eprintln!(
+                        "slow seed={seed} ({elapsed:.2?}) reproduce: {SEED_VAR}={seed} cargo nextest run {test}"
+                    );
+                }
+            }
+            Err(panic) => {
+                let test = std::thread::current().name().unwrap_or("<test>").to_owned();
+                eprintln!(
+                    "failing seed={seed} reproduce: {SEED_VAR}={seed} cargo nextest run {test}"
+                );
+                resume_unwind(panic);
+            }
         }
     }
 }

@@ -40,6 +40,15 @@ pub trait Clock: Send + Sync + std::fmt::Debug {
     fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
         let _ = wake;
     }
+
+    /// Called outside engine locks immediately before a bounded wait of up to `max` for
+    /// background or storage progress, returning the real-time slice to sleep (`max` by
+    /// default). Test clocks attached to a halted simulated device advance simulated time here
+    /// and return `Duration::ZERO` so post-halt `stall_timeout` waits resolve deterministically
+    /// without real-time sleeps.
+    fn before_wait(&self, max: Duration) -> Duration {
+        max
+    }
 }
 
 /// `Instant` elapsed since construction: the only engine use of `Instant::now` that decides

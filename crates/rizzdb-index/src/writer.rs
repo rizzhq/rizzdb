@@ -1217,6 +1217,12 @@ impl LoadedIndexWriter {
             p.codes.limit = limit;
         }
     }
+
+    /// Consumes `self` into the reconstructed [`IndexWriter`] for crate-internal unit tests.
+    #[cfg(test)]
+    pub(crate) fn into_writer_for_test(self) -> IndexWriter {
+        self.writer
+    }
 }
 
 /// Most values an index may hold for `IndexWriter::debug_check_row` to also check that a

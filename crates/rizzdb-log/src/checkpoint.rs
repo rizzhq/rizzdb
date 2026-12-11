@@ -4,7 +4,7 @@
 //! (`crate::testing`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use rizzdb_core::{Error, Result, RowChunk, RowId, TableId, Timestamp};
 
@@ -22,6 +22,7 @@ pub use crate::manifest::{
 };
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
+use crate::sync::{Mutex, MutexGuard};
 use crate::vfs::{Vfs, VfsFile};
 use crate::wal::{SegmentList, file_holds_data, list_segments};
 
@@ -78,8 +79,14 @@ fn leftover_seg_id(name: &str) -> Option<u64> {
 /// names it without listing the directory (ADR-0036 decision 6). Cloned into
 /// components that drop files later (LSM runs). A leaf lock (rank 10): every hold is O(1) or
 /// O(ids pushed), and nothing is locked under it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RetireQueue(Arc<Mutex<Vec<(FileId, FileKind)>>>);
+
+impl Default for RetireQueue {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+}
 
 impl RetireQueue {
     fn lock(&self) -> MutexGuard<'_, Vec<(FileId, FileKind)>> {
@@ -197,8 +204,14 @@ struct Held {
 
 /// The holds of one checkpointer, shared with each [`FileHold`] (a leaf lock: O(1) per
 /// registration and release, O(holds) per cleanup read; nothing is locked under it).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Holds(Arc<Mutex<(u64, BTreeMap<u64, Held>)>>);
+
+impl Default for Holds {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((0, BTreeMap::new()))))
+    }
+}
 
 impl Holds {
     fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Held>)> {
@@ -1397,3 +1410,100 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
 mod edit_log_tests;
 #[cfg(test)]
 mod v2_tests;
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::components::write_system_file;
+    use crate::history::CatalogHistory;
+    use crate::sim::SimVfs;
+    use crate::sync::check_model;
+    use rizzdb_core::TxnId;
+
+    /// ADR-0036 & ADR-0040: an active `FileHold` prevents `Checkpointer::cleanup` from deleting a
+    /// superseded file while `FileHold` is alive, concurrent `RetireQueue::retire` calls racing
+    /// `retired.take()` + `retired.retire_all(keep)` are never lost, and a final cleanup after
+    /// `FileHold` drops deletes every retired file cleanly.
+    #[test]
+    fn loom_file_hold_and_retire_queue_preserve_held_and_concurrently_retired_files() {
+        check_model(
+            "checkpoint_file_hold_and_retire_queue_vs_cleanup",
+            2,
+            4,
+            || {
+                let sim = SimVfs::new(7);
+                let vfs: Arc<dyn Vfs> = Arc::new(sim.clone());
+                let mut ckpt = bootstrap(Arc::clone(&vfs)).unwrap();
+
+                // System file `FileId(1)` is referenced by bootstrap's manifest (`M1`).
+                let held_sys = ckpt.current().system.file.unwrap().id;
+                let held_name = file_name(held_sys, FileKind::System);
+                let hold = ckpt.hold();
+
+                // Advance manifest to `sys2`, retiring `held_sys` while `hold` still protects it,
+                // and pre-create an unreferenced run file `concurrent_run` that another thread will
+                // retire concurrently with `cleanup()`.
+                let sys2_id = ckpt.allocate().unwrap();
+                let sys2 = write_system_file(
+                    vfs.as_ref(),
+                    sys2_id,
+                    Timestamp::new(2),
+                    TxnId::new(1),
+                    &CatalogHistory::default(),
+                )
+                .unwrap();
+                vfs.sync_dir().unwrap();
+                let out = ckpt
+                    .install_edit(&ManifestEdit::new(vec![EditOp::Checkpoint {
+                        checkpoint_ts: Timestamp::new(2),
+                        system: sys2,
+                    }]))
+                    .unwrap();
+                let retire_q = ckpt.retire_queue();
+                retire_q.retire_all(out.unreferenced);
+
+                let concurrent_run = ckpt.allocate().unwrap();
+                let run_name = file_name(concurrent_run, FileKind::Run);
+                {
+                    let mut rf = vfs.create(&run_name).unwrap();
+                    rf.append(&[7u8; 16]).unwrap();
+                    rf.sync().unwrap();
+                    vfs.sync_dir().unwrap();
+                }
+
+                let sim_backup = sim.clone();
+                let held_name_b = held_name.clone();
+                let backup = loom::thread::spawn(move || {
+                    let exists_while_held = sim_backup.exists(&held_name_b).unwrap();
+                    drop(hold);
+                    exists_while_held
+                });
+
+                let rq_worker = retire_q.clone();
+                let dropper = loom::thread::spawn(move || {
+                    rq_worker.retire(concurrent_run, FileKind::Run);
+                });
+
+                ckpt.cleanup();
+
+                assert!(
+                    backup.join().unwrap(),
+                    "held file deleted while FileHold was still alive"
+                );
+                dropper.join().unwrap();
+
+                // Final cleanup after both `FileHold` drop and concurrent `retire` have completed.
+                ckpt.cleanup();
+                assert!(
+                    !sim.exists(&held_name).unwrap(),
+                    "formerly-held file cleaned up"
+                );
+                assert!(
+                    !sim.exists(&run_name).unwrap(),
+                    "concurrently-retired run file was lost instead of cleaned up"
+                );
+                assert!(retire_q.queued().is_empty());
+            },
+        );
+    }
+}

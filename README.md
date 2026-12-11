@@ -122,16 +122,22 @@ LIMIT 20;
 
 ## Correctness & Verification
 
-- **Reference model & differentials:** randomized histories and SQL queries (`sqllogictest` +
+- **Reference model, differentials & SI concurrency checker:** randomized `tests/model` histories
+  (including `BulkLoad`, `FtsIndex`, `JsonBitmapIndex`, `JsonShredded`, and dynamic table DDL),
+  black-box multi-thread Snapshot Isolation history checks, and SQL queries (`sqllogictest` +
   seed-driven grammar SQLite/`ScanOnlyReader` differentials) checked across `Reference`, `Lsm`, and
   `Column` storage and all access paths.
 - **Decoder & wire-protocol fuzzing:** `fuzz/` targets (`sql_frontend`, `pgwire_protocol`,
   `http_request`, `lsm_run`, `fts_decoder`, `jbm_decoder`, `idx_decoder`, `wal_decoder`,
   `manifest_decoder`) with committed seed corpora replayed deterministically in `tests/fast` and
   fuzzed under `--profile release-checked` in `nightly.yml` (`scripts/fuzz-smoke.py`).
-- **Deterministic crash loops:** crash/recover/continue cycles on `SimVfs`, plus scheduled
-  300-run crash campaigns (`crash-campaign.yml`).
-- **Concurrency models:** `loom` tests for the commit pipeline and concurrent index structures.
+- **Deterministic crash loops & `SimVfs` fault injection:** single- and multi-writer
+  crash/recover/continue cycles (concurrent group commit + `bulk_load` + DDL + `checkpoint`),
+  synced-data bit rot, persistent `ENOSPC`, and create/rename/read/open faults on `SimVfs`, plus
+  scheduled 300-run crash campaigns (`crash-campaign.yml`).
+- **Concurrency models:** `loom` permutation-counted models across `rizzdb-log`, `rizzdb-index`,
+  `rizzdb-lsm`, and `rizzdb-txn` covering WAL durability/retire holds, block/row caches, commit
+  pipeline & `bulk_gate`, snapshot registry, online index builds, backup holds, and engine close.
 - **Stress & cross-OS configs:** full workspace runs under tiny LSM thresholds
   (`RIZZDB_LSM_TINY=1`), column-primary default (`RIZZDB_STORAGE=column`), `pg-drivers` E2E, and
   `macos-latest` socket/VFS smoke.

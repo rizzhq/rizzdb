@@ -828,6 +828,8 @@ fn try_decode_idx(bytes: &[u8], expects: &[IndexFileExpect]) -> bool {
             if let Ok((writer, _)) =
                 LoadedIndexWriter::from_file(shared, stats, &vfs, &names, &fref, expect)
             {
+                let _ = &writer;
+                #[cfg(not(loom))]
                 let _ = writer.root();
                 any_ok = true;
             }
@@ -1237,6 +1239,7 @@ pub fn seed_corpus_lsm_run() -> Vec<(&'static str, Vec<u8>)> {
             EngineConfig {
                 row_storage,
                 maintenance: Maintenance::Manual,
+                lsm: crate::LsmConfig::standard(),
                 ..EngineConfig::default()
             },
         )

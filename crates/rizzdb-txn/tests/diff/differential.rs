@@ -37,20 +37,13 @@ fn config() -> EngineConfig {
     }
 }
 
-/// [`config`] for the two suites that halt the device under it: the write-stall timeout is
-/// 50 ms instead of the default 60 s, for the reason [`crash_config`] gives. A halt that left
-/// `max_frozen` frozen memtables and the engine not poisoned made every later commit wait the
-/// whole timeout on the real clock (`RIZZDB_SEED=9609908163937462141` of
-/// `async_and_sync_histories_recover_to_a_prefix`: nine such commits, 544 s; about 2 runs in
-/// 100 drew such a seed). The history is unchanged: a commit after the halt fails either way.
-fn halted_config() -> EngineConfig {
-    let config = config();
+/// [`config`] for suites that halt `vfs`: [`rizzdb_txn::testing::SimHaltClock`] advances
+/// simulated time past the full `60 s` `stall_timeout` without real-time sleep once the device
+/// halts (`ADR-0011`).
+fn halted_config(vfs: &SimVfs) -> EngineConfig {
     EngineConfig {
-        lsm: rizzdb_txn::LsmConfig {
-            stall_timeout: std::time::Duration::from_millis(50),
-            ..config.lsm
-        },
-        ..config
+        clock: rizzdb_txn::testing::SimHaltClock::new(vfs.clone()),
+        ..config()
     }
 }
 
@@ -610,7 +603,7 @@ fn engine_recovers_after_crash_to_a_model_state() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let engine = Engine::create(Arc::new(vfs.clone()), halted_config()).unwrap();
+        let engine = Engine::create(Arc::new(vfs.clone()), halted_config(&vfs)).unwrap();
         // Leave room for create_table (append + sync), then halt somewhere in the commits.
         vfs.halt_after(rng.random_range(10..200));
         // Whether the halt had been reached after each operation.
@@ -700,7 +693,7 @@ fn async_and_sync_histories_recover_to_a_prefix() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let engine = Engine::create(Arc::new(vfs.clone()), halted_config()).unwrap();
+        let engine = Engine::create(Arc::new(vfs.clone()), halted_config(&vfs)).unwrap();
         vfs.halt_after(rng.random_range(10..200));
         let mut target = common::EngineTarget::new(&engine);
         target.async_ratio = 0.5;
@@ -903,21 +896,13 @@ fn small_batch_config() -> EngineConfig {
     }
 }
 
-/// [`small_batch_config`] for the crash suites: after `halt_after` every device operation
-/// fails for good, so a commit stalled on a flush that cannot succeed waits `stall_timeout`
-/// (the engine waits storage I/O errors out by design) and fails
-/// with `WriteStalled`. With the default 60 s on the real clock a history whose halt left
-/// `max_frozen` frozen memtables (and the engine not poisoned) took minutes per remaining
-/// commit (`RIZZDB_LSM_TINY=1 RIZZDB_SEED=3991809560650445925`). The short timeout leaves the
-/// history unchanged: a commit after the halt is not durable either way.
-fn crash_config() -> EngineConfig {
-    let config = small_batch_config();
+/// [`small_batch_config`] for the crash suites: uses [`rizzdb_txn::testing::SimHaltClock`] so a
+/// commit stalled on a halted device advances simulated time through the full `60 s`
+/// `stall_timeout` without real-time sleep (`ADR-0011`).
+fn crash_config(vfs: &SimVfs) -> EngineConfig {
     EngineConfig {
-        lsm: rizzdb_txn::LsmConfig {
-            stall_timeout: std::time::Duration::from_millis(50),
-            ..config.lsm
-        },
-        ..config
+        clock: rizzdb_txn::testing::SimHaltClock::new(vfs.clone()),
+        ..small_batch_config()
     }
 }
 
@@ -937,12 +922,12 @@ fn indexes_rebuild_after_crash() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let config = crash_config();
-        let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+        let engine = Engine::create(Arc::new(vfs.clone()), crash_config(&vfs)).unwrap();
         vfs.halt_after(rng.random_range(20..200));
         execute(&mut common::EngineTarget::new(&engine), &ops);
         drop(engine);
-        let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config).unwrap();
+        let recovered =
+            Engine::open(Arc::new(vfs.crash(rng.random())), small_batch_config()).unwrap();
         let k = recovered.visible_ts();
         let i = common::ITEMS_INDEX;
         if recovered.begin().index("items_category").is_none() {
@@ -991,8 +976,7 @@ fn representations_load_after_crash() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let config = crash_config();
-        let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+        let engine = Engine::create(Arc::new(vfs.clone()), crash_config(&vfs)).unwrap();
         vfs.halt_after(rng.random_range(100..600));
         let mut points = ChaCha8Rng::seed_from_u64(s ^ 0x5eed);
         execute_steps(
@@ -1012,7 +996,8 @@ fn representations_load_after_crash() {
             },
         );
         drop(engine);
-        let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config).unwrap();
+        let recovered =
+            Engine::open(Arc::new(vfs.crash(rng.random())), small_batch_config()).unwrap();
         let r = recovered.recovery_report().clone();
         for (key, why) in &r.derived_rebuilt {
             assert!(
@@ -1362,3 +1347,158 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
 /// Any constant whose set covers every kind at least 5 times on every storage; this one's
 /// lowest is 15 (`"index key conflict"` on each storage).
 const ORDERED_COVERAGE_MASTER: u64 = 0x24b;
+
+/// Multi-seed differential + crash-recovery sweep covering `BulkLoad`, `FtsIndex`,
+/// `JsonBitmapIndex`, `JsonShredded`, dynamic `CREATE`/`DROP`/`TRUNCATE`/`ALTER TABLE`, and
+/// ordered + bitmap indexes across `Reference`, `Lsm`, and `Column` storage (`ADR-0020`,
+/// `ADR-0046`, `ADR-0049`, `ADR-0051`).
+#[test]
+fn extended_stratum_b_histories_and_crash_recovery() {
+    use rizzdb_model::history::Op;
+
+    let base_hcfg = HistoryConfig {
+        transactions: 55,
+        max_open: 4,
+        gc_ratio: 0.04,
+        range_ratio: 0.25,
+        index_ratio: 0.2,
+        ddl_ratio: 0.04,
+        get_many_ratio: 0.2,
+        lines_ratio: 0.25,
+        ordered_ratio: 0.2,
+        facet_ratio: 0.2,
+        json_shredded: true,
+        fts_ratio: 0.5,
+        json_bitmap_ratio: 0.5,
+        extra_table_ratio: 0.25,
+        ..HistoryConfig::default()
+    };
+    // Even seeds omit bitmap indexes (`manifest.derived` stays empty) so `Op::BulkLoadExtra` on a
+    // fresh or truncated `EXTRA` table exercises direct-run WAL-bypass `Engine::bulk_load` on
+    // `Lsm` and `Column` rather than falling back to `bulk_load_batched` (`ADR-0051`).
+    let direct_bulk_hcfg = HistoryConfig {
+        index_ratio: 0.0,
+        facet_ratio: 0.0,
+        ..base_hcfg.clone()
+    };
+
+    let (mut fts_total, mut jbm_total, mut bulk_total, mut direct_bulk_loads, mut crashes_checked) =
+        (0, 0, 0, 0usize, 0usize);
+    for mut cfg in [reference_config(), config(), column_config()] {
+        let is_lsm_family = cfg.row_storage != rizzdb_txn::RowStorage::Reference;
+        if cfg.row_storage == rizzdb_txn::RowStorage::Column {
+            common::small_column_blocks(&mut cfg);
+        }
+        let mut seed_idx = 0usize;
+        seed::for_each_seed(24, |s| {
+            seed_idx += 1;
+            let hcfg = if seed_idx.is_multiple_of(2) {
+                &direct_bulk_hcfg
+            } else {
+                &base_hcfg
+            };
+            let ops = generate(s, hcfg);
+            let mut model = Model::new();
+            let expected = execute(&mut model, &ops);
+            model.check_invariants();
+
+            let vfs = SimVfs::new(s ^ 0x4242);
+            let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+            let mut target = common::EngineTarget::new(&engine);
+            let mut prev_wal = engine.wal_appended_bytes();
+            let actual = execute_steps(&mut target, &ops, |t, op_idx| {
+                let now_wal = t.engine.wal_appended_bytes();
+                if is_lsm_family
+                    && matches!(&ops[op_idx], Op::BulkLoadExtra { rows } if !rows.is_empty())
+                    && now_wal == prev_wal
+                {
+                    direct_bulk_loads += 1;
+                }
+                prev_wal = now_wal;
+                if (op_idx + 1).is_multiple_of(35) {
+                    let _ = t.engine.checkpoint();
+                    prev_wal = t.engine.wal_appended_bytes();
+                }
+            });
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
+            }
+            fts_total += target.fts_searches;
+            jbm_total += target.json_bitmap_reads + target.json_bitmap_fallbacks;
+            bulk_total += target.bulk_loads;
+
+            // Every fourth seed deterministically verifies crash-and-reopen preserves durable
+            // items, FTS, JSON bitmap, and any live auxiliary table.
+            if seed_idx.is_multiple_of(4) {
+                let live_items = engine.begin_read_only().scan(ITEMS).unwrap();
+                let live_extra = engine
+                    .begin_read_only()
+                    .table(rizzdb_model::history::EXTRA)
+                    .ok()
+                    .map(|et| engine.begin_read_only().scan(et).unwrap());
+                let fts_live = ops
+                    .iter()
+                    .rev()
+                    .find(|o| matches!(o, Op::CreateFts | Op::DropFts))
+                    .is_some_and(|o| matches!(o, Op::CreateFts));
+                let live_fts_hits = fts_live.then(|| {
+                    engine
+                        .fts_search(rizzdb_model::history::ITEMS_FTS, "quartz", 32)
+                        .unwrap()
+                        .matched
+                });
+
+                drop(target);
+                drop(engine);
+                let recovered = Engine::open(Arc::new(vfs.crash(s ^ 0x9999)), cfg.clone()).unwrap();
+                assert_eq!(recovered.begin_read_only().scan(ITEMS).unwrap(), live_items);
+                if let Some(expected_extra) = live_extra {
+                    let et = recovered
+                        .begin_read_only()
+                        .table(rizzdb_model::history::EXTRA)
+                        .unwrap();
+                    assert_eq!(
+                        recovered.begin_read_only().scan(et).unwrap(),
+                        expected_extra
+                    );
+                }
+                if let Some(expected_hits) = live_fts_hits {
+                    let got = recovered
+                        .fts_search(rizzdb_model::history::ITEMS_FTS, "quartz", 32)
+                        .unwrap()
+                        .matched;
+                    assert_eq!(got, expected_hits);
+                }
+                crashes_checked += 1;
+            }
+        });
+    }
+    if seed::env_seed().is_none() {
+        assert!(fts_total >= 30, "expected FTS searches: {fts_total}");
+        assert!(jbm_total >= 30, "expected JSON bitmap queries: {jbm_total}");
+        assert!(bulk_total >= 15, "expected bulk loads: {bulk_total}");
+        assert!(
+            direct_bulk_loads >= 6,
+            "expected direct-run WAL-bypass bulk loads: {direct_bulk_loads}"
+        );
+        assert_eq!(
+            crashes_checked, 18,
+            "expected 18 deterministic crash checks: {crashes_checked}"
+        );
+    }
+}
+
+/// Multi-seed black-box Snapshot Isolation concurrency sweep across `Reference`, `Lsm`, and
+/// `Column` storage (`ADR-0002`, `ADR-0003`).
+#[test]
+fn snapshot_isolation_blackbox_concurrency_sweep() {
+    for storage in [
+        rizzdb_txn::RowStorage::Reference,
+        rizzdb_txn::RowStorage::Lsm,
+        rizzdb_txn::RowStorage::Column,
+    ] {
+        seed::for_each_seed(8, |s| {
+            common::si_checker::run_si_concurrency_history_check(s, storage, 4, 24);
+        });
+    }
+}

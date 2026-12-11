@@ -143,6 +143,10 @@ impl EngineInner {
         from_gc: bool,
         between: &mut dyn FnMut(),
     ) -> bool {
+        rizzdb_base::locks::assert_held(
+            crate::locks::rank::MAINTENANCE,
+            "EngineInner::maybe_shed_dirty_index",
+        );
         if shared.rep.lifecycle() != Lifecycle::Attached
             || shared
                 .dirty_bytes
@@ -203,6 +207,10 @@ impl EngineInner {
     /// bounded dirty-set shedding up to `visible_ts` if `dirty_bytes` still exceeds
     /// `max_index_dirty_bytes`. Returns whether it made progress.
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
+        rizzdb_base::locks::assert_held(
+            crate::locks::rank::MAINTENANCE,
+            "EngineInner::maintain_index",
+        );
         let build = IndexBuild {
             shared: shared.clone(),
             stats: self.reps.index_stats.clone(),
@@ -268,6 +276,7 @@ impl EngineInner {
                     continue;
                 }
             };
+            let _rank = rizzdb_base::locks::ranked(crate::locks::rank::MAINTENANCE);
             self.prune_index(&shared, horizon, &mut std::thread::yield_now);
             self.maybe_shed_dirty_index(&shared, true, &mut std::thread::yield_now);
         }
@@ -527,5 +536,37 @@ impl EngineInner {
             .and_then(|w| w.index_writer())
             .ok_or("the index is not attached")?;
         compare_with_fresh(writer, fresh, i, ts)
+    }
+
+    /// **Test support:** verifies an attached bitmap index against a fresh build at `visible_ts`
+    /// even when `D` holds unpruned dirty rows after ordinary commits (`ADR-0008`): clean rows
+    /// (`seq ∉ D_p`) must match `fresh` bit-for-bit (`bitmaps` and `latest`), while dirty rows
+    /// (`seq ∈ D_p`) must be a superset of their live bit at `visible_ts` with exact row count
+    /// and internal bit counters.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn check_bitmap_index_clean_rows(&self, i: IndexId) -> std::result::Result<(), String> {
+        let shared = self.index_state(i).ok_or("no such index")?;
+        let ts = self.visible_ts();
+        let mut fresh = IndexBuild {
+            shared,
+            stats: std::sync::Arc::default(),
+            limit: self.config.test_max_index_codes(),
+        }
+        .build(self, ts)
+        .map_err(|e| format!("fresh build: {e}"))?;
+        let fresh: &mut IndexWriter = fresh
+            .index_writer()
+            .ok_or("an index build is an index writer")?;
+        let mut guard = self.commit_section().ok_or("poisoned")?;
+        if self.visible_ts() != ts {
+            return Err(format!("visible_ts moved from {ts} during the check"));
+        }
+        let writer = guard
+            .sync
+            .get_mut(RepId::Index(i))
+            .and_then(|w| w.index_writer())
+            .ok_or("the index is not attached")?;
+        super::compare_clean_rows_with_fresh(writer, fresh, i, ts)
     }
 }

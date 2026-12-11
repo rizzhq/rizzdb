@@ -7,7 +7,7 @@ mod delta;
 mod log;
 mod runs;
 mod schema;
-mod sync;
+pub(crate) mod sync;
 mod view;
 
 pub use log::{Arena, ArenaWriter, CHUNK_ENTRIES, DeltaWriter, SealStats};

@@ -107,7 +107,6 @@ impl SeededExecutor {
     /// If the tasks are still ready after ten million steps (a task that never goes idle), or
     /// if called from inside one of its own steps.
     pub fn run_until_idle(&self) -> u64 {
-        let mut steps = 0;
         {
             let mut state = self.shared.lock();
             assert!(
@@ -118,63 +117,93 @@ impl SeededExecutor {
                 e.ready = true;
             }
         }
-        loop {
-            let (id, mut task) = {
-                let mut state = self.shared.lock();
-                let now = self.shared.clock.now();
-                for e in state.tasks.values_mut() {
-                    if e.timer.is_some_and(|t| t <= now) {
-                        e.timer = None;
-                        e.ready = true;
-                    }
-                }
-                let ready: Vec<u64> = state
-                    .tasks
-                    .iter()
-                    .filter(|(_, e)| e.ready)
-                    .map(|(id, _)| *id)
-                    .collect();
-                if ready.is_empty() {
-                    return steps;
-                }
-                assert!(
-                    steps < STEP_LIMIT,
-                    "the tasks are still ready after {STEP_LIMIT} steps"
-                );
-                let pick = usize::try_from(state.next() % ready.len() as u64).unwrap_or(0);
-                let id = ready[pick];
-                let e = state
-                    .tasks
-                    .get_mut(&id)
-                    .expect("picked among the live tasks");
-                e.ready = false;
-                e.woken = false;
-                let task = e.task.take().expect("a ready task has its step");
-                (id, task)
-            };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut task));
+        let mut steps = 0;
+        while self.step_one() {
             steps += 1;
+            assert!(
+                steps < STEP_LIMIT,
+                "the tasks are still ready after {STEP_LIMIT} steps"
+            );
+        }
+        steps
+    }
+
+    /// Runs at most `max_steps` steps of tasks that are currently ready (newly spawned, woken,
+    /// returning `Step::Progress`, or whose `wake_at` timer has passed on the executor's clock),
+    /// picking each step in seeded pseudo-random order without forcing parked `Idle` tasks ready
+    /// (`ADR-0011`, `ADR-0042`). Allows deterministic histories and crash tests to interleave
+    /// bounded background work mid-compaction, mid-build, or mid-handover between foreground
+    /// operations. Returns the number of steps actually run (`<= max_steps`).
+    ///
+    /// # Panics
+    ///
+    /// If called from inside one of its own steps.
+    pub fn run_steps(&self, max_steps: u64) -> u64 {
+        {
+            let state = self.shared.lock();
+            assert!(
+                state.tasks.values().all(|e| e.task.is_some()),
+                "run_steps called from inside a step"
+            );
+        }
+        let mut steps = 0;
+        while steps < max_steps && self.step_one() {
+            steps += 1;
+        }
+        steps
+    }
+
+    fn step_one(&self) -> bool {
+        let (id, mut task) = {
             let mut state = self.shared.lock();
-            state.steps += 1;
-            let step = match result {
-                Ok(step) => step,
-                Err(panic) => {
-                    state.panics.push(panic_message(&*panic));
-                    Step::Done
+            let now = self.shared.clock.now();
+            for e in state.tasks.values_mut() {
+                if e.timer.is_some_and(|t| t <= now) {
+                    e.timer = None;
+                    e.ready = true;
                 }
-            };
-            let Some(e) = state.tasks.get_mut(&id) else {
-                continue;
-            };
+            }
+            let ready: Vec<u64> = state
+                .tasks
+                .iter()
+                .filter(|(_, e)| e.ready)
+                .map(|(id, _)| *id)
+                .collect();
+            if ready.is_empty() {
+                return false;
+            }
+            let pick = usize::try_from(state.next() % ready.len() as u64).unwrap_or(0);
+            let id = ready[pick];
+            let e = state
+                .tasks
+                .get_mut(&id)
+                .expect("picked among the live tasks");
+            e.ready = false;
+            e.woken = false;
+            let task = e.task.take().expect("a ready task has its step");
+            (id, task)
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut task));
+        let mut state = self.shared.lock();
+        state.steps += 1;
+        let step = match result {
+            Ok(step) => step,
+            Err(panic) => {
+                state.panics.push(panic_message(&*panic));
+                Step::Done
+            }
+        };
+        if let Some(e) = state.tasks.get_mut(&id) {
             if e.stopped || step == Step::Done {
                 state.tasks.remove(&id);
                 drop(state);
                 drop(task);
-                continue;
+            } else {
+                e.task = Some(task);
+                e.ready = step == Step::Progress || e.woken;
             }
-            e.task = Some(task);
-            e.ready = step == Step::Progress || e.woken;
         }
+        true
     }
 
     /// Live tasks (a finished or stopped one has left).
@@ -329,5 +358,27 @@ mod tests {
         assert_eq!(log.len(), 3, "{log:?}");
         assert_eq!(log[2], 1, "only b ran in the second round: {log:?}");
         assert_eq!(x.task_names(), vec![TaskName::WalSpare]);
+    }
+
+    /// `run_steps` advances at most `max_steps` ready steps, leaves in-progress tasks paused for
+    /// foreground interleaving, and does not force parked `Idle` tasks ready until woken or
+    /// their timer passes.
+    #[test]
+    fn run_steps_interleaves_bounded_steps_without_forcing_idle_tasks() {
+        let clock = SimClock::new();
+        let x = SeededExecutor::new(42, clock.clone());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let a = x.spawn(TaskName::Checkpoint, counter(&log, 10, 3));
+        let _b = x.spawn(TaskName::WalSpare, counter(&log, 20, 0));
+        assert_eq!(x.run_steps(2), 2);
+        // Drain remaining ready steps without ticking parked idle tasks.
+        let rest = x.run_steps(10);
+        assert_eq!(2 + rest, 5, "3 progress + 1 idle for a, plus 1 idle for b");
+        assert_eq!(x.run_steps(3), 0, "both tasks are now parked Idle");
+        a.wake_at(MonoTime(50));
+        assert_eq!(x.run_steps(1), 0, "timer has not passed yet");
+        clock.set(MonoTime(50));
+        assert_eq!(x.run_steps(1), 1, "due timer wakes only task a");
+        assert_eq!(*log.lock().unwrap().last().unwrap(), 10);
     }
 }

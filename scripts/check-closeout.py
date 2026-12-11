@@ -281,6 +281,8 @@ def steps(
                     "cargo",
                     "test",
                     "-p",
+                    "rizzdb-log",
+                    "-p",
                     "rizzdb-txn",
                     "-p",
                     "rizzdb-lsm",

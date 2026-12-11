@@ -1,7 +1,7 @@
 ---
 id: MS-0009
 title: "Verification gaps closed"
-status: active
+status: in-review
 created: 2026-12-03
 ---
 
@@ -129,4 +129,81 @@ developer feedback fast:
 In: `ISS-0072`, `ISS-0080`, `ISS-5we3`, `ISS-a1d5`, `ISS-mgj2`, `ISS-0043`, `ISS-0051`, `ISS-0017`.
 Out: Multi-core OLAP parallelism, multi-way join reordering/spilling, partitions, and replication
 (`MS-0010`), and new index families / extension framework (`MS-0011`).
+
+## Outcome
+
+All five exit criteria (`E1`–`E5`) met across `8/8` delivered issues (`ISS-0072`, `ISS-0080`,
+`ISS-5we3`, `ISS-a1d5`, `ISS-mgj2`, `ISS-0043`, `ISS-0051`, `ISS-0017`), with zero cuts:
+
+- **E1 (Structural test tiers, zero wall-clock/`lsm-tiny` flakes & fast `--pre-push`) — MET:**
+  - `ISS-0072`: Retired all `114` hardcoded `test(=...)` exclusions from `[profile.ci]` in
+    `.config/nextest.toml` (`0` individual test exclusions remain) via structural `tests/fast`,
+    `tests/suite`, `tests/diff`, `tests/slow`, `mod slow`, and `slow_*` placement; moved wall-clock
+    hold timing to `SimClock` (`200/200` consecutive parallel runs passing).
+  - `ISS-0080`: Derived `compact_table`'s chunk bound directly from `LsmConfig` row-group and run
+    limits so both default and `RIZZDB_LSM_TINY=1` configurations test the exact physical bound.
+  - Warm `scripts/check-closeout.py --pre-push` on the 2-vCPU + `mold` Linux devbox completed 3
+    consecutive warm runs in `72.3 s`, `69.8 s`, and `68.9 s` (median **`69.8 s` ≤ `75 s`**).
+- **E2 (Randomized SQL differential oracle, never-panics invariant & SQL `CHECKPOINT`/`COMPACT`) — MET:**
+  - `ISS-5we3`: Added SQL `CHECKPOINT` and `COMPACT [TABLE] <name>` (`ADR-0054`) across `rizzdb-sql`,
+    `rizzdb-query`, `rizzdb`, and `rizzdb-server` (permission-gated via `--allow-maintenance-sql`,
+    rejecting execution inside explicit transactions).
+  - `ISS-a1d5`: Built a deterministic seed-driven (`rizzdb_seed`) SQL generator & differential
+    oracle against SQLite and `ScanOnlyReader` across row/column storage, secondary indexes,
+    `ALTER TABLE`, joins, CTEs, subqueries, `CASE`/`COALESCE`/`NULLIF`, mixed-scale `Decimal`,
+    `JSON` (`u64 > i64::MAX`, `-0.0`, nested paths), and `FTS`/`bm25()`, plus an adversarial
+    ill-typed/deep/malformed SQL fuzzer (`0` panics / budget escapes) — uncovering and fixing real
+    mixed-scale `Decimal` coercion and empty-result/`LIMIT 0` wire-type bugs.
+- **E3 (Decoder & wire-protocol fuzzing, scheduled CI campaigns, cross-OS smoke & benchmark integrity) — MET:**
+  - `ISS-mgj2`: Added 9 `fuzz/` targets (`sql_frontend`, `pgwire_protocol`, `http_request`,
+    `lsm_run`, `fts_decoder`, `jbm_decoder`, `idx_decoder`, `wal_decoder`, `manifest_decoder`) with
+    committed `fuzz/corpus/` seed replay in `tests/fast` (`< 1 s`) and `--profile release-checked`
+    `fuzz-smoke` in `nightly.yml` (`scripts/fuzz-smoke.py`); scheduled `crash-campaign.yml`; added
+    `pg-drivers` and `macos-latest` socket/VFS smoke jobs to `nightly.yml`; enforced post-workload
+    cross-DB state fingerprints in `eshop_crossdb.py` and `QueryMemoryPool` caps in
+    `compare.py`/`rizzdb-sqlbench`.
+- **E4 (Extended `tests/model`, multi-writer crash loops, `SimVfs` fault injection & `loom` coverage) — MET:**
+  - `ISS-0017`: Extended `rizzdb-model` and differential/crash suites to `BulkLoad` (both direct-run
+    WAL-bypass and batched MVCC paths), `FtsIndex`, `JsonBitmapIndex`, `JsonShredded`, and dynamic
+    `CREATE`/`DROP`/`TRUNCATE`/`ALTER TABLE`; added black-box multi-thread Snapshot Isolation
+    history verification (`si_checker.rs`) and mid-flight multi-writer `SimVfs` crash loops; added
+    `SimVfs` synced-data bit rot, persistent `ENOSPC`, `create`/`rename`/`read`/`open` fault
+    injection, `wal-spare -> wal-*.log` post-rename handle tracking, self-maintaining crash-loop
+    targeting (`0` fragile magic seeds), and `rizzdb-experiment crash --find-pin`; wired
+    `locks::assert_held`, `TestHooks::before_attach`, `ReadOp`-scoped `ReadFaults`,
+    `compare_clean_rows_with_fresh`, `Clock::before_wait` + `SimHaltClock`, slow-seed diagnostics,
+    and `SeededExecutor::run_steps` (`ADR-0011` amended); expanded `loom` across 4 crates (`55`
+    permutation-counted `loom_*` models including `rizzdb-log`) — uncovering and fixing real engine
+    bugs in direct-run `Engine::bulk_load` (commit-stream publication, `next_txn_id` advancement,
+    poison gating, and post-install WAL rollover consistency) and `BlockCache` (concurrent
+    `set_effective_capacity` shrink race).
+- **E5 (Storage format/memory caps & backpressure/durability polish) — MET:**
+  - `ISS-0043`: Enforced hard `64 MiB` manifest snapshot cap (`ADR-0036` amended), 64 KiB streaming
+    WAL replay, `max_group_bytes` per-row-group split cap (`ADR-0034` amended), `max_index_codes`
+    bitmap value-code cap + zero-ref reclamation, and unified `memory_budget` accounting across
+    conflict tables, bitmap index roots, and key logs (`ADR-0014` amended).
+  - `ISS-0051`: Added proportional L0 `l0_slowdown` commit pacing before `l0_stop` (`ADR-0014`
+    amended), durable `CatalogChange::IndexFailed` persistence across restarts and recovery
+    (`ADR-0030` amended), and insert-only `dirty_bytes` retention revocation + bounded dirty-set
+    shedding (`max_index_dirty_bytes`, `ADR-0017` amended).
+- **ADRs created / amended:** Created `ADR-0054`; amended `ADR-0011`, `ADR-0014`, `ADR-0017`,
+  `ADR-0030`, `ADR-0034`, `ADR-0036`.
+
+## Retrospective
+
+- **What went well:** Ordering `ISS-0072` + `ISS-0080` + `ISS-5we3` first gave every subsequent
+  verification and storage issue a sub-75 s warm `--pre-push` loop and first-class SQL
+  `CHECKPOINT`/`COMPACT` primitives. Building the new verification suites immediately paid for
+  themselves by catching real engine bugs in production code before any user hit them: mixed-scale
+  `Decimal` expression coercion and `LIMIT 0` wire types (`ISS-a1d5`), direct-run `Engine::bulk_load`
+  skipping `Subscription` publication / `next_txn_id` / post-install WAL-rollover synchronization
+  (`ISS-0017`), `BlockCache` shard-capacity shrink races (`ISS-0017`), and pre-existing `--cfg loom`
+  and `RIZZDB_LSM_TINY=1` seed-corpus defects (`ISS-0017`).
+- **What caused friction:** On 2-vCPU cloud devboxes, `check-closeout.py` warm/cold classification
+  still misfires after root-crate edits (`ISS-a1d5`), real-disk `StdVfs` `fsync` tests occasionally
+  cross the 1.0 s fast-tier warning threshold under parallel I/O (`ISS-0043`), and full uncapped
+  debug `cargo nextest run --workspace` (~18–20 min on 2 vCPUs) exceeds the cloud harness's 600 s
+  single-command cap (`ISS-0017`), making `--fast` locally + hosted 4-vCPU `nightly.yml` the right
+  division of labor.
+
 

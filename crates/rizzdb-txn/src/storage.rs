@@ -1157,8 +1157,11 @@ impl EngineInner {
                         if now >= deadline {
                             break;
                         }
-                        let timed_out =
-                            progress.wait_unchanged(seen, deadline.saturating_since(now));
+                        let slice = clock.before_wait(deadline.saturating_since(now));
+                        if slice.is_zero() {
+                            continue;
+                        }
+                        let timed_out = progress.wait_unchanged(seen, slice);
                         if timed_out && progress.generation() == seen && clock.now() == now {
                             // Under `SimClock` when neither storage progress nor a clock advance
                             // occurred during the full real-time wait, do not block indefinitely
@@ -1276,7 +1279,10 @@ impl EngineInner {
             }
             // Sleeps on progress (in slices re-reading the clock) until the stall clears,
             // the help backoff ends or the deadline passes.
-            progress.wait_unchanged(seen, STALL_SLICE);
+            let slice = clock.before_wait(STALL_SLICE);
+            if !slice.is_zero() {
+                progress.wait_unchanged(seen, slice);
+            }
         }
     }
 

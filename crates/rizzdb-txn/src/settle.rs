@@ -213,7 +213,10 @@ impl EngineInner {
             }
             if !progress {
                 // Another holder runs a tree's work: wait for its progress.
-                self.lsm_env.progress.wait_unchanged(seen, SLICE);
+                let slice = self.clock().before_wait(SLICE);
+                if !slice.is_zero() {
+                    self.lsm_env.progress.wait_unchanged(seen, slice);
+                }
             }
         }
     }

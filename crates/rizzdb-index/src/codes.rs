@@ -522,7 +522,7 @@ impl LatestValues {
     }
 
     /// **Test support**: visits every `(seq, code)` with a known latest value.
-    #[cfg(feature = "testing")]
+    #[cfg(all(feature = "testing", not(loom)))]
     pub(crate) fn for_each_known(&self, mut f: impl FnMut(u64, u32)) {
         for (&page_no, page) in &self.pages {
             let base = page_no * PAGE as u64;

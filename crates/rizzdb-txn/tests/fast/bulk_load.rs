@@ -437,3 +437,262 @@ fn bulk_load_concurrent_writers_and_crash_differential() {
         assert_eq!(scan_kv(&reopened, other), final_other);
     }
 }
+
+/// Regression test (`ADR-0003`, `ADR-0051`): direct-run `Engine::bulk_load` advances `next_txn_id`
+/// and publishes `Record::Commit` to active `Engine::subscribe_at_current` subscribers (and
+/// `ShadowValidator`) for both single-record (`<= 5,000` rows) and streamed-batch (`> 5,000` rows)
+/// loads on row and column-primary LSM tables.
+#[test]
+fn bulk_load_publishes_to_commit_stream_subscribers_and_shadow_validator() {
+    use rizzdb_log::{MutationOp, Record};
+    use rizzdb_txn::testing::ShadowValidator;
+
+    for column_primary in [false, true] {
+        let cfg = if column_primary {
+            lsm_config(&["small_t", "large_t", "after_t"])
+        } else {
+            lsm_config(&[])
+        };
+        let vfs = SimVfs::new(if column_primary { 1202 } else { 1201 });
+        let e = Engine::create(shared(&vfs), cfg).unwrap();
+        let mut validator = ShadowValidator::attach(&e).unwrap();
+
+        let (small_t, _) = e.create_table(kv_table("small_t")).unwrap();
+        let (large_t, _) = e.create_table(kv_table("large_t")).unwrap();
+        let (after_t, _) = e.create_table(kv_table("after_t")).unwrap();
+
+        let (sub_base_ts, pin, sub) = e.subscribe_at_current().unwrap();
+        drop(pin);
+
+        // 1. Direct-run path (<= 5,000 rows) with an active commit-stream subscriber.
+        assert_eq!(
+            e.bulk_load(small_t, (1..=64).map(|k| kv_row(k, k * 7)))
+                .unwrap(),
+            64
+        );
+        // 2. Large path (> 5,000 rows) streaming 5,000-row batches so subscribers stay bounded.
+        assert_eq!(
+            e.bulk_load(large_t, (1..=5_200).map(|k| kv_row(k, k + 1)))
+                .unwrap(),
+            5_200
+        );
+        // 3. Ordinary commit immediately afterward must allocate strictly increasing `commit_ts`
+        // and `txn_id`.
+        let mut tx = e.begin();
+        tx.insert(after_t, kv_row(1, 42)).unwrap();
+        let post_ts = tx.commit().unwrap().unwrap();
+
+        validator.drain();
+
+        let mut prev_ts = sub_base_ts;
+        let mut prev_txn_id = None;
+        let mut small_puts = 0usize;
+        let mut large_puts = 0usize;
+        let mut after_puts = 0usize;
+        loop {
+            let batch = sub.take(64);
+            if batch.is_empty() {
+                break;
+            }
+            for published in batch {
+                let Record::Commit(c) = &published.record else {
+                    panic!("expected Record::Commit, got {:?}", published.record);
+                };
+                assert_eq!(c.commit_ts, prev_ts.next(), "non-dense commit_ts");
+                prev_ts = c.commit_ts;
+                if let Some(last_id) = prev_txn_id {
+                    assert!(c.txn_id > last_id, "non-increasing txn_id");
+                }
+                prev_txn_id = Some(c.txn_id);
+                for m in &c.mutations {
+                    if matches!(m.op, MutationOp::Put(_)) {
+                        if m.table == small_t {
+                            small_puts += 1;
+                        } else if m.table == large_t {
+                            large_puts += 1;
+                        } else if m.table == after_t {
+                            after_puts += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sub.cancel();
+        assert_eq!(prev_ts, post_ts);
+        assert_eq!(small_puts, 64);
+        assert_eq!(large_puts, 5_200);
+        assert_eq!(after_puts, 1);
+    }
+}
+
+/// Fast smoke test for extended `rizzdb_model::history` operations (`BulkLoad`, `FtsIndex`,
+/// `JsonBitmapIndex`, `JsonShredded`, and `CREATE`/`DROP`/`TRUNCATE`/`ALTER TABLE`) across
+/// `Reference`, `Lsm`, and `Column` storage, including crash recovery.
+#[test]
+fn extended_model_history_smoke() {
+    use rizzdb_model::Model;
+    use rizzdb_model::history::{HistoryConfig, Op, OpResult, execute, generate};
+
+    let hcfg = HistoryConfig {
+        transactions: 36,
+        max_open: 4,
+        ddl_ratio: 0.05,
+        json_shredded: true,
+        fts_ratio: 0.45,
+        json_bitmap_ratio: 0.45,
+        extra_table_ratio: 0.25,
+        ..HistoryConfig::default()
+    };
+
+    // Pick a deterministic seed that exercises live FTS, live JSON bitmap, BulkLoad, Truncate, and Drop.
+    let (seed, ops, expected) = (0..128u64)
+        .find_map(|s| {
+            let ops = generate(s, &hcfg);
+            let ok_shape = ops.iter().any(|o| matches!(o, Op::BulkLoadExtra { .. }))
+                && ops.iter().any(|o| matches!(o, Op::TruncateExtraTable))
+                && ops.iter().any(|o| matches!(o, Op::DropExtraTable));
+            if !ok_shape {
+                return None;
+            }
+            let mut model = Model::new();
+            let expected = execute(&mut model, &ops);
+            model.check_invariants();
+            let live_fts = ops
+                .iter()
+                .zip(&expected)
+                .any(|(o, r)| matches!((o, r), (Op::FtsSearch { .. }, OpResult::DocIds(_))));
+            let live_jbm = ops
+                .iter()
+                .zip(&expected)
+                .any(|(o, r)| matches!((o, r), (Op::JsonBitmapQuery { .. }, OpResult::Rows(_))));
+            (live_fts && live_jbm).then_some((s, ops, expected))
+        })
+        .expect("seed exercising all extended model ops");
+
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let clock = rizzdb_txn::SimClock::new();
+        let seeded_exec = rizzdb_txn::SeededExecutor::new(seed, clock.clone());
+        let mut cfg = EngineConfig {
+            row_storage: storage,
+            clock: clock.clone(),
+            maintenance: rizzdb_txn::Maintenance::Executor(seeded_exec.clone()),
+            lsm: LsmConfig::tiny(),
+            ..EngineConfig::default()
+        };
+        if storage == RowStorage::Column {
+            crate::common::small_column_blocks(&mut cfg);
+        }
+        let vfs = SimVfs::new(seed ^ 0x777);
+        let engine = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+        let mut target = crate::common::EngineTarget::new(&engine);
+        let mut stepped = 0u64;
+        let actual = rizzdb_model::history::execute_steps(&mut target, &ops, |_, _| {
+            stepped += seeded_exec.run_steps(2);
+        });
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "storage={storage:?} op {i}: {:?}", ops[i]);
+        }
+        assert!(target.fts_searches > 0);
+        assert!(target.json_bitmap_reads + target.json_bitmap_fallbacks > 0);
+        assert!(target.bulk_loads > 0);
+        if storage != RowStorage::Reference {
+            assert!(
+                stepped > 0,
+                "expected SeededExecutor::run_steps to step tasks"
+            );
+        }
+
+        let live_items = engine.begin_read_only().scan(TableId::ZERO).unwrap();
+        let crashed = vfs.crash(seed ^ 0x888);
+        drop(target);
+        drop(engine);
+        cfg.maintenance =
+            rizzdb_txn::Maintenance::Executor(rizzdb_txn::SeededExecutor::new(seed ^ 0x999, clock));
+        let reopened = Engine::open(shared(&crashed), cfg).unwrap();
+        assert_eq!(
+            reopened.begin_read_only().scan(TableId::ZERO).unwrap(),
+            live_items
+        );
+    }
+}
+
+/// Fast smoke test for the black-box multi-threaded Snapshot Isolation concurrency history checker
+/// across `Reference`, `Lsm`, and `Column` storage (`ADR-0002`, `ADR-0003`).
+#[test]
+fn snapshot_isolation_blackbox_concurrency_history_smoke() {
+    for (idx, storage) in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column]
+        .into_iter()
+        .enumerate()
+    {
+        crate::common::si_checker::run_si_concurrency_history_check(
+            0x5100 + idx as u64,
+            storage,
+            4,
+            12,
+        );
+    }
+}
+
+/// Direct-run `Engine::bulk_load` (`ADR-0003`, `ADR-0051`):
+/// 1. If creating the next WAL segment (`wal-*.log`) fails *after* `MANIFEST-*` has already
+///    durably installed `load_ts`, `bulk_load` completes in-memory LSM + subscriber + `visible_ts`
+///    publication and poisons the engine so live reads match post-crash recovery.
+/// 2. An already-poisoned engine rejects subsequent `bulk_load` calls with `Err(Error::Poisoned)`
+///    without modifying `MANIFEST-*`.
+#[test]
+fn bulk_load_poison_and_post_install_wal_rollover_failure_stay_consistent() {
+    let vfs = SimVfs::new(0x5150);
+    let make_cfg = || EngineConfig {
+        row_storage: RowStorage::Lsm,
+        wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+        lsm: LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(shared(&vfs), make_cfg()).unwrap();
+    let (t1, _) = e.create_table(kv_table("bulk_wal_fail_1")).unwrap();
+    let (t2, _) = e.create_table(kv_table("bulk_wal_fail_2")).unwrap();
+    let (_, pin, sub) = e.subscribe_at_current().unwrap();
+    drop(pin);
+
+    // Fail `vfs.create("wal-...")` so `bulk_load_write`, `write_system_file`, and
+    // `manifest.install_edit` all succeed on disk, and only `advance_for_bulk_load`'s post-install
+    // WAL segment rollover fails!
+    vfs.fail_creates_matching("wal-");
+    let loaded = e
+        .bulk_load(t1, (0..12i64).map(|k| kv_row(k, k * 10)))
+        .unwrap();
+    assert_eq!(loaded, 12);
+    assert!(
+        e.poisoned(),
+        "post-install WAL rollover failure must poison engine"
+    );
+
+    // Live read-only snapshot and commit-stream subscriber see all 12 durable rows!
+    assert_eq!(e.begin_read_only().scan(t1).unwrap().len(), 12);
+    let batch = sub.take(16);
+    assert_eq!(batch.len(), 1);
+    match &batch[0].record {
+        rizzdb_log::Record::Commit(c) => assert_eq!(c.mutations.len(), 12),
+        other => panic!("expected 12-row commit notification, got {other:?}"),
+    }
+    sub.cancel();
+
+    // Subsequent `bulk_load` on the poisoned engine fails immediately with `Error::Poisoned`
+    // without touching `t2` in `MANIFEST-*`.
+    vfs.clear_faults();
+    let err = e
+        .bulk_load(t2, (0..5i64).map(|k| kv_row(k, k)))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Poisoned),
+        "expected Poisoned, got {err:?}"
+    );
+    drop(sub);
+    drop(e);
+
+    // Crash and reopen: recovered disk state matches live state (`t1` has 12 rows, `t2` has 0).
+    let reopened = Engine::open(shared(&vfs.crash(0x5151)), make_cfg()).unwrap();
+    let ro = reopened.begin_read_only();
+    assert_eq!(ro.scan(t1).unwrap().len(), 12);
+    assert_eq!(ro.scan(t2).unwrap().len(), 0);
+}

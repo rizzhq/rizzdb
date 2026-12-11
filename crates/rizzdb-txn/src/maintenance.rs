@@ -73,6 +73,7 @@ impl EngineInner {
 
     /// One step of `rep`; the caller holds its maintenance mutex.
     fn maintain_locked(&self, rep: RepId) -> Step {
+        rizzdb_base::locks::assert_held(locks::rank::MAINTENANCE, "maintain_locked");
         let RepId::Index(i) = rep;
         let progress = self
             .index_state(i)

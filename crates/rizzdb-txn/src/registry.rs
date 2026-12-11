@@ -856,10 +856,8 @@ mod loom_tests {
 
     const LIMIT: Duration = Duration::from_secs(1);
 
-    fn model(f: impl Fn() + Sync + Send + 'static) {
-        let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(3);
-        builder.check(f);
+    fn model(name: &str, f: impl Fn() + Sync + Send + 'static) {
+        rizzdb_base::sync::check_model(name, 4, f);
     }
 
     /// A registry with an expired read-write pin at 1 (`visible_ts` 1, clock past the limit).
@@ -883,7 +881,7 @@ mod loom_tests {
     /// read-write pin is concurrently excluded by `horizons()`.
     #[test]
     fn loom_pin_never_below_concurrent_horizon() {
-        model(|| {
+        model("registry_pin_never_below_concurrent_horizon", || {
             let (visible, r, clock, expired) = with_expired_pin();
             let (v1, r1, c1) = (visible.clone(), r.clone(), clock.clone());
             let pinner = loom::thread::spawn(move || {
@@ -908,7 +906,7 @@ mod loom_tests {
     /// an expired pin is excluded (by GC or by its owner).
     #[test]
     fn loom_horizon_is_monotonic() {
-        model(|| {
+        model("registry_horizon_is_monotonic", || {
             let (visible, r, clock, expired) = with_expired_pin();
             let expired = Arc::new(expired);
             let (v1, r1, c1) = (visible.clone(), r.clone(), clock.clone());
@@ -934,5 +932,73 @@ mod loom_tests {
             assert!(third.version >= second.version && third.conflict >= second.conflict);
             assert_eq!(third.version, Timestamp::new(2));
         });
+    }
+
+    /// (c) Maintenance pins (`PinKind::Maintenance`) are immune to `max_rw_age` exclusion while
+    /// expired `ReadWrite` pins are concurrently excluded/dropped and young `ReadOnly` pins
+    /// arrive: `horizons.version` never advances past the live maintenance pin, `horizons.conflict`
+    /// advances once no young `ReadWrite` pin holds it back, and dropping every pin leaves all
+    /// age counters at zero.
+    #[test]
+    fn loom_registry_concurrent_pin_exclude_and_drop_horizons() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        rizzdb_base::sync::check_builder(
+            "registry_concurrent_pin_exclude_and_drop_horizons",
+            builder,
+            4,
+            || {
+                let clock = SimClock::new();
+                let visible = Arc::new(AtomicU64::new(1));
+                let r = SnapshotRegistry::new();
+                let expired_rw =
+                    SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
+                let maint = SnapshotRegistry::pin_current(
+                    &r,
+                    &visible,
+                    PinKind::Maintenance(MaintenancePurpose::Build),
+                    &*clock,
+                );
+                clock.advance(LIMIT * 3);
+                visible.store(3, Ordering::Release);
+
+                let (v1, r1, c1) = (visible.clone(), r.clone(), clock.clone());
+                let ro_worker = loom::thread::spawn(move || {
+                    let ro = SnapshotRegistry::pin_current(&r1, &v1, PinKind::ReadOnly, &*c1);
+                    assert_eq!(ro.ts(), Timestamp::new(3));
+                    assert!(!ro.excluded());
+                    drop(ro);
+                });
+
+                let (v2, r2) = (visible.clone(), r.clone());
+                let rw_owner = loom::thread::spawn(move || {
+                    r2.exclude(&expired_rw, &v2);
+                    assert!(expired_rw.excluded());
+                    drop(expired_rw);
+                });
+
+                let mid = r.horizons(&visible, clock.now(), LIMIT);
+                assert!(!maint.excluded(), "maintenance pin must never be excluded");
+                assert_eq!(
+                    mid.version,
+                    Timestamp::new(1),
+                    "version horizon protected by maintenance pin: {mid:?}"
+                );
+                assert_eq!(
+                    mid.conflict,
+                    Timestamp::new(3),
+                    "expired ReadWrite pin must not hold back conflict horizon: {mid:?}"
+                );
+
+                ro_worker.join().unwrap();
+                rw_owner.join().unwrap();
+                drop(maint);
+
+                let after = r.horizons(&visible, clock.now(), LIMIT);
+                assert_eq!(after.version, Timestamp::new(3));
+                assert_eq!(after.conflict, Timestamp::new(3));
+                assert_eq!(r.ages(clock.now()), PinAges::default());
+            },
+        );
     }
 }

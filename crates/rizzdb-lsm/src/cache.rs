@@ -31,12 +31,12 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use rizzdb_log::files::FileId;
 
 use crate::group::CheckedChunk;
+use crate::memtable::sync::{AtomicU64, Mutex, MutexGuard, Ordering, lock};
 use crate::run::Block;
 
 /// Shards of a cache.
@@ -302,7 +302,7 @@ pub struct BlockCache {
     filter_negatives: AtomicU64,
     filter_false_positives: AtomicU64,
     /// Lazy value decodes of the blocks read through this cache (shared with the blocks).
-    entry_values_decoded: std::sync::Arc<AtomicU64>,
+    entry_values_decoded: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// [`CacheStats::column_values_decoded`].
     column_values_decoded: AtomicU64,
     /// [`CacheStats::chunks_read`].
@@ -406,9 +406,7 @@ impl BlockCache {
         // Below SHARDS.
         #[allow(clippy::cast_possible_truncation)]
         let i = (h % self.shards.len() as u64) as usize;
-        self.shards[i]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.shards[i])
     }
 
     /// The block at `offset` of `file`, if cached (it becomes the most recently used).
@@ -431,9 +429,9 @@ impl BlockCache {
 
     fn get_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
-        let shard_cap = self.shard_capacity();
         let (found, evicted) = {
             let mut s = self.shard(&key);
+            let shard_cap = self.shard_capacity();
             let found = s.touch(key);
             let evicted = if s.bytes > shard_cap {
                 s.evict_to(shard_cap)
@@ -498,15 +496,15 @@ impl BlockCache {
 
     fn insert_entry(&self, key: Key, entry: Entry) {
         self.check_allowed();
-        let shard_cap = self.shard_capacity();
         let c = entry.charge();
-        if c > shard_cap {
-            return;
-        }
         let evicted;
         let replaced;
         {
             let mut s = self.shard(&key);
+            let shard_cap = self.shard_capacity();
+            if c > shard_cap {
+                return;
+            }
             replaced = s.insert(key, entry, c);
             evicted = s.evict_to(shard_cap);
         }
@@ -536,18 +534,23 @@ impl BlockCache {
     pub fn set_effective_capacity(&self, capacity: u64) {
         let target_shard =
             (capacity / self.shards.len() as u64).min(self.configured_shard_capacity);
-        if self.effective_shard_capacity.load(Ordering::Relaxed) == target_shard {
+        if self.effective_shard_capacity.load(Ordering::Acquire) == target_shard {
             return;
         }
         self.check_allowed();
         let prev = self
             .effective_shard_capacity
-            .swap(target_shard, Ordering::Relaxed);
+            .swap(target_shard, Ordering::AcqRel);
         if target_shard < prev {
             for shard in &self.shards {
                 let evicted = {
-                    let mut s = shard.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.evict_to(target_shard)
+                    let mut s = lock(shard);
+                    let cap = self.shard_capacity();
+                    if s.bytes > cap {
+                        s.evict_to(cap)
+                    } else {
+                        Vec::new()
+                    }
                 };
                 if !evicted.is_empty() {
                     self.evictions
@@ -562,7 +565,7 @@ impl BlockCache {
     pub fn stats(&self) -> CacheStats {
         let (mut bytes, mut blocks) = (0, 0);
         for s in &self.shards {
-            let s = s.lock().unwrap_or_else(PoisonError::into_inner);
+            let s = lock(s);
             bytes += s.bytes;
             blocks += s.map.len() as u64;
         }
@@ -576,7 +579,9 @@ impl BlockCache {
             filter_probes: self.filter_probes.load(Ordering::Relaxed),
             filter_negatives: self.filter_negatives.load(Ordering::Relaxed),
             filter_false_positives: self.filter_false_positives.load(Ordering::Relaxed),
-            entry_values_decoded: self.entry_values_decoded.load(Ordering::Relaxed),
+            entry_values_decoded: self
+                .entry_values_decoded
+                .load(std::sync::atomic::Ordering::Relaxed),
             column_values_decoded: self.column_values_decoded.load(Ordering::Relaxed),
             chunks_read: self.chunks_read.load(Ordering::Relaxed),
         }
@@ -596,7 +601,7 @@ impl BlockCache {
 
     /// The counter the blocks a run reads through this cache count their lazy value decodes
     /// in ([`CacheStats::entry_values_decoded`]).
-    pub fn entry_values_counter(&self) -> std::sync::Arc<AtomicU64> {
+    pub fn entry_values_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.entry_values_decoded.clone()
     }
 
@@ -615,7 +620,7 @@ impl BlockCache {
 
     /// The effective capacity of one shard in charged bytes.
     pub fn shard_capacity(&self) -> u64 {
-        self.effective_shard_capacity.load(Ordering::Relaxed)
+        self.effective_shard_capacity.load(Ordering::Acquire)
     }
 
     /// The effective capacity of all shards in charged bytes.
@@ -857,5 +862,53 @@ mod tests {
         assert_eq!(cache.configured_capacity(), 4 * c);
         cache.insert(f, 5, block(4));
         assert_eq!(cache.stats().blocks, 1);
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::memtable::sync::check_model;
+
+    #[test]
+    fn loom_block_cache_concurrent_miss_insert_evict_and_shrink() {
+        check_model(
+            "block_cache_concurrent_miss_insert_evict_and_shrink",
+            2,
+            4,
+            || {
+                let b0 = super::tests::block(4);
+                let b1 = super::tests::block(4);
+                let c = charge(&b0);
+                let cache = loom::sync::Arc::new(BlockCache::with_shards(2 * c, 1));
+
+                let c1 = loom::sync::Arc::clone(&cache);
+                let reader_inserter = loom::thread::spawn(move || {
+                    if c1.get(FileId(1), 0).is_none() {
+                        c1.insert(FileId(1), 0, b0);
+                    }
+                    if c1.get(FileId(2), 0).is_none() {
+                        c1.insert(FileId(2), 0, b1);
+                    }
+                });
+
+                let c2 = loom::sync::Arc::clone(&cache);
+                let evictor_and_shrinker = loom::thread::spawn(move || {
+                    c2.set_effective_capacity(c);
+                    c2.evict_file(FileId(1), [(0, 0)]);
+                });
+
+                reader_inserter.join().unwrap();
+                evictor_and_shrinker.join().unwrap();
+
+                let s = cache.stats();
+                assert_eq!(cache.capacity(), c);
+                assert!(
+                    s.bytes <= c && s.blocks <= 1,
+                    "cache exceeded shrunk effective capacity: {s:?} vs {c}"
+                );
+                assert_eq!(s.bytes, s.blocks * c, "exact shard byte accounting: {s:?}");
+            },
+        );
     }
 }

@@ -246,6 +246,20 @@ pub fn assert_not_held(ranks: &[u8], what: &str) {
     let _ = (ranks, what);
 }
 
+/// Asserts (debug builds) that this thread currently holds a lock of `rank` (`ADR-0019`).
+pub fn assert_held(rank: u8, what: &str) {
+    #[cfg(all(debug_assertions, not(loom)))]
+    HELD.with(|held| {
+        let held = held.borrow();
+        assert!(
+            held.contains(&rank),
+            "engine bug: {what} without holding rank {rank} (held: {held:?})"
+        );
+    });
+    #[cfg(not(all(debug_assertions, not(loom))))]
+    let _ = (rank, what);
+}
+
 impl Drop for RankGuard {
     #[inline]
     fn drop(&mut self) {
@@ -902,5 +916,23 @@ mod tests {
     fn assert_not_held_panics_for_a_held_rank() {
         let _commit = ranked(rank::COMMIT);
         assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "the manifest");
+    }
+
+    /// `assert_held` succeeds when the named rank is anywhere on the thread's held stack.
+    #[test]
+    fn assert_held_succeeds_while_rank_is_held() {
+        let _maint = ranked(rank::MAINTENANCE);
+        let _commit = ranked(rank::COMMIT);
+        assert_held(rank::MAINTENANCE, "maintenance work");
+        assert_held(rank::COMMIT, "commit work");
+    }
+
+    /// `assert_held` panics when the required rank is not held (debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "engine bug: checkpoint_holding_run without holding rank 1")]
+    fn assert_held_panics_when_rank_is_missing() {
+        let _maint = ranked(rank::MAINTENANCE);
+        assert_held(rank::CHECKPOINT_RUN, "checkpoint_holding_run");
     }
 }

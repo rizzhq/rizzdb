@@ -18,7 +18,7 @@ oracle belongs in `diff`/`slow`.
 | **End-to-end suite** | `tests/suite/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 500 ms`, warn `1 s`, hard fail `5 s` | Public facade, SQL, pgwire, HTTP/demo/OTel/events lifecycles using minimal synthetic schemas/fixtures |
 | **Differential & oracle** | `tests/diff/` (grouped binary), `[profile.differentials]` | Full `check-closeout.py`, `nightly.yml` (`full` + `differentials`) | Multi-second OK | Multi-storage (`lsm`/`column`) randomized oracles, model-vs-engine equivalence sweeps, release differential checks |
 | **Slow / stress / exhaustive** | `tests/slow/`, `mod slow`, or `slow_` prefix | Full `check-closeout.py`, `nightly.yml` (`full`, `lsm-tiny`, `storage-column`) | Multi-second OK | Exhaustive crash-at-every-operation loops, full-buffer bit-flip proptests, high-thread OS races, large-scale/memory-bound checks |
-| **Loom** | `loom_*` unit tests (`--cfg loom --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Atomic publication, lock-free handoff, and reader-exclusion state-space models (`rizzdb-txn`, `rizzdb-lsm`, `rizzdb-index`) |
+| **Loom** | `loom_*` unit tests (`--cfg loom --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Atomic publication, lock-free handoff, and reader-exclusion state-space models (`rizzdb-log`, `rizzdb-txn`, `rizzdb-lsm`, `rizzdb-index`) |
 | **Crash campaign** | `scripts/crash-campaign.py` | At issue close when touching durability/recovery, `crash-campaign.yml` | Minutes | Randomized multi-seed crash/restart/fault-injection campaigns |
 
 ### Multi-storage oracle rule

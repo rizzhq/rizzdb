@@ -79,8 +79,8 @@ fn position(log: &[Event], e: Event) -> Option<usize> {
 }
 
 #[test]
-fn close_races_commit() {
-    loom::model(|| {
+fn loom_close_races_commit() {
+    rizzdb_base::sync::check_model("close_races_commit", 4, || {
         let model = Arc::new(Model::new());
         let m = model.clone();
         let committer = loom::thread::spawn(move || m.commit());
@@ -114,8 +114,8 @@ fn close_races_commit() {
 }
 
 #[test]
-fn close_races_task_entry() {
-    loom::model(|| {
+fn loom_close_races_task_entry() {
+    rizzdb_base::sync::check_model("close_races_task_entry", 4, || {
         let model = Arc::new(Model::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (m, s) = (model.clone(), stop.clone());
@@ -141,5 +141,82 @@ fn close_races_task_entry() {
             "no storage step starts after the barrier: {log:?}"
         );
         assert_eq!(log.last(), Some(&Event::Seal), "{log:?}");
+    });
+}
+
+/// Online backup `FileHold` racing retired-file cleanup and engine close (`ADR-0039`, `ADR-0040`):
+/// a backup thread enters `CloseState`, takes a `Checkpointer::hold()`, verifies the held file on
+/// disk while a concurrent maintenance worker retires that file and runs `cleanup()`, and races
+/// `CloseState::close()`.
+#[test]
+fn loom_backup_hold_races_cleanup_and_close() {
+    use rizzdb_core::{Timestamp, TxnId};
+    use rizzdb_log::checkpoint::bootstrap;
+    use rizzdb_log::components::write_system_file;
+    use rizzdb_log::files::{FileKind, file_name};
+    use rizzdb_log::manifest::{EditOp, ManifestEdit};
+    use rizzdb_log::{CatalogHistory, Checkpointer, SimVfs, Vfs};
+
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    rizzdb_base::sync::check_builder("backup_hold_races_cleanup_and_close", builder, 4, || {
+        let sim = SimVfs::new(19);
+        let vfs: std::sync::Arc<dyn Vfs> = std::sync::Arc::new(sim.clone());
+        let ckpt = bootstrap(std::sync::Arc::clone(&vfs)).unwrap();
+
+        let close = Arc::new(CloseState::default());
+        let manifest = Arc::new(Mutex::new(ckpt));
+
+        // Backup thread: enters CloseState gate, acquires FileHold under manifest mutex, reads
+        // its held manifest's system file outside manifest mutex, then drops FileHold.
+        let (cb, mb, sb) = (close.clone(), manifest.clone(), sim.clone());
+        let backup = loom::thread::spawn(move || -> Result<bool> {
+            let _gate = cb.enter()?;
+            let hold = lock(&mb).hold();
+            let held_id = hold.manifest().system.file.unwrap().id;
+            let held_file = file_name(held_id, FileKind::System);
+            let present = sb.exists(&held_file).unwrap();
+            drop(hold);
+            Ok(present)
+        });
+
+        // Maintenance / checkpoint cleanup thread: enters CloseState gate, installs new system
+        // file retiring the prior one, yields, and runs `cleanup()` in a second manifest hold.
+        let (cm, mm, vm) = (close.clone(), manifest.clone(), std::sync::Arc::clone(&vfs));
+        let maint = loom::thread::spawn(move || {
+            let Ok(_gate) = cm.enter() else {
+                return;
+            };
+            {
+                let mut guard: rizzdb_base::sync::MutexGuard<'_, Checkpointer> = lock(&mm);
+                let next_id = guard.allocate().unwrap();
+                let sys = write_system_file(
+                    vm.as_ref(),
+                    next_id,
+                    Timestamp::new(2),
+                    TxnId::new(1),
+                    &CatalogHistory::default(),
+                )
+                .unwrap();
+                vm.sync_dir().unwrap();
+                let out = guard
+                    .install_edit(&ManifestEdit::new(vec![EditOp::Checkpoint {
+                        checkpoint_ts: Timestamp::new(2),
+                        system: sys,
+                    }]))
+                    .unwrap();
+                guard.retire_queue().retire_all(out.unreferenced);
+            }
+            lock(&mm).cleanup();
+        });
+
+        close.close();
+        maint.join().unwrap();
+        match backup.join().unwrap() {
+            Ok(present) => assert!(present, "held file vanished during live backup"),
+            Err(Error::Closed) => {}
+            Err(other) => panic!("unexpected backup error: {other:?}"),
+        }
+        assert!(matches!(close.check(), Err(Error::Closed)));
     });
 }

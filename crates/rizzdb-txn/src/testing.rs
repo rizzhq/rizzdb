@@ -234,17 +234,44 @@ impl Drop for ShadowValidator {
     }
 }
 
+/// **Test only:** individual read operation classes that [`ReadFaults`] can fault in isolation
+/// (`ReadFaults::fail_op`, `ReadFaults::fail_op_times`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadOp {
+    /// `TableReader::get`.
+    Get,
+    /// `TableReader::get_by_key`.
+    GetByKey,
+    /// `TableReader::key_owner` (primary-key uniqueness probe).
+    KeyOwner,
+    /// `TableReader::index_probe` (unique secondary-index probe).
+    IndexProbe,
+    /// `TableReader::{index_entries, index_entries_rev, index_entries_count}`.
+    IndexScan,
+    /// `TableReader::{key_entries, key_entries_rev, key_range}`.
+    KeyScan,
+    /// `TableReader::multi_get`.
+    MultiGet,
+    /// `TableReader::{scan, scan_filtered, scan_with_json, scan_columns_owned}` and chunk steps.
+    Scan,
+    /// `Gc::retained_values`.
+    RetainedValues,
+    /// `DurableComponent::write_checkpoint`.
+    WriteCheckpoint,
+}
+
 /// **Test only:** read-error injection for one table. Set as `TestHooks::read_faults`: the
 /// engine wraps the named table's authority (at creation and at recovery) in an authority that
-/// delegates everything and, while armed, fails every read (`get`, `get_by_key`, `key_owner`,
-/// `scan_chunk`, `scan_key_range`, `retained_values`, and `write_checkpoint`, which reads) with
-/// `StorageCorrupted`, and the commit admission check ([`crate::ApplySink::admit_write`]) with
-/// `Io`. The reference and columnar authorities themselves never fail.
+/// delegates everything and, while armed globally (`fail_reads`) or per [`ReadOp`] (`fail_op` /
+/// `fail_op_times`), fails matching reads with `StorageCorrupted`, and the commit admission check
+/// ([`crate::ApplySink::admit_write`]) with `Io`.
 #[doc(hidden)]
 pub struct ReadFaults {
     table: String,
     reads: std::sync::atomic::AtomicBool,
     admit: std::sync::atomic::AtomicBool,
+    ops: std::sync::Mutex<std::collections::BTreeMap<ReadOp, Option<u64>>>,
     failures: std::sync::atomic::AtomicU64,
     on_read: std::sync::Mutex<Option<ReadHook>>,
     on_admit: std::sync::Mutex<Option<ReadHook>>,
@@ -252,6 +279,117 @@ pub struct ReadFaults {
 
 /// Runs inside a faulted read, before it fails (deterministic interleavings).
 pub type ReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// **Test only:** runs outside every lock immediately before each attach attempt of a synchronous
+/// representation handover (`TestHooks::before_attach`), receiving `(rep, attempt)` (`1..=3`).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BeforeAttachHook {
+    hook: std::sync::Mutex<Option<BeforeAttachFn>>,
+}
+
+/// The closure of a [`BeforeAttachHook`]: `(rep, attempt)` (`1`-indexed attach attempt).
+pub type BeforeAttachFn = std::sync::Arc<dyn Fn(crate::RepId, u32) + Send + Sync>;
+
+impl std::fmt::Debug for BeforeAttachHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BeforeAttachHook").finish_non_exhaustive()
+    }
+}
+
+impl BeforeAttachHook {
+    /// An unset hook, to pass in `TestHooks::before_attach` and configure once the engine exists.
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::default()
+    }
+
+    /// Sets (`Some`) or clears (`None`) the closure.
+    pub fn set(&self, hook: Option<BeforeAttachFn>) {
+        *self
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Runs the closure, if set, without holding the hook's mutex.
+    pub(crate) fn run(&self, rep: crate::RepId, attempt: u32) {
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(rep, attempt);
+        }
+    }
+}
+
+/// **Test only:** deterministic clock for simulation and crash tests that may halt `SimVfs`
+/// (`ADR-0011`, `ADR-0017`). Before `vfs.halted()`, time tracks a real [`crate::SystemClock`]
+/// plus any manual [`SimHaltClock::advance`] offset so multi-threaded background waits behave
+/// normally; once `vfs.halted()` is reached, [`crate::Clock::before_wait`] advances simulated
+/// time by `halt_step` (waking any registered `on_advance` waiters) and returns
+/// `Duration::ZERO`, so 60 s `stall_timeout` waits on a halted device complete deterministically
+/// without real-time sleeps.
+#[doc(hidden)]
+pub struct SimHaltClock {
+    system: crate::SystemClock,
+    sim: std::sync::Arc<rizzdb_base::clock::SimClock>,
+    vfs: rizzdb_log::SimVfs,
+    halt_step: std::time::Duration,
+}
+
+impl std::fmt::Debug for SimHaltClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimHaltClock")
+            .field("halt_step", &self.halt_step)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SimHaltClock {
+    /// A halt-aware test clock advancing by `5 s` per post-halt wait step.
+    pub fn new(vfs: rizzdb_log::SimVfs) -> std::sync::Arc<Self> {
+        Self::with_step(vfs, std::time::Duration::from_secs(5))
+    }
+
+    /// A halt-aware test clock advancing by `halt_step` (at least `1 ms`) per post-halt wait.
+    pub fn with_step(
+        vfs: rizzdb_log::SimVfs,
+        halt_step: std::time::Duration,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            system: crate::SystemClock::new(),
+            sim: rizzdb_base::clock::SimClock::new(),
+            vfs,
+            halt_step: halt_step.max(std::time::Duration::from_millis(1)),
+        })
+    }
+
+    /// Manually advances the simulated offset by `d` and wakes registered clock listeners.
+    pub fn advance(&self, d: std::time::Duration) {
+        self.sim.advance(d);
+    }
+}
+
+impl crate::Clock for SimHaltClock {
+    fn now(&self) -> crate::MonoTime {
+        crate::MonoTime(self.system.now().0.saturating_add(self.sim.now().0))
+    }
+
+    fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
+        self.sim.on_advance(wake);
+    }
+
+    fn before_wait(&self, max: std::time::Duration) -> std::time::Duration {
+        if self.vfs.halted() {
+            self.sim.advance(self.halt_step);
+            std::time::Duration::ZERO
+        } else {
+            max
+        }
+    }
+}
 
 /// **Test only:** runs before and after each index root a facet read (`facet_counts_filtered`,
 /// `bitmap_scan`, `facet_candidates`) captures, with the index's id and the [`FacetCapture`]
@@ -328,6 +466,7 @@ impl ReadFaults {
             table: table.to_owned(),
             reads: std::sync::atomic::AtomicBool::new(false),
             admit: std::sync::atomic::AtomicBool::new(false),
+            ops: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             failures: std::sync::atomic::AtomicU64::new(0),
             on_read: std::sync::Mutex::new(None),
             on_admit: std::sync::Mutex::new(None),
@@ -351,9 +490,44 @@ impl ReadFaults {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
-    /// Arms or disarms the read faults.
+    /// Arms or disarms all read faults.
     pub fn fail_reads(&self, on: bool) {
         self.reads.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Arms (`on = true`, persistent) or disarms (`on = false`) read faults for a single
+    /// [`ReadOp`] without affecting other read methods on the table.
+    pub fn fail_op(&self, op: ReadOp, on: bool) {
+        let mut ops = self
+            .ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if on {
+            ops.insert(op, None);
+        } else {
+            ops.remove(&op);
+        }
+    }
+
+    /// Arms `op` to fail the next `count` calls (`count == 0` disarms `op`).
+    pub fn fail_op_times(&self, op: ReadOp, count: u64) {
+        let mut ops = self
+            .ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if count == 0 {
+            ops.remove(&op);
+        } else {
+            ops.insert(op, Some(count));
+        }
+    }
+
+    /// Clears all per-method [`ReadOp`] faults.
+    pub fn clear_ops(&self) {
+        self.ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Arms or disarms the admission fault (`Io` from `Txn::commit`'s `prepare`).
@@ -375,8 +549,29 @@ impl ReadFaults {
         }
     }
 
-    fn check_read(&self) -> Result<()> {
+    fn should_fail_op(&self, op: ReadOp) -> bool {
         if self.reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let mut ops = self
+            .ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match ops.get_mut(&op) {
+            None => false,
+            Some(None) => true,
+            Some(Some(rem)) => {
+                *rem -= 1;
+                if *rem == 0 {
+                    ops.remove(&op);
+                }
+                true
+            }
+        }
+    }
+
+    fn check_op(&self, op: ReadOp) -> Result<()> {
+        if self.should_fail_op(op) {
             let hook = self
                 .on_read
                 .lock()
@@ -435,7 +630,7 @@ impl crate::Table {
 mod faulty {
     use rizzdb_core::{ColumnId, IndexId, Result, Row, RowId, Timestamp, Value};
 
-    use super::FaultyTable;
+    use super::{FaultyTable, ReadOp};
     use crate::authority::{
         Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
     };
@@ -445,16 +640,16 @@ mod faulty {
         RowIdRange, TableReader,
     };
 
-    /// A chunked read whose every chunk checks the read fault (`scan` and `key_range` cursors
-    /// alike).
+    /// A chunked read whose every chunk checks `op` (`scan` and `key_range` cursors).
     struct FaultyCursor<'a> {
         inner: Box<dyn ChunkedRead + 'a>,
         faults: &'a super::ReadFaults,
+        op: ReadOp,
     }
 
     impl ChunkedRead for FaultyCursor<'_> {
         fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
-            self.faults.check_read()?;
+            self.faults.check_op(self.op)?;
             self.inner.next_chunk(max)
         }
     }
@@ -463,11 +658,12 @@ mod faulty {
     struct OwnedFaultyCursor {
         inner: Box<dyn ChunkedRead + Send>,
         faults: std::sync::Arc<super::ReadFaults>,
+        op: ReadOp,
     }
 
     impl ChunkedRead for OwnedFaultyCursor {
         fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
-            self.faults.check_read()?;
+            self.faults.check_op(self.op)?;
             self.inner.next_chunk(max)
         }
     }
@@ -477,7 +673,7 @@ mod faulty {
             self.reader.lower()
         }
         fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::Get)?;
             self.reader.get(ts, id)
         }
         fn get_by_key(
@@ -485,11 +681,11 @@ mod faulty {
             ts: Timestamp,
             key: &rizzdb_core::Key,
         ) -> Result<Option<(RowId, Row)>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::GetByKey)?;
             self.reader.get_by_key(ts, key)
         }
         fn key_owner(&self, ts: Timestamp, key: &rizzdb_core::Key) -> Result<Option<RowId>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::KeyOwner)?;
             self.reader.key_owner(ts, key)
         }
         fn index_probe(
@@ -498,7 +694,7 @@ mod faulty {
             index: IndexId,
             prefix: &rizzdb_core::Key,
         ) -> Result<Option<RowId>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::IndexProbe)?;
             self.reader.index_probe(ts, index, prefix)
         }
         fn index_entries(
@@ -509,7 +705,7 @@ mod faulty {
             after: Option<&rizzdb_core::Key>,
             max: usize,
         ) -> Result<IndexChunk> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::IndexScan)?;
             self.reader.index_entries(ts, index, range, after, max)
         }
         fn index_entries_rev(
@@ -520,7 +716,7 @@ mod faulty {
             before: Option<&rizzdb_core::Key>,
             max: usize,
         ) -> Result<IndexChunk> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::IndexScan)?;
             self.reader.index_entries_rev(ts, index, range, before, max)
         }
         fn index_entries_count(
@@ -530,7 +726,7 @@ mod faulty {
             range: &rizzdb_core::KeyRange,
             shadowed: Option<&std::collections::HashSet<RowId>>,
         ) -> Result<u64> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::IndexScan)?;
             self.reader.index_entries_count(ts, index, range, shadowed)
         }
         fn key_entries(
@@ -540,7 +736,7 @@ mod faulty {
             after: Option<&rizzdb_core::Key>,
             max: usize,
         ) -> Result<IndexChunk> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::KeyScan)?;
             self.reader.key_entries(ts, range, after, max)
         }
         fn key_entries_rev(
@@ -550,7 +746,7 @@ mod faulty {
             before: Option<&rizzdb_core::Key>,
             max: usize,
         ) -> Result<IndexChunk> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::KeyScan)?;
             self.reader.key_entries_rev(ts, range, before, max)
         }
         fn multi_get(
@@ -559,7 +755,7 @@ mod faulty {
             ids: &[RowId],
             projection: Projection<'_>,
         ) -> Result<Fetched> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::MultiGet)?;
             self.reader.multi_get(ts, ids, projection)
         }
         /// The inner table's cursor, with the read fault checked at the start and before
@@ -571,11 +767,12 @@ mod faulty {
             projection: Projection<'a>,
             filter: &'a [rizzdb_core::ValueRange],
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::Scan)?;
             let inner = self.reader.scan(ts, range, projection, filter)?;
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
+                op: ReadOp::Scan,
             }))
         }
         fn scan_filtered<'a>(
@@ -586,13 +783,14 @@ mod faulty {
             filter: &'a [rizzdb_core::ValueRange],
             text_filters: &'a [rizzdb_core::TextFilter],
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::Scan)?;
             let inner = self
                 .reader
                 .scan_filtered(ts, range, projection, filter, text_filters)?;
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
+                op: ReadOp::Scan,
             }))
         }
         fn scan_with_json<'a>(
@@ -605,7 +803,7 @@ mod faulty {
             json_filters: &'a [rizzdb_core::JsonPathFilter],
             json_projs: &'a [rizzdb_core::JsonPathProj],
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::Scan)?;
             let inner = self.reader.scan_with_json(
                 ts,
                 range,
@@ -618,6 +816,7 @@ mod faulty {
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
+                op: ReadOp::Scan,
             }))
         }
         fn scan_columns_owned(
@@ -626,11 +825,12 @@ mod faulty {
             def: &rizzdb_core::TableDef,
             columns: &[rizzdb_core::ColumnId],
         ) -> Result<Box<dyn ChunkedRead + Send>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::Scan)?;
             let inner = self.reader.scan_columns_owned(ts, def, columns)?;
             Ok(Box::new(OwnedFaultyCursor {
                 inner,
                 faults: self.faults.clone(),
+                op: ReadOp::Scan,
             }))
         }
         fn key_range<'a>(
@@ -639,11 +839,12 @@ mod faulty {
             range: &'a rizzdb_core::KeyRange,
             projection: Projection<'a>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::KeyScan)?;
             let inner = self.reader.key_range(ts, range, projection)?;
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
+                op: ReadOp::KeyScan,
             }))
         }
     }
@@ -737,7 +938,7 @@ mod faulty {
             rows: &[RowId],
             max: usize,
         ) -> Result<RetainedBatch> {
-            self.faults.check_read()?;
+            self.faults.check_op(ReadOp::RetainedValues)?;
             self.gc.retained_values(horizon, column, default, rows, max)
         }
     }
@@ -760,9 +961,21 @@ mod faulty {
         ) -> Result<ComponentEdit> {
             // The inner table reads itself; a faulted read fails the write as a real chunk
             // read would, after the file id was allocated (the engine retires it).
-            if self.faults.reads.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.faults.should_fail_op(ReadOp::WriteCheckpoint) {
                 files.allocate(rizzdb_log::files::FileKind::Table)?;
-                self.faults.check_read()?;
+                let hook = self
+                    .faults
+                    .on_read
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                self.faults
+                    .failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(super::ReadFaults::read_error(&self.faults.table));
             }
             self.durable.write_checkpoint(ticket, pin_ts, files)
         }

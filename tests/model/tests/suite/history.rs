@@ -178,7 +178,16 @@ impl Shadow {
             | Op::DropOrdered { .. }
             | Op::CreateFacet
             | Op::DropFacet
-            | Op::CreateIdIndex => unreachable!("handled above"),
+            | Op::CreateIdIndex
+            | Op::CreateFts
+            | Op::DropFts
+            | Op::CreateJsonBitmap
+            | Op::DropJsonBitmap
+            | Op::CreateExtraTable
+            | Op::AlterExtraTable { .. }
+            | Op::TruncateExtraTable
+            | Op::DropExtraTable
+            | Op::BulkLoadExtra { .. } => unreachable!("handled above"),
             Op::ScanRange { .. }
             | Op::GetMany { .. }
             | Op::IndexLookup { .. }
@@ -199,7 +208,14 @@ impl Shadow {
             | Op::CodeScanPrefix { .. }
             | Op::CodeScanRange { .. }
             | Op::IndexRead { .. }
-            | Op::GetByUnique { .. } => {
+            | Op::GetByUnique { .. }
+            | Op::FtsSearch { .. }
+            | Op::JsonBitmapQuery { .. }
+            | Op::ExtraInsert { .. }
+            | Op::ExtraUpdate { .. }
+            | Op::ExtraDelete { .. }
+            | Op::ExtraGet { .. }
+            | Op::ExtraScan { .. } => {
                 unreachable!("the shadow model runs without these")
             }
             Op::Pump { .. } | Op::RebuildIndex => unreachable!("handled above"),

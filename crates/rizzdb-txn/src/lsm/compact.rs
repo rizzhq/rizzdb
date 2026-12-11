@@ -432,6 +432,7 @@ impl LsmAuthority {
         manifest: &std::sync::Mutex<Checkpointer>,
         job: Compaction,
     ) -> Result<bool> {
+        rizzdb_base::locks::assert_held(rank::MAINTENANCE, "LsmAuthority::install_compaction");
         let files = job.files().to_vec();
         let (kind, level) = (job.plan().kind, job.plan().level);
         let out = job.finish();
