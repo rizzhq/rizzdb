@@ -2622,7 +2622,8 @@ impl<'a> Parser<'a> {
         self.parse_postfix()
     }
 
-    fn parse_postfix(&mut self) -> Result<SqlExpr> {
+    #[inline(never)]
+    fn try_parse_decimal_postfix_cast(&mut self) -> Result<Option<SqlExpr>> {
         let start_pos = self.pos;
         let dec_candidate = if self.consume_if(&Token::LParen) {
             match self.try_take_decimal_text() {
@@ -2635,20 +2636,36 @@ impl<'a> Parser<'a> {
         } else {
             self.try_take_decimal_text()
         };
-        let lhs = if let Some(dec) = dec_candidate {
-            if self.peek() == Some(&Token::DoubleColon) {
-                let save = self.pos;
-                self.pos += 1;
-                let data_type = self.parse_data_type()?;
-                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
-                    SqlExpr::Literal(val)
-                } else {
-                    self.pos = save;
-                    SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?))
-                }
-            } else {
-                self.pos = start_pos;
-                self.parse_primary()?
+        let Some(dec) = dec_candidate else {
+            return Ok(None);
+        };
+        if self.peek() != Some(&Token::DoubleColon) {
+            self.pos = start_pos;
+            return Ok(None);
+        }
+        let save = self.pos;
+        self.pos += 1;
+        let data_type = self.parse_data_type()?;
+        if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+            Ok(Some(SqlExpr::Literal(val)))
+        } else if data_type == DataType::Float64 {
+            Ok(Some(SqlExpr::Literal(Value::float(
+                self.parse_finite_f64(&dec)?,
+            ))))
+        } else {
+            self.pos = save;
+            Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)))
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<SqlExpr> {
+        let lhs = if matches!(
+            self.peek(),
+            Some(Token::LParen | Token::Decimal(_) | Token::Minus)
+        ) {
+            match self.try_parse_decimal_postfix_cast()? {
+                Some(expr) => expr,
+                None => self.parse_primary()?,
             }
         } else {
             self.parse_primary()?
@@ -2845,8 +2862,11 @@ impl<'a> Parser<'a> {
                 if let Some(val) = data_type.parse_decimal_literal(&dec)? {
                     return Ok(SqlExpr::Literal(val));
                 }
+                if data_type == DataType::Float64 {
+                    return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
+                }
                 return Ok(SqlExpr::Cast {
-                    expr: Box::new(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?))),
+                    expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
                     data_type,
                 });
             }
@@ -3032,6 +3052,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_literal(&mut self) -> Result<Value> {
         if self.consume_if(&Token::Minus) {
             return match self.bump() {
@@ -3046,10 +3067,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some(Token::Float(f)) => Ok(Value::float(-f)),
-                Some(Token::Decimal(s)) => {
-                    let f = self.parse_finite_f64(&s)?;
-                    Ok(Value::float(-f))
-                }
+                Some(Token::Decimal(s)) => Value::parse_decimal_untyped_signed(&s, true),
                 other => Err(self.err(format!("expected number after '-', found {other:?}"))),
             };
         }
@@ -3067,9 +3085,7 @@ impl<'a> Parser<'a> {
             let Some(Token::Str(s)) = self.bump() else {
                 unreachable!()
             };
-            let scale = s.split_once('.').map_or(0, |(_, frac)| frac.len());
-            let scale = u8::try_from(scale).map_err(|_| self.err("decimal scale out of range"))?;
-            return DataType::decimal(18, scale)?.parse_value(&s);
+            return Value::parse_decimal_untyped(&s);
         }
         if (self.is_kw("DATE") || self.is_kw("TIMESTAMP"))
             && matches!(self.peek_next(), Some(Token::Str(_)))
@@ -3095,7 +3111,7 @@ impl<'a> Parser<'a> {
                 .map(Value::Int64)
                 .map_err(|_| self.err(format!("integer literal {n} out of range"))),
             Some(Token::Float(f)) => Ok(Value::float(f)),
-            Some(Token::Decimal(s)) => Ok(Value::float(self.parse_finite_f64(&s)?)),
+            Some(Token::Decimal(s)) => Value::parse_decimal_untyped(&s),
             Some(Token::Str(s)) => Ok(Value::text(&s)),
             other => Err(self.err(format!("expected literal, found {other:?}"))),
         }

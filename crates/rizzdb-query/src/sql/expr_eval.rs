@@ -3481,7 +3481,24 @@ pub(crate) fn expr_has_non_coercible_mixed_cmp(
             expr_has_non_coercible_mixed_cmp(a, schema)
                 || expr_has_non_coercible_mixed_cmp(b, schema)
         }
-        SqlExpr::Not(a) => expr_has_non_coercible_mixed_cmp(a, schema),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => {
+            expr_has_non_coercible_mixed_cmp(a, schema)
+        }
+        SqlExpr::InSet { expr, values, .. } => {
+            if let SqlExpr::Column(c) = expr.as_ref()
+                && let Some(idx) = resolve_col_in_schema(c, schema)
+                && let Some(set_dt) = values.data_type()
+            {
+                let col_dt = schema[idx].2;
+                if col_dt.is_numeric() && set_dt.is_numeric() {
+                    return values
+                        .values()
+                        .iter()
+                        .any(|v| *v != Value::Null && v.try_coerce_cmp_literal(col_dt).is_none());
+                }
+            }
+            expr_has_non_coercible_mixed_cmp(expr, schema)
+        }
         _ => false,
     }
 }
