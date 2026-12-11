@@ -1,0 +1,69 @@
+---
+id: ADR-0058
+title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
+status: accepted
+created: 2026-12-11
+issues: []
+---
+
+# ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
+
+## Context
+
+`MS-0020` established drop-in PostgreSQL v3.0 wire compatibility, `COPY FROM STDIN`, pooler session
+commands, virtual `pg_catalog`/`information_schema` introspection (`ADR-0057`), and verified ORM
+support (SQLAlchemy, Drizzle, `sqlx`, `psql`, `psycopg`). Strong PostgreSQL compatibility removes
+adoption friction by unlocking existing drivers, ORMs, and BI tools — yet promising 100% PostgreSQL
+cloning would constrain RizzDB's single-node HTAP + Search architecture (LSM/column storage without
+`VACUUM`, explicit primary keys, built-in full-text/facet indexes, and future columnar or search
+transports).
+
+We need an explicit architectural boundary now so PostgreSQL compatibility accelerates adoption
+without leaking into the storage engine or causing SQL syntax conflicts with RizzDB-native features.
+
+## Decision
+
+1. **Strict three-layer separation (PostgreSQL never enters the core):**
+   - **Layer 0 — Engine core (`rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-index`,
+     `rizzdb-txn`, `rizzdb`):** Completely PostgreSQL-agnostic MVCC, LSM/column storage, and index
+     engine. No PostgreSQL OIDs, catalog tables, wire framing, or PG-specific isolation semantics
+     may leak below `rizzdb-sql` / `rizzdb-query` (type-to-OID metadata stays a pure formatting
+     method in `rizzdb-core` per `ADR-0026`).
+   - **Layer 1 — RizzDB SQL (`rizzdb-sql`, `rizzdb-query`):** A single coherent SQL dialect rooted
+     in standard SQL with PostgreSQL conventions (`$1`, `::`, `->`/`->>`, `ILIKE`, `ON CONFLICT`,
+     `RETURNING`, `COPY`) plus **syntactically non-conflicting** RizzDB-native extensions
+     (`WITH (storage = 'column')`, `USING BITMAP (... BANDS ...)`, `USING FULLTEXT`, `fts_match()`,
+     `bm25()`). We do **not** split the SQL parser into competing dialect flags; new RizzDB SQL
+     syntax must never collide with standard SQL/PG grammar (e.g., 3-part `a.b.c` belongs to
+     `schema.table.column`, preferring PG `->`/`->>` for JSON paths).
+   - **Layer 2 — PostgreSQL compatibility adapter (`rizzdb-server` + `pg_catalog.rs` overlay):**
+     Sits on top of Layer 1 to provide the default client wire protocol (`pgwire` v3.0), virtual
+     `pg_catalog` / `information_schema` views (`ADR-0057`), PG catalog helper functions
+     (`to_regtype`, `::regclass`, `pg_get_expr`, etc.), and pooler session GUC handling.
+2. **PostgreSQL-compatible, not a PostgreSQL clone:**
+   - RizzDB explicitly rejects features that conflict with its core architecture with clear errors
+     (`SQLSTATE 0A000` / schema errors) rather than faking them: tables without `PRIMARY KEY`,
+     physical `ctid` / `VACUUM` semantics, `PL/pgSQL` stored procedures/triggers, PostgreSQL `.so`
+     C extensions, and row-level locking (`SELECT FOR UPDATE`) or `SERIALIZABLE` SSI guarantees
+     when the engine provides Snapshot Isolation with first-committer-wins.
+   - Where soft ORM/pooler emulation exists (ignored no-op `SET` GUCs, non-transactional DDL inside
+     `BEGIN ... COMMIT`), it remains confined to Layer 2 and may expose a server-level strictness
+     switch (`pg` vs. `strict`) without splitting Layer 1 SQL grammar.
+   - The living feature-by-feature compatibility matrix is maintained in
+     [docs/postgresql-compatibility.md](../postgresql-compatibility.md).
+3. **Default client protocol = `pgwire`, multi-protocol server architecture:**
+   - `pgwire` v3.0 is the default client protocol of `rizzdb-server`.
+   - Because Layer 2 is decoupled from Layer 0/1, `rizzdb-server` remains free to expose additional
+     protocols alongside `pgwire` over the same `Engine` when workloads outgrow row-oriented wire
+     framing (e.g., an internal binary protocol for WAL replication in `MS-0025`, Arrow Flight SQL
+     for high-throughput columnar analytics, or a single-round-trip HTTP/JSON Search+Facets API).
+
+## Consequences
+
+- Applications can mix mainstream PostgreSQL ORMs and RizzDB-native HTAP/Search features on the same
+  database and connection with zero mode switching.
+- Future SQL features (`MS-0023` and beyond) must check grammar compatibility against standard SQL /
+  PostgreSQL and update [docs/postgresql-compatibility.md](../postgresql-compatibility.md) as items
+  move from planned to supported.
+- Non-goals are documented up front so users never confuse ORM-adapter convenience with PostgreSQL
+  internals.

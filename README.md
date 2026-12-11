@@ -119,6 +119,8 @@ LIMIT 20;
 ## Documentation
 
 - **Positioning & alternatives:** [docs/positioning.md](docs/positioning.md)
+- **PostgreSQL compatibility & SQL matrix:** [docs/postgresql-compatibility.md](docs/postgresql-compatibility.md)
+  ([ADR-0058](docs/adr/0058-layered-sql-dialect-postgresql-compatibility.md))
 - **Roadmap, issues & decisions:** [docs/roadmap.md](docs/roadmap.md),
   [docs/issues/](docs/issues/README.md), [docs/adr/](docs/adr/README.md) (history in
   [docs/archive/](docs/archive/))
