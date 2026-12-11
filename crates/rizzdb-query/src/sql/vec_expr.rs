@@ -1708,19 +1708,26 @@ fn filter_batch(batch: ResultBatch, post_filter: &CompiledExpr) -> Result<Option
     Ok(Some(gather_batch(&batch, &sel)))
 }
 
-/// Attempts vectorized columnar execution for a non-aggregate `SelectStmt` (`exec_scan_with_exprs`).
-///
-/// Returns `Ok(Some(rs))` when every expression in `select` compiles to [`CompiledExpr`] and no
-/// post-sort/distinct row conversion is required (or only simple output column ordering is needed);
-/// returns `Ok(None)` to fall back to the row interpreter.
-pub(super) fn try_exec_scan_vectorized(
+enum CompiledScanItem {
+    Wildcard,
+    Expr { expr: CompiledExpr },
+}
+
+struct CompiledVecScan {
+    plan: super::PlainPlan,
+    compiled_filter: Option<CompiledExpr>,
+    compiled_items: Vec<CompiledScanItem>,
+    out_meta: Vec<(String, DataType)>,
+}
+
+fn compile_vec_scan(
     reader: &impl Reader,
     select: &SelectStmt,
     base_stmt: &SelectStmt,
     post_filter: Option<&SqlExpr>,
     col_qualifiers: &[String],
     pushed_order_limit: bool,
-) -> Result<Option<ResultSet>> {
+) -> Option<CompiledVecScan> {
     // Only take the direct columnar output path when ORDER BY / DISTINCT / OFFSET / LIMIT are
     // either pushed into the base scan or absent; otherwise let the row path handle complex
     // expression sort keys cleanly.
@@ -1730,85 +1737,167 @@ pub(super) fn try_exec_scan_vectorized(
             || select.offset.unwrap_or(0) > 0
             || select.limit.is_some());
     if needs_post_ops {
-        return Ok(None);
+        return None;
     }
 
-    let Ok(plan) = super::PlainPlan::prepare(reader, base_stmt) else {
-        return Ok(None);
-    };
+    let plan = super::PlainPlan::prepare(reader, base_stmt).ok()?;
     let base_schema = plan.schema();
     let compiled_filter = match post_filter {
         Some(pf) => match compile_expr(pf, &base_schema, col_qualifiers) {
             Some(c) if c.data_type() == DataType::Bool => Some(c),
-            _ => return Ok(None),
+            _ => return None,
         },
         None => None,
     };
 
-    enum CompiledItem {
-        Wildcard,
-        Expr { expr: CompiledExpr },
-    }
     let mut compiled_items = Vec::with_capacity(select.items.len());
     let mut out_meta: Vec<(String, DataType)> = Vec::new();
     for (i, item) in select.items.iter().enumerate() {
         match item {
             SelectItem::Wildcard => {
-                compiled_items.push(CompiledItem::Wildcard);
+                compiled_items.push(CompiledScanItem::Wildcard);
                 out_meta.extend_from_slice(&base_schema);
             }
             SelectItem::Column { col, alias } => {
-                let Ok(idx) = resolve_col_in_meta(col, &base_schema, col_qualifiers) else {
-                    return Ok(None);
-                };
+                let idx = resolve_col_in_meta(col, &base_schema, col_qualifiers).ok()?;
                 let dt = base_schema[idx].1;
                 let name = alias.clone().unwrap_or_else(|| base_schema[idx].0.clone());
-                compiled_items.push(CompiledItem::Expr {
+                compiled_items.push(CompiledScanItem::Expr {
                     expr: CompiledExpr::Col { idx, dt },
                 });
                 out_meta.push((name, dt));
             }
             SelectItem::Expr { expr, alias } => {
-                let Some(ce) = compile_expr(expr, &base_schema, col_qualifiers) else {
-                    return Ok(None);
-                };
+                let ce = compile_expr(expr, &base_schema, col_qualifiers)?;
                 let dt = ce.data_type();
                 let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                compiled_items.push(CompiledItem::Expr { expr: ce });
+                compiled_items.push(CompiledScanItem::Expr { expr: ce });
                 out_meta.push((name, dt));
             }
-            SelectItem::Agg { .. } => return Ok(None),
+            SelectItem::Agg { .. } => return None,
         }
     }
+    Some(CompiledVecScan {
+        plan,
+        compiled_filter,
+        compiled_items,
+        out_meta,
+    })
+}
 
+fn eval_vec_scan_batch(
+    compiled_filter: Option<&CompiledExpr>,
+    compiled_items: &[CompiledScanItem],
+    width: usize,
+    batch: ResultBatch,
+) -> Result<Option<ResultBatch>> {
+    let _t = profile::timer(Phase::FilterProject);
+    let batch = match compiled_filter {
+        Some(pf) => match filter_batch(batch, pf)? {
+            Some(b) => b,
+            None => return Ok(None),
+        },
+        None => batch,
+    };
+    if batch.is_empty() {
+        return Ok(None);
+    }
+    let mut cols = Vec::with_capacity(width);
+    for item in compiled_items {
+        match item {
+            CompiledScanItem::Wildcard => cols.extend_from_slice(batch.columns()),
+            CompiledScanItem::Expr { expr } => cols.push(eval_column(expr, &batch)?),
+        }
+    }
+    Ok(Some(ResultBatch::new(cols)))
+}
+
+/// returns `Ok(None)` to fall back to the row interpreter.
+pub(super) fn try_exec_scan_vectorized(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    base_stmt: &SelectStmt,
+    post_filter: Option<&SqlExpr>,
+    col_qualifiers: &[String],
+    pushed_order_limit: bool,
+) -> Result<Option<ResultSet>> {
+    let Some(compiled) = compile_vec_scan(
+        reader,
+        select,
+        base_stmt,
+        post_filter,
+        col_qualifiers,
+        pushed_order_limit,
+    ) else {
+        return Ok(None);
+    };
+    let CompiledVecScan {
+        plan,
+        compiled_filter,
+        compiled_items,
+        out_meta,
+    } = compiled;
+    let width = out_meta.len();
     let mut out_batches: Vec<ResultBatch> = Vec::new();
     plan.stream(reader, |batch| {
-        let _t = profile::timer(Phase::FilterProject);
-        let batch = match &compiled_filter {
-            Some(pf) => match filter_batch(batch, pf)? {
-                Some(b) => b,
-                None => return Ok(()),
-            },
-            None => batch,
-        };
-        if batch.is_empty() {
-            return Ok(());
+        if let Some(rb) =
+            eval_vec_scan_batch(compiled_filter.as_ref(), &compiled_items, width, batch)?
+        {
+            crate::budget::charge_result(&rb);
+            crate::budget::check()?;
+            out_batches.push(rb);
         }
-        let mut cols = Vec::with_capacity(out_meta.len());
-        for item in &compiled_items {
-            match item {
-                CompiledItem::Wildcard => cols.extend_from_slice(batch.columns()),
-                CompiledItem::Expr { expr } => cols.push(eval_column(expr, &batch)?),
-            }
-        }
-        let rb = ResultBatch::new(cols);
-        crate::budget::charge_result(&rb);
-        crate::budget::check()?;
-        out_batches.push(rb);
         Ok(())
     })?;
 
     Ok(Some(ResultSet::new(out_meta, out_batches)))
+}
+
+/// Streaming variant of [`try_exec_scan_vectorized`] that emits column metadata followed by each
+/// evaluated [`ResultBatch`] directly into `sink` without accumulating output batches in memory.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_stream_scan_vectorized(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    base_stmt: &SelectStmt,
+    post_filter: Option<&SqlExpr>,
+    col_qualifiers: &[String],
+    pushed_order_limit: bool,
+    sink: &mut impl FnMut(super::StreamItem<'_>) -> Result<()>,
+) -> Result<Option<usize>> {
+    let Some(compiled) = compile_vec_scan(
+        reader,
+        select,
+        base_stmt,
+        post_filter,
+        col_qualifiers,
+        pushed_order_limit,
+    ) else {
+        return Ok(None);
+    };
+    if !compiled.plan.can_stream() {
+        return Ok(None);
+    }
+    let CompiledVecScan {
+        plan,
+        compiled_filter,
+        compiled_items,
+        out_meta,
+    } = compiled;
+    sink(super::StreamItem::Columns(&out_meta))?;
+    let width = out_meta.len();
+    let mut total = 0usize;
+    plan.stream(reader, |batch| {
+        if let Some(rb) =
+            eval_vec_scan_batch(compiled_filter.as_ref(), &compiled_items, width, batch)?
+        {
+            crate::budget::check()?;
+            total += rb.len();
+            sink(super::StreamItem::Batch(rb))?;
+        }
+        Ok(())
+    })?;
+    Ok(Some(total))
 }
 
 /// Attempts streaming vectorized aggregation (`exec_agg_from_rows` fast path):

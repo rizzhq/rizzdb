@@ -94,7 +94,7 @@ pub use rizzdb_core::ast::{
 };
 pub use rizzdb_sql::{JoinKind, LogicalPlan, Schema};
 pub use sql::{
-    PreparedDescription, PreparedSql, SqlArg, SqlQueryStats, SqlResult, execute_sql,
+    PreparedDescription, PreparedSql, SqlArg, SqlQueryStats, SqlResult, StreamItem, execute_sql,
     execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, parse_sql, prepare_sql,
 };
 
