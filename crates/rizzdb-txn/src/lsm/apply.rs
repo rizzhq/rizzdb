@@ -190,24 +190,24 @@ impl ApplySink for LsmAuthority {
             match a.row {
                 Some(row) => {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
-                    if a.prev.is_none() {
-                        let key_enc = self.def.key_of(row);
-                        if cache_active {
+                    if let Some(key_enc) = self.def.key_of(row) {
+                        if a.prev.is_none() {
+                            if cache_active {
+                                self.row_cache.update_if_present(
+                                    key_enc.as_bytes(),
+                                    commit_ts,
+                                    Some((m.row_id, row.clone())),
+                                );
+                            }
+                            let key: std::sync::Arc<[u8]> = key_enc.as_bytes().into();
+                            w.keys().append(key, commit_ts, Some(seq));
+                        } else if cache_active {
                             self.row_cache.update_if_present(
                                 key_enc.as_bytes(),
                                 commit_ts,
                                 Some((m.row_id, row.clone())),
                             );
                         }
-                        let key: std::sync::Arc<[u8]> = key_enc.as_bytes().into();
-                        w.keys().append(key, commit_ts, Some(seq));
-                    } else if cache_active {
-                        let key_enc = self.def.key_of(row);
-                        self.row_cache.update_if_present(
-                            key_enc.as_bytes(),
-                            commit_ts,
-                            Some((m.row_id, row.clone())),
-                        );
                     }
                     let new = rizzdb_log::codec::row_len(row) as u64;
                     self.live_bytes.fetch_add(new, Ordering::Relaxed);
@@ -215,12 +215,14 @@ impl ApplySink for LsmAuthority {
                 None => {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
-                    if let Some(p) = a.prev {
+                    if let Some(p) = a.prev
+                        && let Some(key) = p.key
+                    {
                         if cache_active {
                             self.row_cache
-                                .update_if_present(p.key.as_bytes(), commit_ts, None);
+                                .update_if_present(key.as_bytes(), commit_ts, None);
                         }
-                        w.keys().append(p.key.as_bytes().into(), commit_ts, None);
+                        w.keys().append(key.as_bytes().into(), commit_ts, None);
                     }
                 }
             }

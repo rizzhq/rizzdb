@@ -92,13 +92,13 @@ impl ConflictTable {
             + self.owed * std::mem::size_of::<Entry>()
     }
 
-    /// Records one commit: for each write, the row and the key it held (for a put the new
-    /// row's key, for a delete the key of the row deleted), and every unique-index tuple a
-    /// write took or freed. Commits are recorded in order.
+    /// Records one commit: for each write, the row and the primary key it held if the table has
+    /// one (for a put the new row's key, for a delete the key of the row deleted), and every
+    /// unique-index tuple a write took or freed. Commits are recorded in order.
     pub fn record(
         &mut self,
         commit_ts: Timestamp,
-        writes: impl IntoIterator<Item = (TableId, RowId, Key)>,
+        writes: impl IntoIterator<Item = (TableId, RowId, Option<Key>)>,
         tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
     ) {
         debug_assert!(
@@ -108,10 +108,12 @@ impl ConflictTable {
         let mut entries = Vec::new();
         for (table, row, key) in writes {
             self.rows.insert((table, row), commit_ts);
-            let space = (table, KeySpace::Primary);
-            self.insert_key(space, key.clone(), commit_ts);
             entries.push(Entry::Row(table, row));
-            entries.push(Entry::Key(space, key));
+            if let Some(key) = key {
+                let space = (table, KeySpace::Primary);
+                self.insert_key(space, key.clone(), commit_ts);
+                entries.push(Entry::Key(space, key));
+            }
         }
         for (table, index, key) in tuples {
             let space = (table, KeySpace::Index(index));
@@ -303,7 +305,7 @@ mod tests {
     fn rows_and_keys_conflict_only_after_read_ts() {
         let mut c = ConflictTable::default();
         let k = key(7);
-        c.record(ts(3), [(T, r(0), k.clone())], []);
+        c.record(ts(3), [(T, r(0), Some(k.clone()))], []);
         assert!(c.row_changed_after(T, r(0), ts(2)));
         assert!(!c.row_changed_after(T, r(0), ts(3)));
         assert!(c.key_changed_after(T, &k, ts(2)));
@@ -337,8 +339,8 @@ mod tests {
         let _section = rizzdb_base::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let k = key(1);
-        c.record(ts(2), [(T, r(0), k.clone())], []);
-        c.record(ts(4), [(T, r(0), k.clone())], []);
+        c.record(ts(2), [(T, r(0), Some(k.clone()))], []);
+        c.record(ts(4), [(T, r(0), Some(k.clone()))], []);
         assert_eq!(c.prune(ts(3), PRUNE_BATCH), 2);
         assert!(c.row_changed_after(T, r(0), ts(3)), "the write at 4 stays");
         assert!(c.key_changed_after(T, &k, ts(3)));
@@ -354,7 +356,7 @@ mod tests {
         let keys: Vec<Key> = (0..5).map(key).collect();
         c.record(
             ts(2),
-            (0..5).map(|i| (T, r(i), keys[i as usize].clone())),
+            (0..5).map(|i| (T, r(i), Some(keys[i as usize].clone()))),
             [],
         );
         assert_eq!(c.prune(ts(2), 3), 3);
@@ -379,7 +381,7 @@ mod tests {
                 ts(i + 1),
                 (0..per_commit).map(|j| {
                     let n = i * per_commit + j;
-                    (T, r(n), key(n.cast_signed()))
+                    (T, r(n), Some(key(n.cast_signed())))
                 }),
                 [],
             );
@@ -403,7 +405,7 @@ mod tests {
         let i = IndexId::new(1);
         c.record(
             ts(2),
-            (0..3).map(|n| (T, r(n), key(n.cast_signed()))),
+            (0..3).map(|n| (T, r(n), Some(key(n.cast_signed())))),
             (0..5).map(|n| (T, i, key(n))),
         );
         assert_eq!(c.owed, ConflictTable::entries_of(3, 5));

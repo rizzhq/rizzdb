@@ -122,9 +122,9 @@ pub struct TableDef {
     /// Column slots in order; a [`ColumnId`] indexes this list. The list is append-only
     /// (ADR-0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
-    /// The primary key: 1..=16 ([`MAX_KEY_COLUMNS`]) distinct live NOT NULL columns of key
-    /// types ([`DataType::is_key_type`], ADR-0025), in key order. No key column can be dropped
-    /// ([`TableDef::evolve`]).
+    /// The primary key: 0..=16 ([`MAX_KEY_COLUMNS`]) distinct live NOT NULL columns of key
+    /// types ([`DataType::is_key_type`], ADR-0025), in key order. Empty for a table without a
+    /// primary key. No key column can be dropped ([`TableDef::evolve`]).
     pub primary_key: Vec<ColumnId>,
     /// How the table's authority stores its rows: chosen at creation and recorded in its
     /// `CreateTable` record, never changed.
@@ -361,9 +361,6 @@ impl TableDef {
                 return invalid("duplicate column name");
             }
         }
-        if self.primary_key.is_empty() {
-            return invalid("primary key has no columns");
-        }
         if self.primary_key.len() > MAX_KEY_COLUMNS {
             return invalid("primary key has more than 16 columns");
         }
@@ -465,12 +462,18 @@ impl TableDef {
             .collect()
     }
 
-    /// The encoded primary key of a row that passed [`TableDef::check_row`] ([`Key::of_row`]).
+    /// Whether this table defines a primary key.
+    pub fn has_primary_key(&self) -> bool {
+        !self.primary_key.is_empty()
+    }
+
+    /// The encoded primary key of a row that passed [`TableDef::check_row`] ([`Key::of_row`]),
+    /// or `None` if this table has no primary key.
     ///
     /// # Panics
     ///
     /// Panics if the row is shorter than a key column's slot.
-    pub fn key_of(&self, row: &Row) -> Key {
+    pub fn key_of(&self, row: &Row) -> Option<Key> {
         Key::of_row(self, row)
     }
 }
@@ -482,7 +485,7 @@ pub struct TableDefInput {
     pub name: String,
     /// Columns in order.
     pub columns: Vec<ColumnDef>,
-    /// Primary-key columns, in key order (1..=16).
+    /// Primary-key columns, in key order (0..=16; empty for a table without a primary key).
     pub primary_key: Vec<ColumnId>,
 }
 
@@ -780,10 +783,16 @@ impl IndexDef {
                         return invalid("an ordered index column must be of a key type or Float64");
                     }
                 }
-                if *columns == table.primary_key && desc.iter().all(|&d| !d) {
+                if table.has_primary_key()
+                    && *columns == table.primary_key
+                    && desc.iter().all(|&d| !d)
+                {
                     return invalid("an ordered index on exactly the primary key");
                 }
-                if *unique && table.primary_key.iter().all(|k| columns.contains(k)) {
+                if table.has_primary_key()
+                    && *unique
+                    && table.primary_key.iter().all(|k| columns.contains(k))
+                {
                     return invalid(
                         "a unique index including every primary-key column is unique by construction",
                     );
@@ -1035,7 +1044,10 @@ mod tests {
         let d = items();
         let ok = Row::new(vec![Value::Int64(1), Value::text("a"), Value::Null]);
         assert_eq!(d.check_row(&ok), Ok(()));
-        assert_eq!(d.key_of(&ok), Key::encode(&d, &[Value::Int64(1)]).unwrap());
+        assert_eq!(
+            d.key_of(&ok),
+            Some(Key::encode(&d, &[Value::Int64(1)]).unwrap())
+        );
         assert_eq!(
             d.check_row(&Row::new(vec![Value::Int64(1)])),
             Err(Error::ArityMismatch {
@@ -1083,7 +1095,7 @@ mod tests {
         let price = Value::decimal(250, 2).unwrap();
         let row = Row::new(vec![Value::Int64(7), Value::text("a"), price.clone()]);
         let values = [Value::text("a"), price.clone(), Value::Int64(7)];
-        let key = d.key_of(&row);
+        let key = d.key_of(&row).unwrap();
         assert_eq!(key, Key::encode(&d, &values).unwrap());
         assert_eq!(key, Key::encode_typed(&d.key_types(), &values).unwrap());
         assert_eq!(key.decode(&d), Some(values.to_vec()));
@@ -1164,7 +1176,21 @@ mod tests {
             d.primary_key = cols.iter().copied().map(ColumnId::new).collect();
             d
         };
-        assert_eq!(schema_error(&key(&[])), "primary key has no columns");
+        let keyless = key(&[]);
+        assert_eq!(keyless.validate(), Ok(()));
+        assert!(!keyless.has_primary_key());
+        assert_eq!(
+            keyless.key_of(&Row::new(vec![
+                Value::Int64(1),
+                Value::text("a"),
+                Value::Null
+            ])),
+            None
+        );
+        assert!(matches!(
+            Key::encode(&keyless, &[]),
+            Err(Error::InvalidQuery { .. })
+        ));
         assert_eq!(
             schema_error(&key(&[0, 1, 0])),
             "duplicate primary key column"

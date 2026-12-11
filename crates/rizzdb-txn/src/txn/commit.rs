@@ -45,8 +45,8 @@ impl CrossCheck {
 
 /// What the commit pipeline's `prepare` phase computes outside the commit section.
 struct Prepared {
-    /// Each write's encoded key, in write-set order.
-    keys: Vec<Key>,
+    /// Each write's encoded key, in write-set order (`None` for a table without a primary key).
+    keys: Vec<Option<Key>>,
     /// The record's mutations, in write-set order.
     mutations: Vec<RowMutation>,
     /// Per mutation, the superseded version (`None` for inserts): what the authorities'
@@ -67,11 +67,11 @@ struct Prepared {
 impl<'e> Txn<'e> {
     /// The first conflict of the write set against the recent-change table: row conflicts of
     /// updates and deletes in write-set order, then key conflicts of inserts in key order (as
-    /// in P0). `keys[i]` is the key of the `i`-th write.
+    /// in P0). `keys[i]` is the key of the `i`-th write (`None` for a keyless table).
     fn find_conflict(
         &self,
         conflicts: &crate::conflict::ConflictTable,
-        keys: &[Key],
+        keys: &[Option<Key>],
         read_ts: Timestamp,
     ) -> Option<(TableId, ConflictTarget)> {
         for ((t, id), op) in &self.writes {
@@ -84,8 +84,11 @@ impl<'e> Txn<'e> {
             .writes
             .iter()
             .zip(keys)
-            .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
-            .map(|(((t, _), _), key)| (*t, key))
+            .filter_map(|(((t, _), op), key)| {
+                matches!(op, WriteOp::Insert(_))
+                    .then(|| key.as_ref().map(|k| (*t, k)))
+                    .flatten()
+            })
             .collect();
         inserted
             .into_iter()
@@ -97,7 +100,7 @@ impl<'e> Txn<'e> {
     /// support them, and verifies whether a row the transaction rewrites was reclaimed. Runs
     /// under the read guard: the caller judges the verdict only if
     /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
-    fn cross_check(&self, keys: &[Key]) -> CrossCheck {
+    fn cross_check(&self, keys: &[Option<Key>]) -> CrossCheck {
         // Authority reads are allowed here, and report no work.
         let _cross_check = rizzdb_base::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
@@ -137,8 +140,11 @@ impl<'e> Txn<'e> {
             .writes
             .iter()
             .zip(keys)
-            .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
-            .map(|(((t, _), _), key)| (*t, key))
+            .filter_map(|(((t, _), op), key)| {
+                matches!(op, WriteOp::Insert(_))
+                    .then(|| key.as_ref().map(|k| (*t, k)))
+                    .flatten()
+            })
             .collect();
         for (t, key) in inserted {
             // Debug cross-check against authority key change tracking.
@@ -324,7 +330,7 @@ impl<'e> Txn<'e> {
             tables.push(table);
         }
         self.enter()?;
-        let keys: Vec<Key> = {
+        let keys: Vec<Option<Key>> = {
             let store = &*self.catalog;
             self.writes
                 .iter()
@@ -444,7 +450,7 @@ impl<'e> Txn<'e> {
         &self,
         section: &mut crate::CommitGuard<'_>,
         mutations: Vec<RowMutation>,
-        keys: &[Key],
+        keys: &[Option<Key>],
         tuples: &rizzdb_index::ordered::WriteIndexes,
         tables: &[Arc<Table>],
         trace: CommitTrace,
@@ -603,7 +609,7 @@ impl<'e> Txn<'e> {
         &self,
         section: &mut crate::CommitGuard<'_>,
         record: Record,
-        keys: Vec<Key>,
+        keys: Vec<Option<Key>>,
         prevs: Vec<Option<OwnedPrev>>,
         images: Vec<Option<Row>>,
         tables: Vec<Arc<Table>>,

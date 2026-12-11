@@ -98,7 +98,9 @@ impl<'e> Txn<'e> {
         let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
         self.writes_bytes = next_bytes;
         self.writes.insert((t, id), op);
-        self.add_own_key(t, key, id);
+        if let Some(key) = key {
+            self.add_own_key(t, key, id);
+        }
         self.indexes.record(t, id, indexed);
         Ok(id)
     }
@@ -131,23 +133,27 @@ impl<'e> Txn<'e> {
         for row in rows {
             def.check_row(&row)?;
             let key = def.key_of(&row);
-            let committed = authority
-                .reader
-                .key_owner(read_ts, &key)?
-                .filter(|id| !self.writes.contains_key(&(t, *id)))
-                .filter(|_| !skip_uniqueness);
-            if committed.is_some() {
-                self.pin.check_live()?;
-                return Err(Error::DuplicateKey { table: t });
-            }
-            if has_unique {
-                let own = self
-                    .own_keys
-                    .get(&t)
-                    .is_some_and(|keys| keys.contains_key(&key));
-                if own {
+            if let Some(key) = &key {
+                let committed = authority
+                    .reader
+                    .key_owner(read_ts, key)?
+                    .filter(|id| !self.writes.contains_key(&(t, *id)))
+                    .filter(|_| !skip_uniqueness);
+                if committed.is_some() {
                     self.pin.check_live()?;
                     return Err(Error::DuplicateKey { table: t });
+                }
+            }
+            if has_unique {
+                if let Some(key) = &key {
+                    let own = self
+                        .own_keys
+                        .get(&t)
+                        .is_some_and(|keys| keys.contains_key(key));
+                    if own {
+                        self.pin.check_live()?;
+                        return Err(Error::DuplicateKey { table: t });
+                    }
                 }
                 let indexed =
                     self.index_check_with(t, None, None, false, Some(&row), &authority, &ixs)?;
@@ -162,7 +168,9 @@ impl<'e> Txn<'e> {
                 let id = RowId::new(authority.sink.allocate_sequence());
                 self.writes_bytes = next_bytes;
                 self.writes.insert((t, id), op);
-                self.add_own_key(t, key, id);
+                if let Some(key) = key {
+                    self.add_own_key(t, key, id);
+                }
                 self.indexes.record(t, id, indexed);
             } else {
                 use std::collections::hash_map::Entry;
@@ -173,17 +181,24 @@ impl<'e> Txn<'e> {
                 if next_bytes > rizzdb_log::wal::MAX_RECORD {
                     return Err(Error::TransactionTooLarge { size: next_bytes });
                 }
-                let own_table = self.own_keys.entry(t).or_default();
-                let entry = own_table.entry(key);
-                if matches!(entry, Entry::Occupied(_)) {
+                if let Some(key) = key {
+                    let own_table = self.own_keys.entry(t).or_default();
+                    let entry = own_table.entry(key);
+                    if matches!(entry, Entry::Occupied(_)) {
+                        self.pin.check_live()?;
+                        return Err(Error::DuplicateKey { table: t });
+                    }
                     self.pin.check_live()?;
-                    return Err(Error::DuplicateKey { table: t });
+                    let id = RowId::new(authority.sink.allocate_sequence());
+                    entry.or_insert((1, id));
+                    self.writes_bytes = next_bytes;
+                    self.writes.insert((t, id), op);
+                } else {
+                    self.pin.check_live()?;
+                    let id = RowId::new(authority.sink.allocate_sequence());
+                    self.writes_bytes = next_bytes;
+                    self.writes.insert((t, id), op);
                 }
-                self.pin.check_live()?;
-                let id = RowId::new(authority.sink.allocate_sequence());
-                entry.or_insert((1, id));
-                self.writes_bytes = next_bytes;
-                self.writes.insert((t, id), op);
             }
             count += 1;
         }
@@ -231,7 +246,7 @@ impl<'e> Txn<'e> {
                 .take_while(|((wt, _), _)| *wt == t)
                 .find_map(|((_, other), op)| match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
-                        if *other != id && def.key_of(row) == *key =>
+                        if *other != id && def.key_of(row).as_ref() == Some(key) =>
                     {
                         Some(*other)
                     }
@@ -242,8 +257,9 @@ impl<'e> Txn<'e> {
     }
 
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
-    /// `key_owner` (ADR-0017) and the own writes; returns the row's key too.
-    fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Key)> {
+    /// `key_owner` (ADR-0017) and the own writes; returns the row's key too (`None` for a
+    /// keyless table).
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Option<Key>)> {
         // Borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
         // `Arc<Table>` clone per inserted row).
         let store = &*self.catalog;
@@ -251,19 +267,21 @@ impl<'e> Txn<'e> {
         def.check_row(row)?;
         let key = def.key_of(row);
         let authority = store.table(t);
-        let committed = authority
-            .reader
-            .key_owner(self.snapshot.read_ts, &key)?
-            .filter(|id| !self.writes.contains_key(&(t, *id)))
-            .filter(|_| !self.engine.config.test_break_uniqueness());
-        // An own row with the key (key bytes compare as the key slots' values do: a key
-        // encoding is canonical, one NaN and no -0.0).
-        let own = self
-            .own_keys
-            .get(&t)
-            .is_some_and(|keys| keys.contains_key(&key));
-        if committed.is_some() || own {
-            return Err(Error::DuplicateKey { table: t });
+        if let Some(key) = &key {
+            let committed = authority
+                .reader
+                .key_owner(self.snapshot.read_ts, key)?
+                .filter(|id| !self.writes.contains_key(&(t, *id)))
+                .filter(|_| !self.engine.config.test_break_uniqueness());
+            // An own row with the key (key bytes compare as the key slots' values do: a key
+            // encoding is canonical, one NaN and no -0.0).
+            let own = self
+                .own_keys
+                .get(&t)
+                .is_some_and(|keys| keys.contains_key(key));
+            if committed.is_some() || own {
+                return Err(Error::DuplicateKey { table: t });
+            }
         }
         let indexed = self.index_check(t, None, None, false, Some(row), authority)?;
         Ok((indexed, key))
@@ -281,7 +299,9 @@ impl<'e> Txn<'e> {
             Some(len) => WriteOp::Update(row, len),
         };
         // A visible row's write is no `Delete`: a row without one enters the key count.
-        if self.insert_write(t, id, op)?.is_none() {
+        if self.insert_write(t, id, op)?.is_none()
+            && let Some(key) = key
+        {
             self.add_own_key(t, key, id);
         }
         self.indexes.record(t, id, indexed);
@@ -416,7 +436,7 @@ impl<'e> Txn<'e> {
         let key = if self.writes.contains_key(&(t, id)) {
             None
         } else {
-            Some(self.def_of(t)?.key_of(&after))
+            self.def_of(t)?.key_of(&after)
         };
         Ok(((after, prev_len, base_ts), indexed, key))
     }
@@ -529,7 +549,7 @@ impl<'e> Txn<'e> {
         let key = if had_write {
             None
         } else {
-            Some(plan.def.key_of(&after))
+            plan.def.key_of(&after)
         };
         let op = match (self.writes.get(&(plan.t, id)), prev_len, base_ts) {
             (Some(WriteOp::Insert(_)) | None, None, _) => WriteOp::Insert(after),
@@ -570,8 +590,10 @@ impl<'e> Txn<'e> {
         let key = def.key_of(current);
         match prev_len {
             None => {
-                if self.remove_write(t, id).is_some() {
-                    self.remove_own_key(t, &key, id);
+                if self.remove_write(t, id).is_some()
+                    && let Some(key) = &key
+                {
+                    self.remove_own_key(t, key, id);
                 }
                 self.indexes.forget(t, id);
             }
@@ -587,8 +609,9 @@ impl<'e> Txn<'e> {
                 if self
                     .insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     .is_some()
+                    && let Some(key) = &key
                 {
-                    self.remove_own_key(t, &key, id);
+                    self.remove_own_key(t, key, id);
                 }
                 self.indexes.record(t, id, indexed);
             }
@@ -936,13 +959,14 @@ impl<'e> Txn<'e> {
     }
 
     /// The checks of [`Txn::update`]; returns the superseded committed version's length
-    /// (`None` if the row is the transaction's own insert) and the row's key.
+    /// (`None` if the row is the transaction's own insert) and the row's key (`None` for a
+    /// keyless table).
     fn update_check(
         &self,
         t: TableId,
         id: RowId,
         row: &Row,
-    ) -> Result<(Option<u32>, IndexWrite, Key)> {
+    ) -> Result<(Option<u32>, IndexWrite, Option<Key>)> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
         unsupported(&*authority.sink, t, "update")?;
@@ -975,8 +999,10 @@ impl<'e> Txn<'e> {
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
             (key, None, _) => {
-                if self.remove_write(t, id).is_some() {
-                    self.remove_own_key(t, &key, id);
+                if self.remove_write(t, id).is_some()
+                    && let Some(key) = &key
+                {
+                    self.remove_own_key(t, key, id);
                 }
                 self.indexes.forget(t, id);
             }
@@ -985,8 +1011,9 @@ impl<'e> Txn<'e> {
                 if self
                     .insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     .is_some()
+                    && let Some(key) = &key
                 {
-                    self.remove_own_key(t, &key, id);
+                    self.remove_own_key(t, key, id);
                 }
                 self.indexes.record(t, id, indexed);
             }
@@ -994,9 +1021,14 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// The checks of [`Txn::delete`]; returns the key of the visible row and the superseded
-    /// committed version's length (`None`: the transaction's own insert).
-    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Key, Option<u32>, IndexWrite)> {
+    /// The checks of [`Txn::delete`]; returns the key of the visible row (`None` for a keyless
+    /// table) and the superseded committed version's length (`None`: the transaction's own
+    /// insert).
+    fn delete_check(
+        &self,
+        t: TableId,
+        id: RowId,
+    ) -> Result<(Option<Key>, Option<u32>, IndexWrite)> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         unsupported(&*authority.sink, t, "delete")?;
         let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?

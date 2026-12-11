@@ -139,8 +139,8 @@ pub enum InvalidRecordPolicy {
 pub struct OwnedPrev {
     /// The superseded version's encoded length (`row_len`).
     pub len: u32,
-    /// Its encoded primary key (ADR-0025).
-    pub key: Key,
+    /// Its encoded primary key (ADR-0025), or `None` for a table without a primary key.
+    pub key: Option<Key>,
     /// The version's commit timestamp (a patch's `base_ts` must equal it, ADR-0027
     /// decision 2). Replay's row lookups fill it; the commit path's prevs carry
     /// `Timestamp::ZERO` (nothing reads it there).
@@ -274,17 +274,24 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             )));
         }
         match (&m.op, &existing) {
-            (MutationOp::Put(row), Some(old)) if def.key_of(row) != old.key => {
+            (MutationOp::Put(row), Some(old))
+                if def.has_primary_key() && def.key_of(row) != old.key =>
+            {
+                let old_disp = old
+                    .key
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |k| k.display(def));
                 return Ok(Err(format!(
-                    "{}: primary key changed (was {})",
+                    "{}: primary key changed (was {old_disp})",
                     mutation_at(def, m, None),
-                    old.key.display(def)
                 )));
             }
             (MutationOp::Put(_), Some(_)) => {}
             (MutationOp::Put(_), None) => added.push(i),
             (MutationOp::Delete, Some(old)) => {
-                removed.entry(m.table).or_default().insert(old.key.clone());
+                if let Some(old_key) = &old.key {
+                    removed.entry(m.table).or_default().insert(old_key.clone());
+                }
             }
             (MutationOp::Delete, None) => {
                 return Ok(Err(format!(
@@ -300,13 +307,13 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             }
             (MutationOp::Patch { base_ts, slots }, Some(old)) => {
                 if *base_ts != old.ts {
+                    let key_part = old
+                        .key
+                        .as_ref()
+                        .map_or_else(String::new, |k| format!(", key {}", k.display(def)));
                     return Ok(Err(format!(
-                        "table {} {:?}, {:?}, key {}: patch of another version (base_ts {base_ts}, live version at {})",
-                        def.id,
-                        def.name,
-                        m.row_id,
-                        old.key.display(def),
-                        old.ts
+                        "table {} {:?}, {:?}{key_part}: patch of another version (base_ts {base_ts}, live version at {})",
+                        def.id, def.name, m.row_id, old.ts
                     )));
                 }
                 // `RowLookup::live` returns the row; a lookup that does not is refused as a
@@ -335,7 +342,9 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         let MutationOp::Put(row) = &m.op else {
             continue;
         };
-        let key = def.key_of(row);
+        let Some(key) = def.key_of(row) else {
+            continue;
+        };
         let freed = removed.get(&m.table).is_some_and(|r| r.contains(&key));
         let taken = !freed && lookup.key_taken(m.table, &key)?;
         if taken || !seen.insert((m.table, key)) {

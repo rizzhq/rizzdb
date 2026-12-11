@@ -736,6 +736,19 @@ pub(crate) fn exec_select_with_subqueries(
     exec_in_virtual(&mut vreader, select)
 }
 
+/// Executes `select` with an additional virtual table `vtable_name` registered alongside `reader`'s
+/// real tables (used by keyless DML filter evaluation to carry `RowId`s through full SQL filtering).
+pub(super) fn exec_select_with_virtual_table(
+    reader: &impl Reader,
+    vtable_name: &str,
+    vtable_rows: ResultSet,
+    select: &SelectStmt,
+) -> Result<ResultSet> {
+    let mut vreader = VirtualReader::new(reader);
+    vreader.register(vtable_name, None, vtable_rows)?;
+    exec_in_virtual(&mut vreader, select)
+}
+
 fn exec_in_virtual<R: Reader>(
     vreader: &mut VirtualReader<'_, R>,
     select: &SelectStmt,

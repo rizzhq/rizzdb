@@ -470,7 +470,7 @@ pub(crate) fn apply_commit(
                 .map(|(((m, p), image), index)| {
                     let prev = p.as_ref().map(|p| Prev {
                         len: p.len,
-                        key: &p.key,
+                        key: p.key.as_ref(),
                     });
                     Applied::new(m, image.as_ref(), prev).with_index(index)
                 }),

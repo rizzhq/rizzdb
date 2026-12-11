@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use rizzdb_core::{Error, Result, Timestamp};
 
+#[cfg(test)]
+use crate::codec::{CATALOG_KIND_VERSION_5, KIND_VERSION};
 use crate::codec::{
-    CATALOG_KIND_VERSION_2, FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record,
-    encode_record,
+    FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, decode_record, encode_record, is_known_kind_version,
 };
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
@@ -583,7 +584,7 @@ fn plausible_frame_head(h: &[u8], remaining_from_pos: u64, last_ts: Timestamp) -
     (MIN_PLAUSIBLE_PAYLOAD..=MAX_RECORD).contains(&len)
         && (FRAME_HEADER + len) as u64 <= remaining_from_pos
         && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
-        && (p[2] == KIND_VERSION || (p[1] == KIND_CATALOG && p[2] == CATALOG_KIND_VERSION_2))
+        && is_known_kind_version(p[1], p[2])
         && u64::from_le_bytes(ts) > last_ts.get()
 }
 
@@ -4091,7 +4092,7 @@ mod review_b4_tests {
         for (kind, kv) in [
             (3u8, 1u8),
             (1, 9),
-            (KIND_CATALOG, CATALOG_KIND_VERSION_2 + 1),
+            (KIND_CATALOG, CATALOG_KIND_VERSION_5 + 1),
         ] {
             let mut b = seg(&h, 1, 2);
             let mut p = vec![FORMAT_VERSION, kind, kv];

@@ -13,6 +13,7 @@ mod expressions_cte;
 mod fts;
 mod joins;
 mod json_facets;
+mod keyless;
 mod ordered_index;
 mod pk_pushdown;
 

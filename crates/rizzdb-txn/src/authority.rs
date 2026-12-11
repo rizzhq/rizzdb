@@ -83,8 +83,8 @@ impl<'a> Applied<'a> {
 pub struct Prev<'a> {
     /// Its encoded length (`row_len`).
     pub len: u32,
-    /// Its encoded primary key (ADR-0025).
-    pub key: &'a Key,
+    /// Its encoded primary key (ADR-0025), or `None` for a table without a primary key.
+    pub key: Option<&'a Key>,
 }
 
 /// What a checkpoint captured for one table in the commit section (no I/O).

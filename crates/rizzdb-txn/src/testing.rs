@@ -1098,7 +1098,10 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &rizzdb_core::TableDef) -> Res
     }
     let mut expected: BTreeMap<Vec<u8>, u64> = rows
         .iter()
-        .map(|(id, (_, row))| (def.key_of(row).as_bytes().to_vec(), id.sequence))
+        .filter_map(|(id, (_, row))| {
+            def.key_of(row)
+                .map(|k| (k.as_bytes().to_vec(), id.sequence))
+        })
         .collect();
     let mut cursor = MergeCursor::new(&[], &key_levels, std::ops::Bound::Unbounded)?;
     while let Some(kv) = cursor.next_key(at)? {

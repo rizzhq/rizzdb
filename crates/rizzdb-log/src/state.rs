@@ -51,10 +51,12 @@ impl TableState {
     /// if the `RowId` or the primary key is already present.
     pub(crate) fn load_row(&mut self, id: RowId, ts: Timestamp, row: Row) -> bool {
         let key = self.def.key_of(&row);
-        if self.rows.contains_key(&id) || self.pk.contains_key(&key) {
+        if self.rows.contains_key(&id) || key.as_ref().is_some_and(|k| self.pk.contains_key(k)) {
             return false;
         }
-        self.pk.insert(key, id);
+        if let Some(key) = key {
+            self.pk.insert(key, id);
+        }
         self.rows.insert(id, (ts, row));
         true
     }
@@ -274,17 +276,20 @@ impl DurableState {
             let key_of = |row: &Row| table.def.key_of(row);
             match &m.op {
                 MutationOp::Put(row) => {
-                    if let Some((_, old)) = table.rows.insert(m.row_id, (ts, row.clone())) {
-                        let old_key = key_of(&old);
+                    if let Some((_, old)) = table.rows.insert(m.row_id, (ts, row.clone()))
+                        && let Some(old_key) = key_of(&old)
+                    {
                         table.pk.remove(&old_key);
                     }
-                    let key = key_of(row);
-                    table.pk.insert(key, m.row_id);
+                    if let Some(key) = key_of(row) {
+                        table.pk.insert(key, m.row_id);
+                    }
                 }
                 MutationOp::Delete => {
                     let (_, old) = table.rows.remove(&m.row_id).expect("validated row");
-                    let old_key = key_of(&old);
-                    table.pk.remove(&old_key);
+                    if let Some(old_key) = key_of(&old) {
+                        table.pk.remove(&old_key);
+                    }
                 }
                 // Per ADR-0027, the base is the live version (validated: its commit
                 // timestamp is `base_ts`), the key unchanged (patches name no key column).
@@ -392,7 +397,9 @@ impl DurableState {
                     .def
                     .check_row(&row)
                     .map_err(|e| format!("{id:?}: {e}"))?;
-                if table.pk.insert(table.def.key_of(&row), id).is_some() {
+                if let Some(key) = table.def.key_of(&row)
+                    && table.pk.insert(key, id).is_some()
+                {
                     return Err(format!("{id:?}: duplicate primary key"));
                 }
                 table.next_sequence = table.next_sequence.max(id.sequence + 1);

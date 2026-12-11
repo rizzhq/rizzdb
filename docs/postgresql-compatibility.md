@@ -44,12 +44,12 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE ADD/DROP COLUMN`, `IF [NOT] EXISTS` | **Supported** | Every table requires an explicit `PRIMARY KEY` |
+| `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE ADD/DROP COLUMN`, `IF [NOT] EXISTS` | **Supported** | Supports explicit single/composite `PRIMARY KEY` as well as tables without `PRIMARY KEY` ([ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)) |
 | `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, column `DEFAULT`, `CHECK` | **Supported** | Persisted in catalog ([ADR-0056](adr/0056-catalog-persistence-for-sql-defaults-and-check.md)); `CREATE TABLE (... UNIQUE ...)` builds empty indexes synchronously |
 | `FOREIGN KEY` (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` on `DELETE`/`UPDATE`) | **Supported** | Enforced atomically under MVCC; SQLite differential-tested |
 | `BEGIN` / `COMMIT` / `ROLLBACK`, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` | **Supported** | Snapshot Isolation with first-committer-wins (embedded and pgwire) |
 | DDL inside explicit `BEGIN ... COMMIT` (pgwire) | **Partial (ORM compat)** | Commits prior snapshot writes before DDL and reopens the transaction (non-transactional DDL); rollback does not undo DDL |
-| Tables without `PRIMARY KEY` | **Non-goal** | Storage requires a primary key per row ([ADR-0035](adr/0035-resident-projections-retired.md)) |
+| Tables without `PRIMARY KEY` | **Supported** | Optional `Tree::Keys` ([ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)); zero PK-tree overhead, multiset semantics with `RowId`-level MVCC |
 | `SELECT ... FOR UPDATE / FOR SHARE`, advisory locks | **Non-goal** | Rejected with `0A000`; engine uses optimistic MVCC Snapshot Isolation |
 | `READ COMMITTED` / `SERIALIZABLE` (SSI) isolation modes | **Non-goal / Backlog** | Engine runs Snapshot Isolation (first-committer-wins); SSI is post-v1 (`ISS-0023`) |
 | `PL/pgSQL`, stored procedures, SQL triggers, `CREATE EXTENSION` (`.so`), `INHERITS`, `VACUUM`, `ctid` | **Non-goal** | Conflicts with safe-Rust LSM/column core |

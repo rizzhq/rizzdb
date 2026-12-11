@@ -2002,3 +2002,52 @@ fn pgwire_show_isolation_level_and_ddl_in_txn() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_keyless_table_and_copy_in() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    assert!(
+        c.query("CREATE TABLE events (ts BIGINT NOT NULL, kind TEXT NOT NULL)")
+            .errors
+            .is_empty()
+    );
+    let r = c.copy_in(
+        "COPY events FROM STDIN WITH CSV",
+        &[b"1,click\n1,click\n2,view\n"],
+        None,
+    );
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.commands, vec!["COPY 3"]);
+
+    let rows = c.query("SELECT ts, kind FROM events ORDER BY ts, kind");
+    assert!(rows.errors.is_empty(), "{rows:?}");
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![Some("1".to_owned()), Some("click".to_owned())],
+            vec![Some("1".to_owned()), Some("click".to_owned())],
+            vec![Some("2".to_owned()), Some("view".to_owned())],
+        ]
+    );
+
+    assert!(c.query("DELETE FROM events WHERE ts = 1").errors.is_empty());
+    let after = c.query("SELECT COUNT(*) FROM events");
+    assert_eq!(after.rows, vec![vec![Some("1".to_owned())]]);
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

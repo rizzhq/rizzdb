@@ -578,3 +578,167 @@ fn own_write_uniqueness_matches_a_model() {
         }
     }
 }
+
+fn keyless_events() -> TableDefInput {
+    TableDefInput {
+        name: "events".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "ts".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "tag".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: Vec::new(),
+    }
+}
+
+/// Keyless tables across Reference, LSM row-primary, and column-primary storages:
+/// duplicate rows allowed, update/patch/delete by RowId, concurrent identical inserts commit
+/// while concurrent updates to the same RowId conflict by RowId, PK APIs return InvalidQuery,
+/// and flush + checkpoint + WAL tail + reopen preserves all rows with zero Tree::Keys runs.
+#[test]
+fn keyless_tables_crud_concurrency_and_recovery() {
+    for storage in STORAGES {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(42));
+        let e = Engine::create(Arc::clone(&vfs), config(storage)).unwrap();
+        let (t, _) = e.create_table(keyless_events()).unwrap();
+
+        let dup = Row::new(vec![Value::Int64(10), Value::text("click")]);
+        let r_other = Row::new(vec![Value::Int64(20), Value::Null]);
+
+        // 1. Insert identical rows in one txn + batch, plus PK API rejections.
+        let (id1, id2, id3) = {
+            let mut tx = e.begin();
+            let id1 = tx.insert(t, dup.clone()).unwrap();
+            let id2 = tx.insert(t, dup.clone()).unwrap();
+            assert_ne!(id1, id2);
+            let id3 = tx.insert(t, r_other.clone()).unwrap();
+            assert_eq!(tx.insert_batch(t, [dup.clone()]).unwrap(), 1);
+            assert!(matches!(
+                tx.get_by_pk(t, &[Value::Int64(10)]),
+                Err(Error::InvalidQuery { .. })
+            ));
+            assert!(matches!(
+                tx.row_id_by_pk(t, &[Value::Int64(10)]),
+                Err(Error::InvalidQuery { .. })
+            ));
+            assert!(matches!(
+                tx.scan_range(t, &KeyRange::all()),
+                Err(Error::InvalidQuery { .. })
+            ));
+            assert!(matches!(
+                tx.pk_extreme(t, &KeyRange::all(), false),
+                Err(Error::InvalidQuery { .. })
+            ));
+            tx.commit().unwrap();
+            (id1, id2, id3)
+        };
+        assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 4);
+
+        // 2. Concurrent identical inserts both commit cleanly (multiset semantics).
+        let mut t1 = e.begin();
+        let mut t2 = e.begin();
+        t1.insert(t, dup.clone()).unwrap();
+        t2.insert(t, dup.clone()).unwrap();
+        t1.commit().unwrap();
+        t2.commit().unwrap();
+        assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 6);
+
+        // 3. Concurrent updates to the same RowId trigger FCW WriteConflict(Row).
+        let mut u1 = e.begin();
+        let mut u2 = e.begin();
+        u1.update_columns(t, id1, &[(ColumnId::ZERO, Value::Int64(11))])
+            .unwrap();
+        u2.update_columns(t, id1, &[(ColumnId::ZERO, Value::Int64(12))])
+            .unwrap();
+        u1.commit().unwrap();
+        assert!(matches!(
+            u2.commit(),
+            Err(Error::WriteConflict {
+                table,
+                target: ConflictTarget::Row(r),
+            }) if table == t && r == id1
+        ));
+
+        // 4. Full update + delete, then flush, checkpoint, post-checkpoint WAL tail, reopen.
+        {
+            let mut tx = e.begin();
+            tx.update(t, id2, Row::new(vec![Value::Int64(99), Value::text("upd")]))
+                .unwrap();
+            tx.delete(t, id3).unwrap();
+            tx.commit().unwrap();
+        }
+        e.checkpoint().unwrap();
+        if storage != RowStorage::Reference {
+            let status = e.lsm_status(t).unwrap();
+            assert!(
+                status.key_runs.iter().all(|&n| n == 0),
+                "{storage:?}: keyless table must never flush Tree::Keys runs: {:?}",
+                status.key_runs
+            );
+        }
+
+        // Post-checkpoint WAL tail mutations (insert + patch + delete).
+        {
+            let mut tx = e.begin();
+            let tail_id = tx
+                .insert(t, Row::new(vec![Value::Int64(30), Value::text("tail")]))
+                .unwrap();
+            tx.update_columns(t, id1, &[(ColumnId::new(1), Value::text("patched"))])
+                .unwrap();
+            tx.commit().unwrap();
+
+            let mut tx2 = e.begin();
+            tx2.delete(t, tail_id).unwrap();
+            tx2.commit().unwrap();
+        }
+
+        let before = e.begin_read_only().scan(t).unwrap();
+        drop(e);
+
+        let reopened = Engine::open(Arc::clone(&vfs), config(storage)).unwrap();
+        let after = reopened.begin_read_only().scan(t).unwrap();
+        assert_eq!(after, before, "{storage:?}: state mismatch after reopen");
+        assert!(
+            !reopened
+                .begin_read_only()
+                .table_def(t)
+                .unwrap()
+                .has_primary_key(),
+            "{storage:?}: reopened table should stay keyless"
+        );
+    }
+}
+
+/// Direct-run `bulk_load` on keyless LSM row-primary and column-primary tables skips `Tree::Keys`
+/// completely, accepts duplicate rows, and survives reopen.
+#[test]
+fn keyless_table_bulk_load_skips_key_tree() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(99));
+        let e = Engine::create(Arc::clone(&vfs), config(storage)).unwrap();
+        let (t, _) = e.create_table(keyless_events()).unwrap();
+
+        let rows: Vec<Row> = (0..200)
+            .map(|i| Row::new(vec![Value::Int64(i % 10), Value::text("dup")]))
+            .collect();
+        let loaded = e.bulk_load(t, rows).unwrap();
+        assert_eq!(loaded, 200);
+        let status = e.lsm_status(t).unwrap();
+        assert!(
+            status.key_runs.iter().all(|&n| n == 0),
+            "{storage:?}: bulk_load on keyless table must write zero Tree::Keys runs"
+        );
+        assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 200);
+        drop(e);
+
+        let reopened = Engine::open(Arc::clone(&vfs), config(storage)).unwrap();
+        assert_eq!(reopened.begin_read_only().scan(t).unwrap().len(), 200);
+    }
+}

@@ -1710,9 +1710,6 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&Token::RParen)?;
-            if primary_key.is_empty() {
-                return Err(self.err("CREATE TABLE requires a PRIMARY KEY"));
-            }
             let mut storage = None;
             if self.eat_kw("WITH") {
                 self.expect(&Token::LParen)?;

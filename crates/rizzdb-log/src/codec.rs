@@ -37,10 +37,27 @@ pub const CATALOG_KIND_VERSION_3: u8 = 3;
 /// `FOREIGN KEY` constraints (`TableConstraints::foreign_keys`). Written only when `foreign_keys`
 /// is non-empty, keeping v1/v2/v3 records byte-identical otherwise.
 pub const CATALOG_KIND_VERSION_4: u8 = 4;
+/// Version 5 of the catalog record kind: allows `CreateTable` with an empty `primary_key`
+/// (`key_count == 0`). Written only when `primary_key` is empty, keeping v1–v4 records
+/// byte-identical for tables with a primary key.
+pub const CATALOG_KIND_VERSION_5: u8 = 5;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
 pub const KIND_CATALOG: u8 = 2;
+
+/// Whether `(kind, kind_version)` is a known WAL record kind and version.
+pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
+    kind_version == KIND_VERSION
+        || (kind == KIND_CATALOG
+            && matches!(
+                kind_version,
+                CATALOG_KIND_VERSION_2
+                    | CATALOG_KIND_VERSION_3
+                    | CATALOG_KIND_VERSION_4
+                    | CATALOG_KIND_VERSION_5
+            ))
+}
 
 /// A decoding failure, with a short reason.
 pub type DecodeResult<T> = Result<T, String>;
@@ -984,8 +1001,8 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
         });
     }
     let key_count = usize::from(r.u8()?);
-    if !(1..=MAX_KEY_COLUMNS).contains(&key_count) {
-        return Err(format!("primary key of {key_count} columns (1 to 16)"));
+    if key_count > MAX_KEY_COLUMNS {
+        return Err(format!("primary key of {key_count} columns (0 to 16)"));
     }
     let primary_key = (0..key_count)
         .map(|_| r.u16().map(ColumnId::new))
@@ -1190,6 +1207,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let keyless = matches!(
+                &c.change,
+                CatalogChange::CreateTable(d) if !d.has_primary_key()
+            );
             let has_fks = matches!(
                 &c.change,
                 CatalogChange::CreateTable(d) if !d.constraints.foreign_keys.is_empty()
@@ -1197,7 +1218,9 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            w.u8(if has_fks {
+            w.u8(if keyless {
+                CATALOG_KIND_VERSION_5
+            } else if has_fks {
                 CATALOG_KIND_VERSION_4
             } else if has_constraints {
                 CATALOG_KIND_VERSION_3
@@ -1212,7 +1235,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                 CatalogChange::CreateTable(def) => {
                     w.u8(0);
                     put_table_def(&mut w, def);
-                    if has_fks {
+                    if keyless || has_fks {
                         w.u8(storage_tag(def.storage));
                         put_table_constraints(&mut w, &def.constraints, true);
                     } else if has_constraints {
@@ -1392,13 +1415,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     }
     let kind = r.u8()?;
     let kind_version = r.u8()?;
-    let known = kind_version == KIND_VERSION
-        || (kind == KIND_CATALOG
-            && matches!(
-                kind_version,
-                CATALOG_KIND_VERSION_2 | CATALOG_KIND_VERSION_3 | CATALOG_KIND_VERSION_4
-            ));
-    if !known {
+    if !is_known_kind_version(kind, kind_version) {
         return Err(format!(
             "unknown version {kind_version} of record kind {kind}"
         ));
@@ -1434,6 +1451,11 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
             let change = match r.u8()? {
                 0 => {
                     let mut def = get_table_def(&mut r)?;
+                    if def.primary_key.is_empty() && kind_version < CATALOG_KIND_VERSION_5 {
+                        return Err(format!(
+                            "primary key of 0 columns requires catalog record version {CATALOG_KIND_VERSION_5}"
+                        ));
+                    }
                     if kind_version >= CATALOG_KIND_VERSION_2 {
                         def.storage = match r.u8()? {
                             1 => TableStorage::Reference,
@@ -2827,6 +2849,49 @@ mod tests {
         assert_eq!(bytes[2], CATALOG_KIND_VERSION_4);
         assert_eq!(decode_record(&bytes).unwrap(), rec);
         let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn catalog_v5_keyless_table_round_trip() {
+        let mut constraints = rizzdb_core::TableConstraints::default();
+        constraints
+            .default_exprs
+            .insert(ColumnId::new(1), "'x'".to_owned());
+        let def = TableDef {
+            id: TableId::new(3),
+            name: "events".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "ts".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "tag".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+            ],
+            primary_key: Vec::new(),
+            storage: TableStorage::Column,
+            evolution: Default::default(),
+            constraints,
+        };
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(4),
+            catalog_version: CatalogVersion::new(4),
+            change: CatalogChange::CreateTable(def),
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_5);
+        assert_eq!(decode_record(&bytes).unwrap(), rec);
+        // Keyless table under an older catalog version byte is refused.
+        let mut downgraded = bytes.clone();
+        downgraded[2] = CATALOG_KIND_VERSION_4;
+        assert!(decode_record(&downgraded).is_err());
+        let mut truncated = bytes;
         truncated.pop();
         assert!(decode_record(&truncated).is_err());
     }
