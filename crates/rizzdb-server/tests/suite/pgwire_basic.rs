@@ -1257,3 +1257,210 @@ fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+impl PgClient {
+    /// Runs a `COPY ... FROM STDIN` statement, verifies `CopyInResponse ('G')`, sends `chunks`
+    /// as `CopyData ('d')` frames, then sends either `CopyDone ('c')` or `CopyFail ('f')`, and
+    /// returns the final `PgResponse` through `ReadyForQuery`.
+    fn copy_in(&mut self, sql: &str, chunks: &[&[u8]], fail_reason: Option<&str>) -> PgResponse {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        self.send_msg(b'Q', &payload);
+        self.stream.flush().expect("flush COPY Q");
+
+        // Expect CopyInResponse ('G').
+        let mut hdr = [0u8; 5];
+        self.stream
+            .read_exact(&mut hdr)
+            .expect("read CopyInResponse header");
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        self.stream
+            .read_exact(&mut body)
+            .expect("read CopyInResponse body");
+        assert_eq!(
+            hdr[0],
+            b'G',
+            "expected CopyInResponse ('G'), got '{}' ({:?})",
+            hdr[0] as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body[0], 0, "expected overall text format 0");
+
+        for chunk in chunks {
+            self.send_msg(b'd', chunk);
+        }
+        match fail_reason {
+            None => self.send_msg(b'c', &[]),
+            Some(reason) => {
+                let mut fb = reason.as_bytes().to_vec();
+                fb.push(0);
+                self.send_msg(b'f', &fb);
+            }
+        }
+        self.stream.flush().expect("flush COPY data + terminator");
+        self.read_until_ready()
+    }
+}
+
+#[test]
+fn pgwire_copy_from_stdin_text_csv_atomicity_and_errors() {
+    let dir = tempdir().unwrap();
+    let db = Database::open_or_create(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Direct-run bulk load path: empty unindexed on-disk LSM table, text COPY split mid-line,
+    //    with escapes, \N NULLs, Decimal, Bool, Bytes, Json, and `\.` EOF sentinel.
+    let ddl = c.query(
+        "CREATE TABLE copy_t (
+            id INT PRIMARY KEY,
+            name TEXT,
+            active BOOL NOT NULL,
+            price DECIMAL(10, 2),
+            raw BYTES,
+            meta JSON
+        )",
+    );
+    assert!(ddl.errors.is_empty(), "{ddl:?}");
+
+    let chunk1 = b"1\talpha\\tbeta\\nline2\\\\end\tt\t12.50\t\\\\xdeadbeef\t{\"a\":1}\n2\t";
+    let chunk2 = b"\\N\tf\t\\N\t\\N\t\\N\n\\.\n";
+    let r = c.copy_in("COPY public.copy_t FROM STDIN", &[chunk1, chunk2], None);
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.commands, vec!["COPY 2".to_owned()]);
+    assert_eq!(r.ready_status, b'I');
+
+    let q = c.query("SELECT id, name, active, price, raw, meta FROM copy_t ORDER BY id");
+    assert!(q.errors.is_empty(), "{q:?}");
+    assert_eq!(q.rows.len(), 2);
+    assert_eq!(q.rows[0][1].as_deref(), Some("alpha\tbeta\nline2\\end"));
+    assert_eq!(q.rows[0][2].as_deref(), Some("t"));
+    assert_eq!(q.rows[0][3].as_deref(), Some("12.50"));
+    assert_eq!(q.rows[0][4].as_deref(), Some("\\xdeadbeef"));
+    assert_eq!(q.rows[0][5].as_deref(), Some("{\"a\":1}"));
+    assert_eq!(q.rows[1][1], None);
+    assert_eq!(q.rows[1][2].as_deref(), Some("f"));
+    assert_eq!(q.rows[1][3], None);
+
+    // 2. Non-empty table + column subset + CSV with HEADER, custom DELIMITER/NULL/QUOTE,
+    //    embedded delimiter/quote/newline, and quoted empty string "" vs unquoted NULL.
+    let csv_part1 = b"id;name;active\r\n3;\"hello; \"\"world\"\"\nline2\";true\r\n4;\"\";";
+    let csv_part2 = b"false\n5;NULL;t\n";
+    let r = c.copy_in(
+        "COPY copy_t (id, name, active) FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER ';', NULL 'NULL', QUOTE '\"', ESCAPE '\"')",
+        &[csv_part1, csv_part2],
+        None,
+    );
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.commands, vec!["COPY 3".to_owned()]);
+
+    let q = c.query("SELECT id, name, active, price FROM copy_t WHERE id >= 3 ORDER BY id");
+    assert!(q.errors.is_empty(), "{q:?}");
+    assert_eq!(
+        q.rows,
+        vec![
+            vec![
+                Some("3".to_owned()),
+                Some("hello; \"world\"\nline2".to_owned()),
+                Some("t".to_owned()),
+                None,
+            ],
+            vec![
+                Some("4".to_owned()),
+                Some(String::new()),
+                Some("f".to_owned()),
+                None,
+            ],
+            vec![Some("5".to_owned()), None, Some("t".to_owned()), None],
+        ]
+    );
+
+    // 3. Mid-stream bad row aborts atomically (0 partial rows) and drains remaining CopyData
+    //    so the connection remains synchronized.
+    let bad = c.copy_in(
+        "COPY copy_t (id, name, active) FROM STDIN",
+        &[b"100\tgood1\tt\nnot_an_int\tbad\tt\n", b"101\tgood2\tt\n"],
+        None,
+    );
+    assert_eq!(bad.errors.len(), 1, "{bad:?}");
+    assert_eq!(bad.errors[0].0, "22P02");
+    assert_eq!(bad.ready_status, b'I');
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM copy_t WHERE id >= 100").rows,
+        vec![vec![Some("0".to_owned())]]
+    );
+
+    // 4. CopyFail ('f') rolls back cleanly without committing partial rows.
+    let fail = c.copy_in(
+        "COPY copy_t (id, name, active) FROM STDIN",
+        &[b"200\tpartial\tt\n"],
+        Some("client aborted"),
+    );
+    assert_eq!(fail.errors.len(), 1, "{fail:?}");
+    assert_eq!(fail.errors[0].0, "57014");
+    assert_eq!(fail.ready_status, b'I');
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM copy_t WHERE id = 200").rows,
+        vec![vec![Some("0".to_owned())]]
+    );
+
+    // 5. Explicit transaction: COPY inside BEGIN + ROLLBACK discards rows; BEGIN + COMMIT keeps them.
+    assert_eq!(c.query("BEGIN").ready_status, b'T');
+    let tx_copy = c.copy_in(
+        "COPY copy_t (id, name, active) FROM STDIN WITH CSV",
+        &[b"300,in_tx,true\n"],
+        None,
+    );
+    assert!(tx_copy.errors.is_empty(), "{tx_copy:?}");
+    assert_eq!(tx_copy.commands, vec!["COPY 1".to_owned()]);
+    assert_eq!(tx_copy.ready_status, b'T');
+    assert_eq!(c.query("ROLLBACK").ready_status, b'I');
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM copy_t WHERE id = 300").rows,
+        vec![vec![Some("0".to_owned())]]
+    );
+
+    assert_eq!(c.query("BEGIN").ready_status, b'T');
+    let tx_copy2 = c.copy_in(
+        "COPY copy_t (id, name, active) FROM STDIN WITH CSV",
+        &[b"301,committed,true\n"],
+        None,
+    );
+    assert!(tx_copy2.errors.is_empty(), "{tx_copy2:?}");
+    assert_eq!(c.query("COMMIT").ready_status, b'I');
+    assert_eq!(
+        c.query("SELECT COUNT(*) FROM copy_t WHERE id = 301").rows,
+        vec![vec![Some("1".to_owned())]]
+    );
+
+    // 6. Unsupported COPY variants return clean 0A000 before entering COPY mode.
+    for sql in [
+        "COPY copy_t TO STDOUT",
+        "COPY copy_t FROM '/tmp/nope.csv'",
+        "COPY copy_t FROM STDIN WITH (FORMAT binary)",
+        "COPY (SELECT 1) TO STDOUT",
+    ] {
+        let r = c.query(sql);
+        assert_eq!(r.errors.len(), 1, "{sql}: {r:?}");
+        assert_eq!(r.errors[0].0, "0A000", "{sql}: {:?}", r.errors);
+        assert_eq!(r.ready_status, b'I');
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

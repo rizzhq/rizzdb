@@ -58,6 +58,7 @@ enum ControlCommand {
     Deallocate(Option<String>),
     Discard(DiscardKind),
     CloseAll,
+    Copy(crate::copy::CopySpec),
     Backup(String),
 }
 
@@ -501,6 +502,8 @@ struct SessionState {
     shutdown: Arc<AtomicBool>,
     /// Cooperative per-statement timeout.
     statement_timeout: Option<Duration>,
+    /// Per-frame socket read timeout used by COPY-IN streaming.
+    frame_timeout: Duration,
     /// Whether SQL `CHECKPOINT` / `COMPACT` are permitted over this wire session (ADR-0054).
     allow_maintenance: bool,
     /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
@@ -769,6 +772,7 @@ fn handle_post_startup(
         cancel_flag,
         shutdown: Arc::clone(&runtime.shutdown),
         statement_timeout: runtime.statement_timeout,
+        frame_timeout,
         allow_maintenance: runtime.allow_maintenance,
         disconnect_tcp,
     };
@@ -1138,6 +1142,9 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
         }
         "DISCARD" => parse_discard_command(&words).map(Some),
         "CLOSE" => parse_close_command(&words, trimmed).map(Some),
+        "COPY" => crate::copy::parse_copy_command(trimmed)
+            .map(ControlCommand::Copy)
+            .map(Some),
         "BACKUP" => {
             let dest = parse_backup_dest(trimmed)?;
             Ok(Some(ControlCommand::Backup(dest)))
@@ -1662,6 +1669,9 @@ fn execute_control(
             state.portals.clear();
             Ok(PortalResult::command("CLOSE CURSOR"))
         }
+        ControlCommand::Copy(_) => Err(Error::Unsupported {
+            message: "COPY must be executed directly over the pgwire stream".to_owned(),
+        }),
         ControlCommand::Backup(dest) => {
             if state.in_transaction() {
                 return Err(Error::InvalidQuery {
@@ -1718,6 +1728,18 @@ fn execute_simple_statement(
 ) -> Result<()> {
     let trimmed = stmt.trim();
     if let Some(cmd) = parse_control_command(trimmed)? {
+        if let ControlCommand::Copy(spec) = cmd {
+            check_not_aborted(state, false)?;
+            return crate::copy::handle_copy_from_stdin(
+                stream,
+                &state.engine,
+                &mut state.session,
+                &mut state.txn,
+                &spec,
+                &state.shutdown,
+                state.frame_timeout,
+            );
+        }
         let res = execute_control(state, runtime, &cmd, &[])?;
         return emit_portal_result_all(stream, &mut state.row_scratch, res)
             .map_err(|e| crate::io_err("pgwire_write", e));
@@ -2307,6 +2329,22 @@ fn handle_execute(
                 &portal.params,
                 &portal.result_formats,
                 false,
+            );
+        }
+        if let Some(StoredStatement {
+            kind: StatementKind::Control(ControlCommand::Copy(spec)),
+        }) = state.statements.get(&portal.stmt_name)
+        {
+            let spec = spec.clone();
+            check_not_aborted(state, false)?;
+            return crate::copy::handle_copy_from_stdin(
+                stream,
+                &state.engine,
+                &mut state.session,
+                &mut state.txn,
+                &spec,
+                &state.shutdown,
+                state.frame_timeout,
             );
         }
         let exec_res = match state.statements.get(&portal.stmt_name) {

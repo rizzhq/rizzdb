@@ -81,6 +81,39 @@ impl EngineInner {
             .map(|r| r.rows)
     }
 
+    /// Returns `true` when `table` is currently eligible for a direct-run atomic bulk load
+    /// (empty unindexed LSM/column table with no active backup holds).
+    pub fn can_direct_bulk_load(&self, table: TableId) -> bool {
+        let Ok(_gate) = self.close.enter() else {
+            return false;
+        };
+        let snap = self.catalog_snapshot();
+        let Ok(def) = snap
+            .catalog
+            .table_def(snap.catalog.latest_catalog_version(), table)
+        else {
+            return false;
+        };
+        if !def.storage.is_lsm() {
+            return false;
+        }
+        let has_index = !snap
+            .catalog
+            .live_indexes_of(snap.catalog.latest_catalog_version(), table)
+            .is_empty();
+        if has_index {
+            return false;
+        }
+        let tbl = snap.table(table);
+        let can_bulk = tbl.storage().is_some_and(|lsm| lsm.can_bulk_load());
+        if !can_bulk {
+            return false;
+        }
+        !lock_manifest(&self.checkpoint.manifest)
+            .0
+            .has_active_holds()
+    }
+
     /// Bulk-loads `rows` into `table` under `mode`, returning both the loaded row count and the
     /// execution path ([`BulkLoadPath::DirectAtomic`] vs [`BulkLoadPath::BatchedNonAtomic`]).
     ///
@@ -94,6 +127,19 @@ impl EngineInner {
         &self,
         table: TableId,
         rows: impl IntoIterator<Item = rizzdb_core::Row>,
+        mode: BulkLoadMode,
+    ) -> Result<BulkLoadReport> {
+        self.bulk_load_try_with_mode(table, rows.into_iter().map(Ok), mode)
+    }
+
+    /// Fallible variant of [`Self::bulk_load_with_mode`] accepting a stream of `Result<Row>`.
+    ///
+    /// Any error returned by `rows` aborts staging before manifest installation and retires any
+    /// temporary run files cleanly (`ADR-0051`).
+    pub fn bulk_load_try_with_mode(
+        &self,
+        table: TableId,
+        rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
         mode: BulkLoadMode,
     ) -> Result<BulkLoadReport> {
         let gate = self.close.enter()?;
@@ -571,7 +617,7 @@ impl EngineInner {
     fn bulk_load_batched(
         &self,
         table: TableId,
-        rows: impl IntoIterator<Item = rizzdb_core::Row>,
+        rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
     ) -> Result<usize> {
         const BATCH: usize = 5_000;
         let mut iter = rows.into_iter().peekable();
@@ -582,7 +628,7 @@ impl EngineInner {
             while in_batch < BATCH
                 && let Some(row) = iter.next()
             {
-                tx.insert(table, row)?;
+                tx.insert(table, row?)?;
                 in_batch += 1;
             }
             tx.commit()?;

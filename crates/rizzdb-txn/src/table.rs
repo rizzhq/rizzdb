@@ -1243,7 +1243,7 @@ impl LsmStorage {
         &self,
         def: &TableDef,
         load_ts: Timestamp,
-        rows: impl IntoIterator<Item = Row>,
+        rows: impl IntoIterator<Item = Result<Row>>,
         manifest: &std::sync::Mutex<Checkpointer>,
         executor: Option<&dyn crate::Executor>,
         files: &mut Vec<FileId>,
