@@ -1,8 +1,9 @@
 //! Consolidated `suite` integration test binary.
 use std::sync::Arc;
 
-use rizzdb::{Database, DatabaseConfig, Durability, events::EventStore};
+use rizzdb::{Database, DatabaseConfig, Durability};
 use rizzdb_demo_shop::seed::QUERY_MEMORY_LIMIT;
+use rizzdb_events::EventStore;
 
 mod admin_lifecycle;
 mod http_api;
@@ -18,7 +19,7 @@ pub(crate) fn open_in_memory() -> (Database, Arc<EventStore>) {
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
     let db = Database::in_memory_with(cfg).expect("in_memory_with");
     let events = Arc::new(
-        db.events("events")
+        EventStore::open(db.engine_arc(), "events")
             .expect("events")
             .with_durability(Durability::Async),
     );

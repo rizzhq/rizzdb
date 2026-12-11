@@ -47,8 +47,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
-      - name: Build release rizzdb-server and rizzdb-otel
-        run: cargo build --release -p rizzdb-server --bin rizzdb-server -p rizzdb-otel --bin rizzdb-otel
+      - name: Build release rizzdb-server and experimental rizzdb-otel
+        run: |
+          cargo build --release -p rizzdb-server --bin rizzdb-server
+          cargo build --release --manifest-path experimental/Cargo.toml -p rizzdb-otel --bin rizzdb-otel
       - name: Run 3-way e-shop cross-DB benchmark with live rizzdb-otel collector
         env:
           PGHOST: 127.0.0.1
@@ -59,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           OTEL_DIR=$(mktemp -d)
-          ./target/release/rizzdb-otel --data "$OTEL_DIR" --listen 127.0.0.1:4318 &
+          ./experimental/target/release/rizzdb-otel --data "$OTEL_DIR" --listen 127.0.0.1:4318 &
           OTEL_PID=$!
           trap 'kill "$OTEL_PID" 2>/dev/null || true' EXIT
           sleep 1

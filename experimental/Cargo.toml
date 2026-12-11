@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["rizzdb-events", "rizzdb-http", "rizzdb-otel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rizzhq/rizzdb"
+
+[workspace.dependencies]
+rizzdb = { path = "../crates/rizzdb" }
+rizzdb-core = { path = "../crates/rizzdb-core" }
+rizzdb-log = { path = "../crates/rizzdb-log" }
+rizzdb-txn = { path = "../crates/rizzdb-txn" }
+rizzdb-events = { path = "rizzdb-events" }
+rizzdb-http = { path = "rizzdb-http" }
+rizzdb-otel = { path = "rizzdb-otel" }
+roaring = "0.10"
+serde_json = "1"
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = 0
+
+[profile.release-checked]
+inherits = "release"
+debug-assertions = true

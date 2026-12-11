@@ -554,12 +554,16 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 }
 
 /// Complete allowed workspace-to-workspace dependency DAG (ADR-0041): `(crate, normal_deps,
-/// dev_deps)`. Every workspace member must appear here; any new crate or edge requires updating
-/// this table and amending `ADR-0041`.
-const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 18] = [
+/// dev_deps)`. Every root workspace member must appear here; any new crate or edge requires
+/// updating this table and amending `ADR-0041`.
+///
+/// Experimental crates under `experimental/` (`EXPERIMENTAL_CRATES`) are outside the root
+/// workspace and forbidden from production core crates (`rizzdb`, `rizzdb-server`, engine layers).
+const EXPERIMENTAL_CRATES: [&str; 3] = ["rizzdb-events", "rizzdb-http", "rizzdb-otel"];
+
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
-    ("rizzdb-http", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
     ("rizzdb-sql", &["rizzdb-core"], &[]),
     ("rizzdb-model", &["rizzdb-core", "rizzdb-seed"], &[]),
@@ -591,24 +595,13 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 18] = [
         &["rizzdb-model", "rizzdb-seed"],
     ),
     (
-        "rizzdb-events",
-        &["rizzdb-core", "rizzdb-http", "rizzdb-log", "rizzdb-txn"],
-        &[],
-    ),
-    (
         "rizzdb-query",
         &["rizzdb-core", "rizzdb-sql", "rizzdb-txn"],
         &["rizzdb-log", "rizzdb-model", "rizzdb-seed"],
     ),
     (
         "rizzdb",
-        &[
-            "rizzdb-core",
-            "rizzdb-events",
-            "rizzdb-log",
-            "rizzdb-query",
-            "rizzdb-txn",
-        ],
+        &["rizzdb-core", "rizzdb-log", "rizzdb-query", "rizzdb-txn"],
         &[],
     ),
     (
@@ -622,10 +615,9 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 18] = [
         ],
         &[],
     ),
-    ("rizzdb-otel", &["rizzdb", "rizzdb-http"], &[]),
     (
         "rizzdb-demo-shop",
-        &["rizzdb", "rizzdb-http", "rizzdb-otel"],
+        &["rizzdb", "rizzdb-events", "rizzdb-http", "rizzdb-otel"],
         &[],
     ),
     (
@@ -649,8 +641,9 @@ fn is_workspace_crate(name: &str) -> bool {
 }
 
 /// ADR-0041: a dependency edge `from -> to (kind)` against the workspace DAG. Every
-/// workspace-to-workspace edge is allow-listed in [`WORKSPACE_DAG`] (a crate's dev edge to itself
-/// is excepted), and `rizzdb-base` / `rizzdb-index` also allow-list their external dependencies.
+/// workspace-to-workspace (and workspace-to-experimental) edge is allow-listed in [`WORKSPACE_DAG`]
+/// (a crate's dev edge to itself is excepted), and `rizzdb-base` / `rizzdb-index` also allow-list
+/// their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 3] = ["rizzdb-core", "rizzdb-log", "loom"];
     const INDEX_OUT: [&str; 5] = [
@@ -670,7 +663,7 @@ pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     if from == "rizzdb-index" {
         return !INDEX_OUT.contains(&to) && !(kind == "dev" && INDEX_DEV.contains(&to));
     }
-    if is_workspace_crate(to) {
+    if is_workspace_crate(to) || EXPERIMENTAL_CRATES.contains(&to) {
         let Some((_, normal, dev)) = WORKSPACE_DAG.iter().find(|(c, _, _)| *c == from) else {
             return true;
         };

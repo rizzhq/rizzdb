@@ -44,8 +44,6 @@ pub mod vfs {
 }
 pub use metrics::DatabaseMetrics;
 pub use rizzdb_core::{DataType, Error, Json, JsonScalarRef, Result, Timestamp, Value};
-#[cfg(feature = "events")]
-pub use rizzdb_events as events;
 pub use rizzdb_query::{
     Expr, FacetBy, FacetPath, FacetQuery, JsonFacetRange, Order, QueryMemoryPool, ResultSet,
     SqlQueryStats, SqlResult, col, lit,
@@ -583,24 +581,6 @@ impl Database {
     /// dynamic JSON path bitmap index (`ADR-0049`).
     pub fn json_bitmap_stats(&self, index_name: &str) -> Result<JsonBitmapStats> {
         self.engine.json_bitmap_stats(index_name)
-    }
-
-    /// Opens (or creates) a durable, `bitmapist`-style [`events::EventStore`] backed by
-    /// `table_name`.
-    #[cfg(feature = "events")]
-    pub fn events(&self, table_name: &str) -> Result<events::EventStore> {
-        events::EventStore::open(Arc::clone(&self.engine), table_name)
-    }
-
-    /// Opens (or creates) a lazy, LRU-bounded [`events::EventStore`] in O(1) without scanning
-    /// existing chunks on startup.
-    #[cfg(feature = "events")]
-    pub fn events_lazy(
-        &self,
-        table_name: &str,
-        max_cached_buckets: usize,
-    ) -> Result<events::EventStore> {
-        events::EventStore::open_lazy(Arc::clone(&self.engine), table_name, max_cached_buckets)
     }
 
     /// Takes a consistent online backup into an empty directory at `dest`.

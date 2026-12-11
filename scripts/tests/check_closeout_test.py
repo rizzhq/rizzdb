@@ -44,6 +44,7 @@ class CloseoutPlanTest(unittest.TestCase):
                 "clippy (lib/bins)",
                 "rustdoc (default)",
                 "cargo check -p rizzdb --no-default-features",
+                "cargo check (experimental)",
                 "doctests",
                 "nextest (ci)",
             ],
@@ -332,7 +333,7 @@ class CloseoutPlanTest(unittest.TestCase):
         )
         self.assertEqual(
             affected,
-            ["rizzdb", "rizzdb-demo-shop", "rizzdb-otel", "rizzdb-query", "rizzdb-server"],
+            ["rizzdb", "rizzdb-demo-shop", "rizzdb-query", "rizzdb-server"],
         )
         affected_demo, _ = mod.affected_packages(
             ["crates/rizzdb-demo-shop/src/seed.rs"], pkg_dirs, normal_rdeps, dev_rdeps

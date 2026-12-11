@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use rizzdb::events::EventStore;
 use rizzdb::{Database, Durability, Result, Value};
+use rizzdb_events::EventStore;
 
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES};
 
@@ -1261,7 +1261,8 @@ pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore
         Ok(d) => d,
         Err(_) => Database::create_with_vfs(vfs()?, cfg)?,
     };
-    let events = Arc::new(db.events("events")?.with_durability(Durability::Async));
+    let events =
+        Arc::new(EventStore::open(db.engine_arc(), "events")?.with_durability(Durability::Async));
     Ok((db, events))
 }
 

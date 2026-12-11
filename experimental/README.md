@@ -1,0 +1,19 @@
+# Experimental Crates
+
+This directory contains exploratory, use-case-specific crates that are **not part of the
+production `rizzdb` library or `rizzdb-server` binary**:
+
+- **`rizzdb-events`** — `bitmapist`-style roaring-bitmap event and retention-cohort analytics
+  layered over RizzDB.
+- **`rizzdb-otel`** — Self-contained OpenTelemetry (OTLP/HTTP JSON) observability backend and
+  Monitoring UI built on column-primary RizzDB tables.
+- **`rizzdb-http`** — Minimal zero-dependency HTTP/1.1 transport shared by the experimental
+  services and legacy embedded demo.
+
+## Quality & CI Policy
+
+- Production core crates (`rizzdb`, `rizzdb-server`, and engine internals under `crates/`) **must
+  never depend on `experimental/`** (enforced by `cargo xtask check-disallowed`).
+- CI verifies compilation via `cargo check --manifest-path experimental/Cargo.toml --all-targets`
+  so experimental crates stay buildable as core APIs evolve, without gating core pushes on full
+  experimental test matrices, fuzzing, or strict doc/lint bars.

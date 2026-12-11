@@ -500,148 +500,8 @@ fn prepared_sql_pk_range_fast_path_bounds_mvcc_and_fallbacks() {
     db.close().unwrap();
 }
 
-#[cfg(feature = "events")]
 #[test]
-fn phase49_event_and_cohort_analytics_persistence() {
-    use rizzdb::Durability;
-    use rizzdb::events::{CohortQuery, EventExpr, TimeBucket};
-
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-        let store = db.events("events").unwrap();
-
-        // Idempotent single mark + batched marks (with duplicates).
-        assert!(store.mark("signup", 0, 1).unwrap());
-        assert!(!store.mark("signup", 0, 1).unwrap());
-        let added = store
-            .mark_batch(&[
-                ("signup", 0, 1), // duplicate
-                ("signup", 0, 2),
-                ("signup", 0, 3),
-                ("signup", 0, 100_000), // multi-chunk (> 2^16)
-                ("signup", 1, 4),
-                ("signup", 1, 5),
-                ("active", 0, 1),
-                ("active", 0, 2),
-                ("active", 0, 3),
-                ("active", 0, 100_000),
-                ("active", 1, 1),
-                ("active", 1, 2),
-                ("active", 1, 4),
-                ("active", 1, 5),
-                ("active", 2, 1),
-                ("active", 2, 5),
-                ("paid", 1, 2),
-            ])
-            .unwrap();
-        assert_eq!(added, 16);
-
-        // Set algebra: AND, OR, XOR, AND NOT, AnyBucket.
-        let s0 = EventExpr::event("signup", 0);
-        let a1 = EventExpr::event("active", 1);
-        let p1 = EventExpr::event("paid", 1);
-        assert_eq!(store.count(&s0).unwrap(), 4);
-        assert_eq!(store.count(&s0.clone().and(a1.clone())).unwrap(), 2); // users 1, 2
-        assert_eq!(store.count(&s0.clone().or(a1.clone())).unwrap(), 6); // 1,2,3,4,5,100000
-        assert_eq!(store.count(&s0.clone().xor(a1.clone())).unwrap(), 4); // 3,4,5,100000
-        assert_eq!(store.count(&s0.clone().and_not(p1.clone())).unwrap(), 3); // 1,3,100000
-        assert!(store.contains(&s0.clone().and(p1.clone()), 2).unwrap());
-        assert!(!store.contains(&s0.clone().and(p1.clone()), 1).unwrap());
-
-        let active_any = EventExpr::any_bucket("active", 1..3);
-        let retained_any: Vec<u64> = store
-            .users(&s0.clone().and(active_any))
-            .unwrap()
-            .iter()
-            .collect();
-        assert_eq!(retained_any, vec![1, 2]);
-
-        // Unmark removes durably (and deletes now-empty chunk 1 for user 100_000).
-        assert!(store.unmark("signup", 0, 100_000).unwrap());
-        assert!(!store.unmark("signup", 0, 100_000).unwrap());
-        assert_eq!(store.count(&s0).unwrap(), 3);
-
-        // Retention cohort table (2 cohorts x 3-week window).
-        let tbl = store
-            .cohort(&CohortQuery {
-                base_event: "signup".to_owned(),
-                target_event: "active".to_owned(),
-                start_bucket: 0,
-                num_cohorts: 2,
-                window: 3,
-            })
-            .unwrap();
-        assert_eq!(tbl.rows.len(), 2);
-        assert_eq!(tbl.rows[0].base_count, 3);
-        assert_eq!(tbl.rows[0].retained, vec![3, 2, 1]);
-        assert_eq!(tbl.rows[1].base_count, 2);
-        assert_eq!(tbl.rows[1].retained, vec![2, 1, 0]);
-        assert!((tbl.rows[1].retention_pct(1) - 50.0).abs() < 1e-9);
-
-        // SQL interoperability on the compact roaring-chunk table.
-        let sql_cnt = db
-            .query("SELECT SUM(card) AS c FROM events WHERE event = 'signup' AND bucket = 0")
-            .unwrap();
-        assert_eq!(sql_cnt.row(0).get_i64("c").unwrap(), Some(3));
-
-        // Async durability + explicit flush() + TimeBucket helpers.
-        let d_2026_12_01 = TimeBucket::day_ymd(2026, 12, 1);
-        let ts = d_2026_12_01 * 86_400 + 3_600;
-        assert_eq!(TimeBucket::day(ts), d_2026_12_01);
-        assert_eq!(TimeBucket::hour(ts), d_2026_12_01 * 24 + 1);
-        assert_eq!(TimeBucket::month(2026, 12), 2026 * 12 + 11);
-        assert_eq!(TimeBucket::week(ts + 7 * 86_400), TimeBucket::week(ts) + 1);
-
-        let async_store = db
-            .events("events_async")
-            .unwrap()
-            .with_durability(Durability::Async);
-        assert_eq!(
-            async_store
-                .mark_batch(&[("visit", d_2026_12_01, 7), ("visit", d_2026_12_01, 8)])
-                .unwrap(),
-            2
-        );
-        async_store.flush().unwrap();
-
-        drop(async_store);
-        drop(store);
-        db.close().unwrap();
-    }
-
-    // Reopen database: EventStore rebuilds roaring bitmaps from durable chunk rows.
-    let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-    let store = db.events("events").unwrap();
-    assert_eq!(store.count(&EventExpr::event("signup", 0)).unwrap(), 3);
-    assert!(
-        !store
-            .contains(&EventExpr::event("signup", 0), 100_000)
-            .unwrap()
-    );
-    assert_eq!(
-        store
-            .count(&EventExpr::event("signup", 0).and(EventExpr::event("active", 1)))
-            .unwrap(),
-        2
-    );
-    let async_store = db.events("events_async").unwrap();
-    assert_eq!(
-        async_store
-            .count(&EventExpr::event("visit", TimeBucket::day_ymd(2026, 12, 1)))
-            .unwrap(),
-        2
-    );
-    drop(async_store);
-    drop(store);
-    db.close().unwrap();
-}
-
-#[cfg(feature = "events")]
-#[test]
-fn phase51_bytes_type_and_event_store_lru_lazy_loading() {
-    use rizzdb::events::{CohortQuery, EventExpr};
-
+fn bytes_type_blob_bytea_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let payload: Vec<u8> = vec![0x00, 0xFF, 0x10, 0x20, 0xFE, 0x42];
     {
@@ -665,78 +525,15 @@ fn phase51_bytes_type_and_event_store_lru_lazy_loading() {
             rows.row(0).get("raw").unwrap().pg_text().as_deref(),
             Some("\\x00ff1020fe42")
         );
-
-        // Populate 10 historical buckets in EventStore (persisted as raw binary BLOB chunks).
-        let store = db.events("events_lru").unwrap();
-        for b in 0..10i64 {
-            let batch: Vec<(&str, i64, u64)> = (0..20u64)
-                .map(|u| ("signup", b, u + (b as u64) * 5))
-                .chain((0..10u64).map(|u| ("active", b, u + (b as u64) * 5)))
-                .collect();
-            store.mark_batch(&batch).unwrap();
-        }
-        // Verify raw BLOB column in the underlying chunk table.
-        let chunk_rows = db
-            .query("SELECT data FROM events_lru WHERE event = 'signup' AND bucket = 0")
-            .unwrap();
-        assert!(
-            !chunk_rows
-                .row(0)
-                .get_bytes("data")
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
-
-        drop(store);
         db.close().unwrap();
     }
 
-    // Reopen with O(1) lazy EventStore bounded to only 3 hot buckets!
     let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     let rows = db.query("SELECT raw FROM blobs WHERE id = 1").unwrap();
     assert_eq!(
         rows.row(0).get_bytes("raw").unwrap(),
         Some(payload.as_slice())
     );
-
-    let lazy = db.events_lazy("events_lru", 3).unwrap();
-    // O(1) open loads 0 buckets into RAM until queried.
-    assert_eq!(lazy.cached_buckets(), 0);
-    assert_eq!(lazy.evictions(), 0);
-
-    // Querying across all 10 buckets loads on-demand and strictly bounds cache <= 3.
-    for b in 0..10i64 {
-        assert_eq!(lazy.count(&EventExpr::event("signup", b)).unwrap(), 20);
-        assert!(lazy.cached_buckets() <= 3);
-    }
-    assert!(lazy.evictions() >= 7);
-
-    // Cold bucket 0 was evicted; re-reading and mutating it merges cleanly with disk chunks.
-    assert!(lazy.mark("signup", 0, 999_999).unwrap());
-    assert_eq!(lazy.count(&EventExpr::event("signup", 0)).unwrap(), 21);
-    assert!(lazy.contains(&EventExpr::event("signup", 0), 0).unwrap());
-    assert!(
-        lazy.contains(&EventExpr::event("signup", 0), 999_999)
-            .unwrap()
-    );
-
-    // Cohort query works accurately even when max_cached_buckets (3) < total buckets touched.
-    let tbl = lazy
-        .cohort(&CohortQuery {
-            base_event: "signup".to_owned(),
-            target_event: "active".to_owned(),
-            start_bucket: 0,
-            num_cohorts: 5,
-            window: 3,
-        })
-        .unwrap();
-    assert_eq!(tbl.rows.len(), 5);
-    assert_eq!(tbl.rows[0].base_count, 21);
-    assert_eq!(tbl.rows[0].retained[0], 10);
-    assert!(lazy.cached_buckets() <= 3);
-
-    drop(lazy);
     db.close().unwrap();
 }
 
