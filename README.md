@@ -20,9 +20,11 @@ yet still end up operating three or four separate systems: **PostgreSQL** for OL
 RizzDB replaces that stack with **one transactional engine** built around a single MVCC core:
 
 - **Hosted server first (`rizzdb-server`):** Production target is a hosted database server speaking
-  the PostgreSQL v3.0 wire protocol (`psycopg`, `tokio-postgres`, `sqlx`), competing with
-  PostgreSQL + extensions and multi-database stacks without dual storage, CDC lag, or `VACUUM`
-  bloat.
+  the PostgreSQL v3.0 wire protocol (`psycopg`, `tokio-postgres`, `sqlx`, `psql`, Drizzle,
+  SQLAlchemy) with streaming `DataRow` results, `COPY FROM STDIN`, pooler session commands
+  (`SET`/`SHOW`/`RESET ALL`/`DISCARD ALL`/`DEALLOCATE`), and virtual `pg_catalog` /
+  `information_schema` introspection, competing with PostgreSQL + extensions and multi-database
+  stacks without dual storage, CDC lag, or `VACUUM` bloat.
 - **In-process embedded mode (`rizzdb`):** Primarily a fast, container-free tool for local testing
   and experiments (and an optional zero-hop deployment mode for self-contained Rust services),
   rather than a SQLite replacement.
@@ -37,8 +39,16 @@ production readiness.
 ([ADR-0035](docs/adr/0035-resident-projections-retired.md)):
 
 - **One MVCC core:** Snapshot isolation with first-committer-wins, logical WAL with group commit,
-  online backup, and strict **snapshot equivalence** across every access path — searches, facet
-  counts, and dashboards immediately see committed writes with zero replication lag.
+  `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, online backup, and strict **snapshot equivalence**
+  across every access path — searches, facet counts, and dashboards immediately see committed writes
+  with zero replication lag.
+- **PostgreSQL core SQL & ORM compatibility:** Exact 128-bit `DECIMAL`/`NUMERIC` arithmetic and
+  coercion, `DEFAULT`/`CHECK`/`UNIQUE`/`FOREIGN KEY` (`RESTRICT`/`CASCADE`/`SET NULL`),
+  `INSERT ... SELECT`, `INSERT ... ON CONFLICT`, `RETURNING`, `UNION [ALL]`, CTEs, correlated
+  subqueries, `COPY FROM STDIN` (`text`/`csv`), and virtual `pg_catalog`/`information_schema`
+  introspection ([ADR-0057](docs/adr/0057-virtual-pg-catalog-and-information-schema-overlay.md))
+  verified against live SQLAlchemy, Drizzle, `sqlx`, `psql`, and `psycopg` via
+  `scripts/verify-orm-compat.py`.
 - **Per-table authoritative storage:** Choose `row` or `column` LSM storage per table at
   `CREATE TABLE`. Column-primary tables use per-chunk typed compression and direct-run bulk loading;
   a table is its own authority and is never stored twice.

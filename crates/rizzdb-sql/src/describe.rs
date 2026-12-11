@@ -156,7 +156,10 @@ fn infer_expr_type(
             | "JSON_INT"
             | "PG_BACKEND_PID"
             | "ARRAY_UPPER"
-            | "PG_PARTITION_ANCESTORS" => Some(DataType::Int64),
+            | "PG_PARTITION_ANCESTORS"
+            | "TO_REGTYPE"
+            | "TO_REGCLASS"
+            | "TO_REGNAMESPACE" => Some(DataType::Int64),
             "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" => Some(DataType::Float64),
             "JSON_BOOL"
             | "FTS_MATCH"
@@ -166,8 +169,11 @@ fn infer_expr_type(
             | "PG_REGEX_MATCH"
             | "PG_REGEX_IMATCH"
             | "PG_ANY_EQ"
-            | "PG_RELATION_IS_PUBLISHABLE" => Some(DataType::Bool),
-            "JSON_EXTRACT" => Some(DataType::Json),
+            | "PG_RELATION_IS_PUBLISHABLE"
+            | "PG_LIKE_ESCAPE"
+            | "PG_ILIKE_ESCAPE"
+            | "PG_COLLATION_IS_VISIBLE" => Some(DataType::Bool),
+            "JSON_EXTRACT" | "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => Some(DataType::Json),
             "PG_REGCLASS" => {
                 if args.first().and_then(|a| infer_expr_type(a, scope, params))
                     == Some(DataType::Text)
@@ -232,7 +238,17 @@ fn infer_expr_type(
             _ => None,
         },
         SqlExpr::Cast { data_type, .. } => Some(*data_type),
-        SqlExpr::ScalarSubquery(_) => None,
+        SqlExpr::ScalarSubquery(sub) => match sub.items.first() {
+            Some(SelectItem::Expr { expr, .. }) => infer_expr_type(expr, scope, params),
+            Some(SelectItem::Agg { func, col, .. }) => {
+                let input_ty = col
+                    .as_ref()
+                    .and_then(|c| resolve_scope_col(scope, c))
+                    .map(|sc| sc.data_type);
+                Some(agg_output_type(*func, input_ty))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -389,7 +405,11 @@ fn describe_table_ref(
     ctes: &[(String, Vec<(String, DataType)>)],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<ScopeCol>> {
-    let qual = tref.alias.clone().unwrap_or_else(|| tref.name.clone());
+    let qual = tref.alias.clone().unwrap_or_else(|| {
+        tref.name
+            .rsplit_once('.')
+            .map_or_else(|| tref.name.clone(), |(_, bare)| bare.to_owned())
+    });
     if let Some((func_name, args)) = &tref.table_func {
         for a in args {
             infer_expr_params(a, &[], params);
@@ -489,6 +509,20 @@ fn describe_select(
     for item in &select.items {
         if let SelectItem::Expr { expr, .. } = item {
             infer_expr_params(expr, &scope, params);
+        }
+    }
+    if let Some(le) = &select.limit_expr {
+        if let SqlExpr::Param(idx) = le.as_ref() {
+            set_param(params, *idx, DataType::Int64);
+        } else {
+            infer_expr_params(le, &scope, params);
+        }
+    }
+    if let Some(oe) = &select.offset_expr {
+        if let SqlExpr::Param(idx) = oe.as_ref() {
+            set_param(params, *idx, DataType::Int64);
+        } else {
+            infer_expr_params(oe, &scope, params);
         }
     }
 
@@ -1060,6 +1094,8 @@ pub fn rewrite_json_dot_paths(
         order_by,
         limit: select.limit,
         offset: select.offset,
+        limit_expr: select.limit_expr.clone(),
+        offset_expr: select.offset_expr.clone(),
         unions: select.unions.clone(),
     })
 }

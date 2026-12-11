@@ -572,6 +572,8 @@ pub(super) fn try_plan_json_subcol_scan(
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_expr: None,
+            offset_expr: None,
             unions: Vec::new(),
         };
         if let Ok(logical) = binder::bind_select(&crate::reader::ReaderCatalog(reader), &probe) {

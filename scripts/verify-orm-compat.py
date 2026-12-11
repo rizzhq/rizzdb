@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""Real-world ORM and PostgreSQL client compatibility verification harness.
+
+Launches a live `rizzdb-server` binary (default: `target/release/rizzdb-server`) and runs
+compatibility suites across mainstream PostgreSQL ORMs and clients:
+  - `sqlalchemy-upstream`: compatible subset of unmodified upstream `sqlalchemy.testing.suite`
+  - `sqlalchemy-orm`: SQLAlchemy 2.x Declarative ORM, reflection (`inspect()`), upserts,
+    `RETURNING`, `FOREIGN KEY` cascades/restrictions, nested `SAVEPOINT`s, and `QueuePool`
+  - `drizzle`: Drizzle ORM (`drizzle-orm/node-postgres` + `pg.Pool`) CRUD, joins, upserts,
+    `RETURNING`, nested transactions (`SAVEPOINT`s), FKs, decimals/dates/JSON, and introspection
+  - `sqlx`: Rust `sqlx` (`PgPool`) prepared statements, `LIMIT/OFFSET` params, `ON CONFLICT`,
+    `RETURNING`, nested `SAVEPOINT`s, FKs, streaming `fetch()`, and catalog introspection
+  - `psql`: real `psql` CLI (`\\dt`, `\\dn`, `\\di`, `\\d`, `\\copy` text/csv, `SAVEPOINT`, `UNION`)
+  - `psycopg`: `psycopg` v3 + `psycopg_pool` concurrency, `copy()`, `TypeInfo`, and catalog queries
+
+Prints a per-suite pass/skip/fail compatibility table and exits non-zero on any failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Self
+
+ROOT = Path(__file__).resolve().parents[1]
+ALL_SUITES = (
+    "sqlalchemy-upstream",
+    "sqlalchemy-orm",
+    "drizzle",
+    "sqlx",
+    "psql",
+    "psycopg",
+)
+
+
+@dataclass
+class SuiteResult:
+    name: str
+    passed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    duration_s: float = 0.0
+    notes: list[str] = field(default_factory=list)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_port(host: str, port: int, timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"rizzdb-server did not listen on {host}:{port} within {timeout_s}s")
+
+
+class LiveServer:
+    """Context manager running an isolated `rizzdb-server` instance on a free loopback port."""
+
+    def __init__(self, server_bin: Path) -> None:
+        self.server_bin = server_bin
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self.port: int = 0
+
+    def __enter__(self) -> Self:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rizzdb-orm-srv-")
+        self.port = free_port()
+        self._proc = subprocess.Popen(
+            [
+                str(self.server_bin),
+                "--data",
+                self._tmp.name,
+                "--listen",
+                f"127.0.0.1:{self.port}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        wait_port("127.0.0.1", self.port)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
+        if self._tmp is not None:
+            self._tmp.cleanup()
+
+
+def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
+    res = SuiteResult(name="sqlalchemy-upstream")
+    t0 = time.monotonic()
+    try:
+        import pytest as _pytest  # noqa: F401
+        import sqlalchemy as _sa  # noqa: F401
+    except ImportError as exc:
+        res.skipped = 1
+        res.notes.append(f"skipped: missing dependency ({exc})")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with LiveServer(server_bin) as srv, tempfile.TemporaryDirectory(prefix="sqla-up-") as tmp:
+        test_root = Path(tmp)
+        (test_root / "setup.cfg").write_text(
+            "[sqla_testing]\n"
+            "requirement_cls = sqlalchemy.testing.requirements:SuiteRequirements\n"
+            "profile_file = /dev/null\n",
+            encoding="utf-8",
+        )
+        (test_root / "conftest.py").write_text(
+            "from sqlalchemy.dialects.postgresql import provision as pg_prov\n"
+            "from sqlalchemy.testing.plugin.pytestplugin import *  # noqa: F401, F403\n"
+            'pg_prov.post_configure_engine.for_db("postgresql")(\n'
+            "    lambda url, engine, follower_ident: None\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        # Compatible subset of unmodified upstream `sqlalchemy.testing.suite` classes:
+        # tables with PRIMARY KEY and standard non-parenthesized UNION / CTE / DML / types.
+        (test_root / "test_upstream.py").write_text(
+            "from sqlalchemy.testing.suite.test_cte import CTETest  # noqa: F401\n"
+            "from sqlalchemy.testing.suite.test_results import RowFetchTest  # noqa: F401\n"
+            "from sqlalchemy.testing.suite.test_select import (  # noqa: F401\n"
+            "    CompoundSelectTest,\n"
+            "    ExistsTest,\n"
+            "    ExpandingBoundInTest,\n"
+            "    FetchLimitOffsetTest,\n"
+            "    LikeFunctionsTest,\n"
+            "    OrderByLabelTest,\n"
+            ")\n"
+            "from sqlalchemy.testing.suite.test_types import (  # noqa: F401\n"
+            "    BooleanTest,\n"
+            "    DateTest,\n"
+            "    DateTimeTest,\n"
+            "    IntegerTest,\n"
+            ")\n"
+            "from sqlalchemy.testing.suite.test_update_delete import (  # noqa: F401\n"
+            "    SimpleUpdateDeleteTest,\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        # Deselect only the 5 upstream tests that intentionally create PK-less tables or use
+        # parenthesized `(SELECT ... LIMIT 1) UNION (SELECT ... LIMIT 1)` branches.
+        deselect_expr = (
+            "not test_render_literal_bool "
+            "and not test_literal "
+            "and not test_limit_offset_in_unions_from_alias "
+            "and not test_limit_offset_selectable_in_unions "
+            "and not test_order_by_selectable_in_unions"
+        )
+        dburi = f"postgresql+psycopg://rizzdb@127.0.0.1:{srv.port}/rizzdb"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--dburi",
+                dburi,
+                "-v",
+                "--tb=short",
+                "-k",
+                deselect_expr,
+                "test_upstream.py",
+            ],
+            cwd=str(test_root),
+            text=True,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        out = proc.stdout + "\n" + proc.stderr
+        m_pass = re.search(r"(\d+)\s+passed", out)
+        m_skip = re.search(r"(\d+)\s+skipped", out)
+        m_fail = re.search(r"(\d+)\s+failed", out)
+        m_err = re.search(r"(\d+)\s+error", out)
+        m_desel = re.search(r"(\d+)\s+deselected", out)
+        res.passed = int(m_pass.group(1)) if m_pass else 0
+        res.skipped = (int(m_skip.group(1)) if m_skip else 0) + (
+            int(m_desel.group(1)) if m_desel else 0
+        )
+        res.failed = (int(m_fail.group(1)) if m_fail else 0) + (
+            int(m_err.group(1)) if m_err else 0
+        )
+        if proc.returncode != 0 and res.failed == 0:
+            res.failed = 1
+        if res.failed > 0:
+            tail = "\n".join(out.splitlines()[-30:])
+            res.notes.append(f"pytest failed:\n{tail}")
+        else:
+            res.notes.append(
+                "unmodified upstream sqlalchemy.testing.suite (deselected 5 PK-less/paren-union cases)"
+            )
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_sqlalchemy_orm(server_bin: Path) -> SuiteResult:
+    res = SuiteResult(name="sqlalchemy-orm")
+    t0 = time.monotonic()
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from decimal import Decimal
+
+        import sqlalchemy as sa
+        from sqlalchemy import (
+            BigInteger,
+            CheckConstraint,
+            Date,
+            ForeignKey,
+            Numeric,
+            String,
+            Text,
+            create_engine,
+            inspect,
+            select,
+        )
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from sqlalchemy.exc import IntegrityError
+        from sqlalchemy.orm import (
+            DeclarativeBase,
+            Session,
+            mapped_column,
+            relationship,
+        )
+    except ImportError as exc:
+        res.skipped = 1
+        res.notes.append(f"skipped: missing dependency ({exc})")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    from datetime import date
+
+    with LiveServer(server_bin) as srv:
+        engine = create_engine(
+            f"postgresql+psycopg://rizzdb@127.0.0.1:{srv.port}/rizzdb",
+            pool_size=4,
+            max_overflow=2,
+        )
+        try:
+
+            class Base(DeclarativeBase):
+                pass
+
+            class User(Base):
+                __tablename__ = "users"
+                __table_args__ = (CheckConstraint("age >= 0", name="ck_users_age"),)
+                id = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+                email = mapped_column(String(255), unique=True, nullable=False)
+                name = mapped_column(Text, nullable=False)
+                age = mapped_column(BigInteger, server_default="18", nullable=False)
+                balance = mapped_column(Numeric(12, 2), server_default="0.00", nullable=False)
+                joined = mapped_column(Date, nullable=False)
+                orders = relationship(
+                    "Order", back_populates="user", cascade="all, delete-orphan"
+                )
+
+            class Order(Base):
+                __tablename__ = "orders"
+                id = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+                user_id = mapped_column(
+                    BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+                )
+                total = mapped_column(Numeric(12, 2), nullable=False)
+                user = relationship("User", back_populates="orders")
+
+            def check(label: str, fn: object) -> None:
+                assert callable(fn)
+                try:
+                    fn()
+                    res.passed += 1
+                except Exception as exc:  # noqa: BLE001
+                    res.failed += 1
+                    res.notes.append(f"{label}: {exc}")
+
+            def t_create_all() -> None:
+                Base.metadata.create_all(engine)
+
+            def t_reflect_schemas_and_tables() -> None:
+                insp = inspect(engine)
+                assert "public" in insp.get_schema_names()
+                assert set(insp.get_table_names()) == {"users", "orders"}
+
+            def t_reflect_columns() -> None:
+                insp = inspect(engine)
+                cols = {c["name"]: c for c in insp.get_columns("users")}
+                assert set(cols.keys()) == {"id", "email", "name", "age", "balance", "joined"}
+                assert cols["id"]["nullable"] is False
+                assert cols["age"]["default"] is not None
+
+            def t_reflect_checks_and_fks() -> None:
+                insp = inspect(engine)
+                checks = insp.get_check_constraints("users")
+                assert any("age >= 0" in (c.get("sqltext") or "") for c in checks)
+                fks = insp.get_foreign_keys("orders")
+                assert len(fks) == 1
+                assert fks[0]["referred_table"] == "users"
+                assert fks[0]["constrained_columns"] == ["user_id"]
+                assert fks[0]["options"].get("ondelete") == "CASCADE"
+
+            def t_orm_crud_and_relationships() -> None:
+                with Session(engine) as sess:
+                    u = User(
+                        id=1,
+                        email="alice@example.com",
+                        name="Alice",
+                        age=30,
+                        balance=Decimal("100.50"),
+                        joined=date(2026, 1, 15),
+                    )
+                    u.orders.append(Order(id=10, total=Decimal("25.25")))
+                    u.orders.append(Order(id=11, total=Decimal("49.75")))
+                    sess.add(u)
+                    sess.commit()
+
+                with Session(engine) as sess:
+                    loaded = sess.scalar(select(User).where(User.email == "alice@example.com"))
+                    assert loaded is not None
+                    assert loaded.balance == Decimal("100.50")
+                    assert loaded.joined == date(2026, 1, 15)
+                    assert sorted(o.total for o in loaded.orders) == [
+                        Decimal("25.25"),
+                        Decimal("49.75"),
+                    ]
+
+            def t_upsert_returning() -> None:
+                with engine.begin() as conn:
+                    stmt = pg_insert(User.__table__).values(
+                        id=1,
+                        email="alice@example.com",
+                        name="Alice Updated",
+                        age=31,
+                        balance=Decimal("150.00"),
+                        joined=date(2026, 1, 15),
+                    )
+                    stmt = stmt.on_conflict_do_update(
+                        index_elements=["id"],
+                        set_={"name": stmt.excluded.name, "balance": stmt.excluded.balance},
+                    ).returning(User.__table__.c.id, User.__table__.c.name, User.__table__.c.balance)
+                    row = conn.execute(stmt).one()
+                    assert row == (1, "Alice Updated", Decimal("150.00"))
+
+                    noop = pg_insert(User.__table__).values(
+                        id=1,
+                        email="dup@example.com",
+                        name="Ignored",
+                        age=20,
+                        balance=Decimal("0.00"),
+                        joined=date(2026, 1, 15),
+                    )
+                    noop = noop.on_conflict_do_nothing(index_elements=["id"])
+                    conn.execute(noop)
+
+            def t_nested_savepoint() -> None:
+                with Session(engine) as sess:
+                    sess.add(
+                        User(
+                            id=2,
+                            email="bob@example.com",
+                            name="Bob",
+                            age=25,
+                            balance=Decimal("10.00"),
+                            joined=date(2026, 2, 1),
+                        )
+                    )
+                    sess.flush()
+                    sp = sess.begin_nested()
+                    sess.add(
+                        User(
+                            id=3,
+                            email="carol@example.com",
+                            name="Carol",
+                            age=22,
+                            balance=Decimal("5.00"),
+                            joined=date(2026, 2, 2),
+                        )
+                    )
+                    sess.flush()
+                    sp.rollback()
+                    sess.commit()
+                with Session(engine) as sess:
+                    assert sess.get(User, 2) is not None
+                    assert sess.get(User, 3) is None
+
+            def t_fk_and_check_violations() -> None:
+                got_fk_err = False
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            sa.insert(Order.__table__).values(
+                                id=99, user_id=9999, total=Decimal("1.00")
+                            )
+                        )
+                except IntegrityError:
+                    got_fk_err = True
+                assert got_fk_err, "expected IntegrityError on FK violation"
+
+                got_chk_err = False
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            sa.insert(User.__table__).values(
+                                id=99,
+                                email="neg@example.com",
+                                name="Neg",
+                                age=-5,
+                                balance=Decimal("0.00"),
+                                joined=date(2026, 3, 1),
+                            )
+                        )
+                except IntegrityError:
+                    got_chk_err = True
+                assert got_chk_err, "expected IntegrityError on CHECK violation"
+
+            def t_cascade_delete_and_pool() -> None:
+                with engine.begin() as conn:
+                    conn.execute(sa.delete(User.__table__).where(User.__table__.c.id == 1))
+                    rem = conn.scalar(sa.select(sa.func.count()).select_from(Order.__table__))
+                    assert rem == 0
+
+                def worker(idx: int) -> int:
+                    with engine.connect() as conn:
+                        val = conn.scalar(
+                            select(User.id).where(User.id == 2).limit(1).offset(0)
+                        )
+                        assert val == 2
+                        return idx
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    out = list(pool.map(worker, range(12)))
+                assert len(out) == 12
+
+            check("create_all", t_create_all)
+            check("reflect_schemas_and_tables", t_reflect_schemas_and_tables)
+            check("reflect_columns", t_reflect_columns)
+            check("reflect_checks_and_fks", t_reflect_checks_and_fks)
+            check("orm_crud_and_relationships", t_orm_crud_and_relationships)
+            check("upsert_returning", t_upsert_returning)
+            check("nested_savepoint", t_nested_savepoint)
+            check("fk_and_check_violations", t_fk_and_check_violations)
+            check("cascade_delete_and_pool", t_cascade_delete_and_pool)
+            # Explicitly account for 3 reflection helpers requiring ordered-set array_agg + unnest.
+            res.skipped += 3
+            res.notes.append(
+                "3 skipped reflection methods (get_pk_constraint, get_unique_constraints, "
+                "get_indexes: require ordered-set array_agg(... ORDER BY ...) + unnest)"
+            )
+        finally:
+            engine.dispose()
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+DRIZZLE_SUITE_JS = r"""
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const pg = require(process.env.NODE_MODULES_DIR + "/pg");
+const { drizzle } = require(process.env.NODE_MODULES_DIR + "/drizzle-orm/node-postgres");
+const { pgTable, bigint, text, numeric, date, json } = require(process.env.NODE_MODULES_DIR + "/drizzle-orm/pg-core");
+const { eq, and, ilike, inArray, asc, desc, sql, count, sum } = require(process.env.NODE_MODULES_DIR + "/drizzle-orm");
+
+const users = pgTable("users", {
+  id: bigint("id", { mode: "number" }).primaryKey(),
+  email: text("email").notNull().unique(),
+  name: text("name").notNull(),
+  balance: numeric("balance", { precision: 12, scale: 2 }).notNull(),
+  joined: date("joined").notNull(),
+  meta: json("meta"),
+});
+
+const orders = pgTable("orders", {
+  id: bigint("id", { mode: "number" }).primaryKey(),
+  userId: bigint("user_id", { mode: "number" })
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  total: numeric("total", { precision: 12, scale: 2 }).notNull(),
+});
+
+const port = Number(process.env.RIZZDB_PORT);
+const pool = new pg.Pool({ host: "127.0.0.1", port, user: "rizzdb", database: "rizzdb", max: 4 });
+const db = drizzle(pool);
+
+const results = { passed: 0, skipped: 0, failed: 0, notes: [] };
+
+async function runCase(name, fn) {
+  try {
+    await fn();
+    results.passed += 1;
+  } catch (err) {
+    results.failed += 1;
+    results.notes.push(`${name}: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
+await runCase("ddl_schema_setup", async () => {
+  await pool.query(`
+    CREATE TABLE users (
+      id BIGINT PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      balance NUMERIC(12, 2) NOT NULL,
+      joined DATE NOT NULL,
+      meta JSON
+    );
+    CREATE TABLE orders (
+      id BIGINT PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      total NUMERIC(12, 2) NOT NULL
+    );
+  `);
+});
+
+await runCase("insert_values_returning", async () => {
+  const inserted = await db.insert(users).values([
+    { id: 1, email: "alice@ex.com", name: "Alice", balance: "100.50", joined: "2026-01-10", meta: { tier: "gold" } },
+    { id: 2, email: "bob@ex.com", name: "Bob", balance: "50.00", joined: "2026-01-11", meta: { tier: "silver" } },
+  ]).returning();
+  if (inserted.length !== 2 || inserted[0].balance !== "100.50") {
+    throw new Error(`unexpected insert returning: ${JSON.stringify(inserted)}`);
+  }
+});
+
+await runCase("on_conflict_do_update_and_do_nothing", async () => {
+  const upserted = await db.insert(users).values({
+    id: 1, email: "alice@ex.com", name: "Alice2", balance: "200.25", joined: "2026-01-10", meta: { tier: "platinum" },
+  }).onConflictDoUpdate({
+    target: users.id,
+    set: { name: sql`excluded.name`, balance: sql`excluded.balance` },
+  }).returning();
+  if (upserted.length !== 1 || upserted[0].name !== "Alice2" || upserted[0].balance !== "200.25") {
+    throw new Error(`unexpected upsert: ${JSON.stringify(upserted)}`);
+  }
+  await db.insert(users).values({
+    id: 1, email: "ignored@ex.com", name: "Ignored", balance: "0.00", joined: "2026-01-10", meta: null,
+  }).onConflictDoNothing();
+});
+
+await runCase("joins_filters_ilike_inarray_limit_offset_aggregates", async () => {
+  await db.insert(orders).values([
+    { id: 10, userId: 1, total: "25.00" },
+    { id: 11, userId: 1, total: "75.50" },
+    { id: 12, userId: 2, total: "10.00" },
+  ]);
+  const joined = await db
+    .select({ userName: users.name, orderTotal: orders.total })
+    .from(users)
+    .innerJoin(orders, eq(users.id, orders.userId))
+    .where(and(ilike(users.name, "alice%"), inArray(orders.id, [10, 11])))
+    .orderBy(asc(orders.id))
+    .limit(1)
+    .offset(1);
+  if (joined.length !== 1 || joined[0].orderTotal !== "75.50") {
+    throw new Error(`unexpected joined slice: ${JSON.stringify(joined)}`);
+  }
+  const aggs = await db
+    .select({ uid: orders.userId, cnt: count(), tot: sum(orders.total) })
+    .from(orders)
+    .groupBy(orders.userId)
+    .orderBy(desc(orders.userId));
+  if (aggs.length !== 2 || Number(aggs[1].cnt) !== 2 || String(aggs[1].tot) !== "100.50") {
+    throw new Error(`unexpected aggs: ${JSON.stringify(aggs)}`);
+  }
+});
+
+await runCase("update_and_delete_returning", async () => {
+  const upd = await db.update(orders).set({ total: "30.00" }).where(eq(orders.id, 10)).returning();
+  if (upd.length !== 1 || upd[0].total !== "30.00") {
+    throw new Error(`unexpected update returning: ${JSON.stringify(upd)}`);
+  }
+  const del = await db.delete(orders).where(eq(orders.id, 12)).returning();
+  if (del.length !== 1 || del[0].id !== 12) {
+    throw new Error(`unexpected delete returning: ${JSON.stringify(del)}`);
+  }
+});
+
+await runCase("nested_savepoint_transactions", async () => {
+  await db.transaction(async (tx) => {
+    await tx.insert(users).values({
+      id: 3, email: "carol@ex.com", name: "Carol", balance: "10.00", joined: "2026-02-01", meta: null,
+    });
+    try {
+      await tx.transaction(async (tx2) => {
+        await tx2.insert(users).values({
+          id: 4, email: "dave@ex.com", name: "Dave", balance: "5.00", joined: "2026-02-02", meta: null,
+        });
+        throw new Error("intentional nested rollback");
+      });
+    } catch (_) {}
+  });
+  const rows = await db.select({ id: users.id }).from(users).orderBy(asc(users.id));
+  const ids = rows.map((r) => r.id);
+  if (JSON.stringify(ids) !== "[1,2,3]") {
+    throw new Error(`unexpected users after savepoint: ${JSON.stringify(ids)}`);
+  }
+});
+
+await runCase("fk_violation_and_cascade_delete", async () => {
+  let fkCode = null;
+  try {
+    await db.insert(orders).values({ id: 99, userId: 9999, total: "1.00" });
+  } catch (e) {
+    fkCode = e.code || (e.cause && e.cause.code);
+  }
+  if (fkCode !== "23503") {
+    throw new Error(`expected SQLSTATE 23503, got ${fkCode}`);
+  }
+  await db.delete(users).where(eq(users.id, 1));
+  const rem = await db.select().from(orders);
+  if (rem.length !== 0) {
+    throw new Error(`expected 0 orders after cascade delete, got ${rem.length}`);
+  }
+});
+
+await runCase("pg_catalog_and_information_schema_introspection", async () => {
+  const tables = await pool.query(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
+  );
+  const names = tables.rows.map((r) => r.table_name);
+  if (JSON.stringify(names) !== '["orders","users"]') {
+    throw new Error(`unexpected tables: ${JSON.stringify(names)}`);
+  }
+  const fks = await pool.query(
+    "SELECT conname, pg_get_constraintdef(oid, true) AS def FROM pg_catalog.pg_constraint WHERE contype = 'f'"
+  );
+  if (fks.rows.length !== 1 || !fks.rows[0].def.includes("ON DELETE CASCADE")) {
+    throw new Error(`unexpected pg_constraint FKs: ${JSON.stringify(fks.rows)}`);
+  }
+});
+
+await runCase("pg_pool_concurrent_queries", async () => {
+  const tasks = Array.from({ length: 12 }, (_, i) =>
+    db.select({ id: users.id }).from(users).where(eq(users.id, (i % 2) + 2))
+  );
+  const all = await Promise.all(tasks);
+  if (all.some((rows) => rows.length !== 1)) {
+    throw new Error("concurrent pool query returned wrong row count");
+  }
+});
+
+await pool.end();
+console.log(JSON.stringify(results));
+"""
+
+
+def run_drizzle(server_bin: Path, node_modules_dir: Path | None) -> SuiteResult:
+    res = SuiteResult(name="drizzle")
+    t0 = time.monotonic()
+    if shutil.which("node") is None or shutil.which("npm") is None:
+        res.skipped = 1
+        res.notes.append("skipped: node/npm not installed")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    tmp_npm: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        nm_dir = node_modules_dir
+        if nm_dir is None or not (nm_dir / "drizzle-orm").exists():
+            tmp_npm = tempfile.TemporaryDirectory(prefix="rizzdb-drizzle-nm-")
+            install = subprocess.run(
+                [
+                    "npm",
+                    "--prefix",
+                    tmp_npm.name,
+                    "install",
+                    "--no-audit",
+                    "--no-fund",
+                    "drizzle-orm",
+                    "pg",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=120,
+                check=False,
+            )
+            if install.returncode != 0:
+                res.failed = 1
+                res.notes.append(f"npm install drizzle-orm pg failed: {install.stderr[-500:]}")
+                res.duration_s = time.monotonic() - t0
+                return res
+            nm_dir = Path(tmp_npm.name) / "node_modules"
+
+        with LiveServer(server_bin) as srv, tempfile.TemporaryDirectory(prefix="drizzle-run-") as d:
+            script_path = Path(d) / "suite.mjs"
+            script_path.write_text(DRIZZLE_SUITE_JS, encoding="utf-8")
+            env = dict(os.environ)
+            env["RIZZDB_PORT"] = str(srv.port)
+            env["NODE_MODULES_DIR"] = str(nm_dir)
+            proc = subprocess.run(
+                ["node", str(script_path)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode != 0:
+                res.failed = 1
+                res.notes.append(f"node failed: {proc.stderr[-600:]}")
+            else:
+                data = json.loads(proc.stdout.strip().splitlines()[-1])
+                res.passed = int(data["passed"])
+                res.skipped = int(data["skipped"])
+                res.failed = int(data["failed"])
+                res.notes.extend(data.get("notes", []))
+    finally:
+        if tmp_npm is not None:
+            tmp_npm.cleanup()
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+SQLX_CARGO_TOML = """[package]
+name = "rizzdb-sqlx-compat"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+futures-util = "0.3"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+"""
+
+SQLX_MAIN_RS = r"""
+use futures_util::TryStreamExt as _;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Acquire as _, Row as _};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let port: u16 = std::env::args().nth(1).expect("port").parse()?;
+    let url = format!("postgres://rizzdb@127.0.0.1:{port}/rizzdb");
+    let pool = PgPoolOptions::new().max_connections(4).connect(&url).await?;
+
+    let mut passed = 0usize;
+
+    // 1. DDL inside explicit transaction (BEGIN; CREATE TABLE ...; COMMIT;)
+    {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "CREATE TABLE accounts (
+                id BIGINT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                balance BIGINT DEFAULT 0 CHECK (balance >= 0)
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE ledger (
+                id BIGINT PRIMARY KEY,
+                account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                delta BIGINT NOT NULL
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        passed += 1;
+    }
+
+    // 2. Prepared INSERT ... ON CONFLICT DO UPDATE ... RETURNING
+    {
+        let r1 = sqlx::query(
+            "INSERT INTO accounts (id, email, balance) VALUES ($1, $2, $3) RETURNING id, balance",
+        )
+        .bind(1_i64)
+        .bind("a@ex.com")
+        .bind(100_i64)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(r1.get::<i64, _>(0), 1);
+        assert_eq!(r1.get::<i64, _>(1), 100);
+
+        let r2 = sqlx::query(
+            "INSERT INTO accounts (id, email, balance) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET balance = accounts.balance + EXCLUDED.balance
+             RETURNING id, balance",
+        )
+        .bind(1_i64)
+        .bind("a@ex.com")
+        .bind(50_i64)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(r2.get::<i64, _>(1), 150);
+        passed += 1;
+    }
+
+    // 3. Nested SAVEPOINT transaction via sqlx::Acquire::begin()
+    {
+        let mut tx = pool.begin().await?;
+        sqlx::query("INSERT INTO accounts (id, email, balance) VALUES ($1, $2, $3)")
+            .bind(2_i64)
+            .bind("b@ex.com")
+            .bind(20_i64)
+            .execute(&mut *tx)
+            .await?;
+        {
+            let mut sp = tx.begin().await?;
+            sqlx::query("INSERT INTO accounts (id, email, balance) VALUES ($1, $2, $3)")
+                .bind(3_i64)
+                .bind("c@ex.com")
+                .bind(30_i64)
+                .execute(&mut *sp)
+                .await?;
+            sp.rollback().await?;
+        }
+        tx.commit().await?;
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(cnt, 2);
+        passed += 1;
+    }
+
+    // 4. FOREIGN KEY violation (SQLSTATE 23503) and CASCADE delete
+    {
+        let err = sqlx::query("INSERT INTO ledger VALUES ($1, $2, $3)")
+            .bind(10_i64)
+            .bind(999_i64)
+            .bind(5_i64)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        let code = err
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.into_owned());
+        assert_eq!(code.as_deref(), Some("23503"));
+
+        sqlx::query("INSERT INTO ledger VALUES ($1, $2, $3)")
+            .bind(10_i64)
+            .bind(1_i64)
+            .bind(25_i64)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM accounts WHERE id = $1")
+            .bind(1_i64)
+            .execute(&pool)
+            .await?;
+        let rem: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(rem, 0);
+        passed += 1;
+    }
+
+    // 5. Parameterized LIMIT / OFFSET + streaming fetch() over 2,500 rows
+    {
+        sqlx::query("CREATE TABLE stream_t (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO stream_t SELECT s, 'row-' || CAST(s AS TEXT) FROM pg_catalog.generate_series(1, 2500) AS s",
+        )
+        .execute(&pool)
+        .await?;
+        let mut stream = sqlx::query("SELECT id, payload FROM stream_t ORDER BY id LIMIT $1 OFFSET $2")
+            .bind(2000_i64)
+            .bind(250_i64)
+            .fetch(&pool);
+        let mut seen = 0usize;
+        let mut first_id = 0_i64;
+        while let Some(row) = stream.try_next().await? {
+            if seen == 0 {
+                first_id = row.get::<i64, _>(0);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 2000);
+        assert_eq!(first_id, 251);
+        passed += 1;
+    }
+
+    // 6. pg_catalog + information_schema introspection + concurrent pool tasks
+    {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(tables, vec!["accounts", "ledger", "stream_t"]);
+
+        let mut handles = Vec::new();
+        for i in 0..8_i64 {
+            let p = pool.clone();
+            handles.push(tokio::spawn(async move {
+                let id: i64 = sqlx::query_scalar("SELECT id FROM stream_t WHERE id = $1")
+                    .bind(i + 1)
+                    .fetch_one(&p)
+                    .await
+                    .unwrap();
+                assert_eq!(id, i + 1);
+            }));
+        }
+        for h in handles {
+            h.await?;
+        }
+        passed += 1;
+    }
+
+    println!("SQLX_PASSED={passed}");
+    Ok(())
+}
+"""
+
+
+def run_sqlx(server_bin: Path) -> SuiteResult:
+    res = SuiteResult(name="sqlx")
+    t0 = time.monotonic()
+    if shutil.which("cargo") is None:
+        res.skipped = 1
+        res.notes.append("skipped: cargo not installed")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    # Keep a persistent target dir inside /tmp so repeated runs are incremental and fast.
+    build_dir = Path(tempfile.gettempdir()) / "rizzdb-sqlx-compat-harness"
+    src_dir = build_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (build_dir / "Cargo.toml").write_text(SQLX_CARGO_TOML, encoding="utf-8")
+    (src_dir / "main.rs").write_text(SQLX_MAIN_RS, encoding="utf-8")
+
+    env = dict(os.environ)
+    if shutil.which("mold") is not None and "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" not in env:
+        env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = "-C link-arg=-fuse-ld=mold"
+
+    build = subprocess.run(
+        ["cargo", "build", "--quiet"],
+        cwd=str(build_dir),
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=300,
+        check=False,
+    )
+    if build.returncode != 0:
+        res.failed = 1
+        res.notes.append(f"sqlx harness build failed:\n{build.stderr[-800:]}")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with LiveServer(server_bin) as srv:
+        run = subprocess.run(
+            [str(build_dir / "target" / "debug" / "rizzdb-sqlx-compat"), str(srv.port)],
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        if run.returncode != 0:
+            res.failed = 1
+            res.notes.append(f"sqlx harness failed:\n{run.stderr[-800:]}")
+        else:
+            m = re.search(r"SQLX_PASSED=(\d+)", run.stdout)
+            res.passed = int(m.group(1)) if m else 0
+            if res.passed == 0:
+                res.failed = 1
+                res.notes.append(f"unexpected sqlx output: {run.stdout}")
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_psql(server_bin: Path) -> SuiteResult:
+    res = SuiteResult(name="psql")
+    t0 = time.monotonic()
+    if shutil.which("psql") is None:
+        res.skipped = 1
+        res.notes.append("skipped: psql not installed")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with LiveServer(server_bin) as srv, tempfile.TemporaryDirectory(prefix="psql-copy-") as tmp:
+        tsv = Path(tmp) / "rows.tsv"
+        csv = Path(tmp) / "rows.csv"
+        tsv.write_text("1\talice@ex.com\t30\t100.50\n2\tbob@ex.com\t25\t50.00\n", encoding="utf-8")
+        csv.write_text("id,user_id,total\n10,1,25.25\n11,1,74.75\n", encoding="utf-8")
+
+        script = f"""
+CREATE TABLE users (
+    id BIGINT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    age BIGINT DEFAULT 18 CHECK (age >= 0),
+    balance NUMERIC(12, 2) DEFAULT 0.00
+);
+CREATE INDEX idx_users_age ON users (age);
+CREATE TABLE orders (
+    id BIGINT PRIMARY KEY,
+    user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+    total NUMERIC(12, 2) NOT NULL
+);
+\\dt
+\\dn
+\\di
+\\d users
+\\d orders
+\\copy users FROM '{tsv}'
+\\copy orders FROM '{csv}' WITH (FORMAT csv, HEADER true)
+BEGIN;
+INSERT INTO users (id, email) VALUES (3, 'carol@ex.com');
+SAVEPOINT sp1;
+INSERT INTO users (id, email) VALUES (4, 'dave@ex.com');
+ROLLBACK TO SAVEPOINT sp1;
+COMMIT;
+SELECT id, age FROM users ORDER BY id;
+SELECT id FROM users WHERE id <= 2 UNION VALUES (99) ORDER BY 1;
+SELECT COUNT(*) FROM pg_catalog.generate_series(1, 10) AS g;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+"""
+        proc = subprocess.run(
+            [
+                "psql",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(srv.port),
+                "-U",
+                "rizzdb",
+                "-d",
+                "rizzdb",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ],
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        checks = [
+            ("exit_zero_no_stderr", proc.returncode == 0 and proc.stderr == ""),
+            ("dt_tables", "public | users" in proc.stdout and "public | orders" in proc.stdout),
+            ("dn_schemas", "public | rizzdb" in proc.stdout),
+            ("di_indexes", "idx_users_age" in proc.stdout and "users_email_key" in proc.stdout),
+            ("d_check_and_refby", "CHECK (age >= 0)" in proc.stdout and "Referenced by:" in proc.stdout),
+            (
+                "d_fk_constraint",
+                "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" in proc.stdout,
+            ),
+            ("copy_tsv_and_csv", "COPY 2" in proc.stdout),
+            ("savepoint_and_default", "3 |  18" in proc.stdout and "dave@ex.com" not in proc.stdout),
+            ("union_values_and_generate_series", "99" in proc.stdout and "10" in proc.stdout),
+        ]
+        for label, ok in checks:
+            if ok:
+                res.passed += 1
+            else:
+                res.failed += 1
+                res.notes.append(f"{label} failed (rc={proc.returncode}, stderr={proc.stderr!r})")
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_psycopg(server_bin: Path) -> SuiteResult:
+    res = SuiteResult(name="psycopg")
+    t0 = time.monotonic()
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import date, datetime
+        from decimal import Decimal
+
+        import psycopg
+        from psycopg.types import TypeInfo
+        from psycopg_pool import ConnectionPool
+    except ImportError as exc:
+        res.skipped = 1
+        res.notes.append(f"skipped: missing dependency ({exc})")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with LiveServer(server_bin) as srv:
+        dsn = f"postgresql://rizzdb@127.0.0.1:{srv.port}/rizzdb"
+        pool = ConnectionPool(dsn, min_size=2, max_size=6, open=True)
+        try:
+
+            def check(label: str, fn: object) -> None:
+                assert callable(fn)
+                try:
+                    fn()
+                    res.passed += 1
+                except Exception as exc:  # noqa: BLE001
+                    res.failed += 1
+                    res.notes.append(f"{label}: {exc}")
+
+            def t_typeinfo_and_ddl() -> None:
+                with pool.connection() as conn:
+                    info = TypeInfo.fetch(conn, "int8")
+                    assert info is not None and info.oid == 20
+                    assert TypeInfo.fetch(conn, "hstore") is None
+                    conn.execute(
+                        "CREATE TABLE items ("
+                        "id BIGINT PRIMARY KEY, "
+                        "name TEXT NOT NULL, "
+                        "price NUMERIC(10, 2) NOT NULL, "
+                        "day DATE NOT NULL, "
+                        "ts TIMESTAMP NOT NULL)"
+                    )
+                    conn.commit()
+
+            def t_copy_text_and_csv() -> None:
+                with pool.connection() as conn:
+                    with conn.cursor().copy("COPY items FROM STDIN") as copy:
+                        copy.write_row((1, "alpha", "12.34", "2026-01-01", "2026-01-01 10:00:00"))
+                        copy.write_row((2, "beta", "56.78", "2026-01-02", "2026-01-02 11:00:00"))
+                    with conn.cursor().copy(
+                        "COPY items FROM STDIN WITH (FORMAT csv)"
+                    ) as copy:
+                        copy.write("3,gamma,99.95,2026-01-03,2026-01-03 12:00:00\n")
+                    conn.commit()
+                    rows = conn.execute(
+                        "SELECT id, price, day, ts FROM items ORDER BY id"
+                    ).fetchall()
+                    assert len(rows) == 3
+                    assert rows[0] == (
+                        1,
+                        Decimal("12.34"),
+                        date(2026, 1, 1),
+                        datetime(2026, 1, 1, 10, 0, 0),  # noqa: DTZ001
+                    )
+                    assert rows[2][1] == Decimal("99.95")
+
+            def t_prepared_limit_offset_and_savepoint() -> None:
+                with pool.connection() as conn:
+                    rows = conn.execute(
+                        "SELECT id FROM items ORDER BY id LIMIT %s OFFSET %s",
+                        (2, 1),
+                        prepare=True,
+                    ).fetchall()
+                    assert rows == [(2,), (3,)]
+                    with conn.transaction():
+                        conn.execute(
+                            "INSERT INTO items VALUES (%s, %s, %s, %s, %s)",
+                            (
+                                4,
+                                "delta",
+                                Decimal("1.00"),
+                                date(2026, 1, 4),
+                                datetime(2026, 1, 4, 0, 0),  # noqa: DTZ001
+                            ),
+                        )
+                        try:
+                            with conn.transaction():
+                                conn.execute(
+                                    "INSERT INTO items VALUES (%s, %s, %s, %s, %s)",
+                                    (
+                                        5,
+                                        "eps",
+                                        Decimal("2.00"),
+                                        date(2026, 1, 5),
+                                        datetime(2026, 1, 5, 0, 0),  # noqa: DTZ001
+                                    ),
+                                )
+                                raise RuntimeError("rollback inner")
+                        except RuntimeError:
+                            pass
+                    ids = [r[0] for r in conn.execute("SELECT id FROM items ORDER BY id").fetchall()]
+                    assert ids == [1, 2, 3, 4]
+
+            def t_pool_concurrency() -> None:
+                def worker(i: int) -> int:
+                    with pool.connection() as conn:
+                        row = conn.execute("SELECT id FROM items WHERE id = %s", ((i % 4) + 1,)).fetchone()
+                        assert row is not None and row[0] == (i % 4) + 1
+                        return i
+
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    assert len(list(ex.map(worker, range(24)))) == 24
+
+            def t_catalog_introspection() -> None:
+                with pool.connection() as conn:
+                    cols = conn.execute(
+                        "SELECT column_name, data_type FROM information_schema.columns "
+                        "WHERE table_name = 'items' ORDER BY ordinal_position"
+                    ).fetchall()
+                    assert [c[0] for c in cols] == ["id", "name", "price", "day", "ts"]
+                    assert psycopg.__version__
+
+            check("typeinfo_and_ddl", t_typeinfo_and_ddl)
+            check("copy_text_and_csv", t_copy_text_and_csv)
+            check("prepared_limit_offset_and_savepoint", t_prepared_limit_offset_and_savepoint)
+            check("pool_concurrency", t_pool_concurrency)
+            check("catalog_introspection", t_catalog_introspection)
+        finally:
+            pool.close()
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--server-bin",
+        type=Path,
+        default=ROOT / "target" / "release" / "rizzdb-server",
+        help="Path to rizzdb-server binary (default: target/release/rizzdb-server)",
+    )
+    parser.add_argument(
+        "--only",
+        type=str,
+        default="",
+        help=f"Comma-separated subset of suites to run ({','.join(ALL_SUITES)})",
+    )
+    parser.add_argument(
+        "--node-modules",
+        type=Path,
+        default=None,
+        help="Optional pre-installed node_modules directory containing drizzle-orm and pg",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary to stdout",
+    )
+    args = parser.parse_args()
+
+    if not args.server_bin.exists():
+        print(
+            f"error: server binary not found at {args.server_bin} "
+            "(build with: cargo build --release -p rizzdb-server --bin rizzdb-server)",
+            file=sys.stderr,
+        )
+        return 2
+
+    selected = (
+        [s.strip() for s in args.only.split(",") if s.strip()]
+        if args.only
+        else list(ALL_SUITES)
+    )
+    unknown = [s for s in selected if s not in ALL_SUITES]
+    if unknown:
+        print(f"error: unknown suites {unknown}; choose from {list(ALL_SUITES)}", file=sys.stderr)
+        return 2
+
+    results: list[SuiteResult] = []
+    for suite in selected:
+        if suite == "sqlalchemy-upstream":
+            results.append(run_sqlalchemy_upstream(args.server_bin))
+        elif suite == "sqlalchemy-orm":
+            results.append(run_sqlalchemy_orm(args.server_bin))
+        elif suite == "drizzle":
+            results.append(run_drizzle(args.server_bin, args.node_modules))
+        elif suite == "sqlx":
+            results.append(run_sqlx(args.server_bin))
+        elif suite == "psql":
+            results.append(run_psql(args.server_bin))
+        elif suite == "psycopg":
+            results.append(run_psycopg(args.server_bin))
+
+    total_pass = sum(r.passed for r in results)
+    total_skip = sum(r.skipped for r in results)
+    total_fail = sum(r.failed for r in results)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "server_bin": str(args.server_bin),
+                    "suites": [asdict(r) for r in results],
+                    "totals": {"passed": total_pass, "skipped": total_skip, "failed": total_fail},
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"RizzDB ORM & PostgreSQL Compatibility Report ({args.server_bin})")
+        print(f"{'Suite':<22} {'Passed':>7} {'Skipped':>8} {'Failed':>7} {'Time(s)':>8}")
+        print("-" * 56)
+        for r in results:
+            print(f"{r.name:<22} {r.passed:>7} {r.skipped:>8} {r.failed:>7} {r.duration_s:>8.2f}")
+            for note in r.notes:
+                print(f"  note: {note}")
+        print("-" * 56)
+        print(f"{'TOTAL':<22} {total_pass:>7} {total_skip:>8} {total_fail:>7}")
+
+    return 0 if total_fail == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1241,6 +1241,31 @@ fn eval_scalar_func(
             let case_insensitive = name == "PG_REGEX_IMATCH";
             Ok(Value::Bool(pg_regex_match(&text, &pat, case_insensitive)))
         }
+        "PG_LIKE_ESCAPE" | "PG_ILIKE_ESCAPE" => {
+            if args.len() != 3 {
+                return Err(invalid(format!("{name} requires 3 arguments")));
+            }
+            let lhs = eval(&args[0])?;
+            let rhs = eval(&args[1])?;
+            let esc = eval(&args[2])?;
+            if lhs == Value::Null || rhs == Value::Null || esc == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(text), Value::Text(pat), Value::Text(esc_s)) = (lhs, rhs, esc) else {
+                return Err(invalid("LIKE ESCAPE requires Text operands"));
+            };
+            let esc_ch = esc_s.chars().next();
+            let ci = name == "PG_ILIKE_ESCAPE";
+            let (t, p): (Vec<char>, Vec<char>) = if ci {
+                (
+                    text.to_lowercase().chars().collect(),
+                    pat.to_lowercase().chars().collect(),
+                )
+            } else {
+                (text.chars().collect(), pat.chars().collect())
+            };
+            Ok(Value::Bool(like_match_escape(&t, &p, esc_ch)))
+        }
         "PG_REGCLASS" => {
             if args.len() != 1 {
                 return Err(invalid("PG_REGCLASS requires 1 argument"));
@@ -1264,6 +1289,72 @@ fn eval_scalar_func(
                 }
                 other => Ok(Value::text(&other.format_text().unwrap_or_default())),
             }
+        }
+        "TO_REGTYPE" => {
+            if args.len() != 1 {
+                return Err(invalid("TO_REGTYPE requires 1 argument"));
+            }
+            let Value::Text(s) = eval(&args[0])? else {
+                return Ok(Value::Null);
+            };
+            let bare = s
+                .trim()
+                .trim_matches('"')
+                .strip_prefix("pg_catalog.")
+                .unwrap_or(s.trim().trim_matches('"'));
+            let oid = match bare.to_ascii_lowercase().as_str() {
+                "bool" | "boolean" => Some(16),
+                "bytea" => Some(17),
+                "name" => Some(19),
+                "int8" | "bigint" => Some(20),
+                "int2" | "smallint" => Some(21),
+                "int4" | "int" | "integer" => Some(23),
+                "text" => Some(25),
+                "oid" => Some(26),
+                "json" => Some(114),
+                "float4" | "real" => Some(700),
+                "float8" | "double precision" => Some(701),
+                "bpchar" | "char" | "character" => Some(1042),
+                "varchar" | "character varying" => Some(1043),
+                "date" => Some(1082),
+                "timestamp" | "timestamp without time zone" => Some(1114),
+                "timestamptz" | "timestamp with time zone" => Some(1184),
+                "numeric" | "decimal" => Some(1700),
+                "regclass" => Some(2205),
+                "regtype" => Some(2206),
+                "uuid" => Some(2950),
+                "jsonb" => Some(3802),
+                _ => None,
+            };
+            Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
+        }
+        "TO_REGCLASS" => {
+            if args.len() != 1 {
+                return Err(invalid("TO_REGCLASS requires 1 argument"));
+            }
+            let Value::Text(s) = eval(&args[0])? else {
+                return Ok(Value::Null);
+            };
+            Ok(
+                super::pg_catalog::lookup_regclass_oid(s.trim().trim_matches('"'))
+                    .map(Value::Int64)
+                    .unwrap_or(Value::Null),
+            )
+        }
+        "TO_REGNAMESPACE" => {
+            if args.len() != 1 {
+                return Err(invalid("TO_REGNAMESPACE requires 1 argument"));
+            }
+            let Value::Text(s) = eval(&args[0])? else {
+                return Ok(Value::Null);
+            };
+            let oid = match s.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+                "pg_catalog" => Some(super::pg_catalog::OID_NS_PG_CATALOG),
+                "public" => Some(super::pg_catalog::OID_NS_PUBLIC),
+                "information_schema" => Some(super::pg_catalog::OID_NS_INFO_SCHEMA),
+                _ => None,
+            };
+            Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
         }
         "PG_PARTITION_ANCESTORS" => {
             if args.len() != 1 {
@@ -1293,6 +1384,52 @@ fn eval_scalar_func(
                 let _ = eval(a)?;
             }
             Ok(Value::Null)
+        }
+        "PG_COLLATION_IS_VISIBLE" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_COLLATION_IS_VISIBLE requires 1 argument"));
+            }
+            let _ = eval(&args[0])?;
+            Ok(Value::Bool(true))
+        }
+        "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
+            let (pairs, rem) = args.as_chunks::<2>();
+            if !rem.is_empty() {
+                return Err(invalid(
+                    "JSON_BUILD_OBJECT requires an even number of arguments",
+                ));
+            }
+            let mut out = String::from("{");
+            for pair in pairs {
+                if out.len() > 1 {
+                    out.push(',');
+                }
+                let k = eval(&pair[0])?;
+                let v = eval(&pair[1])?;
+                let k_str = match k {
+                    Value::Text(s) => s.to_string(),
+                    Value::Null => return Err(invalid("JSON_BUILD_OBJECT key must not be NULL")),
+                    other => other.format_text().unwrap_or_default(),
+                };
+                out.push_str(&serde_json_quote(&k_str));
+                out.push(':');
+                match v {
+                    Value::Null => out.push_str("null"),
+                    Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                    Value::Json(j) => out.push_str(j.as_str()),
+                    other => {
+                        if let Some(num) = other.format_json_number() {
+                            out.push_str(&num);
+                        } else {
+                            out.push_str(&serde_json_quote(
+                                &other.format_text().unwrap_or_default(),
+                            ));
+                        }
+                    }
+                }
+            }
+            out.push('}');
+            rizzdb_core::Json::parse(&out).map(Value::Json)
         }
         "PG_RELATION_IS_PUBLISHABLE" => {
             if args.len() != 1 {
@@ -1358,6 +1495,62 @@ fn eval_scalar_func(
         }
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
+}
+
+fn serde_json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> bool {
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() {
+            if esc == Some(pat[pi]) && pi + 1 < pat.len() {
+                if text[ti] == pat[pi + 1] {
+                    ti += 1;
+                    pi += 2;
+                    continue;
+                }
+            } else if pat[pi] == '%' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+                continue;
+            } else if pat[pi] == '_' || pat[pi] == text[ti] {
+                ti += 1;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '%' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn split_pg_array(raw: &str) -> Vec<&str> {
@@ -1758,6 +1951,8 @@ pub(crate) fn try_stream_select_with_exprs(
         } else {
             None
         },
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     super::vec_expr::try_stream_scan_vectorized(
@@ -1875,6 +2070,8 @@ fn exec_scan_with_exprs(
         } else {
             None
         },
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     if let Some(rs) = super::vec_expr::try_exec_scan_vectorized(
@@ -2261,6 +2458,8 @@ fn exec_agg_with_exprs(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     let base_rs = exec_plain(&base_stmt)?;
@@ -2486,6 +2685,8 @@ fn exec_agg_from_rows(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     if let Some(rs) = super::vec_expr::try_exec_agg_vectorized(

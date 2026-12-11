@@ -291,11 +291,29 @@ where
                 il
             }
         }
+        SqlExpr::Cast { expr, data_type } => {
+            if let SqlExpr::Literal(v) = expr.as_ref() {
+                if *v == Value::Null {
+                    BoundExpr::Literal(Value::Null)
+                } else if data_type.admits(v) {
+                    BoundExpr::Literal(v.clone())
+                } else if let Value::Text(s) = v {
+                    BoundExpr::Literal(data_type.parse_value(s)?)
+                } else if let Ok(casted) = v.clone().coerce_to_type(*data_type) {
+                    BoundExpr::Literal(casted)
+                } else {
+                    return Err(invalid(format!("cannot cast {v:?} to {data_type:?}")));
+                }
+            } else {
+                return Err(invalid(
+                    "arithmetic, CASE, scalar functions, CAST, and subqueries are not supported in this clause",
+                ));
+            }
+        }
         SqlExpr::BinOp(..)
         | SqlExpr::Neg(_)
         | SqlExpr::Case { .. }
         | SqlExpr::Func { .. }
-        | SqlExpr::Cast { .. }
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
         | SqlExpr::ScalarSubquery(_) => {
