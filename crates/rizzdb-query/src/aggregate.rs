@@ -807,9 +807,10 @@ impl<'q> Aggregator<'q> {
                 self.code_texts[k] = None;
                 continue;
             };
-            let kept = self.code_texts[k]
-                .as_ref()
-                .is_some_and(|t| std::sync::Arc::ptr_eq(&t.dict, &d.dict));
+            let kept = d.extra().is_empty()
+                && self.code_texts[k]
+                    .as_ref()
+                    .is_some_and(|t| std::sync::Arc::ptr_eq(&t.dict, &d.dict));
             if !kept {
                 // A dictionary far larger than the batch is not worth its table.
                 let fits = d.extra().is_empty() && d.dict.len() <= 16 * rows.len() + 64;
