@@ -419,7 +419,6 @@ name = "rizzdb"
 version = "0.1.0"
 dependencies = [
  "rizzdb-core",
- "rizzdb-events",
  "rizzdb-log",
  "rizzdb-query",
  "rizzdb-txn",
@@ -472,6 +471,7 @@ name = "rizzdb-demo-shop"
 version = "0.1.0"
 dependencies = [
  "rizzdb",
+ "rizzdb-events",
  "rizzdb-http",
  "rizzdb-otel",
  "serde_json",
@@ -489,7 +489,6 @@ dependencies = [
  "rizzdb-txn",
  "roaring",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -563,7 +562,6 @@ dependencies = [
  "rizzdb-http",
  "rustix",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

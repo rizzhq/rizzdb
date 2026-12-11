@@ -73,7 +73,6 @@ PER_CRATE = (
     "rizzdb-lsm",
     "rizzdb-txn",
     "rizzdb-model",
-    "rizzdb-otel",
     "rizzdb-demo-shop",
 )
 
@@ -292,6 +291,11 @@ def steps(
         (
             "cargo check -p rizzdb --no-default-features",
             ["cargo", "check", "-p", "rizzdb", "--no-default-features", "--all-targets"],
+            {},
+        ),
+        (
+            "cargo check (experimental)",
+            ["cargo", "check", "--manifest-path", "experimental/Cargo.toml", "--all-targets"],
             {},
         ),
         (

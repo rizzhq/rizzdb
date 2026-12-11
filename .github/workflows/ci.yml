@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "crates/**"
+      - "experimental/**"
       - "tests/**"
       - "tools/**"
       - "web/**"
@@ -74,6 +75,7 @@ jobs:
         env:
           XTASK_NO_CACHE: "1"
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - run: cargo check --manifest-path experimental/Cargo.toml --all-targets
       - run: scripts/records.py check
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`). Excluding `rizzdb-bench`

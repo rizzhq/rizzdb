@@ -38,23 +38,20 @@ rizzdb-lsm -> rizzdb-core (normal)
 rizzdb-lsm -> rizzdb-txn (normal) // VIOLATION: lsm sits below txn
 rizzdb-query -> rizzdb-lsm (normal) // VIOLATION: query goes through txn, not lsm directly
 rizzdb-model -> rizzdb-query (normal) // VIOLATION: model must stay below log/txn/query
-rizzdb-otel -> rizzdb (normal)
-rizzdb-otel -> rizzdb-txn (normal) // VIOLATION: otel uses the public rizzdb facade
 rizzdb-demo-shop -> rizzdb (normal)
+rizzdb-demo-shop -> rizzdb-events (normal)
 rizzdb-demo-shop -> rizzdb-otel (normal)
-rizzdb-demo-shop -> rizzdb-txn (normal) // VIOLATION: demo-shop uses rizzdb and rizzdb-otel
-rizzdb-events -> rizzdb-txn (normal)
-rizzdb-events -> rizzdb-query (normal) // VIOLATION: events does not depend on query
+rizzdb-demo-shop -> rizzdb-http (normal)
+rizzdb-demo-shop -> rizzdb-txn (normal) // VIOLATION: demo-shop uses rizzdb and experimental crates
 rizzdb-server -> rizzdb (normal)
 rizzdb -> rizzdb-server (normal) // VIOLATION: embedded facade must not depend on server
 rizzdb-server -> rizzdb-lsm (normal) // VIOLATION: server sits above facade/query/txn, not lsm
+rizzdb -> rizzdb-events (normal) // VIOLATION: production facade must not depend on experimental crates
+rizzdb-server -> rizzdb-events (normal) // VIOLATION: production server must not depend on experimental crates
+rizzdb-server -> rizzdb-otel (normal) // VIOLATION: production server must not depend on experimental crates
 rizzdb-sql -> rizzdb-core (normal)
 rizzdb-query -> rizzdb-sql (normal)
 rizzdb-sql -> rizzdb-txn (normal) // VIOLATION: sql frontend must not depend on txn or storage
 rizzdb-sql -> rizzdb-index (normal) // VIOLATION: sql frontend must not depend on sidecar indexes
-rizzdb-events -> rizzdb-http (normal)
-rizzdb-otel -> rizzdb-http (normal)
-rizzdb-demo-shop -> rizzdb-http (normal)
-rizzdb-http -> rizzdb-core (normal) // VIOLATION: http transport crate has no workspace deps
-rizzdb -> rizzdb-http (normal) // VIOLATION: embedded facade must not depend on http server crate
+rizzdb -> rizzdb-http (normal) // VIOLATION: embedded facade must not depend on experimental http crate
 xtask -> rizzdb-core (normal) // VIOLATION: xtask has no workspace deps

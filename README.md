@@ -90,13 +90,16 @@ LIMIT 20;
 - `crates/rizzdb-server` — Standalone PostgreSQL wire-protocol server (`rizzdb-server`, optional
   TLS, auth, `/metrics`).
 - `crates/rizzdb` — Embedded Rust facade (`Database`, `Connection`, `PreparedStatement`,
-  `bulk_load`; minimal runtime dependencies, [ADR-0050](docs/adr/0050-minimal-runtime-dependency-surface-and-optional.md)).
+  `bulk_load`; minimal runtime dependencies, zero experimental/HTTP deps,
+  [ADR-0050](docs/adr/0050-minimal-runtime-dependency-surface-and-optional.md)).
 - `crates/rizzdb-{core,base,log,lsm,index,txn,sql,query}` — Storage, durability, MVCC, indexes, SQL
   frontend, and vectorized query engine.
-- `crates/rizzdb-{events,otel,demo-shop}` — Roaring-bitmap event/cohort analytics, OpenTelemetry
-  observability backend, and 1M-product demo e-shop (Preact UI in `web/`).
-- `crates/rizzdb-bench`, `tests/`, `fuzz/`, `tools/xtask` — Benchmark harness, reference model,
-  fuzz targets, and workspace lints.
+- `crates/rizzdb-demo-shop`, `crates/rizzdb-bench`, `web/` — 1M-product demo e-shop (Preact UI) and
+  benchmark harness.
+- `experimental/rizzdb-{events,otel,http}` — Isolated exploratory crates (roaring-bitmap cohort
+  events, OpenTelemetry observability backend, and minimal HTTP/1.1 server) kept outside production
+  `rizzdb` / `rizzdb-server` builds and core test matrices ([experimental/README.md](experimental/README.md)).
+- `tests/`, `fuzz/`, `tools/xtask` — Reference model, fuzz targets, and workspace lints.
 
 ## Documentation
 

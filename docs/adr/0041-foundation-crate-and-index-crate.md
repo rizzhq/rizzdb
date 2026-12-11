@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -240,3 +240,16 @@ request parsers and keep-alive loops previously copied across `rizzdb-events`, `
 `tests/fixtures/deps/edges.txt` so only those three ecosystem crates depend on `rizzdb-http`, while
 `rizzdb-http -> rizzdb-core` and `rizzdb -> rizzdb-http` are statically rejected (keeping the
 embedded `rizzdb` facade free of HTTP transport code).
+
+### 2026-12-11, ISS-sybs
+
+Moved exploratory, non-core crates (`rizzdb-events`, `rizzdb-otel`, and `rizzdb-http`) out of
+`crates/` and the root Cargo workspace into a standalone workspace under `experimental/`
+(`experimental/Cargo.toml`, excluded from root `Cargo.toml` members). Removed the `events`
+dependency from `crates/rizzdb` so production `rizzdb` and `rizzdb-server` binaries never compile
+or link experimental code. Updated `WORKSPACE_DAG` (15 root workspace crates) and `edge_violates`
+in `tools/xtask/src/lint.rs` plus `tests/fixtures/deps/edges.txt` so core production crates cannot
+depend on `EXPERIMENTAL_CRATES` (only `rizzdb-demo-shop` and `rizzdb-bench` retain temporary path
+dependencies until `MS-0022` decouples the demo over `pgwire`). CI `fast` checks compilation of
+`experimental/` via `cargo check --manifest-path experimental/Cargo.toml --all-targets` without
+gating core work on experimental test matrices.

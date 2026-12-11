@@ -1,4 +1,4 @@
-//! Interactive Demo E-shop powered by embedded [`rizzdb`] and [`rizzdb::events`].
+//! Interactive Demo E-shop powered by embedded [`rizzdb`] and [`rizzdb_events`].
 //!
 //! Dogfoods RizzDB across OLTP (faceted catalog, transactional checkout), OLAP (SQL revenue and
 //! category analytics), and behavioral funnel/cohort analytics (`EventStore`).

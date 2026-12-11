@@ -170,6 +170,6 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest
-      - name: Run HTTP, pgwire server, and embedded DB socket/VFS smoke on macOS
-        run: cargo nextest run -p rizzdb-http -p rizzdb-server -p rizzdb --profile ci
+      - name: Run pgwire server and embedded DB socket/VFS smoke on macOS
+        run: cargo nextest run -p rizzdb-server -p rizzdb --profile ci
 

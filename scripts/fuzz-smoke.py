@@ -113,10 +113,11 @@ def build_commands(skip_cargo_fuzz_check: bool) -> list[list[str]]:
             ]
         )
     for pkg, test_bin, test_filter in TARGET_SUITES:
-        cmds.append(
+        cmd = ["cargo", "test"]
+        if pkg == "rizzdb-http":
+            cmd.extend(["--manifest-path", "experimental/Cargo.toml"])
+        cmd.extend(
             [
-                "cargo",
-                "test",
                 "--profile",
                 "release-checked",
                 "-p",
@@ -129,6 +130,7 @@ def build_commands(skip_cargo_fuzz_check: bool) -> list[list[str]]:
                 "--test-threads=1",
             ]
         )
+        cmds.append(cmd)
     return cmds
 
 

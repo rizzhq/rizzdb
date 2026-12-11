@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
 
-use rizzdb::events::{CohortQuery, EventExpr, EventStore};
 use rizzdb::{
     DataType, Database, FacetPath, FacetQuery, Order, Result, Value, col, fts_tokenize, lit,
 };
+use rizzdb_events::{CohortQuery, EventExpr, EventStore};
 use serde_json::json;
 
 use crate::admin::{

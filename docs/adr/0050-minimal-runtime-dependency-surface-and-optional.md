@@ -3,7 +3,7 @@ id: ADR-0050
 title: "Minimal runtime dependency surface and optional TLS feature"
 status: accepted
 created: 2026-12-08
-issues: [ISS-bkrf, ISS-92d3]
+issues: [ISS-bkrf, ISS-92d3, ISS-sybs]
 ---
 
 # ADR-0050 — Minimal runtime dependency surface and optional TLS feature
@@ -85,3 +85,9 @@ Put `rizzdb-events` behind a default-on `events` Cargo feature on `rizzdb` (`def
 embedded consumers using `rizzdb` with `default-features = false` now skip compiling
 `rizzdb-events` alongside `rustls`/`ring`.
 
+### 2026-12-11, ISS-sybs
+
+Removed `rizzdb-events` and the `events` Cargo feature from `crates/rizzdb` entirely and moved
+`rizzdb-events`, `rizzdb-otel`, and `rizzdb-http` into the standalone `experimental/` workspace.
+Both `rizzdb` and `rizzdb-server` now compile with zero experimental or HTTP transport
+dependencies in their default configuration.

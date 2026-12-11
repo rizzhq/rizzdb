@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tests/model", "tests/seed", "tools/xtask"]
-exclude = ["tools/standing-driver", "fuzz"]
+exclude = ["tools/standing-driver", "fuzz", "experimental"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,11 +20,11 @@ rizzdb-txn = { path = "crates/rizzdb-txn" }
 rizzdb-sql = { path = "crates/rizzdb-sql" }
 rizzdb-query = { path = "crates/rizzdb-query" }
 rizzdb-lsm = { path = "crates/rizzdb-lsm" }
-rizzdb-events = { path = "crates/rizzdb-events" }
-rizzdb-http = { path = "crates/rizzdb-http" }
+rizzdb-events = { path = "experimental/rizzdb-events" }
+rizzdb-http = { path = "experimental/rizzdb-http" }
+rizzdb-otel = { path = "experimental/rizzdb-otel" }
 rizzdb = { path = "crates/rizzdb" }
 rizzdb-server = { path = "crates/rizzdb-server" }
-rizzdb-otel = { path = "crates/rizzdb-otel" }
 rizzdb-model = { path = "tests/model" }
 rizzdb-seed = { path = "tests/seed" }
 crc-fast = { version = "1", default-features = false, features = ["std"] }
