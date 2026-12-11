@@ -1,5 +1,6 @@
-//! Seed-driven (`rizzdb_seed`) grammar-based SQL differential oracle and adversarial
-//! never-panics / budget-enforcement harness.
+//! Seed-driven (`rizzdb_seed`) template-based SQL differential oracle (multi-table evolved
+//! schemas plus wide >4,096-row boundary tables) and adversarial never-panics / budget-enforcement
+//! harness.
 //!
 //! Compares RizzDB row-primary (`RowStorage::Lsm`) and column-primary (`RowStorage::Column`)
 //! tables — across memtable, `CHECKPOINT`, `ALTER TABLE ADD/DROP COLUMN`, secondary index builds
@@ -1613,6 +1614,185 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize, sqlite: &mut S
             None,
         );
     }
+}
+
+/// Wide-table SQL differential past the 512-row `RANK_SLOTS` and 4,096-row column-chunk
+/// boundaries, with interleaved `CHECKPOINT` flushes, post-checkpoint `UPDATE`s introducing new
+/// dictionary values (`Dict::extra`), `DELETE`s, and `COMPACT TABLE`.
+#[allow(dead_code)]
+pub fn run_wide_table_differential_seed(seed: u64, sqlite: &mut SqliteOracle) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    sqlite.reset();
+    let cluster = DifferentialCluster::new(seed);
+
+    cluster.exec_all(
+        "CREATE TABLE wide_items (id INT PRIMARY KEY, grp TEXT NOT NULL, tag TEXT, label TEXT, amount INT NOT NULL, note TEXT)",
+        Some(sqlite),
+    );
+
+    // Insert 4,500 rows (>512 RANK_SLOTS multiples and >4,096 column-chunk boundary) in batches.
+    const TOTAL_ROWS: usize = 4_500;
+    const BATCH_ROWS: usize = 500;
+    let groups = ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7"];
+    let tags = ["t0", "t1", "t2", "t3", "t4", "t5"];
+    let prefixes = ["alpha", "beta", "gamma", "delta"];
+
+    for batch_start in (1..=TOTAL_ROWS).step_by(BATCH_ROWS) {
+        let batch_end = (batch_start + BATCH_ROWS - 1).min(TOTAL_ROWS);
+        let mut vals = Vec::with_capacity(batch_end - batch_start + 1);
+        for id in batch_start..=batch_end {
+            let grp = groups[(id + rng.random_range(0..2usize)) % groups.len()];
+            // Force a deterministic mix of NULL and non-NULL around 512-row multiples and
+            // across the 4,096-row chunk split.
+            let tag = if id % 7 == 0 || id == 512 || id == 1536 || id == 4096 {
+                "NULL".to_owned()
+            } else {
+                format!(
+                    "'{}'",
+                    tags[(id + rng.random_range(0..tags.len())) % tags.len()]
+                )
+            };
+            let label = if id % 13 == 0 || id == 1024 || id == 2048 {
+                "NULL".to_owned()
+            } else {
+                let p = prefixes[id % prefixes.len()];
+                format!("'{p}_{id:04}'")
+            };
+            let amount = rng.random_range(-500..2_000i64);
+            let note = if id % 5 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'n{}'", id % 19)
+            };
+            vals.push(format!("({id}, '{grp}', {tag}, {label}, {amount}, {note})"));
+        }
+        cluster.exec_all(
+            &format!("INSERT INTO wide_items VALUES {}", vals.join(", ")),
+            Some(sqlite),
+        );
+    }
+
+    // Flush to disk runs (creating DICT / DICT+FSST chunks with RANK_SLOTS across >4,096 rows).
+    cluster.exec_all("CHECKPOINT", None);
+    cluster.settle_lsm();
+
+    // Interleaved post-checkpoint UPDATEs (introducing unseen TEXT values so Dict::extra is
+    // populated alongside flushed dictionaries), DELETEs, and INSERTs.
+    cluster.exec_all(
+        "UPDATE wide_items SET grp = 'grp_extra_a', tag = 'tag_extra_a' WHERE id >= 500 AND id <= 540",
+        Some(sqlite),
+    );
+    cluster.exec_all(
+        "UPDATE wide_items SET grp = 'grp_extra_b', label = 'beta_updated' WHERE id IN (512, 1024, 1536, 2048, 4096, 4097)",
+        Some(sqlite),
+    );
+    cluster.exec_all(
+        "DELETE FROM wide_items WHERE id IN (511, 1023, 2047, 4095, 4499)",
+        Some(sqlite),
+    );
+    cluster.exec_all(
+        "INSERT INTO wide_items VALUES \
+         (4501, 'grp_new_1', 'tag_new', 'alpha_4501', 777, 'fresh'), \
+         (4502, 'grp_new_2', NULL, NULL, -12, NULL)",
+        Some(sqlite),
+    );
+
+    // Flush a second L0 run, then overlay fresh memtable UPDATEs so scans merge disk + memtable.
+    cluster.exec_all("CHECKPOINT", None);
+    cluster.settle_lsm();
+    cluster.exec_all(
+        "UPDATE wide_items SET tag = 'mem_extra_tag', note = 'mem_note' WHERE id >= 4080 AND id <= 4120",
+        Some(sqlite),
+    );
+    cluster.exec_all(
+        "UPDATE wide_items SET label = 'gamma_mem_513' WHERE id = 513",
+        Some(sqlite),
+    );
+
+    let run_checks = |phase: &str, rng: &mut ChaCha8Rng, sqlite: &mut SqliteOracle| {
+        let targeted: &[(&str, bool)] = &[
+            // 2-column TEXT GROUP BY across flushed Dict + post-update Dict::extra.
+            (
+                "SELECT grp, tag, COUNT(*) AS cnt, SUM(amount) AS total, MIN(amount) AS lo, MAX(amount) AS hi \
+                 FROM wide_items GROUP BY grp, tag ORDER BY grp, tag",
+                true,
+            ),
+            // Nullable TEXT LIKE crossing 512-row RANK_SLOTS and 4,096-row chunk boundaries.
+            (
+                "SELECT id, grp, label FROM wide_items WHERE label LIKE 'beta%' ORDER BY id LIMIT 40",
+                true,
+            ),
+            (
+                "SELECT COUNT(*) AS cnt, SUM(amount) AS total FROM wide_items WHERE label LIKE 'alpha%' AND tag IS NOT NULL",
+                false,
+            ),
+            (
+                "SELECT id, label, tag FROM wide_items WHERE label LIKE '%512%' OR label LIKE '%4096%' OR label LIKE '%updated%' ORDER BY id",
+                true,
+            ),
+            // Multi-column GROUP BY with LIKE filter and HAVING.
+            (
+                "SELECT grp, note, COUNT(*) AS c FROM wide_items \
+                 WHERE label LIKE 'gamma%' OR tag LIKE 'mem%' \
+                 GROUP BY grp, note HAVING COUNT(*) >= 2 ORDER BY c DESC, grp ASC, note ASC",
+                true,
+            ),
+            // Top-N across full wide table.
+            (
+                "SELECT id, grp, tag, amount FROM wide_items WHERE amount >= 1000 ORDER BY amount DESC, id ASC LIMIT 25",
+                true,
+            ),
+        ];
+        for (idx, &(sql, ordered)) in targeted.iter().enumerate() {
+            cluster.verify_query(
+                seed,
+                &format!("{phase}-targeted-{idx}"),
+                sql,
+                ordered,
+                false,
+                Some(sqlite),
+            );
+        }
+
+        // Seed-randomized queries over the wide table.
+        let like_pats = ["alpha%", "beta%", "gamma%", "%_05%", "%_40%", "%extra%"];
+        for q_idx in 0..4usize {
+            let pat = like_pats[rng.random_range(0..like_pats.len())];
+            let lo = rng.random_range(-400..500i64);
+            let hi = lo + rng.random_range(400..1500i64);
+            let sql = match q_idx % 2 {
+                0 => format!(
+                    "SELECT grp, tag, COUNT(*) AS n, SUM(amount) AS s \
+                     FROM wide_items WHERE amount >= {lo} AND amount <= {hi} AND (label LIKE '{pat}' OR tag IS NULL) \
+                     GROUP BY grp, tag ORDER BY grp, tag"
+                ),
+                _ => format!(
+                    "SELECT id, grp, tag, label, amount FROM wide_items \
+                     WHERE label LIKE '{pat}' AND amount >= {lo} ORDER BY id ASC LIMIT 30"
+                ),
+            };
+            cluster.verify_query(
+                seed,
+                &format!("{phase}-rand-{q_idx}"),
+                &sql,
+                true,
+                false,
+                Some(sqlite),
+            );
+        }
+    };
+
+    run_checks("wide-mixed", &mut rng, sqlite);
+
+    // Compact to deep row groups + fresh post-compact memtable update, then re-verify.
+    cluster.exec_all("COMPACT TABLE wide_items", None);
+    cluster.exec_all("CHECKPOINT", None);
+    cluster.settle_lsm();
+    cluster.exec_all(
+        "UPDATE wide_items SET grp = 'post_compact_grp', label = 'beta_post_compact' WHERE id IN (512, 2048, 4096)",
+        Some(sqlite),
+    );
+    run_checks("wide-compacted", &mut rng, sqlite);
 }
 
 const ADVERSARIAL_TOKENS: &[&str] = &[
