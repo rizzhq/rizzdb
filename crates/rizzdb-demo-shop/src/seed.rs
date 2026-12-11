@@ -378,7 +378,7 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
         "CREATE INDEX IF NOT EXISTS idx_products_stock ON products USING ORDERED (stock, id)",
         "CREATE INDEX IF NOT EXISTS idx_products_stock_bands ON products USING BITMAP (stock BANDS (1, 11))",
-        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_products_fts ON products (sku, name, brand, color, tags, specs)",
+        "CREATE INDEX IF NOT EXISTS idx_products_fts ON products USING FULLTEXT (sku, name, brand, color, tags, specs)",
         "CREATE INDEX IF NOT EXISTS idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders USING ORDERED (created_at_ms, id)",
         "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders USING BITMAP (status)",

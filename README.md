@@ -48,9 +48,9 @@ synchronized systems.
     [ADR-0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md),
     [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md),
     [ADR-0044](docs/adr/0044-a-facet-request-s-range-answered-by-a-banded.md)).
-  - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`, over `TEXT` and `JSON` columns)
-    backed by lazy disk-backed blocked term dictionaries with per-block Bloom filters, roaring
-    bitmaps, exact Block-Max WAND BM25 ranking, plural stemming, Latin diacritics folding
+  - **Persistent full-text indexes** (`CREATE INDEX ... USING FULLTEXT`, over `TEXT` and `JSON`
+    columns) backed by lazy disk-backed blocked term dictionaries with per-block Bloom filters,
+    roaring bitmaps, exact Block-Max WAND BM25 ranking, plural stemming, Latin diacritics folding
     (including Turkish `İ`/`ı`), non-Latin Unicode tokenization (Cyrillic, Greek, Arabic, and
     whitespace-delimited CJK; dictionary-based unspaced CJK word segmentation is out of scope),
     hyphen folding, automaton-guided typo search, facet-query integration, and SQL `fts_match` /
@@ -71,7 +71,7 @@ CREATE TABLE products (
 CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id ASC, price_cents DESC, id ASC);
 CREATE INDEX idx_products_facets    ON products USING BITMAP
     (category_id, brand, price_cents BANDS (2000, 5000, 10000, 20000));
-CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, specs);
+CREATE INDEX idx_products_fts       ON products USING FULLTEXT (name, brand, specs);
 
 SELECT id, name, bm25() AS score
 FROM products

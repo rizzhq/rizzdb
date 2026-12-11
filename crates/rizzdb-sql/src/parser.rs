@@ -77,7 +77,8 @@ pub enum Statement {
         /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
         storage: Option<rizzdb_core::TableStorage>,
     },
-    /// `CREATE [UNIQUE | FULLTEXT] INDEX [IF NOT EXISTS] name ON table [USING BITMAP|ORDERED|FULLTEXT] (cols)`;
+    /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING ORDERED|BITMAP|FULLTEXT] (cols)`
+    /// (also accepts the shorthand `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (cols)`);
     /// a bitmap index's column may carry `BANDS (bound, ...)` (ADR-0033).
     CreateIndex {
         /// Index name.
@@ -1222,7 +1223,8 @@ impl Parser {
             });
         }
         let unique = self.eat_kw("UNIQUE");
-        let mut fulltext = !unique && self.eat_kw("FULLTEXT");
+        let prefix_fulltext = self.eat_kw("FULLTEXT");
+        let mut fulltext = prefix_fulltext;
         if self.eat_kw("INDEX") {
             let if_not_exists = if self.eat_kw("IF") {
                 self.expect_kw("NOT")?;
@@ -1237,11 +1239,15 @@ impl Parser {
             let mut bitmap = false;
             if self.eat_kw("USING") {
                 if self.eat_kw("BITMAP") {
+                    if prefix_fulltext {
+                        return Err(self.err("FULLTEXT index cannot use USING BITMAP"));
+                    }
                     bitmap = true;
-                    fulltext = false;
                 } else if self.eat_kw("ORDERED") {
+                    if prefix_fulltext {
+                        return Err(self.err("FULLTEXT index cannot use USING ORDERED"));
+                    }
                     bitmap = false;
-                    fulltext = false;
                 } else if self.eat_kw("FULLTEXT") {
                     bitmap = false;
                     fulltext = true;
@@ -2022,5 +2028,42 @@ mod tests {
             parse_sql("SELECT checkpoint, compact FROM checkpoint AS compact").unwrap(),
             Statement::Select(_)
         ));
+    }
+
+    #[test]
+    fn parses_fulltext_index_syntax_and_rejects_conflicts() {
+        let using_fts =
+            parse_sql("CREATE INDEX idx_fts ON products USING FULLTEXT (name, brand)").unwrap();
+        let shorthand =
+            parse_sql("CREATE FULLTEXT INDEX idx_fts ON products (name, brand)").unwrap();
+        assert_eq!(using_fts, shorthand);
+        assert!(matches!(
+            using_fts,
+            Statement::CreateIndex {
+                fulltext: true,
+                bitmap: false,
+                unique: false,
+                if_not_exists: false,
+                ..
+            }
+        ));
+
+        let using_fts_ine =
+            parse_sql("CREATE INDEX IF NOT EXISTS idx_fts ON products USING FULLTEXT (name)")
+                .unwrap();
+        let shorthand_ine =
+            parse_sql("CREATE FULLTEXT INDEX IF NOT EXISTS idx_fts ON products (name)").unwrap();
+        assert_eq!(using_fts_ine, shorthand_ine);
+
+        assert!(
+            parse_sql("CREATE FULLTEXT INDEX idx_bad ON products USING BITMAP (name)").is_err()
+        );
+        assert!(
+            parse_sql("CREATE FULLTEXT INDEX idx_bad ON products USING ORDERED (name)").is_err()
+        );
+        assert!(
+            parse_sql("CREATE UNIQUE INDEX idx_bad ON products USING FULLTEXT (name)").is_err()
+        );
+        assert!(parse_sql("CREATE UNIQUE FULLTEXT INDEX idx_bad ON products (name)").is_err());
     }
 }

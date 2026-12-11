@@ -151,7 +151,7 @@ impl ShopApp {
     /// Wraps an opened & seeded [`Database`] + [`EventStore`] using default [`rizzdb_otel::OtelConfig`].
     ///
     /// The `idx_products_fts` full-text index is managed and persisted by RizzDB itself
-    /// (`CREATE FULLTEXT INDEX`), so startup requires zero table scans.
+    /// (`CREATE INDEX ... USING FULLTEXT`), so startup requires zero table scans.
     pub fn new(db: Database, events: Arc<EventStore>) -> Result<Self> {
         Self::new_with_otel_config(db, events, rizzdb_otel::OtelConfig::default())
     }

@@ -1099,6 +1099,7 @@ fn create_table_and_index_if_not_exists() {
         "CREATE INDEX IF NOT EXISTS idx_cat ON items (cat)",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_code ON items (code)",
         "CREATE INDEX IF NOT EXISTS idx_cat_bm ON items USING BITMAP (cat)",
+        "CREATE INDEX IF NOT EXISTS idx_body_ft ON items USING FULLTEXT (body)",
         "CREATE FULLTEXT INDEX IF NOT EXISTS idx_body_ft ON items (body)",
     ] {
         execute_sql(&engine, ddl).unwrap();
