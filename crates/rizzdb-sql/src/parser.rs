@@ -290,6 +290,8 @@ pub struct OrderItem {
 pub enum SqlArg {
     /// Constant literal value.
     Literal(Value),
+    /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
+    DecimalText(String),
     /// Positional parameter (1-based).
     Param(usize),
 }
@@ -312,6 +314,8 @@ pub enum SqlArithOp {
 pub enum SqlUpdateExpr {
     /// Constant literal.
     Literal(Value),
+    /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
+    DecimalLiteral(String),
     /// Positional parameter (`$1`, `$2`, ...; 1-based).
     Param(usize),
     /// Reference to a column of the row being updated.
@@ -1107,6 +1111,9 @@ impl Parser {
             self.pos += 1;
             return Ok(SqlUpdateExpr::Param(idx));
         }
+        if let Some(dec) = self.try_take_decimal_text() {
+            return Ok(SqlUpdateExpr::DecimalLiteral(dec));
+        }
         if self.is_literal_start() {
             return Ok(SqlUpdateExpr::Literal(self.parse_literal()?));
         }
@@ -1135,11 +1142,17 @@ impl Parser {
             };
             let name = self.parse_ident()?;
             self.expect(&Token::LParen)?;
-            let mut columns = Vec::new();
+            let mut columns: Vec<ColumnDef> = Vec::new();
             let mut primary_key = Vec::new();
+            let mut pk_clauses = 0usize;
             loop {
                 if self.eat_kw("PRIMARY") {
                     self.expect_kw("KEY")?;
+                    pk_clauses += 1;
+                    if pk_clauses > 1 {
+                        return Err(self
+                            .err("CREATE TABLE cannot have more than one PRIMARY KEY constraint"));
+                    }
                     self.expect(&Token::LParen)?;
                     loop {
                         primary_key.push(self.parse_ident()?);
@@ -1150,6 +1163,12 @@ impl Parser {
                     self.expect(&Token::RParen)?;
                 } else {
                     let col_name = self.parse_ident()?;
+                    if columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&col_name))
+                    {
+                        return Err(self.err(format!("duplicate column name {col_name:?}")));
+                    }
                     let data_type = self.parse_data_type()?;
                     let mut nullable = true;
                     loop {
@@ -1160,6 +1179,12 @@ impl Parser {
                             nullable = true;
                         } else if self.eat_kw("PRIMARY") {
                             self.expect_kw("KEY")?;
+                            pk_clauses += 1;
+                            if pk_clauses > 1 {
+                                return Err(self.err(
+                                    "CREATE TABLE cannot have more than one PRIMARY KEY constraint",
+                                ));
+                            }
                             nullable = false;
                             primary_key.push(col_name.clone());
                         } else {
@@ -1351,7 +1376,14 @@ impl Parser {
                 } else if self.eat_kw("NULL") {
                     nullable = true;
                 } else if self.eat_kw("DEFAULT") {
-                    default = self.parse_literal()?;
+                    default = if let Some(dec) = self.try_take_decimal_text() {
+                        match data_type.parse_decimal_literal(&dec)? {
+                            Some(val) => val,
+                            None => Value::float(self.parse_finite_f64(&dec)?),
+                        }
+                    } else {
+                        self.parse_literal()?
+                    };
                 } else {
                     break;
                 }
@@ -1652,7 +1684,10 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<SqlExpr> {
         if self.peek() == Some(&Token::Minus)
-            && !matches!(self.peek_next(), Some(Token::Int(_) | Token::Float(_)))
+            && !matches!(
+                self.peek_next(),
+                Some(Token::Int(_) | Token::Float(_) | Token::Decimal(_))
+            )
         {
             self.pos += 1;
             self.enter_depth()?;
@@ -1664,7 +1699,36 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<SqlExpr> {
-        let mut lhs = self.parse_primary()?;
+        let start_pos = self.pos;
+        let dec_candidate = if self.consume_if(&Token::LParen) {
+            match self.try_take_decimal_text() {
+                Some(dec) if self.consume_if(&Token::RParen) => Some(dec),
+                _ => {
+                    self.pos = start_pos;
+                    None
+                }
+            }
+        } else {
+            self.try_take_decimal_text()
+        };
+        let mut lhs = if let Some(dec) = dec_candidate {
+            if self.peek() == Some(&Token::DoubleColon) {
+                let save = self.pos;
+                self.pos += 1;
+                let data_type = self.parse_data_type()?;
+                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                    SqlExpr::Literal(val)
+                } else {
+                    self.pos = save;
+                    SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?))
+                }
+            } else {
+                self.pos = start_pos;
+                self.parse_primary()?
+            }
+        } else {
+            self.parse_primary()?
+        };
         let mut chain = 0usize;
         loop {
             if self.consume_if(&Token::Arrow) {
@@ -1771,6 +1835,21 @@ impl Parser {
         }
         if self.is_kw("CAST") && self.peek_next() == Some(&Token::LParen) {
             self.pos += 2;
+            let save = self.pos;
+            if let Some(dec) = self.try_take_decimal_text()
+                && self.eat_kw("AS")
+            {
+                let data_type = self.parse_data_type()?;
+                self.expect(&Token::RParen)?;
+                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                    return Ok(SqlExpr::Literal(val));
+                }
+                return Ok(SqlExpr::Cast {
+                    expr: Box::new(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?))),
+                    data_type,
+                });
+            }
+            self.pos = save;
             let expr = self.parse_expr()?;
             self.expect_kw("AS")?;
             let data_type = self.parse_data_type()?;
@@ -1841,17 +1920,53 @@ impl Parser {
         Ok(SqlExpr::Column(col_ref))
     }
 
+    fn try_take_decimal_text(&mut self) -> Option<String> {
+        match self.peek() {
+            Some(Token::Decimal(_)) => {
+                if let Some(Token::Decimal(s)) = self.bump() {
+                    Some(s)
+                } else {
+                    unreachable!()
+                }
+            }
+            Some(Token::Minus) if matches!(self.peek_next(), Some(Token::Decimal(_))) => {
+                self.pos += 1;
+                if let Some(Token::Decimal(s)) = self.bump() {
+                    Some(format!("-{s}"))
+                } else {
+                    unreachable!()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_finite_f64(&self, text: &str) -> Result<f64> {
+        let f: f64 = text
+            .parse()
+            .map_err(|_| self.err(format!("invalid float literal {text:?}")))?;
+        if !f.is_finite() {
+            return Err(self.err(format!("float literal {text:?} out of range")));
+        }
+        Ok(f)
+    }
+
     fn parse_arg(&mut self) -> Result<SqlArg> {
         if let Some(&Token::Param(idx)) = self.peek() {
             self.pos += 1;
             return Ok(SqlArg::Param(idx));
+        }
+        if let Some(dec) = self.try_take_decimal_text() {
+            return Ok(SqlArg::DecimalText(dec));
         }
         Ok(SqlArg::Literal(self.parse_literal()?))
     }
 
     fn is_literal_start(&self) -> bool {
         match self.peek() {
-            Some(Token::Int(_) | Token::Float(_) | Token::Str(_) | Token::Minus) => true,
+            Some(
+                Token::Int(_) | Token::Float(_) | Token::Decimal(_) | Token::Str(_) | Token::Minus,
+            ) => true,
             Some(Token::Ident(s)) => {
                 s.eq_ignore_ascii_case("NULL")
                     || s.eq_ignore_ascii_case("TRUE")
@@ -1880,6 +1995,10 @@ impl Parser {
                     }
                 }
                 Some(Token::Float(f)) => Ok(Value::float(-f)),
+                Some(Token::Decimal(s)) => {
+                    let f = self.parse_finite_f64(&s)?;
+                    Ok(Value::float(-f))
+                }
                 other => Err(self.err(format!("expected number after '-', found {other:?}"))),
             };
         }
@@ -1925,6 +2044,7 @@ impl Parser {
                 .map(Value::Int64)
                 .map_err(|_| self.err(format!("integer literal {n} out of range"))),
             Some(Token::Float(f)) => Ok(Value::float(f)),
+            Some(Token::Decimal(s)) => Ok(Value::float(self.parse_finite_f64(&s)?)),
             Some(Token::Str(s)) => Ok(Value::text(&s)),
             other => Err(self.err(format!("expected literal, found {other:?}"))),
         }

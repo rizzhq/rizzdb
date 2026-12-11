@@ -1061,8 +1061,10 @@ pub(super) fn try_exec_fts_select(
                 let resolve_fts =
                     |e: &SqlExpr| eval_fts_override(e, row_id, &plan, &match_sets, &bm25_maps);
                 if let Some(pf) = plan.post_filter.as_ref()
-                    && eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_fts)?
-                        != Value::Bool(true)
+                    && !super::expr_eval::expect_bool_condition(
+                        eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_fts)?,
+                        "WHERE",
+                    )?
                 {
                     continue;
                 }
@@ -1210,7 +1212,10 @@ fn exec_fts_agg_from_batches(
             let resolve_fts =
                 |e: &SqlExpr| eval_fts_override(e, row_id, plan, match_sets, bm25_maps);
             if let Some(pf) = plan.post_filter.as_ref()
-                && eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_fts)? != Value::Bool(true)
+                && !super::expr_eval::expect_bool_condition(
+                    eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_fts)?,
+                    "WHERE",
+                )?
             {
                 continue;
             }

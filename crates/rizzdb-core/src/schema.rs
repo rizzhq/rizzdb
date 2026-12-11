@@ -192,7 +192,7 @@ impl TableDef {
             !name.is_empty()
                 && self
                     .live_columns()
-                    .all(|(c, d)| Some(c) == except || d.name != name)
+                    .all(|(c, d)| Some(c) == except || !d.name.eq_ignore_ascii_case(name))
         };
         match change {
             SchemaChange::AddColumn { column, default } => {
@@ -268,7 +268,7 @@ impl TableDef {
             if column.name.is_empty() {
                 return invalid("empty column name");
             }
-            if !names.insert(column.name.as_str()) {
+            if !names.insert(column.name.to_ascii_lowercase()) {
                 return invalid("duplicate column name");
             }
         }

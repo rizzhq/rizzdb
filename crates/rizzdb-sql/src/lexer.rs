@@ -12,8 +12,10 @@ pub(crate) enum Token {
     QuotedIdent(String),
     /// Integer literal (unsigned magnitude; unary `-` and `i64::MIN` handled in parser).
     Int(u64),
-    /// Floating-point literal.
+    /// Floating-point literal with exponent (`1e5`, `1.5e-3`).
     Float(f64),
+    /// Fixed-point decimal literal (`123.45`), preserving exact base-10 text.
+    Decimal(String),
     /// Single-quoted string literal (`'hello'`, `''` escapes `'`).
     Str(String),
     /// `(`
@@ -238,16 +240,17 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let mut is_float = false;
+                let mut has_dot = false;
+                let mut has_exp = false;
                 if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    is_float = true;
+                    has_dot = true;
                     i += 1;
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
                 }
                 if matches!(bytes.get(i), Some(b'e' | b'E')) {
-                    is_float = true;
+                    has_exp = true;
                     i += 1;
                     if matches!(bytes.get(i), Some(b'+' | b'-')) {
                         i += 1;
@@ -261,11 +264,16 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                     }
                 }
                 let text = &sql[start..i];
-                if is_float {
+                if has_exp {
                     let f: f64 = text
                         .parse()
                         .map_err(|_| lex_err(format!("invalid float literal {text:?}")))?;
+                    if !f.is_finite() {
+                        return Err(lex_err(format!("float literal {text:?} out of range")));
+                    }
                     out.push(Token::Float(f));
+                } else if has_dot {
+                    out.push(Token::Decimal(text.to_owned()));
                 } else {
                     let n: u64 = text
                         .parse()

@@ -125,7 +125,7 @@ pub fn with_query_control_hook<T>(
 
 /// Checks whether the current query's cancellation flag, statement deadline, or disconnect
 /// hook has fired. Cheap in tight loops: samples wall-clock deadline and disconnect hook every
-/// 256 calls while checking the atomic flag on every call.
+/// 16 calls while checking the atomic flag on every call.
 #[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
 pub(crate) fn check_cancel() -> Result<()> {
     CONTROL.with(|c| {
@@ -144,7 +144,7 @@ pub(crate) fn check_cancel() -> Result<()> {
         }
         let tick = ctrl.ticks;
         ctrl.ticks = ctrl.ticks.wrapping_add(1);
-        if tick & 0xff == 0 {
+        if tick & 0x0f == 0 {
             if let Some(deadline) = ctrl.deadline
                 && Instant::now() >= deadline
             {

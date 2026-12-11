@@ -114,7 +114,7 @@ pub use table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
     TableProbe, TableReader,
 };
-pub use txn::{CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, Txn, TxnKind};
+pub use txn::{CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, Txn, TxnKind, TxnSavepoint};
 
 use rizzdb_core::{Result, TableId, Timestamp};
 use rizzdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};

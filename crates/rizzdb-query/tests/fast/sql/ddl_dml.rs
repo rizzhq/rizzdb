@@ -1113,3 +1113,154 @@ fn create_table_and_index_if_not_exists() {
         "{idx_err:?}"
     );
 }
+
+#[test]
+fn exact_decimal_literals_preserve_18_digits_without_f64_rounding() {
+    let engine = Engine::create(Arc::new(SimVfs::new(3501)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE ledger (id INT PRIMARY KEY, amount DECIMAL(18, 4) NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO ledger VALUES (1, 12345678901234.5678), (2, -12345678901234.5678)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "ALTER TABLE ledger ADD COLUMN fee DECIMAL(18, 4) NOT NULL DEFAULT 98765432109876.5432",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE ledger SET amount = 12345678901234.5679 WHERE id = 1",
+    )
+    .unwrap();
+
+    let dec = |unscaled: i64| Value::Decimal(rizzdb_core::Decimal::new(unscaled, 4).unwrap());
+    let SqlResult::Query(rs) =
+        execute_sql(&engine, "SELECT id, amount, fee FROM ledger ORDER BY id").unwrap()
+    else {
+        panic!("expected query");
+    };
+    let rows = rs.to_rows();
+    assert_eq!(rows[0][1], dec(123_456_789_012_345_679));
+    assert_eq!(rows[0][2], dec(987_654_321_098_765_432));
+    assert_eq!(rows[1][1], dec(-123_456_789_012_345_678));
+
+    // CAST and ::DECIMAL also preserve exact base-10 precision.
+    let SqlResult::Query(rs2) = execute_sql(
+        &engine,
+        "SELECT CAST(12345678901234.5678 AS DECIMAL(18, 4)), (-12345678901234.5678)::DECIMAL(18, 4)",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    let r2 = rs2.to_rows();
+    assert_eq!(r2[0][0], dec(123_456_789_012_345_678));
+    assert_eq!(r2[0][1], dec(-123_456_789_012_345_678));
+}
+
+#[test]
+fn explicit_txn_statement_failure_rolls_back_partial_writes_only() {
+    let engine = Engine::create(Arc::new(SimVfs::new(3502)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE accounts (id INT PRIMARY KEY, code INT NOT NULL, bal INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE UNIQUE INDEX idx_code ON accounts (code)").unwrap();
+    wait_ordered_indexes_ready(&engine, "accounts");
+    execute_sql(&engine, "INSERT INTO accounts VALUES (1, 100, 50)").unwrap();
+
+    // Multi-row INSERT failing on row 3 must roll back rows 1-2 while keeping earlier txn writes.
+    let mut tx = engine.begin();
+    execute_sql_in_txn(&mut tx, "INSERT INTO accounts VALUES (2, 200, 60)").unwrap();
+    let err = execute_sql_in_txn(
+        &mut tx,
+        "INSERT INTO accounts VALUES (10, 1000, 1), (11, 1100, 2), (1, 9999, 3)",
+    );
+    assert!(matches!(err, Err(Error::DuplicateKey { .. })), "{err:?}");
+
+    // Multi-row UPDATE failing midway (division by zero on row 2) must roll back row 1's update.
+    let err_upd = execute_sql_in_txn(&mut tx, "UPDATE accounts SET bal = 100 / (id - 2)");
+    assert!(err_upd.is_err(), "expected div-by-zero error");
+
+    tx.commit().unwrap();
+
+    let SqlResult::Query(rs) =
+        execute_sql(&engine, "SELECT id, code, bal FROM accounts ORDER BY id").unwrap()
+    else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        rs.to_rows(),
+        vec![
+            vec![Value::Int64(1), Value::Int64(100), Value::Int64(50)],
+            vec![Value::Int64(2), Value::Int64(200), Value::Int64(60)],
+        ]
+    );
+}
+
+#[test]
+fn sql_validation_rejects_non_finite_floats_duplicate_columns_multiple_pks_and_non_bool_where() {
+    let engine = Engine::create(Arc::new(SimVfs::new(3503)), EngineConfig::default()).unwrap();
+
+    // Case-insensitive duplicate column names in CREATE TABLE.
+    assert!(
+        execute_sql(
+            &engine,
+            "CREATE TABLE bad_dup (id INT PRIMARY KEY, a INT, A INT)"
+        )
+        .is_err()
+    );
+    // Multiple PRIMARY KEY constraints in CREATE TABLE.
+    assert!(
+        execute_sql(
+            &engine,
+            "CREATE TABLE bad_pk1 (a INT PRIMARY KEY, b INT PRIMARY KEY)"
+        )
+        .is_err()
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "CREATE TABLE bad_pk2 (a INT PRIMARY KEY, b INT, PRIMARY KEY (a, b))"
+        )
+        .is_err()
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE nums (id INT PRIMARY KEY, x INT NOT NULL, f FLOAT)",
+    )
+    .unwrap();
+    // Case-insensitive duplicate column in ALTER TABLE ADD / RENAME.
+    assert!(execute_sql(&engine, "ALTER TABLE nums ADD COLUMN X INT").is_err());
+    assert!(execute_sql(&engine, "ALTER TABLE nums RENAME COLUMN f TO X").is_err());
+
+    // Duplicate target columns in INSERT and UPDATE.
+    assert!(execute_sql(&engine, "INSERT INTO nums (id, ID, x) VALUES (1, 1, 2)").is_err());
+    execute_sql(&engine, "INSERT INTO nums VALUES (1, 10, 1.5)").unwrap();
+    assert!(execute_sql(&engine, "UPDATE nums SET x = 1, X = 2 WHERE id = 1").is_err());
+
+    // Non-finite float literals and arithmetic are rejected consistently.
+    assert!(execute_sql(&engine, "SELECT 1e400").is_err());
+    assert!(execute_sql(&engine, "SELECT 1e308 * 10.0").is_err());
+    assert!(execute_sql(&engine, "INSERT INTO nums VALUES (2, 1, 1e400)").is_err());
+    assert!(execute_sql(&engine, "UPDATE nums SET f = 1e308 * 10.0 WHERE id = 1").is_err());
+
+    // Non-boolean WHERE, HAVING, and searched CASE WHEN are rejected instead of silently false.
+    assert!(execute_sql(&engine, "SELECT 1 WHERE 1").is_err());
+    assert!(execute_sql(&engine, "SELECT id + 1 FROM nums WHERE 1").is_err());
+    assert!(execute_sql(&engine, "SELECT id FROM nums WHERE x").is_err());
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT id, COUNT(*) FROM nums GROUP BY id HAVING 1"
+        )
+        .is_err()
+    );
+    assert!(execute_sql(&engine, "SELECT CASE WHEN 1 THEN 'a' ELSE 'b' END").is_err());
+}

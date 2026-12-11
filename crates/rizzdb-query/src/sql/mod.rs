@@ -319,20 +319,56 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             table,
             columns,
             rows,
-        } => exec_insert(txn, table, columns.as_deref(), rows, params),
+        } => {
+            if rows.len() <= 1 {
+                exec_insert(txn, table, columns.as_deref(), rows, params)
+            } else {
+                let sp = txn.savepoint();
+                match exec_insert(txn, table, columns.as_deref(), rows, params) {
+                    Ok(res) => Ok(res),
+                    Err(e) => {
+                        txn.rollback_to(sp);
+                        Err(e)
+                    }
+                }
+            }
+        }
         Statement::Update {
             table,
             assignments,
             filter,
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            exec_update(txn, table, assignments, bound_filter.as_ref(), params)
+            let sp = txn.savepoint();
+            match exec_update(txn, table, assignments, bound_filter.as_ref(), params) {
+                Ok(res) => Ok(res),
+                Err(e) => {
+                    txn.rollback_to(sp);
+                    Err(e)
+                }
+            }
         }
         Statement::Delete { table, filter } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            exec_delete(txn, table, bound_filter.as_ref())
+            let sp = txn.savepoint();
+            match exec_delete(txn, table, bound_filter.as_ref()) {
+                Ok(res) => Ok(res),
+                Err(e) => {
+                    txn.rollback_to(sp);
+                    Err(e)
+                }
+            }
         }
-        Statement::Truncate { table } => exec_delete(txn, table, None),
+        Statement::Truncate { table } => {
+            let sp = txn.savepoint();
+            match exec_delete(txn, table, None) {
+                Ok(res) => Ok(res),
+                Err(e) => {
+                    txn.rollback_to(sp);
+                    Err(e)
+                }
+            }
+        }
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::DropIndex { .. }
@@ -811,16 +847,56 @@ fn exec_explain(
     }
 }
 
+fn parse_finite_float_text(text: &str) -> Result<Value> {
+    let f: f64 = text.parse().map_err(|_| Error::InvalidValue {
+        message: format!("invalid float literal {text:?}"),
+    })?;
+    if !f.is_finite() {
+        return Err(Error::InvalidValue {
+            message: format!("float literal {text:?} is not finite"),
+        });
+    }
+    Ok(Value::float(f))
+}
+
+fn check_finite_float(v: Value) -> Result<Value> {
+    if let Value::Float64(f) = &v
+        && !f.get().is_finite()
+    {
+        return Err(Error::InvalidValue {
+            message: "non-finite float value is not permitted in SQL".to_owned(),
+        });
+    }
+    Ok(v)
+}
+
 fn resolve_arg(arg: &SqlArg, params: &[Value]) -> Result<Value> {
     match arg {
-        SqlArg::Literal(v) => Ok(v.clone()),
-        SqlArg::Param(idx) => params
-            .get(*idx - 1)
-            .cloned()
-            .ok_or_else(|| Error::InvalidQuery {
-                message: format!("missing parameter ${idx}"),
-            }),
+        SqlArg::Literal(v) => check_finite_float(v.clone()),
+        SqlArg::DecimalText(s) => parse_finite_float_text(s),
+        SqlArg::Param(idx) => {
+            let v = params
+                .get(*idx - 1)
+                .cloned()
+                .ok_or_else(|| Error::InvalidQuery {
+                    message: format!("missing parameter ${idx}"),
+                })?;
+            check_finite_float(v)
+        }
     }
+}
+
+fn resolve_arg_for_type(
+    arg: &SqlArg,
+    target: rizzdb_core::DataType,
+    params: &[Value],
+) -> Result<Value> {
+    if let SqlArg::DecimalText(s) = arg
+        && let Some(val) = target.parse_decimal_literal(s)?
+    {
+        return Ok(val);
+    }
+    resolve_arg(arg, params)?.coerce_numeric_literal(target)
 }
 
 fn exec_insert(
@@ -844,6 +920,11 @@ fn exec_insert(
             for name in names {
                 let id = live_col_ci(&def, name)
                     .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                if ids.contains(&id) {
+                    return Err(Error::InvalidQuery {
+                        message: format!("column {name:?} specified more than once in INSERT"),
+                    });
+                }
                 ids.push(id);
             }
             ids
@@ -871,8 +952,8 @@ fn exec_insert(
             })
             .collect();
         for (&slot, arg) in target_slots.iter().zip(row_vals) {
-            let raw = resolve_arg(arg, params)?;
-            full[slot.index()] = raw.coerce_numeric_literal(def.columns[slot.index()].data_type)?;
+            full[slot.index()] =
+                resolve_arg_for_type(arg, def.columns[slot.index()].data_type, params)?;
         }
         txn.insert(table_id, Row::new(full))?;
     }
@@ -915,10 +996,19 @@ enum BoundUpdateExpr {
 fn bind_update_expr(
     expr: &SqlUpdateExpr,
     def: &rizzdb_core::TableDef,
+    target_type: Option<rizzdb_core::DataType>,
     params: &[Value],
 ) -> Result<BoundUpdateExpr> {
     match expr {
-        SqlUpdateExpr::Literal(v) => Ok(BoundUpdateExpr::Literal(v.clone())),
+        SqlUpdateExpr::Literal(v) => Ok(BoundUpdateExpr::Literal(check_finite_float(v.clone())?)),
+        SqlUpdateExpr::DecimalLiteral(s) => {
+            if let Some(dt) = target_type
+                && let Some(val) = dt.parse_decimal_literal(s)?
+            {
+                return Ok(BoundUpdateExpr::Literal(val));
+            }
+            Ok(BoundUpdateExpr::Literal(parse_finite_float_text(s)?))
+        }
         SqlUpdateExpr::Param(idx) => {
             let v = params
                 .get(*idx - 1)
@@ -926,7 +1016,7 @@ fn bind_update_expr(
                 .ok_or_else(|| Error::InvalidQuery {
                     message: format!("missing parameter ${idx}"),
                 })?;
-            Ok(BoundUpdateExpr::Literal(v))
+            Ok(BoundUpdateExpr::Literal(check_finite_float(v)?))
         }
         SqlUpdateExpr::Column(name) => {
             let id = live_col_ci(def, name)
@@ -935,8 +1025,8 @@ fn bind_update_expr(
         }
         SqlUpdateExpr::BinOp(op, lhs, rhs) => Ok(BoundUpdateExpr::BinOp(
             *op,
-            Box::new(bind_update_expr(lhs, def, params)?),
-            Box::new(bind_update_expr(rhs, def, params)?),
+            Box::new(bind_update_expr(lhs, def, None, params)?),
+            Box::new(bind_update_expr(rhs, def, None, params)?),
         )),
     }
 }
@@ -1201,7 +1291,13 @@ fn exec_update(
     for (name, expr) in assignments {
         let id = live_col_ci(&def, name)
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-        updates.push((id, bind_update_expr(expr, &def, params)?));
+        if updates.iter().any(|(prev, _)| *prev == id) {
+            return Err(Error::InvalidQuery {
+                message: format!("column {name:?} assigned more than once in UPDATE"),
+            });
+        }
+        let target_ty = def.columns[id.index()].data_type;
+        updates.push((id, bind_update_expr(expr, &def, Some(target_ty), params)?));
     }
     let any_pk = updates.iter().any(|(id, _)| def.is_key_column(*id));
     let target = plan_dml_target(txn, table_id, table, &def, filter, !any_pk)?;
@@ -1833,14 +1929,16 @@ fn resolve_fast_path_columns(
 
 fn max_param_in_arg(arg: &SqlArg) -> usize {
     match arg {
-        SqlArg::Literal(_) => 0,
+        SqlArg::Literal(_) | SqlArg::DecimalText(_) => 0,
         SqlArg::Param(i) => *i,
     }
 }
 
 fn max_param_in_update_expr(expr: &SqlUpdateExpr) -> usize {
     match expr {
-        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::Column(_) => 0,
+        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::DecimalLiteral(_) | SqlUpdateExpr::Column(_) => {
+            0
+        }
         SqlUpdateExpr::Param(i) => *i,
         SqlUpdateExpr::BinOp(_, a, b) => {
             max_param_in_update_expr(a).max(max_param_in_update_expr(b))

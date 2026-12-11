@@ -80,7 +80,8 @@ fn infer_update_expr_params(
             infer_update_expr_params(a, expected, params);
             infer_update_expr_params(b, expected, params);
         }
-        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::Column(_) => {}
+        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::DecimalLiteral(_) | SqlUpdateExpr::Column(_) => {
+        }
     }
 }
 

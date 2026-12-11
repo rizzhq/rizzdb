@@ -808,6 +808,15 @@ impl DataType {
         })
     }
 
+    /// Parses a SQL fixed-point decimal literal (e.g. `12345678901234.5678`) directly into this
+    /// type when it is a `DECIMAL` type, returning `Ok(None)` for non-decimal types (`ADR-0026`).
+    pub fn parse_decimal_literal(self, text: &str) -> Result<Option<Value>> {
+        match self {
+            DataType::Decimal { .. } => self.parse_value(text).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// Resolves a non-parameterized SQL type name (ASCII case-insensitive) to its [`DataType`].
     pub fn from_sql_name(name: &str) -> Option<Self> {
         match name.to_ascii_uppercase().as_str() {

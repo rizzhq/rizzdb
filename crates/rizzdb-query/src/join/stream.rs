@@ -170,7 +170,7 @@ pub(super) fn stream_join(
         let (p_idx, b_idx, matched) = match table.probe_dense(kind, &keys, len) {
             Some((p_idx, matched)) => (p_idx, Vec::new(), Some(matched)),
             None => {
-                let (p_idx, b_idx) = table.probe(kind, &keys, len);
+                let (p_idx, b_idx) = table.probe(kind, &keys, len)?;
                 (p_idx, b_idx, None)
             }
         };
@@ -180,20 +180,19 @@ pub(super) fn stream_join(
         // Every probe row once, in order (a join that drops and repeats none): its columns
         // as they are.
         let whole = p_idx.len() == len && p_idx.iter().enumerate().all(|(i, p)| i == *p);
-        let out: Vec<Column> = sources
-            .iter()
-            .map(|&(from_probe, p)| {
-                if from_probe && whole {
-                    cols[probe_map[p]].clone()
-                } else if from_probe {
-                    cols[probe_map[p]].gather(&p_idx)
-                } else if let Some(rows) = &matched {
-                    build_cols[build_map[p]].gather(rows)
-                } else {
-                    gather_build(&build_cols[build_map[p]], &b_idx)
-                }
-            })
-            .collect();
+        let mut out = Vec::with_capacity(sources.len());
+        for (from_probe, p) in sources.iter().copied() {
+            crate::budget::check_cancel_now()?;
+            out.push(if from_probe && whole {
+                cols[probe_map[p]].clone()
+            } else if from_probe {
+                cols[probe_map[p]].gather(&p_idx)
+            } else if let Some(rows) = &matched {
+                build_cols[build_map[p]].gather(rows)
+            } else {
+                gather_build(&build_cols[build_map[p]], &b_idx)
+            });
+        }
         sink(out, p_idx.len())
     };
 
@@ -364,6 +363,9 @@ impl BuildTable {
             let mut table: HashMap<i64, Vec<usize>, _> =
                 HashMap::with_capacity_and_hasher(len, hasher);
             for i in 0..len {
+                if i & 0x3f == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 let Some(k) = i64_at(key, i) else { continue };
                 let entry = table.entry(k);
                 if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
@@ -379,6 +381,9 @@ impl BuildTable {
         }
         let mut table: JoinMap = HashMap::with_hasher(hasher);
         for i in 0..len {
+            if i & 0x3f == 0 {
+                crate::budget::check_cancel()?;
+            }
             let Some(k) = key_at(keys, i) else { continue };
             let entry = table.entry(k);
             if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
@@ -454,15 +459,23 @@ impl BuildTable {
         kind: JoinKind,
         keys: &[&Column],
         len: usize,
-    ) -> (Vec<usize>, Vec<Option<usize>>) {
+    ) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
         let mut p_idx = Vec::new();
         let mut b_idx = Vec::new();
         let mut one = [0usize; 1];
+        let mut ops = 0usize;
         for i in 0..len {
+            if i & 0x3f == 0 {
+                crate::budget::check_cancel()?;
+            }
             let matches = self.get(keys, i, &mut one).unwrap_or(&[]);
             match kind {
                 JoinKind::Inner | JoinKind::Left => {
                     for &b in matches {
+                        ops = ops.wrapping_add(1);
+                        if ops & 0x3f == 0 {
+                            crate::budget::check_cancel()?;
+                        }
                         p_idx.push(i);
                         b_idx.push(Some(b));
                     }
@@ -479,7 +492,7 @@ impl BuildTable {
                 }
             }
         }
-        (p_idx, b_idx)
+        Ok((p_idx, b_idx))
     }
 }
 
@@ -529,7 +542,9 @@ mod tests {
             (p.as_slice(), b.as_slice()),
             (&[0, 3, 5, 8][..], &[3, 1, 0, 4][..])
         );
-        let (gp, gb) = dense.probe(JoinKind::Inner, &[&probe], probe.len());
+        let (gp, gb) = dense
+            .probe(JoinKind::Inner, &[&probe], probe.len())
+            .unwrap();
         assert_eq!(gp, p);
         assert_eq!(gb, b.iter().map(|r| Some(*r)).collect::<Vec<_>>());
         // A probe key that is NULL, and any other join kind: the general probe.
@@ -544,7 +559,7 @@ mod tests {
                 .probe_dense(JoinKind::Left, &[&probe], probe.len())
                 .is_none()
         );
-        let (lp, lb) = dense.probe(JoinKind::Left, &[&with_null], 2);
+        let (lp, lb) = dense.probe(JoinKind::Left, &[&with_null], 2).unwrap();
         assert_eq!((lp, lb), (vec![0, 1], vec![Some(3), None]));
     }
 }

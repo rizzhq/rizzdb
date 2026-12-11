@@ -1226,7 +1226,7 @@ fn hash_join_i64_columnar(
                     BuildHasherDefault::<FxHasher>::default(),
                 );
             for idx in 0..build_len {
-                if idx & 0x3ff == 0 {
+                if idx & 0x3f == 0 {
                     crate::budget::check_cancel()?;
                 }
                 if !build_val[idx] {
@@ -1247,8 +1247,9 @@ fn hash_join_i64_columnar(
                 srcs.len().max(1) * std::mem::size_of::<i64>() + 2 * std::mem::size_of::<usize>();
             let mut left_idx = Vec::with_capacity(probe_len.min(4096));
             let mut right_idx = Vec::with_capacity(probe_len.min(4096));
+            let mut probe_ops = 0usize;
             for p_idx in 0..probe_len {
-                if p_idx & 0x3ff == 0 {
+                if p_idx & 0x3f == 0 {
                     crate::budget::check_cancel()?;
                 }
                 if !probe_val[p_idx] {
@@ -1257,6 +1258,10 @@ fn hash_join_i64_columnar(
                 if let Some(matches) = table.get(&probe_keys[p_idx]) {
                     probe_budget.add(matches.len().saturating_mul(out_row_est))?;
                     for &b_idx in matches {
+                        probe_ops = probe_ops.wrapping_add(1);
+                        if probe_ops & 0x3f == 0 {
+                            crate::budget::check_cancel()?;
+                        }
                         if swap_inner {
                             left_idx.push(b_idx);
                             right_idx.push(p_idx);
@@ -1270,20 +1275,20 @@ fn hash_join_i64_columnar(
             probe_budget.flush()?;
             drop(table);
             drop(build_budget);
+            crate::budget::check_cancel_now()?;
 
             if left_idx.is_empty() {
                 return Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())));
             }
-            let out_cols: Vec<Column> = srcs
-                .iter()
-                .map(|&(is_right, p)| {
-                    if is_right {
-                        right_cols[p].gather(&right_idx)
-                    } else {
-                        left_cols[p].gather(&left_idx)
-                    }
-                })
-                .collect();
+            let mut out_cols = Vec::with_capacity(srcs.len());
+            for &(is_right, p) in &srcs {
+                crate::budget::check_cancel_now()?;
+                out_cols.push(if is_right {
+                    right_cols[p].gather(&right_idx)
+                } else {
+                    left_cols[p].gather(&left_idx)
+                });
+            }
             drop(left_idx);
             drop(right_idx);
             drop(probe_budget);
@@ -1302,7 +1307,7 @@ fn hash_join_i64_columnar(
                     BuildHasherDefault::<FxHasher>::default(),
                 );
             for idx in 0..right_len {
-                if idx & 0x3ff == 0 {
+                if idx & 0x3f == 0 {
                     crate::budget::check_cancel()?;
                 }
                 if !r_val[idx] {
@@ -1324,8 +1329,9 @@ fn hash_join_i64_columnar(
             let mut left_idx = Vec::with_capacity(left_len.min(4096));
             let mut right_opt = Vec::with_capacity(left_len.min(4096));
             let mut any_null = false;
+            let mut probe_ops = 0usize;
             for l_idx in 0..left_len {
-                if l_idx & 0x3ff == 0 {
+                if l_idx & 0x3f == 0 {
                     crate::budget::check_cancel()?;
                 }
                 if l_val[l_idx]
@@ -1333,6 +1339,10 @@ fn hash_join_i64_columnar(
                 {
                     probe_budget.add(matches.len().saturating_mul(out_row_est))?;
                     for &r_idx in matches {
+                        probe_ops = probe_ops.wrapping_add(1);
+                        if probe_ops & 0x3f == 0 {
+                            crate::budget::check_cancel()?;
+                        }
                         left_idx.push(l_idx);
                         right_opt.push(Some(r_idx));
                     }
@@ -1346,6 +1356,7 @@ fn hash_join_i64_columnar(
             probe_budget.flush()?;
             drop(table);
             drop(build_budget);
+            crate::budget::check_cancel_now()?;
 
             let right_dense: Vec<usize> = if any_null {
                 Vec::new()
@@ -1536,8 +1547,9 @@ fn hash_join(
         let mut out = Vec::new();
         let mut combined = Vec::with_capacity(left_width + right_width);
         let mut key_buf = Vec::with_capacity(on.len());
+        let mut probe_ops = 0usize;
         for (ri, r) in right_rows.iter().enumerate() {
-            if ri & 0x3ff == 0 {
+            if ri & 0x3f == 0 {
                 crate::budget::check_cancel()?;
             }
             key_buf.clear();
@@ -1554,6 +1566,10 @@ fn hash_join(
             }
             if let Some(matches) = table.get(&JoinKey(key_buf.clone())) {
                 for &l_idx in matches {
+                    probe_ops = probe_ops.wrapping_add(1);
+                    if probe_ops & 0x3f == 0 {
+                        crate::budget::check_cancel()?;
+                    }
                     combined.clear();
                     combined.extend_from_slice(&left_rows[l_idx]);
                     combined.extend_from_slice(r);
@@ -1584,8 +1600,9 @@ fn hash_join(
     let mut key_buf = Vec::with_capacity(on.len());
     let nulls = vec![Value::Null; right_width];
 
+    let mut probe_ops = 0usize;
     for (li, l) in left_rows.iter().enumerate() {
-        if li & 0x3ff == 0 {
+        if li & 0x3f == 0 {
             crate::budget::check_cancel()?;
         }
         key_buf.clear();
@@ -1607,6 +1624,10 @@ fn hash_join(
         let mut matched = false;
         if let Some(matches) = candidates {
             for &r_idx in matches {
+                probe_ops = probe_ops.wrapping_add(1);
+                if probe_ops & 0x3f == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 combined.clear();
                 combined.extend_from_slice(l);
                 combined.extend_from_slice(&right_rows[r_idx]);
@@ -1670,7 +1691,7 @@ fn build_hash_table(
     let mut table: JoinMap = HashMap::with_hasher(BuildHasherDefault::<FxHasher>::default());
     let mut budget = JoinBudget::new(memory_budget);
     for (idx, row) in build_rows.iter().enumerate() {
-        if idx & 0x3ff == 0 {
+        if idx & 0x3f == 0 {
             crate::budget::check_cancel()?;
         }
         budget.add(estimate_row_bytes(row))?;
@@ -1718,7 +1739,7 @@ fn cross_join(
         let mut matched = false;
         for r in right_rows {
             iter_count = iter_count.wrapping_add(1);
-            if iter_count & 0x3ff == 0 {
+            if iter_count & 0x3f == 0 {
                 crate::budget::check_cancel()?;
             }
             combined.clear();
