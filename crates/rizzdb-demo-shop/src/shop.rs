@@ -1790,14 +1790,21 @@ impl ShopApp {
         }))
     }
 
-    /// Safe read-only SQL playground (`SELECT` / `WITH` / `EXPLAIN` only).
+    /// Safe read-only SQL playground (`SELECT` / `WITH` / `EXPLAIN` only) with a 5-second timeout.
     pub fn run_readonly_sql(
         &self,
         sql: &str,
     ) -> Result<std::result::Result<serde_json::Value, String>> {
+        const MAX_SQL_BYTES: usize = 16_384;
+        const SQL_PLAYGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Ok(Err("empty SQL query".to_owned()));
+        }
+        if trimmed.len() > MAX_SQL_BYTES {
+            return Ok(Err(format!(
+                "SQL query exceeds maximum length ({MAX_SQL_BYTES} bytes)"
+            )));
         }
         let first_word = trimmed
             .split_whitespace()
@@ -1812,7 +1819,10 @@ impl ShopApp {
         }
 
         let t0 = Instant::now();
-        let (res, profile) = rizzdb::profile::capture(|| self.db.execute(trimmed));
+        let (res, profile) = rizzdb::profile::capture(|| {
+            self.db
+                .execute_with_timeout(trimmed, Some(SQL_PLAYGROUND_TIMEOUT))
+        });
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let res = match res {
             Ok(ok) => ok,

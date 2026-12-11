@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use rizzdb::{Database, DatabaseConfig, StorageKind};
-use rizzdb_server::{AuthConfig, Server, ServerConfig, TlsConfig};
+use rizzdb_server::{AuthConfig, AuthMethod, Server, ServerConfig, TlsConfig};
 
 fn parse_u64_flag(flag: &str, val: Option<String>) -> u64 {
     match val.as_deref().and_then(|s| s.parse::<u64>().ok()) {
@@ -45,21 +45,15 @@ fn read_password_file(path: &str) -> String {
 
 fn main() {
     let mut data_dir: Option<String> = None;
-    let mut listen_addr = "127.0.0.1:5432".to_owned();
     let mut storage = StorageKind::Row;
     let mut user: Option<String> = None;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
+    let mut auth_method = AuthMethod::ScramSha256;
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut require_tls = false;
-    let mut backup_root: Option<PathBuf> = None;
-    let mut allow_maintenance = false;
-    let mut metrics_addr: Option<String> = None;
-    let mut connection_timeout: Option<Duration> = None;
-    let mut idle_in_transaction_timeout: Option<Duration> = None;
-    let mut statement_timeout: Option<Duration> = None;
-    let mut max_connections: Option<usize> = None;
+    let mut server_cfg = ServerConfig::default();
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -67,7 +61,7 @@ fn main() {
             "--data" => data_dir = args.next(),
             "--listen" => {
                 if let Some(addr) = args.next() {
-                    listen_addr = addr;
+                    server_cfg.listen_addr = addr;
                 }
             }
             "--storage" => match args.next().as_deref() {
@@ -86,36 +80,55 @@ fn main() {
                 password = args.next();
             }
             "--password-file" => password_file = args.next(),
+            "--auth-method" => match args.next().as_deref() {
+                Some("scram" | "scram-sha-256") => auth_method = AuthMethod::ScramSha256,
+                Some("cleartext") => auth_method = AuthMethod::Cleartext,
+                other => {
+                    eprintln!(
+                        "invalid --auth-method value: {other:?} (expected 'scram' or 'cleartext')"
+                    );
+                    process::exit(2);
+                }
+            },
             "--tls-cert" => tls_cert = args.next(),
             "--tls-key" => tls_key = args.next(),
             "--require-tls" => require_tls = true,
-            "--backup-root" => backup_root = args.next().map(PathBuf::from),
-            "--allow-maintenance" => allow_maintenance = true,
-            "--metrics-listen" => metrics_addr = args.next(),
+            "--backup-root" => server_cfg.backup_root = args.next().map(PathBuf::from),
+            "--allow-maintenance" => server_cfg.allow_maintenance = true,
+            "--metrics-listen" => server_cfg.metrics_addr = args.next(),
             "--connection-timeout-secs" => {
                 let n = parse_u64_flag("--connection-timeout-secs", args.next());
-                connection_timeout = Some(Duration::from_secs(n));
+                server_cfg.connection_timeout = Some(Duration::from_secs(n));
             }
             "--idle-in-txn-timeout-secs" => {
                 let n = parse_u64_flag("--idle-in-txn-timeout-secs", args.next());
-                idle_in_transaction_timeout = Some(Duration::from_secs(n));
+                server_cfg.idle_in_transaction_timeout = Some(Duration::from_secs(n));
             }
             "--statement-timeout-secs" => {
                 let n = parse_u64_flag("--statement-timeout-secs", args.next());
-                statement_timeout = Some(Duration::from_secs(n));
+                server_cfg.statement_timeout = Some(Duration::from_secs(n));
             }
             "--max-connections" => {
                 let n = parse_u64_flag("--max-connections", args.next());
-                max_connections = Some(usize::try_from(n).unwrap_or(usize::MAX));
+                server_cfg.max_connections = Some(usize::try_from(n).unwrap_or(usize::MAX));
+            }
+            "--query-memory-limit-mb" => {
+                let n = parse_u64_flag("--query-memory-limit-mb", args.next());
+                let bytes = usize::try_from(n)
+                    .ok()
+                    .and_then(|mb| mb.checked_mul(1024 * 1024))
+                    .unwrap_or(usize::MAX);
+                server_cfg.query_memory_limit = Some(bytes);
             }
             "--help" | "-h" => {
                 println!(
                     "Usage: rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] \
                      [--storage row|column] [--user <name>] [--password-file <path> | --password <pw>] \
-                     [--tls-cert <pem> --tls-key <pem>] [--require-tls] [--backup-root <dir>] \
-                     [--allow-maintenance] [--metrics-listen <addr>] [--connection-timeout-secs <n>] \
-                     [--idle-in-txn-timeout-secs <n>] [--statement-timeout-secs <n>] \
-                     [--max-connections <n>]\n\
+                     [--auth-method scram|cleartext] [--tls-cert <pem> --tls-key <pem>] [--require-tls] \
+                     [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>] \
+                     [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
+                     [--statement-timeout-secs <n>] [--max-connections <n>] \
+                     [--query-memory-limit-mb <n>]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
                 return;
@@ -135,8 +148,12 @@ fn main() {
         env::var("RIZZDB_PASSWORD").ok().filter(|s| !s.is_empty())
     };
 
-    let auth = resolved_password.map(|pw| AuthConfig { user, password: pw });
-    let tls = match (tls_cert, tls_key) {
+    server_cfg.auth = resolved_password.map(|pw| AuthConfig {
+        user,
+        password: pw,
+        method: auth_method,
+    });
+    server_cfg.tls = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => match TlsConfig::from_pem_files(&cert, &key, require_tls) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -173,18 +190,6 @@ fn main() {
         }
     };
 
-    let server_cfg = ServerConfig {
-        listen_addr,
-        auth,
-        tls,
-        connection_timeout,
-        idle_in_transaction_timeout,
-        statement_timeout,
-        backup_root,
-        allow_maintenance,
-        metrics_addr,
-        max_connections,
-    };
     let handle = match Server::start(db, server_cfg) {
         Ok(h) => h,
         Err(e) => {

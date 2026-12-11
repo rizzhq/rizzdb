@@ -216,17 +216,36 @@ impl DemoHttpServer {
     }
 
     /// Binds to `addr` and starts serving `app`, loading compiled frontend bundles from
-    /// `assets_dir` (`<assets_dir>/shop/` and `<assets_dir>/otel/`).
+    /// `assets_dir` (`<assets_dir>/shop/` and `<assets_dir>/otel/`) and reading
+    /// `RIZZDB_ADMIN_TOKEN` from the environment for admin write authorization.
+    ///
+    /// # Errors
+    ///
+    /// Propagates TCP bind errors.
+    pub fn bind_with_assets(
+        addr: &str,
+        app: Arc<ShopApp>,
+        assets_dir: PathBuf,
+    ) -> io::Result<Self> {
+        let admin_token = std::env::var("RIZZDB_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self::bind_with_options(addr, app, assets_dir, admin_token)
+    }
+
+    /// Binds to `addr` with an explicit admin authorization token (for tests and configured
+    /// deployments). When `admin_token` is `None` or empty, admin write routes fail closed (`403`).
     ///
     /// # Errors
     ///
     /// Propagates TCP bind errors.
     // Background TTL sweeper thread lives outside deterministic simulation (ADR-0011).
     #[allow(clippy::disallowed_methods)]
-    pub fn bind_with_assets(
+    pub fn bind_with_options(
         addr: &str,
         app: Arc<ShopApp>,
         assets_dir: PathBuf,
+        admin_token: Option<String>,
     ) -> io::Result<Self> {
         STARTED_UNIX_NS.get_or_init(crate::otel::now_unix_ns);
         let telemetry_sink = Arc::new(crate::otel::LocalTelemetrySink::spawn(Arc::clone(
@@ -235,12 +254,19 @@ impl DemoHttpServer {
         let sink_for_handler = Arc::clone(&telemetry_sink);
         let srv_app = Arc::clone(&app);
         let srv_assets = Arc::new(assets_dir);
+        let srv_admin_token = Arc::new(admin_token.filter(|s| !s.is_empty()));
         let config = HttpServerConfig {
             max_body_bytes: MAX_BODY_BYTES,
             ..HttpServerConfig::default()
         };
         let inner = HttpServer::bind(addr, config, move |req| {
-            handle_http_request(req, &srv_app, &sink_for_handler, &srv_assets)
+            handle_http_request(
+                req,
+                &srv_app,
+                &sink_for_handler,
+                &srv_assets,
+                srv_admin_token.as_deref(),
+            )
         })?;
         let local_addr = inner.local_addr();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -318,6 +344,7 @@ fn handle_http_request(
     app: &ShopApp,
     telemetry_sink: &crate::otel::LocalTelemetrySink,
     assets_dir: &Path,
+    admin_token: Option<&str>,
 ) -> HttpResponse {
     let query_str = req.target.split_once('?').map_or("", |(_, qs)| qs);
     let path = req.path.as_str();
@@ -341,8 +368,16 @@ fn handle_http_request(
     if is_api {
         crate::otel::clear_request_traces();
     }
-    let (status, reason, resp_body) =
-        dispatch(app, assets_dir, req, method, path, &query, &req.body);
+    let (status, reason, resp_body) = dispatch(
+        app,
+        assets_dir,
+        admin_token,
+        req,
+        method,
+        path,
+        &query,
+        &req.body,
+    );
     if let Some(ctx) = trace_ctx.as_ref() {
         let end_ns = crate::otel::now_unix_ns();
         let fallback_traces = crate::otel::take_request_traces();
@@ -421,13 +456,33 @@ fn parse_csv_i64(s: Option<&String>) -> Vec<i64> {
         .collect()
 }
 
-fn admin_token_authorized(req: &HttpRequest) -> bool {
-    let Ok(expected) = std::env::var("RIZZDB_ADMIN_TOKEN") else {
+/// Validates that a tracked `page_path` is a safe same-origin relative path (starts with `'/'`,
+/// not `"//"`, no backslashes, whitespace, or ASCII control characters, and `<= 256` bytes),
+/// blocking stored `javascript:` / `data:` / protocol-relative URL injection.
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && path.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\'' && b != b'<' && b != b'>'
+        })
+}
+
+/// Returns `path` if it is a safe relative path, or `"/"` otherwise.
+pub(crate) fn sanitize_page_path(path: &str) -> &str {
+    if is_safe_relative_path(path) {
+        path
+    } else {
+        "/"
+    }
+}
+
+fn admin_token_authorized(req: &HttpRequest, expected: Option<&str>) -> bool {
+    let Some(expected) = expected.filter(|s| !s.is_empty()) else {
         return false;
     };
-    if expected.is_empty() {
-        return false;
-    }
     let provided = req.header("x-admin-token").or_else(|| {
         req.header("authorization").and_then(|v| {
             v.strip_prefix("Bearer ")
@@ -440,15 +495,30 @@ fn admin_token_authorized(req: &HttpRequest) -> bool {
     let a = expected.as_bytes();
     let b = provided.as_bytes();
     let mut diff = a.len() ^ b.len();
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
         diff |= usize::from(x ^ y);
     }
     diff == 0
 }
 
+fn forbidden_admin() -> (u16, &'static str, ResponseBody) {
+    (
+        403,
+        "Forbidden",
+        ResponseBody::Json(json!({
+            "error": "admin write endpoint requires authorization (X-Admin-Token or Authorization: Bearer matching RIZZDB_ADMIN_TOKEN)"
+        })),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     app: &ShopApp,
     assets_dir: &Path,
+    admin_token: Option<&str>,
     req: &HttpRequest,
     method: &str,
     path: &str,
@@ -456,14 +526,11 @@ fn dispatch(
     body: &[u8],
 ) -> (u16, &'static str, ResponseBody) {
     // Protect destructive OTel retention wipe on the public demo behind an explicit admin token.
-    if method == "POST" && path == "/api/otel/retention" && !admin_token_authorized(req) {
-        return (
-            403,
-            "Forbidden",
-            ResponseBody::Json(json!({
-                "error": "retention endpoint requires admin authorization (RIZZDB_ADMIN_TOKEN)"
-            })),
-        );
+    if method == "POST"
+        && path == "/api/otel/retention"
+        && !admin_token_authorized(req, admin_token)
+    {
+        return forbidden_admin();
     }
     // Bound unauthenticated OTLP ingest payloads to protect the 512 MiB container disk.
     if method == "POST" && path.starts_with("/v1/") && body.len() > MAX_PUBLIC_OTLP_BYTES {
@@ -714,6 +781,9 @@ fn dispatch(
             }
         }
         ("PATCH", p) if p.starts_with("/api/products/") => {
+            if !admin_token_authorized(req, admin_token) {
+                return forbidden_admin();
+            }
             let id_str = &p["/api/products/".len()..];
             let Ok(id) = id_str.parse::<i64>() else {
                 return bad_req("invalid product id");
@@ -743,6 +813,16 @@ fn dispatch(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("catalog_edit"),
             };
+            if patch.sku.is_some_and(|s| s.len() > 64)
+                || patch.name.is_some_and(|s| s.len() > 200)
+                || patch.brand.is_some_and(|s| s.len() > 100)
+                || patch.color.is_some_and(|s| s.len() > 64)
+                || patch.tags.is_some_and(|s| s.len() > 512)
+                || patch.reason.len() > 200
+                || patch.specs.is_some_and(|v| v.to_string().len() > 8192)
+            {
+                return bad_req("product update field exceeds length limit");
+            }
             match app.admin_update_product(id, &patch) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
@@ -874,6 +954,9 @@ fn dispatch(
                 .and_then(|s| s.strip_suffix("/transition"))
                 .is_some() =>
         {
+            if !admin_token_authorized(req, admin_token) {
+                return forbidden_admin();
+            }
             let id_str = p
                 .strip_prefix("/api/orders/")
                 .and_then(|s| s.strip_suffix("/transition"))
@@ -897,6 +980,13 @@ fn dispatch(
                 .unwrap_or("");
             let warehouse_id = val.get("warehouse_id").and_then(serde_json::Value::as_i64);
             let carrier = val.get("carrier").and_then(serde_json::Value::as_str);
+            if to_status.len() > 32
+                || actor.len() > 64
+                || note.len() > 512
+                || carrier.is_some_and(|s| s.len() > 64)
+            {
+                return bad_req("order transition field exceeds length limit");
+            }
             match app.admin_transition_order(id, to_status, actor, note, warehouse_id, carrier) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => (409, "Conflict", ResponseBody::Json(json!({"error": msg}))),
@@ -966,6 +1056,9 @@ fn dispatch(
             }
         }
         ("PATCH", p) if p.starts_with("/api/customers/") => {
+            if !admin_token_authorized(req, admin_token) {
+                return forbidden_admin();
+            }
             let id_str = &p["/api/customers/".len()..];
             let Ok(id) = id_str.parse::<i64>() else {
                 return bad_req("invalid customer id");
@@ -983,6 +1076,17 @@ fn dispatch(
                 address: val.get("address").and_then(serde_json::Value::as_str),
                 country: val.get("country").and_then(serde_json::Value::as_str),
             };
+            if patch.name.is_some_and(|s| s.len() > 200)
+                || patch.email.is_some_and(|s| s.len() > 254)
+                || patch.city.is_some_and(|s| s.len() > 128)
+                || patch.role.is_some_and(|s| s.len() > 32)
+                || patch.status.is_some_and(|s| s.len() > 32)
+                || patch.loyalty_tier.is_some_and(|s| s.len() > 32)
+                || patch.address.is_some_and(|s| s.len() > 512)
+                || patch.country.is_some_and(|s| s.len() > 64)
+            {
+                return bad_req("customer update field exceeds length limit");
+            }
             match app.admin_update_user(id, &patch) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
@@ -1012,6 +1116,9 @@ fn dispatch(
             ))
         }
         ("POST", "/api/inventory/adjust") => {
+            if !admin_token_authorized(req, admin_token) {
+                return forbidden_admin();
+            }
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
                 return bad_req("invalid JSON");
             };
@@ -1029,6 +1136,9 @@ fn dispatch(
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("manual_adjustment");
+            if reason.len() > 200 {
+                return bad_req("inventory adjustment reason exceeds length limit");
+            }
             match app.admin_adjust_inventory(product_id, warehouse_id, delta_qty, reason) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => (409, "Conflict", ResponseBody::Json(json!({"error": msg}))),
@@ -1054,6 +1164,9 @@ fn dispatch(
                 .and_then(|s| s.strip_suffix("/status"))
                 .is_some() =>
         {
+            if !admin_token_authorized(req, admin_token) {
+                return forbidden_admin();
+            }
             let id_str = p
                 .strip_prefix("/api/shipments/")
                 .and_then(|s| s.strip_suffix("/status"))
@@ -1075,6 +1188,9 @@ fn dispatch(
                 .get("note")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
+            if status.len() > 32 || actor.len() > 64 || note.len() > 512 {
+                return bad_req("shipment update field exceeds length limit");
+            }
             match app.admin_update_shipment(id, status, actor, note) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
@@ -1097,6 +1213,9 @@ fn dispatch(
                 .and_then(|s| s.strip_suffix("/moderate"))
                 .is_some() =>
         {
+            if !admin_token_authorized(req, admin_token) {
+                return forbidden_admin();
+            }
             let id_str = p
                 .strip_prefix("/api/reviews/")
                 .and_then(|s| s.strip_suffix("/moderate"))
@@ -1110,6 +1229,9 @@ fn dispatch(
             let Some(status) = val.get("status").and_then(serde_json::Value::as_str) else {
                 return bad_req("missing string 'status'");
             };
+            if status.len() > 32 {
+                return bad_req("review status exceeds length limit");
+            }
             match app.admin_moderate_review(id, status) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
@@ -1134,7 +1256,8 @@ fn dispatch(
             let page_path = val
                 .get("page_path")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("/");
+                .unwrap_or("/")
+                .trim();
             let category_id = val
                 .get("category_id")
                 .and_then(serde_json::Value::as_i64)
@@ -1157,6 +1280,11 @@ fn dispatch(
                 || detail_json.len() > 4096
             {
                 return bad_req("event payload exceeds length limit");
+            }
+            if !is_safe_relative_path(page_path) {
+                return bad_req(
+                    "invalid page_path: must be a safe relative path starting with '/'",
+                );
             }
             json_result(app.track_product_event(
                 session_id,
@@ -1185,6 +1313,13 @@ fn dispatch(
                 Err(rizzdb::Error::MemoryBudgetExceeded { used, budget }) => {
                     over_budget_resp(used, budget)
                 }
+                Err(rizzdb::Error::QueryCancelled { reason }) => (
+                    408,
+                    "Request Timeout",
+                    ResponseBody::Json(json!({
+                        "error": format!("SQL playground query cancelled: {reason}")
+                    })),
+                ),
                 Err(e) => bad_req(&e.to_string()),
             }
         }

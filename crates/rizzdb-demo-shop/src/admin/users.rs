@@ -581,7 +581,7 @@ impl ShopApp {
                 "id": er.get_i64("id")?,
                 "session_id": er.get_str("session_id")?,
                 "event_type": er.get_str("event_type")?,
-                "page_path": er.get_str("page_path")?,
+                "page_path": crate::http::sanitize_page_path(er.get_str("page_path")?.unwrap_or("/")),
                 "category_id": er.get_i64("category_id")?,
                 "product_id": er.get_i64("product_id")?,
                 "order_id": er.get_i64("order_id")?,

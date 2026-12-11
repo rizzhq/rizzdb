@@ -212,11 +212,7 @@ impl ShopApp {
         } else {
             session_id.trim()
         };
-        let path = if page_path.trim().is_empty() {
-            "/"
-        } else {
-            page_path.trim()
-        };
+        let path = crate::http::sanitize_page_path(page_path.trim());
         let detail = if detail_json.trim().is_empty() {
             "{}"
         } else {
@@ -304,7 +300,8 @@ impl ShopApp {
             let sess = row.get_str("session_id")?.unwrap_or("").to_owned();
             let uid = row.get_i64("user_id")?.unwrap_or(0);
             let et = row.get_str("event_type")?.unwrap_or("").to_owned();
-            let path = row.get_str("page_path")?.unwrap_or("").to_owned();
+            let path = crate::http::sanitize_page_path(row.get_str("page_path")?.unwrap_or("/"))
+                .to_owned();
             let cat_id = row.get_i64("category_id")?.unwrap_or(0);
             let prod_id = row.get_i64("product_id")?.unwrap_or(0);
             let ord_id = row.get_i64("order_id")?.unwrap_or(0);
@@ -887,7 +884,7 @@ impl ShopApp {
                 continue;
             }
             let uid = row.get_i64("user_id")?.unwrap_or(0);
-            let path = row.get_str("page_path")?.unwrap_or("/");
+            let path = crate::http::sanitize_page_path(row.get_str("page_path")?.unwrap_or("/"));
             let ts = row.get_i64("created_at_ms")?.unwrap_or(0);
             online_session_latest
                 .entry(sess.to_owned())

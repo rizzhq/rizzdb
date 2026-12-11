@@ -19,15 +19,17 @@ use rizzdb_query::{
 };
 use rizzdb_txn::{BackupOptions, Engine, OwnedTxn, Session};
 
+use crate::scram::{ScramChallenge, constant_time_eq, random_cancel_key};
 use crate::wire::{
     ClientStream, MAX_MESSAGE_LEN, MAX_STARTUP_MESSAGE_LEN, StartupPacket, decode_param,
     effective_result_format, read_cstr, read_i16, read_i32, read_startup_packet, sqlstate,
-    try_read_message, write_auth_cleartext, write_auth_ok, write_backend_key, write_bind_complete,
+    try_read_message, write_auth_cleartext, write_auth_ok, write_auth_sasl,
+    write_auth_sasl_continue, write_auth_sasl_final, write_backend_key, write_bind_complete,
     write_close_complete, write_command_complete, write_empty_query, write_error, write_fatal,
     write_no_data, write_notice, write_param_description, write_param_status, write_parse_complete,
     write_portal_suspended, write_ready, write_row_description, write_row_view,
 };
-use crate::{AuthConfig, ServerRuntime};
+use crate::{AuthConfig, AuthMethod, ServerRuntime};
 
 const MAX_STATEMENTS_PER_CONN: usize = 256;
 const MAX_PORTALS_PER_CONN: usize = 64;
@@ -203,11 +205,7 @@ pub(crate) fn handle_client(
                 pid: target_pid,
                 secret_key: target_key,
             }) => {
-                if let Ok(map) = runtime.active_cancels.lock()
-                    && let Some(flag) = map.get(&(target_pid, target_key))
-                {
-                    flag.store(true, Ordering::Release);
-                }
+                handle_cancel_request(&stream, &runtime, target_pid, target_key);
                 return Ok(());
             }
             Ok(StartupPacket::Closed) => return Ok(()),
@@ -254,11 +252,7 @@ pub(crate) fn handle_client_stream(
                 pid: target_pid,
                 secret_key: target_key,
             }) => {
-                if let Ok(map) = runtime.active_cancels.lock()
-                    && let Some(flag) = map.get(&(target_pid, target_key))
-                {
-                    flag.store(true, Ordering::Release);
-                }
+                handle_cancel_request(stream, &runtime, target_pid, target_key);
                 return Ok(());
             }
             Ok(StartupPacket::Closed) => return Ok(()),
@@ -275,6 +269,23 @@ pub(crate) fn handle_client_stream(
     };
 
     handle_post_startup(stream, startup_params, startup_deadline, runtime, pid, true)
+}
+
+fn handle_cancel_request(
+    stream: &ClientStream,
+    runtime: &ServerRuntime,
+    target_pid: u32,
+    target_key: u32,
+) {
+    if runtime.require_tls && !stream.is_tls() {
+        return;
+    }
+    if let Ok(map) = runtime.active_cancels.lock()
+        && let Some((expected_key, flag)) = map.get(&target_pid)
+        && constant_time_eq(&expected_key.to_be_bytes(), &target_key.to_be_bytes())
+    {
+        flag.store(true, Ordering::Release);
+    }
 }
 
 fn run_step<T>(propagate_panics: bool, f: impl FnOnce() -> T) -> std::thread::Result<T> {
@@ -327,25 +338,25 @@ fn handle_post_startup(
     }
 
     // 3. Startup completion.
-    let secret_key = 0x52_49_5A_5A_u32 ^ pid.wrapping_mul(0x9E37_79B9);
+    let secret_key = random_cancel_key();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = runtime.active_cancels.lock() {
-        map.insert((pid, secret_key), Arc::clone(&cancel_flag));
+        map.insert(pid, (secret_key, Arc::clone(&cancel_flag)));
     }
     struct CancelRegGuard {
         runtime: Arc<ServerRuntime>,
-        key: (u32, u32),
+        pid: u32,
     }
     impl Drop for CancelRegGuard {
         fn drop(&mut self) {
             if let Ok(mut map) = self.runtime.active_cancels.lock() {
-                map.remove(&self.key);
+                map.remove(&self.pid);
             }
         }
     }
     let _cancel_guard = CancelRegGuard {
         runtime: Arc::clone(&runtime),
-        key: (pid, secret_key),
+        pid,
     };
 
     write_auth_ok(stream)?;
@@ -588,21 +599,44 @@ fn handle_post_startup(
     Ok(())
 }
 
-/// Constant-time byte-slice comparison iterating across `max(a.len(), b.len())` bytes so timing
-/// does not leak secret length through early `zip` termination.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
-}
-
 // Network auth deadline sits outside the deterministic engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
+fn read_auth_message(
+    stream: &mut ClientStream,
+    shutdown: &AtomicBool,
+    deadline: Option<Instant>,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let remaining = if let Some(d) = deadline {
+            let now = Instant::now();
+            if now >= d {
+                return Ok(None);
+            }
+            d.saturating_duration_since(now)
+        } else {
+            DEFAULT_FRAME_AND_WRITE_TIMEOUT
+        };
+        match try_read_message(stream, shutdown, MAX_STARTUP_MESSAGE_LEN, remaining) {
+            Ok(None) => continue,
+            Ok(Some(msg)) => return Ok(Some(msg)),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+fn fail_auth(stream: &mut ClientStream, client_user: &str) -> io::Result<bool> {
+    write_fatal(
+        stream,
+        "28P01",
+        &format!("password authentication failed for user \"{client_user}\""),
+    )?;
+    stream.flush()?;
+    Ok(false)
+}
+
 fn authenticate(
     stream: &mut ClientStream,
     auth: &AuthConfig,
@@ -615,49 +649,64 @@ fn authenticate(
         .find(|(k, _)| k == "user")
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    write_auth_cleartext(stream)?;
-    stream.flush()?;
+    let user_ok = auth
+        .user
+        .as_deref()
+        .is_none_or(|expected| constant_time_eq(client_user.as_bytes(), expected.as_bytes()));
 
-    // Wait for PasswordMessage ('p') within startup deadline and 64 KiB cap.
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let remaining = if let Some(d) = deadline {
-            let now = Instant::now();
-            if now >= d {
+    match auth.method {
+        AuthMethod::ScramSha256 => {
+            write_auth_sasl(stream, &["SCRAM-SHA-256"])?;
+            stream.flush()?;
+
+            let Some((tag, body)) = read_auth_message(stream, shutdown, deadline)? else {
                 return Ok(false);
-            }
-            d.saturating_duration_since(now)
-        } else {
-            DEFAULT_FRAME_AND_WRITE_TIMEOUT
-        };
-        match try_read_message(stream, shutdown, MAX_STARTUP_MESSAGE_LEN, remaining) {
-            Ok(None) => continue,
-            Ok(Some((b'p', body))) => {
-                let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-                let pw = &body[..end];
-                let user_ok = auth.user.as_deref().is_none_or(|expected| {
-                    constant_time_eq(client_user.as_bytes(), expected.as_bytes())
-                });
-                let pw_ok = constant_time_eq(pw, auth.password.as_bytes());
-                if user_ok & pw_ok {
-                    return Ok(true);
-                }
-                write_fatal(
-                    stream,
-                    "28P01",
-                    &format!("password authentication failed for user \"{client_user}\""),
-                )?;
+            };
+            if tag != b'p' {
+                write_fatal(stream, "08P01", "expected SASL initial response")?;
                 stream.flush()?;
                 return Ok(false);
             }
-            Ok(Some(_)) => {
+            let Some(challenge) = ScramChallenge::from_initial_response(&body) else {
+                return fail_auth(stream, client_user);
+            };
+            write_auth_sasl_continue(stream, challenge.server_first_message().as_bytes())?;
+            stream.flush()?;
+
+            let Some((tag, body)) = read_auth_message(stream, shutdown, deadline)? else {
+                return Ok(false);
+            };
+            if tag != b'p' {
+                write_fatal(stream, "08P01", "expected SASL response")?;
+                stream.flush()?;
+                return Ok(false);
+            }
+            let Some(server_final) = challenge.verify_client_final(&body, &auth.password, user_ok)
+            else {
+                return fail_auth(stream, client_user);
+            };
+            write_auth_sasl_final(stream, server_final.as_bytes())?;
+            Ok(true)
+        }
+        AuthMethod::Cleartext => {
+            write_auth_cleartext(stream)?;
+            stream.flush()?;
+
+            let Some((tag, body)) = read_auth_message(stream, shutdown, deadline)? else {
+                return Ok(false);
+            };
+            if tag != b'p' {
                 write_fatal(stream, "08P01", "expected password message")?;
                 stream.flush()?;
                 return Ok(false);
             }
-            Err(_) => return Ok(false),
+            let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+            let pw = &body[..end];
+            let pw_ok = constant_time_eq(pw, auth.password.as_bytes());
+            if user_ok & pw_ok {
+                return Ok(true);
+            }
+            fail_auth(stream, client_user)
         }
     }
 }

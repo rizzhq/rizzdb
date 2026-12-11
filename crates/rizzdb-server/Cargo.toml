@@ -15,6 +15,7 @@ default = ["tls"]
 tls = ["dep:rustls", "dep:rustls-pki-types"]
 
 [dependencies]
+rand.workspace = true
 rizzdb.workspace = true
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true

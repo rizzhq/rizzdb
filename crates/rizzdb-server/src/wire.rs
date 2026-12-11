@@ -523,6 +523,31 @@ pub(crate) fn write_auth_cleartext(stream: &mut impl Write) -> io::Result<()> {
     write_msg(stream, b'R', &3_i32.to_be_bytes())
 }
 
+pub(crate) fn write_auth_sasl(stream: &mut impl Write, mechanisms: &[&str]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(&10_i32.to_be_bytes());
+    for mech in mechanisms {
+        buf.extend_from_slice(mech.as_bytes());
+        buf.push(0);
+    }
+    buf.push(0);
+    write_msg(stream, b'R', &buf)
+}
+
+pub(crate) fn write_auth_sasl_continue(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&11_i32.to_be_bytes());
+    buf.extend_from_slice(data);
+    write_msg(stream, b'R', &buf)
+}
+
+pub(crate) fn write_auth_sasl_final(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&12_i32.to_be_bytes());
+    buf.extend_from_slice(data);
+    write_msg(stream, b'R', &buf)
+}
+
 pub(crate) fn write_param_status(
     stream: &mut impl Write,
     key: &str,

@@ -248,9 +248,16 @@ impl Database {
     /// Runs `f` under the query memory pool and cooperative statement deadline, if configured.
     #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
     fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let deadline = self
-            .statement_timeout
-            .map(|d| std::time::Instant::now() + d);
+        self.metered_with_timeout(self.statement_timeout, f)
+    }
+
+    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
+    fn metered_with_timeout<T>(
+        &self,
+        timeout: Option<Duration>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let deadline = timeout.map(|d| std::time::Instant::now() + d);
         let run = || match &self.query_pool {
             Some(pool) => pool.run(f),
             None => f(),
@@ -272,6 +279,18 @@ impl Database {
     /// `ALTER`, `TRUNCATE`, `DROP`, `CHECKPOINT`, `COMPACT`).
     pub fn execute(&self, sql: &str) -> Result<SqlResult> {
         self.metered(|| rizzdb_query::execute_sql(&self.engine, sql))
+    }
+
+    /// Like [`Database::execute`], with an explicit per-statement cooperative timeout.
+    ///
+    /// When both `timeout` and `DatabaseConfig::statement_timeout` are set, the shorter deadline
+    /// applies.
+    pub fn execute_with_timeout(&self, sql: &str, timeout: Option<Duration>) -> Result<SqlResult> {
+        let effective = match (timeout, self.statement_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.metered_with_timeout(effective, || rizzdb_query::execute_sql(&self.engine, sql))
     }
 
     /// Executes a SQL `SELECT` and returns named/typed [`QueryRows`].
