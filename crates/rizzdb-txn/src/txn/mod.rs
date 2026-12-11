@@ -278,7 +278,62 @@ impl<'e> Txn<'e> {
     pub fn txn_id(&self) -> TxnId {
         self.txn_id
     }
+}
 
+/// Opaque snapshot of a [`Txn`]'s uncommitted write buffer for statement-level rollback.
+///
+/// Capturing a savepoint before an empty write set allocates nothing.
+#[derive(Debug)]
+pub struct TxnSavepoint {
+    state: Option<TxnSavepointState>,
+}
+
+#[derive(Debug)]
+struct TxnSavepointState {
+    writes: BTreeMap<(TableId, RowId), WriteOp>,
+    writes_bytes: usize,
+    own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    indexes: rizzdb_index::ordered::TxnIndexes,
+}
+
+impl<'e> Txn<'e> {
+    /// Captures the transaction's uncommitted write state so a failing multi-row statement can
+    /// roll back its partial writes without aborting earlier statements in the same transaction.
+    pub fn savepoint(&self) -> TxnSavepoint {
+        if self.writes.is_empty() {
+            TxnSavepoint { state: None }
+        } else {
+            TxnSavepoint {
+                state: Some(TxnSavepointState {
+                    writes: self.writes.clone(),
+                    writes_bytes: self.writes_bytes,
+                    own_keys: self.own_keys.clone(),
+                    indexes: self.indexes.clone(),
+                }),
+            }
+        }
+    }
+
+    /// Restores the transaction's uncommitted write state to a previously captured [`TxnSavepoint`].
+    pub fn rollback_to(&mut self, sp: TxnSavepoint) {
+        match sp.state {
+            None => {
+                self.writes.clear();
+                self.writes_bytes = 31;
+                self.own_keys.clear();
+                self.indexes = rizzdb_index::ordered::TxnIndexes::default();
+            }
+            Some(state) => {
+                self.writes = state.writes;
+                self.writes_bytes = state.writes_bytes;
+                self.own_keys = state.own_keys;
+                self.indexes = state.indexes;
+            }
+        }
+    }
+}
+
+impl<'e> Txn<'e> {
     /// Whether the transaction has buffered writes (its reads are overlaid).
     pub fn has_writes(&self) -> bool {
         !self.writes.is_empty()

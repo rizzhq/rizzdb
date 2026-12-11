@@ -1943,15 +1943,15 @@ fn online_fts_and_json_bitmap_builds_catch_up_concurrent_commits() {
 #[test]
 fn statement_timeout_and_metadata_truncate_through_facade() {
     let db = Database::in_memory_with(DatabaseConfig {
-        statement_timeout: Some(Duration::from_millis(30)),
+        statement_timeout: Some(Duration::from_millis(20)),
         ..Default::default()
     })
     .unwrap();
-    db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL)")
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL)")
         .unwrap();
     let mut rows = Vec::with_capacity(2_000);
     for i in 0..2_000i64 {
-        rows.push(vec![Value::Int64(i), Value::Int64(i)]);
+        rows.push(vec![Value::Int64(i), Value::Int64(i), Value::Int64(1)]);
     }
     db.insert_rows("big", rows).unwrap();
 
@@ -1961,7 +1961,16 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
         .unwrap_err();
     assert!(
         matches!(err, rizzdb::Error::QueryCancelled { .. }),
-        "expected QueryCancelled on statement_timeout, got {err:?}"
+        "expected QueryCancelled on cross-join statement_timeout, got {err:?}"
+    );
+
+    // Skewed 4M-pair equi-join (hash join inner match loop) must also abort promptly on timeout.
+    let err_eq = db
+        .query("SELECT COUNT(*) FROM big a INNER JOIN big b ON a.k = b.k")
+        .unwrap_err();
+    assert!(
+        matches!(err_eq, rizzdb::Error::QueryCancelled { .. }),
+        "expected QueryCancelled on equi-join statement_timeout, got {err_eq:?}"
     );
 
     // Subsequent point lookup, metadata-level TRUNCATE, and empty COUNT(*) succeed cleanly.
@@ -1970,6 +1979,19 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
     db.execute("TRUNCATE TABLE big").unwrap();
     let after = db.query("SELECT COUNT(*) AS c FROM big").unwrap();
     assert_eq!(after.row(0).get_i64("c").unwrap(), Some(0));
+
+    // Statement-level atomicity on embedded Connection inside BEGIN ... COMMIT.
+    let mut conn = db.connect();
+    conn.begin().unwrap();
+    conn.execute("INSERT INTO big VALUES (1, 10, 1)").unwrap();
+    assert!(
+        conn.execute("INSERT INTO big VALUES (10, 10, 1), (11, 11, 1), (1, 99, 1)")
+            .is_err()
+    );
+    conn.commit().unwrap();
+    let surviving = db.query("SELECT id FROM big ORDER BY id").unwrap();
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(surviving.row(0).get_i64("id").unwrap(), Some(1));
 }
 
 #[test]

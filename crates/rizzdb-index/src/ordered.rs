@@ -141,7 +141,7 @@ pub struct Taken {
 
 /// A transaction's ordered-index bookkeeping (empty for transactions that write no table with
 /// ordered indexes).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TxnIndexes {
     old: BTreeMap<(TableId, RowId), Vec<OldEntry>>,
     own: HashMap<(TableId, IndexId, Key), RowId>,

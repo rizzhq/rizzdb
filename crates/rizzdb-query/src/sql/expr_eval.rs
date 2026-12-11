@@ -215,12 +215,31 @@ pub(crate) fn eval_arith(op: SqlArithOp, lhs: Value, rhs: Value) -> Result<Value
                     a / b
                 }
             };
+            if !res.is_finite() {
+                return Err(Error::InvalidValue {
+                    message: "non-finite float arithmetic result".to_owned(),
+                });
+            }
             Ok(Value::float(res))
         }
         (l, r) => Err(invalid(format!(
             "arithmetic {op:?} requires matching numeric operands, found {:?} and {:?}",
             value_data_type(&l),
             value_data_type(&r)
+        ))),
+    }
+}
+
+/// Validates that a `WHERE`, `HAVING`, or searched `CASE WHEN` predicate evaluated to a SQL
+/// boolean (`Bool` or `NULL`), rejecting integers/strings/other non-boolean values instead of
+/// silently treating them as `false`.
+pub(super) fn expect_bool_condition(val: Value, clause: &str) -> Result<bool> {
+    match val {
+        Value::Bool(b) => Ok(b),
+        Value::Null => Ok(false),
+        other => Err(invalid(format!(
+            "{clause} condition must be boolean, found {:?}",
+            value_data_type(&other)
         ))),
     }
 }
@@ -367,7 +386,7 @@ pub(super) fn eval_sql_expr_with(
                 for (when_expr, then_expr) in branches {
                     let cond =
                         eval_sql_expr_with(when_expr, resolve_col, resolve_agg, resolve_group)?;
-                    if cond == Value::Bool(true) {
+                    if expect_bool_condition(cond, "CASE WHEN")? {
                         return eval_sql_expr_with(
                             then_expr,
                             resolve_col,
@@ -765,7 +784,7 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
         Err(invalid(format!("aggregate {f:?} requires a FROM clause")))
     };
     if let Some(f) = &select.filter
-        && eval_sql_expr(f, &no_col, &no_agg)? != Value::Bool(true)
+        && !expect_bool_condition(eval_sql_expr(f, &no_col, &no_agg)?, "WHERE")?
     {
         let meta = infer_empty_meta(&select.items, &[], &[])?;
         return Ok(ResultSet::new(meta, Vec::new()));
@@ -891,7 +910,7 @@ fn exec_scan_with_exprs(
             Ok(row[idx].clone())
         };
         if let Some(pf) = post_filter.as_ref()
-            && eval_sql_expr(pf, &resolve_col, &no_agg)? != Value::Bool(true)
+            && !expect_bool_condition(eval_sql_expr(pf, &resolve_col, &no_agg)?, "WHERE")?
         {
             continue;
         }
@@ -1328,8 +1347,10 @@ fn exec_scan_with_json_pushdown(
                         .map(|col_idx| batch.columns[col_idx].get(ri))
                 };
                 if let Some(pf) = plan.post_filter.as_ref()
-                    && eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_json)?
-                        != Value::Bool(true)
+                    && !expect_bool_condition(
+                        eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_json)?,
+                        "WHERE",
+                    )?
                 {
                     continue;
                 }
@@ -1498,7 +1519,7 @@ fn exec_agg_from_rows(
             Ok(row[idx].clone())
         };
         if let Some(pf) = post_filter.as_ref()
-            && eval_sql_expr(pf, &resolve_col, &no_agg)? != Value::Bool(true)
+            && !expect_bool_condition(eval_sql_expr(pf, &resolve_col, &no_agg)?, "WHERE")?
         {
             continue;
         }
@@ -1802,8 +1823,10 @@ fn exec_agg_with_json_pushdown(
                     .map(|col_idx| batch.columns[col_idx].get(ri))
             };
             if let Some(pf) = plan.post_filter.as_ref()
-                && eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_json)?
-                    != Value::Bool(true)
+                && !expect_bool_condition(
+                    eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_json)?,
+                    "WHERE",
+                )?
             {
                 continue;
             }
@@ -2133,9 +2156,10 @@ pub(super) fn finish_agg_rows(
                     c.column
                 )))
             };
-            if eval_sql_expr_with(h, &resolve_having_col, &resolve_agg, &resolve_group)?
-                != Value::Bool(true)
-            {
+            if !expect_bool_condition(
+                eval_sql_expr_with(h, &resolve_having_col, &resolve_agg, &resolve_group)?,
+                "HAVING",
+            )? {
                 continue;
             }
         }
