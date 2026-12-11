@@ -861,3 +861,57 @@ fn backup_concurrent_with_bulk_load_recovers_exact_snapshot() {
         drop((at_t, pin));
     }
 }
+
+/// Online backup verifies header, frame lengths, CRCs, and zero tails of sealed WAL segments
+/// before exporting (rejecting corrupt payloads and corrupt zeroed frame lengths with
+/// `WalCorrupted`), and writes an empty WAL tail segment when backing up a brand-new database.
+#[test]
+fn backup_verifies_sealed_wal_crcs_and_writes_empty_tail_segment() {
+    // 1. Fresh empty database backup writes a valid empty WAL tail segment and restores cleanly.
+    let empty_vfs = SimVfs::new(0xB001);
+    let empty_e = Engine::create(shared(&empty_vfs), config()).unwrap();
+    let empty_dest = SimVfs::new(0xB002);
+    let empty_report = empty_e
+        .backup(shared(&empty_dest), BackupOptions::default())
+        .unwrap();
+    assert_eq!(empty_report.wal_segments, 1);
+    let restored_empty = Engine::open(shared(&empty_dest), config()).unwrap();
+    assert_eq!(restored_empty.visible_ts(), rizzdb_core::Timestamp::ZERO);
+
+    // 2. Corrupting either a frame payload byte (CRC mismatch) or a frame length word (zeroed
+    // before remaining frames) in a sealed WAL segment causes `backup` to return `WalCorrupted`.
+    for corrupt_len_to_zero in [false, true] {
+        let vfs = SimVfs::new(0xB010 + u64::from(corrupt_len_to_zero));
+        let mut cfg = config();
+        cfg.durable.segment_size = 512;
+        let e = Engine::create(shared(&vfs), cfg).unwrap();
+        let (t, _) = e.create_table(table("b")).unwrap();
+        insert(&e, t, 0..30);
+        let segs = rizzdb_log::wal::list_segments(&vfs).unwrap();
+        assert!(segs.len() >= 2, "expected sealed segment plus active tail");
+        let sealed = &segs[0].1;
+        // Header is 28 bytes; frame header is 16 bytes (`len` at 28..32, payload from 44..).
+        if corrupt_len_to_zero {
+            let cur = vfs.durable_content(sealed).unwrap();
+            for (idx, &byte) in cur[28..32].iter().enumerate() {
+                let off = 28 + idx;
+                for bit in 0..8u8 {
+                    if (byte & (1u8 << bit)) != 0 {
+                        assert!(vfs.corrupt_synced_bit(sealed, off, bit));
+                    }
+                }
+            }
+        } else {
+            assert!(vfs.corrupt_synced_bit(sealed, 46, 0));
+        }
+
+        let dest = SimVfs::new(0xB020 + u64::from(corrupt_len_to_zero));
+        let err = e
+            .backup(shared(&dest), BackupOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::WalCorrupted { .. }),
+            "corrupt_len_to_zero={corrupt_len_to_zero}: expected WalCorrupted, got {err:?}"
+        );
+    }
+}

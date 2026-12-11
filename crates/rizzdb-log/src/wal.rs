@@ -329,6 +329,86 @@ pub fn frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
     Ok(pos)
 }
 
+/// Validates a sealed WAL segment `name` end-to-end (header format/CRC, every frame's length and
+/// CRC32C, and an all-zero preallocated tail) and returns the offset after the last valid frame.
+///
+/// Online backups call this before exporting sealed WAL segments so corrupt frame lengths or
+/// payloads cannot silently produce truncated exports that restore would accept as a torn tail.
+///
+/// # Errors
+///
+/// `WalCorrupted` on invalid header, corrupt frame length, CRC mismatch, or non-zero trailing
+/// bytes; `UnsupportedFormat` on a segment header of another format; I/O errors.
+pub fn verified_frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
+    let file = vfs.open_read(name)?;
+    let mut win = SegmentWindow::open(file.as_ref(), WAL_READ_WINDOW)?;
+    let head = win.slice_at(0, HEADER_LEN)?.to_vec();
+    if let Some(e) = segment_format_error(name, &head) {
+        return Err(e);
+    }
+    let Some(header) = SegmentHeader::parse(&head) else {
+        return Err(corrupted_at(name, 0, "invalid segment header"));
+    };
+    if header.first_commit_ts == Timestamp::ZERO {
+        return Err(corrupted_at(name, 0, "segments start at timestamp 1"));
+    }
+    if let Some(name_ts) = parse_segment_name(name)
+        && header.first_commit_ts != name_ts
+    {
+        return Err(corrupted_at(
+            name,
+            0,
+            format!(
+                "segment header first_commit_ts {} does not match name {name_ts}",
+                header.first_commit_ts
+            ),
+        ));
+    }
+    let mut pos = HEADER_LEN as u64;
+    while pos < win.file_len {
+        let len_bytes = win.slice_at(pos, 4)?;
+        if len_bytes.len() < 4 {
+            if win.all_zero_from(pos)? {
+                return Ok(pos);
+            }
+            return Err(corrupted_at(name, pos, "truncated frame header"));
+        }
+        let frame_len =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        if frame_len == 0 {
+            if win.all_zero_from(pos)? {
+                return Ok(pos);
+            }
+            return Err(corrupted_at(
+                name,
+                pos,
+                "zero frame length followed by non-zero bytes",
+            ));
+        }
+        let Some((checked_len, _)) = win.checked_frame_at(pos, &header)? else {
+            return Err(corrupted_at(
+                name,
+                pos,
+                "corrupt WAL frame length or CRC mismatch",
+            ));
+        };
+        pos += (FRAME_HEADER + checked_len) as u64;
+    }
+    Ok(pos)
+}
+
+/// Writes and syncs a fresh empty WAL segment starting at `first_commit_ts`, returning its file
+/// name and byte length (`HEADER_LEN`). Used by online backups when no sealed segment starts at
+/// or below `backup_ts` so restored directories always contain an active WAL tail segment.
+///
+/// # Errors
+///
+/// I/O errors from creating or syncing the segment or directory.
+pub fn write_empty_segment(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<(String, u64)> {
+    let (_file, _header) = new_segment(vfs, first_commit_ts, None, None)?;
+    Ok((segment_name(first_commit_ts), HEADER_LEN as u64))
+}
+
 /// Default streaming read window for WAL segment readers and probes (`1 MiB`).
 pub const WAL_READ_WINDOW: usize = 1 << 20;
 
@@ -821,6 +901,11 @@ impl<'a> WalReader<'a> {
             lost_after_tear: 0,
             last_segment: None,
         })
+    }
+
+    /// Whether at least one WAL segment exists in the directory.
+    pub fn has_segments(&self) -> bool {
+        !self.segments.is_empty()
     }
 
     /// Whether the last segment ended in a torn frame or a torn header.
@@ -2084,6 +2169,18 @@ fn new_segment(
 ) -> Result<(Box<dyn VfsFile>, SegmentHeader)> {
     let header = fresh_header(vfs, first_commit_ts, previous_salt);
     let name = segment_name(first_commit_ts);
+    if vfs.exists(&name)? {
+        let tmp = format!("{SPARE_PREFIX}{:020}.spare", first_commit_ts.get());
+        let mut file = match preallocate {
+            Some(len) => vfs.create_preallocated(&tmp, len)?,
+            None => vfs.create(&tmp)?,
+        };
+        file.append(&header.encode())?;
+        file.sync()?;
+        vfs.rename(&tmp, &name)?;
+        vfs.sync_dir()?;
+        return Ok((file, header));
+    }
     let mut file = match preallocate {
         Some(len) => vfs.create_preallocated(&name, len)?,
         None => vfs.create(&name)?,

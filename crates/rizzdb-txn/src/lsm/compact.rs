@@ -15,7 +15,7 @@ use rizzdb_base::sync::Ordering;
 use super::{LsmAuthority, entry_tree, retry_after, std_lock};
 
 /// One tree's compaction state (behind its mutex; review 13b-2.5).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct CompactionState {
     picker: Picker,
     job: Option<Compaction>,
@@ -25,6 +25,33 @@ pub(super) struct CompactionState {
     /// Consecutive failed attempts (not `StorageCorrupted`, which stops the tree).
     failures: u32,
     retry_at: MonoTime,
+    retire: rizzdb_log::checkpoint::RetireQueue,
+}
+
+impl CompactionState {
+    fn new(retire: rizzdb_log::checkpoint::RetireQueue) -> Self {
+        Self {
+            picker: Picker::default(),
+            job: None,
+            idle_push_at: 0,
+            failures: 0,
+            retry_at: MonoTime::default(),
+            retire,
+        }
+    }
+}
+
+impl Drop for CompactionState {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            self.retire.retire_all(
+                job.files()
+                    .iter()
+                    .copied()
+                    .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+            );
+        }
+    }
 }
 
 /// What one compaction step did.
@@ -101,7 +128,15 @@ impl LsmAuthority {
         &self,
         tree: Tree,
     ) -> std::sync::Arc<std::sync::Mutex<CompactionState>> {
-        std_lock(&self.compaction).entry(tree).or_default().clone()
+        std_lock(&self.compaction)
+            .entry(tree)
+            .or_insert_with(|| {
+                // lock: rank::MAINTENANCE (per-tree compaction state, ADR-0019)
+                std::sync::Arc::new(std::sync::Mutex::new(CompactionState::new(
+                    self.env.retire.clone(),
+                )))
+            })
+            .clone()
     }
 
     /// The first `StorageCorrupted` error a compaction of this table met, if any.
@@ -284,12 +319,21 @@ impl LsmAuthority {
         for _ in 0..64 {
             {
                 let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
+                if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
+                    return Ok(installed);
+                }
                 let slot = self.compaction_state(tree);
                 let mut state = std_lock(&slot);
                 if state.job.is_none() {
                     let root = self.load();
                     let h = Timestamp::new(self.lower.load(Ordering::Acquire));
-                    let Some(mut plan) = Picker::level0(root.version.tree(tree), h) else {
+                    let Some(levels) = root.version.get(tree) else {
+                        drop(root);
+                        drop(state);
+                        std_lock(&self.compaction).remove(&tree);
+                        return Ok(installed);
+                    };
+                    let Some(mut plan) = Picker::level0(levels, h) else {
                         return Ok(installed); // level 0 is empty
                     };
                     plan.keep_tombstones = self.index_building(tree);
@@ -328,6 +372,9 @@ impl LsmAuthority {
         task: bool,
     ) -> Result<CompactStep> {
         let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
+        if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
+            return Ok(CompactStep::Nothing);
+        }
         let slot = self.compaction_state(tree);
         let mut state = if task {
             match slot.try_lock() {
@@ -338,6 +385,14 @@ impl LsmAuthority {
         } else {
             std_lock(&slot)
         };
+        if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
+            if let Some(job) = state.job.take() {
+                self.retire(job.files().iter().copied());
+            }
+            drop(state);
+            std_lock(&self.compaction).remove(&tree);
+            return Ok(CompactStep::Nothing);
+        }
         if std_lock(&self.corrupt).contains_key(&tree) {
             return Ok(CompactStep::Nothing);
         }
@@ -351,7 +406,12 @@ impl LsmAuthority {
                 return Ok(CompactStep::Nothing);
             }
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
-            let levels = root.version.tree(tree).clone();
+            let Some(levels) = root.version.get(tree).cloned() else {
+                drop(root);
+                drop(state);
+                std_lock(&self.compaction).remove(&tree);
+                return Ok(CompactStep::Nothing);
+            };
             // Work item 9: writes since the last flush suppress level-0 push-downs, per tree:
             // only entries of this tree's part of the memtables (active or frozen) flush into
             // its level 0 (code review of item 9, M1: update-only traffic gives the key tree no
@@ -375,6 +435,11 @@ impl LsmAuthority {
             if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
                 let job = state.job.take().expect("in progress");
                 self.retire(job.files().iter().copied());
+                if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
+                    drop(state);
+                    std_lock(&self.compaction).remove(&tree);
+                    return Ok(CompactStep::Nothing);
+                }
                 if matches!(e, Error::StorageCorrupted { .. }) {
                     std_lock(&self.corrupt).insert(tree, e.clone());
                     self.any_corrupt.store(true, Ordering::Release);
@@ -434,6 +499,10 @@ impl LsmAuthority {
     ) -> Result<bool> {
         rizzdb_base::locks::assert_held(rank::MAINTENANCE, "LsmAuthority::install_compaction");
         let files = job.files().to_vec();
+        if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
+            self.retire(files);
+            return Ok(false);
+        }
         let (kind, level) = (job.plan().kind, job.plan().level);
         let out = job.finish();
         let id = self.def.id;
@@ -459,6 +528,9 @@ impl LsmAuthority {
             Some(TableComponent::Lsm(e)) => e.clone(),
             _ => return Ok(false),
         };
+        if matches!(tree, Tree::Index(_)) && current.tree(tree.kind()).is_none() {
+            return Ok(false);
+        }
         if !out.edit.is_current(&entry_tree(&current, tree)) {
             return Ok(false); // stale: the outputs' handles drop and retire them
         }

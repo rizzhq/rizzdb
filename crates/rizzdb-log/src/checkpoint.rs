@@ -1324,6 +1324,16 @@ fn is_p0_temporary(name: &str) -> bool {
 /// naming the first file that is not a leftover of an interrupted `create`, before anything is
 /// removed; I/O errors (the leftovers are removed by the next attempt).
 pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
+    bootstrap_with(vfs, || Ok(())).map(|(c, ())| c)
+}
+
+/// [`bootstrap`], running `before_manifest` after cleaning leftovers and creating the initial
+/// system file, strictly before `MANIFEST-1` is written so any crash before `MANIFEST-1` leaves
+/// no manifest and any durable `MANIFEST-1` already has its initial WAL segment on disk.
+pub(crate) fn bootstrap_with<T>(
+    vfs: Arc<dyn Vfs>,
+    before_manifest: impl FnOnce() -> Result<T>,
+) -> Result<(Checkpointer, T)> {
     let names = vfs.list()?;
     // A valid manifest first (cheap); a manifest of an older format (on the magic
     // alone, format byte 0 only CRC-valid) counts as a database too. Only a manifest-less
@@ -1367,6 +1377,7 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
     writer.append(&empty_system_body())?;
     let system = writer.finish(0)?;
     vfs.sync_dir()?;
+    let init = before_manifest()?;
     let manifest = ManifestV2 {
         n: 1,
         checkpoint_ts: Timestamp::ZERO,
@@ -1403,7 +1414,7 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
     checkpointer.stats.manifest_bytes = bytes.len() as u64;
     checkpointer.stats.installs = 1;
     checkpointer.stats.rolls = 1;
-    Ok(checkpointer)
+    Ok((checkpointer, init))
 }
 
 #[cfg(test)]
