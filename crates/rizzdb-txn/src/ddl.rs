@@ -473,6 +473,29 @@ impl EngineInner {
         Ok((def.id, commit_ts))
     }
 
+    /// Creates an ordered index on an **empty** table (no row sequence ever allocated), marking
+    /// it `Ready` synchronously before returning so callers such as `CREATE TABLE (... UNIQUE ...)`
+    /// do not race with a background `IndexReady` catalog-version bump on immediate DML.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` (index rules or non-empty table), `TableExists` for a taken name,
+    /// `UnknownTable`, `Unsupported` for a storage without ordered indexes, `Poisoned`,
+    /// `CommitOutcomeUnknown`.
+    pub fn create_ordered_index_on_empty_table(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        desc: Vec<bool>,
+        unique: bool,
+    ) -> Result<(IndexId, Timestamp)> {
+        let (def, _, commit_ts) =
+            self.ordered_index_section(name, table, columns, desc, unique, true)?;
+        self.index_ready(def.id)?;
+        Ok((def.id, commit_ts))
+    }
+
     /// **Test support:** creates ordered index `name` on `columns` of an **empty** table,
     /// ready at once. In one drained section it checks the table's row sequence was never
     /// allocated (one atomic load, ADR-0019: no scan), attaches the index
@@ -494,15 +517,11 @@ impl EngineInner {
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
         let desc = vec![false; columns.len()];
-        let (def, _, commit_ts) =
-            self.ordered_index_section(name, table, columns, desc, unique, true)?;
-        self.index_ready(def.id)?;
-        Ok((def.id, commit_ts))
+        self.create_ordered_index_on_empty_table(name, table, columns, desc, unique)
     }
 
-    /// The drained section of an ordered `CreateIndex` (`empty`: the test-only create, which
-    /// requires a table that never allocated a row sequence and attaches the index complete;
-    /// only with the `testing` feature, else always `false`). Returns the index, the table's
+    /// The drained section of an ordered `CreateIndex` (`empty`: requires a table that never
+    /// allocated a row sequence and attaches the index complete). Returns the index, the table's
     /// definition at `T0` and `T0`.
     fn ordered_index_section(
         &self,
@@ -520,8 +539,6 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        #[cfg(not(feature = "testing"))]
-        let _ = empty; // only the test-only empty create passes `true`
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version, handle, table_def) =
             {
@@ -551,7 +568,6 @@ impl EngineInner {
                     return Err(Error::TableExists { name: def.name });
                 }
                 let handle = store.table(table).clone();
-                #[cfg(feature = "testing")]
                 if empty && handle.sink.sequence_allocated() {
                     return Err(Error::InvalidSchema {
                         message: format!(
@@ -601,7 +617,6 @@ impl EngineInner {
         // The empty create's index is marked complete only once its `CreateIndex` is durable,
         // so a flush cannot persist `(id, Backfilled)` for an undone create whose id would be
         // reused by the next create.
-        #[cfg(feature = "testing")]
         if empty {
             handle.sink.index_backfilled(def.id);
             handle.sink.set_index_complete(def.id);

@@ -905,7 +905,6 @@ impl ChunkSource for RefAuthority {
 }
 
 impl ApplySink for RefAuthority {
-    #[cfg(feature = "testing")]
     fn sequence_allocated(&self) -> bool {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }

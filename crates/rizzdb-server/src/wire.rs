@@ -111,7 +111,8 @@ impl ClientStream {
     }
 
     /// Clones the underlying `TcpStream` (if available) so a long-running query can perform
-    /// non-blocking `peek` checks to detect peer disconnects without consuming buffered bytes.
+    /// disconnect checks without consuming buffered bytes. Callers must not leave `O_NONBLOCK`
+    /// enabled on the clone, because `dup()` shares file status flags with `ClientStream`.
     pub(crate) fn try_clone_tcp(&self) -> Option<TcpStream> {
         let tcp = match &self.inner {
             Transport::Plain(s) => s,
@@ -119,9 +120,7 @@ impl ClientStream {
             Transport::Tls(s) => s.get_ref(),
             Transport::Memory { .. } => return None,
         };
-        let cloned = tcp.try_clone().ok()?;
-        let _ = cloned.set_nonblocking(true);
-        Some(cloned)
+        tcp.try_clone().ok()
     }
 
     #[cfg(feature = "tls")]

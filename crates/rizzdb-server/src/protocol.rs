@@ -1896,21 +1896,29 @@ fn build_disconnect_hook(state: &SessionState) -> Option<Box<dyn Fn() -> bool>> 
             return true;
         }
         if let Some(ref tcp) = disconnect_tcp {
-            let mut buf = [0u8; 1];
-            match tcp.peek(&mut buf) {
-                Ok(0) => return true,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::NotConnected
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    return true;
+            // `dup()`ed descriptors share `O_NONBLOCK` with `ClientStream`, so only toggle
+            // non-blocking for the synchronous `peek` and immediately restore blocking mode so
+            // streaming `write_all` handles send-buffer backpressure and idle reads sleep on
+            // `SO_RCVTIMEO`.
+            if tcp.set_nonblocking(true).is_ok() {
+                let mut buf = [0u8; 1];
+                let res = tcp.peek(&mut buf);
+                let _ = tcp.set_nonblocking(false);
+                match res {
+                    Ok(0) => return true,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::NotConnected
+                                | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         false
