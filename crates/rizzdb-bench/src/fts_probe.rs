@@ -43,7 +43,7 @@ pub struct FtsProbeReport {
     pub fts_memory_bytes: usize,
     /// Bulk row load wall-clock duration in milliseconds.
     pub load_ms: f64,
-    /// Index build (`CREATE FULLTEXT INDEX` + `CREATE BITMAP INDEX`) duration in milliseconds.
+    /// Index build (`USING FULLTEXT` + `USING BITMAP`) duration in milliseconds.
     pub index_ms: f64,
     /// Cold `Database::open_with` duration in milliseconds.
     pub open_ms: f64,
@@ -210,7 +210,7 @@ pub fn run_fts_probe(dir: &Path, opts: &FtsProbeOpts) -> FtsProbeReport {
     let load_ms = t_load.elapsed().as_secs_f64() * 1_000.0;
 
     let t_idx = Instant::now();
-    db.execute("CREATE FULLTEXT INDEX idx_products_fts ON products (title, description)")
+    db.execute("CREATE INDEX idx_products_fts ON products USING FULLTEXT (title, description)")
         .expect("create fts");
     db.execute(
         "CREATE INDEX idx_products_facets ON products USING BITMAP (category_id, brand, in_stock)",
