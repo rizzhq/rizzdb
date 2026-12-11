@@ -415,6 +415,13 @@ fn sql_differential_against_sqlite() {
         "SELECT MIN(price), MAX(price) FROM orders WHERE status = 'paid' AND price >= 20 AND price < 200",
         "SELECT MIN(price), MAX(price) FROM orders WHERE status = 'missing'",
         "SELECT MIN(id), MAX(price) FROM orders LIMIT 0",
+        // Numeric coercion, %, ||, and ROUND differential checks against SQLite 3.
+        "SELECT id FROM orders WHERE price > 25.5 ORDER BY id ASC",
+        "SELECT id FROM orders WHERE qty > 1.5 ORDER BY id ASC",
+        "SELECT id, id % 3 FROM orders ORDER BY id ASC",
+        "SELECT id, ROUND(price / 7.0, 2) FROM orders WHERE price IS NOT NULL ORDER BY id ASC",
+        "SELECT c.id, c.name || ':' || COALESCE(o.status, 'none') FROM customers c LEFT JOIN orders o ON c.id = o.cust_id ORDER BY c.id ASC, o.id ASC",
+        "SELECT id, ROUND(price + 0.346, 2) FROM orders WHERE price IS NOT NULL ORDER BY id ASC",
     ];
 
     // Execute on SQLite 3 via Python stdlib sqlite3 (zero extra Rust dependencies).

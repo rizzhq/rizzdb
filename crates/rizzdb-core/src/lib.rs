@@ -38,5 +38,7 @@ pub use schema::{
     BitmapColumn, ColumnDef, Evolution, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_INDEX_COLUMNS,
     MAX_KEY_COLUMNS, Row, SchemaChange, TableDef, TableDefInput, TableStorage,
 };
-pub use types::{DataType, Date, Decimal, Physical, PhysicalType, TimestampMicros, TypeKind};
+pub use types::{
+    DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,
+};
 pub use value::{F64, Json, Value};

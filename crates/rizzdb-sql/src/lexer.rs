@@ -42,6 +42,10 @@ pub(crate) enum Token {
     DoubleColon,
     /// `/`
     Slash,
+    /// `%`
+    Percent,
+    /// `||` (string concatenation)
+    Concat,
     /// `=`
     Eq,
     /// `<>` or `!=`
@@ -155,6 +159,14 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
             b'/' => {
                 out.push(Token::Slash);
                 i += 1;
+            }
+            b'%' => {
+                out.push(Token::Percent);
+                i += 1;
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                out.push(Token::Concat);
+                i += 2;
             }
             b'=' => {
                 out.push(Token::Eq);

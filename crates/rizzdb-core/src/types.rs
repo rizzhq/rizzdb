@@ -199,6 +199,69 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
+/// Binary arithmetic operator for [`Value::eval_numeric_arith`] (ADR-0026 type dispatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumericOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+}
+
+const MAX_UNITS_128: i128 = MAX_UNITS as i128;
+
+/// Divides `num` by positive `den`, rounding half away from zero without intermediate overflow.
+#[inline]
+fn div_round_half_away(num: i128, den: i128) -> i128 {
+    debug_assert!(den > 0);
+    let q = num / den;
+    let abs_r = (num % den).unsigned_abs();
+    let u_den = den.unsigned_abs();
+    if abs_r >= u_den - abs_r {
+        if num >= 0 { q + 1 } else { q - 1 }
+    } else {
+        q
+    }
+}
+
+/// Converts a scaled 128-bit integer `val × 10^-scale` into an 18-digit [`Decimal`], rounding
+/// half away from zero if `scale > 18` or `|val| >= 10^18` while fractional digits remain.
+fn decimal_from_i128_rounded(mut val: i128, mut scale: u32) -> Result<Decimal> {
+    if scale > u32::from(MAX_DECIMAL_PRECISION) {
+        let drop = scale - u32::from(MAX_DECIMAL_PRECISION);
+        if drop > 38 {
+            return Decimal::new(0, MAX_DECIMAL_PRECISION);
+        }
+        val = div_round_half_away(val, 10_i128.pow(drop));
+        scale = u32::from(MAX_DECIMAL_PRECISION);
+    }
+    while val.abs() > MAX_UNITS_128 && scale > 0 {
+        val = div_round_half_away(val, 10);
+        scale -= 1;
+    }
+    if val.abs() > MAX_UNITS_128 {
+        return Err(Error::NumericOverflow);
+    }
+    let units = i64::try_from(val).map_err(|_| Error::NumericOverflow)?;
+    let scale = u8::try_from(scale).map_err(|_| Error::NumericOverflow)?;
+    Decimal::new(units, scale)
+}
+
+fn count_decimal_digits(mut n: u128) -> u8 {
+    let mut digits = 0u8;
+    while n > 0 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 impl Decimal {
     /// The decimal `units × 10^-scale`.
     ///
@@ -225,6 +288,15 @@ impl Decimal {
     /// The scale.
     pub fn scale(self) -> u8 {
         self.scale
+    }
+
+    /// Approximate conversion to `f64`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn to_f64(self) -> f64 {
+        match POW10.get(usize::from(self.scale)) {
+            Some(&p) => self.units as f64 / p as f64,
+            None => self.units as f64 / 10_f64.powi(i32::from(self.scale)),
+        }
     }
 
     /// Parses `[-+][digits][.digits]` at `scale` (at least one digit, and digits after a
@@ -276,6 +348,195 @@ impl Decimal {
             return None;
         }
         Decimal::new(self.units.checked_add(o.units)?, self.scale).ok()
+    }
+
+    /// Exact sum of two decimals of arbitrary scales (`0..=18`) at `max(s1, s2)` via 128-bit
+    /// intermediate math (`ADR-0026`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericOverflow`] if the aligned sum exceeds 18 decimal digits.
+    pub fn checked_add_mixed(self, other: Decimal) -> Result<Decimal> {
+        let s = self.scale.max(other.scale);
+        let a = i128::from(self.units) * i128::from(POW10[usize::from(s - self.scale)]);
+        let b = i128::from(other.units) * i128::from(POW10[usize::from(s - other.scale)]);
+        let sum = a + b;
+        if sum.abs() > MAX_UNITS_128 {
+            return Err(Error::NumericOverflow);
+        }
+        Decimal::new(i64::try_from(sum).map_err(|_| Error::NumericOverflow)?, s)
+    }
+
+    /// Exact difference of two decimals of arbitrary scales (`0..=18`) at `max(s1, s2)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericOverflow`] if the aligned difference exceeds 18 decimal digits.
+    pub fn checked_sub_mixed(self, other: Decimal) -> Result<Decimal> {
+        let s = self.scale.max(other.scale);
+        let a = i128::from(self.units) * i128::from(POW10[usize::from(s - self.scale)]);
+        let b = i128::from(other.units) * i128::from(POW10[usize::from(s - other.scale)]);
+        let diff = a - b;
+        if diff.abs() > MAX_UNITS_128 {
+            return Err(Error::NumericOverflow);
+        }
+        Decimal::new(i64::try_from(diff).map_err(|_| Error::NumericOverflow)?, s)
+    }
+
+    /// Product of two decimals of arbitrary scales (`0..=18`) using exact 128-bit multiplication,
+    /// rounding half away from zero if `s1 + s2 > 18` or `|product| >= 10^18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericOverflow`] if the integer part exceeds 18 decimal digits.
+    pub fn checked_mul_mixed(self, other: Decimal) -> Result<Decimal> {
+        let prod = i128::from(self.units) * i128::from(other.units);
+        let scale = u32::from(self.scale) + u32::from(other.scale);
+        decimal_from_i128_rounded(prod, scale)
+    }
+
+    /// Quotient of two decimals at `target_scale = max(s1, s2, 6)` clamped to `18 - int_digits`
+    /// with half-away-from-zero rounding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] on division by zero, or [`Error::NumericOverflow`] if the
+    /// integer part exceeds 18 decimal digits.
+    pub fn checked_div_mixed(self, other: Decimal) -> Result<Decimal> {
+        if other.units == 0 {
+            return Err(Error::InvalidQuery {
+                message: "division by zero".to_owned(),
+            });
+        }
+        let min_scale = self.scale.max(other.scale).clamp(6, MAX_DECIMAL_PRECISION);
+        if self.units == 0 {
+            return Decimal::new(0, min_scale);
+        }
+        let s_align = self.scale.max(other.scale);
+        let a_aligned =
+            i128::from(self.units) * i128::from(POW10[usize::from(s_align - self.scale)]);
+        let b_aligned =
+            i128::from(other.units) * i128::from(POW10[usize::from(s_align - other.scale)]);
+        let int_abs = (a_aligned / b_aligned).unsigned_abs();
+        if int_abs > MAX_UNITS as u128 {
+            return Err(Error::NumericOverflow);
+        }
+        let int_digits = count_decimal_digits(int_abs);
+        let max_scale = MAX_DECIMAL_PRECISION.saturating_sub(int_digits);
+        let target_scale = min_scale.min(max_scale);
+
+        let exp = i32::from(target_scale) + i32::from(other.scale) - i32::from(self.scale);
+        let neg = (self.units < 0) ^ (other.units < 0);
+        let n = i128::from(self.units).abs();
+        let d = i128::from(other.units).abs();
+
+        let q = if exp < 0 {
+            let p = 10_i128.pow((-exp) as u32);
+            div_round_half_away(n, d * p)
+        } else {
+            let mut q = n / d;
+            let mut r = n % d;
+            let mut rem_exp = exp as u32;
+            while rem_exp > 0 {
+                let step = rem_exp.min(u32::from(MAX_DECIMAL_PRECISION));
+                let p = i128::from(POW10[step as usize]);
+                r *= p;
+                let dq = r / d;
+                r %= d;
+                q = q
+                    .checked_mul(p)
+                    .and_then(|v| v.checked_add(dq))
+                    .ok_or(Error::NumericOverflow)?;
+                rem_exp -= step;
+            }
+            if r >= d - r {
+                q += 1;
+            }
+            q
+        };
+        let signed_q = if neg { -q } else { q };
+        decimal_from_i128_rounded(signed_q, u32::from(target_scale))
+    }
+
+    /// Exact remainder of two decimals of arbitrary scales (`0..=18`) at `max(s1, s2)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] on division by zero, or [`Error::NumericOverflow`] if the
+    /// aligned remainder exceeds 18 decimal digits.
+    pub fn checked_rem_mixed(self, other: Decimal) -> Result<Decimal> {
+        if other.units == 0 {
+            return Err(Error::InvalidQuery {
+                message: "division by zero".to_owned(),
+            });
+        }
+        let s = self.scale.max(other.scale);
+        let a = i128::from(self.units) * i128::from(POW10[usize::from(s - self.scale)]);
+        let b = i128::from(other.units) * i128::from(POW10[usize::from(s - other.scale)]);
+        let rem = a % b;
+        if rem.abs() > MAX_UNITS_128 {
+            return Err(Error::NumericOverflow);
+        }
+        Decimal::new(i64::try_from(rem).map_err(|_| Error::NumericOverflow)?, s)
+    }
+
+    /// Rounds this decimal half away from zero to `digits` places right of the decimal point
+    /// (negative `digits` rounds to powers of 10 with scale 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericOverflow`] if rounding away from zero overflows 18 digits.
+    pub fn round(self, digits: i64) -> Result<Decimal> {
+        let s = i64::from(self.scale);
+        if digits >= s {
+            return Ok(self);
+        }
+        let drop = s - digits;
+        if drop > i64::from(MAX_DECIMAL_PRECISION) {
+            let out_scale = if digits >= 0 {
+                u8::try_from(digits).unwrap_or(0).min(MAX_DECIMAL_PRECISION)
+            } else {
+                0
+            };
+            return Decimal::new(0, out_scale);
+        }
+        let factor = i128::from(POW10[drop as usize]);
+        let rounded = div_round_half_away(i128::from(self.units), factor);
+        if digits >= 0 {
+            let out_scale = u8::try_from(digits).map_err(|_| Error::NumericOverflow)?;
+            Decimal::new(
+                i64::try_from(rounded).map_err(|_| Error::NumericOverflow)?,
+                out_scale,
+            )
+        } else {
+            let shift = (-digits) as usize;
+            let scaled = rounded * i128::from(POW10[shift]);
+            if scaled.abs() > MAX_UNITS_128 {
+                return Err(Error::NumericOverflow);
+            }
+            Decimal::new(
+                i64::try_from(scaled).map_err(|_| Error::NumericOverflow)?,
+                0,
+            )
+        }
+    }
+
+    /// Largest integer `Decimal` (scale 0) less than or equal to `self`.
+    pub fn floor(self) -> Result<Decimal> {
+        if self.scale == 0 {
+            return Ok(self);
+        }
+        let factor = POW10[usize::from(self.scale)];
+        Decimal::new(self.units.div_euclid(factor), 0)
+    }
+
+    /// Smallest integer `Decimal` (scale 0) greater than or equal to `self`.
+    pub fn ceil(self) -> Result<Decimal> {
+        if self.scale == 0 {
+            return Ok(self);
+        }
+        let factor = POW10[usize::from(self.scale)];
+        Decimal::new(-((-self.units).div_euclid(factor)), 0)
     }
 
     /// Rescales this decimal to `target_scale` without loss of precision (widening with trailing
@@ -448,7 +709,8 @@ impl TimestampMicros {
         self.0
     }
 
-    /// Parses `YYYY-MM-DDTHH:MM:SS` with an optional fraction of 1 to 6 digits.
+    /// Parses `YYYY-MM-DD[T| ]HH:MM:SS` with an optional fraction of 1 to 6 digits and optional
+    /// UTC timezone suffix (`Z`, `+00:00`, `+0000`, `+00`).
     ///
     /// # Errors
     ///
@@ -456,11 +718,25 @@ impl TimestampMicros {
     pub fn parse(text: &str) -> Result<TimestampMicros> {
         let bad = || {
             invalid_value(format!(
-                "{text:?} is not a timestamp (YYYY-MM-DDTHH:MM:SS[.ffffff])"
+                "{text:?} is not a timestamp (YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z|+00:00])"
             ))
         };
-        let (date, time) = text.split_once('T').ok_or_else(bad)?;
+        let (date, raw_time) = text
+            .split_once('T')
+            .or_else(|| text.split_once('t'))
+            .or_else(|| text.split_once(' '))
+            .ok_or_else(bad)?;
         let date = Date::parse(date).map_err(|_| bad())?;
+        let time = raw_time
+            .strip_suffix('Z')
+            .or_else(|| raw_time.strip_suffix('z'))
+            .or_else(|| raw_time.strip_suffix("+00:00"))
+            .or_else(|| raw_time.strip_suffix("+0000"))
+            .or_else(|| raw_time.strip_suffix("+00"))
+            .or_else(|| raw_time.strip_suffix("-00:00"))
+            .or_else(|| raw_time.strip_suffix("-0000"))
+            .or_else(|| raw_time.strip_suffix("-00"))
+            .unwrap_or(raw_time);
         let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
         let b = hms.as_bytes();
         if b.len() != 8 || b[2] != b':' || b[5] != b':' {
@@ -485,6 +761,103 @@ impl TimestampMicros {
         let micros =
             i64::from(date.days()) * MICROS_PER_DAY + ((h * 60 + mi) * 60 + s) * 1_000_000 + us;
         TimestampMicros::from_micros(micros)
+    }
+
+    /// Truncates this timestamp to the requested SQL `DATE_TRUNC` precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] for an unrecognized field, or [`Error::InvalidValue`] if
+    /// truncation moves before `0001-01-01`.
+    pub fn date_trunc(self, field: &str) -> Result<TimestampMicros> {
+        let days = self.0.div_euclid(MICROS_PER_DAY);
+        let date = Date(i32::try_from(days).expect("in range"));
+        let (year, month, _) = date.ymd();
+        let isodow = (days + 3).rem_euclid(7) + 1;
+        let trunc_date = |y: i32, m: u32, d: u32| -> Result<TimestampMicros> {
+            let dt = Date::from_ymd(y, m, d)?;
+            TimestampMicros::from_micros(i64::from(dt.days()) * MICROS_PER_DAY)
+        };
+        match field.to_ascii_lowercase().as_str() {
+            "microsecond" | "microseconds" => Ok(self),
+            "millisecond" | "milliseconds" => {
+                TimestampMicros::from_micros(self.0.div_euclid(1_000) * 1_000)
+            }
+            "second" | "seconds" => {
+                TimestampMicros::from_micros(self.0.div_euclid(1_000_000) * 1_000_000)
+            }
+            "minute" | "minutes" => {
+                TimestampMicros::from_micros(self.0.div_euclid(60_000_000) * 60_000_000)
+            }
+            "hour" | "hours" => {
+                TimestampMicros::from_micros(self.0.div_euclid(3_600_000_000) * 3_600_000_000)
+            }
+            "day" | "days" => TimestampMicros::from_micros(days * MICROS_PER_DAY),
+            "week" | "weeks" => {
+                let monday = days - (isodow - 1);
+                let dt =
+                    Date::from_days(i32::try_from(monday).map_err(|_| {
+                        invalid_value("DATE_TRUNC('week', ...) out of date range")
+                    })?)?;
+                TimestampMicros::from_micros(i64::from(dt.days()) * MICROS_PER_DAY)
+            }
+            "month" | "months" => trunc_date(year, month, 1),
+            "quarter" | "quarters" => trunc_date(year, ((month - 1) / 3) * 3 + 1, 1),
+            "year" | "years" => trunc_date(year, 1, 1),
+            "decade" | "decades" => trunc_date(((year / 10) * 10).max(1), 1, 1),
+            "century" | "centuries" => trunc_date(((year - 1) / 100) * 100 + 1, 1, 1),
+            "millennium" | "millennia" | "millenniums" => {
+                trunc_date(((year - 1) / 1000) * 1000 + 1, 1, 1)
+            }
+            _ => Err(Error::InvalidQuery {
+                message: format!("unsupported DATE_TRUNC field {field:?}"),
+            }),
+        }
+    }
+
+    /// Extracts a SQL `EXTRACT` / `DATE_PART` field from this timestamp as `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] for an unrecognized field name.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn extract_field(self, field: &str) -> Result<f64> {
+        let days = self.0.div_euclid(MICROS_PER_DAY);
+        let of_day = self.0.rem_euclid(MICROS_PER_DAY);
+        let date = Date(i32::try_from(days).expect("in range"));
+        let (year, month, day) = date.ymd();
+        let hour = of_day / 3_600_000_000;
+        let minute = (of_day / 60_000_000) % 60;
+        let second = (of_day / 1_000_000) % 60;
+        let micro = of_day % 1_000_000;
+        let dow = (days + 4).rem_euclid(7);
+        let isodow = (days + 3).rem_euclid(7) + 1;
+        let doy = days - days_from_civil(i64::from(year), 1, 1) + 1;
+        let thu_days = days + (4 - isodow);
+        let (thu_year, _, _) = civil_from_days(thu_days);
+        let iso_week = (thu_days - days_from_civil(thu_year, 1, 1)) / 7 + 1;
+
+        Ok(match field.to_ascii_lowercase().as_str() {
+            "year" | "years" => f64::from(year),
+            "quarter" | "quarters" => f64::from((month - 1) / 3 + 1),
+            "month" | "months" => f64::from(month),
+            "week" | "weeks" => iso_week as f64,
+            "day" | "days" => f64::from(day),
+            "doy" => doy as f64,
+            "dow" => dow as f64,
+            "isodow" => isodow as f64,
+            "hour" | "hours" => hour as f64,
+            "minute" | "minutes" => minute as f64,
+            "second" | "seconds" => (second as f64) + (micro as f64) / 1_000_000.0,
+            "millisecond" | "milliseconds" => (second as f64) * 1_000.0 + (micro as f64) / 1_000.0,
+            "microsecond" | "microseconds" => (second as f64) * 1_000_000.0 + (micro as f64),
+            "epoch" => (self.0 as f64) / 1_000_000.0,
+            _ => {
+                return Err(Error::InvalidQuery {
+                    message: format!("unsupported EXTRACT/DATE_PART field {field:?}"),
+                });
+            }
+        })
     }
 }
 
@@ -644,9 +1017,17 @@ impl DataType {
         }
     }
 
+    /// Whether this type is numeric (`Int64`, `Float64`, or `Decimal`).
+    pub const fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            DataType::Int64 | DataType::Float64 | DataType::Decimal { .. }
+        )
+    }
+
     /// Common output type for two expression branches (e.g. `CASE` / `COALESCE`, ADR-0026):
-    /// exact equality for non-decimals, or a decimal at the wider scale for two decimals
-    /// (`precision = max(p1, p2)` when scales match, `MAX_DECIMAL_PRECISION` when rescaling).
+    /// exact equality for non-numeric types, and the numeric promotion lattice
+    /// `Int64 -> Decimal -> Float64` (`Decimal` pair widens scale to `max(s1, s2)`).
     /// Returns `None` for incompatible types.
     pub fn common_type(self, other: DataType) -> Option<DataType> {
         if self == other {
@@ -670,6 +1051,48 @@ impl DataType {
                 },
                 scale: s1.max(s2),
             }),
+            (DataType::Int64, DataType::Decimal { scale, .. })
+            | (DataType::Decimal { scale, .. }, DataType::Int64) => Some(DataType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale,
+            }),
+            (DataType::Int64 | DataType::Decimal { .. }, DataType::Float64)
+            | (DataType::Float64, DataType::Int64 | DataType::Decimal { .. }) => {
+                Some(DataType::Float64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Output [`DataType`] of a binary arithmetic operation on `self` and `other` (`ADR-0026`).
+    pub fn arith_result(self, other: DataType, is_div: bool) -> Option<DataType> {
+        let common = self.common_type(other)?;
+        match common {
+            DataType::Decimal { scale, .. } if is_div => Some(DataType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale: scale.clamp(6, MAX_DECIMAL_PRECISION),
+            }),
+            DataType::Int64 | DataType::Float64 | DataType::Decimal { .. } => Some(common),
+            _ => None,
+        }
+    }
+
+    /// Output [`DataType`] of `ROUND(x[, digits])` / `FLOOR(x)` / `CEIL(x)` (`ADR-0026`).
+    pub fn round_result(self, digits: Option<i64>) -> Option<DataType> {
+        match self {
+            DataType::Int64 => Some(DataType::Int64),
+            DataType::Float64 => Some(DataType::Float64),
+            DataType::Decimal { scale, .. } => {
+                let out_scale = match digits {
+                    None => 0,
+                    Some(d) if d <= 0 => 0,
+                    Some(d) => u8::try_from(d).unwrap_or(scale).min(scale),
+                };
+                Some(DataType::Decimal {
+                    precision: MAX_DECIMAL_PRECISION,
+                    scale: out_scale,
+                })
+            }
             _ => None,
         }
     }
@@ -1265,17 +1688,38 @@ impl Value {
         Decimal::new(units, scale).map(Value::Decimal)
     }
 
-    /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed-scale [`Decimal`]s
-    /// compare exactly via [`Decimal::cmp_mixed`], and incompatible types return
+    /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed numeric values compare
+    /// accurately across `Int64`, `Float64`, and `Decimal`, and incompatible types return
     /// [`Error::InvalidQuery`]; ADR-0026).
     ///
     /// # Errors
     ///
-    /// Returns `Error::InvalidQuery` when `self` and `other` are non-NULL values of different
+    /// Returns `Error::InvalidQuery` when `self` and `other` are non-NULL values of incompatible
     /// [`TypeKind`]s.
     pub fn sql_cmp_mixed(&self, other: &Self) -> Result<Option<std::cmp::Ordering>> {
         if *self == Value::Null || *other == Value::Null {
             return Ok(None);
+        }
+        match (self, other) {
+            (Value::Int64(i), Value::Float64(f)) => return Ok(cmp_i64_f64(*i, f.get())),
+            (Value::Float64(f), Value::Int64(i)) => {
+                return Ok(cmp_i64_f64(*i, f.get()).map(std::cmp::Ordering::reverse));
+            }
+            (Value::Int64(i), Value::Decimal(d)) => {
+                let lhs = i128::from(*i) * i128::from(POW10[usize::from(d.scale())]);
+                return Ok(Some(lhs.cmp(&i128::from(d.units()))));
+            }
+            (Value::Decimal(d), Value::Int64(i)) => {
+                let rhs = i128::from(*i) * i128::from(POW10[usize::from(d.scale())]);
+                return Ok(Some(i128::from(d.units()).cmp(&rhs)));
+            }
+            (Value::Decimal(d), Value::Float64(f)) => {
+                return Ok(Some(F64::new(d.to_f64()).cmp(f)));
+            }
+            (Value::Float64(f), Value::Decimal(d)) => {
+                return Ok(Some(f.cmp(&F64::new(d.to_f64()))));
+            }
+            _ => {}
         }
         let (Some(at), Some(bt)) = (DataType::of_literal(self), DataType::of_literal(other)) else {
             return Ok(None);
@@ -1288,13 +1732,15 @@ impl Value {
         Ok(self.sql_cmp(other))
     }
 
-    /// Coerces `self` losslessly to `target` (ADR-0026): `Value::Null` and already-admitted
-    /// values pass through unchanged; `Value::Decimal` widens its scale via [`Decimal::rescale`].
+    /// Coerces `self` to `target` along the numeric promotion lattice (`Int64 -> Decimal -> Float64`,
+    /// plus `Decimal` scale widening; ADR-0026). `Value::Null` and already-admitted values pass
+    /// through unchanged.
     ///
     /// # Errors
     ///
     /// Returns `InvalidValue` if `self` cannot be represented as `target` without loss or
     /// overflow.
+    #[allow(clippy::cast_precision_loss)]
     pub fn coerce_to_type(self, target: DataType) -> Result<Value> {
         if self == Value::Null || target.admits(&self) {
             return Ok(self);
@@ -1308,6 +1754,23 @@ impl Value {
                     Err(invalid_value(format!("decimal {d} overflows {target:?}")))
                 }
             }
+            (Value::Int64(n), DataType::Decimal { scale, .. }) => {
+                let factor = i128::from(POW10[usize::from(scale)]);
+                let scaled = i128::from(n) * factor;
+                if scaled.abs() > MAX_UNITS_128 {
+                    return Err(invalid_value(format!("integer {n} overflows {target:?}")));
+                }
+                let units = i64::try_from(scaled)
+                    .map_err(|_| invalid_value(format!("integer {n} overflows {target:?}")))?;
+                let v = Value::Decimal(Decimal::new(units, scale)?);
+                if target.admits(&v) {
+                    Ok(v)
+                } else {
+                    Err(invalid_value(format!("integer {n} overflows {target:?}")))
+                }
+            }
+            (Value::Int64(n), DataType::Float64) => Ok(Value::float(n as f64)),
+            (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
             (other, target) => Err(invalid_value(format!(
                 "cannot coerce {other:?} to {target:?}"
             ))),
@@ -1315,17 +1778,20 @@ impl Value {
     }
 
     /// Coerces numeric literals (`Int64`, `Float64`, or wider/narrower `Decimal`) to a target
-    /// `Decimal` column type during SQL `INSERT`/`UPDATE`. Non-numeric or already-admitted values
-    /// are returned unchanged so normal schema validation reports `TypeMismatch`.
+    /// `Decimal` or `Float64` column type during SQL `INSERT`/`UPDATE`. Non-numeric or
+    /// already-admitted values are returned unchanged so normal schema validation reports
+    /// `TypeMismatch`.
     ///
     /// # Errors
     ///
     /// Returns `InvalidValue` if a numeric literal overflows the target `Decimal` precision/scale.
+    #[allow(clippy::cast_precision_loss)]
     pub fn coerce_numeric_literal(self, target: DataType) -> Result<Value> {
         if self == Value::Null || target.admits(&self) {
             return Ok(self);
         }
         match (self, target) {
+            (Value::Int64(n), DataType::Float64) => Ok(Value::float(n as f64)),
             (Value::Int64(n), DataType::Decimal { .. }) => target.parse_value(&n.to_string()),
             (Value::Float64(f), DataType::Decimal { scale, .. }) => {
                 let s = f.get().to_string();
@@ -1339,16 +1805,348 @@ impl Value {
             (Value::Decimal(d), DataType::Decimal { .. }) => {
                 Value::Decimal(d).coerce_to_type(target)
             }
+            (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
             (other, _) => Ok(other),
         }
     }
 
-    /// Accumulates a non-null numeric value (`Int64`, `Float64`, or `Decimal`) into a running
-    /// `SUM` accumulator (`ADR-0026` type dispatch).
+    /// Losslessly coerces a comparison literal `self` to a column's `col_dt` so index and
+    /// zone-map pushdowns apply directly (`float_col > 0`, `dec_col > 10`, `int_col > 1.0`).
+    /// Returns `None` if `self` cannot be represented losslessly as `col_dt` (e.g. `int_col > 1.5`
+    /// or `float_col = 2^53 + 1`), signaling that row-level `sql_cmp_mixed` evaluation is needed.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn try_coerce_cmp_literal(&self, col_dt: DataType) -> Option<Value> {
+        if *self == Value::Null || col_dt.admits(self) {
+            return Some(self.clone());
+        }
+        match (self, col_dt) {
+            (Value::Int64(n), DataType::Float64) => {
+                let f = *n as f64;
+                if (f as i64) == *n && *n != i64::MAX {
+                    Some(Value::float(f))
+                } else {
+                    None
+                }
+            }
+            (Value::Int64(n), DataType::Decimal { .. }) => {
+                Value::Int64(*n).coerce_to_type(col_dt).ok()
+            }
+            (Value::Decimal(d), DataType::Decimal { .. }) => {
+                Value::Decimal(*d).coerce_to_type(col_dt).ok()
+            }
+            (Value::Decimal(d), DataType::Int64) => {
+                d.rescale(0).ok().map(|r| Value::Int64(r.units()))
+            }
+            (Value::Float64(f), DataType::Int64) => {
+                let x = f.get();
+                const MIN_F: f64 = -9_223_372_036_854_775_808.0;
+                const MAX_EXCL_F: f64 = 9_223_372_036_854_775_808.0;
+                if x.is_finite() && x.fract() == 0.0 && (MIN_F..MAX_EXCL_F).contains(&x) {
+                    let i = x as i64;
+                    if (i as f64) == x {
+                        return Some(Value::Int64(i));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) across `Int64`, `Float64`, and
+    /// `Decimal` with SQL `NULL` propagation and implicit numeric promotion (`Int64 -> Decimal ->
+    /// Float64`; ADR-0026).
     ///
     /// # Errors
     ///
-    /// Returns `InvalidQuery` for non-numeric inputs, mixed numeric families, or overflow.
+    /// Returns [`Error::InvalidQuery`] on division by zero or non-numeric operands,
+    /// [`Error::NumericOverflow`] on overflow, or [`Error::InvalidValue`] for non-finite floats.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn eval_numeric_arith(op: NumericOp, lhs: Value, rhs: Value) -> Result<Value> {
+        if lhs == Value::Null || rhs == Value::Null {
+            return Ok(Value::Null);
+        }
+        let inv = |msg: String| Error::InvalidQuery { message: msg };
+        match (lhs, rhs) {
+            (Value::Int64(a), Value::Int64(b)) => {
+                let res = match op {
+                    NumericOp::Add => a.checked_add(b),
+                    NumericOp::Sub => a.checked_sub(b),
+                    NumericOp::Mul => a.checked_mul(b),
+                    NumericOp::Div => {
+                        if b == 0 {
+                            return Err(inv("division by zero".to_owned()));
+                        }
+                        a.checked_div(b)
+                    }
+                    NumericOp::Rem => {
+                        if b == 0 {
+                            return Err(inv("division by zero".to_owned()));
+                        }
+                        if a == i64::MIN && b == -1 {
+                            Some(0)
+                        } else {
+                            a.checked_rem(b)
+                        }
+                    }
+                }
+                .ok_or_else(|| inv("integer arithmetic overflow".to_owned()))?;
+                Ok(Value::Int64(res))
+            }
+            (Value::Decimal(a), Value::Decimal(b)) => eval_decimal_op(op, a, b),
+            (Value::Decimal(a), Value::Int64(b)) => {
+                let bd = Decimal::new(b, 0).map_err(|_| Error::NumericOverflow)?;
+                eval_decimal_op(op, a, bd)
+            }
+            (Value::Int64(a), Value::Decimal(b)) => {
+                let ad = Decimal::new(a, 0).map_err(|_| Error::NumericOverflow)?;
+                eval_decimal_op(op, ad, b)
+            }
+            (l, r) if l.as_numeric_f64().is_some() && r.as_numeric_f64().is_some() => {
+                let a = l.as_numeric_f64().expect("numeric");
+                let b = r.as_numeric_f64().expect("numeric");
+                let res = match op {
+                    NumericOp::Add => a + b,
+                    NumericOp::Sub => a - b,
+                    NumericOp::Mul => a * b,
+                    NumericOp::Div => {
+                        if b == 0.0 {
+                            return Err(inv("division by zero".to_owned()));
+                        }
+                        a / b
+                    }
+                    NumericOp::Rem => {
+                        if b == 0.0 {
+                            return Err(inv("division by zero".to_owned()));
+                        }
+                        a % b
+                    }
+                };
+                if !res.is_finite() {
+                    return Err(Error::InvalidValue {
+                        message: "non-finite float arithmetic result".to_owned(),
+                    });
+                }
+                Ok(Value::float(res))
+            }
+            (l, r) => Err(inv(format!(
+                "arithmetic {op:?} requires numeric operands, found {:?} and {:?}",
+                DataType::of_literal(&l),
+                DataType::of_literal(&r)
+            ))),
+        }
+    }
+
+    /// Evaluates SQL `ROUND(self, digits)` (half away from zero) on `Int64`, `Float64`, and
+    /// `Decimal` (`ADR-0026`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`] for non-numeric inputs or [`Error::NumericOverflow`] on
+    /// overflow.
+    pub fn eval_round(self, digits: i64) -> Result<Value> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Int64(n) => {
+                if digits >= 0 {
+                    return Ok(Value::Int64(n));
+                }
+                let shift = digits.unsigned_abs();
+                if shift >= 20 {
+                    return Ok(Value::Int64(0));
+                }
+                let factor = 10_i128.pow(shift as u32);
+                let rounded = div_round_half_away(i128::from(n), factor)
+                    .checked_mul(factor)
+                    .ok_or(Error::NumericOverflow)?;
+                i64::try_from(rounded)
+                    .map(Value::Int64)
+                    .map_err(|_| Error::NumericOverflow)
+            }
+            Value::Float64(f) => {
+                let x = f.get();
+                let res = if digits == 0 {
+                    x.round()
+                } else if digits > 0 {
+                    let pow = i32::try_from(digits.min(308)).unwrap_or(308);
+                    let factor = 10_f64.powi(pow);
+                    let scaled = x * factor;
+                    if scaled.is_finite() {
+                        scaled.round() / factor
+                    } else {
+                        x
+                    }
+                } else {
+                    let pow = i32::try_from((-digits).min(308)).unwrap_or(308);
+                    let factor = 10_f64.powi(pow);
+                    if factor.is_finite() {
+                        (x / factor).round() * factor
+                    } else {
+                        0.0
+                    }
+                };
+                if !res.is_finite() {
+                    return Err(invalid_value("non-finite ROUND result"));
+                }
+                Ok(Value::float(res))
+            }
+            Value::Decimal(d) => d.round(digits).map(Value::Decimal),
+            other => Err(Error::InvalidQuery {
+                message: format!(
+                    "ROUND requires numeric argument, found {:?}",
+                    DataType::of_literal(&other)
+                ),
+            }),
+        }
+    }
+
+    /// Evaluates SQL `FLOOR(self)` on `Int64`, `Float64`, and `Decimal` (`ADR-0026`).
+    pub fn eval_floor(self) -> Result<Value> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Int64(n) => Ok(Value::Int64(n)),
+            Value::Float64(f) => Ok(Value::float(f.get().floor())),
+            Value::Decimal(d) => d.floor().map(Value::Decimal),
+            other => Err(Error::InvalidQuery {
+                message: format!(
+                    "FLOOR requires numeric argument, found {:?}",
+                    DataType::of_literal(&other)
+                ),
+            }),
+        }
+    }
+
+    /// Evaluates SQL `CEIL(self)` / `CEILING(self)` on `Int64`, `Float64`, and `Decimal`
+    /// (`ADR-0026`).
+    pub fn eval_ceil(self) -> Result<Value> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Int64(n) => Ok(Value::Int64(n)),
+            Value::Float64(f) => Ok(Value::float(f.get().ceil())),
+            Value::Decimal(d) => d.ceil().map(Value::Decimal),
+            other => Err(Error::InvalidQuery {
+                message: format!(
+                    "CEIL requires numeric argument, found {:?}",
+                    DataType::of_literal(&other)
+                ),
+            }),
+        }
+    }
+
+    /// Evaluates SQL `DATE_TRUNC(field, self)` on `Timestamp` and `Date` values, returning
+    /// `Timestamp` (`Value::Null` propagates; ADR-0026).
+    pub fn eval_date_trunc(&self, field: &str) -> Result<Value> {
+        let ts = match self {
+            Value::Null => return Ok(Value::Null),
+            Value::Timestamp(t) => *t,
+            Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
+            other => {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "DATE_TRUNC requires Date or Timestamp argument, found {:?}",
+                        DataType::of_literal(other)
+                    ),
+                });
+            }
+        };
+        ts.date_trunc(field).map(Value::Timestamp)
+    }
+
+    /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` on `Timestamp` and
+    /// `Date` values, returning `Float64` (`Value::Null` propagates; ADR-0026).
+    pub fn eval_extract(&self, field: &str) -> Result<Value> {
+        let ts = match self {
+            Value::Null => return Ok(Value::Null),
+            Value::Timestamp(t) => *t,
+            Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
+            other => {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "EXTRACT/DATE_PART requires Date or Timestamp argument, found {:?}",
+                        DataType::of_literal(other)
+                    ),
+                });
+            }
+        };
+        ts.extract_field(field).map(Value::float)
+    }
+
+    /// Builds a UTC `Timestamp` value from microseconds since Unix epoch (`CURRENT_TIMESTAMP` /
+    /// `NOW()`).
+    pub fn from_utc_micros(micros: i64) -> Result<Value> {
+        TimestampMicros::from_micros(micros).map(Value::Timestamp)
+    }
+
+    /// Builds a UTC `Date` value from microseconds since Unix epoch (`CURRENT_DATE`).
+    pub fn date_from_utc_micros(micros: i64) -> Result<Value> {
+        let days = micros.div_euclid(MICROS_PER_DAY);
+        let days = i32::try_from(days)
+            .map_err(|_| invalid_value(format!("UTC date {days} days out of range")))?;
+        Date::from_days(days).map(Value::Date)
+    }
+
+    /// Handles `CAST` conversions involving `Decimal`, `Date`, or `Timestamp` (ADR-0026 type
+    /// dispatch). Returns `None` when neither source nor target is one of those types.
+    pub fn try_cast_special(&self, target: DataType) -> Option<Result<Value>> {
+        match (self, target) {
+            (Value::Decimal(d), DataType::Int64) => Some(
+                d.round(0)
+                    .map(|r| Value::Int64(r.units()))
+                    .map_err(|_| Error::InvalidQuery {
+                        message: format!("CAST({d} AS INT) out of range"),
+                    }),
+            ),
+            (Value::Decimal(d), DataType::Float64) => Some(Ok(Value::float(d.to_f64()))),
+            (Value::Decimal(d), DataType::Decimal { precision, scale }) => {
+                let res = d.round(i64::from(scale)).and_then(|r| {
+                    let r = if r.scale() < scale {
+                        r.rescale(scale)?
+                    } else {
+                        r
+                    };
+                    let v = Value::Decimal(r);
+                    if target.admits(&v) {
+                        Ok(v)
+                    } else {
+                        Err(invalid_value(format!(
+                            "decimal {d} overflows DECIMAL({precision}, {scale})"
+                        )))
+                    }
+                });
+                Some(res)
+            }
+            (Value::Int64(n), DataType::Decimal { .. }) => {
+                Some(Value::Int64(*n).coerce_to_type(target))
+            }
+            (Value::Float64(f), DataType::Decimal { scale, .. }) => {
+                let fixed = format!("{:.*}", usize::from(scale), f.get());
+                Some(target.parse_value(&fixed))
+            }
+            (Value::Date(d), DataType::Timestamp) => Some(
+                TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
+                    .map(Value::Timestamp),
+            ),
+            (Value::Timestamp(t), DataType::Date) => {
+                let days = t.micros().div_euclid(MICROS_PER_DAY);
+                Some(
+                    i32::try_from(days)
+                        .map_err(|_| invalid_value("timestamp date out of range"))
+                        .and_then(Date::from_days)
+                        .map(Value::Date),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Accumulates a non-null numeric value (`Int64`, `Float64`, or `Decimal`) into a running
+    /// `SUM` accumulator (`ADR-0026` type dispatch), widening mixed numeric types along
+    /// `Int64 -> Decimal -> Float64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for non-numeric inputs or overflow.
+    #[allow(clippy::cast_precision_loss)]
     pub fn sum_accum(acc: Option<Value>, val: &Value) -> Result<Value> {
         let err = |msg: String| Error::InvalidQuery { message: msg };
         match (acc, val) {
@@ -1360,20 +2158,22 @@ impl Value {
             (None, Value::Float64(f)) => Ok(Value::float(f.get())),
             (Some(Value::Float64(a)), Value::Float64(f)) => Ok(Value::float(a.get() + f.get())),
             (None, Value::Decimal(d)) => Ok(Value::Decimal(*d)),
-            (Some(Value::Decimal(a)), Value::Decimal(b)) => {
-                let target_scale = a.scale().max(b.scale());
-                let aa = a
-                    .rescale(target_scale)
-                    .map_err(|e| err(format!("SUM decimal overflow: {e}")))?;
-                let bb = b
-                    .rescale(target_scale)
-                    .map_err(|e| err(format!("SUM decimal overflow: {e}")))?;
-                aa.checked_add(bb)
-                    .map(Value::Decimal)
-                    .ok_or_else(|| err("SUM decimal overflow".to_owned()))
-            }
-            (Some(_), Value::Int64(_) | Value::Float64(_) | Value::Decimal(_)) => {
-                Err(err("SUM expression produced mixed numeric types".to_owned()))
+            (Some(Value::Decimal(a)), Value::Decimal(b)) => a
+                .checked_add_mixed(*b)
+                .map(Value::Decimal)
+                .map_err(|_| err("SUM decimal overflow".to_owned())),
+            (Some(Value::Decimal(a)), Value::Int64(b)) => Decimal::new(*b, 0)
+                .and_then(|bd| a.checked_add_mixed(bd))
+                .map(Value::Decimal)
+                .map_err(|_| err("SUM decimal overflow".to_owned())),
+            (Some(Value::Int64(a)), Value::Decimal(b)) => Decimal::new(a, 0)
+                .and_then(|ad| ad.checked_add_mixed(*b))
+                .map(Value::Decimal)
+                .map_err(|_| err("SUM decimal overflow".to_owned())),
+            (Some(a), b) if a.as_numeric_f64().is_some() && b.as_numeric_f64().is_some() => {
+                Ok(Value::float(
+                    a.as_numeric_f64().expect("numeric") + b.as_numeric_f64().expect("numeric"),
+                ))
             }
             (_, other) => Err(err(format!(
                 "SUM requires numeric expression, found {other:?}"
@@ -1382,11 +2182,12 @@ impl Value {
     }
 
     /// Converts a numeric [`Value`] (`Int64`, `Float64`, or `Decimal`) to `f64` for `AVG`.
+    #[allow(clippy::cast_precision_loss)]
     pub fn as_numeric_f64(&self) -> Option<f64> {
         match self {
             Value::Int64(x) => Some(*x as f64),
             Value::Float64(f) => Some(f.get()),
-            Value::Decimal(d) => Some(d.units() as f64 / 10_f64.powi(i32::from(d.scale()))),
+            Value::Decimal(d) => Some(d.to_f64()),
             _ => None,
         }
     }
@@ -1448,6 +2249,46 @@ impl Value {
     /// `InvalidValue` out of range.
     pub fn timestamp_micros(us: i64) -> Result<Value> {
         TimestampMicros::from_micros(us).map(Value::Timestamp)
+    }
+}
+
+fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal) -> Result<Value> {
+    match op {
+        NumericOp::Add => a.checked_add_mixed(b),
+        NumericOp::Sub => a.checked_sub_mixed(b),
+        NumericOp::Mul => a.checked_mul_mixed(b),
+        NumericOp::Div => a.checked_div_mixed(b),
+        NumericOp::Rem => a.checked_rem_mixed(b),
+    }
+    .map(Value::Decimal)
+}
+
+fn cmp_i64_f64(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    // `-2^63` and `+2^63` are both exact in IEEE-754 f64.
+    const MIN_F: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_EXCL_F: f64 = 9_223_372_036_854_775_808.0;
+    if f < MIN_F {
+        return Some(std::cmp::Ordering::Greater);
+    }
+    if f >= MAX_EXCL_F {
+        return Some(std::cmp::Ordering::Less);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let trunc = f.trunc() as i64;
+    let ord = i.cmp(&trunc);
+    if ord != std::cmp::Ordering::Equal {
+        return Some(ord);
+    }
+    let frac = f.fract();
+    if frac == 0.0 {
+        Some(std::cmp::Ordering::Equal)
+    } else if frac > 0.0 {
+        Some(std::cmp::Ordering::Less)
+    } else {
+        Some(std::cmp::Ordering::Greater)
     }
 }
 
@@ -1670,13 +2511,30 @@ mod tests {
             "9999-12-31T23:59:59.999999"
         );
         assert_eq!(Date::MIN.to_string(), "0001-01-01");
+        assert_eq!(
+            TimestampMicros::parse("2024-10-04 12:00:00").unwrap(),
+            TimestampMicros::parse("2024-10-04T12:00:00").unwrap()
+        );
+        assert_eq!(
+            TimestampMicros::parse("2024-10-04T12:00:00.5Z").unwrap(),
+            TimestampMicros::parse("2024-10-04T12:00:00.5").unwrap()
+        );
+        assert_eq!(
+            TimestampMicros::parse("2024-10-04 12:00:00+00:00").unwrap(),
+            TimestampMicros::parse("2024-10-04T12:00:00").unwrap()
+        );
+        assert_eq!(
+            TimestampMicros::parse("2024-10-04 12:00:00+00").unwrap(),
+            TimestampMicros::parse("2024-10-04T12:00:00").unwrap()
+        );
         for bad in [
             "2024-10-04",
             "2024-10-04T24:00:00",
             "2024-10-04T12:60:00",
             "2024-10-04T12:00:00.",
             "2024-10-04T12:00:00.1234567",
-            "2024-10-04 12:00:00",
+            "2024-10-04T12:00:00+02:00",
+            "2024-10-04X12:00:00",
         ] {
             assert!(TimestampMicros::parse(bad).is_err(), "{bad:?}");
         }
@@ -1886,5 +2744,221 @@ mod tests {
             prop_assert_eq!(Date::from_ymd(y, m, dd), Ok(d));
             prop_assert_eq!(Date::parse(&d.to_string()), Ok(d));
         }
+    }
+
+    #[test]
+    fn decimal_arithmetic_and_rounding() {
+        let d = |s: &str, sc: u8| Decimal::parse(s, sc).unwrap();
+        assert_eq!(
+            d("12.50", 2)
+                .checked_add_mixed(d("0.125", 3))
+                .unwrap()
+                .to_string(),
+            "12.625"
+        );
+        assert_eq!(
+            d("12.50", 2)
+                .checked_sub_mixed(d("20.0", 1))
+                .unwrap()
+                .to_string(),
+            "-7.50"
+        );
+        assert_eq!(
+            d("0.10", 2)
+                .checked_mul_mixed(d("0.20", 2))
+                .unwrap()
+                .to_string(),
+            "0.0200"
+        );
+        // Scale sum > 18 rounds half away from zero to 18 digits.
+        assert_eq!(
+            d("0.1234567890", 10)
+                .checked_mul_mixed(d("0.1234567890", 10))
+                .unwrap()
+                .to_string(),
+            "0.015241578750190521"
+        );
+        assert_eq!(
+            d("10.00", 2)
+                .checked_div_mixed(d("3", 0))
+                .unwrap()
+                .to_string(),
+            "3.333333"
+        );
+        assert_eq!(
+            d("2.00", 2)
+                .checked_div_mixed(d("3", 0))
+                .unwrap()
+                .to_string(),
+            "0.666667"
+        );
+        assert_eq!(
+            d("-2.00", 2)
+                .checked_div_mixed(d("3", 0))
+                .unwrap()
+                .to_string(),
+            "-0.666667"
+        );
+        assert_eq!(
+            d("10.50", 2)
+                .checked_rem_mixed(d("3", 0))
+                .unwrap()
+                .to_string(),
+            "1.50"
+        );
+        assert!(d("1", 0).checked_div_mixed(d("0", 0)).is_err());
+        assert!(d("1", 0).checked_rem_mixed(d("0", 0)).is_err());
+        assert!(matches!(
+            Decimal::new(MAX_UNITS, 0)
+                .unwrap()
+                .checked_add_mixed(d("1", 0)),
+            Err(Error::NumericOverflow)
+        ));
+        // ROUND half away from zero, FLOOR, CEIL.
+        assert_eq!(d("2.50", 2).round(0).unwrap().to_string(), "3");
+        assert_eq!(d("-2.50", 2).round(0).unwrap().to_string(), "-3");
+        assert_eq!(d("123.456", 3).round(2).unwrap().to_string(), "123.46");
+        assert_eq!(d("125.4", 1).round(-1).unwrap().to_string(), "130");
+        assert_eq!(d("12.50", 2).floor().unwrap().to_string(), "12");
+        assert_eq!(d("-12.50", 2).floor().unwrap().to_string(), "-13");
+        assert_eq!(d("12.50", 2).ceil().unwrap().to_string(), "13");
+        assert_eq!(d("-12.50", 2).ceil().unwrap().to_string(), "-12");
+    }
+
+    #[test]
+    fn mixed_numeric_cmp_and_coercion() {
+        use std::cmp::Ordering;
+        // Exact i64 vs f64 near 2^53 and i64 extremes.
+        assert_eq!(
+            Value::Int64(9_007_199_254_740_993)
+                .sql_cmp_mixed(&Value::float(9_007_199_254_740_992.0))
+                .unwrap(),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            Value::Int64(1).sql_cmp_mixed(&Value::float(1.5)).unwrap(),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            Value::Int64(-1).sql_cmp_mixed(&Value::float(-1.5)).unwrap(),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            Value::Int64(i64::MIN)
+                .sql_cmp_mixed(&Value::float(i64::MIN as f64))
+                .unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            Value::Int64(i64::MAX)
+                .sql_cmp_mixed(&Value::float(9_223_372_036_854_775_808.0))
+                .unwrap(),
+            Some(Ordering::Less)
+        );
+        // Exact i64 vs Decimal.
+        assert_eq!(
+            Value::Int64(10)
+                .sql_cmp_mixed(&Value::decimal(1000, 2).unwrap())
+                .unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            Value::Int64(10)
+                .sql_cmp_mixed(&Value::decimal(1001, 2).unwrap())
+                .unwrap(),
+            Some(Ordering::Less)
+        );
+        // Decimal vs Float64.
+        assert_eq!(
+            Value::decimal(1010, 2)
+                .unwrap()
+                .sql_cmp_mixed(&Value::float(10.1))
+                .unwrap(),
+            Some(Ordering::Equal)
+        );
+        // Numeric promotion lattice in common_type and coerce_to_type.
+        assert_eq!(DataType::Int64.common_type(dec(10, 2)), Some(dec(18, 2)));
+        assert_eq!(
+            DataType::Int64.common_type(DataType::Float64),
+            Some(DataType::Float64)
+        );
+        assert_eq!(
+            dec(10, 2).common_type(DataType::Float64),
+            Some(DataType::Float64)
+        );
+        assert_eq!(
+            Value::Int64(42).coerce_to_type(dec(10, 2)).unwrap(),
+            Value::decimal(4_200, 2).unwrap()
+        );
+        assert_eq!(
+            Value::Int64(42).coerce_to_type(DataType::Float64).unwrap(),
+            Value::float(42.0)
+        );
+        assert_eq!(
+            Value::decimal(125, 2)
+                .unwrap()
+                .coerce_to_type(DataType::Float64)
+                .unwrap(),
+            Value::float(1.25)
+        );
+        // Lossless cmp literal coercion preserves pushdown for float_col > 0 and rejects int_col > 1.5.
+        assert_eq!(
+            Value::Int64(0).try_coerce_cmp_literal(DataType::Float64),
+            Some(Value::float(0.0))
+        );
+        assert_eq!(
+            Value::float(1.5).try_coerce_cmp_literal(DataType::Int64),
+            None
+        );
+        assert_eq!(
+            Value::float(2.0).try_coerce_cmp_literal(DataType::Int64),
+            Some(Value::Int64(2))
+        );
+        assert_eq!(
+            Value::Int64(9_007_199_254_740_993).try_coerce_cmp_literal(DataType::Float64),
+            None
+        );
+    }
+
+    #[test]
+    fn date_trunc_and_extract_fields() {
+        let ts = TimestampMicros::parse("2024-10-04 15:23:45.123456").unwrap();
+        assert_eq!(
+            ts.date_trunc("year").unwrap().to_string(),
+            "2024-01-01T00:00:00"
+        );
+        assert_eq!(
+            ts.date_trunc("quarter").unwrap().to_string(),
+            "2024-10-01T00:00:00"
+        );
+        assert_eq!(
+            ts.date_trunc("month").unwrap().to_string(),
+            "2024-10-01T00:00:00"
+        );
+        // 2024-10-04 is Friday -> ISO week Monday is 2024-09-30.
+        assert_eq!(
+            ts.date_trunc("week").unwrap().to_string(),
+            "2024-09-30T00:00:00"
+        );
+        assert_eq!(
+            ts.date_trunc("hour").unwrap().to_string(),
+            "2024-10-04T15:00:00"
+        );
+        assert_eq!(
+            ts.date_trunc("minute").unwrap().to_string(),
+            "2024-10-04T15:23:00"
+        );
+        assert_eq!(ts.extract_field("year").unwrap(), 2024.0);
+        assert_eq!(ts.extract_field("quarter").unwrap(), 4.0);
+        assert_eq!(ts.extract_field("month").unwrap(), 10.0);
+        assert_eq!(ts.extract_field("day").unwrap(), 4.0);
+        assert_eq!(ts.extract_field("dow").unwrap(), 5.0);
+        assert_eq!(ts.extract_field("isodow").unwrap(), 5.0);
+        assert_eq!(ts.extract_field("week").unwrap(), 40.0);
+        assert_eq!(ts.extract_field("hour").unwrap(), 15.0);
+        assert_eq!(ts.extract_field("minute").unwrap(), 23.0);
+        assert!((ts.extract_field("second").unwrap() - 45.123456).abs() < 1e-9);
+        assert!(ts.date_trunc("bogus").is_err());
+        assert!(ts.extract_field("bogus").is_err());
     }
 }

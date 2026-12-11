@@ -123,10 +123,17 @@ fn infer_expr_type(
         | SqlExpr::InSet { .. }
         | SqlExpr::Exists { .. } => Some(DataType::Bool),
         SqlExpr::Neg(a) => infer_expr_type(a, scope, params),
-        SqlExpr::BinOp(_, a, b) => fold_common_types([
-            infer_expr_type(a, scope, params),
-            infer_expr_type(b, scope, params),
-        ]),
+        SqlExpr::BinOp(op, a, b) => {
+            let la = infer_expr_type(a, scope, params);
+            let rb = infer_expr_type(b, scope, params);
+            match (la, rb) {
+                (Some(x), Some(y)) => {
+                    x.arith_result(y, matches!(op, crate::parser::SqlArithOp::Div))
+                }
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
         SqlExpr::Case {
             branches,
             else_expr,
@@ -143,13 +150,30 @@ fn infer_expr_type(
         ),
         SqlExpr::Func { name, args } => match name.as_str() {
             "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
-            "JSON_FLOAT" | "BM25" => Some(DataType::Float64),
+            "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" => Some(DataType::Float64),
             "JSON_BOOL" | "FTS_MATCH" | "FTS_MATCH_COLS" => Some(DataType::Bool),
             "JSON_EXTRACT" => Some(DataType::Json),
-            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" => {
-                Some(DataType::Text)
+            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" | "CONCAT_OP"
+            | "CONCAT" => Some(DataType::Text),
+            "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => DataType::from_sql_name("TIMESTAMP"),
+            "CURRENT_DATE" => DataType::from_sql_name("DATE"),
+            "COALESCE" | "MOD" => {
+                fold_common_types(args.iter().map(|a| infer_expr_type(a, scope, params)))
             }
-            "COALESCE" => fold_common_types(args.iter().map(|a| infer_expr_type(a, scope, params))),
+            "ROUND" => {
+                let digits = match args.get(1) {
+                    None => None,
+                    Some(SqlExpr::Literal(Value::Int64(d))) => Some(*d),
+                    Some(_) => Some(18),
+                };
+                args.first()
+                    .and_then(|a| infer_expr_type(a, scope, params))
+                    .and_then(|dt| dt.round_result(digits))
+            }
+            "FLOOR" | "CEIL" | "CEILING" => args
+                .first()
+                .and_then(|a| infer_expr_type(a, scope, params))
+                .and_then(|dt| dt.round_result(None)),
             "ABS" | "NULLIF" => args.first().and_then(|a| infer_expr_type(a, scope, params)),
             _ => None,
         },

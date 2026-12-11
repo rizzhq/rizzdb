@@ -296,7 +296,7 @@ pub enum SqlArg {
     Param(usize),
 }
 
-/// Binary arithmetic operator in `UPDATE SET` expressions.
+/// Binary arithmetic operator in `SELECT` and `UPDATE SET` expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlArithOp {
     /// `+`
@@ -307,6 +307,8 @@ pub enum SqlArithOp {
     Mul,
     /// `/`
     Div,
+    /// `%`
+    Mod,
 }
 
 /// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment.
@@ -1092,6 +1094,7 @@ impl Parser {
             let op = match self.peek() {
                 Some(Token::Star) => SqlArithOp::Mul,
                 Some(Token::Slash) => SqlArithOp::Div,
+                Some(Token::Percent) => SqlArithOp::Mod,
                 _ => break,
             };
             self.pos += 1;
@@ -1525,7 +1528,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<SqlExpr> {
-        let lhs = self.parse_additive()?;
+        let lhs = self.parse_concat()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             self.expect_kw("NULL")?;
@@ -1545,7 +1548,7 @@ impl Parser {
                 return self.parse_in_list(lhs, true);
             }
             if self.eat_kw("LIKE") {
-                let pattern = self.parse_additive()?;
+                let pattern = self.parse_concat()?;
                 return Ok(SqlExpr::Like {
                     expr: Box::new(lhs),
                     pattern: Box::new(pattern),
@@ -1561,7 +1564,7 @@ impl Parser {
             return self.parse_in_list(lhs, false);
         }
         if self.eat_kw("LIKE") {
-            let pattern = self.parse_additive()?;
+            let pattern = self.parse_concat()?;
             return Ok(SqlExpr::Like {
                 expr: Box::new(lhs),
                 pattern: Box::new(pattern),
@@ -1579,7 +1582,7 @@ impl Parser {
         };
         if let Some(op) = op {
             self.pos += 1;
-            let rhs = self.parse_additive()?;
+            let rhs = self.parse_concat()?;
             Ok(SqlExpr::Cmp(op, Box::new(lhs), Box::new(rhs)))
         } else {
             Ok(lhs)
@@ -1587,9 +1590,9 @@ impl Parser {
     }
 
     fn parse_between(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
-        let low = self.parse_additive()?;
+        let low = self.parse_concat()?;
         self.expect_kw("AND")?;
-        let high = self.parse_additive()?;
+        let high = self.parse_concat()?;
         let pred = SqlExpr::And(
             Box::new(SqlExpr::Cmp(
                 CmpOp::Ge,
@@ -1621,7 +1624,7 @@ impl Parser {
         }
         let mut items = Vec::new();
         loop {
-            let item = self.parse_additive()?;
+            let item = self.parse_concat()?;
             items.push(SqlExpr::Cmp(
                 CmpOp::Eq,
                 Box::new(lhs.clone()),
@@ -1638,6 +1641,21 @@ impl Parser {
         } else {
             expr
         })
+    }
+
+    fn parse_concat(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_additive()?;
+        let mut chain = 0usize;
+        while self.consume_if(&Token::Concat) {
+            chain += 1;
+            self.check_chain(chain)?;
+            let rhs = self.parse_additive()?;
+            lhs = SqlExpr::Func {
+                name: "CONCAT_OP".to_owned(),
+                args: vec![lhs, rhs],
+            };
+        }
+        Ok(lhs)
     }
 
     fn parse_additive(&mut self) -> Result<SqlExpr> {
@@ -1668,6 +1686,7 @@ impl Parser {
             let op = match self.peek() {
                 Some(Token::Star) => Some(SqlArithOp::Mul),
                 Some(Token::Slash) => Some(SqlArithOp::Div),
+                Some(Token::Percent) => Some(SqlArithOp::Mod),
                 _ => None,
             };
             let Some(op) = op else {
@@ -1857,6 +1876,31 @@ impl Parser {
             return Ok(SqlExpr::Cast {
                 expr: Box::new(expr),
                 data_type,
+            });
+        }
+        if self.is_kw("EXTRACT") && self.peek_next() == Some(&Token::LParen) {
+            self.pos += 2;
+            let field = self.parse_ident()?;
+            self.expect_kw("FROM")?;
+            let source = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Func {
+                name: "EXTRACT".to_owned(),
+                args: vec![SqlExpr::Literal(Value::text(&field)), source],
+            });
+        }
+        if self.is_kw("CURRENT_TIMESTAMP") && self.peek_next() != Some(&Token::LParen) {
+            self.pos += 1;
+            return Ok(SqlExpr::Func {
+                name: "CURRENT_TIMESTAMP".to_owned(),
+                args: Vec::new(),
+            });
+        }
+        if self.is_kw("CURRENT_DATE") && self.peek_next() != Some(&Token::LParen) {
+            self.pos += 1;
+            return Ok(SqlExpr::Func {
+                name: "CURRENT_DATE".to_owned(),
+                args: Vec::new(),
             });
         }
         if let Some(&Token::Param(idx)) = self.peek() {

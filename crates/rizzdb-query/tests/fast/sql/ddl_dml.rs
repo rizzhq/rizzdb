@@ -202,9 +202,15 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
         "unexpected error: {err:?}"
     );
 
-    // Strict typing (no implicit Int64 <-> Float64 comparison).
-    let err = execute_sql(&engine, "SELECT id FROM t WHERE id = 1.0").unwrap_err();
+    // Strict typing across non-numeric types (no implicit Int64 <-> Text comparison);
+    // numeric comparison Int64 <-> Float64 coerces losslessly.
+    let err = execute_sql(&engine, "SELECT id FROM t WHERE id = '1'").unwrap_err();
     assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+    let coerced = execute_sql(&engine, "SELECT id FROM t WHERE id = 1.0").unwrap();
+    let SqlResult::Query(rs) = coerced else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(1)]]);
 
     // Ambiguous unqualified column in self-join is refused.
     let err = execute_sql(&engine, "SELECT id FROM t a INNER JOIN t b ON a.id = b.id").unwrap_err();
