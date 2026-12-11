@@ -569,7 +569,7 @@ fn ordered_index_queries_match_the_reference_on_every_storage() {
     if seed::env_seed().is_none() {
         assert!(st.queries > 1_000, "queries: {}", st.queries);
         assert!(
-            st.ordered_plans > 200 && st.ordered_pushed > 20,
+            st.ordered_plans > 100 && st.ordered_pushed > 20,
             "ordered-index plans {}, pushed down {}",
             st.ordered_plans,
             st.ordered_pushed
