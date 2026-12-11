@@ -1,7 +1,7 @@
 ---
 id: MS-0020
 title: "PostgreSQL core SQL, poolers, and ORM compatibility"
-status: active
+status: in-review
 created: 2026-12-11
 ---
 
@@ -72,3 +72,94 @@ In scope: core OLTP/ORM SQL features, pgwire streaming & pooler commands, `COPY 
 `pg_catalog` / `information_schema` introspection, and real-world ORM compatibility verification.
 Out of scope (deferred to `MS-0023`): `RIGHT`/`FULL` outer joins, correlated/`EXISTS` subqueries,
 `VIEW`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), `WITH RECURSIVE`, and window functions.
+
+## Outcome
+
+All four exit criteria are met (`status: in-review`, ready for user sign-off):
+
+- **E1 (All 8 milestone issues done) — MET:**
+  - `ISS-2wpb` (`a90954b`): Streaming `DataRow` framing for `SELECT` (Simple & Extended Query),
+    pooler session GUCs (`SET`/`SHOW`/`RESET ALL`/`DISCARD ALL`/`DEALLOCATE`/`LISTEN`/`UNLISTEN`/
+    `NOTIFY`), and `sqlx::PgPool` + `psycopg_pool` E2E coverage.
+  - `ISS-e62k` (`5ac88f6`): PostgreSQL `COPY ... FROM STDIN` (`text` and `csv`) over pgwire with
+    bounded batching, `DEFAULT`/`CHECK`/`UNIQUE`/`FK` enforcement, and `psycopg` v3 `copy()` +
+    `psql \copy` E2E tests.
+  - `ISS-ts8q` (`55acb2b`): 128-bit `Decimal` arithmetic (`+`/`-`/`*`/`/`/`%`), implicit numeric
+    coercion, `||`, `DATE`/`TIMESTAMP` scalar functions, and SQLite/PostgreSQL differential tests
+    (`ADR-0010` and `ADR-0026` amended).
+  - `ISS-fwmy` (`bc2c564`): `INSERT ... SELECT`, arbitrary `VALUES`/`SET` expressions, persisted
+    column `DEFAULT` and `CHECK` constraints (`ADR-0056`), SQL `SAVEPOINT` / `RELEASE` /
+    `ROLLBACK TO`, and embedded `BEGIN`/`COMMIT`/`ROLLBACK`.
+  - `ISS-r6mz` (`b0c6438`): `INSERT ... ON CONFLICT DO NOTHING | DO UPDATE` (`EXCLUDED.*`, `WHERE`)
+    and `RETURNING` on `INSERT`/`UPDATE`/`DELETE` across embedded and pgwire.
+  - `ISS-47m6` (`50c3f04`): `FOREIGN KEY` constraints (`RESTRICT`, `NO ACTION`, `CASCADE`,
+    `SET NULL`) persisted in catalog (`ADR-0056` amended), enforced atomically under MVCC with
+    SQLite differential tests.
+  - `ISS-c4ve` (`f693848`): Virtual `pg_catalog` and `information_schema` overlay (`ADR-0057`),
+    `UNION [ALL]`, `VALUES` query branches, correlated subqueries, `generate_series`, `::regclass`,
+    and `psql 16` `\dt`/`\dn`/`\di`/`\d` introspection.
+  - `ISS-gfb5` (`a206f64`): Repeatable 6-suite live-server ORM compatibility harness
+    (`scripts/verify-orm-compat.py`), fixing real-world dialect/protocol gaps (`SHOW TRANSACTION
+    ISOLATION LEVEL`, DDL inside `BEGIN ... COMMIT`, parameterized/expression `LIMIT`/`OFFSET`,
+    3-part `schema.table.column`, `LIKE ... ESCAPE`, `to_regtype`/`to_regclass`/`json_build_object`,
+    `SERIAL`, string-literal `DEFAULT` coercion).
+  - **Closeout-gate (`nightly.yml`) fixes (`bce95ed`):** Fixed `ClientStream::try_clone_tcp`
+    leaking `O_NONBLOCK` onto the shared socket descriptor (which failed `macos-smoke` on streaming
+    send-buffer backpressure), and added synchronous empty-table ordered index creation
+    (`Engine::create_ordered_index_on_empty_table`) for `CREATE TABLE (... UNIQUE ...)` so immediate
+    DML never races with a background `IndexReady` catalog bump (`lsm-tiny` & `storage-column`).
+- **E2 (Streaming pgwire & `COPY FROM STDIN`) — MET:**
+  - Bounded-memory streaming verified under a 512 KiB query budget on 2,500 × 1.5 KiB (~3.75 MiB)
+    result sets across Simple and Extended Query, plus `sqlx::PgPool` and `psycopg_pool` E2E tests.
+  - 400k-row local release `rizzdb-server` benchmark (3-run median): `COPY FROM STDIN` achieved
+    **6.33× speedup** (`text`) and **6.42× speedup** (`csv`) over 500-row `INSERT` batches
+    (target: `≥ 2×`).
+- **E3 (Real-world ORM & PostgreSQL software compatibility suite) — MET:**
+  - Executed `scripts/verify-orm-compat.py` against live `target/release/rizzdb-server`:
+    - `sqlalchemy-upstream`: **111 passed**, 40 skipped (35 upstream-skipped + 5 deselected PK-less
+      or parenthesized-`UNION` tests), **0 failed** (4.18 s).
+    - `sqlalchemy-orm`: **9 passed**, 3 skipped (`get_pk_constraint`, `get_unique_constraints`,
+      `get_indexes` -> tracked in `ISS-bkqg`), **0 failed** (0.55 s).
+    - `drizzle` (Drizzle ORM 0.45.4 + `pg.Pool`): **9 passed**, 0 skipped, **0 failed** (1.11 s).
+    - `sqlx` (`sqlx::PgPool`): **6 passed**, 0 skipped, **0 failed** (52.07 s).
+    - `psql` (`psql 16`): **9 passed**, 0 skipped, **0 failed** (0.15 s).
+    - `psycopg` (`psycopg 3.3` + `psycopg_pool`): **5 passed**, 0 skipped, **0 failed** (0.14 s).
+    - **Total: 149 passed, 43 skipped, 0 failed.**
+  - Remaining discovered gaps filed/mapped: `ISS-bkqg` (`MS-0023`, `array_agg(... ORDER BY ...)` +
+    `unnest`/`generate_subscripts` SRFs) and `ISS-hxbe` (`MS-0023`, parenthesized `UNION` branches).
+- **E4 (Green closeout & triage) — MET (pending user sign-off on 2 suggestions):**
+  - Push CI green on every commit through `bce95ed` (`CI` `48861061781`, `Deploy demo`
+    `48861470883`, `PG Drivers E2E` `48861061862`; `Records` `48857929293` and `Scripts`
+    `48857929379` on `a206f64`).
+  - Full `nightly.yml` run `48861088559` on `bce95ed` — **7/7 matrix jobs green**:
+    `pg-drivers` (1m17s), `fuzz-smoke` (4m52s), `differentials` (5m21s), `macos-smoke` (42s),
+    `full` (20m54s, including `loom`, `clippy --release`, `rustdoc --all-features`, `bench-plain`,
+    `--no-default-features`, single-crate checks), `storage-column` (24m14s), and `lsm-tiny`
+    (24m21s).
+  - 2 open entries in [docs/suggestions.md](../suggestions.md) have proposed dispositions ready for
+    user triage at milestone close (`ExtClient` `set_nodelay(true)` quick fix; `CREATE TABLE UNIQUE`
+    race already resolved by `bce95ed`).
+- **ADRs added / amended:** Added `ADR-0056` (amended in `ISS-47m6`) and `ADR-0057`; amended
+  `ADR-0010` and `ADR-0026`.
+
+## Retrospective
+
+- **What went well:** Continuous sequential execution across all 8 issues kept momentum high and
+  surfaced tight cross-layer integration early. Running unmodified upstream
+  `sqlalchemy.testing.suite`, real Drizzle ORM, `sqlx`, `psql 16`, and `psycopg` against a live
+  release server in `ISS-gfb5` uncovered a dozen subtle real-world dialect quirks (3-part
+  identifiers, `LIKE ... ESCAPE`, DDL inside `BEGIN ... COMMIT`, parameterized `LIMIT`/`OFFSET`,
+  `SHOW TRANSACTION ISOLATION LEVEL`) that synthetic unit tests would have missed.
+- **Friction & lessons learned:** Running the full 7-job `nightly.yml` gate on the final commit
+  paid off immediately — `macos-smoke` exposed a subtle POSIX `dup()` `O_NONBLOCK` leak in
+  `ClientStream::try_clone_tcp` hidden by Linux's large loopback `SO_SNDBUF`, and `lsm-tiny` /
+  `storage-column` exposed the `CREATE TABLE (... UNIQUE ...)` async `IndexReady` `SchemaChanged`
+  race. Fixing both at the root cause strengthened `rizzdb-server` and `rizzdb-txn` for every user.
+- **DX / CI / monolith / ADR check:** `ADR-0026` single type-dispatch and `ADR-0056`/`ADR-0057`
+  records are up to date; `scripts/verify-orm-compat.py` is repeatable and passes `check-scripts.py`.
+  `crates/rizzdb-query/src/sql/mod.rs` and `crates/rizzdb-query/src/sql/expr_eval.rs` grew
+  noticeably across `MS-0020` and are worth modularizing opportunistically when touched in `MS-0023`.
+- **Recommendation:** After closing `MS-0020` (and applying the 2 triaged suggestion decisions),
+  proceed to the next planned milestone (`MS-0024` hosted deployment / `demo-shop` decoupling onto
+  `rizzdb-server`, which directly builds on `ISS-2wpb` and `ISS-e62k`, or `MS-0022` / `MS-0023` per
+  user priority).

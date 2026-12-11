@@ -46,7 +46,7 @@ production readiness.
   coercion, `DEFAULT`/`CHECK`/`UNIQUE`/`FOREIGN KEY` (`RESTRICT`/`CASCADE`/`SET NULL`),
   `INSERT ... SELECT`, `INSERT ... ON CONFLICT`, `RETURNING`, `UNION [ALL]`, CTEs, correlated
   subqueries, `COPY FROM STDIN` (`text`/`csv`), and virtual `pg_catalog`/`information_schema`
-  introspection ([ADR-0057](docs/adr/0057-virtual-pg-catalog-and-information-schema-overlay.md))
+  introspection ([ADR-0057](docs/adr/0057-virtual-pg-catalog-and-information-schema-views.md))
   verified against live SQLAlchemy, Drizzle, `sqlx`, `psql`, and `psycopg` via
   `scripts/verify-orm-compat.py`.
 - **Per-table authoritative storage:** Choose `row` or `column` LSM storage per table at
