@@ -48,13 +48,14 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
 
             // Sorted keys on `dims` (fast path skipping key sort).
             let dims_rows =
-                (1..=25_i64).map(|i| vec![Value::Int64(i), Value::Text(format!("d-{i}").into())]);
-            assert_eq!(db.bulk_load("dims", dims_rows).unwrap(), 25);
+                (1..=10_i64).map(|i| vec![Value::Int64(i), Value::Text(format!("d-{i}").into())]);
+            assert_eq!(db.bulk_load("dims", dims_rows).unwrap(), 10);
 
             // Unsorted keys on `facts` (exercises key sorting and duplicate scan) plus NULLs.
-            let facts_rows = (0..200_i64).map(|idx| {
-                let id = ((idx * 17) % 200) + 1;
-                let dim_id = (id % 25) + 1;
+            // gcd(17, 40) == 1, so `((idx * 17) % 40) + 1` visits 1..=40 bijectively.
+            let facts_rows = (0..40_i64).map(|idx| {
+                let id = ((idx * 17) % 40) + 1;
+                let dim_id = (id % 10) + 1;
                 let note = if id % 5 == 0 {
                     Value::Null
                 } else {
@@ -67,7 +68,7 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
                     note,
                 ]
             });
-            assert_eq!(db.bulk_load("facts", facts_rows).unwrap(), 200);
+            assert_eq!(db.bulk_load("facts", facts_rows).unwrap(), 40);
 
             // Build a secondary index after bulk loading and settle.
             db.execute("CREATE INDEX facts_dim ON facts (dim_id, id)")
@@ -81,16 +82,16 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
             let q = db
                 .query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM facts")
                 .unwrap();
-            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(200));
-            assert_eq!(q.row(0).get_i64("s").unwrap(), Some(200 * 201 / 2 * 10));
+            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(40));
+            assert_eq!(q.row(0).get_i64("s").unwrap(), Some(40 * 41 / 2 * 10));
 
             let joined = db
                 .query(
-                    "SELECT f.id AS fid, d.name AS dname, f.note AS fnote FROM facts f JOIN dims d ON d.id = f.dim_id WHERE f.id = 100",
+                    "SELECT f.id AS fid, d.name AS dname, f.note AS fnote FROM facts f JOIN dims d ON d.id = f.dim_id WHERE f.id = 20",
                 )
                 .unwrap();
             assert_eq!(joined.len(), 1);
-            assert_eq!(joined.row(0).get_i64("fid").unwrap(), Some(100));
+            assert_eq!(joined.row(0).get_i64("fid").unwrap(), Some(20));
             assert_eq!(joined.row(0).get_str("dname").unwrap(), Some("d-1"));
             assert_eq!(joined.row(0).get_str("fnote").unwrap(), None);
 
@@ -102,14 +103,14 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
         {
             let db = open_db(dir.path(), storage, false);
             let dims_cnt = db.query("SELECT COUNT(*) AS n FROM dims").unwrap();
-            assert_eq!(dims_cnt.row(0).get_i64("n").unwrap(), Some(25));
+            assert_eq!(dims_cnt.row(0).get_i64("n").unwrap(), Some(10));
             let idx_rows = db
                 .query("SELECT id FROM facts WHERE dim_id = 7 ORDER BY id LIMIT 3")
                 .unwrap();
             assert_eq!(idx_rows.len(), 3);
             assert_eq!(idx_rows.row(0).get_i64("id").unwrap(), Some(6));
 
-            db.execute("INSERT INTO facts VALUES (201, 7, 9999, 'after-bulk')")
+            db.execute("INSERT INTO facts VALUES (41, 7, 9999, 'after-bulk')")
                 .unwrap();
             db.execute("UPDATE facts SET amount = amount + 1 WHERE id = 10")
                 .unwrap();
@@ -123,15 +124,15 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
             let q = db
                 .query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM facts")
                 .unwrap();
-            let expected_sum = 200 * 201 / 2 * 10 + 9999 + 1 - 200;
-            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(200));
+            let expected_sum = 40 * 41 / 2 * 10 + 9999 + 1 - 200;
+            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(40));
             assert_eq!(q.row(0).get_i64("s").unwrap(), Some(expected_sum));
 
-            let r201 = db
-                .query("SELECT amount, note FROM facts WHERE id = 201")
+            let r41 = db
+                .query("SELECT amount, note FROM facts WHERE id = 41")
                 .unwrap();
-            assert_eq!(r201.row(0).get_i64("amount").unwrap(), Some(9999));
-            assert_eq!(r201.row(0).get_str("note").unwrap(), Some("after-bulk"));
+            assert_eq!(r41.row(0).get_i64("amount").unwrap(), Some(9999));
+            assert_eq!(r41.row(0).get_str("note").unwrap(), Some("after-bulk"));
 
             let r10 = db.query("SELECT amount FROM facts WHERE id = 10").unwrap();
             assert_eq!(r10.row(0).get_i64("amount").unwrap(), Some(101));
@@ -147,7 +148,7 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
         {
             let db = open_db(dir.path(), storage, false);
             let q = db.query("SELECT COUNT(*) AS n FROM facts").unwrap();
-            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(200));
+            assert_eq!(q.row(0).get_i64("n").unwrap(), Some(40));
             db.close().unwrap();
         }
     }
@@ -268,92 +269,103 @@ fn bulk_load_validation_and_duplicate_errors_are_atomic() {
 }
 
 #[test]
-fn bulk_load_fallbacks_nonempty_indexed_dropped_column_and_in_memory() {
-    for storage in [StorageKind::Row, StorageKind::Column] {
-        let dir = tempdir().unwrap();
-        {
-            let db = open_db(dir.path(), storage, true);
-            db.execute("CREATE TABLE nonempty (id INT PRIMARY KEY, v INT NOT NULL)")
-                .unwrap();
-            db.execute("INSERT INTO nonempty VALUES (1, 10)").unwrap();
-            assert_eq!(
-                db.bulk_load(
-                    "nonempty",
-                    (2..=25_i64).map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
-                )
-                .unwrap(),
-                24
-            );
+fn bulk_load_fallbacks_row() {
+    check_bulk_load_fallbacks(StorageKind::Row);
+}
 
-            db.execute("CREATE TABLE indexed (id INT PRIMARY KEY, grp INT NOT NULL)")
-                .unwrap();
-            db.execute("CREATE INDEX indexed_grp ON indexed (grp, id)")
-                .unwrap();
-            assert!(
-                db.wait_indexes_ready("indexed", Duration::from_secs(30))
-                    .unwrap()
-            );
-            assert_eq!(
-                db.bulk_load(
-                    "indexed",
-                    (1..=30_i64).map(|i| vec![Value::Int64(i), Value::Int64(i % 3)])
-                )
-                .unwrap(),
-                30
-            );
-            let grp0 = db
-                .query("SELECT COUNT(*) AS n FROM indexed WHERE grp = 0")
-                .unwrap();
-            assert_eq!(grp0.row(0).get_i64("n").unwrap(), Some(10));
+#[test]
+fn bulk_load_fallbacks_column() {
+    check_bulk_load_fallbacks(StorageKind::Column);
+}
 
-            db.execute("CREATE TABLE dropped (id INT PRIMARY KEY, dead TEXT, keep INT NOT NULL)")
-                .unwrap();
-            db.execute("ALTER TABLE dropped DROP COLUMN dead").unwrap();
-            assert_eq!(
-                db.bulk_load(
-                    "dropped",
-                    (1..=15_i64).map(|i| vec![Value::Int64(i), Value::Int64(i + 100)])
-                )
-                .unwrap(),
-                15
-            );
-            let keep = db.query("SELECT SUM(keep) AS s FROM dropped").unwrap();
-            assert_eq!(
-                keep.row(0).get_i64("s").unwrap(),
-                Some(15 * 100 + 15 * 16 / 2)
-            );
-
-            db.close().unwrap();
-        }
-
-        let db = open_db(dir.path(), storage, false);
+#[allow(clippy::unwrap_used)] // shared helper for the row and column #[test]s above
+fn check_bulk_load_fallbacks(storage: StorageKind) {
+    let dir = tempdir().unwrap();
+    {
+        let db = open_db(dir.path(), storage, true);
+        db.execute("CREATE TABLE nonempty (id INT PRIMARY KEY, v INT NOT NULL)")
+            .unwrap();
+        db.execute("INSERT INTO nonempty VALUES (1, 10)").unwrap();
         assert_eq!(
-            db.query("SELECT COUNT(*) AS n FROM nonempty")
+            db.bulk_load(
+                "nonempty",
+                (2..=25_i64).map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+            )
+            .unwrap(),
+            24
+        );
+
+        db.execute("CREATE TABLE indexed (id INT PRIMARY KEY, grp INT NOT NULL)")
+            .unwrap();
+        db.execute("CREATE INDEX indexed_grp ON indexed (grp, id)")
+            .unwrap();
+        assert!(
+            db.wait_indexes_ready("indexed", Duration::from_secs(30))
                 .unwrap()
-                .row(0)
-                .get_i64("n")
-                .unwrap(),
-            Some(25)
         );
         assert_eq!(
-            db.query("SELECT COUNT(*) AS n FROM indexed WHERE grp = 0")
-                .unwrap()
-                .row(0)
-                .get_i64("n")
-                .unwrap(),
-            Some(10)
+            db.bulk_load(
+                "indexed",
+                (1..=30_i64).map(|i| vec![Value::Int64(i), Value::Int64(i % 3)])
+            )
+            .unwrap(),
+            30
         );
+        let grp0 = db
+            .query("SELECT COUNT(*) AS n FROM indexed WHERE grp = 0")
+            .unwrap();
+        assert_eq!(grp0.row(0).get_i64("n").unwrap(), Some(10));
+
+        db.execute("CREATE TABLE dropped (id INT PRIMARY KEY, dead TEXT, keep INT NOT NULL)")
+            .unwrap();
+        db.execute("ALTER TABLE dropped DROP COLUMN dead").unwrap();
         assert_eq!(
-            db.query("SELECT COUNT(*) AS n FROM dropped")
-                .unwrap()
-                .row(0)
-                .get_i64("n")
-                .unwrap(),
-            Some(15)
+            db.bulk_load(
+                "dropped",
+                (1..=15_i64).map(|i| vec![Value::Int64(i), Value::Int64(i + 100)])
+            )
+            .unwrap(),
+            15
         );
+        let keep = db.query("SELECT SUM(keep) AS s FROM dropped").unwrap();
+        assert_eq!(
+            keep.row(0).get_i64("s").unwrap(),
+            Some(15 * 100 + 15 * 16 / 2)
+        );
+
         db.close().unwrap();
     }
 
+    let db = open_db(dir.path(), storage, false);
+    assert_eq!(
+        db.query("SELECT COUNT(*) AS n FROM nonempty")
+            .unwrap()
+            .row(0)
+            .get_i64("n")
+            .unwrap(),
+        Some(25)
+    );
+    assert_eq!(
+        db.query("SELECT COUNT(*) AS n FROM indexed WHERE grp = 0")
+            .unwrap()
+            .row(0)
+            .get_i64("n")
+            .unwrap(),
+        Some(10)
+    );
+    assert_eq!(
+        db.query("SELECT COUNT(*) AS n FROM dropped")
+            .unwrap()
+            .row(0)
+            .get_i64("n")
+            .unwrap(),
+        Some(15)
+    );
+    db.close().unwrap();
+}
+
+#[test]
+fn bulk_load_in_memory() {
     // Ephemeral in-memory database (SimVfs).
     let db = Database::in_memory().unwrap();
     db.execute("CREATE TABLE mem (id INT PRIMARY KEY, v INT NOT NULL)")

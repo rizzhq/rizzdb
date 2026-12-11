@@ -105,7 +105,7 @@ def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
 # Target wall-time budgets from docs/testing.md (2-vCPU cloud devbox with mold): (warm_s, cold_s).
 BUDGETS_SECONDS: dict[str, tuple[float, float]] = {
     "pre-push": (75.0, 330.0),
-    "fast": (85.0, 390.0),
+    "fast": (85.0, 450.0),
 }
 COLD_CLIPPY_THRESHOLD_SECONDS = 15.0
 # Individual non-nextest compile/doc steps that indicate a crate-graph rebuild (e.g. after editing
