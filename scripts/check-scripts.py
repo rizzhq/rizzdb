@@ -111,7 +111,8 @@ def main() -> int:
                 failed = True
         print(f"check-scripts: ruff and py_compile on {len(python_files)} Python files")
 
-        env = {**os.environ, "PYTHONPYCACHEPREFIX": cache}
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("PYTHONPYCACHEPREFIX", None)
 
         def run_test(script: Path) -> tuple[Path, int, float, str, str]:
             t0 = time.monotonic()

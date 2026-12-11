@@ -1,8 +1,9 @@
 ---
 id: MS-0009
 title: "Verification gaps closed"
-status: in-review
+status: done
 created: 2026-12-03
+closed: 2026-12-11
 ---
 
 # MS-0009 — Verification gaps closed
@@ -190,6 +191,11 @@ All five exit criteria (`E1`–`E5`) met across `8/8` delivered issues (`ISS-007
     shedding (`max_index_dirty_bytes`, `ADR-0017` amended).
 - **ADRs created / amended:** Created `ADR-0054`; amended `ADR-0011`, `ADR-0014`, `ADR-0017`,
   `ADR-0030`, `ADR-0034`, `ADR-0036`.
+- **Hosted closeout gates (`2b14dcc`):** 100% green across all push workflows (`CI` `48696806192`,
+  `Deploy demo` `48697142518`, `PG Drivers E2E` `48696806239`, `Records` `48696806110`), 300-run
+  `crash-campaign.yml` (`48696808957`, `7m 46s`), and 7/7 `nightly.yml` (`48696805066`: `full`
+  `21m 02s`, `lsm-tiny` `17m 27s`, `storage-column` `20m 36s`, `differentials` `4m 55s`,
+  `fuzz-smoke` `3m 33s`, `pg-drivers` `1m 10s`, `macos-smoke` `1m 12s`).
 
 ## Retrospective
 

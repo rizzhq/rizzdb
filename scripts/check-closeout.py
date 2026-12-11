@@ -109,14 +109,56 @@ BUDGETS_SECONDS: dict[str, tuple[float, float]] = {
     "fast": (85.0, 390.0),
 }
 COLD_CLIPPY_THRESHOLD_SECONDS = 15.0
+# Individual non-nextest compile/doc steps that indicate a crate-graph rebuild (e.g. after editing
+# a root crate such as `rizzdb-core`, even when `clippy (all targets)` was already cached).
+COLD_STEP_THRESHOLDS_SECONDS: dict[str, float] = {
+    "clippy (all targets)": COLD_CLIPPY_THRESHOLD_SECONDS,
+    "clippy (lib/bins)": 15.0,
+    "rustdoc (default)": 15.0,
+    "cargo check -p rizzdb --no-default-features": 15.0,
+    "doctests": 20.0,
+}
+COLD_COMPILE_SUM_SECONDS: dict[str, float] = {
+    "pre-push": 20.0,
+    "fast": 35.0,
+}
+COLD_NEXTEST_BUILD_OVERHEAD_SECONDS = 25.0
 
 
-def budget_warning(mode: str, total_s: float, step_times: Mapping[str, float]) -> str | None:
+def is_cold_run(
+    mode: str,
+    step_times: Mapping[str, float],
+    junit_cpu_s: float | None = None,
+) -> bool:
+    """Return True when step timings show Cargo rebuilt crates/tests rather than running warm."""
+    for step_name, threshold in COLD_STEP_THRESHOLDS_SECONDS.items():
+        if step_times.get(step_name, 0.0) >= threshold:
+            return True
+    compile_sum = sum(step_times.get(name, 0.0) for name in COLD_STEP_THRESHOLDS_SECONDS)
+    sum_limit = COLD_COMPILE_SUM_SECONDS.get(mode)
+    if sum_limit is not None and compile_sum >= sum_limit:
+        return True
+    if junit_cpu_s is not None:
+        nextest_s = step_times.get("nextest (ci)", 0.0)
+        # Parallel nextest execution wall time is <= `junit_cpu_s`, so any large excess above
+        # `junit_cpu_s` is strictly Cargo recompilation/linking of test binaries.
+        if nextest_s - junit_cpu_s >= COLD_NEXTEST_BUILD_OVERHEAD_SECONDS:
+            return True
+    return False
+
+
+def budget_warning(
+    mode: str,
+    total_s: float,
+    step_times: Mapping[str, float],
+    *,
+    junit_cpu_s: float | None = None,
+) -> str | None:
     """Return a non-blocking budget-drift notice if `total_s` exceeds the mode's target."""
     if mode not in BUDGETS_SECONDS:
         return None
     warm_limit, cold_limit = BUDGETS_SECONDS[mode]
-    is_cold = step_times.get("clippy (all targets)", 0.0) >= COLD_CLIPPY_THRESHOLD_SECONDS
+    is_cold = is_cold_run(mode, step_times, junit_cpu_s=junit_cpu_s)
     kind, limit = ("cold", cold_limit) if is_cold else ("warm", warm_limit)
     if total_s <= limit:
         return None
@@ -772,16 +814,19 @@ def main(argv: list[str]) -> int:
 
     total_elapsed = time.monotonic() - total_start
     print(f"All closeout checks passed in {total_elapsed:.1f}s.")
+    junit_cpu_s: float | None = None
     if not args.dry_run and ran_ci_nextest:
-        slow_report, _, _, _ = format_slow_tests_report(
+        slow_report, junit_count, total_cpu_s, _ = format_slow_tests_report(
             ci_junit_path(os.environ),
             warn_s=args.warn_seconds,
         )
+        if junit_count > 0:
+            junit_cpu_s = total_cpu_s
         if slow_report is not None:
             print(slow_report, flush=True)
     if not args.dry_run and not args.from_step and not args.changed:
         mode_name = "pre-push" if args.pre_push else "fast" if args.fast else "full"
-        warning = budget_warning(mode_name, total_elapsed, step_times)
+        warning = budget_warning(mode_name, total_elapsed, step_times, junit_cpu_s=junit_cpu_s)
         if warning is not None:
             print(warning, flush=True)
     return 0

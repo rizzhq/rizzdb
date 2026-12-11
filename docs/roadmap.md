@@ -13,12 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md):
-  structural test-tier cleanup & `≤ 75 s` `--pre-push` (`ISS-0072`, `ISS-0080`), SQL
-  `CHECKPOINT`/`COMPACT` (`ISS-5we3`), randomized SQL differential & never-panics oracle
-  (`ISS-a1d5`), decoder/protocol fuzzing & scheduled CI campaigns (`ISS-mgj2`), format/memory caps
-  & backpressure/durability polish (`ISS-0043`, `ISS-0051`), and multi-writer crash loops &
-  extended `tests/model` (`ISS-0017`).
+- *(Between milestones — `MS-0009` closed on 2026-12-11; pick the next milestone from `## Next`.)*
 
 ## Next
 
@@ -90,6 +85,15 @@ scripts/records.py issue next                       # what to work on
   `rizzdb-http` across 18-crate enforced DAG, WAL `O_RDONLY`, atomic `DROP TABLE` reclamation,
   SHA-pinned CI + non-root Docker, Format-4 header CRC32C, and 100% green hosted `ci.yml` +
   `nightly.yml` + `crash-campaign.yml`).
+- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md):
+  closed on 2026-12-11; E1–E5 met (8/8 issues done: 0 manual `[profile.ci]` exclusions & `69.8 s`
+  warm `--pre-push`, SQL `CHECKPOINT`/`COMPACT` via `ADR-0054`, randomized SQLite + scan-only SQL
+  differential & never-panics oracle, 9 fuzz targets with CI corpus replay + scheduled
+  `crash-campaign.yml` + `pg-drivers` & `macos-smoke` in `nightly.yml`, 64 MiB manifest / streaming
+  WAL / row-group / value-code / `memory_budget` caps + L0 slowdown + durable `IndexFailed` +
+  dirty-set shedding, extended `tests/model` + SI concurrency checker + multi-writer crash loop +
+  `SimVfs` bit-rot/`ENOSPC`/faults + `55` `loom` models across 4 crates, and 100% green hosted
+  `ci.yml`, 7/7 `nightly.yml`, and 300-run `crash-campaign.yml`).
 
 
 

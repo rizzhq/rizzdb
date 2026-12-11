@@ -267,7 +267,23 @@ fn embedded_wal_preset_keeps_small_database_compact_and_projects_pk_reads() {
     .unwrap();
     let ins = db.prepare("INSERT INTO items VALUES ($1, $2, $3)").unwrap();
     let big_payload = "x".repeat(512);
-    for i in 1..=200_i64 {
+    // Batch the bulk of the rows in one transaction (plus two standalone autocommits) so the
+    // test exercises embedded WAL durability and footprint without 200 serial ext4 fdatasyncs.
+    let mut conn = db.connect();
+    conn.begin().unwrap();
+    for i in 1..=198_i64 {
+        conn.execute_prepared(
+            &ins,
+            &[
+                Value::Int64(i),
+                Value::Int64(i * 10),
+                Value::text(&big_payload),
+            ],
+        )
+        .unwrap();
+    }
+    conn.commit().unwrap();
+    for i in 199..=200_i64 {
         ins.execute(&[
             Value::Int64(i),
             Value::Int64(i * 10),

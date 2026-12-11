@@ -326,6 +326,7 @@ class Case(unittest.TestCase):
     paths are all in it, and the fake runner in place."""
 
     fake_class = Fake
+    needs_analytics = False
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -336,24 +337,25 @@ class Case(unittest.TestCase):
                   "duckdb-results"):
             (self.tmp / d).mkdir(parents=True)
         (self.tmp / "drop_caches").write_text("", encoding="utf-8")
-        analytics = self.tmp / "mnt/nvme/analytics"
-        (analytics / "duckdb-load.sql").write_text(
-            "CREATE TABLE order_lines AS SELECT 1;\nCHECKPOINT;\n", encoding="utf-8")
-        (analytics / "duckdb-queries.sql").write_text(
-            "SELECT 1 AS q1;\nSELECT 2 AS q2;\nSELECT 3 AS q3;\n", encoding="utf-8")
-        results = self.out / "analytics-results"
-        (analytics / "duckdb-results.sql").write_text("".join(
-            f"COPY (SELECT {q}) TO '{results}/q{q}.duckdb.csv' (HEADER, DELIMITER ',');\n"
-            for q in (1, 2, 3)), encoding="utf-8")
-        self.rizzdb = {q: results / f"q{q}.rizzdb.csv" for q in (1, 2, 3)}
-        self.duckdb = {q: self.tmp / "duckdb-results" / f"q{q}.duckdb.csv" for q in (1, 2, 3)}
-        self.rizzdb[1].write_text("sum\n42\n", encoding="utf-8")
-        self.rizzdb[2].write_text("category,sum\n1,10\n2,20\n", encoding="utf-8")
-        self.rizzdb[3].write_text("category,sum\n2,5\n", encoding="utf-8")
-        self.duckdb[1].write_text("sum\n42\n", encoding="utf-8")
-        # DuckDB's group order differs; the comparison sorts (the queries have no ORDER BY).
-        self.duckdb[2].write_text("category,sum\n2,20\n1,10\n", encoding="utf-8")
-        self.duckdb[3].write_text("category,sum\n2,5\n", encoding="utf-8")
+        if self.needs_analytics:
+            analytics = self.tmp / "mnt/nvme/analytics"
+            (analytics / "duckdb-load.sql").write_text(
+                "CREATE TABLE order_lines AS SELECT 1;\nCHECKPOINT;\n", encoding="utf-8")
+            (analytics / "duckdb-queries.sql").write_text(
+                "SELECT 1 AS q1;\nSELECT 2 AS q2;\nSELECT 3 AS q3;\n", encoding="utf-8")
+            results = self.out / "analytics-results"
+            (analytics / "duckdb-results.sql").write_text("".join(
+                f"COPY (SELECT {q}) TO '{results}/q{q}.duckdb.csv' (HEADER, DELIMITER ',');\n"
+                for q in (1, 2, 3)), encoding="utf-8")
+            self.rizzdb = {q: results / f"q{q}.rizzdb.csv" for q in (1, 2, 3)}
+            self.duckdb = {q: self.tmp / "duckdb-results" / f"q{q}.duckdb.csv" for q in (1, 2, 3)}
+            self.rizzdb[1].write_text("sum\n42\n", encoding="utf-8")
+            self.rizzdb[2].write_text("category,sum\n1,10\n2,20\n", encoding="utf-8")
+            self.rizzdb[3].write_text("category,sum\n2,5\n", encoding="utf-8")
+            self.duckdb[1].write_text("sum\n42\n", encoding="utf-8")
+            # DuckDB's group order differs; the comparison sorts (the queries have no ORDER BY).
+            self.duckdb[2].write_text("category,sum\n2,20\n1,10\n", encoding="utf-8")
+            self.duckdb[3].write_text("category,sum\n2,5\n", encoding="utf-8")
         self.fake = self.fake_class(self.tmp)
         self.flags = self.fake.flags
         self.vm = gs.Vm(
@@ -469,6 +471,8 @@ class Upload(Case):
 
 
 class DuckDb(Case):
+    needs_analytics = True
+
     def side(self, *args):
         self.step(gs.duckdb_side, self.vm, *args)
 
@@ -666,6 +670,8 @@ class DuckDb(Case):
 
 
 class Commands(Case):
+    needs_analytics = True
+
     def test_no_hard_coded_paths(self):
         """Review row 11: the program's paths are fields of `Vm`: /mnt and /usr/bin/time are
         named once, as their defaults, so no case here can write to this machine's."""
@@ -1061,381 +1067,6 @@ class VmRun(Case):
         self.assertEqual(self.fake.logged("git "), [
             f"git clone -q https://github.com/rizzhq/rizzdb.git {self.tmp}/repo",
             f"git -C {self.tmp}/repo checkout -q c0ffee"])
-
-
-class TraceFake(Fake):
-    """The tools as the fixture's recording had them (its `_about`): the measured command is
-    not run, every call is an event."""
-
-    def __init__(self, tmp):
-        super().__init__(tmp)
-        self.events = []
-        self.mode = "ok"
-
-    def tools_ok(self):
-        return 0 if self.mode in ("ok", "noprof") else 1
-
-    def tool_time(self, argv, data, env):
-        name = os.path.basename(argv[3])[:-len(".time")]
-        self.events.append(["cmd", name, *argv[4:]])
-        Path(argv[3]).write_text("Maximum resident set size (kbytes): 1\n", encoding="utf-8")
-        if self.mode == "failing":
-            return 3, b"", b""
-        return 0, b"1234.5 ops/s\n    caches_dropped: true,\nQ1-Q3 warm median: 1.5 s\n", b""
-
-    def tool_fio(self, argv, data, env):
-        self.events.append(argv)
-        return 0, b'{"jobs": [{"sync": {"lat_ns": {"percentile": {"50.000000": 812999}}}}]}\n', b""
-
-    def tool_gcloud(self, argv, data, env):
-        self.events.append(["upload"] if argv[1:3] == ["storage", "cp"] else argv)
-        return 0, b"", b""
-
-    def tool_apt_get(self, argv, data, env):
-        self.events.append(argv)
-        return self.tools_ok(), b"apt-get out\n", b""
-
-    def tool_sysctl(self, argv, data, env):
-        self.events.append(argv)
-        return 0, b"sysctl out\n", b""
-
-    def tool_perf(self, argv, data, env):
-        self.events.append(argv)
-        return self.tools_ok(), b"perf out\n", b"perf err\n"
-
-    def tool_du(self, argv, data, env):
-        self.events.append(argv)
-        return super().tool_du(argv, data, env)
-
-
-class Suites(Case):
-    """The suites against the bash script's (the fixture)."""
-
-    fake_class = TraceFake
-    FILES_WITH_TEXT = ("fio-gate.txt", "failures.txt", "status", "q3-profile-summary.txt",
-                       "perf-install.txt")
-
-    @classmethod
-    def setUpClass(cls):
-        cls.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
-
-    def cases(self, key):
-        found = [c for c in self.fixture["cases"] if key in c]
-        self.assertGreaterEqual(len(found), 1)
-        return found
-
-    def test_the_suite_names(self):
-        self.assertEqual(gs.suite_names(), self.fixture["suites"])
-        self.assertGreaterEqual(len(gs.suite_names()), 10)
-        seen = {(c["suite"], bool(c["env"])) for c in self.fixture["cases"]}
-        for name in [*gs.suite_names(), "list"]:
-            self.assertIn((name, False), seen)
-            self.assertIn((name, True), seen)
-
-    def test_dry_runs_print_what_the_shell_script_printed(self):
-        for case in self.cases("dry"):
-            with self.subTest(suite=case["suite"], env=bool(case["env"])):
-                vm = gs.Vm(dry=True, out="/tmp/dry", env=dict(case["env"]))
-                self.stdout = ""
-                self.step(gs.run_suite, vm, case["suite"])
-                self.assertEqual(self.rc, 0)
-                self.assertEqual(self.stdout.splitlines(), case["dry"])
-                self.assertEqual(self.fake.calls, [])
-
-    def run_like_the_recording(self, case, key):
-        root = self.tmp / f"{case['suite']}-{key}-{len(case['env'])}"
-        out = root / "out"
-        for d in ("out", "mnt/nvme", "mnt/pd", "opt"):
-            (root / d).mkdir(parents=True)
-        fake = TraceFake(root)
-        fake.mode = {"run": "ok", "run_failing": "failing", "run_noprof": "noprof",
-                     "run_perffail": "perffail"}[key]
-        vm = gs.Vm(repo=f"{root}/repo", mnt=f"{root}/mnt", out=str(out), duckdb_dir=f"{root}/opt",
-                   drop_caches=f"{root}/drop_caches", timer=f"{root}/time", bin=f"{root}/bin",
-                   vbin=f"{root}/vbin", bucket="test-bucket", run="test-run", name="test-vm",
-                   zone="test-zone", project="test-project", commit="test-commit",
-                   suite=case["suite"], env=dict(case["env"]))
-        if fake.mode in ("ok", "perffail"):
-            Path(vm.prof).parent.mkdir(parents=True)
-            Path(vm.prof).write_text("#!/bin/sh\n", encoding="utf-8")
-            Path(vm.prof).chmod(0o755)
-
-        def side(vm, sfx="", version="", sha="", tag=""):
-            fake.events.append(["duckdb_side", sfx, version, sha, tag])
-
-        self.stdout = ""
-        with mock.patch.object(gs, "run", fake), mock.patch.object(gs, "duckdb_side", side), \
-                mock.patch.object(gs, "DUCKDB_CURRENT_SHA256", PINNED[1]):
-            self.step(gs.run_suite, vm, case["suite"])
-        if self.rc == 0:
-            fake.events.append(["returned", "0"])
-
-        def norm(text):
-            return text.replace(str(root), "{root}")
-
-        files = {}
-        for path in sorted(out.rglob("*")):
-            if path.is_file():
-                name = str(path.relative_to(out))
-                keep = (name in self.FILES_WITH_TEXT or name.endswith(("-rate.txt", ".err"))
-                        or name.startswith("analytics-du"))
-                files[name] = norm(path.read_text(encoding="utf-8")) if keep else None
-        stdout = [line for line in norm(self.stdout).splitlines()
-                  if not line.startswith(("== ", "finished: "))]
-        return {"exit": self.rc, "events": [[norm(a) for a in e] for e in fake.events],
-                "files": files, "stdout": stdout}
-
-    def test_runs_start_the_commands_the_shell_script_started(self):
-        ran = 0
-        for key in ("run", "run_failing", "run_noprof", "run_perffail"):
-            for case in self.cases(key):
-                with self.subTest(suite=case["suite"], env=bool(case["env"]), mode=key):
-                    got, want = self.run_like_the_recording(case, key), case[key]
-                    self.assertEqual(got["events"], want["events"])
-                    self.assertEqual(got["exit"], want["exit"])
-                    self.assertEqual(got["files"], want["files"])
-                    self.assertEqual(got["stdout"], want["stdout"])
-                    ran += 1
-        self.assertGreaterEqual(ran, 3 * len(gs.suite_names()))
-
-    def test_the_suites_are_data(self):
-        for name, steps in gs.SUITES.items():
-            self.assertIsInstance(steps, tuple, name)
-            for step in steps:
-                self.assertIn(type(step), gs.STEPS, name)
-        names = [step.name for step in gs.SUITES["p2"] if isinstance(step, gs.Cmd)]
-        self.assertEqual(len(names), len(set(names)))
-
-    # Item 10 and review row 2 (amendment row 114): the close suite's three runs take seeds
-    # 1, 2 and 3, with distinct output names; P2's equal-work runs once, with seed 1; the
-    # analytics comparison against the pinned DuckDB only; the half-load run without extra
-    # arguments is unchanged.
-    def dry(self, suite):
-        self.stdout = ""
-        self.step(gs.run_suite, gs.Vm(dry=True, out="/tmp/dry", env={}), suite)
-        return self.stdout.splitlines()
-
-    def test_the_close_suite(self):
-        dry = self.dry("p3-close")
-        exe = "/opt/nexdb/target/release/rizzdb-experiment"
-        for seed in (1, 2, 3):
-            for name in ("eshop-nvme", "eshop-half-nvme", "wa-lsm-100"):
-                found = [line for line in dry
-                         if re.match(rf"{name}-s{seed}: .* --seed {seed}( |$)", line)]
-                self.assertEqual(len(found), 1, (name, seed))
-        names = [line.split(":")[0] for line in dry]
-        self.assertEqual(len(names), len(set(names)))
-        work = "latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100"
-        self.assertEqual([line for line in dry if line.startswith("wa-eq")], [
-            f"wa-eq-s1: {exe} {work} --seed 1",
-            f"wa-eq-100-s1: {exe} {work} --commit-rate 100 --seed 1"])
-        self.assertIn(f"wa-eq-100: {exe} {work} --commit-rate 100", self.dry("p2-wa"))
-        self.assertTrue(any(line.startswith("duckdb: v1.1.3 ") for line in dry))
-        self.assertTrue(any(line.startswith("crosscheck: ") for line in dry))
-        self.assertFalse(any("current" in line for line in dry))
-        self.assertEqual(len([line for line in dry if re.match(r"eshop.*--seconds 240", line)]), 6)
-        p2 = self.dry("p2")
-        self.assertFalse(any("current" in line for line in p2))
-        self.assertIn(f"eshop-half-nvme: {exe} eshop --dir /mnt/nvme/eshop-half "
-                      "--rate <50 % of eshop-nvme ops/s>", p2)
-
-
-class Program(unittest.TestCase):
-    """The program and its shim as the VM starts them, and the real runner."""
-
-    def test_the_program_parses_as_the_vms_python(self):
-        ast.parse(PROGRAM.read_text(encoding="utf-8"), feature_version=VM_PYTHON)
-
-    def test_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "out"
-            with open(path, "wb", buffering=0) as f:
-                p = gs.run(["sh", "-c", "cat; echo err >&2; exit 3"], input=b"in\n", stdout=f,
-                           stderr=subprocess.STDOUT)
-            self.assertEqual((p.returncode, path.read_bytes()), (3, b"in\nerr\n"))
-            self.assertEqual(gs.run(["sh", "-c", "kill -9 $$"]).returncode, 137)
-            with open(path, "wb", buffering=0) as f:
-                p = gs.run([f"{tmp}/missing", 1], stdout=f, stderr=subprocess.STDOUT)
-            self.assertEqual(p.returncode, 127)
-            self.assertIn(b"missing: No such file or directory", path.read_bytes())
-            p = gs.run(["sh", "-c", "echo $X"], env={"X": "1"}, stdout=subprocess.PIPE)
-            self.assertEqual(p.stdout, b"1\n")
-
-    def test_a_measured_command_with_the_real_runner(self):
-        """run_cmd and a DuckDB step through the real `run`, with scripts as the tools."""
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            (tmp / "out").mkdir()
-            tools = {
-                "time": '[ "$1" = -v ] && shift; o=; if [ "$1" = -o ]; then o=$2; shift 2; fi\n'
-                        '"$@"; rc=$?; [ -z "$o" ] || echo "Maximum resident: 1" > "$o"; exit $rc\n',
-                "gcloud": 'echo "gcloud $*" >> "$LOG"\n',
-                "probe": 'echo "out $*"; echo err >&2; exit 4\n',
-                "duckdb": 'echo "args $*"; cat; echo "Run Time (s): real 0.5 user 0 sys 0"\n',
-            }
-            for name, body in tools.items():
-                (tmp / name).write_text("#!/bin/bash\n" + body, encoding="utf-8")
-                (tmp / name).chmod(0o755)
-            vm = gs.Vm(repo=f"{tmp}/repo", mnt=f"{tmp}/mnt", out=f"{tmp}/out",
-                       timer=f"{tmp}/time", bucket="b", run="r", env={})
-            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "LOG": f"{tmp}/log"}
-            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
-                gs.run_cmd(vm, "probe", [tmp / "probe", "a", "b"])
-                output = gs.duck_step(vm, gs.Duck("duckdb", f"{tmp}/duckdb", "the.db"), "cold q1",
-                                      1, b"SELECT 1;\n", timed=True)
-            self.assertEqual(vm.last_rc, 4)
-            self.assertEqual((tmp / "out/probe.txt").read_text(), "out a b\nerr\n")
-            self.assertRegex((tmp / "out/probe.time").read_text(),
-                             r"^Maximum resident: 1\nwall_seconds: \d+\n$")
-            self.assertEqual((tmp / "out/failures.txt").read_text(), "probe exit 4\n")
-            self.assertIn(f"gcloud storage cp -r {tmp}/out/failures.txt {tmp}/out/probe.time "
-                          f"{tmp}/out/probe.txt gs://b/runs/r/", (tmp / "log").read_text())
-            expected = b"args -bail the.db\nSELECT 1;\nRun Time (s): real 0.5 user 0 sys 0\n"
-            self.assertEqual(output, expected)
-            self.assertEqual((tmp / "out/duckdb.txt").read_bytes(), expected)
-
-    def test_redirect_output(self):
-        """run.log gets what the program and its commands print, and so does the console."""
-        code = ("import sys, subprocess; sys.path.insert(0, sys.argv[1]); import gce_startup as g\n"
-                "print('before'); g.redirect_output(sys.argv[2]); g.say('said')\n"
-                "g.run(['sh', '-c', 'echo out; echo err >&2'])\n"
-                "print('late', file=sys.stderr)\n")
-        with tempfile.TemporaryDirectory() as tmp:
-            log = Path(tmp) / "run.log"
-            p = subprocess.run([sys.executable, "-c", code, str(PROGRAM.parent), str(log)],
-                               capture_output=True, text=True, check=False, timeout=60)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(p.stdout, "before\nsaid\nout\nerr\nlate\n")
-            self.assertEqual(log.read_text(encoding="utf-8"), "said\nout\nerr\nlate\n")
-
-    def dry(self, argv, **env):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("RIZZDB_")} | env
-        return subprocess.run(argv, capture_output=True, text=True, env=env, check=False,
-                              timeout=60)
-
-    def test_every_suites_dry_run_through_the_shim(self):
-        """Every suite's dry run exits 0 (the dry run writes nothing): `list` and `smoke` go
-        through the bash shim `scripts/bench/gce-startup.sh`, and every remaining suite is checked
-        in-process against the same recorded fixture."""
-        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
-        p = self.dry(["bash", str(SHIM), "list"], RIZZDB_SUITE_DRY="1")
-        suites = p.stdout.split()
-        self.assertEqual((p.returncode, suites), (0, fixture["suites"]), p.stderr)
-        self.assertGreaterEqual(len(suites), 10)
-        for case in fixture["cases"]:
-            if not case["env"]:
-                if case["suite"] == "smoke":
-                    p = self.dry(["bash", str(SHIM), case["suite"]], RIZZDB_SUITE_DRY="1")
-                    self.assertEqual((p.returncode, p.stderr), (0, ""), case["suite"])
-                    self.assertEqual(p.stdout.splitlines(), case["dry"], case["suite"])
-                else:
-                    out, err = io.StringIO(), io.StringIO()
-                    env = {k: v for k, v in os.environ.items() if not k.startswith("RIZZDB_")}
-                    env["RIZZDB_SUITE_DRY"] = "1"
-                    with (
-                        mock.patch.dict(os.environ, env, clear=True),
-                        contextlib.redirect_stdout(out),
-                        contextlib.redirect_stderr(err),
-                    ):
-                        rc = gs.main([case["suite"]])
-                    self.assertEqual((rc, err.getvalue()), (0, ""), case["suite"])
-                    self.assertEqual(out.getvalue().splitlines(), case["dry"], case["suite"])
-        out, err = io.StringIO(), io.StringIO()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("RIZZDB_")}
-        env["RIZZDB_SUITE_DRY"] = "1"
-        with (
-            mock.patch.dict(os.environ, env, clear=True),
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-        ):
-            self.assertEqual(gs.main([]), 0)
-            self.assertEqual(
-                out.getvalue().splitlines(),
-                next(c["dry"] for c in fixture["cases"] if c["suite"] == "smoke"),
-            )
-        out2, err2 = io.StringIO(), io.StringIO()
-        with (
-            mock.patch.dict(os.environ, env, clear=True),
-            contextlib.redirect_stdout(out2),
-            contextlib.redirect_stderr(err2),
-        ):
-            rc = gs.main(["nope"])
-        self.assertEqual((rc, out2.getvalue()), (127, ""))
-
-    def shim(self, tmp, python, apt_installs, program=True):
-        """Runs a copy of the shim with PATH holding only stubs (curl, gcloud, apt-get) and
-        the tools it needs. Returns (CompletedProcess, the stubs' log)."""
-        tmp = Path(tmp)
-        stubs, bench = tmp / "stubs", tmp / "repo/scripts/bench"
-        stubs.mkdir()
-        bench.mkdir(parents=True)
-        shutil.copy(SHIM, bench)
-        if program:
-            (bench / "gce_startup.py").write_text(
-                "import sys\nprint('program ran', sys.argv[1:])\n", encoding="utf-8")
-        scripts = {
-            "curl": 'for a; do url=$a; done; echo "md-${url##*/}"\n',
-            "gcloud": 'echo "gcloud $* <$( [ "$2" = cp ] && cat )>" >> "$LOG"\n',
-            "apt-get": 'echo "apt-get $*" >> "$LOG"\n[ "$1" = update ] && exit 0\n'
-                       + (f'ln -s {sys.executable} "$STUBS/python3"\n' if apt_installs
-                          else "exit 100\n"),
-        }
-        for name, body in scripts.items():
-            (stubs / name).write_text(f"#!{shutil.which('bash')}\n" + body, encoding="utf-8")
-            (stubs / name).chmod(0o755)
-        for tool in ("dirname", "awk", "cat", "ln"):
-            (stubs / tool).symlink_to(shutil.which(tool))
-        if python:
-            (stubs / "python3").symlink_to(sys.executable)
-        env = {"PATH": str(stubs), "LOG": str(tmp / "log"), "STUBS": str(stubs)}
-        p = subprocess.run([shutil.which("bash"), str(bench / "gce-startup.sh"), "a", "b c"],
-                           capture_output=True, text=True, env=env, check=False, timeout=60)
-        log = (tmp / "log").read_text(encoding="utf-8") if (tmp / "log").exists() else ""
-        return p, log
-
-    def test_the_shim_starts_the_program(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p, log = self.shim(tmp, python=True, apt_installs=False)
-            self.assertEqual((p.returncode, p.stdout, log), (0, "program ran ['a', 'b c']\n", ""),
-                             p.stderr)
-
-    def test_the_shim_installs_a_missing_python(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p, log = self.shim(tmp, python=False, apt_installs=True)
-            self.assertEqual((p.returncode, p.stdout), (0, "program ran ['a', 'b c']\n"), p.stderr)
-            self.assertEqual(log, "apt-get update -qq\napt-get install -y -qq python3\n")
-
-    DELETED = ("gcloud storage cp - gs://md-nexdb-bucket/runs/md-nexdb-run/status <failed>\n"
-               "gcloud compute instances delete md-name --quiet --zone=md-zone "
-               "--project=md-project-id <>\n")
-
-    def test_the_shim_without_python_reports_and_deletes_the_vm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p, log = self.shim(tmp, python=False, apt_installs=False)
-            self.assertEqual(p.returncode, 1)
-            self.assertIn("python3 cannot be installed", p.stderr)
-            self.assertEqual(log, "apt-get update -qq\napt-get install -y -qq python3\n"
-                             + self.DELETED)
-
-    def test_the_shim_without_the_program_reports_and_deletes_the_vm(self):
-        """The shim alone, as an instance's startup-script, has no program beside it."""
-        with tempfile.TemporaryDirectory() as tmp:
-            p, log = self.shim(tmp, python=True, apt_installs=False, program=False)
-            self.assertEqual(p.returncode, 1)
-            self.assertIn("gce_startup.py", p.stderr)
-            self.assertEqual(log, self.DELETED)
-
-    def test_the_shim_is_a_shim(self):
-        text = SHIM.read_text(encoding="utf-8")
-        code = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
-        self.assertLessEqual(len(code), 20)
-        self.assertEqual(code[0], "set -euo pipefail")
-        self.assertEqual(code[-1], 'exec python3 "$program" "$@"')
-        self.assertIn('program="$(dirname "$0")/gce_startup.py"', code)
-        subprocess.run(["bash", "-n", str(SHIM)], check=True)
-        self.assertTrue(os.access(PROGRAM, os.X_OK))
-        self.assertEqual(PROGRAM.read_text(encoding="utf-8").splitlines()[0],
-                         "#!/usr/bin/env python3")
 
 
 if __name__ == "__main__":

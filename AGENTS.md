@@ -70,17 +70,21 @@ cargo nextest run --workspace --exclude rizzdb-bench --profile ci   # fast tier,
 ```
 
 After every push to `main`, start `scripts/watch-ci.py` in the background (Antigravity:
-`run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1800`,
-then stop calling tools so this session wakes when it finishes; Claude Code: `Monitor` or
-background Bash). It watches all push workflows for `HEAD` plus downstream `Deploy demo` without
-polling in the model loop. Before pushing a follow-up commit from the same session, cancel any
-older `watch-ci.py` task (since `Deploy demo` has `cancel-in-progress: false`). On exit `1`, first
-check whether `origin/main` already advanced with a fix; otherwise this same session investigates
-the failure, fixes and verifies locally, pushes, and watches again (cap at 2 consecutive auto-fix
-attempts; if it still fails or needs a human decision, stop and report). Exit `3` means a newer
-push superseded this run.
+`run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1800`;
+Claude Code: `Monitor` or background Bash). It watches all push workflows for `HEAD` plus
+downstream `Deploy demo` without polling in the model loop. In multi-issue sessions, continue
+optimistically with the next issue while `watch-ci.py` runs in the background; stop calling tools
+to wait for it only when no further local work remains (or if it exits `1`). Before pushing a
+follow-up commit from the same session, cancel any older `watch-ci.py` task (since `Deploy demo`
+has `cancel-in-progress: false`). On exit `1`, first check whether `origin/main` already advanced
+with a fix; otherwise this same session investigates the failure, fixes and verifies locally,
+pushes, and watches again (cap at 2 consecutive auto-fix attempts; if it still fails or needs a
+human decision, stop and report). Exit `3` means a newer push superseded this run.
 
-Full checks, once at issue close (`scripts/check-closeout.py --fast` locally + CI, or full matrix via `scripts/check-closeout.py` / `gh workflow run nightly.yml`):
+Full checks, once at issue close (`scripts/check-closeout.py --fast` locally + CI; on 2-vCPU cloud
+devboxes with a 600 s per-command cap, run `--fast` + `--differentials` locally and trigger
+`gh workflow run nightly.yml` for the uncapped full/lsm-tiny/storage-column matrices, or resume
+`scripts/check-closeout.py --from STEP`):
 
 ```bash
 scripts/check-closeout.py --fast                     # fast local closeout (all CI fast Rust checks + --no-default-features + doctests + ci nextest; auto-uses mold/lld; `--from STEP` resumes)
