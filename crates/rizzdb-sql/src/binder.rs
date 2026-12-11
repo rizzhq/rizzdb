@@ -180,24 +180,21 @@ where
         SqlExpr::Cmp(op, a, b) => {
             let mut a = bind_expr_with(a, resolve_leaf)?;
             let mut b = bind_expr_with(b, resolve_leaf)?;
-            // Coerce lossless same-kind literals (ADR-0026 mixed-scale Decimals) to the column's
-            // exact type so index and zone-map pushdowns apply directly.
+            // Coerce lossless literals (mixed-scale Decimals and cross-numeric literals such as
+            // `float_col > 0`, `dec_col > 10`, `int_col > 1.0`) to the column's exact type so
+            // index and zone-map pushdowns apply directly.
             match (&a, &b) {
                 (BoundExpr::Column(_, col_dt), BoundExpr::Literal(v))
-                    if *v != Value::Null
-                        && !col_dt.admits(v)
-                        && DataType::of_literal(v).is_some_and(|dt| dt.kind() == col_dt.kind()) =>
+                    if *v != Value::Null && !col_dt.admits(v) =>
                 {
-                    if let Ok(coerced) = v.clone().coerce_to_type(*col_dt) {
+                    if let Some(coerced) = v.try_coerce_cmp_literal(*col_dt) {
                         b = BoundExpr::Literal(coerced);
                     }
                 }
                 (BoundExpr::Literal(v), BoundExpr::Column(_, col_dt))
-                    if *v != Value::Null
-                        && !col_dt.admits(v)
-                        && DataType::of_literal(v).is_some_and(|dt| dt.kind() == col_dt.kind()) =>
+                    if *v != Value::Null && !col_dt.admits(v) =>
                 {
-                    if let Ok(coerced) = v.clone().coerce_to_type(*col_dt) {
+                    if let Some(coerced) = v.try_coerce_cmp_literal(*col_dt) {
                         a = BoundExpr::Literal(coerced);
                     }
                 }

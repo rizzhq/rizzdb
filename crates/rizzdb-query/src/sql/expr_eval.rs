@@ -180,54 +180,59 @@ pub(super) fn collect_aggs(
     Ok(())
 }
 
-/// Evaluates a `SqlArithOp` on two runtime values with checked `Int64` overflow / divide-by-zero
-/// and SQL `NULL` propagation.
+thread_local! {
+    /// Statement-scoped UTC wall-clock timestamp in microseconds since Unix epoch so
+    /// `CURRENT_TIMESTAMP` / `NOW()` / `CURRENT_DATE` are consistent across all rows of a
+    /// single SQL statement.
+    static STMT_NOW_MICROS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Captures a consistent UTC timestamp for the duration of one SQL statement.
+struct StatementClockGuard {
+    prev: Option<i64>,
+}
+
+impl StatementClockGuard {
+    fn enter() -> Self {
+        let prev = STMT_NOW_MICROS.with(|c| c.replace(Some(system_utc_micros())));
+        Self { prev }
+    }
+}
+
+impl Drop for StatementClockGuard {
+    fn drop(&mut self) {
+        STMT_NOW_MICROS.with(|c| c.set(self.prev));
+    }
+}
+
+/// Reads wall-clock UTC microseconds strictly for SQL `CURRENT_TIMESTAMP` / `NOW()` /
+/// `CURRENT_DATE` (never used for engine scheduling, durability, or liveness; ADR-0017).
+#[allow(clippy::disallowed_methods)]
+fn system_utc_micros() -> i64 {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
+}
+
+fn current_stmt_utc_micros() -> i64 {
+    STMT_NOW_MICROS
+        .with(|c| c.get())
+        .unwrap_or_else(system_utc_micros)
+}
+
+/// Evaluates a `SqlArithOp` on two runtime values with `Decimal`, `Int64`, and `Float64` support,
+/// numeric promotion (`Int64 -> Decimal -> Float64`), checked overflow/divide-by-zero, and SQL
+/// `NULL` propagation (`ADR-0026`).
 pub(crate) fn eval_arith(op: SqlArithOp, lhs: Value, rhs: Value) -> Result<Value> {
-    if lhs == Value::Null || rhs == Value::Null {
-        return Ok(Value::Null);
-    }
-    match (lhs, rhs) {
-        (Value::Int64(a), Value::Int64(b)) => {
-            let res = match op {
-                SqlArithOp::Add => a.checked_add(b),
-                SqlArithOp::Sub => a.checked_sub(b),
-                SqlArithOp::Mul => a.checked_mul(b),
-                SqlArithOp::Div => {
-                    if b == 0 {
-                        return Err(invalid("division by zero"));
-                    }
-                    a.checked_div(b)
-                }
-            }
-            .ok_or_else(|| invalid("integer arithmetic overflow"))?;
-            Ok(Value::Int64(res))
-        }
-        (Value::Float64(a), Value::Float64(b)) => {
-            let (a, b) = (a.get(), b.get());
-            let res = match op {
-                SqlArithOp::Add => a + b,
-                SqlArithOp::Sub => a - b,
-                SqlArithOp::Mul => a * b,
-                SqlArithOp::Div => {
-                    if b == 0.0 {
-                        return Err(invalid("division by zero"));
-                    }
-                    a / b
-                }
-            };
-            if !res.is_finite() {
-                return Err(Error::InvalidValue {
-                    message: "non-finite float arithmetic result".to_owned(),
-                });
-            }
-            Ok(Value::float(res))
-        }
-        (l, r) => Err(invalid(format!(
-            "arithmetic {op:?} requires matching numeric operands, found {:?} and {:?}",
-            value_data_type(&l),
-            value_data_type(&r)
-        ))),
-    }
+    let num_op = match op {
+        SqlArithOp::Add => rizzdb_core::NumericOp::Add,
+        SqlArithOp::Sub => rizzdb_core::NumericOp::Sub,
+        SqlArithOp::Mul => rizzdb_core::NumericOp::Mul,
+        SqlArithOp::Div => rizzdb_core::NumericOp::Div,
+        SqlArithOp::Mod => rizzdb_core::NumericOp::Rem,
+    };
+    Value::eval_numeric_arith(num_op, lhs, rhs)
 }
 
 /// Validates that a `WHERE`, `HAVING`, or searched `CASE WHEN` predicate evaluated to a SQL
@@ -425,6 +430,9 @@ pub(super) fn eval_sql_expr_with(
 fn eval_cast(v: Value, target: DataType) -> Result<Value> {
     if v == Value::Null {
         return Ok(Value::Null);
+    }
+    if let Some(res) = v.try_cast_special(target) {
+        return res;
     }
     match target {
         DataType::Text => match v {
@@ -732,6 +740,167 @@ fn eval_scalar_func(
                 _ => unreachable!(),
             }
         }
+        "CONCAT_OP" => {
+            if args.len() != 2 {
+                return Err(invalid("operator || requires exactly 2 operands"));
+            }
+            let a = eval(&args[0])?;
+            let b = eval(&args[1])?;
+            if a == Value::Null || b == Value::Null {
+                return Ok(Value::Null);
+            }
+            if !matches!(a, Value::Text(_)) && !matches!(b, Value::Text(_)) {
+                return Err(invalid(format!(
+                    "operator || requires at least one Text operand, found {:?} and {:?}",
+                    value_data_type(&a),
+                    value_data_type(&b)
+                )));
+            }
+            let sa = a.format_text().ok_or_else(|| {
+                invalid(format!(
+                    "operator || cannot convert {:?} to Text",
+                    value_data_type(&a)
+                ))
+            })?;
+            let sb = b.format_text().ok_or_else(|| {
+                invalid(format!(
+                    "operator || cannot convert {:?} to Text",
+                    value_data_type(&b)
+                ))
+            })?;
+            let mut out = String::with_capacity(sa.len() + sb.len());
+            out.push_str(&sa);
+            out.push_str(&sb);
+            Ok(Value::text(&out))
+        }
+        "CONCAT" => {
+            if args.is_empty() {
+                return Err(invalid("CONCAT requires at least 1 argument"));
+            }
+            let mut out = String::new();
+            for a in args {
+                let v = eval(a)?;
+                if v == Value::Null {
+                    continue;
+                }
+                let s = v.format_text().ok_or_else(|| {
+                    invalid(format!(
+                        "CONCAT cannot convert {:?} to Text",
+                        value_data_type(&v)
+                    ))
+                })?;
+                out.push_str(&s);
+            }
+            Ok(Value::text(&out))
+        }
+        "MOD" => {
+            if args.len() != 2 {
+                return Err(invalid("MOD requires exactly 2 arguments"));
+            }
+            let a = eval(&args[0])?;
+            let b = eval(&args[1])?;
+            eval_arith(SqlArithOp::Mod, a, b)
+        }
+        "ROUND" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(invalid("ROUND requires 1 or 2 arguments"));
+            }
+            let v = eval(&args[0])?;
+            let digits = if args.len() == 2 {
+                match eval(&args[1])? {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Int64(d) => d,
+                    other => {
+                        return Err(invalid(format!(
+                            "ROUND second argument must be Int64, found {:?}",
+                            value_data_type(&other)
+                        )));
+                    }
+                }
+            } else {
+                0
+            };
+            v.eval_round(digits)
+        }
+        "FLOOR" => {
+            if args.len() != 1 {
+                return Err(invalid("FLOOR requires exactly 1 argument"));
+            }
+            eval(&args[0])?.eval_floor()
+        }
+        "CEIL" | "CEILING" => {
+            if args.len() != 1 {
+                return Err(invalid(format!("{name} requires exactly 1 argument")));
+            }
+            eval(&args[0])?.eval_ceil()
+        }
+        "CURRENT_TIMESTAMP" => {
+            if args.len() > 1 {
+                return Err(invalid("CURRENT_TIMESTAMP accepts at most 1 argument"));
+            }
+            let mut micros = current_stmt_utc_micros();
+            if let Some(arg) = args.first() {
+                let prec = match eval(arg)? {
+                    Value::Int64(p) if (0..=6).contains(&p) => p as u32,
+                    other => {
+                        return Err(invalid(format!(
+                            "CURRENT_TIMESTAMP precision must be integer 0..=6, found {other:?}"
+                        )));
+                    }
+                };
+                if prec < 6 {
+                    let step = 10_i64.pow(6 - prec);
+                    micros = micros.div_euclid(step) * step;
+                }
+            }
+            Value::from_utc_micros(micros)
+        }
+        "NOW" => {
+            if !args.is_empty() {
+                return Err(invalid("NOW takes no arguments"));
+            }
+            Value::from_utc_micros(current_stmt_utc_micros())
+        }
+        "CURRENT_DATE" => {
+            if !args.is_empty() {
+                return Err(invalid("CURRENT_DATE takes no arguments"));
+            }
+            Value::date_from_utc_micros(current_stmt_utc_micros())
+        }
+        "DATE_TRUNC" => {
+            if args.len() != 2 {
+                return Err(invalid("DATE_TRUNC requires exactly 2 arguments"));
+            }
+            let field = eval(&args[0])?;
+            let source = eval(&args[1])?;
+            if field == Value::Null || source == Value::Null {
+                return Ok(Value::Null);
+            }
+            let Value::Text(field_str) = field else {
+                return Err(invalid(format!(
+                    "DATE_TRUNC field must be Text, found {:?}",
+                    value_data_type(&field)
+                )));
+            };
+            source.eval_date_trunc(&field_str)
+        }
+        "EXTRACT" | "DATE_PART" => {
+            if args.len() != 2 {
+                return Err(invalid(format!("{name} requires exactly 2 arguments")));
+            }
+            let field = eval(&args[0])?;
+            let source = eval(&args[1])?;
+            if field == Value::Null || source == Value::Null {
+                return Ok(Value::Null);
+            }
+            let Value::Text(field_str) = field else {
+                return Err(invalid(format!(
+                    "{name} field must be Text, found {:?}",
+                    value_data_type(&field)
+                )));
+            };
+            source.eval_extract(&field_str)
+        }
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
 }
@@ -743,6 +912,7 @@ pub(crate) fn exec_select_with_exprs(
     select: &SelectStmt,
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
+    let _clock = StatementClockGuard::enter();
     if select.from.is_none() {
         return exec_select_no_from(select);
     }
@@ -803,7 +973,11 @@ pub(crate) fn try_stream_select_with_exprs(
         return Ok(None);
     }
 
-    let (pushable_filter, post_filter) = split_pushable_filter(select.filter.as_ref());
+    let Ok(scan_schema) = build_scan_schema(reader, select) else {
+        return Ok(None);
+    };
+    let (pushable_filter, post_filter) =
+        split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
     let Ok((base_items, col_qualifiers, kept, schema)) =
         build_pruned_base(reader, select, post_filter.as_ref(), &[], true)
     else {
@@ -916,7 +1090,9 @@ fn exec_scan_with_exprs(
         return exec_scan_with_json_pushdown(reader, select, &plan);
     }
 
-    let (pushable_filter, post_filter) = split_pushable_filter(select.filter.as_ref());
+    let scan_schema = build_scan_schema(reader, select)?;
+    let (pushable_filter, post_filter) =
+        split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
 
     let mut extra_cols = Vec::new();
     collect_order_by_cols(select, &mut extra_cols);
@@ -1284,6 +1460,7 @@ fn exec_agg_with_exprs(
     if !all_plain_aggs
         || !all_plain_group_by
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
+        || select_has_non_coercible_mixed_cmp(reader, select)
     {
         return exec_agg_from_rows(reader, select, &aggs, exec_plain);
     }
@@ -1526,7 +1703,9 @@ fn exec_agg_from_rows(
         }
     }
 
-    let (pushable_filter, post_filter) = split_pushable_filter(select.filter.as_ref());
+    let scan_schema = build_scan_schema(reader, select)?;
+    let (pushable_filter, post_filter) =
+        split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
 
     let mut extra_cols: Vec<ColRef> = Vec::new();
     for expr in &select.group_by {
@@ -2294,10 +2473,96 @@ fn combine_sql_and(mut exprs: Vec<SqlExpr>) -> Option<SqlExpr> {
     Some(iter.fold(first, |acc, e| SqlExpr::And(Box::new(acc), Box::new(e))))
 }
 
+/// Returns `true` if `expr` contains a cross-numeric comparison (`Int64` vs `Float64` / `Decimal`,
+/// `Decimal` vs `Float64`, etc.) that cannot be losslessly coerced to a single column type for
+/// index/zone-map pushdown (e.g. `int_col > 1.5`, `int_col = float_col`, `float_col = 2^53 + 1`).
+pub(crate) fn expr_has_non_coercible_mixed_cmp(
+    expr: &SqlExpr,
+    schema: &[(String, String, DataType)],
+) -> bool {
+    match expr {
+        SqlExpr::Cmp(_, a, b) => match (a.as_ref(), b.as_ref()) {
+            (SqlExpr::Column(c), SqlExpr::Literal(v))
+            | (SqlExpr::Literal(v), SqlExpr::Column(c)) => {
+                if *v == Value::Null {
+                    return false;
+                }
+                let Some(idx) = resolve_col_in_schema(c, schema) else {
+                    return false;
+                };
+                let col_dt = schema[idx].2;
+                let Some(lit_dt) = DataType::of_literal(v) else {
+                    return false;
+                };
+                col_dt.is_numeric()
+                    && lit_dt.is_numeric()
+                    && v.try_coerce_cmp_literal(col_dt).is_none()
+            }
+            (SqlExpr::Column(c1), SqlExpr::Column(c2)) => {
+                let (Some(i1), Some(i2)) = (
+                    resolve_col_in_schema(c1, schema),
+                    resolve_col_in_schema(c2, schema),
+                ) else {
+                    return false;
+                };
+                let (t1, t2) = (schema[i1].2, schema[i2].2);
+                t1.is_numeric() && t2.is_numeric() && !DataType::comparable(t1, t2)
+            }
+            (SqlExpr::Literal(v1), SqlExpr::Literal(v2)) => {
+                let (Some(t1), Some(t2)) = (DataType::of_literal(v1), DataType::of_literal(v2))
+                else {
+                    return false;
+                };
+                t1.is_numeric() && t2.is_numeric() && !DataType::comparable(t1, t2)
+            }
+            _ => {
+                expr_has_non_coercible_mixed_cmp(a, schema)
+                    || expr_has_non_coercible_mixed_cmp(b, schema)
+            }
+        },
+        SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+            expr_has_non_coercible_mixed_cmp(a, schema)
+                || expr_has_non_coercible_mixed_cmp(b, schema)
+        }
+        SqlExpr::Not(a) => expr_has_non_coercible_mixed_cmp(a, schema),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `select`'s `WHERE` or `HAVING` predicate contains a cross-numeric comparison
+/// that must run via `expr_eval`'s `sql_cmp_mixed` instead of the strict same-type `BoundExpr`
+/// planner.
+pub(crate) fn select_has_non_coercible_mixed_cmp(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> bool {
+    if select.filter.is_none() && select.having.is_none() {
+        return false;
+    }
+    let Ok(schema) = build_scan_schema(reader, select) else {
+        return false;
+    };
+    select
+        .filter
+        .as_ref()
+        .is_some_and(|f| expr_has_non_coercible_mixed_cmp(f, &schema))
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|h| expr_has_non_coercible_mixed_cmp(h, &schema))
+}
+
 /// Splits top-level `AND` conjuncts of `filter` into plain predicates (pushable into the base
 /// planner/index scan) and row-expression predicates that stay in `post_filter`.
 pub(super) fn split_pushable_filter(
     filter: Option<&SqlExpr>,
+) -> (Option<SqlExpr>, Option<SqlExpr>) {
+    split_pushable_filter_with_schema(filter, &[])
+}
+
+pub(super) fn split_pushable_filter_with_schema(
+    filter: Option<&SqlExpr>,
+    schema: &[(String, String, DataType)],
 ) -> (Option<SqlExpr>, Option<SqlExpr>) {
     let Some(f) = filter else {
         return (None, None);
@@ -2307,7 +2572,7 @@ pub(super) fn split_pushable_filter(
     let mut plain = Vec::new();
     let mut post = Vec::new();
     for part in parts {
-        if expr_needs_row_eval(part) {
+        if expr_needs_row_eval(part) || expr_has_non_coercible_mixed_cmp(part, schema) {
             post.push(part.clone());
         } else {
             plain.push(part.clone());

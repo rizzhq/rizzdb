@@ -4,6 +4,7 @@ title: "Data types for P0"
 status: accepted
 created: 2026-10-31
 amended-by: [ADR-0025, ADR-0026]
+issues: [ISS-ts8q]
 ---
 
 # ADR-0010 — Data types for P0
@@ -82,3 +83,11 @@ The body above is unchanged. What it says that is no longer true:
 - Aggregates: `SUM(Decimal)` returns `Decimal(18, s)` with `NumericOverflow`, `AVG(Decimal)` returns `Float64`, SUM and AVG of dates and timestamps are rejected (ADR-0026 decision 5).
 - Primary keys may be composite (ADR-0025).
 - Still holds: float canonicalization and total order, JSON normalized, `i128` sums, no implicit casts.
+
+### 2026-12-11, ISS-ts8q
+
+SQL expressions, comparisons, `CASE`/`COALESCE`, `SUM`, and `INSERT`/`UPDATE` literals now support
+implicit numeric promotion along `Int64 -> Decimal -> Float64`, with exact `i64` vs `f64` and
+128-bit `i64` vs `Decimal` comparisons and pushdown-preserving lossless literal coercion in the
+binder (`float_col > 0`, `dec_col > 10`, `int_col = 1.0`). Non-numeric implicit casts (e.g.
+`INT = TEXT`, `INT LIKE '...'`) remain strictly rejected.

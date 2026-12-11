@@ -678,7 +678,9 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
-    if expr_eval::select_needs_expr_eval(select) {
+    if expr_eval::select_needs_expr_eval(select)
+        || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
+    {
         return expr_eval::exec_select_with_exprs(reader, select, &|plain| {
             exec_select_plain(reader, plain)
         });
@@ -738,7 +740,9 @@ fn exec_select_stream(
     if !subquery::select_has_subqueries(select) {
         let rewritten = rewrite_json_dot_paths(reader, select);
         let eff = rewritten.as_ref().unwrap_or(select);
-        if !expr_eval::select_needs_expr_eval(eff) {
+        if !expr_eval::select_needs_expr_eval(eff)
+            && !expr_eval::select_has_non_coercible_mixed_cmp(reader, eff)
+        {
             let plain = PlainPlan::prepare(reader, eff)?;
             if plain.can_stream() {
                 let cols = plain.schema();
@@ -1152,8 +1156,8 @@ fn bind_update_expr(
         }
         SqlUpdateExpr::BinOp(op, lhs, rhs) => Ok(BoundUpdateExpr::BinOp(
             *op,
-            Box::new(bind_update_expr(lhs, def, None, params)?),
-            Box::new(bind_update_expr(rhs, def, None, params)?),
+            Box::new(bind_update_expr(lhs, def, target_type, params)?),
+            Box::new(bind_update_expr(rhs, def, target_type, params)?),
         )),
     }
 }
@@ -1169,58 +1173,7 @@ fn eval_bound_update_expr(
         BoundUpdateExpr::BinOp(op, lhs, rhs) => {
             let lv = eval_bound_update_expr(lhs, def, row)?;
             let rv = eval_bound_update_expr(rhs, def, row)?;
-            match (lv, rv) {
-                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                (Value::Int64(a), Value::Int64(b)) => {
-                    let res = match op {
-                        SqlArithOp::Add => a.checked_add(b).ok_or_else(|| Error::InvalidQuery {
-                            message: "integer overflow in UPDATE expression".to_owned(),
-                        })?,
-                        SqlArithOp::Sub => a.checked_sub(b).ok_or_else(|| Error::InvalidQuery {
-                            message: "integer overflow in UPDATE expression".to_owned(),
-                        })?,
-                        SqlArithOp::Mul => a.checked_mul(b).ok_or_else(|| Error::InvalidQuery {
-                            message: "integer overflow in UPDATE expression".to_owned(),
-                        })?,
-                        SqlArithOp::Div => {
-                            if b == 0 {
-                                return Err(Error::InvalidQuery {
-                                    message: "division by zero in UPDATE expression".to_owned(),
-                                });
-                            }
-                            a.checked_div(b).ok_or_else(|| Error::InvalidQuery {
-                                message: "integer overflow in UPDATE expression".to_owned(),
-                            })?
-                        }
-                    };
-                    Ok(Value::Int64(res))
-                }
-                (Value::Float64(a), Value::Float64(b)) => {
-                    let (fa, fb) = (a.get(), b.get());
-                    let res = match op {
-                        SqlArithOp::Add => fa + fb,
-                        SqlArithOp::Sub => fa - fb,
-                        SqlArithOp::Mul => fa * fb,
-                        SqlArithOp::Div => {
-                            if fb == 0.0 {
-                                return Err(Error::InvalidQuery {
-                                    message: "division by zero in UPDATE expression".to_owned(),
-                                });
-                            }
-                            fa / fb
-                        }
-                    };
-                    if !res.is_finite() {
-                        return Err(Error::InvalidQuery {
-                            message: "non-finite float result in UPDATE expression".to_owned(),
-                        });
-                    }
-                    Ok(Value::float(res))
-                }
-                (l, r) => Err(Error::InvalidQuery {
-                    message: format!("unsupported arithmetic operands {l:?} and {r:?} in UPDATE"),
-                }),
-            }
+            expr_eval::eval_arith(*op, lv, rv)
         }
     }
 }
@@ -1339,7 +1292,10 @@ fn plan_dml_target(
         limit: None,
         offset: None,
     };
-    if !subquery::select_has_subqueries(&select) && !expr_eval::select_needs_expr_eval(&select) {
+    if !subquery::select_has_subqueries(&select)
+        && !expr_eval::select_needs_expr_eval(&select)
+        && !expr_eval::select_has_non_coercible_mixed_cmp(txn, &select)
+    {
         let opt = optimize(binder::bind_select(&ReaderCatalog(txn), &select)?);
         if matches!(opt, LogicalPlan::Empty { .. }) {
             return Ok(DmlTarget::Empty);

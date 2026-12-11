@@ -64,12 +64,17 @@ SELECT id FROM items WHERE name NOT LIKE '%a%' ORDER BY id ASC
 4
 5
 
-# Strict typing: LIKE on INT is an error, INT = DOUBLE is an error
+# Strict typing: LIKE on INT and INT = TEXT are errors; numeric INT = DOUBLE coerces
 statement error
 SELECT id FROM items WHERE id LIKE '1%'
 
 statement error
+SELECT id FROM items WHERE id = '1'
+
+query I nosort
 SELECT id FROM items WHERE id = 1.0
+----
+1
 
 # SELECT DISTINCT + ORDER BY + LIMIT + OFFSET
 query T nosort

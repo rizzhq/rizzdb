@@ -2121,3 +2121,317 @@ fn sql_semantics_unification_and_edge_cases() {
     );
     assert_eq!(single_ref, multi_ref);
 }
+
+#[test]
+fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9020)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE ledger (
+            id INT PRIMARY KEY,
+            qty INT,
+            rate FLOAT,
+            price DECIMAL(10, 2),
+            tax DECIMAL(10, 4),
+            label TEXT,
+            d DATE,
+            ts TIMESTAMP
+        )",
+    )
+    .unwrap();
+    // Implicit Int64 -> Float64 and Int64 -> Decimal on INSERT, plus space & Z timestamp literals.
+    execute_sql(
+        &engine,
+        "INSERT INTO ledger VALUES
+            (1, 2, 0, 10.50, 0.0825, 'alpha', DATE '2024-10-04', TIMESTAMP '2024-10-04 15:23:45.123456'),
+            (2, 5, 1.5, 20, 0.1000, 'beta', DATE '2024-01-15', TIMESTAMP '2024-01-15T08:05:09Z'),
+            (3, 1, -2, 0.00, 0.0000, NULL, NULL, NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_ledger_rate ON ledger (rate)").unwrap();
+    assert!(
+        engine
+            .settle(std::time::Duration::from_secs(10))
+            .expect("settle index")
+    );
+
+    // 1. Exact DECIMAL arithmetic (+, -, *, /, %) and mixed Int64/Decimal/Float64 arithmetic.
+    let arith = query_rows(
+        &engine,
+        "SELECT id,
+                price + tax,
+                price - DECIMAL '0.50',
+                price * qty,
+                price / 3,
+                price % 4
+         FROM ledger WHERE id = 1",
+    );
+    assert_eq!(
+        arith,
+        vec![vec![
+            Value::Int64(1),
+            Value::decimal(105_825, 4).unwrap(),
+            Value::decimal(1_000, 2).unwrap(),
+            Value::decimal(2_100, 2).unwrap(),
+            Value::decimal(3_500_000, 6).unwrap(),
+            Value::decimal(250, 2).unwrap(),
+        ]]
+    );
+    // Mixed Int64 + Float64 and Decimal + Float64 promote to Float64.
+    let promoted = query_rows(
+        &engine,
+        "SELECT qty + rate, price + rate, qty * 0.5 FROM ledger WHERE id = 2",
+    );
+    assert_eq!(
+        promoted,
+        vec![vec![
+            Value::float(6.5),
+            Value::float(21.5),
+            Value::float(2.5),
+        ]]
+    );
+    // Division/modulo by zero rejected cleanly.
+    assert!(execute_sql(&engine, "SELECT price / 0 FROM ledger WHERE id = 1").is_err());
+    assert!(execute_sql(&engine, "SELECT price % 0 FROM ledger WHERE id = 1").is_err());
+    assert!(execute_sql(&engine, "SELECT 10 % 0").is_err());
+    // Checked i64::MIN % -1 == 0 without overflow.
+    assert_eq!(
+        query_rows(&engine, "SELECT (-9223372036854775808) % (-1)"),
+        vec![vec![Value::Int64(0)]]
+    );
+
+    // 2. Implicit numeric coercion in predicates (pushdown-preserving float_col > 0 & dec_col = 20,
+    //    plus row-eval fallback for int_col > 1.5 and int_col = float_col).
+    let (rs, stats) = rizzdb_query::execute_sql_query_with_stats(
+        &engine.begin_read_only(),
+        "SELECT id FROM ledger WHERE rate > 0",
+    )
+    .unwrap();
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]);
+    assert!(
+        stats.plan.contains("idx_ledger_rate") || stats.plan.contains("TableScan"),
+        "expected physical plan for rate > 0, got {}",
+        stats.plan
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM ledger WHERE price = 20"),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM ledger WHERE qty > 1.5 ORDER BY id"),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM ledger WHERE price = 10.5"),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM ledger WHERE qty > rate ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+        ]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM ledger WHERE qty > 1.5"),
+        vec![vec![Value::Int64(2)]]
+    );
+
+    // 3. Mixed numeric types in CASE, COALESCE, and SUM.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, CASE WHEN id = 1 THEN qty ELSE price END FROM ledger WHERE id <= 2 ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::decimal(200, 2).unwrap()],
+            vec![Value::Int64(2), Value::decimal(2_000, 2).unwrap()],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, CASE WHEN id = 1 THEN qty ELSE rate END FROM ledger WHERE id <= 2 ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::float(2.0)],
+            vec![Value::Int64(2), Value::float(1.5)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT SUM(CASE WHEN id = 1 THEN qty ELSE price END) FROM ledger WHERE id <= 2"
+        ),
+        vec![vec![Value::decimal(2_200, 2).unwrap()]]
+    );
+
+    // 4. UPDATE with Int64 -> Float64, DECIMAL arithmetic, and %.
+    execute_sql(
+        &engine,
+        "UPDATE ledger SET rate = 3, price = price + 1.50, qty = qty % 2 WHERE id = 2",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT qty, rate, price FROM ledger WHERE id = 2"),
+        vec![vec![
+            Value::Int64(1),
+            Value::float(3.0),
+            Value::decimal(2_150, 2).unwrap(),
+        ]]
+    );
+
+    // 5. String concatenation || (NULL-propagating) and CONCAT (NULL-skipping), plus MOD.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, label || '-' || qty, CONCAT(label, '-', qty) FROM ledger ORDER BY id"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::text("alpha-2"),
+                Value::text("alpha-2"),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::text("beta-1"),
+                Value::text("beta-1"),
+            ],
+            vec![Value::Int64(3), Value::Null, Value::text("-1")],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT 'a' || 'b' || 'c', MOD(17, 5), MOD(price, 4) FROM ledger WHERE id = 1"
+        ),
+        vec![vec![
+            Value::text("abc"),
+            Value::Int64(2),
+            Value::decimal(250, 2).unwrap(),
+        ]]
+    );
+    assert!(execute_sql(&engine, "SELECT 1 || 2").is_err());
+
+    // 6. ROUND, FLOOR, CEIL / CEILING on Int64, Float64, and Decimal.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT ROUND(DECIMAL '2.50'), ROUND(DECIMAL '-2.50'), ROUND(DECIMAL '123.456', 2),
+                    ROUND(125, -1), ROUND(1.23456, 2), FLOOR(DECIMAL '-1.20'), CEIL(DECIMAL '1.20'),
+                    CEILING(-1.2)"
+        ),
+        vec![vec![
+            Value::decimal(3, 0).unwrap(),
+            Value::decimal(-3, 0).unwrap(),
+            Value::decimal(12_346, 2).unwrap(),
+            Value::Int64(130),
+            Value::float(1.23),
+            Value::decimal(-2, 0).unwrap(),
+            Value::decimal(2, 0).unwrap(),
+            Value::float(-1.0),
+        ]]
+    );
+
+    // 7. CURRENT_TIMESTAMP, NOW(), CURRENT_DATE (consistent across rows in a statement),
+    //    DATE_TRUNC, EXTRACT, DATE_PART, and Date <-> Timestamp CAST.
+    let now_rows = query_rows(
+        &engine,
+        "SELECT CURRENT_TIMESTAMP, NOW(), CURRENT_DATE, CURRENT_TIMESTAMP(0) FROM ledger",
+    );
+    assert_eq!(now_rows.len(), 3);
+    // Consistent across all rows and between CURRENT_TIMESTAMP and NOW().
+    assert_eq!(now_rows[0][0], now_rows[1][0]);
+    assert_eq!(now_rows[0][0], now_rows[2][0]);
+    assert_eq!(now_rows[0][0], now_rows[0][1]);
+    assert_eq!(now_rows[0][2], now_rows[2][2]);
+
+    let dt_rows = query_rows(
+        &engine,
+        "SELECT DATE_TRUNC('month', ts),
+                DATE_TRUNC('week', ts),
+                DATE_TRUNC('hour', ts),
+                DATE_TRUNC('year', d),
+                EXTRACT(YEAR FROM ts),
+                EXTRACT(MONTH FROM ts),
+                EXTRACT(DAY FROM ts),
+                EXTRACT(DOW FROM ts),
+                EXTRACT(ISODOW FROM ts),
+                EXTRACT(WEEK FROM ts),
+                EXTRACT(HOUR FROM ts),
+                DATE_PART('minute', ts),
+                CAST(ts AS DATE),
+                CAST(d AS TIMESTAMP)
+         FROM ledger WHERE id = 1",
+    );
+    assert_eq!(
+        dt_rows,
+        vec![vec![
+            Value::timestamp_micros(
+                rizzdb_core::TimestampMicros::parse("2024-10-01T00:00:00")
+                    .unwrap()
+                    .micros()
+            )
+            .unwrap(),
+            Value::timestamp_micros(
+                rizzdb_core::TimestampMicros::parse("2024-09-30T00:00:00")
+                    .unwrap()
+                    .micros()
+            )
+            .unwrap(),
+            Value::timestamp_micros(
+                rizzdb_core::TimestampMicros::parse("2024-10-04T15:00:00")
+                    .unwrap()
+                    .micros()
+            )
+            .unwrap(),
+            Value::timestamp_micros(
+                rizzdb_core::TimestampMicros::parse("2024-01-01T00:00:00")
+                    .unwrap()
+                    .micros()
+            )
+            .unwrap(),
+            Value::float(2024.0),
+            Value::float(10.0),
+            Value::float(4.0),
+            Value::float(5.0),
+            Value::float(5.0),
+            Value::float(40.0),
+            Value::float(15.0),
+            Value::float(23.0),
+            Value::date_ymd(2024, 10, 4).unwrap(),
+            Value::timestamp_micros(
+                rizzdb_core::TimestampMicros::parse("2024-10-04T00:00:00")
+                    .unwrap()
+                    .micros()
+            )
+            .unwrap(),
+        ]]
+    );
+    // NULL propagation on DATE_TRUNC / EXTRACT / ROUND.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT DATE_TRUNC('day', ts), EXTRACT(YEAR FROM ts), ROUND(price, NULL) FROM ledger WHERE id = 3"
+        ),
+        vec![vec![Value::Null, Value::Null, Value::Null]]
+    );
+
+    // 8. PreparedSql::describe infers accurate column types for the new operators/functions.
+    let prep = rizzdb_query::prepare_sql(
+        "SELECT label || '-x' AS s, price / 3 AS q, CURRENT_TIMESTAMP AS now_ts, CURRENT_DATE AS today, EXTRACT(YEAR FROM ts) AS yr FROM ledger",
+    )
+    .unwrap();
+    let desc = prep.describe(&engine.begin_read_only()).unwrap();
+    let cols = desc.columns.expect("SELECT columns");
+    assert_eq!(cols[0].1, rizzdb_core::DataType::Text);
+    assert_eq!(cols[1].1, rizzdb_core::DataType::decimal(18, 6).unwrap());
+    assert_eq!(cols[2].1, rizzdb_core::DataType::Timestamp);
+    assert_eq!(cols[3].1, rizzdb_core::DataType::Date);
+    assert_eq!(cols[4].1, rizzdb_core::DataType::Float64);
+}

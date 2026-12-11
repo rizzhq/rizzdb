@@ -750,6 +750,16 @@ fn arith_i64(op: SqlArithOp, a: i64, b: i64) -> Result<i64> {
             }
             a.checked_div(b)
         }
+        SqlArithOp::Mod => {
+            if b == 0 {
+                return Err(invalid("division by zero"));
+            }
+            if a == i64::MIN && b == -1 {
+                Some(0)
+            } else {
+                a.checked_rem(b)
+            }
+        }
     };
     res.ok_or_else(|| invalid("integer arithmetic overflow"))
 }
@@ -766,7 +776,18 @@ fn arith_f64(op: SqlArithOp, a: f64, b: f64) -> Result<F64> {
             }
             a / b
         }
+        SqlArithOp::Mod => {
+            if b == 0.0 {
+                return Err(invalid("division by zero"));
+            }
+            a % b
+        }
     };
+    if !res.is_finite() {
+        return Err(Error::InvalidValue {
+            message: "non-finite float arithmetic result".to_owned(),
+        });
+    }
     Ok(F64::new(res))
 }
 
@@ -790,7 +811,7 @@ fn eval_binop(
                 let rv = *rv;
                 let mut out = Vec::with_capacity(n);
                 if crate::kernels::all_valid(lval) {
-                    if matches!(op, SqlArithOp::Div) && rv == 0 && n > 0 {
+                    if matches!(op, SqlArithOp::Div | SqlArithOp::Mod) && rv == 0 && n > 0 {
                         return Err(invalid("division by zero"));
                     }
                     for &a in lv {

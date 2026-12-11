@@ -5,6 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029, ADR-0033, ADR-0035]
 note: "(Phase 22)"
+issues: [ISS-ts8q]
 ---
 
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
@@ -119,3 +120,11 @@ The body above is unchanged. What it says that is no longer true:
 - Decision 6 (resident projections reject the three types) is moot: projections are removed (ADR-0035).
 - The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others (ADR-0033 decision 3, ADR-0029).
 - 2026-11-26, Phase 29b: the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable` ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M1).
+
+### 2026-12-11, ISS-ts8q
+
+`types.rs` (keeping the single type-dispatch point of decision 3) now provides exact 128-bit
+`Decimal` arithmetic (`+`, `-`, `*`, `/`, `%`, with division scale `max(s1, s2, 6)` clamped to
+`18 - int_digits` and half-away-from-zero rounding), `ROUND`/`FLOOR`/`CEIL`, mixed numeric
+coercion and comparison, `TimestampMicros::parse` with space separator and UTC `Z`/`+00:00`
+suffixes, and `DATE_TRUNC` / `EXTRACT` / `DATE_PART` over `Date` and `Timestamp`.
