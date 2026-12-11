@@ -208,6 +208,12 @@ builds along the way:
      under `RIZZDB_LSM_TINY=1` (`nightly.yml` `lsm-tiny` job), and ensured `RepControl::wait_for`
      (`crates/rizzdb-index/src/rep.rs`) drops `self.changed.0` before calling `Clock::before_wait`
      so `SimClock::on_advance` wake hooks never self-deadlock.
+  5. Hosted `nightly.yml` closeout-gate catches: replaced unconditional Linux-only
+     `rustix::fs::fadvise` in `StdFile::will_need` (`crates/rizzdb-log/src/vfs.rs`) with
+     `rustix::fs::fcntl_rdadvise` (`F_RDADVISE`) on Apple Darwin so `rizzdb-log` and downstream
+     crates compile and pass on macOS (`macos-smoke`), and widened the `1.8σ` Bernoulli lower bound
+     in `ordered_index_queries_match_the_reference_on_every_storage`
+     (`crates/rizzdb-query/tests/diff/differential.rs`) to `> 100` (`> 5.3σ` below mean `~250`).
 - **Verification & simulation infrastructure delivered:**
   - `rizzdb_base::locks::assert_held` wired into `checkpoint_holding_run`, `maintain_locked`,
     `maintain_index`, `maybe_shed_dirty_index`, `flush_step_locked`, `freeze_at`,

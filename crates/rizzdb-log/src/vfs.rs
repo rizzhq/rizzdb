@@ -978,12 +978,32 @@ impl VfsReadFile for StdFile {
         VfsFile::len(self)
     }
 
-    /// `posix_fadvise(WILLNEED)`: the kernel reads the range asynchronously into the page
-    /// cache. An error is ignored (a hint).
+    /// Asynchronous page-cache readahead hint (`posix_fadvise(WILLNEED)` on Linux/FreeBSD,
+    /// `fcntl(F_RDADVISE)` on macOS/Darwin). Errors are ignored (advisory hint only).
     fn will_need(&self, offset: u64, len: u64) {
         if let Some(len) = std::num::NonZeroU64::new(len) {
-            let _ =
-                rustix::fs::fadvise(&*self.file, offset, Some(len), rustix::fs::Advice::WillNeed);
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+            {
+                let _ = rustix::fs::fadvise(
+                    &*self.file,
+                    offset,
+                    Some(len),
+                    rustix::fs::Advice::WillNeed,
+                );
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let _ = rustix::fs::fcntl_rdadvise(&*self.file, offset, len.get());
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_vendor = "apple"
+            )))]
+            {
+                let _ = (offset, len);
+            }
         }
     }
 

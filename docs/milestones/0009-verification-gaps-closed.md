@@ -159,9 +159,11 @@ All five exit criteria (`E1`–`E5`) met across `8/8` delivered issues (`ISS-007
     `lsm_run`, `fts_decoder`, `jbm_decoder`, `idx_decoder`, `wal_decoder`, `manifest_decoder`) with
     committed `fuzz/corpus/` seed replay in `tests/fast` (`< 1 s`) and `--profile release-checked`
     `fuzz-smoke` in `nightly.yml` (`scripts/fuzz-smoke.py`); scheduled `crash-campaign.yml`; added
-    `pg-drivers` and `macos-latest` socket/VFS smoke jobs to `nightly.yml`; enforced post-workload
-    cross-DB state fingerprints in `eshop_crossdb.py` and `QueryMemoryPool` caps in
-    `compare.py`/`rizzdb-sqlbench`.
+    `pg-drivers` and `macos-latest` socket/VFS smoke jobs to `nightly.yml` (which immediately
+    caught an unguarded Linux-only `rustix::fs::fadvise` in `StdFile::will_need`, fixed with Darwin
+    `fcntl_rdadvise`, plus a `1.8σ` `ordered_plans > 200` flake in `rizzdb-query` widened to
+    `> 100`); enforced post-workload cross-DB state fingerprints in `eshop_crossdb.py` and
+    `QueryMemoryPool` caps in `compare.py`/`rizzdb-sqlbench`.
 - **E4 (Extended `tests/model`, multi-writer crash loops, `SimVfs` fault injection & `loom` coverage) — MET:**
   - `ISS-0017`: Extended `rizzdb-model` and differential/crash suites to `BulkLoad` (both direct-run
     WAL-bypass and batched MVCC paths), `FtsIndex`, `JsonBitmapIndex`, `JsonShredded`, and dynamic
