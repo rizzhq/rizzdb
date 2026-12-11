@@ -842,7 +842,7 @@ enum OpenSegmentOutcome {
 }
 
 enum FrameStep {
-    Entry(WalEntry),
+    Entry(Box<WalEntry>),
     SegmentDone {
         torn_tail: bool,
         lost_after_tear: u64,
@@ -956,7 +956,7 @@ impl<'a> WalReader<'a> {
             return Ok(None);
         }
         match self.step_active_frame() {
-            Ok(FrameStep::Entry(entry)) => Ok(Some(entry)),
+            Ok(FrameStep::Entry(entry)) => Ok(Some(*entry)),
             Ok(FrameStep::SegmentDone {
                 torn_tail,
                 lost_after_tear,
@@ -1001,7 +1001,7 @@ impl<'a> WalReader<'a> {
                 }
             }
             match self.step_active_frame()? {
-                FrameStep::Entry(entry) => return Ok(Some(entry)),
+                FrameStep::Entry(entry) => return Ok(Some(*entry)),
                 FrameStep::SegmentDone {
                     torn_tail,
                     lost_after_tear,
@@ -1072,7 +1072,7 @@ impl<'a> WalReader<'a> {
         let mut entries = Vec::new();
         loop {
             match self.step_active_frame()? {
-                FrameStep::Entry(entry) => entries.push(entry),
+                FrameStep::Entry(entry) => entries.push(*entry),
                 FrameStep::SegmentDone {
                     torn_tail,
                     lost_after_tear,
@@ -1197,7 +1197,7 @@ impl<'a> WalReader<'a> {
             }
 
             enum DecodedFrame {
-                Valid { record: Record, frame_len: u64 },
+                Valid { record: Box<Record>, frame_len: u64 },
                 Invalid,
             }
 
@@ -1212,7 +1212,7 @@ impl<'a> WalReader<'a> {
                 let record = decode_record(payload)
                     .map_err(|reason| corrupted_at(&name, pos, format!("record: {reason}")))?;
                 Ok(DecodedFrame::Valid {
-                    record,
+                    record: Box::new(record),
                     frame_len: (FRAME_HEADER + plen) as u64,
                 })
             })?;
@@ -1231,11 +1231,11 @@ impl<'a> WalReader<'a> {
                     seg.pos = pos + frame_len;
                     if ts > after {
                         self.expected = ts.next();
-                        return Ok(FrameStep::Entry(WalEntry {
-                            record,
+                        return Ok(FrameStep::Entry(Box::new(WalEntry {
+                            record: *record,
                             file: name,
                             offset: pos,
-                        }));
+                        })));
                     }
                 }
                 DecodedFrame::Invalid => {

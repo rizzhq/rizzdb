@@ -535,6 +535,7 @@ fn bitmap_only_constructors_refuse_an_ordered_definition() {
         primary_key: vec![ColumnId::ZERO],
         storage: rizzdb_core::TableStorage::default(),
         evolution: rizzdb_core::Evolution::default(),
+        constraints: Default::default(),
     };
     let refused = |f: &dyn Fn()| {
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();

@@ -206,6 +206,7 @@ fn kv_def() -> TableDef {
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
+        constraints: Default::default(),
     }
 }
 

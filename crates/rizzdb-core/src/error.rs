@@ -294,6 +294,22 @@ pub enum Error {
         /// Why the build failed.
         reason: String,
     },
+    /// A row write violated a table or column `CHECK` constraint (`ADR-0056`; SQLSTATE `23514`).
+    CheckViolation {
+        /// Table name.
+        table: String,
+        /// Constraint name or expression text.
+        constraint: String,
+    },
+    /// A `RELEASE` or `ROLLBACK TO` referenced a savepoint name that does not exist (`ADR-0056`;
+    /// SQLSTATE `3B001`).
+    InvalidSavepoint {
+        /// Savepoint name.
+        name: String,
+    },
+    /// A savepoint or transaction-control command requires an active transaction (`ADR-0056`;
+    /// SQLSTATE `25P01`).
+    NoActiveTransaction,
 }
 
 impl std::fmt::Display for Error {
@@ -426,6 +442,16 @@ impl std::fmt::Display for Error {
             Self::IndexBuildFailed { index, reason } => {
                 write!(f, "ordered index {index} build failed: {reason}")
             }
+            Self::CheckViolation { table, constraint } => {
+                write!(
+                    f,
+                    "new row for relation \"{table}\" violates check constraint \"{constraint}\""
+                )
+            }
+            Self::InvalidSavepoint { name } => {
+                write!(f, "savepoint \"{name}\" does not exist")
+            }
+            Self::NoActiveTransaction => f.write_str("no active transaction"),
         }
     }
 }

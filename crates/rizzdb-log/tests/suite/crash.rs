@@ -70,6 +70,7 @@ impl Workload {
                 primary_key: items.primary_key.clone(),
                 storage: Default::default(),
                 evolution: Default::default(),
+                constraints: Default::default(),
             }),
         }));
         for (m, txn) in commits {
@@ -123,6 +124,7 @@ impl Workload {
                 primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
+                constraints: Default::default(),
             }),
         }));
     }

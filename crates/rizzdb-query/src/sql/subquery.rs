@@ -153,6 +153,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             primary_key: Vec::new(),
             storage: TableStorage::Column,
             evolution: Default::default(),
+            constraints: Default::default(),
         };
         let mut guard = crate::budget::BudgetGuard::new();
         if crate::budget::metered() {

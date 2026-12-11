@@ -26,6 +26,31 @@ pub struct ColumnDef {
     pub nullable: bool,
 }
 
+/// A persisted SQL `CHECK` constraint on a table (ADR-0056).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckConstraint {
+    /// Optional explicit constraint name (`CONSTRAINT name CHECK (...)`).
+    pub name: Option<String>,
+    /// SQL boolean expression text evaluated on every inserted or updated row.
+    pub expr: String,
+}
+
+/// Persisted SQL table defaults and constraints (ADR-0056).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableConstraints {
+    /// Per-column SQL `DEFAULT <expr>` text keyed by [`ColumnId`].
+    pub default_exprs: BTreeMap<ColumnId, String>,
+    /// Table-level and column-level `CHECK (...)` constraints.
+    pub checks: Vec<CheckConstraint>,
+}
+
+impl TableConstraints {
+    /// Whether this table defines neither SQL default expressions nor constraints.
+    pub fn is_empty(&self) -> bool {
+        self.default_exprs.is_empty() && self.checks.is_empty()
+    }
+}
+
 /// A table definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableDef {
@@ -45,6 +70,8 @@ pub struct TableDef {
     pub storage: TableStorage,
     /// The schema changes since creation (empty for a created table; ADR-0020).
     pub evolution: Evolution,
+    /// Persisted SQL column default expressions and `CHECK` constraints (ADR-0056).
+    pub constraints: TableConstraints,
 }
 
 /// Schema changes of a table since its creation (ADR-0020). A slot added after creation has a
@@ -236,6 +263,7 @@ impl TableDef {
                     return invalid("a primary key column cannot be dropped".into());
                 }
                 next.evolution.dropped.insert(*column, ts);
+                next.constraints.default_exprs.remove(column);
             }
         }
         if change.changes_shape() {
@@ -296,6 +324,19 @@ impl TableDef {
                 return invalid(
                     "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)",
                 );
+            }
+        }
+        for (&col, expr) in &self.constraints.default_exprs {
+            if col.index() >= self.columns.len() || self.is_dropped(col) {
+                return invalid("default expression references invalid or dropped column");
+            }
+            if expr.trim().is_empty() {
+                return invalid("empty column default expression");
+            }
+        }
+        for ck in &self.constraints.checks {
+            if ck.expr.trim().is_empty() {
+                return invalid("empty CHECK constraint expression");
             }
         }
         Ok(())
@@ -757,6 +798,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
+            constraints: Default::default(),
         }
     }
 
@@ -1190,6 +1232,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO, ColumnId::new(3)],
             storage: TableStorage::default(),
             evolution: Evolution::default(),
+            constraints: Default::default(),
         };
         let ordered = |columns: &[u16], unique: bool| IndexDef {
             id: IndexId::ZERO,
@@ -1282,6 +1325,7 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
             storage: TableStorage::default(),
             evolution: Evolution::default(),
+            constraints: Default::default(),
         };
         let int = |v: i64| Value::Int64(v);
         let banded = |c: u16, bounds: Vec<Value>| BitmapColumn {

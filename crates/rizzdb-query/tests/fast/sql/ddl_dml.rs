@@ -1270,3 +1270,269 @@ fn sql_validation_rejects_non_finite_floats_duplicate_columns_multiple_pks_and_n
     );
     assert!(execute_sql(&engine, "SELECT CASE WHEN 1 THEN 'a' ELSE 'b' END").is_err());
 }
+
+#[test]
+fn dml_insert_select_values_and_update_expressions() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(9201));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE src (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE dst (
+            id INT PRIMARY KEY,
+            label TEXT NOT NULL DEFAULT 'unset',
+            total INT NOT NULL DEFAULT 0,
+            price DECIMAL(10, 2) NOT NULL DEFAULT 1.50
+        )",
+    )
+    .unwrap();
+
+    // VALUES with arbitrary expressions, functions, CASE, CAST, parameters, and DEFAULT.
+    let ins_prep = rizzdb_query::prepare_sql(
+        "INSERT INTO src VALUES (1, LOWER('ALICE'), 2 + 3), (2, COALESCE($1, 'bob'), ABS(-7))",
+    )
+    .unwrap();
+    assert_eq!(ins_prep.param_count(), 1);
+    assert_eq!(
+        ins_prep.execute(&engine, &[Value::Null]).unwrap(),
+        SqlResult::Affected(2)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id, name, qty FROM src ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::text("alice"), Value::Int64(5)],
+            vec![Value::Int64(2), Value::text("bob"), Value::Int64(7)],
+        ]
+    );
+
+    // INSERT INTO ... SELECT ... with column list, expressions, WHERE, and omitted DEFAULT cols.
+    let ins_sel = rizzdb_query::prepare_sql(
+        "INSERT INTO dst (id, label, total) SELECT id, UPPER(name), qty * $1 FROM src WHERE qty >= $2",
+    )
+    .unwrap();
+    assert_eq!(ins_sel.param_count(), 2);
+    let desc = ins_sel.describe(&engine.begin_read_only()).unwrap();
+    assert_eq!(desc.param_types.len(), 2);
+    assert!(desc.columns.is_none());
+    assert_eq!(
+        ins_sel
+            .execute(&engine, &[Value::Int64(10), Value::Int64(5)])
+            .unwrap(),
+        SqlResult::Affected(2)
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, label, total, CAST(price AS TEXT) FROM dst ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::text("ALICE"),
+                Value::Int64(50),
+                Value::text("1.50"),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::text("BOB"),
+                Value::Int64(70),
+                Value::text("1.50"),
+            ],
+        ]
+    );
+
+    // Self-insert (`INSERT INTO dst SELECT ... FROM dst`) materializes source first without looping.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "INSERT INTO dst (id, label, total) SELECT id + 10, label || '_copy', total + 1 FROM dst"
+        )
+        .unwrap(),
+        SqlResult::Affected(2)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id, label, total FROM dst ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::text("ALICE"), Value::Int64(50)],
+            vec![Value::Int64(2), Value::text("BOB"), Value::Int64(70)],
+            vec![
+                Value::Int64(11),
+                Value::text("ALICE_copy"),
+                Value::Int64(51)
+            ],
+            vec![Value::Int64(12), Value::text("BOB_copy"), Value::Int64(71)],
+        ]
+    );
+
+    // INSERT ... VALUES with explicit DEFAULT keyword.
+    execute_sql(
+        &engine,
+        "INSERT INTO dst VALUES (20, DEFAULT, DEFAULT, DEFAULT)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT label, total, CAST(price AS TEXT) FROM dst WHERE id = 20"
+        ),
+        vec![vec![
+            Value::text("unset"),
+            Value::Int64(0),
+            Value::text("1.50")
+        ]]
+    );
+
+    // UPDATE SET with arbitrary scalar expressions, CASE, functions, and SET col = DEFAULT.
+    execute_sql(
+        &engine,
+        "UPDATE dst SET label = CASE WHEN total > 60 THEN LOWER(label) ELSE label || '!' END, total = DEFAULT WHERE id IN (1, 2)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, label, total FROM dst WHERE id IN (1, 2) ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::text("ALICE!"), Value::Int64(0)],
+            vec![Value::Int64(2), Value::text("bob"), Value::Int64(0)],
+        ]
+    );
+
+    // Column count mismatch in INSERT ... SELECT is rejected.
+    assert!(execute_sql(&engine, "INSERT INTO dst (id, label) SELECT id FROM src").is_err());
+}
+
+#[test]
+fn ddl_defaults_and_check_constraints_persist_and_enforce() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(9202));
+    {
+        let engine = Engine::create(Arc::clone(&vfs), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE accounts (
+                id INT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT 'anon',
+                balance INT NOT NULL DEFAULT 100 CHECK (balance >= 0),
+                tier INT CHECK (tier IS NULL OR tier >= 1),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT chk_name_nonempty CHECK (LENGTH(name) > 0)
+            )",
+        )
+        .unwrap();
+
+        // Invalid DEFAULT / CHECK rejected at CREATE TABLE time.
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad_def (id INT PRIMARY KEY, x INT DEFAULT 'not_int')"
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad_chk (id INT PRIMARY KEY, CHECK (no_such_col > 0))"
+            )
+            .is_err()
+        );
+
+        // Omitted columns evaluate defaults; NULL passes CHECK under 3VL.
+        execute_sql(&engine, "INSERT INTO accounts (id) VALUES (1)").unwrap();
+        let rows = query_rows(
+            &engine,
+            "SELECT id, name, balance, tier, created_at IS NOT NULL FROM accounts WHERE id = 1",
+        );
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int64(1),
+                Value::text("anon"),
+                Value::Int64(100),
+                Value::Null,
+                Value::Bool(true),
+            ]]
+        );
+
+        // CHECK violation returns Error::CheckViolation and rolls back multi-row INSERT atomically.
+        let err = execute_sql(
+            &engine,
+            "INSERT INTO accounts (id, name, balance) VALUES (2, 'ok', 10), (3, 'neg', -5)",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::CheckViolation { .. }),
+            "expected CheckViolation, got {err:?}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT COUNT(*) FROM accounts"),
+            vec![vec![Value::Int64(1)]]
+        );
+
+        // Named CHECK constraint violation reports constraint name.
+        let err = execute_sql(
+            &engine,
+            "INSERT INTO accounts (id, name, balance) VALUES (4, '', 50)",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rizzdb_core::Error::CheckViolation { ref constraint, .. }
+                if constraint == "chk_name_nonempty"
+            ),
+            "expected chk_name_nonempty CheckViolation, got {err:?}"
+        );
+
+        // Checkpoint and close so we verify catalog v3 persistence across reopen.
+        engine.checkpoint_flushing().unwrap();
+    }
+
+    // Reopen from VFS: DEFAULT expressions and CHECK constraints must still apply!
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    execute_sql(&reopened, "INSERT INTO accounts (id) VALUES (2)").unwrap();
+    assert_eq!(
+        query_rows(
+            &reopened,
+            "SELECT id, name, balance FROM accounts ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::text("anon"), Value::Int64(100)],
+            vec![Value::Int64(2), Value::text("anon"), Value::Int64(100)],
+        ]
+    );
+
+    // CHECK enforced on UPDATE (non-PK batch path) with atomic rollback on partial failure.
+    let err = execute_sql(&reopened, "UPDATE accounts SET balance = balance - 150").unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::CheckViolation { .. }));
+    assert_eq!(
+        query_rows(&reopened, "SELECT balance FROM accounts ORDER BY id ASC"),
+        vec![vec![Value::Int64(100)], vec![Value::Int64(100)]]
+    );
+
+    // CHECK enforced on PK-change UPDATE path.
+    let err = execute_sql(
+        &reopened,
+        "UPDATE accounts SET id = 99, balance = -1 WHERE id = 2",
+    )
+    .unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::CheckViolation { .. }));
+    assert_eq!(
+        query_rows(
+            &reopened,
+            "SELECT id, balance FROM accounts ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(2), Value::Int64(100)],
+        ]
+    );
+
+    // ALTER TABLE DROP COLUMN rejects dropping a column referenced by a CHECK constraint.
+    assert!(execute_sql(&reopened, "ALTER TABLE accounts DROP COLUMN balance").is_err());
+}

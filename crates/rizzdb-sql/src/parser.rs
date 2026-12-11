@@ -1,9 +1,9 @@
 //! Recursive-descent SQL parser with an explicit expression recursion depth cap.
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
-use rizzdb_core::{ColumnDef, DataType, Error, Json, Result, Value};
+use rizzdb_core::{CheckConstraint, ColumnDef, DataType, Error, Json, Result, Value};
 
-use crate::lexer::{Token, tokenize};
+use crate::lexer::{Token, tokenize_spanned};
 use crate::logical::JoinKind;
 
 /// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
@@ -39,14 +39,14 @@ pub enum Statement {
         /// The explained query.
         query: SelectStmt,
     },
-    /// `INSERT INTO table [(cols)] VALUES (...), ...`
+    /// `INSERT INTO table [(cols)] VALUES (...), ...` or `INSERT INTO table [(cols)] SELECT ...`
     Insert {
         /// Target table name.
         table: String,
         /// Optional explicit column list.
         columns: Option<Vec<String>>,
-        /// Rows of literal values or positional parameters.
-        rows: Vec<Vec<SqlArg>>,
+        /// Row source (`VALUES` or `SELECT`).
+        source: InsertSource,
     },
     /// `UPDATE table SET col = expr, ... [WHERE expr]`
     Update {
@@ -64,7 +64,7 @@ pub enum Statement {
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
     },
-    /// `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL], ..., PRIMARY KEY (cols)) [WITH (storage = 'row'|'column')]`
+    /// `CREATE TABLE [IF NOT EXISTS] name (...) [WITH (storage = 'row'|'column')]`
     CreateTable {
         /// Table name.
         name: String,
@@ -76,6 +76,10 @@ pub enum Statement {
         primary_key: Vec<String>,
         /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
         storage: Option<rizzdb_core::TableStorage>,
+        /// Per-column SQL `DEFAULT <expr>` text `(column_name, expr_sql)` (ADR-0056).
+        default_exprs: Vec<(String, String)>,
+        /// Table-level and column-level `CHECK (...)` constraints (ADR-0056).
+        checks: Vec<CheckConstraint>,
     },
     /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING ORDERED|BITMAP|FULLTEXT] (cols)`
     /// (also accepts the shorthand `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (cols)`);
@@ -130,6 +134,27 @@ pub enum Statement {
     CompactTable {
         /// Table name.
         table: String,
+    },
+    /// `BEGIN [WORK | TRANSACTION] ...` / `START TRANSACTION ...`.
+    Begin,
+    /// `COMMIT [WORK | TRANSACTION]` / `END [WORK | TRANSACTION]`.
+    Commit,
+    /// `ROLLBACK [WORK | TRANSACTION]` / `ABORT [WORK | TRANSACTION]`.
+    Rollback,
+    /// `SAVEPOINT <name>` (ADR-0056).
+    Savepoint {
+        /// Savepoint name.
+        name: String,
+    },
+    /// `RELEASE [SAVEPOINT] <name>` (ADR-0056).
+    ReleaseSavepoint {
+        /// Savepoint name.
+        name: String,
+    },
+    /// `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] <name>` (ADR-0056).
+    RollbackToSavepoint {
+        /// Savepoint name.
+        name: String,
     },
 }
 
@@ -296,6 +321,26 @@ pub enum SqlArg {
     Param(usize),
 }
 
+/// One cell in an `INSERT ... VALUES (...)` row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InsertValue {
+    /// Explicit `DEFAULT` keyword.
+    Default,
+    /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
+    DecimalText(String),
+    /// Arbitrary scalar expression (literals, parameters, arithmetic, functions, `CASE`, `CAST`).
+    Expr(SqlExpr),
+}
+
+/// Row source for an `INSERT INTO` statement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InsertSource {
+    /// `VALUES (...), ...`
+    Values(Vec<Vec<InsertValue>>),
+    /// `[WITH ...] SELECT ...`
+    Select(Box<SelectStmt>),
+}
+
 /// Binary arithmetic operator in `SELECT` and `UPDATE SET` expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlArithOp {
@@ -314,16 +359,12 @@ pub enum SqlArithOp {
 /// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlUpdateExpr {
-    /// Constant literal.
-    Literal(Value),
+    /// Explicit `DEFAULT` keyword.
+    Default,
     /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
     DecimalLiteral(String),
-    /// Positional parameter (`$1`, `$2`, ...; 1-based).
-    Param(usize),
-    /// Reference to a column of the row being updated.
-    Column(String),
-    /// Binary arithmetic (`+`, `-`, `*`, `/`).
-    BinOp(SqlArithOp, Box<SqlUpdateExpr>, Box<SqlUpdateExpr>),
+    /// Arbitrary scalar expression over the row's columns, literals, parameters, and functions.
+    Expr(SqlExpr),
 }
 
 /// A parsed SQL expression.
@@ -566,9 +607,13 @@ impl InValueSet {
 /// Parses a single SQL statement (trailing `;` optional).
 pub fn parse_sql(sql: &str) -> Result<Statement> {
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Plan);
-    let tokens = tokenize(sql)?;
+    let spanned = tokenize_spanned(sql)?;
+    let (tokens, spans): (Vec<_>, Vec<_>) =
+        spanned.into_iter().map(|(tok, s, e)| (tok, (s, e))).unzip();
     let mut p = Parser {
+        sql,
         tokens,
+        spans,
         pos: 0,
         depth: 0,
     };
@@ -580,13 +625,44 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
     Ok(stmt)
 }
 
-struct Parser {
+/// Parses a standalone SQL expression (used for persisted column `DEFAULT` and table `CHECK`
+/// expressions; ADR-0056).
+pub fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
+    let spanned = tokenize_spanned(expr_sql)?;
+    let (tokens, spans): (Vec<_>, Vec<_>) =
+        spanned.into_iter().map(|(tok, s, e)| (tok, (s, e))).unzip();
+    let mut p = Parser {
+        sql: expr_sql,
+        tokens,
+        spans,
+        pos: 0,
+        depth: 0,
+    };
+    let expr = p.parse_expr()?;
+    if !p.is_eof() {
+        return Err(p.err(format!("unexpected trailing token {:?}", p.peek())));
+    }
+    Ok(expr)
+}
+
+struct Parser<'a> {
+    sql: &'a str,
     tokens: Vec<Token>,
+    spans: Vec<(usize, usize)>,
     pos: usize,
     depth: usize,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
+    fn slice_tokens(&self, start_idx: usize, end_idx: usize) -> String {
+        if start_idx >= end_idx || end_idx > self.spans.len() {
+            return String::new();
+        }
+        let s = self.spans[start_idx].0;
+        let e = self.spans[end_idx - 1].1;
+        self.sql[s..e].trim().to_owned()
+    }
+
     fn is_eof(&self) -> bool {
         self.pos >= self.tokens.len()
     }
@@ -706,9 +782,62 @@ impl Parser {
             Ok(Statement::Checkpoint)
         } else if self.eat_kw("COMPACT") {
             self.parse_compact()
+        } else if self.eat_kw("BEGIN") {
+            self.parse_begin(false)
+        } else if self.eat_kw("START") {
+            self.parse_begin(true)
+        } else if self.eat_kw("COMMIT") || self.eat_kw("END") {
+            let _ = self.eat_kw("WORK") || self.eat_kw("TRANSACTION");
+            Ok(Statement::Commit)
+        } else if self.eat_kw("ROLLBACK") || self.eat_kw("ABORT") {
+            let _ = self.eat_kw("WORK") || self.eat_kw("TRANSACTION");
+            if self.eat_kw("TO") {
+                let _ = self.eat_kw("SAVEPOINT");
+                let name = self.parse_ident()?;
+                Ok(Statement::RollbackToSavepoint { name })
+            } else {
+                Ok(Statement::Rollback)
+            }
+        } else if self.eat_kw("SAVEPOINT") {
+            let name = self.parse_ident()?;
+            Ok(Statement::Savepoint { name })
+        } else if self.eat_kw("RELEASE") {
+            let _ = self.eat_kw("SAVEPOINT");
+            let name = self.parse_ident()?;
+            Ok(Statement::ReleaseSavepoint { name })
         } else {
             Err(self.err(format!("unexpected start of statement: {:?}", self.peek())))
         }
+    }
+
+    fn parse_begin(&mut self, require_transaction: bool) -> Result<Statement> {
+        if require_transaction {
+            self.expect_kw("TRANSACTION")?;
+        } else {
+            let _ = self.eat_kw("WORK") || self.eat_kw("TRANSACTION");
+        }
+        loop {
+            let _ = self.consume_if(&Token::Comma);
+            if self.eat_kw("READ") {
+                if self.eat_kw("WRITE") {
+                    continue;
+                }
+                return Err(Error::Unsupported {
+                    message: "READ ONLY transactions are not supported (RizzDB executes Snapshot Isolation read-write transactions)".to_owned(),
+                });
+            }
+            if self.eat_kw("ISOLATION") {
+                self.expect_kw("LEVEL")?;
+                if self.eat_kw("REPEATABLE") && self.eat_kw("READ") {
+                    continue;
+                }
+                return Err(Error::Unsupported {
+                    message: "unsupported transaction isolation level (only REPEATABLE READ / Snapshot Isolation is supported)".to_owned(),
+                });
+            }
+            break;
+        }
+        Ok(Statement::Begin)
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
@@ -1017,28 +1146,51 @@ impl Parser {
         } else {
             None
         };
-        self.expect_kw("VALUES")?;
-        let mut rows = Vec::new();
-        loop {
-            self.expect(&Token::LParen)?;
-            let mut vals = Vec::new();
+        let source = if self.eat_kw("VALUES") {
+            let mut rows = Vec::new();
             loop {
-                vals.push(self.parse_arg()?);
+                self.expect(&Token::LParen)?;
+                let mut vals = Vec::new();
+                loop {
+                    vals.push(self.parse_insert_value()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                rows.push(vals);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
             }
-            self.expect(&Token::RParen)?;
-            rows.push(vals);
-            if !self.consume_if(&Token::Comma) {
-                break;
-            }
-        }
+            InsertSource::Values(rows)
+        } else if self.is_kw("SELECT") || self.is_kw("WITH") {
+            InsertSource::Select(Box::new(self.parse_select()?))
+        } else {
+            return Err(self.err(format!(
+                "expected VALUES or SELECT in INSERT, found {:?}",
+                self.peek()
+            )));
+        };
         Ok(Statement::Insert {
             table,
             columns,
-            rows,
+            source,
         })
+    }
+
+    fn parse_insert_value(&mut self) -> Result<InsertValue> {
+        if self.eat_kw("DEFAULT") {
+            return Ok(InsertValue::Default);
+        }
+        let save = self.pos;
+        if let Some(dec) = self.try_take_decimal_text()
+            && matches!(self.peek(), Some(Token::Comma | Token::RParen))
+        {
+            return Ok(InsertValue::DecimalText(dec));
+        }
+        self.pos = save;
+        Ok(InsertValue::Expr(self.parse_expr()?))
     }
 
     fn parse_update(&mut self) -> Result<Statement> {
@@ -1067,60 +1219,19 @@ impl Parser {
     }
 
     fn parse_update_expr(&mut self) -> Result<SqlUpdateExpr> {
-        self.enter_depth()?;
-        let res = self.parse_update_add();
-        self.depth -= 1;
-        res
-    }
-
-    fn parse_update_add(&mut self) -> Result<SqlUpdateExpr> {
-        let mut lhs = self.parse_update_mul()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Plus) => SqlArithOp::Add,
-                Some(Token::Minus) => SqlArithOp::Sub,
-                _ => break,
-            };
-            self.pos += 1;
-            let rhs = self.parse_update_mul()?;
-            lhs = SqlUpdateExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        if self.eat_kw("DEFAULT") {
+            return Ok(SqlUpdateExpr::Default);
         }
-        Ok(lhs)
-    }
-
-    fn parse_update_mul(&mut self) -> Result<SqlUpdateExpr> {
-        let mut lhs = self.parse_update_atom()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Star) => SqlArithOp::Mul,
-                Some(Token::Slash) => SqlArithOp::Div,
-                Some(Token::Percent) => SqlArithOp::Mod,
-                _ => break,
-            };
-            self.pos += 1;
-            let rhs = self.parse_update_atom()?;
-            lhs = SqlUpdateExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
-        }
-        Ok(lhs)
-    }
-
-    fn parse_update_atom(&mut self) -> Result<SqlUpdateExpr> {
-        if self.consume_if(&Token::LParen) {
-            let inner = self.parse_update_expr()?;
-            self.expect(&Token::RParen)?;
-            return Ok(inner);
-        }
-        if let Some(&Token::Param(idx)) = self.peek() {
-            self.pos += 1;
-            return Ok(SqlUpdateExpr::Param(idx));
-        }
-        if let Some(dec) = self.try_take_decimal_text() {
+        let save = self.pos;
+        if let Some(dec) = self.try_take_decimal_text()
+            && (self.is_eof()
+                || matches!(self.peek(), Some(Token::Comma | Token::Semicolon))
+                || self.is_kw("WHERE"))
+        {
             return Ok(SqlUpdateExpr::DecimalLiteral(dec));
         }
-        if self.is_literal_start() {
-            return Ok(SqlUpdateExpr::Literal(self.parse_literal()?));
-        }
-        Ok(SqlUpdateExpr::Column(self.parse_ident()?))
+        self.pos = save;
+        Ok(SqlUpdateExpr::Expr(self.parse_expr()?))
     }
 
     fn parse_delete(&mut self) -> Result<Statement> {
@@ -1148,7 +1259,14 @@ impl Parser {
             let mut columns: Vec<ColumnDef> = Vec::new();
             let mut primary_key = Vec::new();
             let mut pk_clauses = 0usize;
+            let mut default_exprs: Vec<(String, String)> = Vec::new();
+            let mut checks: Vec<CheckConstraint> = Vec::new();
             loop {
+                let constraint_name = if self.eat_kw("CONSTRAINT") {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
                 if self.eat_kw("PRIMARY") {
                     self.expect_kw("KEY")?;
                     pk_clauses += 1;
@@ -1164,6 +1282,21 @@ impl Parser {
                         }
                     }
                     self.expect(&Token::RParen)?;
+                } else if self.eat_kw("CHECK") {
+                    self.expect(&Token::LParen)?;
+                    let start = self.pos;
+                    let _ = self.parse_expr()?;
+                    let end = self.pos;
+                    self.expect(&Token::RParen)?;
+                    checks.push(CheckConstraint {
+                        name: constraint_name,
+                        expr: self.slice_tokens(start, end),
+                    });
+                } else if constraint_name.is_some() {
+                    return Err(self.err(format!(
+                        "expected PRIMARY KEY or CHECK after CONSTRAINT, found {:?}",
+                        self.peek()
+                    )));
                 } else {
                     let col_name = self.parse_ident()?;
                     if columns
@@ -1174,7 +1307,13 @@ impl Parser {
                     }
                     let data_type = self.parse_data_type()?;
                     let mut nullable = true;
+                    let mut has_default = false;
                     loop {
+                        let col_constraint_name = if self.eat_kw("CONSTRAINT") {
+                            Some(self.parse_ident()?)
+                        } else {
+                            None
+                        };
                         if self.eat_kw("NOT") {
                             self.expect_kw("NULL")?;
                             nullable = false;
@@ -1190,6 +1329,32 @@ impl Parser {
                             }
                             nullable = false;
                             primary_key.push(col_name.clone());
+                        } else if self.eat_kw("DEFAULT") {
+                            if has_default {
+                                return Err(self.err(format!(
+                                    "column {col_name:?} has multiple DEFAULT clauses"
+                                )));
+                            }
+                            let start = self.pos;
+                            let _ = self.parse_expr()?;
+                            let end = self.pos;
+                            default_exprs.push((col_name.clone(), self.slice_tokens(start, end)));
+                            has_default = true;
+                        } else if self.eat_kw("CHECK") {
+                            self.expect(&Token::LParen)?;
+                            let start = self.pos;
+                            let _ = self.parse_expr()?;
+                            let end = self.pos;
+                            self.expect(&Token::RParen)?;
+                            checks.push(CheckConstraint {
+                                name: col_constraint_name,
+                                expr: self.slice_tokens(start, end),
+                            });
+                        } else if col_constraint_name.is_some() {
+                            return Err(self.err(format!(
+                                "expected column constraint after CONSTRAINT, found {:?}",
+                                self.peek()
+                            )));
                         } else {
                             break;
                         }
@@ -1248,6 +1413,8 @@ impl Parser {
                 columns,
                 primary_key,
                 storage,
+                default_exprs,
+                checks,
             });
         }
         let unique = self.eat_kw("UNIQUE");
@@ -1540,7 +1707,16 @@ impl Parser {
             });
         }
         // `[NOT] BETWEEN low AND high`, `[NOT] IN (e1, ...)`, `[NOT] LIKE pattern`
-        if self.eat_kw("NOT") {
+        if self.is_kw("NOT")
+            && matches!(
+                self.peek_next(),
+                Some(Token::Ident(s))
+                    if s.eq_ignore_ascii_case("BETWEEN")
+                        || s.eq_ignore_ascii_case("IN")
+                        || s.eq_ignore_ascii_case("LIKE")
+            )
+        {
+            self.pos += 1;
             if self.eat_kw("BETWEEN") {
                 return self.parse_between(lhs, true);
             }
@@ -1555,7 +1731,7 @@ impl Parser {
                     negated: true,
                 });
             }
-            return Err(self.err("expected BETWEEN, IN, or LIKE after NOT"));
+            unreachable!("guarded by peek_next");
         }
         if self.eat_kw("BETWEEN") {
             return self.parse_between(lhs, false);
@@ -1993,17 +2169,6 @@ impl Parser {
             return Err(self.err(format!("float literal {text:?} out of range")));
         }
         Ok(f)
-    }
-
-    fn parse_arg(&mut self) -> Result<SqlArg> {
-        if let Some(&Token::Param(idx)) = self.peek() {
-            self.pos += 1;
-            return Ok(SqlArg::Param(idx));
-        }
-        if let Some(dec) = self.try_take_decimal_text() {
-            return Ok(SqlArg::DecimalText(dec));
-        }
-        Ok(SqlArg::Literal(self.parse_literal()?))
     }
 
     fn is_literal_start(&self) -> bool {

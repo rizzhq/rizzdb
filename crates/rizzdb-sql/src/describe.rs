@@ -6,8 +6,8 @@ use rizzdb_core::{DataType, Error, Result, Value};
 
 use crate::CatalogLookup;
 use crate::parser::{
-    ColRef, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArg, SqlExpr,
-    SqlUpdateExpr, Statement, TableRef,
+    ColRef, InsertSource, InsertValue, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt,
+    SqlExpr, SqlUpdateExpr, Statement, TableRef,
 };
 
 /// Result of describing a prepared SQL statement against the current catalog.
@@ -71,16 +71,18 @@ fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
 
 fn infer_update_expr_params(
     expr: &SqlUpdateExpr,
+    scope: &[ScopeCol],
     expected: DataType,
     params: &mut [Option<DataType>],
 ) {
     match expr {
-        SqlUpdateExpr::Param(idx) => set_param(params, *idx, expected),
-        SqlUpdateExpr::BinOp(_, a, b) => {
-            infer_update_expr_params(a, expected, params);
-            infer_update_expr_params(b, expected, params);
-        }
-        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::DecimalLiteral(_) | SqlUpdateExpr::Column(_) => {
+        SqlUpdateExpr::Default | SqlUpdateExpr::DecimalLiteral(_) => {}
+        SqlUpdateExpr::Expr(e) => {
+            if let SqlExpr::Param(idx) = e {
+                set_param(params, *idx, expected);
+            } else {
+                infer_expr_params(e, scope, params);
+            }
         }
     }
 }
@@ -506,7 +508,7 @@ pub fn describe_stmt(
         Statement::Insert {
             table,
             columns,
-            rows,
+            source,
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
@@ -521,11 +523,22 @@ pub fn describe_stmt(
                     .collect::<Result<_>>()?,
                 None => def.live_columns().map(|(_, c)| c.data_type).collect(),
             };
-            for row in rows {
-                for (arg, &ty) in row.iter().zip(target_types.iter()) {
-                    if let SqlArg::Param(idx) = arg {
-                        set_param(&mut param_types, *idx, ty);
+            match source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for (val, &ty) in row.iter().zip(target_types.iter()) {
+                            if let InsertValue::Expr(e) = val {
+                                if let SqlExpr::Param(idx) = e {
+                                    set_param(&mut param_types, *idx, ty);
+                                } else {
+                                    infer_expr_params(e, &[], &mut param_types);
+                                }
+                            }
+                        }
                     }
+                }
+                InsertSource::Select(sel) => {
+                    let _ = describe_select(reader, sel, &[], &mut param_types)?;
                 }
             }
             Ok(PreparedDescription {
@@ -546,7 +559,7 @@ pub fn describe_stmt(
                     name: col_name.clone(),
                 })?;
                 let ty = def.columns[cid.index()].data_type;
-                infer_update_expr_params(expr, ty, &mut param_types);
+                infer_update_expr_params(expr, &scope, ty, &mut param_types);
             }
             if let Some(f) = filter {
                 infer_expr_params(f, &scope, &mut param_types);
@@ -573,7 +586,13 @@ pub fn describe_stmt(
         | Statement::AlterTable { .. }
         | Statement::Truncate { .. }
         | Statement::Checkpoint
-        | Statement::CompactTable { .. } => Ok(PreparedDescription {
+        | Statement::CompactTable { .. }
+        | Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::RollbackToSavepoint { .. } => Ok(PreparedDescription {
             param_types,
             columns: None,
         }),
