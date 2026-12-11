@@ -22,5 +22,8 @@ single-process Cloud Run binary into the recommended production cloud architectu
   path (retaining embedded `rizzdb` solely for fast container-free integration tests).
 - Storefront catalog search, disjunctive faceted filtering, hot-SKU ACID checkout, admin HTAP
   dashboards, and OTel monitoring all execute end-to-end via SQL over `pgwire`.
-- Provide a local Docker Compose + Kubernetes manifest stack verifying multi-replica stateless web
-  pods talking to one `rizzdb-server` with zero console/page errors.
+- Ship two official deployment blueprints built from the same `rizzdb-server` and `demo-shop`
+  images — `deploy/compose/` (single-node VM / local Docker Compose) and `deploy/k8s/`
+  (CloudNativePG-inspired zero-sidecar `StatefulSet` + PVC + `rizzdb-rw` Service +
+  `PodDisruptionBudget` + `CronJob` backup + multi-replica `demo-shop` Deployment) — verified
+  locally with zero console/page errors.

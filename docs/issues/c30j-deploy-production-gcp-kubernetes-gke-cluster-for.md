@@ -12,14 +12,16 @@ created: 2026-12-11
 
 ## Goal
 
-Deploy the decoupled e-shop demo onto GCP as RizzDB's live hosted-server reference architecture
-(choosing between a GKE `StatefulSet` cluster or a lower-cost GCE `rizzdb-server` VM + stateless
-Cloud Run `demo-shop` frontend with user approval of GCP spend and sizing per
-[development-process.md](../development-process.md)):
+Deploy the decoupled e-shop demo onto GCP as RizzDB's live hosted-server reference blueprint
+(subject to user approval of GCP spend and sizing per [development-process.md](../development-process.md)):
 
-- Persistent `rizzdb-server` backed by `pd-ssd`, TLS + SCRAM-SHA-256 auth, `/healthz`/`/readyz`
-  probes, Prometheus metrics, and scheduled GCS backups;
-- Stateless multi-replica `demo-shop` communicating strictly over PostgreSQL wire protocol to
-  `rizzdb-server`, behind HTTPS (`demo.rizzdb.com`);
-- End-to-end verification under live load (storefront search/facets, concurrent checkout, admin
-  HTAP dashboard, OTel monitoring, rolling restart, and backup/restore drill).
+- **Live cost-efficient deployment (~$20/mo):** Single GCE VM with `pd-ssd` running `k3s` and the
+  exact `deploy/k8s/` manifests (`rizzdb-server` `StatefulSet` with TLS + SCRAM-SHA-256 +
+  `/healthz`/`/readyz` + `/metrics` + `CronJob` GCS backups, plus stateless multi-replica
+  `demo-shop` talking strictly over `pgwire` behind automatic HTTPS at `demo.rizzdb.com`);
+- **Managed Kubernetes portability check:** Verify the same `deploy/k8s/` manifests cleanly deploy
+  and pass smoke tests on a standard managed Kubernetes cluster (e.g., ephemeral GKE cluster torn
+  down immediately after verification);
+- **Live drills:** End-to-end verification under load (storefront search/facets, concurrent
+  checkout, admin HTAP dashboard, OTel monitoring, rolling pod restart, and cold bootstrap/restore
+  from GCS backup).

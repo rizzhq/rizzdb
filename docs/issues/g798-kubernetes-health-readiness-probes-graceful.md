@@ -20,5 +20,6 @@ Prepare `rizzdb-server` for unattended production operation inside a Kubernetes 
    in-flight transactions up to a configurable grace period, seal WAL, and call `Database::close()`
    so rolling restarts never require torn-tail recovery.
 3. Add a production `Dockerfile` for `rizzdb-server` (non-root, digest-pinned base image) plus an
-   automated backup & restore verification workflow (`BACKUP TO` → GCS bucket via K8s `CronJob`,
-   and restore smoke test proving zero data loss).
+   object-storage-first backup & bootstrap/restore workflow (`BACKUP TO` → GCS/S3 bucket via K8s
+   `CronJob`, clean cold bootstrap of a fresh node from object storage, and a restore smoke test
+   proving zero data loss).
