@@ -36,6 +36,7 @@ fresh session so it begins with clean context.
 
 | Kind | Location | When |
 | --- | --- | --- |
+| Positioning | `docs/positioning.md` | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
 | Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
