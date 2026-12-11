@@ -1,7 +1,9 @@
 //! Recursive-descent SQL parser with an explicit expression recursion depth cap.
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
-use rizzdb_core::{CheckConstraint, ColumnDef, DataType, Error, Json, Result, Value};
+use rizzdb_core::{
+    CheckConstraint, ColumnDef, DataType, Error, ForeignKeyAction, Json, Result, Value,
+};
 
 use crate::lexer::{Token, tokenize_spanned};
 use crate::logical::JoinKind;
@@ -90,6 +92,8 @@ pub enum Statement {
         checks: Vec<CheckConstraint>,
         /// Table-level and column-level `UNIQUE (...)` constraints `(optional_name, columns)`.
         unique_constraints: Vec<(Option<String>, Vec<String>)>,
+        /// Table-level and column-level `FOREIGN KEY (...) REFERENCES ...` constraints (ADR-0056).
+        foreign_keys: Vec<ParsedForeignKey>,
     },
     /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING ORDERED|BITMAP|FULLTEXT] (cols)`
     /// (also accepts the shorthand `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (cols)`);
@@ -213,6 +217,23 @@ pub enum ConflictAction {
         /// Optional `WHERE` predicate evaluated against target row and `EXCLUDED`.
         filter: Option<SqlExpr>,
     },
+}
+
+/// Parsed `FOREIGN KEY` specification from `CREATE TABLE` before catalog ID resolution (ADR-0056).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedForeignKey {
+    /// Optional explicit constraint name (`CONSTRAINT <name>`).
+    pub name: Option<String>,
+    /// Referencing child column names.
+    pub columns: Vec<String>,
+    /// Referenced parent table name.
+    pub parent_table: String,
+    /// Optional referenced parent column names (`None` defaults to parent's `PRIMARY KEY`).
+    pub parent_columns: Option<Vec<String>>,
+    /// Action taken when a referenced parent row is deleted.
+    pub on_delete: ForeignKeyAction,
+    /// Action taken when a referenced parent key is updated.
+    pub on_update: ForeignKeyAction,
 }
 
 /// One Common Table Expression (`name [(c1, c2)] AS (SELECT ...)`).
@@ -1388,6 +1409,7 @@ impl<'a> Parser<'a> {
             let mut default_exprs: Vec<(String, String)> = Vec::new();
             let mut checks: Vec<CheckConstraint> = Vec::new();
             let mut unique_constraints: Vec<(Option<String>, Vec<String>)> = Vec::new();
+            let mut foreign_keys: Vec<ParsedForeignKey> = Vec::new();
             loop {
                 let constraint_name = if self.eat_kw("CONSTRAINT") {
                     Some(self.parse_ident()?)
@@ -1420,6 +1442,19 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&Token::RParen)?;
                     unique_constraints.push((constraint_name, cols));
+                } else if self.eat_kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    self.expect(&Token::LParen)?;
+                    let mut cols = Vec::new();
+                    loop {
+                        cols.push(self.parse_ident()?);
+                        if !self.consume_if(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    self.expect_kw("REFERENCES")?;
+                    foreign_keys.push(self.parse_references_clause(constraint_name, cols)?);
                 } else if self.eat_kw("CHECK") {
                     self.expect(&Token::LParen)?;
                     let start = self.pos;
@@ -1432,7 +1467,7 @@ impl<'a> Parser<'a> {
                     });
                 } else if constraint_name.is_some() {
                     return Err(self.err(format!(
-                        "expected PRIMARY KEY, UNIQUE, or CHECK after CONSTRAINT, found {:?}",
+                        "expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK after CONSTRAINT, found {:?}",
                         self.peek()
                     )));
                 } else {
@@ -1469,6 +1504,11 @@ impl<'a> Parser<'a> {
                             primary_key.push(col_name.clone());
                         } else if self.eat_kw("UNIQUE") {
                             unique_constraints.push((col_constraint_name, vec![col_name.clone()]));
+                        } else if self.eat_kw("REFERENCES") {
+                            foreign_keys.push(self.parse_references_clause(
+                                col_constraint_name,
+                                vec![col_name.clone()],
+                            )?);
                         } else if self.eat_kw("DEFAULT") {
                             if has_default {
                                 return Err(self.err(format!(
@@ -1556,6 +1596,7 @@ impl<'a> Parser<'a> {
                 default_exprs,
                 checks,
                 unique_constraints,
+                foreign_keys,
             });
         }
         let unique = self.eat_kw("UNIQUE");
@@ -1649,6 +1690,89 @@ impl<'a> Parser<'a> {
             });
         }
         Err(self.err(format!("unexpected token after CREATE: {:?}", self.peek())))
+    }
+
+    fn parse_references_clause(
+        &mut self,
+        name: Option<String>,
+        columns: Vec<String>,
+    ) -> Result<ParsedForeignKey> {
+        let parent_table = self.parse_ident()?;
+        let parent_columns = if self.consume_if(&Token::LParen) {
+            let mut pcols = Vec::new();
+            loop {
+                pcols.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            Some(pcols)
+        } else {
+            None
+        };
+        if self.eat_kw("MATCH") && !self.eat_kw("SIMPLE") {
+            return Err(Error::Unsupported {
+                message: "only MATCH SIMPLE is supported for FOREIGN KEY constraints".to_owned(),
+            });
+        }
+        let mut on_delete: Option<ForeignKeyAction> = None;
+        let mut on_update: Option<ForeignKeyAction> = None;
+        while self.eat_kw("ON") {
+            if self.eat_kw("DELETE") {
+                if on_delete.is_some() {
+                    return Err(self.err("multiple ON DELETE clauses specified for FOREIGN KEY"));
+                }
+                on_delete = Some(self.parse_fk_action()?);
+            } else if self.eat_kw("UPDATE") {
+                if on_update.is_some() {
+                    return Err(self.err("multiple ON UPDATE clauses specified for FOREIGN KEY"));
+                }
+                on_update = Some(self.parse_fk_action()?);
+            } else {
+                return Err(self.err(format!(
+                    "expected DELETE or UPDATE after ON in FOREIGN KEY, found {:?}",
+                    self.peek()
+                )));
+            }
+        }
+        Ok(ParsedForeignKey {
+            name,
+            columns,
+            parent_table,
+            parent_columns,
+            on_delete: on_delete.unwrap_or(ForeignKeyAction::Restrict),
+            on_update: on_update.unwrap_or(ForeignKeyAction::Restrict),
+        })
+    }
+
+    fn parse_fk_action(&mut self) -> Result<ForeignKeyAction> {
+        if self.eat_kw("RESTRICT") {
+            Ok(ForeignKeyAction::Restrict)
+        } else if self.eat_kw("NO") {
+            self.expect_kw("ACTION")?;
+            Ok(ForeignKeyAction::Restrict)
+        } else if self.eat_kw("CASCADE") {
+            Ok(ForeignKeyAction::Cascade)
+        } else if self.eat_kw("SET") {
+            if self.eat_kw("NULL") {
+                Ok(ForeignKeyAction::SetNull)
+            } else if self.eat_kw("DEFAULT") {
+                Err(Error::Unsupported {
+                    message: "ON DELETE/UPDATE SET DEFAULT is not supported".to_owned(),
+                })
+            } else {
+                Err(self.err(format!(
+                    "expected NULL after SET in FOREIGN KEY action, found {:?}",
+                    self.peek()
+                )))
+            }
+        } else {
+            Err(self.err(format!(
+                "expected RESTRICT, NO ACTION, CASCADE, or SET NULL, found {:?}",
+                self.peek()
+            )))
+        }
     }
 
     fn parse_drop(&mut self) -> Result<Statement> {

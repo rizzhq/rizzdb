@@ -98,6 +98,7 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
+        let mut constraints = constraints;
         // The section's snapshot for the id, version and name check (stable: DDL drains).
         let (def, version) = {
             let store = section.catalog.clone();
@@ -106,6 +107,11 @@ impl EngineInner {
                     message: "too many tables".to_owned(),
                 }
             })?);
+            for fk in &mut constraints.foreign_keys {
+                if fk.parent_table == rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL {
+                    fk.parent_table = id;
+                }
+            }
             // Chosen at creation from explicit DDL override or engine configuration.
             let storage = if let Some(explicit) = storage_override {
                 explicit

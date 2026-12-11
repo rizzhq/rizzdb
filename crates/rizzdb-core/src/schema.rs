@@ -35,6 +35,65 @@ pub struct CheckConstraint {
     pub expr: String,
 }
 
+/// Referential action taken on `ON DELETE` or `ON UPDATE` for a `FOREIGN KEY` constraint
+/// (ADR-0056).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForeignKeyAction {
+    /// Reject parent delete/update while any child row references the parent key (`NO ACTION` /
+    /// `RESTRICT`).
+    #[default]
+    Restrict,
+    /// Propagate parent delete (delete matching child rows) or parent key update (update child FK
+    /// columns).
+    Cascade,
+    /// Set referencing child FK columns to `NULL` on parent delete or parent key update.
+    SetNull,
+}
+
+impl ForeignKeyAction {
+    /// Encodes the action as a stable catalog tag byte.
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Restrict => 0,
+            Self::Cascade => 1,
+            Self::SetNull => 2,
+        }
+    }
+
+    /// Decodes a catalog tag byte into a [`ForeignKeyAction`].
+    pub fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Restrict),
+            1 => Some(Self::Cascade),
+            2 => Some(Self::SetNull),
+            _ => None,
+        }
+    }
+}
+
+/// A persisted `FOREIGN KEY` constraint stored on the referencing (child) table (ADR-0056).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKeyConstraint {
+    /// Optional explicit constraint name (`CONSTRAINT <name> ...`).
+    pub name: Option<String>,
+    /// Referencing columns on the child table, in order.
+    pub columns: Vec<ColumnId>,
+    /// Referenced parent table ID (may equal the child table's own ID for self-references).
+    pub parent_table: TableId,
+    /// Referenced columns on the parent table, in 1-to-1 correspondence with `columns`.
+    pub parent_columns: Vec<ColumnId>,
+    /// Action taken when a referenced parent row is deleted.
+    pub on_delete: ForeignKeyAction,
+    /// Action taken when a referenced parent key is updated.
+    pub on_update: ForeignKeyAction,
+}
+
+impl ForeignKeyConstraint {
+    /// Sentinel `parent_table` used before `Engine::create_table_with_options` assigns the new
+    /// table's [`TableId`] for self-referencing foreign keys.
+    pub const SELF_TABLE_SENTINEL: TableId = TableId::new(u32::MAX);
+}
+
 /// Persisted SQL table defaults and constraints (ADR-0056).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableConstraints {
@@ -42,12 +101,14 @@ pub struct TableConstraints {
     pub default_exprs: BTreeMap<ColumnId, String>,
     /// Table-level and column-level `CHECK (...)` constraints.
     pub checks: Vec<CheckConstraint>,
+    /// Table-level and column-level `FOREIGN KEY (...) REFERENCES ...` constraints.
+    pub foreign_keys: Vec<ForeignKeyConstraint>,
 }
 
 impl TableConstraints {
     /// Whether this table defines neither SQL default expressions nor constraints.
     pub fn is_empty(&self) -> bool {
-        self.default_exprs.is_empty() && self.checks.is_empty()
+        self.default_exprs.is_empty() && self.checks.is_empty() && self.foreign_keys.is_empty()
     }
 }
 
@@ -337,6 +398,22 @@ impl TableDef {
         for ck in &self.constraints.checks {
             if ck.expr.trim().is_empty() {
                 return invalid("empty CHECK constraint expression");
+            }
+        }
+        for fk in &self.constraints.foreign_keys {
+            if fk.columns.is_empty() || fk.columns.len() != fk.parent_columns.len() {
+                return invalid(
+                    "foreign key column count must be non-empty and match parent columns",
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for &col in &fk.columns {
+                if col.index() >= self.columns.len() || self.is_dropped(col) {
+                    return invalid("foreign key references invalid or dropped column");
+                }
+                if !seen.insert(col) {
+                    return invalid("duplicate column in foreign key");
+                }
             }
         }
         Ok(())

@@ -619,60 +619,58 @@ pub(crate) fn handle_copy_from_stdin(
 
     let mut wire_iter = CopyWireIter::new(stream, shutdown, frame_timeout, spec, &target);
 
+    let has_fks = !target.def.constraints.foreign_keys.is_empty();
+    let has_self_ref_fk = target
+        .def
+        .constraints
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.parent_table == target.table_id);
+
+    let insert_with_fks =
+        |tx: &mut rizzdb_txn::Txn<'_>, iter: &mut CopyWireIter<'_>| -> Result<usize> {
+            let mut count = 0usize;
+            let mut deferred_rows: Vec<Row> = Vec::new();
+            for row_res in iter {
+                let row = row_res?;
+                if has_fks && !has_self_ref_fk {
+                    rizzdb_query::check_row_foreign_keys(tx, &target.def, &row)?;
+                } else if has_self_ref_fk {
+                    deferred_rows.push(row.clone());
+                }
+                tx.insert(target.table_id, row)?;
+                count += 1;
+            }
+            for row in &deferred_rows {
+                rizzdb_query::check_row_foreign_keys(tx, &target.def, row)?;
+            }
+            Ok(count)
+        };
+
     let result: Result<usize> = if let Some(tx) = txn.as_mut() {
         let sp = tx.savepoint();
-        let mut count = 0usize;
-        let mut err_opt = None;
-        for row_res in &mut wire_iter {
-            match row_res {
-                Ok(row) => match tx.insert(target.table_id, row) {
-                    Ok(_) => count += 1,
-                    Err(e) => {
-                        err_opt = Some(e);
-                        break;
-                    }
-                },
-                Err(e) => {
-                    err_opt = Some(e);
-                    break;
-                }
+        match insert_with_fks(tx, &mut wire_iter) {
+            Ok(count) => Ok(count),
+            Err(err) => {
+                tx.rollback_to(sp);
+                Err(err)
             }
         }
-        if let Some(err) = err_opt {
-            tx.rollback_to(sp);
-            Err(err)
-        } else {
-            Ok(count)
-        }
-    } else if engine.can_direct_bulk_load(target.table_id) {
+    } else if !has_fks && engine.can_direct_bulk_load(target.table_id) {
         engine
             .bulk_load_try_with_mode(target.table_id, &mut wire_iter, BulkLoadMode::BestEffort)
             .map(|r| r.rows)
     } else {
         let mut tx = session.begin()?;
-        let mut count = 0usize;
-        let mut err_opt = None;
-        for row_res in &mut wire_iter {
-            match row_res {
-                Ok(row) => match tx.insert(target.table_id, row) {
-                    Ok(_) => count += 1,
-                    Err(e) => {
-                        err_opt = Some(e);
-                        break;
-                    }
-                },
-                Err(e) => {
-                    err_opt = Some(e);
-                    break;
-                }
+        match insert_with_fks(&mut tx, &mut wire_iter) {
+            Ok(count) => {
+                tx.commit()?;
+                Ok(count)
             }
-        }
-        if let Some(err) = err_opt {
-            drop(tx);
-            Err(err)
-        } else {
-            tx.commit()?;
-            Ok(count)
+            Err(err) => {
+                drop(tx);
+                Err(err)
+            }
         }
     };
 

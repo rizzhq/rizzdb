@@ -35,9 +35,9 @@ pub use key::{IndexColumn, Key};
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
-    BitmapColumn, CheckConstraint, ColumnDef, Evolution, IndexDef, IndexKind, MAX_BITMAP_COLUMNS,
-    MAX_INDEX_COLUMNS, MAX_KEY_COLUMNS, Row, SchemaChange, TableConstraints, TableDef,
-    TableDefInput, TableStorage,
+    BitmapColumn, CheckConstraint, ColumnDef, Evolution, ForeignKeyAction, ForeignKeyConstraint,
+    IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_INDEX_COLUMNS, MAX_KEY_COLUMNS, Row, SchemaChange,
+    TableConstraints, TableDef, TableDefInput, TableStorage,
 };
 pub use types::{
     DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,

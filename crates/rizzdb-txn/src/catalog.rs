@@ -296,6 +296,18 @@ impl Catalog {
             })
     }
 
+    /// All live (not dropped) tables' newest definitions at or below `version`, in `TableId` order.
+    pub fn live_tables(&self, version: CatalogVersion) -> Vec<&TableDef> {
+        let n = self.tables.partition_point(|e| e.version <= version);
+        let mut latest = std::collections::BTreeMap::new();
+        for e in &self.tables[..n] {
+            if !self.table_dropped(version, e.def.id) {
+                latest.insert(e.def.id, &e.def);
+            }
+        }
+        latest.into_values().collect()
+    }
+
     /// The number of tables (entries are per definition, ids are dense).
     pub fn table_count(&self) -> usize {
         self.tables
