@@ -6,8 +6,8 @@ use rizzdb_core::{DataType, Error, Result, Value};
 
 use crate::CatalogLookup;
 use crate::parser::{
-    ColRef, InsertSource, InsertValue, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt,
-    SqlExpr, SqlUpdateExpr, Statement, TableRef,
+    ColRef, ConflictAction, InsertSource, InsertValue, JoinClause, OnConflictClause, OrderItem,
+    OrderTarget, SelectItem, SelectStmt, SqlExpr, SqlUpdateExpr, Statement, TableRef,
 };
 
 /// Result of describing a prepared SQL statement against the current catalog.
@@ -483,6 +483,57 @@ fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::C
         .map(|(id, _)| id)
 }
 
+/// Describes the output column names and types for a DML `RETURNING <items>` clause against `def`,
+/// also inferring any positional parameter types referenced in `RETURNING` expressions.
+pub fn describe_returning_items(
+    def: &rizzdb_core::TableDef,
+    items: &[SelectItem],
+    params: &mut [Option<DataType>],
+) -> Result<Vec<(String, DataType)>> {
+    let scope: Vec<ScopeCol> = def
+        .live_columns()
+        .map(|(_, col)| ScopeCol {
+            qualifier: Some(def.name.clone()),
+            name: col.name.clone(),
+            data_type: col.data_type,
+        })
+        .collect();
+    for item in items {
+        if let SelectItem::Expr { expr, .. } = item {
+            infer_expr_params(expr, &scope, params);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard => {
+                for sc in &scope {
+                    out.push((sc.name.clone(), sc.data_type));
+                }
+            }
+            SelectItem::Column { col, alias } => {
+                let sc =
+                    resolve_scope_col(&scope, col).ok_or_else(|| Error::UnknownColumnName {
+                        name: col.column.clone(),
+                    })?;
+                let name = alias.clone().unwrap_or_else(|| sc.name.clone());
+                out.push((name, sc.data_type));
+            }
+            SelectItem::Agg { .. } => {
+                return Err(Error::InvalidQuery {
+                    message: "aggregate functions are not allowed in RETURNING".to_owned(),
+                });
+            }
+            SelectItem::Expr { expr, alias } => {
+                let dt = infer_expr_type(expr, &scope, params).unwrap_or(DataType::Int64);
+                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
+                out.push((name, dt));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Describes parameter types and output column metadata for a parsed SQL [`Statement`].
 pub fn describe_stmt(
     reader: &impl CatalogLookup,
@@ -509,6 +560,8 @@ pub fn describe_stmt(
             table,
             columns,
             source,
+            on_conflict,
+            returning,
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
@@ -541,15 +594,47 @@ pub fn describe_stmt(
                     let _ = describe_select(reader, sel, &[], &mut param_types)?;
                 }
             }
+            if let Some(OnConflictClause {
+                action:
+                    ConflictAction::DoUpdate {
+                        assignments,
+                        filter,
+                    },
+                ..
+            }) = on_conflict
+            {
+                let mut scope = table_scope_cols(reader, table, Some(table.clone()))?;
+                scope.extend(def.live_columns().map(|(_, col)| ScopeCol {
+                    qualifier: Some("EXCLUDED".to_owned()),
+                    name: col.name.clone(),
+                    data_type: col.data_type,
+                }));
+                for (col_name, expr) in assignments {
+                    let cid =
+                        live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                            name: col_name.clone(),
+                        })?;
+                    let ty = def.columns[cid.index()].data_type;
+                    infer_update_expr_params(expr, &scope, ty, &mut param_types);
+                }
+                if let Some(f) = filter {
+                    infer_expr_params(f, &scope, &mut param_types);
+                }
+            }
+            let out_cols = returning
+                .as_deref()
+                .map(|items| describe_returning_items(&def, items, &mut param_types))
+                .transpose()?;
             Ok(PreparedDescription {
                 param_types,
-                columns: None,
+                columns: out_cols,
             })
         }
         Statement::Update {
             table,
             assignments,
             filter,
+            returning,
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
@@ -564,19 +649,33 @@ pub fn describe_stmt(
             if let Some(f) = filter {
                 infer_expr_params(f, &scope, &mut param_types);
             }
+            let out_cols = returning
+                .as_deref()
+                .map(|items| describe_returning_items(&def, items, &mut param_types))
+                .transpose()?;
             Ok(PreparedDescription {
                 param_types,
-                columns: None,
+                columns: out_cols,
             })
         }
-        Statement::Delete { table, filter } => {
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => {
+            let tid = reader.table_id(table)?;
+            let def = reader.table_def(tid)?;
             let scope = table_scope_cols(reader, table, Some(table.clone()))?;
             if let Some(f) = filter {
                 infer_expr_params(f, &scope, &mut param_types);
             }
+            let out_cols = returning
+                .as_deref()
+                .map(|items| describe_returning_items(&def, items, &mut param_types))
+                .transpose()?;
             Ok(PreparedDescription {
                 param_types,
-                columns: None,
+                columns: out_cols,
             })
         }
         Statement::CreateTable { .. }

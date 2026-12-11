@@ -1536,3 +1536,358 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
     // ALTER TABLE DROP COLUMN rejects dropping a column referenced by a CHECK constraint.
     assert!(execute_sql(&reopened, "ALTER TABLE accounts DROP COLUMN balance").is_err());
 }
+
+#[test]
+fn dml_insert_on_conflict_upsert_and_unique_constraints() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(9301));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE users (
+            id INT PRIMARY KEY,
+            email TEXT UNIQUE,
+            name TEXT NOT NULL DEFAULT 'anon',
+            hits INT NOT NULL DEFAULT 1 CHECK (hits >= 0)
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE pairs (
+            id INT PRIMARY KEY,
+            a INT NOT NULL,
+            b INT NOT NULL,
+            label TEXT NOT NULL,
+            UNIQUE (a, b)
+        )",
+    )
+    .unwrap();
+
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "INSERT INTO users (id, email, name, hits) VALUES (1, 'a@x.io', 'Alice', 10), (2, 'b@x.io', 'Bob', 20)"
+        )
+        .unwrap(),
+        SqlResult::Affected(2)
+    );
+
+    // ON CONFLICT DO NOTHING (no target): skips PK conflict and email unique-index conflict.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "INSERT INTO users (id, email, name, hits) VALUES
+                (1, 'new1@x.io', 'DupPk', 1),
+                (3, 'b@x.io', 'DupEmail', 1),
+                (4, 'd@x.io', 'Dan', 5)
+             ON CONFLICT DO NOTHING"
+        )
+        .unwrap(),
+        SqlResult::Affected(1)
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, email, name, hits FROM users ORDER BY id"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::text("a@x.io"),
+                Value::text("Alice"),
+                Value::Int64(10),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::text("b@x.io"),
+                Value::text("Bob"),
+                Value::Int64(20),
+            ],
+            vec![
+                Value::Int64(4),
+                Value::text("d@x.io"),
+                Value::text("Dan"),
+                Value::Int64(5),
+            ],
+        ]
+    );
+
+    // ON CONFLICT (id) DO NOTHING catches PK conflict, NOT a conflict on separate unique `email`.
+    assert!(
+        execute_sql(
+            &engine,
+            "INSERT INTO users (id, email, name) VALUES (5, 'a@x.io', 'ConflictEmail') ON CONFLICT (id) DO NOTHING"
+        )
+        .is_err()
+    );
+
+    // NULL in UNIQUE column never conflicts.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "INSERT INTO users (id, email, name) VALUES (5, NULL, 'N1'), (6, NULL, 'N2') ON CONFLICT (email) DO NOTHING"
+        )
+        .unwrap(),
+        SqlResult::Affected(2)
+    );
+
+    // ON CONFLICT (email) DO UPDATE SET with EXCLUDED, existing row reference, and WHERE filter.
+    let upsert = rizzdb_query::prepare_sql(
+        "INSERT INTO users (id, email, name, hits) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (email) DO UPDATE
+           SET name = EXCLUDED.name, hits = users.hits + EXCLUDED.hits
+           WHERE users.hits < $5",
+    )
+    .unwrap();
+    assert_eq!(upsert.param_count(), 5);
+    let desc = upsert.describe(&engine.begin_read_only()).unwrap();
+    assert_eq!(desc.param_types.len(), 5);
+    assert_eq!(desc.param_types[4], Some(rizzdb_core::DataType::Int64));
+    assert!(desc.columns.is_none());
+
+    // Conflicts on a@x.io (hits 10 < 15 -> updates to Alice2, 13).
+    assert_eq!(
+        upsert
+            .execute(
+                &engine,
+                &[
+                    Value::Int64(99),
+                    Value::text("a@x.io"),
+                    Value::text("Alice2"),
+                    Value::Int64(3),
+                    Value::Int64(15),
+                ]
+            )
+            .unwrap(),
+        SqlResult::Affected(1)
+    );
+    // Conflicts on b@x.io (hits 20 < 15 is false -> skipped, Affected(0)).
+    assert_eq!(
+        upsert
+            .execute(
+                &engine,
+                &[
+                    Value::Int64(100),
+                    Value::text("b@x.io"),
+                    Value::text("Bob2"),
+                    Value::Int64(5),
+                    Value::Int64(15),
+                ]
+            )
+            .unwrap(),
+        SqlResult::Affected(0)
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, name, hits FROM users WHERE id IN (1, 2) ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::text("Alice2"), Value::Int64(13)],
+            vec![Value::Int64(2), Value::text("Bob"), Value::Int64(20)],
+        ]
+    );
+
+    // CHECK violation during DO UPDATE rolls back the whole multi-row statement atomically.
+    let err = execute_sql(
+        &engine,
+        "INSERT INTO users (id, email, name, hits) VALUES (7, 'g@x.io', 'Grace', 5), (1, 'a@x.io', 'Neg', 1)
+         ON CONFLICT (id) DO UPDATE SET hits = -1",
+    )
+    .unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::CheckViolation { .. }));
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM users WHERE id = 7"),
+        vec![vec![Value::Int64(0)]]
+    );
+
+    // Composite UNIQUE target in any column order + INSERT ... SELECT ... ON CONFLICT.
+    execute_sql(
+        &engine,
+        "INSERT INTO pairs VALUES (1, 10, 20, 'v1'), (2, 10, 30, 'v2')",
+    )
+    .unwrap();
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "INSERT INTO pairs SELECT id + 10, a, b, label || '_new' FROM pairs
+             ON CONFLICT (b, a) DO UPDATE SET label = EXCLUDED.label"
+        )
+        .unwrap(),
+        SqlResult::Affected(2)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id, a, b, label FROM pairs ORDER BY id"),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(10),
+                Value::Int64(20),
+                Value::text("v1_new"),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(10),
+                Value::Int64(30),
+                Value::text("v2_new"),
+            ],
+        ]
+    );
+
+    // Missing unique arbiter is rejected.
+    let err = execute_sql(
+        &engine,
+        "INSERT INTO users (id, email, name) VALUES (8, 'h@x.io', 'H') ON CONFLICT (name) DO NOTHING",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("there is no unique or exclusion constraint"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn dml_returning_on_insert_update_delete() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(9302));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (
+            id INT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT 'unnamed',
+            qty INT NOT NULL DEFAULT 1
+        )",
+    )
+    .unwrap();
+
+    // INSERT ... VALUES ... RETURNING expressions, aliases, DEFAULTs, and params.
+    let ins = rizzdb_query::prepare_sql(
+        "INSERT INTO items (id, name, qty) VALUES (1, 'apple', 3), (2, DEFAULT, DEFAULT)
+         RETURNING id, UPPER(name) AS uname, qty + $1 AS adj",
+    )
+    .unwrap();
+    let desc = ins.describe(&engine.begin_read_only()).unwrap();
+    assert_eq!(
+        desc.columns,
+        Some(vec![
+            ("id".to_owned(), rizzdb_core::DataType::Int64),
+            ("uname".to_owned(), rizzdb_core::DataType::Text),
+            ("adj".to_owned(), rizzdb_core::DataType::Int64),
+        ])
+    );
+    let SqlResult::Query(rs) = ins.execute(&engine, &[Value::Int64(10)]).unwrap() else {
+        panic!("expected SqlResult::Query for INSERT RETURNING");
+    };
+    assert_eq!(rs.columns(), desc.columns.unwrap().as_slice());
+    assert_eq!(
+        rs.to_rows(),
+        vec![
+            vec![Value::Int64(1), Value::text("APPLE"), Value::Int64(13)],
+            vec![Value::Int64(2), Value::text("UNNAMED"), Value::Int64(11)],
+        ]
+    );
+
+    // INSERT ... ON CONFLICT DO NOTHING RETURNING * emits only inserted rows (0 rows keeps schema).
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'dup', 9), (3, 'pear', 4) ON CONFLICT (id) DO NOTHING RETURNING *",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    assert_eq!(
+        rs.to_rows(),
+        vec![vec![Value::Int64(3), Value::text("pear"), Value::Int64(4)]]
+    );
+    let SqlResult::Query(empty_rs) = execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'dup', 9) ON CONFLICT (id) DO NOTHING RETURNING id, name",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    assert_eq!(empty_rs.row_count(), 0);
+    assert_eq!(empty_rs.columns().len(), 2);
+
+    // INSERT ... ON CONFLICT DO UPDATE RETURNING emits inserted + updated rows (skips WHERE-filtered).
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'apple', 5), (2, 'skip', 5), (4, 'plum', 2)
+         ON CONFLICT (id) DO UPDATE SET qty = items.qty + EXCLUDED.qty WHERE items.qty > 1
+         RETURNING id, qty",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    assert_eq!(
+        rs.to_rows(),
+        vec![
+            vec![Value::Int64(1), Value::Int64(8)],
+            vec![Value::Int64(4), Value::Int64(2)],
+        ]
+    );
+
+    // UPDATE ... RETURNING (non-PK batch path and PK-change path).
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "UPDATE items SET qty = qty * 2 WHERE id IN (1, 3) RETURNING id, qty",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    let mut rows = rs.to_rows();
+    rows.sort_by_key(|r| match r[0] {
+        Value::Int64(n) => n,
+        _ => 0,
+    });
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(1), Value::Int64(16)],
+            vec![Value::Int64(3), Value::Int64(8)],
+        ]
+    );
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "UPDATE items SET name = 'plum_moved' WHERE id = 4 RETURNING id, name",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    assert_eq!(
+        rs.to_rows(),
+        vec![vec![Value::Int64(4), Value::text("plum_moved")]]
+    );
+
+    // DELETE ... RETURNING returns pre-delete rows; 0-match preserves columns.
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "DELETE FROM items WHERE id = 4 RETURNING id, name, qty",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    assert_eq!(
+        rs.to_rows(),
+        vec![vec![
+            Value::Int64(4),
+            Value::text("plum_moved"),
+            Value::Int64(2)
+        ]]
+    );
+    let SqlResult::Query(empty_del) = execute_sql(
+        &engine,
+        "DELETE FROM items WHERE id = 999 RETURNING id, name",
+    )
+    .unwrap() else {
+        panic!("expected Query");
+    };
+    assert_eq!(empty_del.row_count(), 0);
+    assert_eq!(empty_del.columns().len(), 2);
+
+    // Aggregates are rejected in RETURNING.
+    assert!(execute_sql(&engine, "DELETE FROM items WHERE id = 2 RETURNING COUNT(*)").is_err());
+}

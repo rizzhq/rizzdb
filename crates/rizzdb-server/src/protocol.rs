@@ -1585,6 +1585,8 @@ fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static str {
         "25001"
     } else if msg.contains("unrecognized configuration parameter") {
         "42704"
+    } else if msg.contains("there is no unique or exclusion constraint") {
+        "42P10"
     } else {
         sqlstate(err)
     }

@@ -184,6 +184,60 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// The `RowId` of the overlaid row holding the non-NULL unique-index tuple of `row` on unique
+    /// ordered index `index_id` (checking uncommitted writes first, then committed snapshot rows).
+    /// Returns `Ok(None)` if any indexed column is `NULL` or no live row holds the tuple.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` if `index_id` is not a unique ordered index on `t`, plus snapshot/read errors.
+    pub fn row_id_by_unique_index(
+        &self,
+        t: TableId,
+        index_id: IndexId,
+        row: &Row,
+    ) -> Result<Option<RowId>> {
+        self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let ixs = self.ordered_of(t)?;
+            let ix = ixs
+                .iter()
+                .find(|ix| ix.id == index_id && ix.unique)
+                .ok_or(Error::UnknownIndex { index: index_id })?;
+            let (prefix, has_null) = ix.prefix(def, row);
+            if has_null {
+                return Ok(None);
+            }
+            if let Some(own) = self.indexes.own_holder(t, ix.id, &prefix, None) {
+                return Ok(Some(own));
+            }
+            let authority = store.table(t);
+            if authority.sink.index_complete(ix.id) {
+                let probed =
+                    match authority
+                        .reader
+                        .index_probe(self.snapshot.read_ts, ix.id, &prefix)
+                    {
+                        Err(Error::UnknownIndex { .. }) => None,
+                        r => r?,
+                    };
+                return Ok(probed.filter(|owner| !self.writes.contains_key(&(t, *owner))));
+            }
+            // Index is still backfilling: scan visible rows so conflict detection stays exact.
+            let mut found = None;
+            let rows = self.scan_unguarded(t)?;
+            for (rid, existing) in rows {
+                let (cand_prefix, cand_null) = ix.prefix(def, &existing);
+                if !cand_null && cand_prefix == prefix {
+                    found = Some(rid);
+                    break;
+                }
+            }
+            Ok(found)
+        })
+    }
+
     /// Like [`Txn::get_by_pk`], returning only the requested `columns` in order and decoding
     /// only those slots from storage when the transaction has no buffered writes.
     ///
