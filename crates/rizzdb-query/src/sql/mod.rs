@@ -687,9 +687,21 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                 Ok((table_id, _)) => {
                     for (idx_name, col_ids) in resolved_uniques {
                         let desc = vec![false; col_ids.len()];
-                        engine.create_ordered_index_with_desc(
-                            &idx_name, table_id, col_ids, desc, true,
-                        )?;
+                        match engine.create_ordered_index_on_empty_table(
+                            &idx_name,
+                            table_id,
+                            col_ids.clone(),
+                            desc.clone(),
+                            true,
+                        ) {
+                            Ok(_) => {}
+                            Err(Error::InvalidSchema { .. }) => {
+                                engine.create_ordered_index_with_desc(
+                                    &idx_name, table_id, col_ids, desc, true,
+                                )?;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     Ok(SqlResult::Ddl)
                 }

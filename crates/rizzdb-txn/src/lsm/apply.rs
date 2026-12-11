@@ -12,7 +12,6 @@ use rizzdb_base::sync::Ordering;
 use super::{LsmAuthority, MemWriter, SchemaSnapshot, std_lock};
 
 impl ApplySink for LsmAuthority {
-    #[cfg(feature = "testing")]
     fn sequence_allocated(&self) -> bool {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }

@@ -581,10 +581,9 @@ pub trait ApplySink: Send + Sync {
         let _ = (def, ts);
     }
 
-    /// Whether a sequence was ever allocated (the test-only empty index create's O(1)
-    /// emptiness check; an aborted insert counts, ADR-0019: no scan; only with the `testing`
-    /// feature). Default: `true` (a storage that cannot tell refuses the empty create).
-    #[cfg(feature = "testing")]
+    /// Whether a sequence was ever allocated (an O(1) emptiness check for immediate empty-table
+    /// index creation; an aborted insert counts, ADR-0019: no scan). Default: `true` (a storage
+    /// that cannot tell refuses the empty create).
     fn sequence_allocated(&self) -> bool {
         true
     }
