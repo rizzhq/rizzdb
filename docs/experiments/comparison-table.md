@@ -1,8 +1,8 @@
 # Standing comparison table
 
-- **Status:** Defined (P3 Phase 28, decision-log row 80; revised after its document review on
-  2026-11-26, before any data). **No figures yet:** the driver is built in Phase 30b and the
-  first column is P3's close measurement.
+- **Status:** Active (protocol fixed in P3 Phase 28, decision-log row 80; revised 2026-11-26
+  before any data). First recorded measurement column: `2026-12-06` (`1059575`,
+  [results](issue-13-results.md)) in [Table](#table) below.
 - **Purpose:** RizzDB's long-term goal is parity with PostgreSQL on OLTP, SQLite on embedded use
   and DuckDB on analytics ([P3 plan](../archive/p3-plan.md#phase-28--process-and-tooling)). This table
   says how far it is, on one small workload per comparison. It is **reported, never gated**
@@ -47,10 +47,11 @@
   fewer than four threads are intended). Inserted rows are never read or updated.
 - **Statements.** Read: `SELECT balance FROM accounts WHERE id = $1`. Update:
   `UPDATE accounts SET balance = balance + 1 WHERE id = $1`. Insert:
-  `INSERT INTO accounts VALUES ($1, 0, $2)`. RizzDB has no SQL: a read is the transaction API's
-  point read by primary key (it returns the whole row); an update is one read-write
-  transaction that reads the row by key, writes it with `balance + 1` and commits; an insert
-  is one transaction with one insert.
+  `INSERT INTO accounts VALUES ($1, 0, $2)`. Because this protocol was fixed in Phase 28 before
+  RizzDB had a SQL layer, its driver calls the Rust transaction API directly (a read is a point
+  read by primary key returning the whole row; an update reads by key, writes `balance + 1`, and
+  commits; an insert writes one row in one transaction). SQL/pgwire benchmarks are reported
+  separately (e.g. [eshop-crossdb-results.md](eshop-crossdb-results.md)).
 - **Clients:** 4 threads, closed loop; each operation is its own transaction, durable before
   the call returns. 30 s warm-up, then a 120 s measured window.
 - **Conflicts.** A RizzDB `WriteConflict` is retried at once with the same id; the
@@ -143,8 +144,9 @@ WAL segments, PostgreSQL's `pg_wal`, SQLite's `-wal` and `-shm` files).
 - **Point reads.** RizzDB's read returns the whole row; the SQL systems return `balance`.
 - **Versions.** DuckDB is its current stable release, re-resolved per column; PostgreSQL is
   what Debian 12 ships; SQLite is what the driver bundles. All are recorded.
-- **Surface.** RizzDB has no SQL layer: its side of 1 and 2 is the library API and of 3 the
-  query crate's plan API.
+- **Surface.** This Phase 28 protocol drives RizzDB through its Rust library API (parts 1–2) and
+  query-crate plan API (part 3), rather than SQL/pgwire (added in later milestones and benchmarked
+  separately).
 
 ## Table
 

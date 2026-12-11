@@ -1,5 +1,6 @@
 //! Consolidated `fast` integration test binary.
 mod column_runs;
+mod compaction_gc;
 mod fuzz_corpus;
 mod l0_policy;
 mod lazy_blocks;

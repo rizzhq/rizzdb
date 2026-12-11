@@ -765,11 +765,13 @@ proptest! {
     /// check equals the full one.
     #[test]
     fn slow_codes_decoded_by_blocks_equal_the_values(
-        seeds in proptest::collection::vec(0u32..600, 1..3000),
+        seeds in proptest::collection::vec(0u32..600, 8..3000),
         distinct in 1u32..600,
         nulls in any::<bool>(),
         cuts in proptest::collection::vec(0usize..3000, 0..6),
     ) {
+        let cap = (u32::try_from(seeds.len()).unwrap() / 2).max(1);
+        let distinct = distinct.min(cap);
         let values: Vec<Value> = seeds
             .iter()
             .enumerate()
@@ -777,7 +779,7 @@ proptest! {
             .collect();
         let s = spec(DataType::Text, nulls);
         let (e, bytes) = encode(s, &values);
-        prop_assume!(e == Encoding::Dict);
+        prop_assume!(matches!(e, Encoding::Dict | Encoding::DictFsst));
         let n = values.len();
         let c = ValueChunk::structural(bytes, s, u32::try_from(n).unwrap()).unwrap();
         let dict = c.text_dict().unwrap().expect("a sorted dictionary");

@@ -421,6 +421,85 @@ fn slow_every_bit_flip_is_rejected() {
     assert_eq!(scan(&h).unwrap(), entries.len());
 }
 
+/// Fast push-gate CRC coverage: targeted single-bit flips in a data block's CRC trailer,
+/// data block payload, meta region, and footer `meta_crc` (with valid footer CRC) must all
+/// fail with `StorageCorrupted` naming the exact CRC check, for both key and row runs.
+#[test]
+fn block_and_meta_crc_bit_flips_are_rejected() {
+    let (_, key_data, key_run) = fixture();
+    let row_entries = sorted(
+        (0..24u64)
+            .map(|k| {
+                (
+                    row_key(k).to_vec(),
+                    (k % 5) + 1,
+                    Some(RunValue::Row(row(k as i64, &format!("payload-{k:02}")))),
+                )
+            })
+            .collect(),
+    );
+    let row_vfs = SimVfs::new(11);
+    let row_run = write(&row_vfs, 5, Tree::Rows, &row_entries, 128);
+    let row_data = content(&row_vfs);
+
+    for (tree, data, run) in [
+        (Tree::Keys, key_data, key_run),
+        (Tree::Rows, row_data, row_run),
+    ] {
+        let h = RunHandle::open(&with_content(&data), &run, tree, TABLE).unwrap();
+        let b0_len = block_len(&h, 0);
+        drop(h);
+
+        let footer_at = data.len() - 64;
+        let index_offset = u64_at(&data, footer_at) as usize;
+        assert!(index_offset >= 32 + b0_len);
+
+        // 1. Flip a bit in block 0's 4-byte CRC trailer only (block payload stays valid).
+        let mut bad_block_crc = data.clone();
+        bad_block_crc[32 + b0_len - 1] ^= 0x01;
+        let h = RunHandle::open(&with_content(&bad_block_crc), &run, tree, TABLE).unwrap();
+        let e = h.read_block(0).unwrap_err();
+        assert!(
+            reason(&e).contains("block CRC"),
+            "{tree:?} block CRC trailer flip: {e:?}"
+        );
+
+        // 2. Flip a bit inside block 0's payload.
+        let mut bad_block_body = data.clone();
+        bad_block_body[32] ^= 0x80;
+        let h = RunHandle::open(&with_content(&bad_block_body), &run, tree, TABLE).unwrap();
+        let e = h.read_block(0).unwrap_err();
+        assert!(
+            reason(&e).contains("block CRC"),
+            "{tree:?} block payload flip: {e:?}"
+        );
+
+        // 3. Flip a bit in the meta region (footer CRC stays untouched and valid).
+        let mut bad_meta = data.clone();
+        bad_meta[index_offset] ^= 0x04;
+        let e = RunHandle::open(&with_content(&bad_meta), &run, tree, TABLE).unwrap_err();
+        assert!(
+            reason(&e).contains("meta CRC"),
+            "{tree:?} meta region flip: {e:?}"
+        );
+
+        // 4. Flip a bit in footer `meta_crc` and re-sign `footer_crc` so the meta region itself
+        // remains completely decodable and only the `meta_crc` verification can reject open.
+        let mut bad_meta_crc = data.clone();
+        bad_meta_crc[footer_at + 40] ^= 0x01;
+        let new_footer_crc = rizzdb_log::crc32c(&bad_meta_crc[footer_at..footer_at + 60]);
+        bad_meta_crc[footer_at + 60..footer_at + 64].copy_from_slice(&new_footer_crc.to_le_bytes());
+        let mut run_resigned = run.clone();
+        run_resigned.file.footer_crc = new_footer_crc;
+        let e =
+            RunHandle::open(&with_content(&bad_meta_crc), &run_resigned, tree, TABLE).unwrap_err();
+        assert!(
+            reason(&e).contains("meta CRC"),
+            "{tree:?} footer meta_crc flip: {e:?}"
+        );
+    }
+}
+
 /// A manifest whose `RunRef` disagrees with the run's properties (or names another tree or
 /// table) fails `open`, naming the field.
 #[test]

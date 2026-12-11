@@ -46,7 +46,9 @@ production readiness.
   - **Ordered indexes** (`ASC`/`DESC`, `UNIQUE`, online builds, `ORDER BY ... LIMIT` pushdown).
   - **Bitmap / facet indexes** (`USING BITMAP`, numeric `BANDS (...)`, dynamic JSON paths) for
     disjunctive faceted filtering.
-  - **Full-text search** (`USING FULLTEXT` over `TEXT` and `JSON`) with disk-backed BM25 ranking,
+  - **Full-text search** (`USING FULLTEXT` over `TEXT` and `JSON`) with disk-backed IDF-weighted
+    BM25-style ranking (per-field-tier weights over bitmap postings; per-document term-frequency
+    BM25 is tracked in [ISS-c0mf](docs/issues/c0mf-true-per-document-term-frequency-bm25-scoring.md)),
     typo tolerance, and SQL `fts_match` / `MATCH ... AGAINST` / `bm25()`.
   - **Semi-structured `JSON`** with automatic dynamic subcolumn shredding, zone maps, and SQL path
     expressions (`->`, `->>`, `col.key`).
@@ -76,19 +78,22 @@ LIMIT 20;
 ## Correctness & Verification
 
 - **Reference model & differentials:** Randomized MVCC reference-model histories, black-box
-  multi-thread Snapshot Isolation checks, and SQL differential testing against SQLite across row and
-  column storage.
+  multi-thread Snapshot Isolation checks, and template-driven SQL differential testing against
+  SQLite across row and column storage (multi-table evolved schemas and wide >4,096-row tables).
 - **Deterministic crash & fault simulation:** Single- and multi-writer crash/recover cycles with
-  `SimVfs` fault injection (bit rot, `ENOSPC`, I/O errors) and scheduled 300-run crash campaigns.
-- **Fuzzing & concurrency models:** `cargo-fuzz` targets (SQL, `pgwire`, HTTP, and all on-disk
-  decoders) with CI corpus replay, plus `loom` concurrency models over WAL, caches, commits, and
-  index lifecycles.
+  `SimVfs` fault injection (bit rot, `ENOSPC`, sync-survived and I/O errors) and daily / on-demand
+  300-run crash campaigns (`crash-campaign.yml`).
+- **Fuzzing & concurrency models:** `cargo-fuzz` harnesses (SQL, `pgwire`, HTTP, and all on-disk
+  decoders) verified by CI corpus replay plus nightly time-bounded mutation smoke
+  (`scripts/fuzz-smoke.py`), alongside `loom` concurrency models over WAL, caches, the commit
+  pipeline, and index-build state transitions.
 - **Memory safety:** Pure safe Rust across the engine (`#![deny(unsafe_code)]`).
 
 ## Project Layout
 
-- `crates/rizzdb-server` — Standalone PostgreSQL wire-protocol server (`rizzdb-server`, optional
-  TLS, auth, `/metrics`).
+- `crates/rizzdb-server` — Standalone PostgreSQL wire-protocol server (`rizzdb-server`,
+  `SCRAM-SHA-256` default auth, optional TLS, bounded connection/memory/timeout defaults,
+  `/metrics`; [ADR-0055](docs/adr/0055-server-scram-sha-256-auth-and-safe-default.md)).
 - `crates/rizzdb` — Embedded Rust facade (`Database`, `Connection`, `PreparedStatement`,
   `bulk_load`; minimal runtime dependencies, zero experimental/HTTP deps,
   [ADR-0050](docs/adr/0050-minimal-runtime-dependency-surface-and-optional.md)).
