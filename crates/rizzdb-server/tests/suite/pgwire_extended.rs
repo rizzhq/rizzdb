@@ -73,6 +73,7 @@ struct ExtClient {
 impl ExtClient {
     fn connect_plain(addr: SocketAddr, user: &str, password: Option<&str>) -> Result<Self, String> {
         let tcp = TcpStream::connect(addr).expect("connect");
+        tcp.set_nodelay(true).expect("nodelay");
         tcp.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("ok");
         let mut client = Self {
@@ -91,6 +92,7 @@ impl ExtClient {
         password: Option<&str>,
     ) -> Result<Self, String> {
         let mut tcp = TcpStream::connect(addr).expect("connect");
+        tcp.set_nodelay(true).expect("nodelay");
         tcp.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("ok");
 
