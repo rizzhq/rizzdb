@@ -173,13 +173,7 @@ impl EngineInner {
         &self,
         kind: CheckpointKind,
     ) -> (Result<()>, Option<crate::Event>) {
-        debug_assert!(
-            matches!(
-                self.checkpoint.checkpoint_run.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ),
-            "a checkpoint runs with the checkpoint-run mutex held"
-        );
+        rizzdb_base::locks::assert_held(locks::rank::CHECKPOINT_RUN, "checkpoint_holding_run");
         let mark = self
             .checkpoint
             .checkpoint_wal_mark

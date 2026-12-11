@@ -159,23 +159,73 @@ impl EngineInner {
             return Ok(0);
         }
 
+        const MAX_DIRECT_PUBLISH_ROWS: u64 = 5_000;
+        let bulk_txn_id =
+            rizzdb_core::TxnId::new(self.snapshots.next_txn_id.fetch_add(1, Ordering::Relaxed));
+        let sys_next_txn_id =
+            next_txn_id.max(rizzdb_core::TxnId::new(bulk_txn_id.get().saturating_add(1)));
+
         let sys_id = lock_manifest(&self.checkpoint.manifest).0.allocate()?;
         guard
             .files
             .push((sys_id, rizzdb_log::files::FileKind::System));
-        let system = write_system_file(self.vfs.as_ref(), sys_id, load_ts, next_txn_id, &history)?;
+        let system = write_system_file(
+            self.vfs.as_ref(),
+            sys_id,
+            load_ts,
+            sys_next_txn_id,
+            &history,
+        )?;
         self.vfs.sync_dir()?;
         let (entry, version) = lsm.open_bulk_runs(load_ts, &built)?;
 
         // Hold `bulk_gate` exclusively (rank 4) across manifest install (rank 6) and commit
-        // watermark advancement (rank 5) so no commit can interleave at `load_ts` or
-        // `load_ts + 1`, while never holding `COMMIT` across `MANIFEST`.
+        // watermark advancement (rank 5) so no commit or new subscription can interleave at
+        // `load_ts` or `load_ts + 1`, while never holding `COMMIT` across `MANIFEST`.
         let installed_entry = {
             let _bulk_rank = ranked(locks::rank::BULK_GATE);
             let _bulk_write = rizzdb_base::sync::write(&self.commit.bulk_gate);
+            let (has_live_subs, cat_ver) = {
+                let Some(mut s) = self.commit_section_under_bulk_gate() else {
+                    return Err(Error::Poisoned);
+                };
+                if self.poisoned.load(Ordering::Acquire) || s.durable.poisoned() {
+                    return Err(Error::Poisoned);
+                }
+                s.subscriptions.retain(|sub| !sub.disconnected());
+                (
+                    !s.subscriptions.is_empty(),
+                    s.durable.meta().catalog_version,
+                )
+            };
             let direct_ok = self.commit.assigned_ts.load(Ordering::Acquire) == t0.get()
                 && self.commit.visible_ts.load(Ordering::Acquire) == t0.get()
-                && lsm.can_bulk_load();
+                && lsm.can_bulk_load()
+                && (!has_live_subs || built.count <= MAX_DIRECT_PUBLISH_ROWS);
+
+            let published_record = if direct_ok && has_live_subs {
+                let mut mutations = Vec::with_capacity(usize::try_from(built.count).unwrap_or(0));
+                let mut seq = 0u64;
+                crate::lsm::LsmAuthority::read_bulk_rows(&version, load_ts, 5_000, |batch| {
+                    for row in batch {
+                        mutations.push(rizzdb_log::RowMutation {
+                            table,
+                            row_id: rizzdb_core::RowId::new(seq),
+                            op: rizzdb_log::MutationOp::Put(row),
+                        });
+                        seq += 1;
+                    }
+                    Ok(())
+                })?;
+                Some(rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
+                    commit_ts: load_ts,
+                    txn_id: bulk_txn_id,
+                    catalog_version: cat_ver,
+                    mutations,
+                }))
+            } else {
+                None
+            };
 
             let installed = if direct_ok {
                 let (mut manifest, _mrank) = lock_manifest(&self.checkpoint.manifest);
@@ -271,21 +321,35 @@ impl EngineInner {
             };
 
             if let Some(installed_entry) = installed {
-                let Some(mut section) = self.commit_section_under_bulk_gate() else {
-                    self.poison();
-                    return Err(Error::CommitOutcomeUnknown);
-                };
                 let wal_now = self
                     .commit
                     .wal_appended
                     .load(std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = section
-                    .durable
-                    .advance_for_bulk_load(table, load_ts, built.count)
-                {
+                // `MANIFEST-*` has already durably committed `load_ts` on disk: always install the
+                // matching in-memory LSM version, conflict horizon, commit-stream notification,
+                // and `visible_ts` so live read-only snapshots never diverge from durable state
+                // even if rolling the next empty WAL segment for future commits fails and poisons
+                // the engine (ADR-0003, ADR-0051).
+                let Some(mut section) = self.commit_section_under_bulk_gate() else {
+                    lsm.install_bulk_load(installed_entry, version, load_ts, wal_now);
+                    self.commit
+                        .assigned_ts
+                        .store(load_ts.get(), Ordering::Release);
+                    self.commit
+                        .durable_ts
+                        .fetch_max(load_ts.get(), Ordering::AcqRel);
+                    self.commit
+                        .visible_ts
+                        .store(load_ts.get(), Ordering::Release);
                     self.poison();
-                    return Err(e);
-                }
+                    return Ok(usize::try_from(built.count).expect("row count fits usize"));
+                };
+                let wal_advance = section.durable.advance_for_bulk_load(
+                    table,
+                    load_ts,
+                    built.count,
+                    sys_next_txn_id,
+                );
                 // Record a table-level conflict horizon so any transaction that began before
                 // `load_ts` and writes to `table` fails with `WriteConflict` instead of inserting
                 // a duplicate primary key (ADR-0051).
@@ -295,9 +359,16 @@ impl EngineInner {
                     .set_conflict_bytes(section.conflicts.heap_bytes());
                 lsm.install_bulk_load(installed_entry, version, load_ts, wal_now);
                 self.note_durable_append(&section, load_ts);
+                // ADR-0003: queue any commit-stream notifications before `visible_ts` advances.
+                if let Some(ref rec) = published_record {
+                    section.publish(rec, &[]);
+                }
                 self.commit
                     .visible_ts
                     .store(load_ts.get(), Ordering::Release);
+                if wal_advance.is_err() {
+                    self.poison();
+                }
                 drop(section);
                 self.reconcile_memory_budget();
                 return Ok(usize::try_from(built.count).expect("row count fits usize"));

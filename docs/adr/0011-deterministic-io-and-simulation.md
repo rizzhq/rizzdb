@@ -3,8 +3,8 @@ id: ADR-0011
 title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
-amended-by: [ADR-0017, ADR-0018, ADR-0038]
-note: "no seeded deterministic executor exists"
+amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
+issues: [ISS-0017]
 ---
 
 # ADR-0011 — Deterministic I/O seam and simulation testing
@@ -99,3 +99,21 @@ Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.
 
 `VfsReadFile` adds `read_many_files(&self, requests: &[(Arc<dyn VfsReadFile>, u64, usize)]) -> Result<Vec<Vec<u8>>>` (default sequential loop over `file.read_at(offset, len)`). `StdFile` executes multi-request batches across one or more handles on the same lazy bounded `ReadPool`, allowing `rizzdb-lsm` to batch cold entry-block and column-chunk reads across multiple disjoint runs in one parallel wave while remaining thread-free and `loom`-clean. Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward `read_many_files`.
 
+### 2026-12-10, ISS-0017
+
+- **Deterministic background executor (`ADR-0042` decision 7, closed):** `rizzdb-txn` provides
+  `SeededExecutor` (behind `feature = "testing"`), which schedules background maintenance tasks on
+  the calling thread in pseudo-random order drawn from `RIZZDB_SEED` via both
+  `SeededExecutor::run_until_idle()` (tick + drain) and `SeededExecutor::run_steps(max_steps)`
+  (bounded mid-job interleaving without forcing parked `Idle` tasks ready). Transaction drivers
+  remain sequential on the test thread, multi-threaded on OS threads in multi-writer crash and
+  concurrency history tests, or exhaustively scheduled under `loom`.
+- **Stronger `SimVfs` fault injection & post-rename tracking:** `SimVfs` tracks each open handle's
+  latest directory name across `rename` (so `wal-spare -> wal-*.log` rollovers match `wal-` sync
+  faults and byte counters) and supports deterministic synced-data bit rot, persistent `ENOSPC`,
+  and create/rename/read/open error injection.
+- **Simulated halt clock & `loom` expansion:** `Clock::before_wait` and `SimHaltClock` advance
+  simulated time immediately once `SimVfs::halted()` is reached so halted-device LSM
+  `stall_timeout` (`60 s`) completes without real-time sleep; `rizzdb_seed::for_seeds` reports slow
+  seeds exceeding `RIZZDB_SLOW_SEED_SECS` (`5 s` default); `rizzdb-log` joins the `loom` suite and
+  `loom` models report explored interleaving counts.

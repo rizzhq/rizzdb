@@ -424,6 +424,7 @@ impl LsmAuthority {
     /// front of level 0) outside `install`, remove the frozen memtable `remove` of a step-4
     /// flush, swap in O(1).
     pub(super) fn installed_locked(&self, entry: &LsmEntry, fresh: &[Handle], remove: Option<u64>) {
+        rizzdb_base::locks::assert_held(rank::MANIFEST, "LsmAuthority::installed_locked");
         let named: HashSet<FileId> = entry.runs().map(|r| r.file.id).collect();
         // Everything here runs under the manifest mutex, which every change of `uninstalled`
         // and `component` holds (flush step 0 included), so the list read now is the list

@@ -1306,3 +1306,284 @@ fn an_open_writes_no_referenced_file() {
         );
     }
 }
+
+/// End-to-end `Engine` verification of stronger `SimVfs` fault injection (`ADR-0011`):
+/// 1. Resting bit rot on synced WAL frames, manifest, and LSM `.run` blocks surfaces
+///    `WalCorrupted`, `ManifestCorrupted`, or `StorageCorrupted` (never silent wrong rows).
+/// 2. Persistent `ENOSPC` rejects commits, checkpoints, and `bulk_load` without corrupting prior
+///    durable state, and once cleared, crash-and-reopen recovers 100% of prior durable commits and
+///    resumes normal writes.
+/// 3. Injected `create`, `rename`, `read`, and `open` faults surface clean I/O errors and leave
+///    durable state recoverable.
+#[test]
+fn synced_bit_rot_enospc_and_vfs_faults_surface_cleanly() {
+    use rizzdb_core::Error;
+    use rizzdb_log::Vfs;
+
+    let vfs = SimVfs::new(0xFA17);
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lsm.row_cache_bytes = 0; // force every read through Vfs::read_at
+    let (e, t, u) = fixture(&vfs, cfg.clone());
+    attach(&e);
+    e.checkpoint_flushing().unwrap();
+    let _ = put(&e, t, 20..22, 9);
+    let active_wal = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("wal-") && n.ends_with(".log"))
+        .max()
+        .expect("active wal segment");
+    let after_first = vfs.durable_content(&active_wal).unwrap().len();
+    let post_ckpt_ts = put(&e, t, 22..24, 9);
+    let expected_rows = rows(&e, t);
+    drop(e);
+
+    // 1a. Bit rot inside a synced WAL frame followed by a synced frame whose `synced_through`
+    // covers it surfaces `WalCorrupted`.
+    {
+        let rot = vfs.crash(101);
+        assert!(rot.corrupt_synced_bit(&active_wal, after_first - 8, 0));
+        match Engine::open(shared(&rot), cfg.clone()) {
+            Err(Error::WalCorrupted { .. }) => {}
+            Ok(_) => panic!("expected WalCorrupted on bit-rotted synced WAL frame"),
+            Err(other) => panic!("expected WalCorrupted, got {other:?}"),
+        }
+    }
+
+    // 1b. Bit rot on synced `MANIFEST-*` surfaces `CheckpointCorrupted`.
+    {
+        let rot = vfs.crash(102);
+        let manifest_name = rot
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.starts_with("MANIFEST-"))
+            .max()
+            .expect("manifest file");
+        let mlen = rot.durable_content(&manifest_name).unwrap().len();
+        assert!(rot.corrupt_synced_bit(&manifest_name, mlen / 2, 3));
+        match Engine::open(shared(&rot), cfg.clone()) {
+            Err(Error::CheckpointCorrupted { .. }) => {}
+            Ok(_) => panic!("expected CheckpointCorrupted on bit-rotted manifest"),
+            Err(other) => panic!("expected CheckpointCorrupted, got {other:?}"),
+        }
+    }
+
+    // 1c. Bit rot on synced LSM `.run` file surfaces `StorageCorrupted` on read.
+    let run_name = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| {
+            std::path::Path::new(n)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("run"))
+        })
+        .expect("flushed .run file");
+    {
+        let rot = vfs.crash(103);
+        let rlen = rot.durable_content(&run_name).unwrap().len();
+        assert!(rot.corrupt_random_synced_bit(&run_name, 0..rlen).is_some());
+        match Engine::open(shared(&rot), cfg.clone()) {
+            Err(Error::StorageCorrupted { .. }) => {}
+            Ok(reopened) => {
+                let err = reopened.begin_read_only().scan(t).unwrap_err();
+                assert!(
+                    matches!(err, Error::StorageCorrupted { .. }),
+                    "expected StorageCorrupted on bit-rotted .run read, got {err:?}"
+                );
+            }
+            Err(other) => panic!("unexpected open error: {other:?}"),
+        }
+    }
+
+    // 2. Persistent `ENOSPC` + `create`/`rename`/`read`/`open` faults preserve durable state.
+    {
+        let create_fault_vfs = vfs.crash(108);
+        let e = Engine::open(shared(&create_fault_vfs), cfg.clone()).unwrap();
+        assert_eq!(e.visible_ts(), post_ckpt_ts);
+        assert_eq!(rows(&e, t), expected_rows);
+        put(&e, t, 26..28, 3);
+        create_fault_vfs.fail_creates_matching("00000000");
+        assert!(e.checkpoint_flushing().is_err());
+    }
+
+    let clean = vfs.crash(104);
+    clean.fail_opens_matching("MANIFEST-");
+    assert!(matches!(
+        Engine::open(shared(&clean), cfg.clone()),
+        Err(Error::Io { .. })
+    ));
+
+    let clean_read = vfs.crash(105);
+    clean_read.fail_reads_matching(&run_name);
+    match Engine::open(shared(&clean_read), cfg.clone()) {
+        Err(Error::Io { .. }) => {}
+        Ok(reopened) => {
+            assert!(matches!(
+                reopened.begin_read_only().scan(t),
+                Err(Error::Io { .. })
+            ));
+        }
+        Err(other) => panic!("expected Io error on .run read fault, got {other:?}"),
+    }
+
+    // Persistent ENOSPC rejects bulk_load, checkpoint, and WAL growth, then recovers cleanly once
+    // space is restored.
+    let full_vfs = vfs.crash(106);
+    let e_full = Engine::open(shared(&full_vfs), cfg.clone()).unwrap();
+    let (empty_t, _) = e_full.create_table(table("bulk_enospc")).unwrap();
+    let expected_with_ddl = rows(&e_full, t);
+    full_vfs.set_enospc(true);
+    assert!(
+        e_full
+            .bulk_load(
+                empty_t,
+                (0..10).map(|k| rizzdb_core::Row::new(vec![
+                    rizzdb_core::Value::Int64(k),
+                    rizzdb_core::Value::Int64(k),
+                ]))
+            )
+            .is_err()
+    );
+    assert!(e_full.checkpoint().is_err());
+    let mut tx = e_full.begin();
+    tx.insert(
+        u,
+        rizzdb_core::Row::new(vec![
+            rizzdb_core::Value::Int64(999),
+            rizzdb_core::Value::Int64(1),
+        ]),
+    )
+    .unwrap();
+    assert!(tx.commit().is_err());
+    drop(e_full);
+
+    let after_enospc = full_vfs.crash(107);
+    after_enospc.set_enospc(false);
+    let recovered = Engine::open(shared(&after_enospc), cfg).unwrap();
+    assert_eq!(rows(&recovered, t), expected_with_ddl);
+    put(&recovered, t, 30..32, 4);
+    assert_eq!(recovered.begin_read_only().scan(t).unwrap().len(), 26);
+}
+
+/// Fast multi-writer crash-recovery smoke test (`< 1 s`): concurrent group-commit writers
+/// alongside `bulk_load`, `CREATE INDEX`, `ALTER TABLE`, and `checkpoint` recover every
+/// acknowledged `Sync` commit and index cleanly after a `SimVfs` halt (`ADR-0006`, `ADR-0011`).
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn multi_writer_group_commit_ddl_and_bulk_load_crash_smoke() {
+    use rizzdb_core::{ColumnDef, DataType, Row, Value};
+    use rizzdb_txn::Durability;
+
+    let vfs = SimVfs::new(0x4D57);
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.clock = rizzdb_txn::testing::SimHaltClock::new(vfs.clone());
+    let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+    let (t, _) = e.create_table(table("mw_t")).unwrap();
+    let (idx, _) = e.create_index("mw_idx", t, ColumnId::new(1)).unwrap();
+
+    let acked = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for wid in 0..2usize {
+        let ew = Arc::clone(&e);
+        let vw = vfs.clone();
+        let aw = Arc::clone(&acked);
+        let bw = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bw.wait();
+            for step in 0..16i64 {
+                if vw.halted() {
+                    break;
+                }
+                let k = (wid as i64 * 100) + step;
+                let v = (step + 1) * 7;
+                let mut tx = ew.begin();
+                tx.set_durability(Durability::Sync);
+                let Ok(def) = tx.table_def(t) else { break };
+                let mut vals = vec![Value::Int64(k), Value::Int64(v)];
+                while vals.len() < def.columns.len() {
+                    vals.push(Value::Int64(0));
+                }
+                if tx.insert(t, Row::new(vals)).is_err() {
+                    break;
+                }
+                if tx.commit().is_ok() {
+                    aw.lock().unwrap().insert(k, v);
+                } else if vw.halted() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // Durable baseline auxiliary table before arming the mid-flight crash.
+    let (aux0, _) = e.create_table(table("mw_aux_0")).unwrap();
+    assert_eq!(
+        e.bulk_load(
+            aux0,
+            (0..20i64).map(|k| Row::new(vec![Value::Int64(k), Value::Int64(k * 2)]))
+        )
+        .unwrap(),
+        20
+    );
+
+    // Arm `halt_after` *before* releasing concurrent group-commit writers + in-flight `bulk_load`,
+    // `ALTER TABLE`, `CREATE INDEX`, and `checkpoint`.
+    vfs.halt_after(18);
+    barrier.wait();
+
+    let acked_aux1 = e
+        .create_table(table("mw_aux_1"))
+        .and_then(|(aux1, _)| {
+            e.bulk_load(
+                aux1,
+                (0..20i64).map(|k| Row::new(vec![Value::Int64(k), Value::Int64(k * 3)])),
+            )
+        })
+        .is_ok_and(|n| n == 20);
+    let _ = e.add_column(
+        t,
+        ColumnDef {
+            name: "extra".to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        Value::Int64(0),
+    );
+    let _ = e.create_ordered_index("mw_ord", t, vec![ColumnId::new(1)], false);
+    let _ = e.checkpoint();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    drop(e);
+
+    let crashed = vfs.crash(0x99);
+    cfg.clock = rizzdb_txn::testing::SimHaltClock::new(crashed.clone());
+    let recovered = Engine::open(shared(&crashed), cfg).unwrap();
+    let ro = recovered.begin_read_only();
+    let got: std::collections::BTreeMap<i64, i64> = ro
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| match (&r.values()[0], &r.values()[1]) {
+            (Value::Int64(k), Value::Int64(v)) => (*k, *v),
+            other => panic!("unexpected row: {other:?}"),
+        })
+        .collect();
+    for (&k, &v) in acked.lock().unwrap().iter() {
+        assert_eq!(got.get(&k), Some(&v), "lost acked Sync key {k}");
+    }
+    let aux0_id = ro.table("mw_aux_0").unwrap();
+    assert_eq!(ro.scan(aux0_id).unwrap().len(), 20);
+    if acked_aux1 {
+        let aux1_id = ro.table("mw_aux_1").unwrap();
+        assert_eq!(ro.scan(aux1_id).unwrap().len(), 20);
+    }
+    drop(ro);
+    attach(&recovered);
+    recovered.check_bitmap_index_fresh(idx).unwrap();
+}

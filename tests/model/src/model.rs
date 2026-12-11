@@ -94,6 +94,12 @@ pub struct Model {
     /// The `lines` facet indexes, in creation order: id, the catalog version that created it,
     /// and the one that dropped it.
     facets: Vec<(IndexId, CatalogVersion, Option<CatalogVersion>)>,
+    /// Tables dropped via `drop_table` or `truncate_table`: `(drop_ts, drop_version)`.
+    table_dropped: BTreeMap<TableId, (Timestamp, CatalogVersion)>,
+    /// Full-text indexes on `items`, in creation order: `(id, created, dropped)`.
+    fts: Vec<(IndexId, CatalogVersion, Option<CatalogVersion>)>,
+    /// JSON bitmap indexes on `items`, in creation order: `(id, created, dropped)`.
+    json_bitmaps: Vec<(IndexId, CatalogVersion, Option<CatalogVersion>)>,
 }
 
 /// Net effect of a transaction's writes to one row.
@@ -150,14 +156,17 @@ impl Model {
         commit_ts
     }
 
-    fn catalog_entries(&self, version: CatalogVersion) -> impl Iterator<Item = &CatalogEntry> {
-        self.catalog
-            .iter()
-            .take_while(move |e| e.version <= version)
+    fn is_table_dropped_at(&self, version: CatalogVersion, table: TableId) -> bool {
+        self.table_dropped
+            .get(&table)
+            .is_some_and(|(_, v)| *v <= version)
     }
 
     /// Table `table`'s newest definition at or below `version` (one entry per definition).
     fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
+        if self.is_table_dropped_at(version, table) {
+            return Err(Error::UnknownTable { table });
+        }
         // The catalog is in version order: the newest entry at or below `version`.
         self.catalog
             .iter()
@@ -234,11 +243,16 @@ impl Model {
             evolution: Default::default(),
         };
         def.validate()?;
-        if self.catalog.iter().any(|e| e.def.name == def.name) {
+        let latest = self.latest_catalog_version();
+        if self
+            .catalog
+            .iter()
+            .any(|e| e.def.name == def.name && !self.is_table_dropped_at(latest, e.def.id))
+        {
             return Err(Error::TableExists { name: def.name });
         }
         let commit_ts = self.visible_ts.next();
-        let version = self.latest_catalog_version().next();
+        let version = latest.next();
         self.catalog.push(CatalogEntry {
             commit_ts,
             version,
@@ -247,6 +261,98 @@ impl Model {
         self.tables.insert(id, TableState::default());
         self.visible_ts = commit_ts;
         Ok((id, commit_ts))
+    }
+
+    /// Drops a live table (auto-commit DDL). Consumes one commit timestamp and catalog version per
+    /// live ordered index on `table` plus one for `DropTable`, matching `Engine::drop_table`.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable` if `table` does not exist or is already dropped.
+    pub fn drop_table(&mut self, table: TableId) -> Result<Timestamp> {
+        let latest = self.latest_catalog_version();
+        self.table_def(latest, table)?;
+        let live_ordered: Vec<IndexId> = self
+            .ordered
+            .iter()
+            .filter(|i| i.table == table && i.dropped.is_none())
+            .map(|i| i.id)
+            .collect();
+        for ix_id in live_ordered {
+            self.drop_ordered_index(ix_id)?;
+        }
+        let commit_ts = self.record_other_ddl();
+        let version = self.latest_catalog_version();
+        self.table_dropped.insert(table, (commit_ts, version));
+        Ok(commit_ts)
+    }
+
+    /// Truncates a live table at the metadata level (`DropTable` + `CreateTable` with compacted
+    /// live columns, matching `Engine::truncate_table` on an unindexed table).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable` if `table` does not exist or is already dropped.
+    pub fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp)> {
+        let latest = self.latest_catalog_version();
+        let old_def = self.table_def(latest, table)?.clone();
+        let mut slot_map = BTreeMap::new();
+        let mut new_columns = Vec::new();
+        for (old_cid, col_def) in old_def.live_columns() {
+            let new_cid = ColumnId::new(u16::try_from(new_columns.len()).unwrap());
+            slot_map.insert(old_cid, new_cid);
+            new_columns.push(col_def.clone());
+        }
+        let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|c| slot_map[c]).collect();
+        self.drop_table(table)?;
+        self.create_table(TableDefInput {
+            name: old_def.name,
+            columns: new_columns,
+            primary_key: new_pk,
+        })
+    }
+
+    /// Bulk-loads `rows` into `table` (`ADR-0051`): `0` rows returns `Ok(0)` without advancing
+    /// `visible_ts`; non-empty loads validate every row and duplicate key against existing rows,
+    /// then commit batches of up to `5_000` rows in input order (`OpResult` is timestamp-agnostic,
+    /// matching both direct-run single-timestamp installs and batched MVCC fallbacks).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, row validation errors (`TableDef::check_row`), or `DuplicateKey`.
+    pub fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize> {
+        let latest = self.latest_catalog_version();
+        let def = self.table_def(latest, table)?.clone();
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let existing = self.committed_at(table, self.visible_ts);
+        let mut seen: BTreeSet<Vec<Value>> =
+            existing.values().map(|r| key_values(&def, r)).collect();
+        for row in &rows {
+            def.check_row(row)?;
+            if !seen.insert(key_values(&def, row)) {
+                return Err(Error::DuplicateKey { table });
+            }
+        }
+        let total = rows.len();
+        for chunk in rows.chunks(5_000) {
+            let commit_ts = self.visible_ts.next();
+            let state = self.tables.get_mut(&table).unwrap();
+            for row in chunk {
+                let id = RowId::new(state.next_sequence);
+                state.next_sequence += 1;
+                state.rows.insert(
+                    id,
+                    vec![Version {
+                        commit_ts,
+                        row: Some(row.clone()),
+                    }],
+                );
+            }
+            self.visible_ts = commit_ts;
+        }
+        Ok(total)
     }
 
     /// Begins a transaction at the current `visible_ts`.
@@ -282,6 +388,69 @@ impl Model {
     pub fn drop_facet_index(&mut self) -> Result<()> {
         let version = self.latest_catalog_version().next();
         match self.facets.last_mut() {
+            Some((_, _, dropped @ None)) => {
+                *dropped = Some(version);
+            }
+            Some((id, ..)) => return Err(Error::UnknownIndex { index: *id }),
+            None => {
+                return Err(Error::UnknownIndex {
+                    index: IndexId::ZERO,
+                });
+            }
+        }
+        self.record_other_ddl();
+        Ok(())
+    }
+
+    /// Creates the `items` full-text index (`ADR-0046`; one DDL commit).
+    pub fn create_fts_index(&mut self) -> IndexId {
+        let id = IndexId::new(self.next_index_id);
+        self.record_other_ddl();
+        self.note_bitmap_index();
+        self.fts.push((id, self.latest_catalog_version(), None));
+        id
+    }
+
+    /// Drops the latest `items` full-text index (one DDL commit).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` if there is none or it is dropped already.
+    pub fn drop_fts_index(&mut self) -> Result<()> {
+        let version = self.latest_catalog_version().next();
+        match self.fts.last_mut() {
+            Some((_, _, dropped @ None)) => {
+                *dropped = Some(version);
+            }
+            Some((id, ..)) => return Err(Error::UnknownIndex { index: *id }),
+            None => {
+                return Err(Error::UnknownIndex {
+                    index: IndexId::ZERO,
+                });
+            }
+        }
+        self.record_other_ddl();
+        Ok(())
+    }
+
+    /// Creates the `items` JSON bitmap index (`ADR-0049`; one DDL commit).
+    pub fn create_json_bitmap_index(&mut self) -> IndexId {
+        let id = IndexId::new(self.next_index_id);
+        self.record_other_ddl();
+        self.note_bitmap_index();
+        self.json_bitmaps
+            .push((id, self.latest_catalog_version(), None));
+        id
+    }
+
+    /// Drops the latest `items` JSON bitmap index (one DDL commit).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` if there is none or it is dropped already.
+    pub fn drop_json_bitmap_index(&mut self) -> Result<()> {
+        let version = self.latest_catalog_version().next();
+        match self.json_bitmaps.last_mut() {
             Some((_, _, dropped @ None)) => {
                 *dropped = Some(version);
             }
@@ -546,9 +715,13 @@ impl Model {
             }
         }
 
-        // A writer whose snapshot predates an ADD or DROP of a table it put rows into fails
-        // (ADR-0020; checked after the conflict checks, as the engine).
+        // A writer whose snapshot predates a DROP TABLE (deletes included) or an ADD/DROP COLUMN
+        // (puts) fails (ADR-0020; checked after the conflict checks, as the engine).
         let latest = self.latest_catalog_version();
+        let written: BTreeSet<TableId> = txn.writes.keys().map(|(t, _)| *t).collect();
+        for &table in &written {
+            let _ = self.table_def(latest, table)?;
+        }
         for ((table, _), op) in &txn.writes {
             if matches!(op, WriteOp::Delete) {
                 continue;
@@ -560,7 +733,6 @@ impl Model {
         }
         // A writer of a table (deletes included) whose snapshot predates an ordered index's
         // create or drop on it fails (ADR-0029 decision 5).
-        let written: BTreeSet<TableId> = txn.writes.keys().map(|(t, _)| *t).collect();
         for table in written {
             if self.index_version(latest, table)
                 != self.index_version(txn.snapshot.catalog_version, table)
@@ -595,13 +767,15 @@ impl Model {
 
     /// Checks the model's structural invariants. Panics on violation.
     pub fn check_invariants(&self) {
-        let last = self
-            .catalog
-            .last()
-            .map_or(CatalogVersion::ZERO, |e| e.version);
         for (table, state) in &self.tables {
             let entry = self.catalog.iter().find(|e| e.def.id == *table).unwrap();
-            let def = self.table_def(last, *table).unwrap();
+            let def = self
+                .catalog
+                .iter()
+                .rev()
+                .find(|e| e.def.id == *table)
+                .map(|e| &e.def)
+                .unwrap();
             for (id, chain) in &state.rows {
                 assert!(!chain.is_empty(), "{id:?}: empty version chain");
                 assert!(
@@ -655,8 +829,13 @@ impl ModelTxn {
 
     /// Resolves a table name in the snapshot's catalog.
     pub fn table(&self, m: &Model, name: &str) -> Result<TableId> {
-        m.catalog_entries(self.snapshot.catalog_version)
-            .find(|e| e.def.name == name)
+        let ver = self.snapshot.catalog_version;
+        m.catalog
+            .iter()
+            .rev()
+            .find(|e| {
+                e.version <= ver && e.def.name == name && !m.is_table_dropped_at(ver, e.def.id)
+            })
             .map(|e| e.def.id)
             .ok_or_else(|| Error::UnknownTableName {
                 name: name.to_owned(),
@@ -990,6 +1169,44 @@ impl ModelTxn {
     /// As described; `UnknownIndex` for index 0 if no facet index was ever created.
     pub fn facet_check(&self, m: &Model, table: TableId) -> Result<()> {
         let Some((id, created, dropped)) = m.facets.last() else {
+            return Err(Error::UnknownIndex {
+                index: IndexId::ZERO,
+            });
+        };
+        if *created > self.snapshot.catalog_version {
+            return Err(Error::UnknownIndex { index: *id });
+        }
+        if dropped.is_some() {
+            return Err(Error::NotCovered {
+                table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks whether a full-text index named `index_name` is visible at `self.snapshot` (`ADR-0046`):
+    /// `InvalidQuery` if no FTS index was live at `self.snapshot.catalog_version` (while an FTS
+    /// index dropped *after* `self.snapshot.catalog_version` remains readable via snapshot scan).
+    pub fn fts_check(&self, m: &Model, index_name: &str) -> Result<()> {
+        let ver = self.snapshot.catalog_version;
+        let visible = m
+            .fts
+            .iter()
+            .any(|(_, created, dropped)| *created <= ver && dropped.is_none_or(|d| d > ver));
+        if !visible {
+            return Err(Error::InvalidQuery {
+                message: format!("unknown fulltext index {index_name:?}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks whether the latest JSON bitmap index answers at `self.snapshot` (`ADR-0049`):
+    /// `UnknownIndex` if created after `self.snapshot.catalog_version`, `NotCovered` once dropped.
+    pub fn json_bitmap_check(&self, m: &Model, table: TableId) -> Result<()> {
+        let Some((id, created, dropped)) = m.json_bitmaps.last() else {
             return Err(Error::UnknownIndex {
                 index: IndexId::ZERO,
             });

@@ -1284,7 +1284,10 @@ fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
         ts: Timestamp::ZERO,
         next_sequence: 0,
     });
-    f.lsm.installed(&TableComponent::Lsm(f.entry().unwrap()));
+    {
+        let (m, _rank) = lock_manifest(&f.manifest);
+        f.lsm.installed(&m.current().tables[&f.lsm.def.id]);
+    }
     assert_eq!(
         f.entry().unwrap().replay_from,
         ts(1),

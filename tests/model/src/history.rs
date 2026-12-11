@@ -80,6 +80,24 @@ pub struct HistoryConfig {
     /// `items(id)`: a second persisted representation of `items`. With `false` nothing changes
     /// and no random number is drawn.
     pub id_index: bool,
+    /// When `true`, generated JSON payloads (`items.payload` and `extra.doc`) contain nested
+    /// objects, arrays, `u64 > i64::MAX`, booleans, nulls, and per-row type shifts exercising
+    /// `JsonShredded` column blocks across flushes and compactions (`ADR-0049`). With `false` no
+    /// extra random number is drawn.
+    pub json_shredded: bool,
+    /// Probability that a generated `Scan` becomes an [`Op::FtsSearch`] over `items(category,
+    /// payload)`, with [`Op::CreateFts`] / [`Op::DropFts`] at `fts_ratio / 20` per step
+    /// (`ADR-0046`). With 0 no extra random number is drawn.
+    pub fts_ratio: f64,
+    /// Probability that a generated `Scan` becomes an [`Op::JsonBitmapQuery`] over
+    /// `items(payload)`, with [`Op::CreateJsonBitmap`] / [`Op::DropJsonBitmap`] at
+    /// `json_bitmap_ratio / 20` per step (`ADR-0049`). With 0 no extra random number is drawn.
+    pub json_bitmap_ratio: f64,
+    /// Probability of dynamic table lifecycle and `BulkLoad` operations on the `"extra"` table
+    /// ([`Op::CreateExtraTable`], [`Op::BulkLoadExtra`], [`Op::AlterExtraTable`],
+    /// [`Op::TruncateExtraTable`], [`Op::DropExtraTable`], and transactional reads/writes;
+    /// `ADR-0020`, `ADR-0051`). With 0 no extra random number is drawn.
+    pub extra_table_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -102,7 +120,53 @@ impl Default for HistoryConfig {
             ordered_ratio: 0.0,
             facet_ratio: 0.0,
             id_index: false,
+            json_shredded: false,
+            fts_ratio: 0.0,
+            json_bitmap_ratio: 0.0,
+            extra_table_ratio: 0.0,
         }
+    }
+}
+
+/// Non-key column values of an `"extra"` row (`id Int64 PK, label Text NOT NULL, doc Json NULL`,
+/// plus any dynamically added `Int64` columns).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraRowSpec {
+    /// `label` (`Text NOT NULL`).
+    pub label: String,
+    /// `doc` (`Json NULL`).
+    pub doc: Option<String>,
+}
+
+impl ExtraRowSpec {
+    /// Converts `(key, self)` into a [`Row`] conforming to `def` (or the base 3-column `"extra"`
+    /// schema when `def` is `None`).
+    pub fn to_row_for(&self, def: Option<&TableDef>, key: i64) -> Row {
+        let base = vec![
+            Value::Int64(key),
+            Value::text(&self.label),
+            self.doc
+                .as_deref()
+                .map_or(Value::Null, |p| Value::Json(Json::parse(p).unwrap())),
+        ];
+        let Some(def) = def else {
+            return Row::new(base);
+        };
+        let values = (0..def.columns.len())
+            .map(|i| {
+                let c = ColumnId::new(u16::try_from(i).expect("slots fit u16"));
+                if def.is_dropped(c) {
+                    Value::Null
+                } else if i < base.len() {
+                    base[i].clone()
+                } else if def.columns[i].nullable && key % 2 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(key * 11 + i64::try_from(i).unwrap())
+                }
+            })
+            .collect();
+        Row::new(values)
     }
 }
 
@@ -535,6 +599,56 @@ pub enum Op {
     DropFacet,
     /// Creates the bitmap index on `items(id)` ([`HistoryConfig::id_index`]; DDL).
     CreateIdIndex,
+    /// Creates the full-text index [`ITEMS_FTS`] on `items(category, payload)` (`ADR-0046`; DDL).
+    CreateFts,
+    /// Drops the latest [`ITEMS_FTS`] full-text index (DDL).
+    DropFts,
+    /// Searches [`ITEMS_FTS`] at `txn`'s snapshot, returning sorted matching `RowId`s.
+    FtsSearch {
+        txn: u32,
+        query: String,
+        limit: usize,
+    },
+    /// Creates the dynamic JSON path bitmap index [`ITEMS_JBM`] on `items(payload)` (`ADR-0049`;
+    /// DDL).
+    CreateJsonBitmap,
+    /// Drops the latest [`ITEMS_JBM`] JSON bitmap index (DDL).
+    DropJsonBitmap,
+    /// Evaluates a JSON path value predicate on [`ITEMS_JBM`] at `txn`'s snapshot, returning
+    /// matching rows in `RowId` order.
+    JsonBitmapQuery {
+        txn: u32,
+        path: String,
+        values: Vec<Value>,
+    },
+    /// Creates the auxiliary `"extra"` table (`ADR-0020`; DDL).
+    CreateExtraTable,
+    /// Alters the auxiliary `"extra"` table (`ADD`, `RENAME`, or `DROP COLUMN`; DDL).
+    AlterExtraTable { change: rizzdb_core::SchemaChange },
+    /// Truncates the auxiliary `"extra"` table (`Engine::truncate_table`; DDL).
+    TruncateExtraTable,
+    /// Drops the auxiliary `"extra"` table (`Engine::drop_table`; DDL).
+    DropExtraTable,
+    /// Bulk-loads rows into the auxiliary `"extra"` table (`Engine::bulk_load`; `ADR-0051`).
+    BulkLoadExtra { rows: Vec<(i64, ExtraRowSpec)> },
+    /// Inserts a row into `"extra"` inside `txn`.
+    ExtraInsert {
+        txn: u32,
+        key: i64,
+        spec: ExtraRowSpec,
+    },
+    /// Updates a row in `"extra"` inside `txn`, if visible.
+    ExtraUpdate {
+        txn: u32,
+        key: i64,
+        spec: ExtraRowSpec,
+    },
+    /// Deletes a row in `"extra"` inside `txn`, if visible.
+    ExtraDelete { txn: u32, key: i64 },
+    /// Point-reads `key` from `"extra"` inside `txn`.
+    ExtraGet { txn: u32, key: i64 },
+    /// Scans `"extra"` inside `txn`.
+    ExtraScan { txn: u32 },
 }
 
 /// An ordered-index read's bounds as values (`Op::IndexRead`): the entries whose first `eq.len()`
@@ -669,6 +783,13 @@ impl Op {
             | Op::GetByUnique { txn, .. }
             | Op::FacetCounts { txn, .. }
             | Op::BitmapQuery { txn, .. }
+            | Op::FtsSearch { txn, .. }
+            | Op::JsonBitmapQuery { txn, .. }
+            | Op::ExtraInsert { txn, .. }
+            | Op::ExtraUpdate { txn, .. }
+            | Op::ExtraDelete { txn, .. }
+            | Op::ExtraGet { txn, .. }
+            | Op::ExtraScan { txn }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc
@@ -679,7 +800,16 @@ impl Op {
             | Op::DropOrdered { .. }
             | Op::CreateFacet
             | Op::DropFacet
-            | Op::CreateIdIndex => {
+            | Op::CreateIdIndex
+            | Op::CreateFts
+            | Op::DropFts
+            | Op::CreateJsonBitmap
+            | Op::DropJsonBitmap
+            | Op::CreateExtraTable
+            | Op::AlterExtraTable { .. }
+            | Op::TruncateExtraTable
+            | Op::DropExtraTable
+            | Op::BulkLoadExtra { .. } => {
                 return None;
             }
         })
@@ -704,6 +834,10 @@ pub enum OpResult {
     Row(Option<(RowId, Row)>),
     /// `Scan` result in `RowId` order, or `ScanRange` result in key order.
     Rows(Vec<(RowId, Row)>),
+    /// `FtsSearch` matching `RowId`s in ascending `RowId` order.
+    DocIds(Vec<RowId>),
+    /// `BulkLoadExtra` loaded count.
+    BulkLoaded(usize),
     /// `Commit` succeeded; `None` for a read-only commit.
     Committed(Option<Timestamp>),
     /// `Commit` failed.
@@ -742,6 +876,156 @@ pub fn result_matches(expected: &OpResult, actual: &OpResult) -> Result<(), Stri
 
 /// Name of the table every history runs against.
 pub const ITEMS: &str = "items";
+
+/// Name of the dynamic auxiliary table exercised when `extra_table_ratio > 0.0`.
+pub const EXTRA: &str = "extra";
+
+/// Name of the history's full-text index on `items(category, payload)`.
+pub const ITEMS_FTS: &str = "items_fts";
+
+/// Name of the history's dynamic JSON path bitmap index on `items(payload)`.
+pub const ITEMS_JBM: &str = "items_jbm";
+
+/// Stem-invariant, pairwise edit-distance >= 3 vocabulary words embedded in JSON/text columns so
+/// clean-room FTS tokenization and prefix matching are 100% unambiguous (`ADR-0046`).
+pub const FTS_WORDS: [&str; 6] = ["quartz", "falcon", "velvet", "cobalt", "cinder", "meadow"];
+
+/// `extra(id Int64 PK, label Text NOT NULL, doc Json NULL)`.
+pub fn extra_table() -> TableDefInput {
+    let col = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    TableDefInput {
+        name: EXTRA.to_owned(),
+        columns: vec![
+            col("id", DataType::Int64, false),
+            col("label", DataType::Text, false),
+            col("doc", DataType::Json, true),
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn normalize_model_fts_token(raw: &str) -> Option<String> {
+    let mut s = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c.to_ascii_lowercase());
+            continue;
+        }
+        let folded = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => {
+                Some('a')
+            }
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => Some('e'),
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => Some('i'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => Some('o'),
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => Some('u'),
+            'ç' | 'č' | 'Ç' | 'Č' => Some('c'),
+            _ if c.is_alphanumeric() => None,
+            _ => continue,
+        };
+        if let Some(fc) = folded {
+            s.push(fc);
+        } else {
+            for lc in c.to_lowercase() {
+                s.push(lc);
+            }
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if matches!(s.as_str(), "books" | "toys") {
+        s.pop();
+    }
+    Some(s)
+}
+
+fn collect_model_fts_tokens(val: &Value, out: &mut Vec<String>) {
+    let mut push_text = |text: &str| {
+        for part in text.split(|c: char| !c.is_alphanumeric()) {
+            if let Some(tok) = normalize_model_fts_token(part) {
+                out.push(tok);
+            }
+        }
+    };
+    match val {
+        Value::Text(s) => push_text(s),
+        Value::Json(j) => {
+            let _ = rizzdb_core::json_for_each_scalar(
+                j,
+                rizzdb_core::MAX_JSON_FLATTEN_DEPTH,
+                |_path, sv| {
+                    if let rizzdb_core::JsonScalarRef::Text(s) = sv {
+                        push_text(s);
+                    }
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Clean-room oracle for `Op::FtsSearch` over `items(category, payload)` (`ADR-0046`).
+pub fn fts_matches_row(row: &Row, query: &str) -> bool {
+    let mut q_tokens = Vec::new();
+    for raw in query.split_whitespace() {
+        let is_prefix = raw.ends_with('*');
+        let trimmed = raw.trim_end_matches('*');
+        if let Some(tok) = normalize_model_fts_token(trimmed) {
+            q_tokens.push((tok, is_prefix));
+        }
+    }
+    if q_tokens.is_empty() {
+        return false;
+    }
+    let mut doc_tokens = Vec::new();
+    if let Some(cat) = row.values().get(1) {
+        collect_model_fts_tokens(cat, &mut doc_tokens);
+    }
+    if let Some(payload) = row.values().get(3) {
+        collect_model_fts_tokens(payload, &mut doc_tokens);
+    }
+    q_tokens.iter().all(|(q, is_prefix)| {
+        doc_tokens.iter().any(|d| {
+            if *is_prefix {
+                d.starts_with(q)
+            } else {
+                d == q || d.starts_with(q)
+            }
+        })
+    })
+}
+
+/// Clean-room oracle for `Op::JsonBitmapQuery` over `items(payload)` (`ADR-0049`).
+pub fn json_values_match_row(val: &Value, path: &str, values: &[Value]) -> bool {
+    let Value::Json(j) = val else {
+        return false;
+    };
+    if let Ok(Some(sv)) = rizzdb_core::json_extract_scalar(j, path) {
+        return values.iter().any(|target| {
+            sv == *target
+                || match target {
+                    Value::Float64(_) => {
+                        rizzdb_core::coerce_shredded_scalar(&sv, DataType::Float64) == *target
+                    }
+                    Value::Text(_) => {
+                        rizzdb_core::coerce_shredded_scalar(&sv, DataType::Text) == *target
+                    }
+                    _ => false,
+                }
+        });
+    }
+    values.iter().any(|target| {
+        let Some(dt) = DataType::of_literal(target) else {
+            return false;
+        };
+        rizzdb_core::json_extract_typed(j, path, dt).ok().as_ref() == Some(target)
+    })
+}
 
 /// `items(id Int64 PK, category Text NOT NULL, value Float64 NULL, payload Json NULL)`.
 pub fn items_table() -> TableDefInput {
@@ -1097,6 +1381,14 @@ fn value_spread(cfg: &HistoryConfig) -> i32 {
 /// A row; with a positive `spread` most values are small integers in `-spread..spread`, so
 /// float sums over them are exact in any order. No extra draw with 0.
 fn gen_row(rng: &mut ChaCha8Rng, spread: i32) -> RowSpec {
+    gen_row_inner(rng, spread, false)
+}
+
+fn gen_row_for(rng: &mut ChaCha8Rng, cfg: &HistoryConfig) -> RowSpec {
+    gen_row_inner(rng, value_spread(cfg), cfg.json_shredded)
+}
+
+fn gen_row_inner(rng: &mut ChaCha8Rng, spread: i32, shredded: bool) -> RowSpec {
     let category = Arc::from(CATEGORIES[rng.random_range(0..CATEGORIES.len())]);
     let value = match rng.random_range(0..10) {
         0 => None,
@@ -1108,6 +1400,8 @@ fn gen_row(rng: &mut ChaCha8Rng, spread: i32) -> RowSpec {
     };
     let payload = if rng.random_bool(0.3) {
         None
+    } else if shredded {
+        Some(gen_shredded_json(rng))
     } else {
         Some(gen_json(rng))
     };
@@ -1151,6 +1445,136 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
     }
     out.push('}');
     out
+}
+
+/// Rich nested JSON payload exercising `JsonShredded` column blocks (`ADR-0049`): nested objects,
+/// deep dot-paths, `u64 > i64::MAX`, arrays, sparse fields, root non-objects, and per-row type
+/// shifts across row groups and compactions.
+fn gen_shredded_json(rng: &mut ChaCha8Rng) -> String {
+    match rng.random_range(0..10) {
+        0 => {
+            let w = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+            format!(
+                "[\"{w}\", {}, {}]",
+                rng.random_range(-5..10),
+                rng.random_bool(0.5)
+            )
+        }
+        1 => format!("\"{}\"", FTS_WORDS[rng.random_range(0..FTS_WORDS.len())]),
+        _ => {
+            let mut fields = Vec::with_capacity(4);
+            let a_val = match rng.random_range(0..4) {
+                0 => rng.random_range(-5..15).to_string(),
+                1 => format!("\"s{}\"", rng.random_range(0..5)),
+                2 => rng.random_bool(0.5).to_string(),
+                _ => "null".to_owned(),
+            };
+            fields.push(format!("\"a\":{a_val}"));
+            if rng.random_bool(0.85) {
+                let tier = match rng.random_range(0..4) {
+                    0 => "\"gold\"".to_owned(),
+                    1 => "\"silver\"".to_owned(),
+                    2 => "\"bronze\"".to_owned(),
+                    _ => rng.random_range(1..=3).to_string(),
+                };
+                let score = match rng.random_range(0..4) {
+                    0 | 1 => rng.random_range(-10..30).to_string(),
+                    2 => "12.5".to_owned(),
+                    _ => "null".to_owned(),
+                };
+                let active = rng.random_bool(0.5);
+                fields.push(format!(
+                    "\"meta\":{{\"tier\":{tier},\"score\":{score},\"active\":{active}}}"
+                ));
+            }
+            if rng.random_bool(0.8) {
+                let code = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+                let big = if rng.random_bool(0.35) {
+                    "9223372036854775808"
+                } else {
+                    "42"
+                };
+                fields.push(format!(
+                    "\"nested\":{{\"deep\":{{\"code\":\"{code}\",\"big\":{big}}}}}"
+                ));
+            }
+            if rng.random_bool(0.75) {
+                if rng.random_bool(0.15) {
+                    fields.push("\"tags\":\"shift\"".to_owned());
+                } else {
+                    let w1 = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+                    let w2 = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+                    fields.push(format!("\"tags\":[\"{w1}\",\"{w2}\"]"));
+                }
+            }
+            format!("{{{}}}", fields.join(","))
+        }
+    }
+}
+
+fn gen_extra_spec(rng: &mut ChaCha8Rng, shredded: bool) -> ExtraRowSpec {
+    let label = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())].to_owned();
+    let doc = if rng.random_bool(0.25) {
+        None
+    } else if shredded {
+        Some(gen_shredded_json(rng))
+    } else {
+        Some(gen_json(rng))
+    };
+    ExtraRowSpec { label, doc }
+}
+
+fn gen_fts_query(rng: &mut ChaCha8Rng) -> (String, usize) {
+    let query = match rng.random_range(0..10) {
+        0..=3 => FTS_WORDS[rng.random_range(0..FTS_WORDS.len())].to_owned(),
+        4 => {
+            let w = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+            format!("{}*", &w[..4])
+        }
+        5 | 6 => ["books", "toys", "café", "日本", "ünïcödé"][rng.random_range(0..5)].to_owned(),
+        7 | 8 => {
+            let cat = ["books", "café", "日本", "unicode"][rng.random_range(0..4)];
+            let w = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+            format!("{cat} {w}")
+        }
+        _ => "zzznomatch".to_owned(),
+    };
+    let limit = [1, 3, 8, 32][rng.random_range(0..4)];
+    (query, limit)
+}
+
+fn gen_json_bitmap_query(rng: &mut ChaCha8Rng) -> (String, Vec<Value>) {
+    match rng.random_range(0..5) {
+        0 => (
+            "meta.tier".to_owned(),
+            match rng.random_range(0..3) {
+                0 => vec![Value::text("gold"), Value::text("silver")],
+                1 => vec![Value::Int64(1), Value::text("bronze")],
+                _ => vec![Value::text("gold")],
+            },
+        ),
+        1 => (
+            "meta.active".to_owned(),
+            vec![Value::Bool(rng.random_bool(0.5))],
+        ),
+        2 => {
+            let w1 = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+            let w2 = FTS_WORDS[rng.random_range(0..FTS_WORDS.len())];
+            (
+                "nested.deep.code".to_owned(),
+                vec![Value::text(w1), Value::text(w2)],
+            )
+        }
+        3 => (
+            "a".to_owned(),
+            match rng.random_range(0..3) {
+                0 => vec![Value::Int64(0), Value::Int64(1), Value::Int64(2)],
+                1 => vec![Value::text("s0"), Value::text("s1")],
+                _ => vec![Value::Bool(true)],
+            },
+        ),
+        _ => ("missing.path".to_owned(), vec![Value::text("gold")]),
+    }
 }
 
 /// The columns [`Op::GetMany`] projects to: `id` and `category` (never dropped: the history's
@@ -1304,7 +1728,21 @@ fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, facet: Opti
     }
 }
 
-fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, facet: Option<bool>) -> Op {
+fn scan_op(
+    rng: &mut ChaCha8Rng,
+    cfg: &HistoryConfig,
+    txn: u32,
+    facet: Option<bool>,
+    jbm_created: bool,
+) -> Op {
+    if cfg.fts_ratio > 0.0 && rng.random_bool(cfg.fts_ratio) {
+        let (query, limit) = gen_fts_query(rng);
+        return Op::FtsSearch { txn, query, limit };
+    }
+    if cfg.json_bitmap_ratio > 0.0 && jbm_created && rng.random_bool(cfg.json_bitmap_ratio) {
+        let (path, values) = gen_json_bitmap_query(rng);
+        return Op::JsonBitmapQuery { txn, path, values };
+    }
     if cfg.facet_ratio > 0.0 && rng.random_bool(cfg.facet_ratio) {
         return gen_facet_op(rng, cfg, txn, facet);
     }
@@ -1652,7 +2090,10 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     let mut begun = 0usize;
     // The generator's view of `items`' columns beyond the creation's four: (name, live) per
     // added slot, whether `payload` is live, and a name counter.
-    let mut schema = GenSchema::default();
+    let mut schema = GenSchema {
+        payload_dropped: cfg.fts_ratio > 0.0 || cfg.json_bitmap_ratio > 0.0,
+        ..GenSchema::default()
+    };
     // The generator's view of the ordered-index slots (a failed unique build is still "live"
     // here: its reads and drop answer the same on every target).
     let mut live = [false; 4];
@@ -1660,10 +2101,96 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     // The generator's view of the `lines` facet index (ops address it only while it is live
     // here; an older snapshot may still predate it or see it dropped).
     let mut facet_live: Option<bool> = None;
+    let mut fts_live = false;
+    let mut jbm_live: Option<bool> = None;
+    let mut extra_live = false;
+    let mut extra_schema = ExtraGenSchema::default();
+    let mut extra_writers: HashSet<u32> = HashSet::new();
+    let mut bulk_next_key: i64 = 1_000;
     if cfg.id_index {
         ops.push(Op::CreateIdIndex);
     }
     loop {
+        if cfg.fts_ratio > 0.0 && rng.random_bool(cfg.fts_ratio / 20.0) {
+            fts_live = !fts_live;
+            ops.push(if fts_live { Op::CreateFts } else { Op::DropFts });
+            continue;
+        }
+        if cfg.json_bitmap_ratio > 0.0 && rng.random_bool(cfg.json_bitmap_ratio / 20.0) {
+            let next = jbm_live != Some(true);
+            jbm_live = Some(next);
+            ops.push(if next {
+                Op::CreateJsonBitmap
+            } else {
+                Op::DropJsonBitmap
+            });
+            continue;
+        }
+        if cfg.extra_table_ratio > 0.0 && rng.random_bool(cfg.extra_table_ratio / 12.0) {
+            if !extra_live {
+                extra_live = true;
+                extra_schema = ExtraGenSchema::default();
+                extra_writers.clear();
+                bulk_next_key = 1_000;
+                ops.push(Op::CreateExtraTable);
+                if rng.random_bool(0.75) {
+                    let n = rng.random_range(0..=24);
+                    let mut rows: Vec<(i64, ExtraRowSpec)> = (0..n)
+                        .map(|_| {
+                            let k = bulk_next_key;
+                            bulk_next_key += 1;
+                            (k, gen_extra_spec(&mut rng, cfg.json_shredded))
+                        })
+                        .collect();
+                    if rng.random_bool(0.5) && rows.len() > 1 {
+                        for idx in 0..rows.len() {
+                            let j = rng.random_range(idx..rows.len());
+                            rows.swap(idx, j);
+                        }
+                    }
+                    ops.push(Op::BulkLoadExtra { rows });
+                }
+            } else if extra_writers.is_empty()
+                && open.iter().all(|t| t.read_only)
+                && rng.random_bool(0.35)
+            {
+                let n = rng.random_range(0..=16);
+                let mut rows: Vec<(i64, ExtraRowSpec)> = (0..n)
+                    .map(|_| {
+                        let k = bulk_next_key;
+                        bulk_next_key += 1;
+                        (k, gen_extra_spec(&mut rng, cfg.json_shredded))
+                    })
+                    .collect();
+                if rng.random_bool(0.5) && rows.len() > 1 {
+                    for idx in 0..rows.len() {
+                        let j = rng.random_range(idx..rows.len());
+                        rows.swap(idx, j);
+                    }
+                }
+                ops.push(Op::BulkLoadExtra { rows });
+            } else {
+                match rng.random_range(0..3) {
+                    0 => ops.push(Op::AlterExtraTable {
+                        change: extra_schema.next_change(&mut rng),
+                    }),
+                    1 => {
+                        extra_schema.on_truncate();
+                        extra_writers.clear();
+                        bulk_next_key = 1_000;
+                        ops.push(Op::TruncateExtraTable);
+                    }
+                    _ => {
+                        extra_live = false;
+                        extra_schema = ExtraGenSchema::default();
+                        extra_writers.clear();
+                        bulk_next_key = 1_000;
+                        ops.push(Op::DropExtraTable);
+                    }
+                }
+            }
+            continue;
+        }
         if cfg.facet_ratio > 0.0 && cfg.lines_ratio > 0.0 && rng.random_bool(cfg.facet_ratio / 40.0)
         {
             let live = facet_live != Some(true);
@@ -1687,8 +2214,9 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
             continue;
         }
         if cfg.ddl_ratio > 0.0 && rng.random_bool(cfg.ddl_ratio) {
+            let keep_payload = cfg.fts_ratio > 0.0 || cfg.json_bitmap_ratio > 0.0;
             ops.push(Op::AlterItems {
-                change: schema.next_change(&mut rng),
+                change: schema.next_change(&mut rng, keep_payload),
             });
             continue;
         }
@@ -1727,6 +2255,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
         let txn = t.txn;
         if t.remaining == 0 {
             open.swap_remove(i);
+            extra_writers.remove(&txn);
             let abort = rng.random_bool(cfg.abort_ratio);
             ops.push(if abort {
                 Op::Abort { txn }
@@ -1738,6 +2267,56 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
         t.remaining -= 1;
         let key = rng.random_range(0..cfg.key_space);
         let read_only = t.read_only;
+        if cfg.extra_table_ratio > 0.0 && rng.random_bool(cfg.extra_table_ratio) {
+            let extra_key = if bulk_next_key > 1_000 && rng.random_bool(0.5) {
+                rng.random_range(1_000..bulk_next_key)
+            } else {
+                key
+            };
+            let op = if read_only || !extra_live {
+                if rng.random_bool(0.5) {
+                    Op::ExtraGet {
+                        txn,
+                        key: extra_key,
+                    }
+                } else {
+                    Op::ExtraScan { txn }
+                }
+            } else {
+                match rng.random_range(0..100) {
+                    0..30 => {
+                        extra_writers.insert(txn);
+                        Op::ExtraInsert {
+                            txn,
+                            key: extra_key,
+                            spec: gen_extra_spec(&mut rng, cfg.json_shredded),
+                        }
+                    }
+                    30..55 if !cfg.insert_only => {
+                        extra_writers.insert(txn);
+                        Op::ExtraUpdate {
+                            txn,
+                            key: extra_key,
+                            spec: gen_extra_spec(&mut rng, cfg.json_shredded),
+                        }
+                    }
+                    55..70 if !cfg.insert_only => {
+                        extra_writers.insert(txn);
+                        Op::ExtraDelete {
+                            txn,
+                            key: extra_key,
+                        }
+                    }
+                    70..85 => Op::ExtraGet {
+                        txn,
+                        key: extra_key,
+                    },
+                    _ => Op::ExtraScan { txn },
+                }
+            };
+            ops.push(op);
+            continue;
+        }
         if cfg.ordered_ratio > 0.0 && live.iter().any(|l| *l) && rng.random_bool(cfg.ordered_ratio)
         {
             let candidates: Vec<u8> = (0..slots).filter(|s| live[usize::from(*s)]).collect();
@@ -1753,32 +2332,33 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
             });
             continue;
         }
+        let jbm_created = jbm_live.is_some();
         let op = if t.read_only {
             if rng.random_range(0..100) < 70 {
                 Op::GetByPk { txn, key }
             } else {
-                scan_op(&mut rng, cfg, txn, facet_live)
+                scan_op(&mut rng, cfg, txn, facet_live, jbm_created)
             }
         } else {
             match rng.random_range(0..100) {
                 0..30 => Op::Insert {
                     txn,
                     key,
-                    row: gen_row(&mut rng, value_spread(cfg)),
+                    row: gen_row_for(&mut rng, cfg),
                 },
                 30..70 if cfg.insert_only => Op::Insert {
                     txn,
                     key,
-                    row: gen_row(&mut rng, value_spread(cfg)),
+                    row: gen_row_for(&mut rng, cfg),
                 },
                 30..55 => Op::Update {
                     txn,
                     key,
-                    row: gen_row(&mut rng, value_spread(cfg)),
+                    row: gen_row_for(&mut rng, cfg),
                 },
                 55..70 => Op::Delete { txn, key },
                 70..90 => Op::GetByPk { txn, key },
-                _ => scan_op(&mut rng, cfg, txn, facet_live),
+                _ => scan_op(&mut rng, cfg, txn, facet_live, jbm_created),
             }
         };
         ops.push(op);
@@ -2065,6 +2645,72 @@ pub trait HistoryTarget {
         let _ = (txn, slot, tuple);
         panic!("this history target has no ordered indexes")
     }
+    /// Resolves `name` to a `TableId` in `txn`'s snapshot catalog.
+    fn resolve_table(&self, txn: &Self::Txn, name: &str) -> Result<TableId, Error> {
+        let _ = (txn, name);
+        panic!("this history target does not resolve dynamic table names")
+    }
+    /// Drops `table` (auto-commit DDL).
+    fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error> {
+        let _ = table;
+        panic!("this history target has no drop_table")
+    }
+    /// Truncates `table` (auto-commit DDL), returning `(new_table_id, commit_ts)`.
+    fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp), Error> {
+        let _ = table;
+        panic!("this history target has no truncate_table")
+    }
+    /// Bulk-loads `rows` into `table` (`ADR-0051`).
+    fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize, Error> {
+        let _ = (table, rows);
+        panic!("this history target has no bulk_load")
+    }
+    /// Latest catalog definition of `table` outside any transaction (`None` if unsupported or
+    /// dropped).
+    fn latest_table_def(&self, _table: TableId) -> Option<TableDef> {
+        None
+    }
+    /// Creates the [`ITEMS_FTS`] full-text index on `items(category, payload)` (`ADR-0046`).
+    fn create_fts(&mut self, items: TableId) -> Result<(), Error> {
+        let _ = items;
+        panic!("this history target has no FTS index")
+    }
+    /// Drops the latest [`ITEMS_FTS`] full-text index.
+    fn drop_fts(&mut self) -> Result<(), Error> {
+        panic!("this history target has no FTS index")
+    }
+    /// Searches [`ITEMS_FTS`] at `txn`'s snapshot, returning sorted matching `RowId`s.
+    fn fts_search(
+        &mut self,
+        txn: &Self::Txn,
+        items: TableId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RowId>, Error> {
+        let _ = (txn, items, query, limit);
+        panic!("this history target has no FTS index")
+    }
+    /// Creates the [`ITEMS_JBM`] JSON bitmap index on `items(payload)` (`ADR-0049`).
+    fn create_json_bitmap(&mut self, items: TableId) -> Result<(), Error> {
+        let _ = items;
+        panic!("this history target has no JSON bitmap index")
+    }
+    /// Drops the latest [`ITEMS_JBM`] JSON bitmap index.
+    fn drop_json_bitmap(&mut self) -> Result<(), Error> {
+        panic!("this history target has no JSON bitmap index")
+    }
+    /// Evaluates `(path, values)` on [`ITEMS_JBM`] at `txn`'s snapshot, returning matching rows in
+    /// `RowId` order.
+    fn json_bitmap_query(
+        &mut self,
+        txn: &Self::Txn,
+        items: TableId,
+        path: &str,
+        values: &[Value],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let _ = (txn, items, path, values);
+        panic!("this history target has no JSON bitmap index")
+    }
 }
 
 impl HistoryTarget for Model {
@@ -2154,6 +2800,21 @@ impl HistoryTarget for Model {
     fn table_def(&self, txn: &ModelTxn, table: TableId) -> Option<rizzdb_core::TableDef> {
         self.table_def_at(table, txn.snapshot().read_ts)
     }
+    fn latest_table_def(&self, table: TableId) -> Option<TableDef> {
+        self.table_def_at(table, self.visible_ts())
+    }
+    fn resolve_table(&self, txn: &ModelTxn, name: &str) -> Result<TableId, Error> {
+        txn.table(self, name)
+    }
+    fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error> {
+        Model::drop_table(self, table)
+    }
+    fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp), Error> {
+        Model::truncate_table(self, table)
+    }
+    fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize, Error> {
+        Model::bulk_load(self, table, rows)
+    }
     fn alter_table(
         &mut self,
         table: TableId,
@@ -2182,6 +2843,48 @@ impl HistoryTarget for Model {
         self.record_other_ddl();
         self.note_bitmap_index();
         Ok(())
+    }
+    fn create_fts(&mut self, _items: TableId) -> Result<(), Error> {
+        self.create_fts_index();
+        Ok(())
+    }
+    fn drop_fts(&mut self) -> Result<(), Error> {
+        self.drop_fts_index()
+    }
+    fn fts_search(
+        &mut self,
+        txn: &ModelTxn,
+        items: TableId,
+        query: &str,
+        _limit: usize,
+    ) -> Result<Vec<RowId>, Error> {
+        txn.fts_check(self, ITEMS_FTS)?;
+        Ok(txn
+            .scan(self, items)?
+            .into_iter()
+            .filter_map(|(id, row)| fts_matches_row(&row, query).then_some(id))
+            .collect())
+    }
+    fn create_json_bitmap(&mut self, _items: TableId) -> Result<(), Error> {
+        self.create_json_bitmap_index();
+        Ok(())
+    }
+    fn drop_json_bitmap(&mut self) -> Result<(), Error> {
+        self.drop_json_bitmap_index()
+    }
+    fn json_bitmap_query(
+        &mut self,
+        txn: &ModelTxn,
+        items: TableId,
+        path: &str,
+        values: &[Value],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.json_bitmap_check(self, items)?;
+        Ok(txn
+            .scan(self, items)?
+            .into_iter()
+            .filter(|(_, row)| json_values_match_row(&row.values()[3], path, values))
+            .collect())
     }
     fn facet_counts_filtered(
         &mut self,
@@ -2339,7 +3042,11 @@ impl GenSchema {
 
     /// A valid change: add (half the time, or when nothing else applies), rename or drop of a
     /// live added column or `payload` (never `id`, `category`, `value`).
-    fn next_change(&mut self, rng: &mut ChaCha8Rng) -> rizzdb_core::SchemaChange {
+    fn next_change(
+        &mut self,
+        rng: &mut ChaCha8Rng,
+        keep_payload: bool,
+    ) -> rizzdb_core::SchemaChange {
         use rizzdb_core::SchemaChange;
         let mut live: Vec<u16> = self
             .added
@@ -2348,7 +3055,7 @@ impl GenSchema {
             .filter(|(_, (_, l))| *l)
             .map(|(i, _)| u16::try_from(4 + i).expect("slots fit u16"))
             .collect();
-        if !self.payload_dropped {
+        if !self.payload_dropped && !keep_payload {
             live.push(3);
         }
         if live.is_empty() || rng.random_bool(0.5) {
@@ -2385,6 +3092,68 @@ impl GenSchema {
             } else {
                 self.added[usize::from(c) - 4].1 = false;
             }
+            SchemaChange::DropColumn {
+                column: ColumnId::new(c),
+            }
+        }
+    }
+}
+
+/// Column evolution tracker for the dynamic `"extra"` table (slots `0..3` are `id, label, doc`;
+/// added `Int64` columns start at slot `3` and compact on `truncate_table`).
+#[derive(Default)]
+struct ExtraGenSchema {
+    added: Vec<(String, bool)>,
+    names: u32,
+}
+
+impl ExtraGenSchema {
+    fn fresh_name(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
+    fn on_truncate(&mut self) {
+        self.added.retain(|(_, live)| *live);
+    }
+
+    fn next_change(&mut self, rng: &mut ChaCha8Rng) -> rizzdb_core::SchemaChange {
+        use rizzdb_core::SchemaChange;
+        let live: Vec<u16> = self
+            .added
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, l))| *l)
+            .map(|(i, _)| u16::try_from(3 + i).expect("slots fit u16"))
+            .collect();
+        if live.is_empty() || rng.random_bool(0.55) {
+            let nullable = rng.random_bool(0.5);
+            let default = if nullable && rng.random_bool(0.5) {
+                Value::Null
+            } else {
+                Value::Int64(rng.random_range(-5..6))
+            };
+            let name = self.fresh_name("ex");
+            self.added.push((name.clone(), true));
+            return SchemaChange::AddColumn {
+                column: ColumnDef {
+                    name,
+                    data_type: DataType::Int64,
+                    nullable,
+                },
+                default,
+            };
+        }
+        let c = live[rng.random_range(0..live.len())];
+        if rng.random_bool(0.5) {
+            let name = self.fresh_name("er");
+            self.added[usize::from(c) - 3].0.clone_from(&name);
+            SchemaChange::RenameColumn {
+                column: ColumnId::new(c),
+                name,
+            }
+        } else {
+            self.added[usize::from(c) - 3].1 = false;
             SchemaChange::DropColumn {
                 column: ColumnId::new(c),
             }
@@ -2504,12 +3273,16 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::LineDelete { txn, .. }
             | Op::CodeInsert { txn, .. }
             | Op::CodeDelete { txn, .. }
-            | Op::UpdateColumns { txn, .. } => Some(*txn),
+            | Op::UpdateColumns { txn, .. }
+            | Op::ExtraInsert { txn, .. }
+            | Op::ExtraUpdate { txn, .. }
+            | Op::ExtraDelete { txn, .. } => Some(*txn),
             _ => None,
         })
         .collect();
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
     let mut results = Vec::with_capacity(ops.len());
+    let mut extra_table_id: Option<TableId> = None;
     // A slot's table.
     let slot_table = |slot: u8| match ordered_slot(slot).0 {
         ITEMS => table,
@@ -2518,6 +3291,20 @@ pub fn execute_steps<T: HistoryTarget>(
     };
     for op in ops {
         let Some(id) = op.txn() else {
+            if let Op::BulkLoadExtra { rows } = op {
+                let extra_id = extra_table_id.expect("extra table exists for BulkLoadExtra");
+                let def = target.latest_table_def(extra_id);
+                let built: Vec<Row> = rows
+                    .iter()
+                    .map(|(k, spec)| spec.to_row_for(def.as_ref(), *k))
+                    .collect();
+                let res = target
+                    .bulk_load(extra_id, built)
+                    .map_or_else(OpResult::Failed, OpResult::BulkLoaded);
+                results.push(res);
+                after_op(target, results.len() - 1);
+                continue;
+            }
             let ddl = match op {
                 Op::CreateOrdered { slot } => {
                     let (_, columns, unique) = ordered_slot(*slot);
@@ -2527,6 +3314,32 @@ pub fn execute_steps<T: HistoryTarget>(
                 Op::CreateFacet => Some(target.create_facet(lines.expect("lines"))),
                 Op::DropFacet => Some(target.drop_facet()),
                 Op::CreateIdIndex => Some(target.create_id_index(table)),
+                Op::CreateFts => Some(target.create_fts(table)),
+                Op::DropFts => Some(target.drop_fts()),
+                Op::CreateJsonBitmap => Some(target.create_json_bitmap(table)),
+                Op::DropJsonBitmap => Some(target.drop_json_bitmap()),
+                Op::CreateExtraTable => Some(target.create_table(extra_table()).map(|(tid, _)| {
+                    extra_table_id = Some(tid);
+                })),
+                Op::AlterExtraTable { change } => Some(
+                    target
+                        .alter_table(extra_table_id.expect("extra table exists"), change)
+                        .map(|_| ()),
+                ),
+                Op::TruncateExtraTable => Some(
+                    target
+                        .truncate_table(extra_table_id.expect("extra table exists"))
+                        .map(|(new_tid, _)| {
+                            extra_table_id = Some(new_tid);
+                        }),
+                ),
+                Op::DropExtraTable => Some(
+                    target
+                        .drop_table(extra_table_id.expect("extra table exists"))
+                        .map(|_| {
+                            extra_table_id = None;
+                        }),
+                ),
                 _ => None,
             };
             if let Some(r) = ddl {
@@ -2829,6 +3642,68 @@ pub fn execute_steps<T: HistoryTarget>(
             Op::GetByUnique { slot, tuple, .. } => target
                 .get_by_unique(&open[&id], *slot, tuple)
                 .map_or_else(OpResult::Failed, OpResult::Row),
+            Op::FtsSearch { query, limit, .. } => target
+                .fts_search(&open[&id], table, query, *limit)
+                .map_or_else(OpResult::Failed, OpResult::DocIds),
+            Op::JsonBitmapQuery { path, values, .. } => target
+                .json_bitmap_query(&open[&id], table, path, values)
+                .map_or_else(OpResult::Failed, OpResult::Rows),
+            Op::ExtraInsert { key, spec, .. } => {
+                let txn = open.get_mut(&id).unwrap();
+                match target.resolve_table(txn, EXTRA) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(et) => {
+                        let row = spec.to_row_for(target.table_def(txn, et).as_ref(), *key);
+                        match target.insert(txn, et, row) {
+                            Ok(row_id) => OpResult::Inserted(row_id),
+                            Err(e) => OpResult::Failed(e),
+                        }
+                    }
+                }
+            }
+            Op::ExtraUpdate { key, spec, .. } => {
+                let txn = open.get_mut(&id).unwrap();
+                match target.resolve_table(txn, EXTRA) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(et) => match target.get_by_pk(txn, et, &[Value::Int64(*key)]) {
+                        Err(e) => OpResult::Failed(e),
+                        Ok(None) => OpResult::KeyNotVisible,
+                        Ok(Some((row_id, _))) => {
+                            let row = spec.to_row_for(target.table_def(txn, et).as_ref(), *key);
+                            match target.update(txn, et, row_id, row) {
+                                Ok(()) => OpResult::Done,
+                                Err(e) => OpResult::Failed(e),
+                            }
+                        }
+                    },
+                }
+            }
+            Op::ExtraDelete { key, .. } => {
+                let txn = open.get_mut(&id).unwrap();
+                match target.resolve_table(txn, EXTRA) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(et) => match target.get_by_pk(txn, et, &[Value::Int64(*key)]) {
+                        Err(e) => OpResult::Failed(e),
+                        Ok(None) => OpResult::KeyNotVisible,
+                        Ok(Some((row_id, _))) => match target.delete(txn, et, row_id) {
+                            Ok(()) => OpResult::Done,
+                            Err(e) => OpResult::Failed(e),
+                        },
+                    },
+                }
+            }
+            Op::ExtraGet { key, .. } => match target.resolve_table(&open[&id], EXTRA) {
+                Err(e) => OpResult::Failed(e),
+                Ok(et) => target
+                    .get_by_pk(&open[&id], et, &[Value::Int64(*key)])
+                    .map_or_else(OpResult::Failed, OpResult::Row),
+            },
+            Op::ExtraScan { .. } => match target.resolve_table(&open[&id], EXTRA) {
+                Err(e) => OpResult::Failed(e),
+                Ok(et) => target
+                    .scan(&open[&id], et)
+                    .map_or_else(OpResult::Failed, OpResult::Rows),
+            },
             Op::Commit { .. } => {
                 let txn = open.remove(&id).unwrap();
                 match target.commit(txn) {
@@ -2848,7 +3723,16 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::DropOrdered { .. }
             | Op::CreateFacet
             | Op::DropFacet
-            | Op::CreateIdIndex => {
+            | Op::CreateIdIndex
+            | Op::CreateFts
+            | Op::DropFts
+            | Op::CreateJsonBitmap
+            | Op::DropJsonBitmap
+            | Op::CreateExtraTable
+            | Op::AlterExtraTable { .. }
+            | Op::TruncateExtraTable
+            | Op::DropExtraTable
+            | Op::BulkLoadExtra { .. } => {
                 unreachable!("handled above")
             }
         };
@@ -3141,7 +4025,23 @@ mod tests {
                     | Op::DropFacet
                     | Op::CreateIdIndex
                     | Op::IndexRead { .. }
-                    | Op::GetByUnique { .. } => continue,
+                    | Op::GetByUnique { .. }
+                    | Op::CreateFts
+                    | Op::DropFts
+                    | Op::FtsSearch { .. }
+                    | Op::CreateJsonBitmap
+                    | Op::DropJsonBitmap
+                    | Op::JsonBitmapQuery { .. }
+                    | Op::CreateExtraTable
+                    | Op::AlterExtraTable { .. }
+                    | Op::TruncateExtraTable
+                    | Op::DropExtraTable
+                    | Op::BulkLoadExtra { .. }
+                    | Op::ExtraInsert { .. }
+                    | Op::ExtraUpdate { .. }
+                    | Op::ExtraDelete { .. }
+                    | Op::ExtraGet { .. }
+                    | Op::ExtraScan { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));
@@ -3191,5 +4091,37 @@ mod tests {
         close("NULL value", null_values / rows, 0.1);
         close("special value", special_values / rows, 0.1);
         close("NULL payload", null_payloads / rows, 0.3);
+    }
+
+    #[test]
+    fn extended_ops_execute_on_model() {
+        let cfg = HistoryConfig {
+            transactions: 60,
+            max_open: 4,
+            ddl_ratio: 0.05,
+            json_shredded: true,
+            fts_ratio: 0.4,
+            json_bitmap_ratio: 0.4,
+            extra_table_ratio: 0.2,
+            ..HistoryConfig::default()
+        };
+        let mut saw_fts = false;
+        let mut saw_jbm = false;
+        let mut saw_bulk = false;
+        let mut saw_truncate = false;
+        let mut saw_drop = false;
+        for seed in 0..24 {
+            let ops = generate(seed, &cfg);
+            saw_fts |= ops.iter().any(|o| matches!(o, Op::FtsSearch { .. }));
+            saw_jbm |= ops.iter().any(|o| matches!(o, Op::JsonBitmapQuery { .. }));
+            saw_bulk |= ops.iter().any(|o| matches!(o, Op::BulkLoadExtra { .. }));
+            saw_truncate |= ops.iter().any(|o| matches!(o, Op::TruncateExtraTable));
+            saw_drop |= ops.iter().any(|o| matches!(o, Op::DropExtraTable));
+            let mut model = Model::new();
+            let results = execute(&mut model, &ops);
+            assert_eq!(results.len(), ops.len());
+            model.check_invariants();
+        }
+        assert!(saw_fts && saw_jbm && saw_bulk && saw_truncate && saw_drop);
     }
 }

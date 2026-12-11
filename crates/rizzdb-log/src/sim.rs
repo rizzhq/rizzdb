@@ -253,6 +253,7 @@ impl Content {
 
 #[derive(Clone, Debug, Default)]
 struct FileObj {
+    name: String,
     current: Content,
     durable: Content,
     /// Byte ranges of `current` that a failed sync made un-persistable.
@@ -324,6 +325,21 @@ fn apply_dir_op(entries: &mut BTreeMap<String, FileId>, op: &DirOp) {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ExtraFaults {
+    enospc: bool,
+    max_bytes: Option<usize>,
+    fail_creates: f64,
+    fail_create_prefix: Option<String>,
+    fail_renames: f64,
+    fail_rename_prefix: Option<String>,
+    fail_reads: f64,
+    fail_read_prefix: Option<String>,
+    fail_opens: f64,
+    fail_open_prefix: Option<String>,
+    halt_trigger: Option<(&'static str, String)>,
+}
+
 #[derive(Debug)]
 struct Inner {
     files: HashMap<FileId, FileObj>,
@@ -337,6 +353,7 @@ struct Inner {
     fail_writes: f64,
     fail_syncs: f64,
     fail_sync_prefix: Option<String>,
+    extra: ExtraFaults,
     ops: u64,
     halt_after: Option<u64>,
     /// A [`Vfs::lock`] guard of this file system is alive (ADR-0038). Not part of the
@@ -582,6 +599,7 @@ impl SimVfs {
             fail_writes: 0.0,
             fail_syncs: 0.0,
             fail_sync_prefix: None,
+            extra: ExtraFaults::default(),
             ops: 0,
             halt_after: None,
             locked: false,
@@ -677,9 +695,113 @@ impl SimVfs {
         self.state().fail_syncs = p;
     }
 
-    /// Makes every `sync` of a file whose name starts with `prefix` fail (test helper).
+    /// Makes every `sync` of a file whose current name starts with `prefix` fail (test helper).
     pub fn fail_syncs_matching(&self, prefix: &str) {
         self.state().fail_sync_prefix = Some(prefix.to_owned());
+    }
+
+    /// Simulates persistent `ENOSPC`: while `on`, every `create`, `create_preallocated`, and
+    /// `append` fails with `Error::Io` writing zero bytes until space is restored (`ADR-0011`).
+    pub fn set_enospc(&self, on: bool) {
+        self.state().extra.enospc = on;
+    }
+
+    /// Sets an optional hard byte quota across all live file objects' current contents; writes
+    /// or preallocations exceeding `limit` fail cleanly with `ENOSPC` writing zero bytes.
+    pub fn set_max_bytes(&self, limit: Option<usize>) {
+        self.state().extra.max_bytes = limit;
+    }
+
+    /// Makes `create` fail with probability `p`.
+    pub fn fail_creates(&self, p: f64) {
+        self.state().extra.fail_creates = p;
+    }
+
+    /// Makes every `create` whose name starts with `prefix` fail.
+    pub fn fail_creates_matching(&self, prefix: &str) {
+        self.state().extra.fail_create_prefix = Some(prefix.to_owned());
+    }
+
+    /// Makes `rename` fail with probability `p`.
+    pub fn fail_renames(&self, p: f64) {
+        self.state().extra.fail_renames = p;
+    }
+
+    /// Makes every `rename` where `from` or `to` starts with `prefix` fail.
+    pub fn fail_renames_matching(&self, prefix: &str) {
+        self.state().extra.fail_rename_prefix = Some(prefix.to_owned());
+    }
+
+    /// Makes `read_all`, `read_at`, and `read_into` fail with probability `p`.
+    pub fn fail_reads(&self, p: f64) {
+        self.state().extra.fail_reads = p;
+    }
+
+    /// Makes every read of a file whose current name starts with `prefix` fail.
+    pub fn fail_reads_matching(&self, prefix: &str) {
+        self.state().extra.fail_read_prefix = Some(prefix.to_owned());
+    }
+
+    /// Makes `open` and `open_read` fail with probability `p`.
+    pub fn fail_opens(&self, p: f64) {
+        self.state().extra.fail_opens = p;
+    }
+
+    /// Makes every `open` / `open_read` of a file whose name starts with `prefix` fail.
+    pub fn fail_opens_matching(&self, prefix: &str) {
+        self.state().extra.fail_open_prefix = Some(prefix.to_owned());
+    }
+
+    /// Flips bit `bit & 7` at `byte_offset` in the synced (`durable` and matching `current`)
+    /// content of `name` without changing its length (deterministic resting bit rot; `ADR-0011`).
+    /// Returns `false` if `name` does not exist or `byte_offset >= durable.len()`.
+    pub fn corrupt_synced_bit(&self, name: &str, byte_offset: usize, bit: u8) -> bool {
+        let mut inner = self.state();
+        let Some(&id) = inner.current.get(name).or_else(|| inner.durable.get(name)) else {
+            return false;
+        };
+        let Some(file) = inner.files.get_mut(&id) else {
+            return false;
+        };
+        if byte_offset >= file.durable.len() {
+            return false;
+        }
+        let mask = 1u8 << (bit & 7);
+        let mut dbyte = file.durable.read(byte_offset, byte_offset + 1);
+        dbyte[0] ^= mask;
+        file.durable.write_at(byte_offset, &dbyte);
+        if byte_offset < file.current.len() {
+            let mut cbyte = file.current.read(byte_offset, byte_offset + 1);
+            cbyte[0] ^= mask;
+            file.current.write_at(byte_offset, &cbyte);
+        }
+        true
+    }
+
+    /// Deterministically picks a byte in `range` (clamped to `durable.len()`) and a bit `0..8`
+    /// from the file system's seeded RNG and flips it in `name`'s synced content.
+    pub fn corrupt_random_synced_bit(
+        &self,
+        name: &str,
+        range: Range<usize>,
+    ) -> Option<(usize, u8)> {
+        let (offset, bit) = {
+            let mut inner = self.state();
+            let &id = inner
+                .current
+                .get(name)
+                .or_else(|| inner.durable.get(name))?;
+            let len = inner.files.get(&id)?.durable.len();
+            let end = range.end.min(len);
+            if range.start >= end {
+                return None;
+            }
+            let offset = range.start + inner.rng.random_usize_below(end - range.start);
+            let bit = u8::try_from(inner.rng.random_usize_below(8)).unwrap_or(0);
+            (offset, bit)
+        };
+        self.corrupt_synced_bit(name, offset, bit)
+            .then_some((offset, bit))
     }
 
     /// Turns off all fault injection.
@@ -688,6 +810,7 @@ impl SimVfs {
         inner.fail_writes = 0.0;
         inner.fail_syncs = 0.0;
         inner.fail_sync_prefix = None;
+        inner.extra = ExtraFaults::default();
     }
 
     /// Number of `Vfs`/`VfsFile` calls so far.
@@ -698,7 +821,18 @@ impl SimVfs {
     /// Lets `n` more calls succeed (counted from now); every later call fails as halted.
     pub fn halt_after(&self, n: u64) {
         let mut inner = self.state();
+        inner.extra.halt_trigger = None;
         inner.halt_after = Some(inner.ops + n);
+    }
+
+    /// Arms a deterministic halt on the next operation matching `op` whose target file starts
+    /// with `file_prefix` (empty `op` matches any op; empty `file_prefix` matches any file).
+    /// When triggered, that call and every subsequent call fail as `"halted"` without depending
+    /// on intervening VFS operation counts (`ADR-0011`).
+    pub fn halt_on_next(&self, op: &'static str, file_prefix: &str) {
+        let mut inner = self.state();
+        inner.halt_after = None;
+        inner.extra.halt_trigger = Some((op, file_prefix.to_owned()));
     }
 
     /// Whether a halt has been reached.
@@ -719,7 +853,7 @@ impl SimVfs {
             }
         }
         let mut files = HashMap::new();
-        for id in entries.values() {
+        for (name, id) in &entries {
             if files.contains_key(id) {
                 continue;
             }
@@ -733,6 +867,7 @@ impl SimVfs {
             files.insert(
                 *id,
                 FileObj {
+                    name: name.clone(),
                     current: content.clone(),
                     durable: content,
                     lost: Vec::new(),
@@ -753,6 +888,7 @@ impl SimVfs {
             fail_writes: 0.0,
             fail_syncs: 0.0,
             fail_sync_prefix: None,
+            extra: ExtraFaults::default(),
             ops: 0,
             halt_after: None,
             locked: false,
@@ -853,15 +989,65 @@ impl SimVfs {
         file.lost.clear();
     }
 
-    /// Counts a call and fails if halted.
+    /// Counts a call and fails if halted (or if `halt_on_next` matches this call).
     fn begin(inner: &mut Inner, op: &'static str, file: &str) -> Result<()> {
         inner.holds.label(op, file);
         inner.ops += 1;
+        if inner.halt_after.is_none()
+            && inner
+                .extra
+                .halt_trigger
+                .as_ref()
+                .is_some_and(|(want_op, pfx)| {
+                    (want_op.is_empty() || *want_op == op) && file.starts_with(pfx)
+                })
+        {
+            inner.extra.halt_trigger = None;
+            inner.halt_after = Some(inner.ops - 1);
+        }
         if inner.halt_after.is_some_and(|h| inner.ops > h) {
             return Err(Error::Io {
                 op,
                 file: file.to_owned(),
                 message: "halted".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn current_total_bytes(inner: &Inner) -> usize {
+        inner.files.values().map(|f| f.current.len()).sum()
+    }
+
+    fn check_space(inner: &Inner, op: &'static str, file: &str, add_bytes: usize) -> Result<()> {
+        if inner.extra.enospc
+            || inner.extra.max_bytes.is_some_and(|limit| {
+                Self::current_total_bytes(inner).saturating_add(add_bytes) > limit
+            })
+        {
+            return Err(Error::Io {
+                op,
+                file: file.to_owned(),
+                message: "no space left on device (ENOSPC)".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_fault(
+        rng: &mut SimRng,
+        p: f64,
+        prefix: Option<&str>,
+        match_names: &[&str],
+        op: &'static str,
+        file: &str,
+    ) -> Result<()> {
+        let matched = prefix.is_some_and(|pfx| match_names.iter().any(|n| n.starts_with(pfx)));
+        if matched || (p > 0.0 && rng.random_bool(p)) {
+            return Err(Error::Io {
+                op,
+                file: file.to_owned(),
+                message: "injected".to_owned(),
             });
         }
         Ok(())
@@ -912,6 +1098,12 @@ impl Vfs for SimVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let mut inner = self.state();
         Self::begin(&mut inner, "create", name)?;
+        Self::check_space(&inner, "create", name, 0)?;
+        let (p, pfx) = (
+            inner.extra.fail_creates,
+            inner.extra.fail_create_prefix.clone(),
+        );
+        Self::check_fault(&mut inner.rng, p, pfx.as_deref(), &[name], "create", name)?;
         if inner.current.contains_key(name) {
             return Err(Error::Io {
                 op: "create",
@@ -921,7 +1113,13 @@ impl Vfs for SimVfs {
         }
         let id = inner.next_id;
         inner.next_id += 1;
-        inner.files.insert(id, FileObj::default());
+        inner.files.insert(
+            id,
+            FileObj {
+                name: name.to_owned(),
+                ..FileObj::default()
+            },
+        );
         inner.current.insert(name.to_owned(), id);
         inner.add_ref(id);
         inner.pending.push(DirOp::Create {
@@ -932,17 +1130,24 @@ impl Vfs for SimVfs {
         *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
-            name: name.to_owned(),
             id,
         }))
     }
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let len_usize = usize::try_from(len).expect("a simulated file fits in memory");
+        Self::check_space(&self.state(), "preallocate", name, len_usize)?;
         let file = self.create(name)?;
         let mut inner = self.state();
         Self::begin(&mut inner, "preallocate", name)?;
+        if let Err(e) = Self::check_space(&inner, "preallocate", name, len_usize) {
+            drop(inner);
+            drop(file);
+            let _ = self.remove(name);
+            return Err(e);
+        }
+        let len = len_usize;
         let id = *inner.current.get(name).expect("just created");
-        let len = usize::try_from(len).expect("a simulated file fits in memory");
         *inner.appended.entry(name.to_owned()).or_default() += len as u64;
         let obj = inner.files.get_mut(&id).expect("just created");
         obj.current = Content::from_bytes(&vec![0; len]);
@@ -955,6 +1160,8 @@ impl Vfs for SimVfs {
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let mut inner = self.state();
         Self::begin(&mut inner, "open", name)?;
+        let (p, pfx) = (inner.extra.fail_opens, inner.extra.fail_open_prefix.clone());
+        Self::check_fault(&mut inner.rng, p, pfx.as_deref(), &[name], "open", name)?;
         let id = *inner.current.get(name).ok_or_else(|| Error::Io {
             op: "open",
             file: name.to_owned(),
@@ -963,7 +1170,6 @@ impl Vfs for SimVfs {
         *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
-            name: name.to_owned(),
             id,
         }))
     }
@@ -971,6 +1177,15 @@ impl Vfs for SimVfs {
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
         let mut inner = self.state();
         Self::begin(&mut inner, "open_read", name)?;
+        let (p, pfx) = (inner.extra.fail_opens, inner.extra.fail_open_prefix.clone());
+        Self::check_fault(
+            &mut inner.rng,
+            p,
+            pfx.as_deref(),
+            &[name],
+            "open_read",
+            name,
+        )?;
         let id = *inner.current.get(name).ok_or_else(|| Error::Io {
             op: "open_read",
             file: name.to_owned(),
@@ -979,7 +1194,6 @@ impl Vfs for SimVfs {
         *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
-            name: name.to_owned(),
             id,
         }))
     }
@@ -993,11 +1207,26 @@ impl Vfs for SimVfs {
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let mut inner = self.state();
         Self::begin(&mut inner, "rename", from)?;
+        let (p, pfx) = (
+            inner.extra.fail_renames,
+            inner.extra.fail_rename_prefix.clone(),
+        );
+        Self::check_fault(
+            &mut inner.rng,
+            p,
+            pfx.as_deref(),
+            &[from, to],
+            "rename",
+            from,
+        )?;
         let id = inner.current.remove(from).ok_or_else(|| Error::Io {
             op: "rename",
             file: from.to_owned(),
             message: "not found".to_owned(),
         })?;
+        if let Some(obj) = inner.files.get_mut(&id) {
+            obj.name = to.to_owned();
+        }
         if let Some(old) = inner.current.insert(to.to_owned(), id) {
             inner.drop_ref(old);
         }
@@ -1127,26 +1356,39 @@ impl Drop for SimLock {
 
 struct SimFile {
     vfs: SimVfs,
-    name: String,
     id: FileId,
 }
 
 impl VfsFile for SimFile {
     fn len(&self) -> Result<u64> {
         let mut inner = self.vfs.state();
-        SimVfs::begin(&mut inner, "len", &self.name)?;
+        let name = inner.files[&self.id].name.clone();
+        SimVfs::begin(&mut inner, "len", &name)?;
         Ok(inner.files[&self.id].current.len() as u64)
     }
 
     fn read_all(&self) -> Result<Vec<u8>> {
         let mut inner = self.vfs.state();
-        SimVfs::begin(&mut inner, "read", &self.name)?;
+        let name = inner.files[&self.id].name.clone();
+        SimVfs::begin(&mut inner, "read", &name)?;
+        let (p, pfx) = (inner.extra.fail_reads, inner.extra.fail_read_prefix.clone());
+        SimVfs::check_fault(&mut inner.rng, p, pfx.as_deref(), &[&name], "read", &name)?;
         Ok(inner.files[&self.id].current.to_vec())
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         let mut inner = self.vfs.state();
-        SimVfs::begin(&mut inner, "read_at", &self.name)?;
+        let name = inner.files[&self.id].name.clone();
+        SimVfs::begin(&mut inner, "read_at", &name)?;
+        let (p, pfx) = (inner.extra.fail_reads, inner.extra.fail_read_prefix.clone());
+        SimVfs::check_fault(
+            &mut inner.rng,
+            p,
+            pfx.as_deref(),
+            &[&name],
+            "read_at",
+            &name,
+        )?;
         let current = &inner.files[&self.id].current;
         let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
         let end = start.saturating_add(len).min(current.len());
@@ -1155,7 +1397,18 @@ impl VfsFile for SimFile {
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
         let mut inner = self.vfs.state();
-        SimVfs::begin(&mut inner, "append", &self.name)?;
+        let name = inner.files[&self.id].name.clone();
+        SimVfs::begin(&mut inner, "append", &name)?;
+        let grow = {
+            let f = &inner.files[&self.id];
+            match f.write_pos {
+                Some(pos) => pos
+                    .saturating_add(data.len())
+                    .saturating_sub(f.current.len()),
+                None => data.len(),
+            }
+        };
+        SimVfs::check_space(&inner, "append", &name, grow)?;
         let p = inner.fail_writes;
         let written = if p > 0.0 && inner.rng.random_bool(p) {
             Some(inner.rng.random_usize_below(data.len() + 1))
@@ -1163,14 +1416,14 @@ impl VfsFile for SimFile {
             None
         };
         let n = written.unwrap_or(data.len());
-        *inner.appended.entry(self.name.clone()).or_default() += n as u64;
+        *inner.appended.entry(name.clone()).or_default() += n as u64;
         let file = inner.files.get_mut(&self.id).expect("open file exists");
         match written {
             Some(n) => {
                 file.write(&data[..n]);
                 Err(Error::Io {
                     op: "append",
-                    file: self.name.clone(),
+                    file: name,
                     message: "injected".to_owned(),
                 })
             }
@@ -1193,11 +1446,11 @@ impl VfsFile for SimFile {
 
     fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
         let mut inner = self.vfs.state();
-        SimVfs::begin(&mut inner, "sync_handle", &self.name)?;
+        let name = inner.files[&self.id].name.clone();
+        SimVfs::begin(&mut inner, "sync_handle", &name)?;
         *inner.handles.entry(self.id).or_default() += 1;
         Ok(Box::new(SimSyncHandle(SimFile {
             vfs: self.vfs.clone(),
-            name: self.name.clone(),
             id: self.id,
         })))
     }
@@ -1209,7 +1462,7 @@ struct SimSyncHandle(SimFile);
 
 impl SyncHandle for SimSyncHandle {
     fn sync_data(&self) -> Result<()> {
-        sync_file(&self.0.vfs, &self.0.name, self.0.id, "sync_data")
+        sync_file(&self.0.vfs, self.0.id, "sync_data")
     }
 }
 
@@ -1231,7 +1484,17 @@ impl VfsReadFile for SimFile {
     /// One `read_at` operation (rule 1), copying from the file's current content.
     fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let mut inner = self.vfs.state();
-        SimVfs::begin(&mut inner, "read_at", &self.name)?;
+        let name = inner.files[&self.id].name.clone();
+        SimVfs::begin(&mut inner, "read_at", &name)?;
+        let (p, pfx) = (inner.extra.fail_reads, inner.extra.fail_read_prefix.clone());
+        SimVfs::check_fault(
+            &mut inner.rng,
+            p,
+            pfx.as_deref(),
+            &[&name],
+            "read_at",
+            &name,
+        )?;
         let current = &inner.files[&self.id].current;
         let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
         Ok(current.read_into(start, buf))
@@ -1241,15 +1504,17 @@ impl VfsReadFile for SimFile {
 impl SimFile {
     /// `sync` and `sync_data`: the model has no metadata apart from the length (rule 5).
     fn sync_as(&mut self, op: &'static str) -> Result<()> {
-        sync_file(&self.vfs, &self.name, self.id, op)
+        sync_file(&self.vfs, self.id, op)
     }
 }
 
-/// Syncs file object `id` (named `name`): rule 3 on a failure, else its durable content
-/// becomes its current content.
-fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<()> {
+/// Syncs file object `id`: rule 3 on a failure, else its durable content becomes its current
+/// content. Reads the file object's current directory name under the mutex so renames
+/// (`wal-spare-* -> wal-*.wal`) take effect immediately on open handles (`ADR-0011`).
+fn sync_file(vfs: &SimVfs, id: FileId, op: &'static str) -> Result<()> {
     let mut inner = vfs.state();
-    SimVfs::begin(&mut inner, op, name)?;
+    let name = inner.files[&id].name.clone();
+    SimVfs::begin(&mut inner, op, &name)?;
     let p = inner.fail_syncs;
     let matches = inner
         .fail_sync_prefix
@@ -1269,7 +1534,7 @@ fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<(
         file.durable = file.persistable();
         return Err(Error::Io {
             op,
-            file: name.to_owned(),
+            file: name,
             message: "injected".to_owned(),
         });
     }
@@ -1292,7 +1557,11 @@ fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<(
 impl Drop for SimFile {
     fn drop(&mut self) {
         let mut inner = self.vfs.state();
-        inner.holds.label("close", &self.name);
+        let name = inner
+            .files
+            .get(&self.id)
+            .map_or_else(String::new, |f| f.name.clone());
+        inner.holds.label("close", &name);
         if let Some(n) = inner.handles.get_mut(&self.id) {
             *n -= 1;
             if *n == 0 {
@@ -1853,5 +2122,124 @@ mod tests {
             .map(|s| vfs.crash(s).open("a").map(|f| f.read_all().unwrap()).ok())
             .collect();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn rename_updates_open_handle_name_for_wal_spare_rollover() {
+        let vfs = SimVfs::new(19);
+        let mut spare = vfs.create("wal-spare-00000000000000000000.spare").unwrap();
+        let syncer = spare.sync_handle().unwrap();
+        vfs.rename(
+            "wal-spare-00000000000000000000.spare",
+            "wal-00000000000000000002.wal",
+        )
+        .unwrap();
+        spare.append(b"header+frame").unwrap();
+        assert_eq!(
+            vfs.appended_bytes_ending(".wal"),
+            12,
+            "post-rename appends are attributed to the .wal segment"
+        );
+        // Faulting `wal-spare-` no longer hits the renamed WAL segment.
+        vfs.fail_syncs_matching("wal-spare-");
+        syncer.sync_data().unwrap();
+        // Faulting active `wal-0` segments hits the spare-rolled open handle and sync_handle.
+        vfs.fail_syncs_matching("wal-0");
+        spare.append(b"more").unwrap();
+        let err = syncer.sync_data().unwrap_err();
+        assert!(
+            matches!(err, Error::Io { file, .. } if file == "wal-00000000000000000002.wal"),
+            "expected post-rename WAL filename in sync error"
+        );
+        vfs.clear_faults();
+        vfs.fail_reads_matching("wal-0");
+        assert!(spare.read_at(0, 4).is_err());
+    }
+
+    #[test]
+    fn persistent_enospc_and_max_bytes_reject_growth_without_corrupting_durable_data() {
+        let vfs = SimVfs::new(23);
+        let mut f = vfs.create("a.wal").unwrap();
+        f.append(b"durable").unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+
+        vfs.set_enospc(true);
+        assert!(vfs.create("b.wal").is_err());
+        assert!(vfs.create_preallocated("c.wal", 64).is_err());
+        assert!(f.append(b"blocked").is_err());
+        assert_eq!(f.read_all().unwrap(), b"durable", "ENOSPC writes 0 bytes");
+        assert_eq!(
+            vfs.crash(1).open("a.wal").unwrap().read_all().unwrap(),
+            b"durable"
+        );
+
+        vfs.set_enospc(false);
+        vfs.set_max_bytes(Some(10));
+        assert!(f.append(b"1234").is_err(), "7 + 4 > 10 quota");
+        assert!(vfs.create_preallocated("p.spare", 8).is_err());
+        assert!(
+            !vfs.exists("p.spare").unwrap(),
+            "failed preallocate cleaned up"
+        );
+        f.append(b"123").unwrap();
+        assert_eq!(f.len().unwrap(), 10);
+        vfs.clear_faults();
+        f.append(b"!").unwrap();
+        assert_eq!(f.len().unwrap(), 11);
+    }
+
+    #[test]
+    fn synced_bit_rot_and_create_rename_read_open_faults() {
+        let vfs = SimVfs::new(31);
+        write(&vfs, "seg.run", &[0xAA; 64], true);
+        vfs.sync_dir().unwrap();
+
+        assert!(vfs.corrupt_synced_bit("seg.run", 10, 0));
+        let crashed = vfs.crash(0);
+        let bytes = crashed.open_read("seg.run").unwrap().read_all().unwrap();
+        assert_eq!(bytes[10], 0xAB);
+        assert_eq!(bytes[9], 0xAA);
+
+        let (off, bit) = vfs.corrupt_random_synced_bit("seg.run", 20..40).unwrap();
+        assert!((20..40).contains(&off) && bit < 8);
+        assert_ne!(vfs.durable_content("seg.run").unwrap()[off], 0xAA);
+
+        vfs.fail_creates_matching("tmp-");
+        assert!(vfs.create("tmp-1").is_err());
+        assert!(vfs.create("ok-1").is_ok());
+
+        vfs.fail_renames_matching("seg.");
+        assert!(vfs.rename("seg.run", "seg2.run").is_err());
+
+        vfs.fail_opens_matching("seg.");
+        assert!(vfs.open("seg.run").is_err());
+        assert!(vfs.open_read("seg.run").is_err());
+
+        vfs.clear_faults();
+        let r = vfs.open_read("seg.run").unwrap();
+        vfs.fail_reads(1.0);
+        assert!(r.read_at(0, 8).is_err());
+        let mut buf = [0u8; 8];
+        assert!(r.read_into(0, &mut buf).is_err());
+        vfs.clear_faults();
+        assert_eq!(r.read_at(0, 4).unwrap(), vec![0xAA; 4]);
+    }
+
+    #[test]
+    fn halt_on_next_triggers_independent_of_prior_ops() {
+        let vfs = SimVfs::new(42);
+        let mut wal = vfs.create("wal-0001.wal").unwrap();
+        let mut run = vfs.create("000001.run").unwrap();
+        vfs.halt_on_next("sync_data", "wal-");
+        assert!(!vfs.halted());
+        run.append(b"run-data").unwrap();
+        run.sync_data().unwrap();
+        wal.append(b"frame-bytes").unwrap();
+        assert!(!vfs.halted(), "non-matching ops and prefixes do not halt");
+        let err = wal.sync_data().unwrap_err();
+        assert!(vfs.halted());
+        assert!(format!("{err}").contains("halted"));
+        assert!(run.append(b"after-halt").is_err());
     }
 }

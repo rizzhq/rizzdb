@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod sim;
 #[cfg(feature = "testing")]
 pub mod state;
+pub(crate) mod sync;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod vfs;
@@ -184,13 +185,14 @@ impl Durable {
         table: rizzdb_core::TableId,
         load_ts: Timestamp,
         next_sequence: u64,
+        next_txn_id: rizzdb_core::TxnId,
     ) -> Result<()> {
-        self.wal.advance_to(load_ts)?;
         self.meta.visible_ts = load_ts;
+        self.meta.next_txn_id = self.meta.next_txn_id.max(next_txn_id);
         if let Some(t) = self.meta.tables.get_mut(&table) {
             t.next_sequence = t.next_sequence.max(next_sequence);
         }
-        Ok(())
+        self.wal.advance_to(load_ts)
     }
 
     /// The WAL's current sync point: every record appended so far and a handle that makes them

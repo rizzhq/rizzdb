@@ -282,6 +282,10 @@ impl EngineInner {
             let last_attempt = attempts >= ATTACH_ATTEMPTS;
             // 5. Attach under the commit section, with maintenance priority.
             build.before_attach(self);
+            #[cfg(feature = "testing")]
+            if let Some(hook) = &self.config.test.before_attach {
+                hook.run(build.rep(), attempts);
+            }
             let Some(mut section) = self.maintenance_section() else {
                 sub.cancel();
                 return; // poisoned
@@ -345,7 +349,7 @@ impl EngineInner {
 
     /// A rebuild request (commit section): retires `rep`'s writer, then `Registered`, the
     /// empty root and `epoch += 1`; its task rebuilds it through the handover. Clears `Failed`.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn request_sync_rebuild<T: HasLower + Send + Sync + 'static>(
         &self,
         rep: RepId,

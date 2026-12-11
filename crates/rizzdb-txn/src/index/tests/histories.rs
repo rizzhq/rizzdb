@@ -552,7 +552,10 @@ fn slow_prunes_run_per_position_with_their_own_trigger() {
     }
     e.snapshots.version_horizon.store(horizon.get(), StdRelaxed);
     let size_prunes = e.reps.index_stats.size_prunes.load(StdRelaxed);
-    assert!(e.maintain_index(&shared(&e)));
+    assert_eq!(
+        e.maintain_one(rizzdb_index::rep::RepId::Index(shared(&e).def.id)),
+        crate::Step::Progress
+    );
     assert_eq!(
         e.reps.index_stats.size_prunes.load(StdRelaxed),
         size_prunes + 1

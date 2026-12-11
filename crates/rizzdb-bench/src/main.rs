@@ -102,16 +102,33 @@ fn crash() {
     // `--async-percent P` makes P % of the driver's commits `Durability::Async`.
     #[allow(clippy::cast_precision_loss)]
     let async_ratio = arg("--async-percent", 0).min(100) as f64 / 100.0;
+    let preallocate = flag("--preallocate");
+    let backups = !flag("--no-backups");
+    let start_seed = arg("--seed", 0);
+    if flag("--find-pin") {
+        let (pin, stats) = rizzdb_bench::crash::find_pin(
+            rows,
+            iterations,
+            start_seed,
+            storage,
+            async_ratio,
+            preallocate,
+            backups,
+        );
+        println!(
+            "found pin seed={pin} ({rows} rows, {storage:?}) in {:?}: {stats:#?}",
+            t.elapsed()
+        );
+        return;
+    }
     let stats = rizzdb_bench::crash::crash_loop_durability(
         rows,
         iterations,
         arg("--seed", 1),
         storage,
         async_ratio,
-        // `--preallocate` preallocates the WAL segments.
-        flag("--preallocate"),
-        // The backup stream runs unless `--no-backups`.
-        !flag("--no-backups"),
+        preallocate,
+        backups,
     );
     println!(
         "crash loop ({rows} rows, {storage:?}) in {:?}: {stats:#?}",

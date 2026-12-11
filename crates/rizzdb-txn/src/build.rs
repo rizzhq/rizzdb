@@ -901,9 +901,12 @@ impl EngineInner {
                 Step::Idle
             };
             if step == Step::Idle {
-                self.lsm_env
-                    .progress
-                    .wait_unchanged(seen, std::time::Duration::from_millis(10));
+                let slice = self
+                    .clock()
+                    .before_wait(std::time::Duration::from_millis(10));
+                if !slice.is_zero() {
+                    self.lsm_env.progress.wait_unchanged(seen, slice);
+                }
             }
         }
     }
@@ -926,47 +929,52 @@ fn retryable(e: &Error) -> bool {
 /// the flag outside it, so a commit validated in between commits above `F` unchecked.
 #[cfg(all(test, loom))]
 mod loom_flag {
-    use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
+    use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, check_builder, lock};
 
     fn model(flag_in_section: bool) {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
-        builder.check(move || {
-            let section = Arc::new(Mutex::new(0u64));
-            let flag = Arc::new(AtomicBool::new(false));
-            let f = Arc::new(AtomicU64::new(u64::MAX));
-            let (ws, wf) = (section.clone(), flag.clone());
-            let writer = loom::thread::spawn(move || {
-                let probed = wf.load(Ordering::Acquire);
-                let mut ts = lock(&ws);
-                if wf.load(Ordering::Acquire) && !probed {
-                    return None; // SchemaChanged
+        check_builder(
+            "completion_flag_covers_every_commit_above_f",
+            builder,
+            4,
+            move || {
+                let section = Arc::new(Mutex::new(0u64));
+                let flag = Arc::new(AtomicBool::new(false));
+                let f = Arc::new(AtomicU64::new(u64::MAX));
+                let (ws, wf) = (section.clone(), flag.clone());
+                let writer = loom::thread::spawn(move || {
+                    let probed = wf.load(Ordering::Acquire);
+                    let mut ts = lock(&ws);
+                    if wf.load(Ordering::Acquire) && !probed {
+                        return None; // SchemaChanged
+                    }
+                    *ts += 1;
+                    Some((*ts, probed))
+                });
+                let (bs, bf, bff) = (section.clone(), flag.clone(), f.clone());
+                let build = loom::thread::spawn(move || {
+                    if flag_in_section {
+                        let ts = lock(&bs);
+                        bf.store(true, Ordering::Release);
+                        bff.store(*ts, Ordering::Release);
+                    } else {
+                        let noted = *lock(&bs);
+                        bff.store(noted, Ordering::Release);
+                        bf.store(true, Ordering::Release);
+                    }
+                });
+                let committed = writer.join().unwrap();
+                build.join().unwrap();
+                let f = f.load(Ordering::Acquire);
+                if let Some((ts, probed)) = committed {
+                    assert!(
+                        ts <= f || probed,
+                        "a commit above F ({ts} > {f}) probed without the flag"
+                    );
                 }
-                *ts += 1;
-                Some((*ts, probed))
-            });
-            let (bs, bf, bff) = (section.clone(), flag.clone(), f.clone());
-            let build = loom::thread::spawn(move || {
-                if flag_in_section {
-                    let ts = lock(&bs);
-                    bf.store(true, Ordering::Release);
-                    bff.store(*ts, Ordering::Release);
-                } else {
-                    let noted = *lock(&bs);
-                    bff.store(noted, Ordering::Release);
-                    bf.store(true, Ordering::Release);
-                }
-            });
-            let committed = writer.join().unwrap();
-            build.join().unwrap();
-            let f = f.load(Ordering::Acquire);
-            if let Some((ts, probed)) = committed {
-                assert!(
-                    ts <= f || probed,
-                    "a commit above F ({ts} > {f}) probed without the flag"
-                );
-            }
-        });
+            },
+        );
     }
 
     #[test]
@@ -979,6 +987,114 @@ mod loom_flag {
     #[should_panic(expected = "probed without the flag")]
     fn loom_completion_flag_covers_every_commit_above_f_must_fail() {
         model(false);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BuildLifecycle {
+        Building,
+        Ready,
+        Failed,
+        Dropped,
+    }
+
+    /// Multi-step online index build (`Flag` -> `Validate` -> `IndexReady` / `IndexFailed`) racing
+    /// a concurrent writer and a concurrent `drop_index` (`ADR-0030`):
+    /// - If `IndexReady` wins, `flag` stays set and every commit above `F` probed with `flag` set.
+    /// - If `IndexFailed` or `DropIndex` wins, `flag` is cleared in the commit section and never
+    ///   stranded `true`, nor can a dropped index transition to `Ready` or `Failed`.
+    #[test]
+    fn loom_index_build_completion_and_failure_race_writer_and_drop() {
+        for validation_ok in [true, false] {
+            let mut builder = loom::model::Builder::new();
+            builder.preemption_bound = Some(2);
+            check_builder(
+                if validation_ok {
+                    "index_build_ready_races_writer_and_drop"
+                } else {
+                    "index_build_failed_races_writer_and_drop"
+                },
+                builder,
+                6,
+                move || {
+                    let section = Arc::new(Mutex::new((0u64, BuildLifecycle::Building)));
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let f_ts = Arc::new(AtomicU64::new(u64::MAX));
+
+                    // Builder thread: step 1 sets flag & notes F under section (unless dropped);
+                    // step 2 validates outside section, then records Ready or Failed under section.
+                    let (bs, bf, bff) = (section.clone(), flag.clone(), f_ts.clone());
+                    let build = loom::thread::spawn(move || {
+                        {
+                            let s = lock(&bs);
+                            if s.1 != BuildLifecycle::Building {
+                                return;
+                            }
+                            bf.store(true, Ordering::Release);
+                            bff.store(s.0, Ordering::Release);
+                        }
+                        loom::thread::yield_now();
+                        let mut s = lock(&bs);
+                        if s.1 != BuildLifecycle::Building {
+                            return;
+                        }
+                        if validation_ok {
+                            s.0 += 1; // IndexReady catalog record
+                            s.1 = BuildLifecycle::Ready;
+                        } else {
+                            bf.store(false, Ordering::Release);
+                            s.0 += 1; // IndexFailed catalog record
+                            s.1 = BuildLifecycle::Failed;
+                        }
+                    });
+
+                    // Concurrent writer thread: probes outside section, commits under section.
+                    let (ws, wf) = (section.clone(), flag.clone());
+                    let writer = loom::thread::spawn(move || {
+                        let probed = wf.load(Ordering::Acquire);
+                        let mut s = lock(&ws);
+                        if matches!(s.1, BuildLifecycle::Building | BuildLifecycle::Ready)
+                            && wf.load(Ordering::Acquire)
+                            && !probed
+                        {
+                            return None; // SchemaChanged retry
+                        }
+                        s.0 += 1;
+                        Some((s.0, probed))
+                    });
+
+                    // Concurrent `drop_index` thread: cancels/drops under section.
+                    let (ds, df) = (section.clone(), flag.clone());
+                    let dropper = loom::thread::spawn(move || {
+                        let mut s = lock(&ds);
+                        if s.1 != BuildLifecycle::Failed {
+                            df.store(false, Ordering::Release);
+                            s.0 += 1;
+                            s.1 = BuildLifecycle::Dropped;
+                        }
+                    });
+
+                    build.join().unwrap();
+                    let committed = writer.join().unwrap();
+                    dropper.join().unwrap();
+
+                    let final_state = lock(&section).1;
+                    let final_flag = flag.load(Ordering::Acquire);
+                    match final_state {
+                        BuildLifecycle::Dropped | BuildLifecycle::Failed => {
+                            assert!(!final_flag, "dead/dropped index left completion flag set");
+                        }
+                        BuildLifecycle::Ready => {
+                            assert!(final_flag);
+                            let f = f_ts.load(Ordering::Acquire);
+                            if let Some((cts, probed)) = committed {
+                                assert!(cts <= f || probed);
+                            }
+                        }
+                        BuildLifecycle::Building => unreachable!("builder and dropper both ran"),
+                    }
+                },
+            );
+        }
     }
 }
 
