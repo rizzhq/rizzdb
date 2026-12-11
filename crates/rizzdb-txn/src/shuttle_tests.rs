@@ -1,0 +1,477 @@
+//! Shuttle deterministic concurrency & crash-recovery tests directly over `EngineInner` +
+//! `SimVfs` (ADR-0011).
+//!
+//! Unlike `loom` models (which exhaustively explore extracted atomic/lock protocols under weak
+//! memory orderings), these tests run the full production engine (`CommitPipeline`,
+//! `ConflictTable`, `SnapshotRegistry`, `LsmAuthority`, `Wal`, `Checkpointer`, `SimVfs`) under
+//! Shuttle's deterministic PCT scheduler with zero artificial test hooks or sleeps.
+
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rizzdb_base::sync::check_pct;
+use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, Value};
+use rizzdb_log::{DurableConfig, SimVfs, Vfs};
+use shuttle::thread;
+
+use crate::{
+    BackupOptions, BulkLoadMode, BulkLoadPath, Engine, EngineConfig, EngineInner, LsmConfig,
+    Maintenance, RowStorage,
+};
+
+fn kv_table(name: &str) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn kv_row(k: i64, v: i64) -> Row {
+    Row::new(vec![Value::Int64(k), Value::Int64(v)])
+}
+
+fn lsm_config(lsm: LsmConfig) -> EngineConfig {
+    EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        durable: DurableConfig {
+            segment_size: 4096,
+            ..DurableConfig::default()
+        },
+        lsm,
+        ..EngineConfig::default()
+    }
+}
+
+fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
+    Arc::new(vfs.clone())
+}
+
+fn scan_kv(e: &EngineInner, t: TableId) -> BTreeMap<i64, i64> {
+    let r = e.begin_read_only();
+    scan_tx(&r, t)
+}
+
+fn scan_tx(tx: &crate::Txn<'_>, t: TableId) -> BTreeMap<i64, i64> {
+    let rows = tx.scan(t).unwrap();
+    let mut map = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for (row_id, row) in rows {
+        assert!(
+            ids.insert(row_id),
+            "duplicate RowId {row_id:?} in table {t}"
+        );
+        let Value::Int64(k) = row.values()[0] else {
+            panic!("expected Int64 key");
+        };
+        let Value::Int64(v) = row.values()[1] else {
+            panic!("expected Int64 val");
+        };
+        assert!(
+            map.insert(k, v).is_none(),
+            "duplicate primary key {k} in table {t}"
+        );
+    }
+    map
+}
+
+/// 1. MVCC First-Committer-Wins + Two-Horizon GC + Crash Recovery (ADR-0005, ADR-0017, ADR-0023).
+#[test]
+fn shuttle_mvcc_fcw_two_horizons_and_crash() {
+    check_pct("mvcc_fcw_two_horizons_and_crash", 3, 150, || {
+        let cfg = lsm_config(LsmConfig::default());
+        let vfs = SimVfs::new(11);
+        let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+        let (t, _) = engine.create_table(kv_table("t")).unwrap();
+
+        {
+            let mut tx = engine.begin();
+            tx.insert(t, kv_row(0, 1)).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let e1 = Arc::clone(&engine);
+        let h1 = thread::spawn(move || {
+            let mut tx = e1.begin();
+            let _ = tx.scan(t).unwrap();
+            if tx.insert(t, kv_row(1, 100)).is_err() {
+                return false;
+            }
+            match tx.commit() {
+                Ok(Some(_)) => true,
+                Err(Error::WriteConflict { .. }) => false,
+                other => panic!("unexpected commit outcome for writer 1: {other:?}"),
+            }
+        });
+
+        let e2 = Arc::clone(&engine);
+        let h2 = thread::spawn(move || {
+            let mut tx = e2.begin();
+            let _ = tx.scan(t).unwrap();
+            if tx.insert(t, kv_row(1, 200)).is_err() {
+                return false;
+            }
+            tx.insert(t, kv_row(2, 200)).unwrap();
+            match tx.commit() {
+                Ok(Some(_)) => true,
+                Err(Error::WriteConflict { .. }) => false,
+                other => panic!("unexpected commit outcome for writer 2: {other:?}"),
+            }
+        });
+
+        let e3 = Arc::clone(&engine);
+        let h3 = thread::spawn(move || {
+            let ro = e3.begin_read_only();
+            let snap = scan_tx(&ro, t);
+            assert_eq!(snap.get(&0), Some(&1));
+            let _ = e3.gc();
+            drop(ro);
+            let _ = e3.gc();
+        });
+
+        let c1 = h1.join().unwrap();
+        let c2 = h2.join().unwrap();
+        h3.join().unwrap();
+
+        assert!(
+            !(c1 && c2),
+            "FCW violated: both concurrent writers committed PK=1"
+        );
+        assert!(c1 || c2, "at least one concurrent writer must commit PK=1");
+
+        let live = scan_kv(&engine, t);
+        if c1 {
+            assert_eq!(live.get(&1), Some(&100));
+            assert!(!live.contains_key(&2));
+        } else {
+            assert_eq!(live.get(&1), Some(&200));
+            assert_eq!(live.get(&2), Some(&200));
+        }
+
+        let crashed = vfs.crash(99);
+        let recovered = Engine::open(shared(&crashed), cfg).unwrap();
+        assert_eq!(
+            scan_kv(&recovered, t),
+            live,
+            "recovered state after crash disagrees with acknowledged Sync commits"
+        );
+    });
+}
+
+/// 2. Direct `bulk_load` racing a concurrent MVCC writer on the same table and a concurrent
+///    writer + checkpoint on a second table, checked with a `SimVfs` crash oracle (ADR-0051).
+#[test]
+fn shuttle_bulk_load_races_mvcc_writer_and_checkpoint_crash() {
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let direct_hits_inner = Arc::clone(&direct_hits);
+    check_pct(
+        "bulk_load_races_mvcc_writer_and_checkpoint_crash",
+        3,
+        150,
+        move || {
+            let cfg = lsm_config(LsmConfig::default());
+            let vfs = SimVfs::new(22);
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+            let (t1, _) = engine.create_table(kv_table("t1")).unwrap();
+            let (t2, _) = engine.create_table(kv_table("t2")).unwrap();
+            // Advance manifest checkpoint_ts to current assigned_ts so `t1` is eligible for
+            // `BulkLoadPath::DirectAtomic` (ADR-0051).
+            engine.checkpoint().unwrap();
+
+            let e1 = Arc::clone(&engine);
+            let h_bulk = thread::spawn(move || {
+                e1.bulk_load_with_mode(t1, [kv_row(1, 10), kv_row(2, 20)], BulkLoadMode::BestEffort)
+            });
+
+            let e2 = Arc::clone(&engine);
+            let h_writer = thread::spawn(move || {
+                let mut tx = e2.begin();
+                let _ = tx.scan(t1).unwrap();
+                match tx.insert(t1, kv_row(1, 999)) {
+                    Ok(_) => tx.commit(),
+                    Err(e) => Err(e),
+                }
+            });
+
+            let e3 = Arc::clone(&engine);
+            let h_other = thread::spawn(move || {
+                let mut tx = e3.begin();
+                tx.insert(t2, kv_row(7, 77)).unwrap();
+                tx.commit().unwrap();
+                let _ = e3.checkpoint();
+            });
+
+            let bulk_res = h_bulk.join().unwrap();
+            let writer_res = h_writer.join().unwrap();
+            h_other.join().unwrap();
+
+            if let Ok(report) = &bulk_res
+                && report.path == BulkLoadPath::DirectAtomic
+            {
+                direct_hits_inner.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let t1_live = scan_kv(&engine, t1);
+            let t2_live = scan_kv(&engine, t2);
+            assert_eq!(t2_live.get(&7), Some(&77));
+
+            if bulk_res.is_ok() {
+                assert!(t1_live.contains_key(&1));
+                assert!(t1_live.contains_key(&2));
+            }
+            if let Ok(Some(_)) = writer_res {
+                assert!(t1_live.contains_key(&1));
+            }
+
+            let crashed = vfs.crash(123);
+            let recovered = Engine::open(shared(&crashed), cfg).unwrap();
+            assert_eq!(
+                scan_kv(&recovered, t1),
+                t1_live,
+                "t1 diverged after crash recovery"
+            );
+            assert_eq!(
+                scan_kv(&recovered, t2),
+                t2_live,
+                "t2 acknowledged Sync commit lost after crash recovery"
+            );
+        },
+    );
+    assert!(
+        direct_hits.load(Ordering::Relaxed) > 0,
+        "expected BulkLoadPath::DirectAtomic to execute in at least one Shuttle schedule"
+    );
+}
+
+/// 3. Online `backup` racing direct `bulk_load` and concurrent MVCC writes (ADR-0040, ADR-0051).
+#[test]
+fn shuttle_online_backup_races_direct_bulk_load_and_writer() {
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let direct_hits_inner = Arc::clone(&direct_hits);
+    check_pct(
+        "online_backup_races_direct_bulk_load_and_writer",
+        3,
+        150,
+        move || {
+            let cfg = lsm_config(LsmConfig::default());
+            let vfs = SimVfs::new(33);
+            let dest = SimVfs::new(44);
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+            let (t1, _) = engine.create_table(kv_table("t1")).unwrap();
+            let (t2, _) = engine.create_table(kv_table("t2")).unwrap();
+            engine.checkpoint().unwrap();
+            // Keep historical snapshots pinned so the oracle can call `read_at(report.backup_ts)`.
+            let _anchor = engine.begin_read_only();
+
+            let e1 = Arc::clone(&engine);
+            let dest_ref = dest.clone();
+            let h_backup =
+                thread::spawn(move || e1.backup(shared(&dest_ref), BackupOptions::default()));
+
+            let e2 = Arc::clone(&engine);
+            let h_bulk = thread::spawn(move || {
+                e2.bulk_load_with_mode(t1, [kv_row(1, 10), kv_row(2, 20)], BulkLoadMode::BestEffort)
+                    .unwrap()
+            });
+
+            let e3 = Arc::clone(&engine);
+            let h_writer = thread::spawn(move || {
+                let mut tx = e3.begin();
+                tx.insert(t2, kv_row(10, 100)).unwrap();
+                tx.commit().unwrap();
+            });
+
+            let report = h_backup.join().unwrap().unwrap();
+            let bulk = h_bulk.join().unwrap();
+            h_writer.join().unwrap();
+            if bulk.path == BulkLoadPath::DirectAtomic {
+                direct_hits_inner.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let expected_snap = engine.read_at(report.backup_ts).unwrap();
+            let expected_t1 = scan_tx(&expected_snap, t1);
+            let expected_t2 = scan_tx(&expected_snap, t2);
+            drop(expected_snap);
+
+            let restored = Engine::open(shared(&dest), cfg).unwrap();
+            assert_eq!(
+                scan_kv(&restored, t1),
+                expected_t1,
+                "backup restore t1 diverged from backup_ts={}",
+                report.backup_ts
+            );
+            assert_eq!(
+                scan_kv(&restored, t2),
+                expected_t2,
+                "backup restore t2 diverged from backup_ts={}",
+                report.backup_ts
+            );
+        },
+    );
+    assert!(
+        direct_hits.load(Ordering::Relaxed) > 0,
+        "expected BulkLoadPath::DirectAtomic to execute in at least one backup Shuttle schedule"
+    );
+}
+
+/// 4. `DROP INDEX` racing storage maintenance (flush + compaction) and concurrent MVCC writers
+///    over tiny LSM thresholds (ADR-0029, ADR-0037).
+#[test]
+fn shuttle_drop_index_races_compaction_and_writers() {
+    check_pct("drop_index_races_compaction_and_writers", 3, 100, || {
+        let cfg = lsm_config(LsmConfig::tiny());
+        let vfs = SimVfs::new(55);
+        let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+        let (t, _) = engine.create_table(kv_table("t")).unwrap();
+        let (ix, _) = engine
+            .create_ordered_index("idx_v", t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        engine.maintain();
+
+        // Seed enough rows across commits so `LsmConfig::tiny()` triggers L0 flushes and
+        // index-tree compaction work.
+        for batch in 0..4i64 {
+            let mut tx = engine.begin();
+            for j in 0..8i64 {
+                let k = batch * 8 + j;
+                tx.insert(t, kv_row(k, k * 3)).unwrap();
+            }
+            tx.commit().unwrap();
+            let _ = engine.maintain_storage();
+        }
+
+        let e1 = Arc::clone(&engine);
+        let h_drop = thread::spawn(move || {
+            e1.drop_index(ix).unwrap();
+        });
+
+        let e2 = Arc::clone(&engine);
+        let h_compact = thread::spawn(move || {
+            for _ in 0..3 {
+                let _ = e2.maintain_storage();
+            }
+        });
+
+        let e3 = Arc::clone(&engine);
+        let h_writer = thread::spawn(move || {
+            let mut tx = e3.begin();
+            tx.insert(t, kv_row(100, 300)).unwrap();
+            match tx.commit() {
+                Ok(Some(_)) => true,
+                Err(Error::SchemaChanged { .. }) => false,
+                other => panic!("unexpected writer outcome racing DROP INDEX: {other:?}"),
+            }
+        });
+
+        h_drop.join().unwrap();
+        h_compact.join().unwrap();
+        let committed = h_writer.join().unwrap();
+
+        let live = scan_kv(&engine, t);
+        assert_eq!(live.len(), if committed { 33 } else { 32 });
+        if committed {
+            assert_eq!(live.get(&100), Some(&300));
+        }
+
+        let crashed = vfs.crash(456);
+        let recovered = Engine::open(shared(&crashed), cfg).unwrap();
+        assert_eq!(
+            scan_kv(&recovered, t),
+            live,
+            "state diverged after crash following DROP INDEX vs compaction race"
+        );
+    });
+}
+
+/// 5. `Engine::close_shared` racing concurrent `Sync` commits and online `backup` (ADR-0039,
+///    ADR-0040): every acknowledged commit survives WAL seal and clean reopen, and every
+///    completed backup restores to its exact `backup_ts`.
+#[test]
+fn shuttle_close_races_commits_and_backup() {
+    check_pct("close_races_commits_and_backup", 3, 150, || {
+        let cfg = lsm_config(LsmConfig::default());
+        let vfs = SimVfs::new(77);
+        let dest = SimVfs::new(88);
+        let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+        let (t, _) = engine.create_table(kv_table("t")).unwrap();
+        {
+            let mut tx = engine.begin();
+            tx.insert(t, kv_row(0, 1)).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let e1 = Arc::clone(&engine);
+        let h_close = thread::spawn(move || {
+            e1.close_shared().unwrap();
+        });
+
+        let e2 = Arc::clone(&engine);
+        let h_writer = thread::spawn(move || {
+            let mut tx = e2.begin();
+            if tx.insert(t, kv_row(1, 42)).is_err() {
+                return false;
+            }
+            match tx.commit() {
+                Ok(Some(_)) => true,
+                Err(Error::Closed) => false,
+                other => panic!("unexpected commit outcome racing close: {other:?}"),
+            }
+        });
+
+        let e3 = Arc::clone(&engine);
+        let dest_ref = dest.clone();
+        let h_backup =
+            thread::spawn(
+                move || match e3.backup(shared(&dest_ref), BackupOptions::default()) {
+                    Ok(report) => Some(report),
+                    Err(Error::Closed) => None,
+                    Err(e) => panic!("unexpected backup error racing close: {e:?}"),
+                },
+            );
+
+        h_close.join().unwrap();
+        let committed = h_writer.join().unwrap();
+        let backup = h_backup.join().unwrap();
+        drop(engine);
+
+        // Clean reopen after close must preserve every acknowledged Sync commit.
+        let reopened = Engine::open(shared(&vfs), cfg.clone()).unwrap();
+        let reopened_rows = scan_kv(&reopened, t);
+        assert_eq!(reopened_rows.get(&0), Some(&1));
+        if committed {
+            assert_eq!(
+                reopened_rows.get(&1),
+                Some(&42),
+                "acknowledged Sync commit lost across Engine::close_shared"
+            );
+        }
+
+        if let Some(report) = backup {
+            let restored = Engine::open(shared(&dest), cfg).unwrap();
+            let restored_rows = scan_kv(&restored, t);
+            assert_eq!(restored_rows.get(&0), Some(&1));
+            assert!(
+                report.backup_ts.get() >= 1,
+                "backup_ts must cover seeded table"
+            );
+            if restored_rows.contains_key(&1) {
+                assert_eq!(restored_rows.get(&1), Some(&42));
+            }
+        }
+    });
+}

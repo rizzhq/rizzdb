@@ -644,7 +644,7 @@ fn is_workspace_crate(name: &str) -> bool {
 /// (a crate's dev edge to itself is excepted), and `rizzdb-base` / `rizzdb-index` also allow-list
 /// their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
-    const BASE_OUT: [&str; 3] = ["rizzdb-core", "rizzdb-log", "loom"];
+    const BASE_OUT: [&str; 4] = ["rizzdb-core", "rizzdb-log", "loom", "shuttle"];
     const INDEX_OUT: [&str; 5] = [
         "rizzdb-core",
         "rizzdb-log",

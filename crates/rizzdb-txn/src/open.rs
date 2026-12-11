@@ -266,10 +266,13 @@ impl EngineInner {
                 commit_times: anatomy::CommitTimes::default(),
                 maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
                 // lock: leaf (commit priority condvar)
-                priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+                priority_gate: (
+                    rizzdb_base::sync::EngineMutex::new(()),
+                    rizzdb_base::sync::EngineCondvar::new(),
+                ),
                 bulk_gate: RwLock::new(()),
                 // lock: rank::COMMIT (CommitSection)
-                section: std::sync::Mutex::new(CommitSection {
+                section: rizzdb_base::sync::EngineMutex::new(CommitSection {
                     durable,
                     conflicts: conflict::ConflictTable::default(),
                     subscriptions: Vec::new(),
@@ -289,9 +292,9 @@ impl EngineInner {
             },
             checkpoint: crate::Checkpoints {
                 // lock: rank::CHECKPOINT_RUN
-                checkpoint_run: std::sync::Mutex::new(()),
+                checkpoint_run: rizzdb_base::sync::EngineMutex::new(()),
                 // lock: rank::MANIFEST
-                manifest: std::sync::Mutex::new(checkpointer),
+                manifest: rizzdb_base::sync::EngineMutex::new(checkpointer),
                 checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "testing")]
                 capture_steps: std::sync::atomic::AtomicU64::new(0),
@@ -314,7 +317,7 @@ impl EngineInner {
                 version_horizon: AtomicU64::new(0),
                 registry: SnapshotRegistry::with_locks(locks.clone()),
                 // lock: rank::GC
-                gc: std::sync::Mutex::new(()),
+                gc: rizzdb_base::sync::EngineMutex::new(()),
                 retention: RetentionCounters::default(),
                 next_txn_id: AtomicU64::new(next_txn),
             },

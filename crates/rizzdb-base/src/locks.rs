@@ -36,13 +36,17 @@ enum Section {
     CrossCheck,
 }
 
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 std::thread_local! {
     static SECTION: std::cell::Cell<Section> = const { std::cell::Cell::new(Section::Outside) };
 }
 #[cfg(loom)]
 loom::thread_local! {
     static SECTION: std::cell::Cell<Section> = std::cell::Cell::new(Section::Outside);
+}
+#[cfg(all(shuttle, not(loom)))]
+shuttle::thread_local! {
+    static SECTION: std::cell::Cell<Section> = const { std::cell::Cell::new(Section::Outside) };
 }
 
 /// Where this thread is in a WAL rollover inside the commit section: a directory sync is
@@ -61,7 +65,12 @@ pub enum Rollover {
     Armed,
 }
 
+#[cfg(not(all(shuttle, not(loom))))]
 std::thread_local! {
+    static ROLLOVER: std::cell::Cell<Rollover> = const { std::cell::Cell::new(Rollover::Idle) };
+}
+#[cfg(all(shuttle, not(loom)))]
+shuttle::thread_local! {
     static ROLLOVER: std::cell::Cell<Rollover> = const { std::cell::Cell::new(Rollover::Idle) };
 }
 
@@ -189,8 +198,12 @@ impl LockClass {
     }
 }
 
-#[cfg(all(debug_assertions, not(loom)))]
+#[cfg(all(debug_assertions, not(any(loom, shuttle))))]
 std::thread_local! {
+    static HELD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(all(debug_assertions, shuttle, not(loom)))]
+shuttle::thread_local! {
     static HELD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -511,7 +524,7 @@ impl LockStats {
     /// A table that records when `enabled` (and never under `--cfg loom`).
     pub fn new(enabled: bool) -> Self {
         Self {
-            enabled: enabled && !cfg!(loom),
+            enabled: enabled && !cfg!(loom) && !cfg!(shuttle),
             classes: (0..LockClass::ALL.len() * STRIPES)
                 .map(|_| ClassStats::default())
                 .collect(),
@@ -644,14 +657,14 @@ impl LockStats {
         self.acquire_ranked(class, rank, || m.try_lock().ok(), || lock(m))
     }
 
-    /// Locks a std mutex that reports poisoning (the commit mutex), timed as `class`; `None`
-    /// if it is poisoned.
+    /// Locks a std (or shuttle under `--cfg shuttle`) mutex that reports poisoning (the commit
+    /// mutex), timed as `class`; `None` if it is poisoned.
     #[doc(hidden)]
     pub fn lock_std<'a, T>(
         &'a self,
-        m: &'a std::sync::Mutex<T>,
+        m: &'a crate::sync::EngineMutex<T>,
         class: LockClass,
-    ) -> Option<Timed<'a, std::sync::MutexGuard<'a, T>>> {
+    ) -> Option<Timed<'a, crate::sync::EngineMutexGuard<'a, T>>> {
         if m.is_poisoned() {
             return None;
         }

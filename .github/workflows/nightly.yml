@@ -55,6 +55,14 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom
+      # `shuttle_` runs deterministic PCT schedules directly over production `EngineInner` + `SimVfs`
+      # (ADR-0011).
+      - name: shuttle
+        run: cargo test -p rizzdb-txn --release --lib shuttle_
+        env:
+          RUSTFLAGS: --cfg shuttle -D warnings
+          CARGO_TARGET_DIR: target/shuttle
+          SHUTTLE_LOG: "1"
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings

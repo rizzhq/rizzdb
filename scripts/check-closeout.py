@@ -340,6 +340,19 @@ def steps(
                 ],
                 {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
             ),
+            (
+                "shuttle tests",
+                [
+                    "cargo",
+                    "test",
+                    "-p",
+                    "rizzdb-txn",
+                    "--release",
+                    "--lib",
+                    "shuttle_",
+                ],
+                {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
+            ),
             ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
             (
                 "clippy (release)",

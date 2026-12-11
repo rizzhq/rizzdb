@@ -95,8 +95,9 @@ LIMIT 20;
   300-run crash campaigns (`crash-campaign.yml`).
 - **Fuzzing & concurrency models:** `cargo-fuzz` harnesses (SQL, `pgwire`, HTTP, and all on-disk
   decoders) verified by CI corpus replay plus nightly time-bounded mutation smoke
-  (`scripts/fuzz-smoke.py`), alongside `loom` concurrency models over WAL, caches, the commit
-  pipeline, and index-build state transitions.
+  (`scripts/fuzz-smoke.py`), `loom` weak-memory concurrency models over WAL, caches, the commit
+  pipeline, and index-build state transitions, and `shuttle` deterministic PCT concurrency tests
+  directly over production `EngineInner` + `SimVfs`.
 - **Memory safety:** Pure safe Rust across the engine (`#![deny(unsafe_code)]`).
 
 ## Project Layout

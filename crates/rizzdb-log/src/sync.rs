@@ -1,11 +1,17 @@
-//! Synchronization primitives for `rizzdb-log`: `std` normally, `loom` under `--cfg loom`.
+//! Synchronization primitives for `rizzdb-log`: `std` normally, `loom` under `--cfg loom`,
+//! `shuttle` under `--cfg shuttle`.
 
 #[cfg(loom)]
 pub(crate) use loom::sync::{
     Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-#[cfg(not(loom))]
+#[cfg(all(shuttle, not(loom)))]
+pub(crate) use shuttle::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+#[cfg(not(any(loom, shuttle)))]
 pub(crate) use std::sync::{
     Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU64, Ordering},

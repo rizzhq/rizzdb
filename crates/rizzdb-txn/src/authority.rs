@@ -112,7 +112,7 @@ pub struct CheckpointTicket {
 /// files it created (retired by the engine if the checkpoint fails). Also runs the test-only
 /// checkpoint hook before every chunk read.
 pub struct ComponentFiles<'a> {
-    manifest: &'a std::sync::Mutex<Checkpointer>,
+    manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
     vfs: &'a dyn Vfs,
     created: Vec<(FileId, FileKind)>,
     max_buffered: usize,
@@ -131,9 +131,9 @@ impl std::fmt::Debug for ComponentFiles<'_> {
 /// Locks the manifest mutex (rank 6). Debug builds assert that no commit, store or authority
 /// lock is held (an `allocate` may write a lease-extension manifest).
 pub(crate) fn lock_manifest(
-    manifest: &std::sync::Mutex<Checkpointer>,
+    manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
 ) -> (
-    std::sync::MutexGuard<'_, Checkpointer>,
+    rizzdb_base::sync::EngineMutexGuard<'_, Checkpointer>,
     rizzdb_base::locks::RankGuard,
 ) {
     rizzdb_base::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
@@ -148,7 +148,7 @@ impl<'a> ComponentFiles<'a> {
     /// Files of one checkpoint, allocated from `manifest`'s checkpointer, written to `vfs`;
     /// `before_read` runs before every chunk read.
     pub(crate) fn new(
-        manifest: &'a std::sync::Mutex<Checkpointer>,
+        manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
         vfs: &'a dyn Vfs,
         before_read: Option<&'a (dyn Fn() + 'a)>,
     ) -> Self {
@@ -179,7 +179,7 @@ impl<'a> ComponentFiles<'a> {
     /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint`: they
     /// allocate and install through it themselves, so their runs are never recorded as this
     /// checkpoint's files.
-    pub(crate) fn manifest(&self) -> &'a std::sync::Mutex<Checkpointer> {
+    pub(crate) fn manifest(&self) -> &'a rizzdb_base::sync::EngineMutex<Checkpointer> {
         self.manifest
     }
 
@@ -218,7 +218,7 @@ impl<'a> ComponentFiles<'a> {
 /// mutex); not a publication protocol, so plain `std` types also under loom.
 #[derive(Debug, Default)]
 pub(crate) struct FullStateDurability {
-    component: std::sync::Mutex<Option<TableComponent>>,
+    component: rizzdb_base::sync::EngineMutex<Option<TableComponent>>,
     /// `commit_ts` of the last `apply` with a non-empty slice (0: none since open).
     last_mutation_ts: std::sync::atomic::AtomicU64,
 }
@@ -229,7 +229,7 @@ impl FullStateDurability {
     pub(crate) fn new(component: Option<TableComponent>) -> Self {
         Self {
             // lock: rank::AUTHORITY (component cell)
-            component: std::sync::Mutex::new(component),
+            component: rizzdb_base::sync::EngineMutex::new(component),
             last_mutation_ts: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -237,7 +237,7 @@ impl FullStateDurability {
     fn cell(
         &self,
     ) -> (
-        std::sync::MutexGuard<'_, Option<TableComponent>>,
+        rizzdb_base::sync::EngineMutexGuard<'_, Option<TableComponent>>,
         rizzdb_base::locks::RankGuard,
     ) {
         let rank = rizzdb_base::locks::ranked(rank::AUTHORITY);

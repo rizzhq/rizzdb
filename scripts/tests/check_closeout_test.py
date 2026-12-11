@@ -55,6 +55,7 @@ class CloseoutPlanTest(unittest.TestCase):
         for heavy in (
             "rustdoc (all features)",
             "loom tests",
+            "shuttle tests",
             "check-bench-plain",
             "clippy (release)",
             "nextest (workspace)",

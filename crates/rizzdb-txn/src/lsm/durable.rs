@@ -113,7 +113,7 @@ impl LsmAuthority {
         Self {
             def,
             // lock: leaf (LSM schema snapshot)
-            schema: std::sync::Mutex::new(schema),
+            schema: rizzdb_base::sync::EngineMutex::new(schema),
             // The definition a table opens with is the catalog's at `checkpoint_ts`: its drops
             // are in a durable system file (code review of items 2b and 3, finding 3).
             durable_through: AtomicU64::new(durable_through),
@@ -132,14 +132,14 @@ impl LsmAuthority {
             writer: Mutex::new(writer),
             retained: Mutex::new(RetainedLog::new(RETAINED_CAP)),
             // lock: leaf (LSM durability watermarks)
-            durability: std::sync::Mutex::new(Durability {
+            durability: rizzdb_base::sync::EngineMutex::new(Durability {
                 component,
                 ..Durability::default()
             }),
             // lock: rank::MAINTENANCE (LSM flush serializer)
-            flush: std::sync::Mutex::new(FlushState::default()),
+            flush: rizzdb_base::sync::EngineMutex::new(FlushState::default()),
             // lock: leaf (per-tree compaction mutex map)
-            compaction: std::sync::Mutex::default(),
+            compaction: rizzdb_base::sync::EngineMutex::default(),
             next_token: AtomicU64::new(1),
             replay_wal: AtomicU64::new(0),
             storage: AtomicBool::new(false),
@@ -147,18 +147,18 @@ impl LsmAuthority {
             compactions: AtomicU64::new(0),
             spills_skipped: AtomicU64::new(0),
             #[cfg(feature = "testing")]
-            install_hook: std::sync::Mutex::new(None),
+            install_hook: rizzdb_base::sync::EngineMutex::new(None),
             #[cfg(feature = "testing")]
-            flush_hook: std::sync::Mutex::new(None),
+            flush_hook: rizzdb_base::sync::EngineMutex::new(None),
             // lock: leaf (per-tree corruption map)
-            corrupt: std::sync::Mutex::default(),
+            corrupt: rizzdb_base::sync::EngineMutex::default(),
             // lock: leaf (index tree states map)
-            index_states: std::sync::Mutex::new(index_states),
+            index_states: rizzdb_base::sync::EngineMutex::new(index_states),
             // lock: leaf (completed index tree set)
-            complete: std::sync::Mutex::default(),
+            complete: rizzdb_base::sync::EngineMutex::default(),
             any_corrupt: AtomicBool::new(false),
             // lock: leaf (idle flush marks)
-            flush_marks: std::sync::Mutex::default(),
+            flush_marks: rizzdb_base::sync::EngineMutex::default(),
             task_dead: AtomicBool::new(false),
             storage_news: AtomicBool::new(false),
             row_cache: super::RowCache::new(if config.block_cache_enabled() {
@@ -241,7 +241,9 @@ impl LsmAuthority {
         schema.changed_at.get() <= self.durable_through.load(Ordering::Acquire)
     }
 
-    pub(super) fn allocate(manifest: &std::sync::Mutex<Checkpointer>) -> Result<FileId> {
+    pub(super) fn allocate(
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<FileId> {
         let (mut m, _rank) = lock_manifest(manifest);
         m.allocate()
     }
@@ -256,7 +258,7 @@ impl LsmAuthority {
     /// are retired (their handles' drop, or explicitly before they were opened).
     pub(super) fn install_flush(
         &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         f: &Frozen,
         mut out: FlushOutput,
         files: &[FileId],
@@ -779,7 +781,7 @@ impl LsmAuthority {
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         executor: Option<&dyn crate::Executor>,
         files: &mut Vec<FileId>,
     ) -> Result<BulkLoadRuns> {

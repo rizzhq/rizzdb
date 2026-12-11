@@ -19,6 +19,9 @@ rustix.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
 # Phase 29a (criterion 4): test machinery (`mod testing`, `DurableState`, `FullStateTarget`,
 # `PhaseProbe`) is compiled only with this feature. This crate's own tests get it through the
 # dev-dependency on itself below, other crates' tests through their dev-dependencies.

@@ -127,12 +127,12 @@ impl LsmAuthority {
     pub(super) fn compaction_state(
         &self,
         tree: Tree,
-    ) -> std::sync::Arc<std::sync::Mutex<CompactionState>> {
+    ) -> std::sync::Arc<rizzdb_base::sync::EngineMutex<CompactionState>> {
         std_lock(&self.compaction)
             .entry(tree)
             .or_insert_with(|| {
                 // lock: rank::MAINTENANCE (per-tree compaction state, ADR-0019)
-                std::sync::Arc::new(std::sync::Mutex::new(CompactionState::new(
+                std::sync::Arc::new(rizzdb_base::sync::EngineMutex::new(CompactionState::new(
                     self.env.retire.clone(),
                 )))
             })
@@ -184,7 +184,7 @@ impl LsmAuthority {
     pub(crate) fn finish_compaction_job(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<()> {
         while self.compaction_in_progress(tree) {
             match self.compact_step(tree, manifest, false)? {
@@ -206,7 +206,7 @@ impl LsmAuthority {
     pub(crate) fn compact(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         loop {
             match self.compact_step(tree, manifest, false)? {
@@ -226,7 +226,10 @@ impl LsmAuthority {
     ///
     /// `Unsupported` for a table with uninstalled runs or no entry, or a level whose rewrite
     /// stayed stale 16 times; a compaction's error.
-    pub(crate) fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
+    pub(crate) fn compact_all(
+        &self,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<()> {
         use std::collections::BTreeSet;
         let tree = Tree::Rows;
         let ids = |level: usize| -> BTreeSet<FileId> {
@@ -313,7 +316,7 @@ impl LsmAuthority {
     pub(crate) fn compact_level0(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         let mut installed = false;
         for _ in 0..64 {
@@ -368,7 +371,7 @@ impl LsmAuthority {
     pub(crate) fn compact_step(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<CompactStep> {
         let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
@@ -494,7 +497,7 @@ impl LsmAuthority {
     fn install_compaction(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         job: Compaction,
     ) -> Result<bool> {
         rizzdb_base::locks::assert_held(rank::MAINTENANCE, "LsmAuthority::install_compaction");

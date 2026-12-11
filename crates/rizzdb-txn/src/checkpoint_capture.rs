@@ -533,7 +533,7 @@ pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 /// On an error the files this attempt created are retired, the previous manifest stays in
 /// force and no `RepPersist` changes.
 pub(crate) fn write_and_install(
-    manifest: &std::sync::Mutex<Checkpointer>,
+    manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     before_read: Option<&dyn Fn()>,
@@ -576,7 +576,7 @@ impl Drop for Attempt<'_> {
 /// [`write_and_install`] without the retirement on error; sets `installed` once the manifest
 /// is installed.
 fn install_capture(
-    manifest_mutex: &std::sync::Mutex<Checkpointer>,
+    manifest_mutex: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     files: &mut ComponentFiles<'_>,

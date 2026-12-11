@@ -33,6 +33,7 @@ rand = "0.10"
 rand_chacha = "0.10"
 proptest = { version = "1", default-features = false, features = ["std"] }
 loom = "0.7"
+shuttle = "0.9"
 roaring = "0.10"
 rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
@@ -47,7 +48,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # (`cargo xtask check-disallowed` checks that no other file uses `unsafe`).
 unsafe_code = "deny"
 missing_docs = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)"] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

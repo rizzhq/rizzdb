@@ -1065,7 +1065,7 @@ impl LsmStorage {
     /// As the LSM table's `flush_step`.
     pub fn flush_step(
         &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<FlushStep> {
         self.0.flush_step(manifest, task)
@@ -1076,7 +1076,10 @@ impl LsmStorage {
     /// # Errors
     ///
     /// As the LSM table's `flush_oldest`.
-    pub fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+    pub fn flush_oldest(
+        &self,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
         self.0.flush_oldest(manifest)
     }
 
@@ -1097,7 +1100,7 @@ impl LsmStorage {
     /// As the LSM table's `spill`.
     pub fn spill(
         &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         allowed: &dyn Fn() -> bool,
     ) -> Result<()> {
         self.0.spill(manifest, allowed)
@@ -1121,7 +1124,7 @@ impl LsmStorage {
     pub fn compact_step(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<CompactStep> {
         self.0.compact_step(tree, manifest, task)
@@ -1151,7 +1154,7 @@ impl LsmStorage {
     pub fn finish_compaction_job(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<()> {
         self.0.finish_compaction_job(tree, manifest)
     }
@@ -1161,7 +1164,10 @@ impl LsmStorage {
     /// # Errors
     ///
     /// As the LSM table's `compact_all`.
-    pub fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
+    pub fn compact_all(
+        &self,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<()> {
         self.0.compact_all(manifest)
     }
 
@@ -1191,7 +1197,7 @@ impl LsmStorage {
         t0: Timestamp,
         entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
         split: bool,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         files: &mut Vec<FileId>,
     ) -> Result<Vec<RunRef>> {
         self.0
@@ -1217,7 +1223,7 @@ impl LsmStorage {
         index: IndexId,
         t0: Timestamp,
         runs: &[RunRef],
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.install_backfill(index, t0, runs, manifest)
     }
@@ -1243,7 +1249,7 @@ impl LsmStorage {
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<Row>>,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         executor: Option<&dyn crate::Executor>,
         files: &mut Vec<FileId>,
     ) -> Result<crate::lsm::BulkLoadRuns> {
@@ -1294,7 +1300,10 @@ impl LsmHooks<'_> {
     /// # Errors
     ///
     /// As the LSM table's `flush_oldest`.
-    pub fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+    pub fn flush_oldest(
+        &self,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
         self.0.flush_oldest(manifest)
     }
 
@@ -1303,7 +1312,11 @@ impl LsmHooks<'_> {
     /// # Errors
     ///
     /// As the LSM table's `compact`.
-    pub fn compact(&self, tree: Tree, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+    pub fn compact(
+        &self,
+        tree: Tree,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
         self.0.compact(tree, manifest)
     }
 
@@ -1315,7 +1328,7 @@ impl LsmHooks<'_> {
     pub fn compact_level0(
         &self,
         tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.compact_level0(tree, manifest)
     }

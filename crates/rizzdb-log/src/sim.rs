@@ -32,10 +32,14 @@
 //!    content, so no operation but `read_all` and a crash copy touches a whole file
 //!    (whole-file copies under the one mutex would stall the WAL behind checkpoints).
 
+#[cfg(all(shuttle, not(loom)))]
+use shuttle::sync::{Mutex, MutexGuard};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(not(all(shuttle, not(loom))))]
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rizzdb_core::{Error, Result};
