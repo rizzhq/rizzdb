@@ -20,8 +20,7 @@ harden `rizzdb-server` before expanding SQL breadth or deploying a production ho
 - Fix row-storage two-column `GROUP BY` panic and column-storage nullable `LIKE` 512-row rank
   panic (`ISS-0zdm`);
 - Harden demo admin API auth/bounds and `rizzdb-server` security (SCRAM-SHA-256, random
-  authenticated cancel key, default connection/memory/timeout limits, HTTP concurrency hygiene)
-  (`ISS-d3zt`);
+  authenticated cancel key, default connection/memory/timeout limits) (`ISS-d3zt`);
 - Exact `DECIMAL` literal parsing, statement-level transaction atomicity, and reliable
   `statement_timeout` sampling (`ISS-njcv`);
 - Move compaction/CRC mutation killers to the push gate, widen SQL differentials past 512/4,096
