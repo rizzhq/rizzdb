@@ -735,6 +735,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::NullViolation { .. } => "23502",
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
         Error::CheckViolation { .. } => "23514",
+        Error::ForeignKeyViolation { .. } => "23503",
         Error::InvalidSavepoint { .. } => "3B001",
         Error::NoActiveTransaction => "25P01",
         Error::WriteConflict { .. } => "40001",

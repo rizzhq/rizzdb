@@ -367,6 +367,16 @@ impl<'e> Txn<'e> {
             .collect()
     }
 
+    /// All live (not dropped) tables in the snapshot's catalog, in `TableId` order.
+    pub fn live_tables(&self) -> Vec<rizzdb_core::TableDef> {
+        self.catalog
+            .catalog
+            .live_tables(self.snapshot.catalog_version)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Resolves a table name in the snapshot's catalog.
     fn table_unguarded(&self, name: &str) -> Result<TableId> {
         self.catalog

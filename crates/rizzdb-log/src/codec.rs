@@ -33,6 +33,10 @@ pub const CATALOG_KIND_VERSION_2: u8 = 2;
 /// `constraints` is non-empty, keeping v1/v2 records byte-identical for tables without SQL defaults
 /// or CHECK constraints.
 pub const CATALOG_KIND_VERSION_3: u8 = 3;
+/// Version 4 of the catalog record kind (ADR-0056 amendment): extends v3 with persisted
+/// `FOREIGN KEY` constraints (`TableConstraints::foreign_keys`). Written only when `foreign_keys`
+/// is non-empty, keeping v1/v2/v3 records byte-identical otherwise.
+pub const CATALOG_KIND_VERSION_4: u8 = 4;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -1186,10 +1190,16 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let has_fks = matches!(
+                &c.change,
+                CatalogChange::CreateTable(d) if !d.constraints.foreign_keys.is_empty()
+            );
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            w.u8(if has_constraints {
+            w.u8(if has_fks {
+                CATALOG_KIND_VERSION_4
+            } else if has_constraints {
                 CATALOG_KIND_VERSION_3
             } else if lsm {
                 CATALOG_KIND_VERSION_2
@@ -1202,9 +1212,12 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                 CatalogChange::CreateTable(def) => {
                     w.u8(0);
                     put_table_def(&mut w, def);
-                    if has_constraints {
+                    if has_fks {
                         w.u8(storage_tag(def.storage));
-                        put_table_constraints(&mut w, &def.constraints);
+                        put_table_constraints(&mut w, &def.constraints, true);
+                    } else if has_constraints {
+                        w.u8(storage_tag(def.storage));
+                        put_table_constraints(&mut w, &def.constraints, false);
                     } else if lsm {
                         w.u8(storage_tag(def.storage));
                     }
@@ -1257,7 +1270,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
     w.into_bytes()
 }
 
-fn put_table_constraints(w: &mut Writer, c: &TableConstraints) {
+fn put_table_constraints(w: &mut Writer, c: &TableConstraints, include_fks: bool) {
     w.len(c.default_exprs.len());
     for (col, expr) in &c.default_exprs {
         w.u16(col.get());
@@ -1274,9 +1287,32 @@ fn put_table_constraints(w: &mut Writer, c: &TableConstraints) {
         }
         w.str(&ck.expr);
     }
+    if include_fks {
+        w.len(c.foreign_keys.len());
+        for fk in &c.foreign_keys {
+            match &fk.name {
+                None => w.u8(0),
+                Some(name) => {
+                    w.u8(1);
+                    w.str(name);
+                }
+            }
+            w.u32(fk.parent_table.get());
+            w.u8(fk.on_delete.to_u8());
+            w.u8(fk.on_update.to_u8());
+            w.len(fk.columns.len());
+            for &col in &fk.columns {
+                w.u16(col.get());
+            }
+            w.len(fk.parent_columns.len());
+            for &pcol in &fk.parent_columns {
+                w.u16(pcol.get());
+            }
+        }
+    }
 }
 
-fn get_table_constraints(r: &mut Reader<'_>) -> DecodeResult<TableConstraints> {
+fn get_table_constraints(r: &mut Reader<'_>, include_fks: bool) -> DecodeResult<TableConstraints> {
     let n_defaults = r.count(6)?;
     let mut default_exprs = std::collections::BTreeMap::new();
     let mut prev_col: Option<ColumnId> = None;
@@ -1300,9 +1336,47 @@ fn get_table_constraints(r: &mut Reader<'_>) -> DecodeResult<TableConstraints> {
         let expr = r.str()?;
         checks.push(CheckConstraint { name, expr });
     }
+    let mut foreign_keys = Vec::new();
+    if include_fks {
+        let n_fks = r.count(15)?;
+        foreign_keys.reserve(n_fks);
+        for _ in 0..n_fks {
+            let name = match r.u8()? {
+                0 => None,
+                1 => Some(r.str()?),
+                t => return Err(format!("invalid foreign key name tag {t}")),
+            };
+            let parent_table = TableId::new(r.u32()?);
+            let on_delete_tag = r.u8()?;
+            let on_delete = rizzdb_core::ForeignKeyAction::from_u8(on_delete_tag)
+                .ok_or_else(|| format!("invalid foreign key on_delete tag {on_delete_tag}"))?;
+            let on_update_tag = r.u8()?;
+            let on_update = rizzdb_core::ForeignKeyAction::from_u8(on_update_tag)
+                .ok_or_else(|| format!("invalid foreign key on_update tag {on_update_tag}"))?;
+            let n_cols = r.count(2)?;
+            let mut columns = Vec::with_capacity(n_cols);
+            for _ in 0..n_cols {
+                columns.push(ColumnId::new(r.u16()?));
+            }
+            let n_pcols = r.count(2)?;
+            let mut parent_columns = Vec::with_capacity(n_pcols);
+            for _ in 0..n_pcols {
+                parent_columns.push(ColumnId::new(r.u16()?));
+            }
+            foreign_keys.push(rizzdb_core::ForeignKeyConstraint {
+                name,
+                columns,
+                parent_table,
+                parent_columns,
+                on_delete,
+                on_update,
+            });
+        }
+    }
     Ok(TableConstraints {
         default_exprs,
         checks,
+        foreign_keys,
     })
 }
 
@@ -1320,7 +1394,10 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let kind_version = r.u8()?;
     let known = kind_version == KIND_VERSION
         || (kind == KIND_CATALOG
-            && (kind_version == CATALOG_KIND_VERSION_2 || kind_version == CATALOG_KIND_VERSION_3));
+            && matches!(
+                kind_version,
+                CATALOG_KIND_VERSION_2 | CATALOG_KIND_VERSION_3 | CATALOG_KIND_VERSION_4
+            ));
     if !known {
         return Err(format!(
             "unknown version {kind_version} of record kind {kind}"
@@ -1365,8 +1442,9 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                             t => return Err(format!("invalid storage kind {t}")),
                         };
                     }
-                    if kind_version == CATALOG_KIND_VERSION_3 {
-                        def.constraints = get_table_constraints(&mut r)?;
+                    if kind_version >= CATALOG_KIND_VERSION_3 {
+                        def.constraints =
+                            get_table_constraints(&mut r, kind_version >= CATALOG_KIND_VERSION_4)?;
                     }
                     CatalogChange::CreateTable(def)
                 }
@@ -2687,6 +2765,67 @@ mod tests {
         assert_eq!(bytes[2], CATALOG_KIND_VERSION_3);
         assert_eq!(decode_record(&bytes).unwrap(), rec);
         // Truncated v3 record fails cleanly.
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn catalog_version_4_foreign_keys_round_trip() {
+        let mut constraints = TableConstraints::default();
+        constraints
+            .foreign_keys
+            .push(rizzdb_core::ForeignKeyConstraint {
+                name: Some("orders_user_fkey".to_owned()),
+                columns: vec![ColumnId::new(1)],
+                parent_table: TableId::new(0),
+                parent_columns: vec![ColumnId::ZERO],
+                on_delete: rizzdb_core::ForeignKeyAction::Cascade,
+                on_update: rizzdb_core::ForeignKeyAction::SetNull,
+            });
+        constraints
+            .foreign_keys
+            .push(rizzdb_core::ForeignKeyConstraint {
+                name: None,
+                columns: vec![ColumnId::new(1), ColumnId::new(2)],
+                parent_table: TableId::new(7),
+                parent_columns: vec![ColumnId::ZERO, ColumnId::new(1)],
+                on_delete: rizzdb_core::ForeignKeyAction::Restrict,
+                on_update: rizzdb_core::ForeignKeyAction::Restrict,
+            });
+        let def = TableDef {
+            id: TableId::new(1),
+            name: "orders".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "user_id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "org_id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints,
+        };
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(2),
+            change: CatalogChange::CreateTable(def),
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_4);
+        assert_eq!(decode_record(&bytes).unwrap(), rec);
         let mut truncated = bytes.clone();
         truncated.pop();
         assert!(decode_record(&truncated).is_err());

@@ -3,6 +3,7 @@
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
 mod expr_eval;
+mod fk;
 mod fts_pushdown;
 mod json_pushdown;
 mod subquery;
@@ -12,8 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 
 use rizzdb_core::{
-    CheckConstraint, ColumnDef, ColumnId, DataType, Error, Key, KeyRange, Result, Row,
-    TableConstraints, TableDef, TableDefInput, Value,
+    CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, Key, KeyRange,
+    Result, Row, TableConstraints, TableDef, TableDefInput, Value,
 };
 pub(crate) use rizzdb_sql::{binder, describe, parser};
 use rizzdb_txn::{Engine, Txn};
@@ -25,11 +26,12 @@ use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
+pub use fk::check_row_foreign_keys;
 pub use rizzdb_sql::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InsertSource, InsertValue, JoinClause,
-    MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, PreparedDescription, SelectItem,
-    SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
-    parse_sql_expr,
+    MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey,
+    PreparedDescription, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr,
+    Statement, TableRef, parse_sql, parse_sql_expr,
 };
 
 /// Runs `f` with a consistent statement-scoped UTC timestamp for SQL `CURRENT_TIMESTAMP` /
@@ -386,7 +388,12 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             on_conflict,
             returning,
         } => {
-            let needs_savepoint = on_conflict.is_some()
+            let has_fks = txn
+                .table(table)
+                .and_then(|id| txn.table_def(id))
+                .is_ok_and(|d| !d.constraints.foreign_keys.is_empty());
+            let needs_savepoint = has_fks
+                || on_conflict.is_some()
                 || match source {
                     InsertSource::Values(rows) => rows.len() > 1,
                     InsertSource::Select(_) => true,
@@ -465,6 +472,8 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             }
         }
         Statement::Truncate { table } => {
+            let table_id = txn.table(table)?;
+            fk::check_no_external_fk_dependents(txn, table_id)?;
             let sp = txn.savepoint();
             match exec_delete(txn, table, None, None, &[]) {
                 Ok(res) => Ok(res),
@@ -578,6 +587,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             default_exprs,
             checks,
             unique_constraints,
+            foreign_keys,
         } => {
             let mut pk_ids = Vec::with_capacity(primary_key.len());
             for pk_name in primary_key {
@@ -632,7 +642,16 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                 }
                 resolved_uniques.push((idx_name, col_ids));
             }
-            let constraints = build_table_constraints(name, columns, default_exprs, checks)?;
+            let resolved_fks = fk::resolve_create_table_fks(
+                engine,
+                name,
+                columns,
+                &pk_ids,
+                &resolved_uniques,
+                foreign_keys,
+            )?;
+            let constraints =
+                build_table_constraints(name, columns, default_exprs, checks, resolved_fks)?;
             match engine.create_table_with_options(
                 TableDefInput {
                     name: name.clone(),
@@ -721,6 +740,9 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
         Statement::DropIndex { name } => {
             let ro = engine.begin_read_only();
             let found = ro.index(name);
+            if let Some(idx_id) = found {
+                fk::check_drop_index_fks(&ro, idx_id)?;
+            }
             drop(ro);
             let Some(idx_id) = found else {
                 return Err(Error::InvalidQuery {
@@ -733,6 +755,9 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
         Statement::DropTable { name, if_exists } => {
             let ro = engine.begin_read_only();
             let found = ro.table(name);
+            if let Ok(table_id) = found {
+                fk::check_no_external_fk_dependents(&ro, table_id)?;
+            }
             drop(ro);
             match found {
                 Ok(table_id) => {
@@ -747,9 +772,9 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             let ro = engine.begin_read_only();
             let table_id = ro.table(table)?;
             let def = ro.table_def(table_id)?;
-            drop(ro);
             match op {
                 AlterTableOp::AddColumn { column, default } => {
+                    drop(ro);
                     let coerced_default =
                         default.clone().coerce_numeric_literal(column.data_type)?;
                     let _ = engine.add_column(table_id, column.clone(), coerced_default)?;
@@ -769,9 +794,12 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                             });
                         }
                     }
+                    fk::check_drop_column_fks(&ro, table_id, &def, cid)?;
+                    drop(ro);
                     let _ = engine.drop_column(table_id, cid)?;
                 }
                 AlterTableOp::RenameColumn { old_name, new_name } => {
+                    drop(ro);
                     let cid =
                         live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
                             name: old_name.clone(),
@@ -782,7 +810,10 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             Ok(SqlResult::Ddl)
         }
         Statement::Truncate { table } => {
-            let table_id = engine.begin_read_only().table(table)?;
+            let ro = engine.begin_read_only();
+            let table_id = ro.table(table)?;
+            fk::check_no_external_fk_dependents(&ro, table_id)?;
+            drop(ro);
             let (_, removed, _) = engine.truncate_table(table_id)?;
             Ok(SqlResult::Affected(
                 usize::try_from(removed).unwrap_or(usize::MAX),
@@ -1521,6 +1552,7 @@ fn build_table_constraints(
     columns: &[ColumnDef],
     default_exprs: &[(String, String)],
     checks: &[CheckConstraint],
+    foreign_keys: Vec<ForeignKeyConstraint>,
 ) -> Result<TableConstraints> {
     let _clock = expr_eval::StatementClockGuard::enter();
     let mut map = BTreeMap::new();
@@ -1565,6 +1597,7 @@ fn build_table_constraints(
     Ok(TableConstraints {
         default_exprs: map,
         checks: validated_checks,
+        foreign_keys,
     })
 }
 
@@ -2029,6 +2062,10 @@ fn exec_insert(
     let mut affected = 0usize;
     let mut returned_rows: Vec<Row> = Vec::new();
     let collect_returning = returning.is_some();
+    let has_child_fks = !def.constraints.foreign_keys.is_empty();
+    let has_parent_refs = compiled_conflict.is_some() && fk::has_referencing_fks(txn, table_id);
+    let mut fk_rows_to_check: Vec<Row> = Vec::new();
+    let mut parent_updates: Vec<(Row, Row)> = Vec::new();
 
     let mut insert_one = |txn: &mut Txn<'_>, proposed: Row| -> Result<()> {
         if let Some(oc) = &compiled_conflict
@@ -2076,6 +2113,12 @@ fn exec_insert(
                     if collect_returning {
                         returned_rows.push(updated.clone());
                     }
+                    if has_child_fks {
+                        fk_rows_to_check.push(updated.clone());
+                    }
+                    if has_parent_refs {
+                        parent_updates.push((existing, updated.clone()));
+                    }
                     txn.update(table_id, existing_rid, updated)?;
                     affected += 1;
                     return Ok(());
@@ -2085,6 +2128,9 @@ fn exec_insert(
         compiled.check_row(&def, &proposed)?;
         if collect_returning {
             returned_rows.push(proposed.clone());
+        }
+        if has_child_fks {
+            fk_rows_to_check.push(proposed.clone());
         }
         txn.insert(table_id, proposed)?;
         affected += 1;
@@ -2142,6 +2188,12 @@ fn exec_insert(
                 insert_one(txn, Row::new(full))?;
             }
         }
+    }
+    for row in &fk_rows_to_check {
+        fk::check_row_foreign_keys(txn, &def, row)?;
+    }
+    if !parent_updates.is_empty() {
+        fk::enforce_parent_update(txn, table_id, &def, &parent_updates, 0)?;
     }
     if let Some(ret_items) = returning {
         Ok(SqlResult::Query(project_returning_rows(
@@ -2435,7 +2487,10 @@ fn exec_update(
         updates.push((id, bind_update_expr(expr, &def, target_ty, params)?));
     }
     let any_pk = updates.iter().any(|(id, _)| def.is_key_column(*id));
-    let target = plan_dml_target(txn, table_id, table, &def, filter, !any_pk)?;
+    let has_child_fks = !def.constraints.foreign_keys.is_empty();
+    let has_parent_refs = fk::has_referencing_fks(txn, table_id);
+    let needs_row_level = any_pk || has_child_fks || has_parent_refs;
+    let target = plan_dml_target(txn, table_id, table, &def, filter, !needs_row_level)?;
     if matches!(target, DmlTarget::Empty) {
         return if let Some(ret_items) = returning {
             Ok(SqlResult::Query(project_returning_rows(
@@ -2448,7 +2503,7 @@ fn exec_update(
             Ok(SqlResult::Affected(0))
         };
     }
-    if !any_pk {
+    if !needs_row_level {
         let mut changed_cols: Vec<ColumnId> = Vec::with_capacity(updates.len());
         let mut slot_pos: Vec<usize> = Vec::with_capacity(updates.len());
         for (id, _) in &updates {
@@ -2517,10 +2572,12 @@ fn exec_update(
         };
     }
     let DmlTarget::RowIds(ids) = target else {
-        unreachable!("allow_row_scan is false when any_pk is true");
+        unreachable!("allow_row_scan is false when needs_row_level is true");
     };
     let mut affected = 0;
     let mut returned_rows = Vec::new();
+    let mut fk_rows_to_check = Vec::new();
+    let mut changed_pairs = Vec::new();
     for (row_id, row) in txn.get_many(table_id, &ids)? {
         let mut values: Vec<Value> = (0..def.columns.len())
             .map(|i| {
@@ -2537,8 +2594,20 @@ fn exec_update(
         if returning.is_some() {
             returned_rows.push(new_row.clone());
         }
+        if has_child_fks {
+            fk_rows_to_check.push(new_row.clone());
+        }
+        if has_parent_refs {
+            changed_pairs.push((row, new_row.clone()));
+        }
         txn.update(table_id, row_id, new_row)?;
         affected += 1;
+    }
+    for new_row in &fk_rows_to_check {
+        fk::check_row_foreign_keys(txn, &def, new_row)?;
+    }
+    if !changed_pairs.is_empty() {
+        fk::enforce_parent_update(txn, table_id, &def, &changed_pairs, 0)?;
     }
     if let Some(ret_items) = returning {
         Ok(SqlResult::Query(project_returning_rows(
@@ -2562,8 +2631,16 @@ fn exec_delete(
     let _clock = expr_eval::StatementClockGuard::enter();
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
-    let target = plan_dml_target(txn, table_id, table, &def, filter, returning.is_none())?;
-    if let Some(ret_items) = returning {
+    let has_parent_refs = fk::has_referencing_fks(txn, table_id);
+    let target = plan_dml_target(
+        txn,
+        table_id,
+        table,
+        &def,
+        filter,
+        returning.is_none() && !has_parent_refs,
+    )?;
+    if returning.is_some() || has_parent_refs {
         let rows = match target {
             DmlTarget::Empty => Vec::new(),
             DmlTarget::RowIds(ids) => {
@@ -2578,12 +2655,19 @@ fn exec_delete(
                 deleted_rows
             }
             DmlTarget::RowScan { .. } => {
-                unreachable!("allow_row_scan is false when returning is Some")
+                unreachable!("allow_row_scan is false when returning or referencing FKs exist")
             }
         };
-        return Ok(SqlResult::Query(project_returning_rows(
-            &def, ret_items, &rows, params,
-        )?));
+        if has_parent_refs && !rows.is_empty() {
+            fk::enforce_parent_delete(txn, table_id, &def, &rows, 0)?;
+        }
+        return if let Some(ret_items) = returning {
+            Ok(SqlResult::Query(project_returning_rows(
+                &def, ret_items, &rows, params,
+            )?))
+        } else {
+            Ok(SqlResult::Affected(rows.len()))
+        };
     }
     let affected = match target {
         DmlTarget::Empty => 0,

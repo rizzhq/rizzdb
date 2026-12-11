@@ -95,6 +95,16 @@ impl PgClient {
         self.read_until_ready()
     }
 
+    fn read_msg(&mut self) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        self.stream.read_exact(&mut hdr).expect("read msg header");
+        let tag = hdr[0];
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        self.stream.read_exact(&mut body).expect("read msg body");
+        (tag, body)
+    }
+
     fn terminate(mut self) {
         self.send_msg(b'X', &[]);
         let _ = self.stream.flush();
@@ -1715,6 +1725,114 @@ fn pgwire_on_conflict_and_returning_simple_and_extended() {
     let bad = c.query("INSERT INTO kv VALUES ('c', 1) ON CONFLICT (v) DO NOTHING");
     assert_eq!(bad.errors.len(), 1, "{bad:?}");
     assert_eq!(bad.errors[0].0, "42P10");
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_foreign_keys_sqlstate_and_copy() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    assert!(
+        c.query("CREATE TABLE parents (id INT PRIMARY KEY, name TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query(
+            "CREATE TABLE children_restrict (
+                id INT PRIMARY KEY,
+                parent_id INT REFERENCES parents(id) ON DELETE RESTRICT
+            )"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        c.query(
+            "CREATE TABLE children_cascade (
+                id INT PRIMARY KEY,
+                parent_id INT REFERENCES parents(id) ON DELETE CASCADE
+            )"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        c.query("INSERT INTO parents VALUES (1, 'p1'), (2, 'p2')")
+            .errors
+            .is_empty()
+    );
+
+    // 1. Child INSERT with missing parent returns SQLSTATE 23503.
+    let bad_ins = c.query("INSERT INTO children_restrict VALUES (10, 999)");
+    assert_eq!(bad_ins.errors.len(), 1, "{bad_ins:?}");
+    assert_eq!(bad_ins.errors[0].0, "23503");
+
+    // 2. Valid child rows + parent DELETE RESTRICT returns SQLSTATE 23503.
+    assert!(
+        c.query("INSERT INTO children_restrict VALUES (10, 1)")
+            .errors
+            .is_empty()
+    );
+    let bad_del = c.query("DELETE FROM parents WHERE id = 1");
+    assert_eq!(bad_del.errors.len(), 1, "{bad_del:?}");
+    assert_eq!(bad_del.errors[0].0, "23503");
+
+    // 3. CASCADE delete removes child rows.
+    assert!(
+        c.query("INSERT INTO children_cascade VALUES (20, 2), (21, 2)")
+            .errors
+            .is_empty()
+    );
+    let ok_del = c.query("DELETE FROM parents WHERE id = 2");
+    assert!(ok_del.errors.is_empty(), "{ok_del:?}");
+    let rem = c.query("SELECT COUNT(*) FROM children_cascade");
+    assert_eq!(rem.rows, vec![vec![Some("0".to_owned())]]);
+
+    // 4. COPY FROM STDIN validates FKs and rolls back atomically with SQLSTATE 23503.
+    let mut q = Vec::from(&b"COPY children_cascade FROM STDIN\0"[..]);
+    c.send_msg(b'Q', &q);
+    c.stream.flush().unwrap();
+    // Expect CopyInResponse ('G').
+    let (tag, _) = c.read_msg();
+    assert_eq!(tag, b'G');
+    c.send_msg(b'd', b"30\t1\n31\t999\n");
+    c.send_msg(b'c', &[]);
+    c.stream.flush().unwrap();
+    let copy_err = c.read_until_ready();
+    assert_eq!(copy_err.errors.len(), 1, "{copy_err:?}");
+    assert_eq!(copy_err.errors[0].0, "23503");
+    let rem = c.query("SELECT COUNT(*) FROM children_cascade");
+    assert_eq!(rem.rows, vec![vec![Some("0".to_owned())]]);
+
+    // Valid COPY into FK table succeeds.
+    q.clear();
+    q.extend_from_slice(b"COPY children_cascade FROM STDIN\0");
+    c.send_msg(b'Q', &q);
+    c.stream.flush().unwrap();
+    let (tag, _) = c.read_msg();
+    assert_eq!(tag, b'G');
+    c.send_msg(b'd', b"30\t1\n31\t\\N\n");
+    c.send_msg(b'c', &[]);
+    c.stream.flush().unwrap();
+    let copy_ok = c.read_until_ready();
+    assert!(copy_ok.errors.is_empty(), "{copy_ok:?}");
+    assert_eq!(copy_ok.commands, vec!["COPY 2"]);
 
     c.terminate();
     handle.shutdown().unwrap();

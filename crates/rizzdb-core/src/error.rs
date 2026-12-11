@@ -310,6 +310,13 @@ pub enum Error {
     /// A savepoint or transaction-control command requires an active transaction (`ADR-0056`;
     /// SQLSTATE `25P01`).
     NoActiveTransaction,
+    /// A row write or DDL operation violated a `FOREIGN KEY` constraint (`ADR-0056`; SQLSTATE `23503`).
+    ForeignKeyViolation {
+        /// Table name.
+        table: String,
+        /// Constraint name.
+        constraint: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -452,6 +459,12 @@ impl std::fmt::Display for Error {
                 write!(f, "savepoint \"{name}\" does not exist")
             }
             Self::NoActiveTransaction => f.write_str("no active transaction"),
+            Self::ForeignKeyViolation { table, constraint } => {
+                write!(
+                    f,
+                    "update or delete on or insert into \"{table}\" violates foreign key constraint \"{constraint}\""
+                )
+            }
         }
     }
 }

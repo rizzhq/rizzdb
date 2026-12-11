@@ -1891,3 +1891,452 @@ fn dml_returning_on_insert_update_delete() {
     // Aggregates are rejected in RETURNING.
     assert!(execute_sql(&engine, "DELETE FROM items WHERE id = 2 RETURNING COUNT(*)").is_err());
 }
+
+#[test]
+fn dml_foreign_keys_enforcement_and_persistence() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(9401));
+    {
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        // DDL validation errors: missing parent, non-unique parent column, type mismatch, arity.
+        execute_sql(
+            &engine,
+            "CREATE TABLE orgs (id INT PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
+        )
+        .unwrap();
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad1 (id INT PRIMARY KEY, o INT REFERENCES nonexistent(id))"
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad2 (id INT PRIMARY KEY, t TEXT REFERENCES orgs(title))"
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad3 (id INT PRIMARY KEY, o TEXT REFERENCES orgs(id))"
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad4 (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES orgs(id))"
+            )
+            .is_err()
+        );
+
+        // Single-column FK (RESTRICT/NO ACTION, CASCADE, SET NULL on DELETE and UPDATE via UNIQUE).
+        execute_sql(
+            &engine,
+            "CREATE TABLE teams (
+                id INT PRIMARY KEY,
+                org_id INT REFERENCES orgs(id) ON DELETE RESTRICT,
+                org_code TEXT REFERENCES orgs(code) ON UPDATE CASCADE ON DELETE SET NULL
+            )",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE members (
+                id INT PRIMARY KEY,
+                team_id INT REFERENCES teams(id) ON DELETE CASCADE
+            )",
+        )
+        .unwrap();
+        // Composite FK with explicit constraint name and MATCH SIMPLE NULL semantics.
+        execute_sql(
+            &engine,
+            "CREATE TABLE region_codes (
+                country TEXT NOT NULL,
+                code INT NOT NULL,
+                label TEXT,
+                PRIMARY KEY (country, code)
+            )",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE addresses (
+                id INT PRIMARY KEY,
+                country TEXT,
+                code INT,
+                CONSTRAINT fk_addr_region FOREIGN KEY (country, code)
+                    REFERENCES region_codes (country, code) ON DELETE RESTRICT
+            )",
+        )
+        .unwrap();
+        // Self-referencing FK with CASCADE.
+        execute_sql(
+            &engine,
+            "CREATE TABLE nodes (
+                id INT PRIMARY KEY,
+                parent_id INT REFERENCES nodes(id) ON DELETE CASCADE
+            )",
+        )
+        .unwrap();
+
+        execute_sql(
+            &engine,
+            "INSERT INTO orgs VALUES (1, 'acme', 'Acme'), (2, 'beta', 'Beta')",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO teams VALUES (10, 1, 'acme'), (20, 2, 'beta'), (30, NULL, NULL)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO members VALUES (100, 10), (101, 10)").unwrap();
+
+        // Child INSERT violation returns ForeignKeyViolation and rolls back multi-row INSERT.
+        let err = execute_sql(
+            &engine,
+            "INSERT INTO teams VALUES (40, 1, 'acme'), (41, 999, 'acme')",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+            "expected ForeignKeyViolation, got {err:?}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT COUNT(*) FROM teams"),
+            vec![vec![Value::Int64(3)]]
+        );
+
+        // ON CONFLICT DO UPDATE violating child FK rolls back atomically.
+        let err = execute_sql(
+            &engine,
+            "INSERT INTO teams VALUES (10, 999, 'acme')
+             ON CONFLICT (id) DO UPDATE SET org_id = EXCLUDED.org_id",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            rizzdb_core::Error::ForeignKeyViolation { .. }
+        ));
+        assert_eq!(
+            query_rows(&engine, "SELECT org_id FROM teams WHERE id = 10"),
+            vec![vec![Value::Int64(1)]]
+        );
+
+        // Parent UPDATE on UNIQUE `code` triggers ON UPDATE CASCADE into `teams.org_code`.
+        execute_sql(&engine, "UPDATE orgs SET code = 'acme2' WHERE id = 1").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id, org_code FROM teams WHERE id = 10"),
+            vec![vec![Value::Int64(10), Value::text("acme2")]]
+        );
+
+        // Parent ON CONFLICT DO UPDATE on UNIQUE `code` also triggers ON UPDATE CASCADE.
+        execute_sql(
+            &engine,
+            "INSERT INTO orgs VALUES (1, 'acme3', 'Acme')
+             ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id, org_code FROM teams WHERE id = 10"),
+            vec![vec![Value::Int64(10), Value::text("acme3")]]
+        );
+
+        // Parent DELETE with RESTRICT fails with ForeignKeyViolation and preserves parent row.
+        let err = execute_sql(&engine, "DELETE FROM orgs WHERE id = 1").unwrap_err();
+        assert!(matches!(
+            err,
+            rizzdb_core::Error::ForeignKeyViolation { .. }
+        ));
+        assert_eq!(
+            query_rows(&engine, "SELECT COUNT(*) FROM orgs"),
+            vec![vec![Value::Int64(2)]]
+        );
+
+        // Deleting team 10 cascades to members 100 and 101.
+        execute_sql(&engine, "DELETE FROM teams WHERE id = 10").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT COUNT(*) FROM members"),
+            vec![vec![Value::Int64(0)]]
+        );
+        // Now org 1 has no referencing teams and can be deleted.
+        execute_sql(&engine, "DELETE FROM orgs WHERE id = 1").unwrap();
+
+        // Clear org_id on team 20 (leaving org_code = 'beta'), then DELETE org 2 -> SET NULL on org_code.
+        execute_sql(&engine, "UPDATE teams SET org_id = NULL WHERE id = 20").unwrap();
+        execute_sql(&engine, "DELETE FROM orgs WHERE id = 2").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT org_id, org_code FROM teams WHERE id = 20"),
+            vec![vec![Value::Null, Value::Null]]
+        );
+
+        // Composite FK + MATCH SIMPLE (partial NULL passes, non-null invalid fails with named constraint).
+        execute_sql(
+            &engine,
+            "INSERT INTO region_codes VALUES ('US', 1, 'East'), ('CZ', 2, 'Prague')",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO addresses VALUES (1, 'US', 1), (2, 'NOPE', NULL), (3, NULL, 999)",
+        )
+        .unwrap();
+        let err = execute_sql(&engine, "INSERT INTO addresses VALUES (4, 'US', 99)").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rizzdb_core::Error::ForeignKeyViolation { ref constraint, .. }
+                if constraint == "fk_addr_region"
+            ),
+            "expected named fk_addr_region violation, got {err:?}"
+        );
+
+        // Self-referencing FK: out-of-order multi-row INSERT, self-cycle (10, 10), and recursive CASCADE delete.
+        execute_sql(
+            &engine,
+            "INSERT INTO nodes VALUES (2, 1), (3, 2), (1, NULL), (10, 10)",
+        )
+        .unwrap();
+        execute_sql(&engine, "DELETE FROM nodes WHERE id = 1").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id, parent_id FROM nodes ORDER BY id"),
+            vec![vec![Value::Int64(10), Value::Int64(10)]]
+        );
+        // Deleting self-referencing cycle row succeeds.
+        execute_sql(&engine, "DELETE FROM nodes WHERE id = 10").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT COUNT(*) FROM nodes"),
+            vec![vec![Value::Int64(0)]]
+        );
+
+        // SET NULL into a NOT NULL or CHECK-violating column aborts parent delete atomically.
+        execute_sql(&engine, "CREATE TABLE p_nn (id INT PRIMARY KEY)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE c_nn (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES p_nn(id) ON DELETE SET NULL)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO p_nn VALUES (1)").unwrap();
+        execute_sql(&engine, "INSERT INTO c_nn VALUES (10, 1)").unwrap();
+        assert!(execute_sql(&engine, "DELETE FROM p_nn WHERE id = 1").is_err());
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM p_nn"),
+            vec![vec![Value::Int64(1)]]
+        );
+
+        // DDL dependency guards: DROP TABLE, TRUNCATE, DROP COLUMN, DROP INDEX on referenced target fail.
+        assert!(matches!(
+            execute_sql(&engine, "DROP TABLE orgs"),
+            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "TRUNCATE orgs"),
+            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "ALTER TABLE orgs DROP COLUMN code"),
+            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "ALTER TABLE teams DROP COLUMN org_id"),
+            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+        ));
+        // Self-referencing table CAN be truncated and dropped.
+        execute_sql(&engine, "TRUNCATE nodes").unwrap();
+        execute_sql(&engine, "DROP TABLE nodes").unwrap();
+
+        // Explicit transaction rollback on single-row FK violation leaves earlier txn writes intact.
+        {
+            let mut tx = engine.begin();
+            execute_sql_in_txn(&mut tx, "INSERT INTO orgs VALUES (5, 'five', 'Five')").unwrap();
+            let err = execute_sql_in_txn(&mut tx, "INSERT INTO teams VALUES (50, 9999, 'five')")
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                rizzdb_core::Error::ForeignKeyViolation { .. }
+            ));
+            // Valid insert referencing uncommitted parent row in the same txn succeeds!
+            execute_sql_in_txn(&mut tx, "INSERT INTO teams VALUES (51, 5, 'five')").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM teams WHERE id >= 50 ORDER BY id"),
+            vec![vec![Value::Int64(51)]]
+        );
+
+        engine.checkpoint_flushing().unwrap();
+    }
+
+    // Reopen from VFS: catalog v4 FK definitions must persist and continue enforcing!
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    assert!(matches!(
+        execute_sql(&reopened, "INSERT INTO teams VALUES (99, 8888, NULL)"),
+        Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&reopened, "DELETE FROM orgs WHERE id = 5"),
+        Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+    ));
+    execute_sql(&reopened, "UPDATE orgs SET code = 'five_new' WHERE id = 5").unwrap();
+    assert_eq!(
+        query_rows(&reopened, "SELECT org_code FROM teams WHERE id = 51"),
+        vec![vec![Value::text("five_new")]]
+    );
+}
+
+#[test]
+fn dml_foreign_keys_differential_vs_sqlite() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(9402));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    let stmts: &[&str] = &[
+        "CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE)",
+        "CREATE TABLE c_restrict (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE RESTRICT)",
+        "CREATE TABLE c_cascade (id INT PRIMARY KEY, pcode TEXT REFERENCES p(code) ON UPDATE CASCADE ON DELETE CASCADE)",
+        "CREATE TABLE c_setnull (id INT PRIMARY KEY, pcode TEXT REFERENCES p(code) ON UPDATE SET NULL ON DELETE SET NULL)",
+        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT REFERENCES c_cascade(id) ON DELETE CASCADE)",
+        "CREATE TABLE tree (id INT PRIMARY KEY, pid INT REFERENCES tree(id) ON DELETE CASCADE)",
+        "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "INSERT INTO c_restrict VALUES (1, 1), (2, NULL)",
+        "INSERT INTO c_restrict VALUES (3, 99)", // error
+        "INSERT INTO c_cascade VALUES (10, 'a'), (20, 'b')",
+        "INSERT INTO c_cascade VALUES (30, 'missing')", // error
+        "INSERT INTO c_setnull VALUES (100, 'a'), (200, 'b'), (300, NULL)",
+        "INSERT INTO gc VALUES (1000, 10), (2000, 20)",
+        "INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 1)",
+        "INSERT INTO tree VALUES (5, 999)", // error
+        // DELETE p(1) blocked by c_restrict
+        "DELETE FROM p WHERE id = 1",
+        // UPDATE p(2).code -> 'b2': cascades to c_cascade(20), sets NULL in c_setnull(200)
+        "UPDATE p SET code = 'b2' WHERE id = 2",
+        // DELETE p(2): cascades to c_cascade(20) -> gc(2000); c_setnull(200) already NULL
+        "DELETE FROM p WHERE id = 2",
+        // Clear c_restrict(1) -> DELETE p(1): cascades to c_cascade(10) -> gc(1000), sets NULL in c_setnull(100)
+        "UPDATE c_restrict SET pid = NULL WHERE id = 1",
+        "DELETE FROM p WHERE id = 1",
+        // Self-referencing tree cascade delete
+        "DELETE FROM tree WHERE id = 2",
+        // Invalid child UPDATE rejected
+        "UPDATE c_restrict SET pid = 42 WHERE id = 2",
+    ];
+
+    let mut rizz_outcomes = Vec::with_capacity(stmts.len());
+    for &sql in stmts {
+        rizz_outcomes.push(execute_sql(&engine, sql).is_ok());
+    }
+
+    let queries: &[&str] = &[
+        "SELECT id, code FROM p ORDER BY id",
+        "SELECT id, pid FROM c_restrict ORDER BY id",
+        "SELECT id, pcode FROM c_cascade ORDER BY id",
+        "SELECT id, pcode FROM c_setnull ORDER BY id",
+        "SELECT id, cid FROM gc ORDER BY id",
+        "SELECT id, pid FROM tree ORDER BY id",
+    ];
+    let rizz_tables: Vec<Vec<Vec<String>>> = queries
+        .iter()
+        .map(|q| {
+            query_rows(&engine, q)
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|v| match v {
+                            Value::Null => "NULL".to_owned(),
+                            Value::Int64(n) => n.to_string(),
+                            Value::Text(s) => s.to_string(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+
+    // Run the exact same DDL, DML, and final SELECTs on SQLite with PRAGMA foreign_keys = ON.
+    let py = r#"
+import json, sqlite3, sys
+data = json.load(sys.stdin)
+c = sqlite3.connect(":memory:")
+c.execute("PRAGMA foreign_keys = ON")
+outcomes = []
+for sql in data["stmts"]:
+    try:
+        c.execute(sql)
+        outcomes.append(True)
+    except Exception:
+        outcomes.append(False)
+tables = []
+for q in data["queries"]:
+    rows = []
+    for r in c.execute(q).fetchall():
+        rows.append(["NULL" if v is None else str(v) for v in r])
+    tables.append(rows)
+print(json.dumps({"outcomes": outcomes, "tables": tables}))
+"#;
+    let payload = format!("{{\"stmts\":{:?},\"queries\":{:?}}}", stmts, queries);
+    #[allow(clippy::disallowed_methods)]
+    let mut child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn python3 sqlite3");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "sqlite3 oracle failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let expected_outcomes_json = format!(
+        "\"outcomes\": [{}]",
+        rizz_outcomes
+            .iter()
+            .map(|b| if *b { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(
+        stdout.contains(&expected_outcomes_json),
+        "RizzDB vs SQLite FK statement outcomes differed!\nrizz={rizz_outcomes:?}\nsqlite={stdout}"
+    );
+    let expected_tables_json = format!(
+        "\"tables\": [{}]",
+        rizz_tables
+            .iter()
+            .map(|t| {
+                format!(
+                    "[{}]",
+                    t.iter()
+                        .map(|r| format!(
+                            "[{}]",
+                            r.iter()
+                                .map(|c| format!("{c:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(
+        stdout.contains(&expected_tables_json),
+        "RizzDB vs SQLite FK final table state differed!\nrizz={expected_tables_json}\nsqlite={stdout}"
+    );
+}

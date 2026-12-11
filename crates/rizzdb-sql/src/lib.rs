@@ -21,8 +21,9 @@ pub use describe::{
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
 pub use parser::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
-    JoinClause, MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, SelectItem, SelectStmt,
-    SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
+    JoinClause, MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey,
+    SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef,
+    parse_sql, parse_sql_expr,
 };
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.

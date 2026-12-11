@@ -3,7 +3,7 @@ id: ADR-0056
 title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
 status: accepted
 created: 2026-12-11
-issues: [ISS-fwmy]
+issues: [ISS-fwmy, ISS-47m6]
 ---
 
 # ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
@@ -53,4 +53,18 @@ catalog records (versions 1 and 2) must remain readable without migration.
   `FOREIGN KEY` constraints) can extend `TableConstraints` cleanly.
 - `CHECK` enforcement happens in the SQL / `COPY` write paths (raw `Txn::insert` callers bypass SQL
   expression evaluation by design, keeping `rizzdb-txn` independent of `rizzdb-query`).
+
+## Amendments
+
+### 2026-12-11, ISS-47m6
+
+Extended `TableConstraints` with `foreign_keys: Vec<ForeignKeyConstraint>` (`name`, `columns`,
+`parent_table: TableId`, `parent_columns`, `on_delete`, `on_update` with
+`ForeignKeyAction::{Restrict, Cascade, SetNull}`) and added additive `CATALOG_KIND_VERSION_4 = 4`
+in `crates/rizzdb-log/src/codec.rs` (v1/v2/v3 records remain byte-identical when `foreign_keys` is
+empty). Self-referencing foreign keys use sentinel `TableId::new(u32::MAX)` before table-ID
+allocation, rewritten to the assigned `TableId` in `Engine::create_table_with_options`. Referential
+integrity is enforced transactionally under MVCC snapshot isolation across `INSERT`, `UPDATE`,
+`DELETE`, `ON CONFLICT DO UPDATE`, and `COPY FROM STDIN`, failing with `Error::ForeignKeyViolation`
+(PostgreSQL SQLSTATE `23503`).
 
