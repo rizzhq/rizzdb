@@ -191,6 +191,38 @@ class CloseoutPlanTest(unittest.TestCase):
         )
         assert cold_warn is not None
         self.assertIn("--pre-push (cold)", cold_warn)
+        # Root-crate edit where clippy was cached but rustdoc/doctests recompiled is classified cold.
+        self.assertIsNone(
+            mod.budget_warning(
+                "fast",
+                165.0,
+                {
+                    "clippy (all targets)": 2.0,
+                    "rustdoc (default)": 22.0,
+                    "doctests": 38.0,
+                    "nextest (ci)": 95.0,
+                },
+                junit_cpu_s=85.0,
+            )
+        )
+        # Pre-push where clippy was cached but nextest recompiled test binaries is classified cold.
+        self.assertIsNone(
+            mod.budget_warning(
+                "pre-push",
+                120.0,
+                {"clippy (all targets)": 1.5, "nextest (ci)": 115.0},
+                junit_cpu_s=75.0,
+            )
+        )
+        # Genuine warm test slowdown (nextest wall <= junit_cpu_s) still triggers the warm notice.
+        warm_test_warn = mod.budget_warning(
+            "pre-push",
+            92.0,
+            {"clippy (all targets)": 1.5, "nextest (ci)": 88.0},
+            junit_cpu_s=120.0,
+        )
+        assert warm_test_warn is not None
+        self.assertIn("--pre-push (warm)", warm_test_warn)
         # Full mode has no local cap.
         self.assertIsNone(mod.budget_warning("full", 1200.0, {"nextest (workspace)": 600.0}))
 

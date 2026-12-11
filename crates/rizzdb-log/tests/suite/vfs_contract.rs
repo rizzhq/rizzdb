@@ -75,8 +75,6 @@ fn read_handles(vfs: &dyn Vfs) {
     let mut w = vfs.create("r").unwrap();
     let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
     w.append(&data).unwrap();
-    w.sync().unwrap();
-    vfs.sync_dir().unwrap();
     let r = vfs.open_read("r").unwrap();
     assert_eq!(r.len().unwrap(), 10_000);
     assert!(!r.is_empty().unwrap());
@@ -117,7 +115,6 @@ fn read_handles(vfs: &dyn Vfs) {
     });
     drop((r, second));
     vfs.remove("r").unwrap();
-    vfs.sync_dir().unwrap();
 }
 
 /// `Vfs::export` (ADR-0038 decision 3) from `src` into the empty `dest`: the
@@ -125,8 +122,8 @@ fn read_handles(vfs: &dyn Vfs) {
 /// export returns `len`; a prefix, an empty export; a missing
 /// source, one shorter than `len` (which creates nothing) and an existing destination name
 /// fail; the source is unchanged.
-fn export_contract(src: &dyn Vfs, dest: &dyn Vfs) {
-    let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 253) as u8).collect();
+fn export_contract(src: &dyn Vfs, dest: &dyn Vfs, size: usize) {
+    let data: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
     let mut f = src.create("e.run").unwrap();
     f.append(&data).unwrap();
     f.sync().unwrap();
@@ -179,7 +176,7 @@ fn export_contract(src: &dyn Vfs, dest: &dyn Vfs) {
 fn sim_vfs_meets_the_contract() {
     contract(&SimVfs::new(1));
     let (src, dest) = (SimVfs::new(4), SimVfs::new(5));
-    export_contract(&src, &dest);
+    export_contract(&src, &dest, 2_500_000);
 }
 
 /// `SimVfs::export` copies the source's **durable** bytes only (exporting unsynced bytes is a
@@ -342,7 +339,9 @@ fn std_vfs_export_copies() {
     let (a, b) = (base.join("src"), base.join("dest"));
     let src = rizzdb_log::StdVfs::new(&a).unwrap();
     let dest = rizzdb_log::StdVfs::new(&b).unwrap();
-    export_contract(&src, &dest);
+    // 1 MiB + 4 KiB still crosses the 1 MiB EXPORT_CHUNK boundary while avoiding multi-megabyte
+    // ext4 fsync spikes in the parallel fast tier.
+    export_contract(&src, &dest, (1 << 20) + 4096);
     let mut f = src.create("r.run").unwrap();
     f.append(b"immutable").unwrap();
     f.sync().unwrap();

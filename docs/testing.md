@@ -42,6 +42,13 @@ Actions runners with `rust-cache` + `mold`):
 | **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` + JUnit timing budget check |
 | **Full closeout** | `scripts/check-closeout.py` / `nightly.yml` | No hard local cap | — | Full uncapped matrix: per-crate checks, `rustdoc --all-features`, `loom`, `check-bench-plain`, `clippy --release`, `nextest --workspace`, release differentials, `lsm-tiny`, `storage-column` |
 
+On 2-vCPU cloud devboxes where the harness enforces a `600 s` per-command wall-clock cap, uncapped
+debug `cargo nextest run --workspace` (`~18–20 min`) exceeds a single command budget. Run
+`scripts/check-closeout.py --fast` and `scripts/check-closeout.py --differentials` (plus targeted
+`loom` or per-package `nextest` sweeps as needed) locally, and delegate the full uncapped
+`full`/`lsm-tiny`/`storage-column` matrices to hosted 4-vCPU `gh workflow run nightly.yml` (or
+resume local `scripts/check-closeout.py --from STEP`).
+
 ### Fast-tier randomized sampling vs. full sweeps
 - On the fast push gate (`scripts/check-closeout.py --pre-push` / `--fast` and `.github/workflows/ci.yml`),
   `nextest (ci)` defaults to `PROPTEST_CASES=32` and `RIZZDB_SEED_CAP=1` (unless explicitly overridden

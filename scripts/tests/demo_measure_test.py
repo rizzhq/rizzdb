@@ -149,15 +149,22 @@ class Server(ThreadingHTTPServer):
 
 
 class Run(unittest.TestCase):
-    def setUp(self):
-        self.srv = Server(("127.0.0.1", 0), FakeDemo)
-        threading.Thread(
-            target=lambda: self.srv.serve_forever(poll_interval=0.005),
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = Server(("127.0.0.1", 0), FakeDemo)
+        cls._thread = threading.Thread(
+            target=lambda: cls.srv.serve_forever(poll_interval=0.005),
             daemon=True,
-        ).start()
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self.srv.shutdown)
-        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        )
+        cls._thread.start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
@@ -170,7 +177,11 @@ class Run(unittest.TestCase):
 
     def test_e3_e4_e5_against_a_running_instance(self):
         path = self.tmp / "r.json"
-        with mock.patch.object(dm, "BURSTS", 1), mock.patch.object(dm, "SAMPLE_S", 0.01):
+        with (
+            mock.patch.object(dm, "BURSTS", 1),
+            mock.patch.object(dm, "E3_READINGS", 1),
+            mock.patch.object(dm, "SAMPLE_S", 0.01),
+        ):
             rc, text = self.run_main("run", "--target", "url", "--base", self.base,
                                      "--only", "E3,E4,E5", "--out", str(path))
             expected_bursts = dm.BURSTS
