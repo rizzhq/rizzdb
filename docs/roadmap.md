@@ -17,14 +17,24 @@ scripts/records.py issue next                       # what to work on
 
 ## Next
 
+- [MS-0021 — Review P0 fixes, core correctness and server hardening](milestones/0021-review-p0-fixes-core-correctness-and-server.md):
+  fix the 5 reproduced P0 defects from the 2026-12-11 review (`ISS-t4bf`, `ISS-rsef`, `ISS-0zdm`,
+  `ISS-d3zt`), SCRAM-SHA-256 & default server limits, exact `DECIMAL` & statement rollback
+  (`ISS-njcv`), and push-gate mutation killers + wide SQL differentials (`ISS-57jg`).
 - [MS-0020 — PostgreSQL SQL and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
-  `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `pg_catalog` &
-  `information_schema` introspection (`ISS-c4ve`), views / set operations / `WITH RECURSIVE`
-  (`ISS-hxbe`), and window functions (`ISS-tqcm`).
+  `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), ordinary SQL
+  breadth (`ISS-ts8q`), `pg_catalog` & `information_schema` introspection (`ISS-c4ve`),
+  `COPY FROM STDIN` (`ISS-e62k`), streaming pgwire & pooler compatibility (`ISS-2wpb`), views /
+  set operations / `WITH RECURSIVE` (`ISS-hxbe`), and window functions (`ISS-tqcm`).
+- [MS-0022 — Production hosted-server demo on GCP Kubernetes and PG+extensions parity](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
+  true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS tie-breaker & JSON/checkout perf fixes
+  (`ISS-t53m`, `ISS-egeb`), decouple `demo-shop` + OTel onto standalone `rizzdb-server` over
+  pgwire (`ISS-gax7`), K8s probes/graceful shutdown/GCS backups (`ISS-g798`), and production GCP
+  Kubernetes (GKE) deployment (`ISS-c30j`).
 - [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel scan execution (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
   `ISS-0105`), whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`),
-  partitions, replication.
+  partitions (`ISS-0020`), primary-follower replication (`ISS-0021`).
 
 ## Later
 

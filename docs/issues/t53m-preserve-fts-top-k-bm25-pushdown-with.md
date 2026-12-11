@@ -3,6 +3,7 @@ id: ISS-t53m
 title: "Preserve FTS Top-K BM25 pushdown with deterministic tie-breaker ORDER BY bm25() DESC, id ASC"
 status: planned
 priority: P2
+milestone: MS-0022
 depends: []
 created: 2026-12-11
 ---
