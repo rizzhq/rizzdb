@@ -2658,3 +2658,88 @@ fn sql_union_correlated_subqueries_regex_and_generate_series() {
         vec![vec![Value::text("Alpha")], vec![Value::text("Gamma")]]
     );
 }
+
+#[test]
+fn orm_dialect_extensions_limit_escape_json_and_three_part_refs() {
+    let vfs = Arc::new(SimVfs::new(5703));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // SERIAL type alias + string-literal DEFAULT coercion (SQLAlchemy server_default pattern).
+    execute_sql(
+        &engine,
+        "CREATE TABLE public.accounts ( \
+            id SERIAL PRIMARY KEY, \
+            tag VARCHAR(64) NOT NULL, \
+            age BIGINT DEFAULT '21' NOT NULL, \
+            bal NUMERIC(10, 2) DEFAULT '12.50' NOT NULL \
+         )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO public.accounts (id, tag) VALUES (1, 'pg_alpha'), (2, 'pg_beta'), (3, 'public_ok')",
+    )
+    .unwrap();
+    let def_rows = query_rows(
+        &engine,
+        "SELECT id, age, bal FROM public.accounts ORDER BY id",
+    );
+    assert_eq!(def_rows.len(), 3);
+    assert_eq!(def_rows[0][1], Value::Int64(21));
+    assert_eq!(def_rows[0][2].format_text().unwrap(), "12.50");
+
+    // Parameterized LIMIT $1 OFFSET $2 and expression LIMIT/OFFSET.
+    let prep = rizzdb_query::sql::prepare_sql(
+        "SELECT public.accounts.id FROM public.accounts ORDER BY public.accounts.id LIMIT $1 OFFSET $2",
+    )
+    .unwrap();
+    let ro = engine.begin();
+    let desc = prep.describe(&ro).unwrap();
+    assert_eq!(
+        desc.param_types,
+        vec![
+            Some(rizzdb_core::DataType::Int64),
+            Some(rizzdb_core::DataType::Int64),
+        ]
+    );
+    let paged = prep
+        .query(&ro, &[Value::Int64(1), Value::Int64(1)])
+        .unwrap()
+        .to_rows();
+    assert_eq!(paged, vec![vec![Value::Int64(2)]]);
+    drop(ro);
+
+    let expr_lim = query_rows(
+        &engine,
+        "SELECT id FROM accounts ORDER BY id OFFSET 1 + 0 LIMIT 1 + 1",
+    );
+    assert_eq!(expr_lim, vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]);
+
+    // LIKE ... ESCAPE and NOT LIKE ... ESCAPE.
+    let esc = query_rows(
+        &engine,
+        "SELECT tag FROM accounts WHERE tag NOT LIKE 'pg/_%' ESCAPE '/' ORDER BY id",
+    );
+    assert_eq!(esc, vec![vec![Value::text("public_ok")]]);
+
+    // 3-part schema.table.column in JOIN ON + constant-folded CAST($1 AS VARCHAR) + to_regtype/to_regclass/json_build_object.
+    let meta = query_rows(
+        &engine,
+        "SELECT pg_catalog.pg_class.relname, \
+                to_regtype('int8'), to_regtype('nonexistent_ext'), \
+                to_regclass('accounts') IS NOT NULL, \
+                json_build_object('tbl', pg_catalog.pg_class.relname, 'n', 2) \
+         FROM pg_catalog.pg_class \
+         JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace \
+         WHERE pg_catalog.pg_class.relkind = 'r'::VARCHAR AND pg_catalog.pg_class.relname = 'accounts'",
+    );
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0][0], Value::text("accounts"));
+    assert_eq!(meta[0][1], Value::Int64(20));
+    assert_eq!(meta[0][2], Value::Null);
+    assert_eq!(meta[0][3], Value::Bool(true));
+    assert_eq!(
+        meta[0][4].format_text().unwrap(),
+        r#"{"n":2,"tbl":"accounts"}"#
+    );
+}

@@ -1951,3 +1951,54 @@ fn pgwire_catalog_and_psql_introspection() {
 
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_show_isolation_level_and_ddl_in_txn() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // SQLAlchemy dialect initialization issues multi-word SHOW TRANSACTION ISOLATION LEVEL.
+    let iso = c.query("show transaction isolation level");
+    assert!(iso.errors.is_empty(), "{iso:?}");
+    assert_eq!(iso.rows, vec![vec![Some("repeatable read".to_owned())]]);
+
+    // ORM migrations (SQLAlchemy create_all, Drizzle, sqlx) execute DDL inside BEGIN...COMMIT.
+    assert!(c.query("BEGIN").errors.is_empty());
+    assert!(
+        c.query("CREATE TABLE parents (id BIGINT PRIMARY KEY)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query(
+            "CREATE TABLE children (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES parents(id) ON DELETE CASCADE)"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(c.query("INSERT INTO parents VALUES (1)").errors.is_empty());
+    assert!(
+        c.query("INSERT INTO children VALUES (10, 1)")
+            .errors
+            .is_empty()
+    );
+    assert!(c.query("COMMIT").errors.is_empty());
+
+    let cnt = c.query("SELECT COUNT(*) FROM children");
+    assert_eq!(cnt.rows, vec![vec![Some("1".to_owned())]]);
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

@@ -849,6 +849,8 @@ fn exec_in_virtual<R: Reader>(
             order_by,
             limit: select.limit,
             offset: select.offset,
+            limit_expr: None,
+            offset_expr: None,
             unions: Vec::new(),
         };
 
@@ -874,6 +876,8 @@ fn exec_union_in_virtual<R: Reader>(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     let first_rs = exec_in_virtual(vreader, &first_branch)?;
@@ -1685,6 +1689,8 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         order_by,
         limit: select.limit,
         offset: select.offset,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     })
 }
@@ -2558,6 +2564,8 @@ fn subst_outer_in_select(
         order_by: sub.order_by.clone(),
         limit: sub.limit,
         offset: sub.offset,
+        limit_expr: sub.limit_expr.clone(),
+        offset_expr: sub.offset_expr.clone(),
         unions: sub
             .unions
             .iter()
@@ -2621,6 +2629,8 @@ fn try_exec_correlated<R: Reader>(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     let base_rows = super::exec_select_core(vreader, &base_select)?.to_rows();
@@ -3100,6 +3110,8 @@ fn try_exec_correlated<R: Reader>(
         order_by: new_order_by,
         limit: select.limit,
         offset: select.offset,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     Ok(Some(super::exec_select_core(vreader, &final_select)?))

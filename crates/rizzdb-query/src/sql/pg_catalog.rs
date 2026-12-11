@@ -118,6 +118,8 @@ enum CatalogView {
     PgPublication = 34,
     PgPublicationRel = 35,
     PgPublicationNamespace = 36,
+    PgOpclass = 37,
+    PgSequence = 38,
 }
 
 impl CatalogView {
@@ -159,6 +161,8 @@ impl CatalogView {
             (None | Some("pg_catalog"), "pg_publication_namespace") => {
                 Some(Self::PgPublicationNamespace)
             }
+            (None | Some("pg_catalog"), "pg_opclass") => Some(Self::PgOpclass),
+            (None | Some("pg_catalog"), "pg_sequence") => Some(Self::PgSequence),
             (Some("information_schema"), "schemata") => Some(Self::InfoSchemata),
             (Some("information_schema"), "tables") => Some(Self::InfoTables),
             (Some("information_schema"), "columns") => Some(Self::InfoColumns),
@@ -218,6 +222,8 @@ impl CatalogView {
             34 => Some(Self::PgPublication),
             35 => Some(Self::PgPublicationRel),
             36 => Some(Self::PgPublicationNamespace),
+            37 => Some(Self::PgOpclass),
+            38 => Some(Self::PgSequence),
             _ => None,
         }
     }
@@ -253,6 +259,8 @@ impl CatalogView {
             Self::PgPublication => "pg_publication",
             Self::PgPublicationRel => "pg_publication_rel",
             Self::PgPublicationNamespace => "pg_publication_namespace",
+            Self::PgOpclass => "pg_opclass",
+            Self::PgSequence => "pg_sequence",
             Self::InfoSchemata => "schemata",
             Self::InfoTables => "tables",
             Self::InfoColumns => "columns",
@@ -604,6 +612,27 @@ impl CatalogView {
             Self::PgPublicationNamespace => {
                 &[("oid", Int64), ("pnpubid", Int64), ("pnnspid", Int64)]
             }
+            Self::PgOpclass => &[
+                ("oid", Int64),
+                ("opcmethod", Int64),
+                ("opcname", Text),
+                ("opcnamespace", Int64),
+                ("opcowner", Int64),
+                ("opcfamily", Int64),
+                ("opcintype", Int64),
+                ("opcdefault", Bool),
+                ("opckeytype", Int64),
+            ],
+            Self::PgSequence => &[
+                ("seqrelid", Int64),
+                ("seqtypid", Int64),
+                ("seqstart", Int64),
+                ("seqincrement", Int64),
+                ("seqmax", Int64),
+                ("seqmin", Int64),
+                ("seqcache", Int64),
+                ("seqcycle", Bool),
+            ],
         }
     }
 
@@ -888,7 +917,7 @@ fn expr_calls_catalog_def_fn(expr: &SqlExpr) -> bool {
         SqlExpr::Func { name, args } => {
             matches!(
                 name.as_str(),
-                "PG_GET_CONSTRAINTDEF" | "PG_GET_INDEXDEF" | "PG_REGCLASS"
+                "PG_GET_CONSTRAINTDEF" | "PG_GET_INDEXDEF" | "PG_REGCLASS" | "TO_REGCLASS"
             ) || args.iter().any(expr_calls_catalog_def_fn)
         }
         SqlExpr::InSubquery { expr, subquery, .. } => {
@@ -1630,6 +1659,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             | CatalogView::PgPublication
             | CatalogView::PgPublicationRel
             | CatalogView::PgPublicationNamespace
+            | CatalogView::PgOpclass
+            | CatalogView::PgSequence
             | CatalogView::InfoViews => Vec::new(),
         }
     }
@@ -2539,10 +2570,37 @@ fn coerce_oid_expr(expr: &SqlExpr) -> SqlExpr {
                 .collect(),
             else_expr: else_expr.as_deref().map(|e| Box::new(coerce_oid_expr(e))),
         },
-        SqlExpr::Func { name, args } => SqlExpr::Func {
-            name: name.clone(),
-            args: args.iter().map(coerce_oid_expr).collect(),
-        },
+        SqlExpr::Func { name, args } => {
+            let new_args: Vec<SqlExpr> = args.iter().map(coerce_oid_expr).collect();
+            if name == "PG_REGCLASS"
+                && new_args.len() == 1
+                && let SqlExpr::Literal(Value::Text(s)) = &new_args[0]
+            {
+                let trimmed = s.trim().trim_matches('"');
+                let bare = trimmed
+                    .strip_prefix("pg_catalog.")
+                    .or_else(|| trimmed.strip_prefix("public."))
+                    .unwrap_or(trimmed);
+                let oid = trimmed
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| lookup_regclass_oid(bare))
+                    .unwrap_or(match bare.to_ascii_lowercase().as_str() {
+                        "pg_class" => 1259,
+                        "pg_attribute" => 1249,
+                        "pg_type" => 1247,
+                        "pg_constraint" => 2606,
+                        "pg_index" => 2610,
+                        "pg_namespace" => 2615,
+                        _ => 0,
+                    });
+                return SqlExpr::Literal(Value::Int64(oid));
+            }
+            SqlExpr::Func {
+                name: name.clone(),
+                args: new_args,
+            }
+        }
         SqlExpr::Agg { func, arg } => SqlExpr::Agg {
             func: *func,
             arg: arg.as_deref().map(|a| Box::new(coerce_oid_expr(a))),

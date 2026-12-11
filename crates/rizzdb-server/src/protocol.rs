@@ -1428,6 +1428,9 @@ fn parse_show_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
     match words.get(1..) {
         Some(["ALL"]) => Ok(ControlCommand::ShowAll),
         Some(["TIME", "ZONE"]) => Ok(ControlCommand::Show("TimeZone".to_owned())),
+        Some(["TRANSACTION", "ISOLATION", "LEVEL"]) => {
+            Ok(ControlCommand::Show("transaction_isolation".to_owned()))
+        }
         Some([_]) => {
             let what = raw
                 .split_whitespace()
@@ -1997,7 +2000,15 @@ fn execute_prepared_sql(
     let disconnect_hook = build_disconnect_hook(state);
     let run = || {
         let mut exec = || {
-            if let Some(tx) = state.txn.as_mut() {
+            if prepared.is_ddl() && state.txn.is_some() {
+                if let Some(tx) = state.txn.take() {
+                    tx.commit()?;
+                }
+                state.savepoints.clear();
+                let res = prepared.execute(&state.engine, params);
+                state.txn = Some(state.session.begin()?);
+                res
+            } else if let Some(tx) = state.txn.as_mut() {
                 prepared.execute_in_txn(tx, params)
             } else {
                 prepared.execute(&state.engine, params)

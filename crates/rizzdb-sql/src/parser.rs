@@ -272,6 +272,10 @@ pub struct SelectStmt {
     pub limit: Option<usize>,
     /// Optional `OFFSET`.
     pub offset: Option<usize>,
+    /// Optional parameterized/expression `LIMIT` (resolved before execution).
+    pub limit_expr: Option<Box<SqlExpr>>,
+    /// Optional parameterized/expression `OFFSET` (resolved before execution).
+    pub offset_expr: Option<Box<SqlExpr>>,
     /// Zero or more chained `UNION [ALL]` branches (`(all, branch)`).
     pub unions: Vec<(bool, SelectStmt)>,
 }
@@ -1015,39 +1019,56 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let limit = if self.eat_kw("LIMIT") {
-            match self.bump() {
-                Some(Token::Int(n)) => {
-                    Some(usize::try_from(n).map_err(|_| self.err("LIMIT out of range"))?)
+        let mut limit = None;
+        let mut limit_expr = None;
+        let mut offset = None;
+        let mut offset_expr = None;
+        loop {
+            if self.eat_kw("LIMIT") {
+                if self.eat_kw("ALL") {
+                    limit = None;
+                    limit_expr = None;
+                } else {
+                    let e = self.parse_expr()?;
+                    match e {
+                        SqlExpr::Literal(Value::Int64(n)) => {
+                            limit = Some(
+                                usize::try_from(n).map_err(|_| self.err("LIMIT out of range"))?,
+                            );
+                        }
+                        SqlExpr::Literal(Value::Null) => {
+                            limit = None;
+                        }
+                        other => {
+                            limit_expr = Some(Box::new(other));
+                        }
+                    }
                 }
-                other => {
-                    return Err(self.err(format!(
-                        "expected non-negative integer after LIMIT, found {other:?}"
-                    )));
+            } else if self.eat_kw("OFFSET") {
+                let e = self.parse_expr()?;
+                match e {
+                    SqlExpr::Literal(Value::Int64(n)) => {
+                        offset =
+                            Some(usize::try_from(n).map_err(|_| self.err("OFFSET out of range"))?);
+                    }
+                    SqlExpr::Literal(Value::Null) => {
+                        offset = None;
+                    }
+                    other => {
+                        offset_expr = Some(Box::new(other));
+                    }
                 }
+                let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
+            } else {
+                break;
             }
-        } else {
-            None
-        };
-
-        let offset = if self.eat_kw("OFFSET") {
-            match self.bump() {
-                Some(Token::Int(n)) => {
-                    Some(usize::try_from(n).map_err(|_| self.err("OFFSET out of range"))?)
-                }
-                other => {
-                    return Err(self.err(format!(
-                        "expected non-negative integer after OFFSET, found {other:?}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
+        }
 
         first.order_by = order_by;
         first.limit = limit;
         first.offset = offset;
+        first.limit_expr = limit_expr;
+        first.offset_expr = offset_expr;
         Ok(first)
     }
 
@@ -1088,6 +1109,8 @@ impl<'a> Parser<'a> {
                 order_by: Vec::new(),
                 limit: None,
                 offset: None,
+                limit_expr: None,
+                offset_expr: None,
                 unions: Vec::new(),
             };
             let mut iter = tuples.into_iter();
@@ -1210,6 +1233,8 @@ impl<'a> Parser<'a> {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            limit_expr: None,
+            offset_expr: None,
             unions: Vec::new(),
         })
     }
@@ -2257,25 +2282,11 @@ impl<'a> Parser<'a> {
             }
             if self.eat_kw("LIKE") {
                 let pattern = self.parse_concat()?;
-                return Ok(SqlExpr::Like {
-                    expr: Box::new(lhs),
-                    pattern: Box::new(pattern),
-                    negated: true,
-                });
+                return self.finish_like(lhs, pattern, false, true);
             }
             if self.eat_kw("ILIKE") {
                 let pattern = self.parse_concat()?;
-                return Ok(SqlExpr::Like {
-                    expr: Box::new(SqlExpr::Func {
-                        name: "LOWER".to_owned(),
-                        args: vec![lhs],
-                    }),
-                    pattern: Box::new(SqlExpr::Func {
-                        name: "LOWER".to_owned(),
-                        args: vec![pattern],
-                    }),
-                    negated: true,
-                });
+                return self.finish_like(lhs, pattern, true, true);
             }
             unreachable!("guarded by peek_next");
         }
@@ -2287,25 +2298,11 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("LIKE") {
             let pattern = self.parse_concat()?;
-            return Ok(SqlExpr::Like {
-                expr: Box::new(lhs),
-                pattern: Box::new(pattern),
-                negated: false,
-            });
+            return self.finish_like(lhs, pattern, false, false);
         }
         if self.eat_kw("ILIKE") {
             let pattern = self.parse_concat()?;
-            return Ok(SqlExpr::Like {
-                expr: Box::new(SqlExpr::Func {
-                    name: "LOWER".to_owned(),
-                    args: vec![lhs],
-                }),
-                pattern: Box::new(SqlExpr::Func {
-                    name: "LOWER".to_owned(),
-                    args: vec![pattern],
-                }),
-                negated: false,
-            });
+            return self.finish_like(lhs, pattern, true, false);
         }
         // PostgreSQL schema-qualified operator syntax: `expr OPERATOR(pg_catalog.~) pattern`.
         if self.eat_kw("OPERATOR") {
@@ -2351,6 +2348,51 @@ impl<'a> Parser<'a> {
             Ok(SqlExpr::Cmp(op, Box::new(lhs), Box::new(rhs)))
         } else {
             Ok(lhs)
+        }
+    }
+
+    fn finish_like(
+        &mut self,
+        lhs: SqlExpr,
+        pattern: SqlExpr,
+        case_insensitive: bool,
+        negated: bool,
+    ) -> Result<SqlExpr> {
+        if self.eat_kw("ESCAPE") {
+            let esc = self.parse_concat()?;
+            let func = SqlExpr::Func {
+                name: if case_insensitive {
+                    "PG_ILIKE_ESCAPE"
+                } else {
+                    "PG_LIKE_ESCAPE"
+                }
+                .to_owned(),
+                args: vec![lhs, pattern, esc],
+            };
+            return Ok(if negated {
+                SqlExpr::Not(Box::new(func))
+            } else {
+                func
+            });
+        }
+        if case_insensitive {
+            Ok(SqlExpr::Like {
+                expr: Box::new(SqlExpr::Func {
+                    name: "LOWER".to_owned(),
+                    args: vec![lhs],
+                }),
+                pattern: Box::new(SqlExpr::Func {
+                    name: "LOWER".to_owned(),
+                    args: vec![pattern],
+                }),
+                negated,
+            })
+        } else {
+            Ok(SqlExpr::Like {
+                expr: Box::new(lhs),
+                pattern: Box::new(pattern),
+                negated,
+            })
         }
     }
 
@@ -2814,8 +2856,21 @@ impl<'a> Parser<'a> {
             self.pos = save;
             let expr = self.parse_expr()?;
             self.expect_kw("AS")?;
+            let is_regclass = self.is_kw("REGCLASS")
+                || (self.is_kw("PG_CATALOG")
+                    && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                    && matches!(
+                        self.tokens.get(self.pos + 2),
+                        Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
+                    ));
             let data_type = self.parse_data_type()?;
             self.expect(&Token::RParen)?;
+            if is_regclass {
+                return Ok(SqlExpr::Func {
+                    name: "PG_REGCLASS".to_owned(),
+                    args: vec![expr],
+                });
+            }
             return Ok(SqlExpr::Cast {
                 expr: Box::new(expr),
                 data_type,
@@ -2897,7 +2952,21 @@ impl<'a> Parser<'a> {
                 args,
             });
         }
-        let col_ref = self.parse_col_ref()?;
+        let mut col_ref = self.parse_col_ref()?;
+        if self.peek() == Some(&Token::Dot)
+            && col_ref.table.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("pg_catalog")
+                    || s.eq_ignore_ascii_case("public")
+                    || s.eq_ignore_ascii_case("information_schema")
+            })
+        {
+            self.pos += 1;
+            let col_name = self.parse_ident()?;
+            col_ref = ColRef {
+                table: Some(col_ref.column),
+                column: col_name,
+            };
+        }
         if self.consume_if(&Token::Dot) {
             // 3+ part dot path: `alias.json_col.key1[.key2...]` (ADR-0049).
             let mut segs = vec![self.parse_ident()?];

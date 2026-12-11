@@ -1244,7 +1244,7 @@ impl DataType {
     pub fn from_sql_name(name: &str) -> Option<Self> {
         match name.to_ascii_uppercase().as_str() {
             "INT" | "INTEGER" | "BIGINT" | "INT64" | "INT2" | "INT4" | "INT8" | "SMALLINT"
-            | "OID" => Some(Self::Int64),
+            | "OID" | "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" => Some(Self::Int64),
             "FLOAT" | "DOUBLE" | "FLOAT64" | "REAL" | "FLOAT4" | "FLOAT8" => Some(Self::Float64),
             "BOOL" | "BOOLEAN" => Some(Self::Bool),
             "TEXT" | "VARCHAR" | "STRING" | "CHAR" | "BPCHAR" | "CHARACTER" | "NAME"
@@ -2321,6 +2321,17 @@ impl Value {
             Value::Int64(x) => Some(*x as f64),
             Value::Float64(f) => Some(f.get()),
             Value::Decimal(d) => Some(d.to_f64()),
+            _ => None,
+        }
+    }
+
+    /// Formats a numeric [`Value`] (`Int64`, finite `Float64`, or `Decimal`) as a JSON number
+    /// literal, keeping `Decimal` dispatch inside `types.rs` (ADR-0026).
+    pub fn format_json_number(&self) -> Option<String> {
+        match self {
+            Value::Int64(n) => Some(n.to_string()),
+            Value::Float64(f) if f.get().is_finite() => Some(f.get().to_string()),
+            Value::Decimal(d) => Some(d.to_string()),
             _ => None,
         }
     }

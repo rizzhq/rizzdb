@@ -116,6 +116,8 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
     let fast_path = match &stmt {
         Statement::Select(s)
             if s.unions.is_empty()
+                && s.limit_expr.is_none()
+                && s.offset_expr.is_none()
                 && s.from.as_ref().is_none_or(|t| t.table_func.is_none())
                 && !pg_catalog::select_references_catalog(s) =>
         {
@@ -231,6 +233,19 @@ impl PreparedSql {
         matches!(
             self.stmt,
             Statement::Checkpoint | Statement::CompactTable { .. }
+        )
+    }
+
+    /// Whether this statement is a DDL statement executed at the engine catalog level.
+    pub fn is_ddl(&self) -> bool {
+        matches!(
+            self.stmt,
+            Statement::CreateTable { .. }
+                | Statement::CreateIndex { .. }
+                | Statement::DropTable { .. }
+                | Statement::DropIndex { .. }
+                | Statement::AlterTable { .. }
+                | Statement::Truncate { .. }
         )
     }
 
@@ -1280,6 +1295,12 @@ impl CompiledTableConstraints {
                 return Ok(v);
             }
             let val = check_finite_float(eval_no_row_expr(expr)?)?;
+            if let Value::Text(s) = &val
+                && dt != rizzdb_core::DataType::Text
+                && let Ok(parsed_val) = dt.parse_value(s)
+            {
+                return Ok(parsed_val);
+            }
             return val.coerce_numeric_literal(dt);
         }
         Ok(def.default_of(cid).clone())
@@ -1591,7 +1612,14 @@ fn build_table_constraints(
             v
         } else {
             let v = check_finite_float(eval_no_row_expr(&parsed)?)?;
-            v.coerce_numeric_literal(col.data_type)?
+            if let Value::Text(s) = &v
+                && col.data_type != rizzdb_core::DataType::Text
+                && let Ok(parsed_val) = col.data_type.parse_value(s)
+            {
+                parsed_val
+            } else {
+                v.coerce_numeric_literal(col.data_type)?
+            }
         };
         if sample != Value::Null && !col.data_type.admits(&sample) {
             return Err(Error::InvalidValue {
@@ -2355,6 +2383,8 @@ fn keys_matching(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     Ok(exec_select(txn, &select)?.to_rows())
@@ -2415,6 +2445,8 @@ fn plan_dml_target(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        limit_expr: None,
+        offset_expr: None,
         unions: Vec::new(),
     };
     if !subquery::select_has_subqueries(&select)
@@ -3334,6 +3366,12 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
             m = m.max(max_param_in_expr(expr));
         }
     }
+    if let Some(le) = &select.limit_expr {
+        m = m.max(max_param_in_expr(le));
+    }
+    if let Some(oe) = &select.offset_expr {
+        m = m.max(max_param_in_expr(oe));
+    }
     for j in &select.joins {
         if let Some(sub) = &j.table.subquery {
             m = m.max(max_param_in_select(sub));
@@ -3566,8 +3604,51 @@ fn subst_table_ref(tr: &TableRef, params: &[Value]) -> Result<TableRef> {
     })
 }
 
+fn select_has_limit_offset_expr(select: &SelectStmt) -> bool {
+    select.limit_expr.is_some()
+        || select.offset_expr.is_some()
+        || select
+            .ctes
+            .iter()
+            .any(|c| select_has_limit_offset_expr(&c.query))
+        || select
+            .unions
+            .iter()
+            .any(|(_, b)| select_has_limit_offset_expr(b))
+        || select
+            .from
+            .as_ref()
+            .and_then(|t| t.subquery.as_deref())
+            .is_some_and(select_has_limit_offset_expr)
+        || select.joins.iter().any(|j| {
+            j.table
+                .subquery
+                .as_deref()
+                .is_some_and(select_has_limit_offset_expr)
+        })
+}
+
+fn eval_limit_offset_expr(expr: &SqlExpr, params: &[Value], clause: &str) -> Result<Option<usize>> {
+    let bound = subst_expr(expr, params)?;
+    let val = eval_no_row_expr(&bound)?;
+    match val {
+        Value::Null => Ok(None),
+        Value::Int64(n) => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| Error::InvalidQuery {
+                message: format!("{clause} must not be negative (got {n})"),
+            }),
+        other => Err(Error::InvalidQuery {
+            message: format!("{clause} expression must evaluate to Int64, got {other:?}"),
+        }),
+    }
+}
+
 fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
-    if params.is_empty() && max_param_in_select(select) == 0 {
+    if params.is_empty()
+        && max_param_in_select(select) == 0
+        && !select_has_limit_offset_expr(select)
+    {
         return Ok(select.clone());
     }
     let mut ctes = Vec::with_capacity(select.ctes.len());
@@ -3621,6 +3702,16 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     for (all, branch) in &select.unions {
         unions.push((*all, subst_select(branch, params)?));
     }
+    let limit = if let Some(le) = &select.limit_expr {
+        eval_limit_offset_expr(le, params, "LIMIT")?
+    } else {
+        select.limit
+    };
+    let offset = if let Some(oe) = &select.offset_expr {
+        eval_limit_offset_expr(oe, params, "OFFSET")?
+    } else {
+        select.offset
+    };
     Ok(SelectStmt {
         ctes,
         distinct: select.distinct,
@@ -3639,8 +3730,10 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             .map(|e| subst_expr(e, params))
             .transpose()?,
         order_by,
-        limit: select.limit,
-        offset: select.offset,
+        limit,
+        offset,
+        limit_expr: None,
+        offset_expr: None,
         unions,
     })
 }
