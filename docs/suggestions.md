@@ -31,3 +31,5 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 ## Open
 
 - 2026-12-11 (ISS-b5rm): scripts/check-closeout.py --fast does not compile-check #[cfg(loom)] or #[cfg(shuttle)] tests, so internal signature changes in rizzdb-txn (like ConflictTable::record) can slip past --fast and fail only in nightly.yml's loom step; consider a fast cargo check --lib --tests under --cfg loom / --cfg shuttle when rizzdb-log/lsm/index/txn change.
+- 2026-12-11 (ISS-z1w5): The cloud image had libpq but no PostgreSQL server. The pgserver Python wrapper rejected the runtime directory ownership even with a private XDG_RUNTIME_DIR, so the review used its bundled initdb and postgres directly. Document a private Unix-socket reference setup for SQL differentials.
+- 2026-12-11 (ISS-z1w5): The compatibility matrix groups LISTEN, UNLISTEN and NOTIFY with supported pool commands even though the wire parser rejects them. Split the capability row and verify matrix examples against the server to avoid misleading application migrations.
