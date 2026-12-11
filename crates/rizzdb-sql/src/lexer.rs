@@ -22,6 +22,10 @@ pub(crate) enum Token {
     LParen,
     /// `)`
     RParen,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
     /// `,`
     Comma,
     /// `.`
@@ -58,6 +62,14 @@ pub(crate) enum Token {
     Gt,
     /// `>=`
     Ge,
+    /// `~` (POSIX regex match, case-sensitive)
+    Tilde,
+    /// `!~` (negated POSIX regex match, case-sensitive)
+    NotTilde,
+    /// `~*` (POSIX regex match, case-insensitive)
+    TildeStar,
+    /// `!~*` (negated POSIX regex match, case-insensitive)
+    NotTildeStar,
     /// Positional parameter placeholder (`$1`, `$2`, ...; 1-based).
     Param(usize),
 }
@@ -117,6 +129,14 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
             b')' => {
                 i += 1;
                 Token::RParen
+            }
+            b'[' => {
+                i += 1;
+                Token::LBracket
+            }
+            b']' => {
+                i += 1;
+                Token::RBracket
             }
             b',' => {
                 i += 1;
@@ -193,9 +213,27 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                     Token::Gt
                 }
             }
+            b'~' => {
+                if bytes.get(i + 1) == Some(&b'*') {
+                    i += 2;
+                    Token::TildeStar
+                } else {
+                    i += 1;
+                    Token::Tilde
+                }
+            }
             b'!' if bytes.get(i + 1) == Some(&b'=') => {
                 i += 2;
                 Token::Ne
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'~') => {
+                if bytes.get(i + 2) == Some(&b'*') {
+                    i += 3;
+                    Token::NotTildeStar
+                } else {
+                    i += 2;
+                    Token::NotTilde
+                }
             }
             b'\'' => {
                 i += 1;

@@ -27,7 +27,11 @@ struct BindScope {
 
 impl BindScope {
     fn from_table(tr: &TableRef, def: &TableDef, positional: bool) -> Self {
-        let qualifier = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+        let qualifier = tr.alias.clone().unwrap_or_else(|| {
+            tr.name
+                .rsplit_once('.')
+                .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
+        });
         let cols = def
             .live_columns()
             .enumerate()

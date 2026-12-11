@@ -1243,13 +1243,18 @@ impl DataType {
     /// Resolves a non-parameterized SQL type name (ASCII case-insensitive) to its [`DataType`].
     pub fn from_sql_name(name: &str) -> Option<Self> {
         match name.to_ascii_uppercase().as_str() {
-            "INT" | "INTEGER" | "BIGINT" | "INT64" => Some(Self::Int64),
-            "FLOAT" | "DOUBLE" | "FLOAT64" | "REAL" => Some(Self::Float64),
+            "INT" | "INTEGER" | "BIGINT" | "INT64" | "INT2" | "INT4" | "INT8" | "SMALLINT"
+            | "OID" => Some(Self::Int64),
+            "FLOAT" | "DOUBLE" | "FLOAT64" | "REAL" | "FLOAT4" | "FLOAT8" => Some(Self::Float64),
             "BOOL" | "BOOLEAN" => Some(Self::Bool),
-            "TEXT" | "VARCHAR" | "STRING" => Some(Self::Text),
-            "JSON" => Some(Self::Json),
+            "TEXT" | "VARCHAR" | "STRING" | "CHAR" | "BPCHAR" | "CHARACTER" | "NAME"
+            | "REGCLASS" | "REGTYPE" | "REGNAMESPACE" | "REGPROC" | "REGPROCEDURE" | "REGOPER"
+            | "REGOPERATOR" | "REGROLE" | "REGCONFIG" | "REGDICTIONARY" | "UUID" => {
+                Some(Self::Text)
+            }
+            "JSON" | "JSONB" => Some(Self::Json),
             "DATE" => Some(Self::Date),
-            "TIMESTAMP" => Some(Self::Timestamp),
+            "TIMESTAMP" | "TIMESTAMPTZ" => Some(Self::Timestamp),
             "BYTES" | "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => Some(Self::Bytes),
             _ => None,
         }
@@ -1275,8 +1280,8 @@ impl DataType {
         match oid {
             16 => Some(Self::Bool),
             17 => Some(Self::Bytes),
-            20 | 21 | 23 => Some(Self::Int64),
-            19 | 25 | 1042 | 1043 => Some(Self::Text),
+            20 | 21 | 23 | 26 => Some(Self::Int64),
+            19 | 25 | 1042 | 1043 | 2205 | 2206 | 2950 => Some(Self::Text),
             114 | 3802 => Some(Self::Json),
             700 | 701 => Some(Self::Float64),
             1082 => Some(Self::Date),
@@ -1286,6 +1291,134 @@ impl DataType {
                 scale: 6,
             }),
             _ => None,
+        }
+    }
+
+    /// PostgreSQL `pg_type.typname` (`udt_name` in `information_schema.columns`, ADR-0057).
+    pub fn pg_type_name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Bytes => "bytea",
+            Self::Int64 => "int8",
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Float64 => "float8",
+            Self::Date => "date",
+            Self::Timestamp => "timestamp",
+            Self::Decimal { .. } => "numeric",
+        }
+    }
+
+    /// PostgreSQL `information_schema.columns.data_type` display spelling (ADR-0057).
+    pub fn pg_info_schema_type(self) -> &'static str {
+        match self {
+            Self::Bool => "boolean",
+            Self::Bytes => "bytea",
+            Self::Int64 => "bigint",
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Float64 => "double precision",
+            Self::Date => "date",
+            Self::Timestamp => "timestamp without time zone",
+            Self::Decimal { .. } => "numeric",
+        }
+    }
+
+    /// PostgreSQL `pg_attribute.atttypmod` (`-1` when unparameterized; `(precision << 16 | scale) + 4`
+    /// for `Decimal`, matching PostgreSQL's `VARHDRSZ = 4` convention, ADR-0057).
+    pub fn pg_typmod(self) -> i32 {
+        match self {
+            Self::Decimal { precision, scale } => {
+                ((i32::from(precision) << 16) | i32::from(scale)) + 4
+            }
+            _ => -1,
+        }
+    }
+
+    /// `(numeric_precision, numeric_scale)` for `information_schema.columns` (ADR-0057).
+    pub fn pg_numeric_precision_scale(self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::Int64 => (Some(64), Some(0)),
+            Self::Float64 => (Some(53), None),
+            Self::Decimal { precision, scale } => {
+                (Some(i64::from(precision)), Some(i64::from(scale)))
+            }
+            _ => (None, None),
+        }
+    }
+
+    /// PostgreSQL `pg_attribute.attbyval` flag.
+    pub fn pg_byval(self) -> bool {
+        matches!(
+            self,
+            Self::Bool | Self::Int64 | Self::Float64 | Self::Date | Self::Timestamp
+        )
+    }
+
+    /// PostgreSQL `pg_attribute.attstorage` code (`'p'` plain, `'x'` extended, `'m'` main).
+    pub fn pg_storage_code(self) -> &'static str {
+        match self {
+            Self::Bool | Self::Int64 | Self::Float64 | Self::Date | Self::Timestamp => "p",
+            Self::Decimal { .. } => "m",
+            Self::Text | Self::Json | Self::Bytes => "x",
+        }
+    }
+
+    /// PostgreSQL `pg_attribute.attalign` code (`'c'` char, `'i'` int, `'d'` double).
+    pub fn pg_align_code(self) -> &'static str {
+        match self {
+            Self::Bool => "c",
+            Self::Date | Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } => "i",
+            Self::Int64 | Self::Float64 | Self::Timestamp => "d",
+        }
+    }
+
+    /// Implements PostgreSQL `pg_catalog.format_type(typid, typmod)` for built-in OIDs (ADR-0057).
+    pub fn format_pg_type_oid(oid: i64, typmod: i64) -> String {
+        match oid {
+            16 => "boolean".to_owned(),
+            17 => "bytea".to_owned(),
+            19 => "name".to_owned(),
+            20 => "bigint".to_owned(),
+            21 => "smallint".to_owned(),
+            23 => "integer".to_owned(),
+            25 => "text".to_owned(),
+            26 => "oid".to_owned(),
+            114 => "json".to_owned(),
+            700 => "real".to_owned(),
+            701 => "double precision".to_owned(),
+            1042 => {
+                if typmod >= 4 {
+                    format!("character({})", typmod - 4)
+                } else {
+                    "character".to_owned()
+                }
+            }
+            1043 => {
+                if typmod >= 4 {
+                    format!("character varying({})", typmod - 4)
+                } else {
+                    "character varying".to_owned()
+                }
+            }
+            1082 => "date".to_owned(),
+            1114 => "timestamp without time zone".to_owned(),
+            1184 => "timestamp with time zone".to_owned(),
+            1700 => {
+                if typmod >= 4 {
+                    let raw = typmod - 4;
+                    let prec = (raw >> 16) & 0xFFFF;
+                    let scale = raw & 0xFFFF;
+                    format!("numeric({prec},{scale})")
+                } else {
+                    "numeric".to_owned()
+                }
+            }
+            2205 => "regclass".to_owned(),
+            2206 => "regtype".to_owned(),
+            2950 => "uuid".to_owned(),
+            3802 => "jsonb".to_owned(),
+            other => format!("oid({other})"),
         }
     }
 

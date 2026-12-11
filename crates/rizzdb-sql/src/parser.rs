@@ -272,17 +272,22 @@ pub struct SelectStmt {
     pub limit: Option<usize>,
     /// Optional `OFFSET`.
     pub offset: Option<usize>,
+    /// Zero or more chained `UNION [ALL]` branches (`(all, branch)`).
+    pub unions: Vec<(bool, SelectStmt)>,
 }
 
-/// A table reference `table [AS alias]` or derived table `(SELECT ...) [AS alias]`.
+/// A table reference `table [AS alias]`, derived table `(SELECT ...) [AS alias]`, or table-valued
+/// function `func(args...) [AS alias]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableRef {
-    /// Table name (or synthetic name for an unaliased derived table).
+    /// Table name (or synthetic name for an unaliased derived table / table function).
     pub name: String,
     /// Optional alias.
     pub alias: Option<String>,
     /// Derived-table subquery when `FROM (SELECT ...)` or `JOIN (SELECT ...)`.
     pub subquery: Option<Box<SelectStmt>>,
+    /// Table-valued function invocation (`(UPPER_NAME, args)`) when `FROM func(...)`.
+    pub table_func: Option<(String, Vec<SqlExpr>)>,
 }
 
 /// A `JOIN` clause.
@@ -790,6 +795,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses `[schema.]table`, normalizing `public.<table>` to `<table>` and lowercasing
+    /// system schema prefixes (`pg_catalog.*`, `information_schema.*`; ADR-0057).
+    fn parse_table_name(&mut self) -> Result<String> {
+        let first = self.parse_ident()?;
+        if self.consume_if(&Token::Dot) {
+            let second = self.parse_ident()?;
+            if first.eq_ignore_ascii_case("public") {
+                Ok(second)
+            } else {
+                Ok(format!(
+                    "{}.{}",
+                    first.to_ascii_lowercase(),
+                    second.to_ascii_lowercase()
+                ))
+            }
+        } else {
+            Ok(first)
+        }
+    }
+
     fn parse_col_ref(&mut self) -> Result<ColRef> {
         let first = self.parse_ident()?;
         if self.consume_if(&Token::Dot) {
@@ -933,96 +958,16 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.expect_kw("SELECT")?;
-        let distinct = self.eat_kw("DISTINCT");
-        let mut items = Vec::new();
-        loop {
-            items.push(self.parse_select_item()?);
-            if !self.consume_if(&Token::Comma) {
-                break;
-            }
-        }
-        let from = if self.eat_kw("FROM") {
-            Some(self.parse_table_ref()?)
-        } else {
-            None
-        };
-        let mut joins = Vec::new();
-        if from.is_some() {
-            loop {
-                let natural = self.eat_kw("NATURAL");
-                let kind = if self.eat_kw("INNER") {
-                    self.expect_kw("JOIN")?;
-                    Some(JoinKind::Inner)
-                } else if self.eat_kw("JOIN") {
-                    Some(JoinKind::Inner)
-                } else if self.eat_kw("LEFT") {
-                    if self.eat_kw("SEMI") {
-                        self.expect_kw("JOIN")?;
-                        Some(JoinKind::Semi)
-                    } else if self.eat_kw("ANTI") {
-                        self.expect_kw("JOIN")?;
-                        Some(JoinKind::Anti)
-                    } else {
-                        let _ = self.eat_kw("OUTER");
-                        self.expect_kw("JOIN")?;
-                        Some(JoinKind::Left)
-                    }
-                } else if self.eat_kw("CROSS") {
-                    if natural {
-                        return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
-                    }
-                    self.expect_kw("JOIN")?;
-                    Some(JoinKind::Inner)
-                } else {
-                    if natural {
-                        return Err(self.err("expected JOIN after NATURAL"));
-                    }
-                    None
-                };
-                let Some(kind) = kind else {
-                    break;
-                };
-                let table = self.parse_table_ref()?;
-                let on = if self.eat_kw("ON") {
-                    if natural {
-                        return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
-                    }
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                joins.push(JoinClause {
-                    kind,
-                    natural,
-                    table,
-                    on,
-                });
-            }
-        }
+        let mut first = self.parse_select_branch()?;
+        first.ctes = ctes;
 
-        let filter = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-
-        let mut group_by = Vec::new();
-        if self.eat_kw("GROUP") {
-            self.expect_kw("BY")?;
-            loop {
-                group_by.push(self.parse_expr()?);
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
+        while self.eat_kw("UNION") {
+            let all = self.eat_kw("ALL");
+            if !all {
+                let _ = self.eat_kw("DISTINCT");
             }
+            first.unions.push((all, self.parse_select_branch()?));
         }
-
-        let having = if self.eat_kw("HAVING") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
 
         let mut order_by = Vec::new();
         if self.eat_kw("ORDER") {
@@ -1100,8 +1045,161 @@ impl<'a> Parser<'a> {
             None
         };
 
+        first.order_by = order_by;
+        first.limit = limit;
+        first.offset = offset;
+        Ok(first)
+    }
+
+    fn parse_select_branch(&mut self) -> Result<SelectStmt> {
+        if self.eat_kw("VALUES") {
+            let mut tuples: Vec<Vec<SqlExpr>> = Vec::new();
+            loop {
+                self.expect(&Token::LParen)?;
+                let mut row = Vec::new();
+                loop {
+                    row.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                tuples.push(row);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            let make_row_stmt = |row: Vec<SqlExpr>| SelectStmt {
+                ctes: Vec::new(),
+                distinct: false,
+                items: row
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, expr)| SelectItem::Expr {
+                        expr,
+                        alias: Some(format!("column{}", i + 1)),
+                    })
+                    .collect(),
+                from: None,
+                joins: Vec::new(),
+                filter: None,
+                group_by: Vec::new(),
+                having: None,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                unions: Vec::new(),
+            };
+            let mut iter = tuples.into_iter();
+            let mut first = make_row_stmt(iter.next().expect("at least one VALUES tuple"));
+            for row in iter {
+                first.unions.push((true, make_row_stmt(row)));
+            }
+            return Ok(first);
+        }
+        self.expect_kw("SELECT")?;
+        let distinct = self.eat_kw("DISTINCT");
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        let from = if self.eat_kw("FROM") {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
+        let mut joins = Vec::new();
+        if from.is_some() {
+            loop {
+                if self.consume_if(&Token::Comma) {
+                    let table = self.parse_table_ref()?;
+                    joins.push(JoinClause {
+                        kind: JoinKind::Inner,
+                        natural: false,
+                        table,
+                        on: None,
+                    });
+                    continue;
+                }
+                let natural = self.eat_kw("NATURAL");
+                let kind = if self.eat_kw("INNER") {
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Inner)
+                } else if self.eat_kw("JOIN") {
+                    Some(JoinKind::Inner)
+                } else if self.eat_kw("LEFT") {
+                    if self.eat_kw("SEMI") {
+                        self.expect_kw("JOIN")?;
+                        Some(JoinKind::Semi)
+                    } else if self.eat_kw("ANTI") {
+                        self.expect_kw("JOIN")?;
+                        Some(JoinKind::Anti)
+                    } else {
+                        let _ = self.eat_kw("OUTER");
+                        self.expect_kw("JOIN")?;
+                        Some(JoinKind::Left)
+                    }
+                } else if self.eat_kw("CROSS") {
+                    if natural {
+                        return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
+                    }
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Inner)
+                } else {
+                    if natural {
+                        return Err(self.err("expected JOIN after NATURAL"));
+                    }
+                    None
+                };
+                let Some(kind) = kind else {
+                    break;
+                };
+                let table = self.parse_table_ref()?;
+                let on = if self.eat_kw("ON") {
+                    if natural {
+                        return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
+                    }
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                joins.push(JoinClause {
+                    kind,
+                    natural,
+                    table,
+                    on,
+                });
+            }
+        }
+
+        let filter = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut group_by = Vec::new();
+        if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            loop {
+                group_by.push(self.parse_expr()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let having = if self.eat_kw("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
         Ok(SelectStmt {
-            ctes,
+            ctes: Vec::new(),
             distinct,
             items,
             from,
@@ -1109,9 +1207,10 @@ impl<'a> Parser<'a> {
             filter,
             group_by,
             having,
-            order_by,
-            limit,
-            offset,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            unions: Vec::new(),
         })
     }
 
@@ -1173,20 +1272,56 @@ impl<'a> Parser<'a> {
                 name,
                 alias,
                 subquery: Some(Box::new(sub)),
+                table_func: None,
             });
         }
-        let name = self.parse_ident()?;
+        let name = self.parse_table_name()?;
+        if self.consume_if(&Token::LParen) {
+            let mut args = Vec::new();
+            if self.peek() != Some(&Token::RParen) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RParen)?;
+            if self.eat_kw("WITH") {
+                self.expect_kw("ORDINALITY")?;
+            }
+            let alias = self.parse_optional_alias()?;
+            if alias.is_some() && self.consume_if(&Token::LParen) {
+                loop {
+                    let _ = self.parse_ident()?;
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            let bare = name.rsplit_once('.').map_or(name.as_str(), |(_, f)| f);
+            let func_name = bare.to_ascii_uppercase();
+            let tbl_name = alias.clone().unwrap_or_else(|| bare.to_ascii_lowercase());
+            return Ok(TableRef {
+                name: tbl_name,
+                alias,
+                subquery: None,
+                table_func: Some((func_name, args)),
+            });
+        }
         let alias = self.parse_optional_alias()?;
         Ok(TableRef {
             name,
             alias,
             subquery: None,
+            table_func: None,
         })
     }
 
     fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_kw("INTO")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         let columns = if self.consume_if(&Token::LParen) {
             let mut cols = Vec::new();
             loop {
@@ -1325,7 +1460,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_update(&mut self) -> Result<Statement> {
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
         loop {
@@ -1374,7 +1509,7 @@ impl<'a> Parser<'a> {
 
     fn parse_delete(&mut self) -> Result<Statement> {
         self.expect_kw("FROM")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         let filter = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
@@ -1401,7 +1536,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let name = self.parse_ident()?;
+            let name = self.parse_table_name()?;
             self.expect(&Token::LParen)?;
             let mut columns: Vec<ColumnDef> = Vec::new();
             let mut primary_key = Vec::new();
@@ -1612,7 +1747,7 @@ impl<'a> Parser<'a> {
             };
             let name = self.parse_ident()?;
             self.expect_kw("ON")?;
-            let table = self.parse_ident()?;
+            let table = self.parse_table_name()?;
             let mut bitmap = false;
             if self.eat_kw("USING") {
                 if self.eat_kw("BITMAP") {
@@ -1697,7 +1832,7 @@ impl<'a> Parser<'a> {
         name: Option<String>,
         columns: Vec<String>,
     ) -> Result<ParsedForeignKey> {
-        let parent_table = self.parse_ident()?;
+        let parent_table = self.parse_table_name()?;
         let parent_columns = if self.consume_if(&Token::LParen) {
             let mut pcols = Vec::new();
             loop {
@@ -1787,7 +1922,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let name = self.parse_ident()?;
+            let name = self.parse_table_name()?;
             return Ok(Statement::DropTable { name, if_exists });
         }
         Err(Error::Unsupported {
@@ -1797,7 +1932,7 @@ impl<'a> Parser<'a> {
 
     fn parse_alter(&mut self) -> Result<Statement> {
         self.expect_kw("TABLE")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         if self.eat_kw("ADD") {
             let _ = self.eat_kw("COLUMN");
             let name = self.parse_ident()?;
@@ -1861,23 +1996,55 @@ impl<'a> Parser<'a> {
 
     fn parse_truncate(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         Ok(Statement::Truncate { table })
     }
 
     fn parse_compact(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         Ok(Statement::CompactTable { table })
     }
 
     fn parse_data_type(&mut self) -> Result<DataType> {
+        // Accept optional `pg_catalog.` schema qualifier before built-in type names (ADR-0057).
+        if self.is_kw("PG_CATALOG") && self.peek_next() == Some(&Token::Dot) {
+            self.pos += 2;
+        }
         let name = self.parse_ident()?;
+        // Multi-word standard PostgreSQL type spellings.
+        if name.eq_ignore_ascii_case("DOUBLE") {
+            let _ = self.eat_kw("PRECISION");
+            return Ok(DataType::Float64);
+        }
+        if name.eq_ignore_ascii_case("CHARACTER") {
+            let _ = self.eat_kw("VARYING");
+            self.eat_optional_type_len()?;
+            return Ok(DataType::Text);
+        }
+        if name.eq_ignore_ascii_case("VARCHAR")
+            || name.eq_ignore_ascii_case("CHAR")
+            || name.eq_ignore_ascii_case("BPCHAR")
+        {
+            self.eat_optional_type_len()?;
+            return Ok(DataType::Text);
+        }
+        if name.eq_ignore_ascii_case("TIMESTAMP") {
+            self.eat_optional_type_len()?;
+            if self.eat_kw("WITHOUT") || self.eat_kw("WITH") {
+                self.expect_kw("TIME")?;
+                self.expect_kw("ZONE")?;
+            }
+            return DataType::from_sql_name("TIMESTAMP")
+                .ok_or_else(|| self.err("TIMESTAMP type unavailable"));
+        }
         if let Some(dt) = DataType::from_sql_name(&name) {
             return Ok(dt);
         }
         if name.eq_ignore_ascii_case("DECIMAL") || name.eq_ignore_ascii_case("NUMERIC") {
-            self.expect(&Token::LParen)?;
+            if !self.consume_if(&Token::LParen) {
+                return DataType::decimal(18, 6);
+            }
             let precision = match self.bump() {
                 Some(Token::Int(p)) => {
                     u8::try_from(p).map_err(|_| self.err("DECIMAL precision out of range"))?
@@ -1886,17 +2053,33 @@ impl<'a> Parser<'a> {
                     return Err(self.err(format!("expected precision, found {other:?}")));
                 }
             };
-            self.expect(&Token::Comma)?;
-            let scale = match self.bump() {
-                Some(Token::Int(s)) => {
-                    u8::try_from(s).map_err(|_| self.err("DECIMAL scale out of range"))?
+            let scale = if self.consume_if(&Token::Comma) {
+                match self.bump() {
+                    Some(Token::Int(s)) => {
+                        u8::try_from(s).map_err(|_| self.err("DECIMAL scale out of range"))?
+                    }
+                    other => return Err(self.err(format!("expected scale, found {other:?}"))),
                 }
-                other => return Err(self.err(format!("expected scale, found {other:?}"))),
+            } else {
+                0
             };
             self.expect(&Token::RParen)?;
             return DataType::decimal(precision, scale);
         }
         Err(self.err(format!("unknown data type {name:?}")))
+    }
+
+    fn eat_optional_type_len(&mut self) -> Result<()> {
+        if self.consume_if(&Token::LParen) {
+            match self.bump() {
+                Some(Token::Int(_)) => {}
+                other => {
+                    return Err(self.err(format!("expected type length integer, found {other:?}")));
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok(())
     }
 
     fn parse_expr(&mut self) -> Result<SqlExpr> {
@@ -1961,17 +2144,100 @@ impl<'a> Parser<'a> {
 
     fn parse_cmp(&mut self) -> Result<SqlExpr> {
         let lhs = self.parse_concat()?;
+        let has_tail = match self.peek() {
+            Some(
+                Token::Eq
+                | Token::Ne
+                | Token::Lt
+                | Token::Le
+                | Token::Gt
+                | Token::Ge
+                | Token::Tilde
+                | Token::NotTilde
+                | Token::TildeStar
+                | Token::NotTildeStar,
+            ) => true,
+            Some(Token::Ident(s)) => {
+                s.eq_ignore_ascii_case("IS")
+                    || s.eq_ignore_ascii_case("NOT")
+                    || s.eq_ignore_ascii_case("BETWEEN")
+                    || s.eq_ignore_ascii_case("IN")
+                    || s.eq_ignore_ascii_case("LIKE")
+                    || s.eq_ignore_ascii_case("ILIKE")
+                    || s.eq_ignore_ascii_case("OPERATOR")
+            }
+            _ => false,
+        };
+        if !has_tail {
+            return Ok(lhs);
+        }
+        self.parse_cmp_tail(lhs)
+    }
+
+    #[inline(never)]
+    fn parse_cmp_tail(&mut self, lhs: SqlExpr) -> Result<SqlExpr> {
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
-            self.expect_kw("NULL")?;
-            let is_null = SqlExpr::IsNull(Box::new(lhs));
-            return Ok(if negated {
-                SqlExpr::Not(Box::new(is_null))
-            } else {
-                is_null
-            });
+            if self.eat_kw("NULL") {
+                let is_null = SqlExpr::IsNull(Box::new(lhs));
+                return Ok(if negated {
+                    SqlExpr::Not(Box::new(is_null))
+                } else {
+                    is_null
+                });
+            }
+            if self.eat_kw("TRUE") {
+                return Ok(if negated {
+                    SqlExpr::Or(
+                        Box::new(SqlExpr::IsNull(Box::new(lhs.clone()))),
+                        Box::new(SqlExpr::Cmp(
+                            CmpOp::Eq,
+                            Box::new(lhs),
+                            Box::new(SqlExpr::Literal(Value::Bool(false))),
+                        )),
+                    )
+                } else {
+                    SqlExpr::And(
+                        Box::new(SqlExpr::Not(Box::new(SqlExpr::IsNull(Box::new(
+                            lhs.clone(),
+                        ))))),
+                        Box::new(SqlExpr::Cmp(
+                            CmpOp::Eq,
+                            Box::new(lhs),
+                            Box::new(SqlExpr::Literal(Value::Bool(true))),
+                        )),
+                    )
+                });
+            }
+            if self.eat_kw("FALSE") {
+                return Ok(if negated {
+                    SqlExpr::Or(
+                        Box::new(SqlExpr::IsNull(Box::new(lhs.clone()))),
+                        Box::new(SqlExpr::Cmp(
+                            CmpOp::Eq,
+                            Box::new(lhs),
+                            Box::new(SqlExpr::Literal(Value::Bool(true))),
+                        )),
+                    )
+                } else {
+                    SqlExpr::And(
+                        Box::new(SqlExpr::Not(Box::new(SqlExpr::IsNull(Box::new(
+                            lhs.clone(),
+                        ))))),
+                        Box::new(SqlExpr::Cmp(
+                            CmpOp::Eq,
+                            Box::new(lhs),
+                            Box::new(SqlExpr::Literal(Value::Bool(false))),
+                        )),
+                    )
+                });
+            }
+            return Err(self.err(format!(
+                "expected NULL, TRUE, or FALSE after IS, found {:?}",
+                self.peek()
+            )));
         }
-        // `[NOT] BETWEEN low AND high`, `[NOT] IN (e1, ...)`, `[NOT] LIKE pattern`
+        // `[NOT] BETWEEN low AND high`, `[NOT] IN (e1, ...)`, `[NOT] LIKE|ILIKE pattern`
         if self.is_kw("NOT")
             && matches!(
                 self.peek_next(),
@@ -1979,6 +2245,7 @@ impl<'a> Parser<'a> {
                     if s.eq_ignore_ascii_case("BETWEEN")
                         || s.eq_ignore_ascii_case("IN")
                         || s.eq_ignore_ascii_case("LIKE")
+                        || s.eq_ignore_ascii_case("ILIKE")
             )
         {
             self.pos += 1;
@@ -1993,6 +2260,20 @@ impl<'a> Parser<'a> {
                 return Ok(SqlExpr::Like {
                     expr: Box::new(lhs),
                     pattern: Box::new(pattern),
+                    negated: true,
+                });
+            }
+            if self.eat_kw("ILIKE") {
+                let pattern = self.parse_concat()?;
+                return Ok(SqlExpr::Like {
+                    expr: Box::new(SqlExpr::Func {
+                        name: "LOWER".to_owned(),
+                        args: vec![lhs],
+                    }),
+                    pattern: Box::new(SqlExpr::Func {
+                        name: "LOWER".to_owned(),
+                        args: vec![pattern],
+                    }),
                     negated: true,
                 });
             }
@@ -2012,6 +2293,39 @@ impl<'a> Parser<'a> {
                 negated: false,
             });
         }
+        if self.eat_kw("ILIKE") {
+            let pattern = self.parse_concat()?;
+            return Ok(SqlExpr::Like {
+                expr: Box::new(SqlExpr::Func {
+                    name: "LOWER".to_owned(),
+                    args: vec![lhs],
+                }),
+                pattern: Box::new(SqlExpr::Func {
+                    name: "LOWER".to_owned(),
+                    args: vec![pattern],
+                }),
+                negated: false,
+            });
+        }
+        // PostgreSQL schema-qualified operator syntax: `expr OPERATOR(pg_catalog.~) pattern`.
+        if self.eat_kw("OPERATOR") {
+            self.expect(&Token::LParen)?;
+            if self.is_kw("PG_CATALOG") && self.peek_next() == Some(&Token::Dot) {
+                self.pos += 2;
+            }
+            let op_tok = self.bump();
+            self.expect(&Token::RParen)?;
+            let rhs = self.parse_concat()?;
+            return self.build_pg_operator(lhs, op_tok, rhs);
+        }
+        if matches!(
+            self.peek(),
+            Some(Token::Tilde | Token::NotTilde | Token::TildeStar | Token::NotTildeStar)
+        ) {
+            let op_tok = self.bump();
+            let rhs = self.parse_concat()?;
+            return self.build_pg_operator(lhs, op_tok, rhs);
+        }
         let op = match self.peek() {
             Some(Token::Eq) => Some(CmpOp::Eq),
             Some(Token::Ne) => Some(CmpOp::Ne),
@@ -2023,10 +2337,121 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.pos += 1;
+            if (op == CmpOp::Eq || op == CmpOp::Ne)
+                && (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
+                && self.peek_next() == Some(&Token::LParen)
+            {
+                let is_all = self.eat_kw("ALL");
+                if !is_all {
+                    let _ = self.bump(); // ANY or SOME
+                }
+                return self.parse_quantified_cmp(lhs, op, is_all);
+            }
             let rhs = self.parse_concat()?;
             Ok(SqlExpr::Cmp(op, Box::new(lhs), Box::new(rhs)))
         } else {
             Ok(lhs)
+        }
+    }
+
+    fn build_pg_operator(
+        &self,
+        lhs: SqlExpr,
+        op_tok: Option<Token>,
+        rhs: SqlExpr,
+    ) -> Result<SqlExpr> {
+        match op_tok {
+            Some(Token::Tilde) => Ok(SqlExpr::Func {
+                name: "PG_REGEX_MATCH".to_owned(),
+                args: vec![lhs, rhs],
+            }),
+            Some(Token::NotTilde) => Ok(SqlExpr::Not(Box::new(SqlExpr::Func {
+                name: "PG_REGEX_MATCH".to_owned(),
+                args: vec![lhs, rhs],
+            }))),
+            Some(Token::TildeStar) => Ok(SqlExpr::Func {
+                name: "PG_REGEX_IMATCH".to_owned(),
+                args: vec![lhs, rhs],
+            }),
+            Some(Token::NotTildeStar) => Ok(SqlExpr::Not(Box::new(SqlExpr::Func {
+                name: "PG_REGEX_IMATCH".to_owned(),
+                args: vec![lhs, rhs],
+            }))),
+            Some(Token::Eq) => Ok(SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs), Box::new(rhs))),
+            Some(Token::Ne) => Ok(SqlExpr::Cmp(CmpOp::Ne, Box::new(lhs), Box::new(rhs))),
+            Some(Token::Lt) => Ok(SqlExpr::Cmp(CmpOp::Lt, Box::new(lhs), Box::new(rhs))),
+            Some(Token::Le) => Ok(SqlExpr::Cmp(CmpOp::Le, Box::new(lhs), Box::new(rhs))),
+            Some(Token::Gt) => Ok(SqlExpr::Cmp(CmpOp::Gt, Box::new(lhs), Box::new(rhs))),
+            Some(Token::Ge) => Ok(SqlExpr::Cmp(CmpOp::Ge, Box::new(lhs), Box::new(rhs))),
+            other => Err(self.err(format!("unsupported OPERATOR({other:?})"))),
+        }
+    }
+
+    fn parse_quantified_cmp(&mut self, lhs: SqlExpr, op: CmpOp, is_all: bool) -> Result<SqlExpr> {
+        self.expect(&Token::LParen)?;
+        if self.is_kw("SELECT") || self.is_kw("WITH") {
+            let sub = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            if op == CmpOp::Eq && !is_all {
+                return Ok(SqlExpr::InSubquery {
+                    expr: Box::new(lhs),
+                    subquery: Box::new(sub),
+                    negated: false,
+                });
+            }
+            if op == CmpOp::Ne && is_all {
+                return Ok(SqlExpr::InSubquery {
+                    expr: Box::new(lhs),
+                    subquery: Box::new(sub),
+                    negated: true,
+                });
+            }
+            return Err(self.err("only = ANY(subquery) and <> ALL(subquery) are supported"));
+        }
+        if self.eat_kw("ARRAY") {
+            self.expect(&Token::LBracket)?;
+            let mut items = Vec::new();
+            if self.peek() != Some(&Token::RBracket) {
+                loop {
+                    let elem = self.parse_expr()?;
+                    items.push(SqlExpr::Cmp(op, Box::new(lhs.clone()), Box::new(elem)));
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RBracket)?;
+            // Consume optional `::type[]` cast on the ARRAY literal.
+            if self.consume_if(&Token::DoubleColon) {
+                let _ = self.parse_data_type()?;
+                if self.consume_if(&Token::LBracket) {
+                    self.expect(&Token::RBracket)?;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            if items.is_empty() {
+                return Ok(SqlExpr::Literal(Value::Bool(is_all)));
+            }
+            return Ok(if is_all {
+                balanced(items, &|a, b| SqlExpr::And(Box::new(a), Box::new(b)))
+            } else {
+                balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)))
+            });
+        }
+        let rhs = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        if op == CmpOp::Eq && !is_all {
+            Ok(SqlExpr::Func {
+                name: "PG_ANY_EQ".to_owned(),
+                args: vec![lhs, rhs],
+            })
+        } else if op == CmpOp::Ne && is_all {
+            Ok(SqlExpr::Not(Box::new(SqlExpr::Func {
+                name: "PG_ANY_EQ".to_owned(),
+                args: vec![lhs, rhs],
+            })))
+        } else {
+            Err(self.err("only = ANY(...) and <> ALL(...) are supported"))
         }
     }
 
@@ -2171,7 +2596,7 @@ impl<'a> Parser<'a> {
         } else {
             self.try_take_decimal_text()
         };
-        let mut lhs = if let Some(dec) = dec_candidate {
+        let lhs = if let Some(dec) = dec_candidate {
             if self.peek() == Some(&Token::DoubleColon) {
                 let save = self.pos;
                 self.pos += 1;
@@ -2189,6 +2614,18 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_primary()?
         };
+        if !matches!(
+            self.peek(),
+            Some(Token::Arrow | Token::ArrowText | Token::DoubleColon | Token::LBracket)
+        ) && !self.is_kw("COLLATE")
+        {
+            return Ok(lhs);
+        }
+        self.parse_postfix_tail(lhs)
+    }
+
+    #[inline(never)]
+    fn parse_postfix_tail(&mut self, mut lhs: SqlExpr) -> Result<SqlExpr> {
         let mut chain = 0usize;
         loop {
             if self.consume_if(&Token::Arrow) {
@@ -2204,11 +2641,50 @@ impl<'a> Parser<'a> {
             } else if self.consume_if(&Token::DoubleColon) {
                 chain += 1;
                 self.check_chain(chain)?;
-                let data_type = self.parse_data_type()?;
-                lhs = SqlExpr::Cast {
-                    expr: Box::new(lhs),
-                    data_type,
+                let is_regclass = (self.is_kw("REGCLASS")
+                    && self.peek_next() != Some(&Token::LBracket))
+                    || (self.is_kw("PG_CATALOG")
+                        && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                        && matches!(
+                            self.tokens.get(self.pos + 2),
+                            Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
+                        )
+                        && self.tokens.get(self.pos + 3) != Some(&Token::LBracket));
+                if is_regclass {
+                    let _ = self.parse_data_type()?;
+                    lhs = SqlExpr::Func {
+                        name: "PG_REGCLASS".to_owned(),
+                        args: vec![lhs],
+                    };
+                } else {
+                    let data_type = self.parse_data_type()?;
+                    let is_array = if self.consume_if(&Token::LBracket) {
+                        self.expect(&Token::RBracket)?;
+                        true
+                    } else {
+                        false
+                    };
+                    lhs = SqlExpr::Cast {
+                        expr: Box::new(lhs),
+                        data_type: if is_array { DataType::Text } else { data_type },
+                    };
+                }
+            } else if self.consume_if(&Token::LBracket) {
+                chain += 1;
+                self.check_chain(chain)?;
+                let idx = self.parse_expr()?;
+                self.expect(&Token::RBracket)?;
+                lhs = SqlExpr::Func {
+                    name: "PG_ARRAY_INDEX".to_owned(),
+                    args: vec![lhs, idx],
                 };
+            } else if self.eat_kw("COLLATE") {
+                chain += 1;
+                self.check_chain(chain)?;
+                let _ = self.parse_ident()?;
+                if self.consume_if(&Token::Dot) {
+                    let _ = self.parse_ident()?;
+                }
             } else {
                 break;
             }
@@ -2273,6 +2749,32 @@ impl<'a> Parser<'a> {
         if self.eat_kw("CASE") {
             return self.parse_case();
         }
+        if self.is_kw("ARRAY") && self.peek_next() == Some(&Token::LBracket) {
+            self.pos += 2; // consume ARRAY and '['
+            let mut args = Vec::new();
+            if self.peek() != Some(&Token::RBracket) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RBracket)?;
+            return Ok(SqlExpr::Func {
+                name: "PG_ARRAY".to_owned(),
+                args,
+            });
+        }
+        if self.is_kw("ARRAY") && self.peek_next() == Some(&Token::LParen) {
+            self.pos += 2; // consume ARRAY and '('
+            let sub = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Func {
+                name: "PG_ARRAY_SUBQUERY".to_owned(),
+                args: vec![SqlExpr::ScalarSubquery(Box::new(sub))],
+            });
+        }
         if self.is_kw("MATCH") && self.peek_next() == Some(&Token::LParen) {
             self.pos += 2; // consume MATCH and '('
             let mut args = Vec::new();
@@ -2330,19 +2832,20 @@ impl<'a> Parser<'a> {
                 args: vec![SqlExpr::Literal(Value::text(&field)), source],
             });
         }
-        if self.is_kw("CURRENT_TIMESTAMP") && self.peek_next() != Some(&Token::LParen) {
-            self.pos += 1;
-            return Ok(SqlExpr::Func {
-                name: "CURRENT_TIMESTAMP".to_owned(),
-                args: Vec::new(),
-            });
-        }
-        if self.is_kw("CURRENT_DATE") && self.peek_next() != Some(&Token::LParen) {
-            self.pos += 1;
-            return Ok(SqlExpr::Func {
-                name: "CURRENT_DATE".to_owned(),
-                args: Vec::new(),
-            });
+        for kw in [
+            "CURRENT_TIMESTAMP",
+            "CURRENT_DATE",
+            "CURRENT_USER",
+            "SESSION_USER",
+            "CURRENT_SCHEMA",
+        ] {
+            if self.is_kw(kw) && self.peek_next() != Some(&Token::LParen) {
+                self.pos += 1;
+                return Ok(SqlExpr::Func {
+                    name: kw.to_owned(),
+                    args: Vec::new(),
+                });
+            }
         }
         if let Some(&Token::Param(idx)) = self.peek() {
             self.pos += 1;
@@ -2350,6 +2853,14 @@ impl<'a> Parser<'a> {
         }
         if self.is_literal_start() {
             return Ok(SqlExpr::Literal(self.parse_literal()?));
+        }
+        // Strip optional `pg_catalog.` prefix on built-in function calls (ADR-0057).
+        if self.is_kw("PG_CATALOG")
+            && self.peek_next() == Some(&Token::Dot)
+            && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(_)))
+            && self.tokens.get(self.pos + 3) == Some(&Token::LParen)
+        {
+            self.pos += 2;
         }
         if let Some(Token::Ident(name)) = self.peek()
             && self.peek_next() == Some(&Token::LParen)
@@ -2607,6 +3118,12 @@ fn is_clause_keyword(s: &str) -> bool {
         "WITH",
         "EXISTS",
         "RETURNING",
+        "COLLATE",
+        "OPERATOR",
+        "ILIKE",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))

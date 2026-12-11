@@ -1837,3 +1837,117 @@ fn pgwire_foreign_keys_sqlstate_and_copy() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_catalog_and_psql_introspection() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let mut c = PgClient::connect(addr, false);
+
+    assert!(
+        c.query(
+            "CREATE TABLE users (\
+                id BIGINT PRIMARY KEY, \
+                email TEXT UNIQUE NOT NULL, \
+                age BIGINT DEFAULT 18 CHECK (age >= 0), \
+                balance NUMERIC(12, 2) DEFAULT 0.00\
+             )"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        c.query("CREATE INDEX idx_users_age ON users (age)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query(
+            "CREATE TABLE orders (\
+                id BIGINT PRIMARY KEY, \
+                user_id BIGINT REFERENCES users(id) ON DELETE CASCADE, \
+                total NUMERIC(12, 2) NOT NULL\
+             )"
+        )
+        .errors
+        .is_empty()
+    );
+
+    // Simple Query catalog check.
+    let tables = c.query(
+        "SELECT table_schema, table_name FROM information_schema.tables ORDER BY table_name",
+    );
+    assert!(tables.errors.is_empty(), "{tables:?}");
+    assert_eq!(
+        tables.rows,
+        vec![
+            vec![Some("public".to_owned()), Some("orders".to_owned())],
+            vec![Some("public".to_owned()), Some("users".to_owned())],
+        ]
+    );
+    c.terminate();
+
+    // Live psql \dt / \dn / \di / \d E2E check when psql is installed.
+    if let Ok(ver) = std::process::Command::new("psql").arg("--version").output()
+        && ver.status.success()
+    {
+        let mut child = std::process::Command::new("psql")
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &addr.port().to_string(),
+                "-U",
+                "rizzdb",
+                "-d",
+                "rizzdb",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"\\dt\n\\dn\n\\di\n\\d users\n\\d orders\n")
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stderr.is_empty(),
+            "psql introspection failed (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        assert!(stdout.contains("public | users  | table"), "{stdout}");
+        assert!(stdout.contains("public | orders | table"), "{stdout}");
+        assert!(stdout.contains("users_email_key"), "{stdout}");
+        assert!(stdout.contains("CHECK (age >= 0)"), "{stdout}");
+        assert!(
+            stdout.contains("FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Referenced by:"), "{stdout}");
+    }
+
+    handle.shutdown().unwrap();
+}

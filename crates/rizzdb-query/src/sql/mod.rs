@@ -6,6 +6,7 @@ mod expr_eval;
 mod fk;
 mod fts_pushdown;
 mod json_pushdown;
+mod pg_catalog;
 mod subquery;
 mod vec_expr;
 
@@ -113,10 +114,16 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
     let stmt = parse_sql(sql)?;
     let param_count = max_param_in_stmt(&stmt);
     let fast_path = match &stmt {
-        Statement::Select(s) => analyze_pk_select(s)
-            .map(SelectFastPath::Point)
-            .or_else(|| analyze_pk_in_list(s).map(SelectFastPath::InList))
-            .or_else(|| analyze_pk_range(s).map(SelectFastPath::Range)),
+        Statement::Select(s)
+            if s.unions.is_empty()
+                && s.from.as_ref().is_none_or(|t| t.table_func.is_none())
+                && !pg_catalog::select_references_catalog(s) =>
+        {
+            analyze_pk_select(s)
+                .map(SelectFastPath::Point)
+                .or_else(|| analyze_pk_in_list(s).map(SelectFastPath::InList))
+                .or_else(|| analyze_pk_range(s).map(SelectFastPath::Range))
+        }
         _ => None,
     };
     Ok(PreparedSql {
@@ -175,7 +182,8 @@ impl PreparedSql {
     /// Describes this prepared statement's parameter types and output columns against `reader`
     /// without executing it (used by PostgreSQL Extended Query `Describe`).
     pub fn describe(&self, reader: &impl Reader) -> Result<PreparedDescription> {
-        describe::describe_stmt(&ReaderCatalog(reader), &self.stmt, self.param_count)
+        let cat = pg_catalog::CatalogReader::new(reader);
+        describe::describe_stmt(&ReaderCatalog(&cat), &self.stmt, self.param_count)
     }
 
     /// Whether this prepared statement is a `SELECT` query.
@@ -867,11 +875,22 @@ fn contains_join(plan: &LogicalPlan) -> bool {
     }
 }
 
-fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+fn exec_select_with_reader(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if subquery::select_has_subqueries(select) {
         return subquery::exec_select_with_subqueries(reader, select);
     }
     exec_select_core(reader, select)
+}
+
+fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    let _cat_fn = pg_catalog::CatalogFnGuard::enter_if_needed(reader, select);
+    if pg_catalog::select_references_catalog(select) {
+        let coerced = pg_catalog::coerce_catalog_oid_literals(select);
+        let cat = pg_catalog::CatalogReader::new(reader);
+        exec_select_with_reader(&cat, &coerced)
+    } else {
+        exec_select_with_reader(reader, select)
+    }
 }
 
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
@@ -936,7 +955,7 @@ fn exec_select_stream(
     select: &SelectStmt,
     mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
 ) -> Result<usize> {
-    if !subquery::select_has_subqueries(select) {
+    if !pg_catalog::select_references_catalog(select) && !subquery::select_has_subqueries(select) {
         let rewritten = rewrite_json_dot_paths(reader, select);
         let eff = rewritten.as_ref().unwrap_or(select);
         if !expr_eval::select_needs_expr_eval(eff)
@@ -1167,11 +1186,12 @@ fn exec_explain(
     if let Some(plan) = fts_pushdown::explain_fts_select(reader, select)? {
         return Ok(plan);
     }
-    let logical = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
+    let cat = pg_catalog::CatalogReader::new(reader);
+    let logical = optimize(binder::bind_select(&ReaderCatalog(&cat), select)?);
     if logical_only || contains_join(&logical) {
         return Ok(logical.to_string());
     }
-    match plan_logical(reader, &logical) {
+    match plan_logical(&cat, &logical) {
         Ok(p) => Ok(p.to_string()),
         Err(_) => Ok(logical.to_string()),
     }
@@ -2326,6 +2346,7 @@ fn keys_matching(
             name: table.to_owned(),
             alias: None,
             subquery: None,
+            table_func: None,
         }),
         joins: Vec::new(),
         filter: filter.cloned(),
@@ -2334,6 +2355,7 @@ fn keys_matching(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        unions: Vec::new(),
     };
     Ok(exec_select(txn, &select)?.to_rows())
 }
@@ -2384,6 +2406,7 @@ fn plan_dml_target(
             name: table.to_owned(),
             alias: None,
             subquery: None,
+            table_func: None,
         }),
         joins: Vec::new(),
         filter: filter.cloned(),
@@ -2392,6 +2415,7 @@ fn plan_dml_target(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        unions: Vec::new(),
     };
     if !subquery::select_has_subqueries(&select)
         && !expr_eval::select_needs_expr_eval(&select)
@@ -3284,10 +3308,18 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
     for cte in &select.ctes {
         m = m.max(max_param_in_select(&cte.query));
     }
-    if let Some(from) = &select.from
-        && let Some(sub) = &from.subquery
-    {
-        m = m.max(max_param_in_select(sub));
+    for (_, branch) in &select.unions {
+        m = m.max(max_param_in_select(branch));
+    }
+    if let Some(from) = &select.from {
+        if let Some(sub) = &from.subquery {
+            m = m.max(max_param_in_select(sub));
+        }
+        if let Some((_, args)) = &from.table_func {
+            for a in args {
+                m = m.max(max_param_in_expr(a));
+            }
+        }
     }
     for item in &select.items {
         if let SelectItem::Expr { expr, .. } = item {
@@ -3305,6 +3337,11 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
     for j in &select.joins {
         if let Some(sub) = &j.table.subquery {
             m = m.max(max_param_in_select(sub));
+        }
+        if let Some((_, args)) = &j.table.table_func {
+            for a in args {
+                m = m.max(max_param_in_expr(a));
+            }
         }
         if let Some(on) = &j.on {
             m = m.max(max_param_in_expr(on));
@@ -3515,6 +3552,17 @@ fn subst_table_ref(tr: &TableRef, params: &[Value]) -> Result<TableRef> {
             .as_deref()
             .map(|s| subst_select(s, params).map(Box::new))
             .transpose()?,
+        table_func: tr
+            .table_func
+            .as_ref()
+            .map(|(f, args)| {
+                let bound_args = args
+                    .iter()
+                    .map(|a| subst_expr(a, params))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok::<_, Error>((f.clone(), bound_args))
+            })
+            .transpose()?,
     })
 }
 
@@ -3569,6 +3617,10 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             order: o.order,
         });
     }
+    let mut unions = Vec::with_capacity(select.unions.len());
+    for (all, branch) in &select.unions {
+        unions.push((*all, subst_select(branch, params)?));
+    }
     Ok(SelectStmt {
         ctes,
         distinct: select.distinct,
@@ -3589,6 +3641,7 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
         order_by,
         limit: select.limit,
         offset: select.offset,
+        unions,
     })
 }
 
