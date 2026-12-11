@@ -58,6 +58,7 @@ const TEST_FILES: &[&str] = &[
     "crates/rizzdb-txn/src/lsm/publish/loom_tests.rs",
     "crates/rizzdb-txn/src/lsm/tests.rs",
     "crates/rizzdb-txn/src/pipeline_loom.rs",
+    "crates/rizzdb-txn/src/shuttle_tests.rs",
     "crates/rizzdb-txn/src/sync_tests.rs",
 ];
 
@@ -80,7 +81,8 @@ fn test_modules(toks: &[Tok], range: Range<usize>, out: &mut Vec<(usize, usize)>
         let cfg = item.attrs.iter().find(|attr| {
             attr_args(toks, attr, "cfg").is_some_and(|args| {
                 names_outside_not(toks, args.clone(), "test")
-                    || names_outside_not(toks, args, "loom")
+                    || names_outside_not(toks, args.clone(), "loom")
+                    || names_outside_not(toks, args, "shuttle")
             })
         });
         let groups: Vec<usize> = direct(toks, item.body.clone())

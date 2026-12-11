@@ -17,5 +17,8 @@ rizzdb-log.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
 [lints]
 workspace = true

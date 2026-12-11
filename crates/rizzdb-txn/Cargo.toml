@@ -20,6 +20,9 @@ rizzdb-lsm.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
 # Test hooks, probes, and oracles (`mod testing`, `TestHooks`, ...) are compiled only with this
 # feature. This crate's tests get it through the dev-dependency on itself, other crates' tests
 # through theirs.

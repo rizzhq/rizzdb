@@ -100,7 +100,7 @@ pub(crate) struct EngineReplay<'a> {
     locks: &'a Arc<LockStats>,
     env: &'a Arc<LsmEnv>,
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
-    checkpointer: &'a std::sync::Mutex<Checkpointer>,
+    checkpointer: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
     tables: BTreeMap<TableId, RecoveredTable>,
     /// Per table, the last replayed commit that mutated it (the engine's last-mutation
     /// timestamps start here; 0 for a table without one).
@@ -126,7 +126,7 @@ impl<'a> EngineReplay<'a> {
         config: &'a EngineConfig,
         locks: &'a Arc<LockStats>,
         env: &'a Arc<LsmEnv>,
-        checkpointer: &'a std::sync::Mutex<Checkpointer>,
+        checkpointer: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
         vfs: &dyn Vfs,
     ) -> Result<Self> {
         let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
@@ -649,7 +649,7 @@ pub(crate) fn open(
     let checkpointer = plan.checkpointer(vfs.clone());
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     // lock: rank::MANIFEST (recovery checkpointer)
-    let manifest = std::sync::Mutex::new(checkpointer);
+    let manifest = rizzdb_base::sync::EngineMutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
     // With LSM tables replay spills; the lease counts a quarter memtable of WAL bytes per
     // spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds their WAL

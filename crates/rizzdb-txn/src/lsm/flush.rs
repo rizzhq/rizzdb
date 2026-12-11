@@ -134,7 +134,10 @@ impl LsmAuthority {
     ///
     /// The flush's I/O errors and install errors; the outputs are retired and the memtable
     /// stays frozen (step 5).
-    pub(crate) fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+    pub(crate) fn flush_oldest(
+        &self,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
         let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
         let mut state = std_lock(&self.flush);
         self.flush_locked(&mut state, manifest)
@@ -152,7 +155,7 @@ impl LsmAuthority {
     /// The flush's I/O and install errors (outputs retired, memtable still frozen).
     pub(crate) fn flush_step(
         &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<FlushStep> {
         let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
@@ -195,7 +198,7 @@ impl LsmAuthority {
     /// memtables stay frozen and the skip is counted.
     pub(crate) fn spill(
         &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
         allowed: &dyn Fn() -> bool,
     ) -> Result<()> {
         // The lease is checked before every flush (review of 13b item 5): a spill never
@@ -214,7 +217,7 @@ impl LsmAuthority {
     pub(super) fn flush_locked(
         &self,
         state: &mut FlushState,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         loop {
             match self.flush_step_locked(state, manifest)? {
@@ -240,7 +243,7 @@ impl LsmAuthority {
     fn flush_step_locked(
         &self,
         state: &mut FlushState,
-        manifest: &std::sync::Mutex<Checkpointer>,
+        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
     ) -> Result<FlushStep> {
         rizzdb_base::locks::assert_held(rank::MAINTENANCE, "flush_step_locked");
         let root = self.load();

@@ -15,7 +15,9 @@ use std::hash::{BuildHasher, Hasher};
 
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicUsize, fence as atomic_fence};
-#[cfg(not(loom))]
+#[cfg(all(shuttle, not(loom)))]
+use shuttle::sync::atomic::{AtomicUsize, fence as atomic_fence};
+#[cfg(not(any(loom, shuttle)))]
 use std::sync::atomic::{AtomicUsize, fence as atomic_fence};
 
 use rizzdb_base::sync::{AtomicU64, Mutex, MutexGuard, Ordering, lock};

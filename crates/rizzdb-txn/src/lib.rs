@@ -46,6 +46,8 @@ pub mod registry;
 pub mod repr;
 mod retention;
 mod settle;
+#[cfg(all(test, shuttle, not(loom)))]
+mod shuttle_tests;
 mod stats;
 mod storage;
 mod table;
@@ -191,7 +193,9 @@ impl Drop for PoisonOnUnwind<'_> {
 /// dropped, outside the commit mutex (`SyncReps::retired`).
 pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
-    timed: Option<rizzdb_base::locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>>,
+    timed: Option<
+        rizzdb_base::locks::Timed<'a, rizzdb_base::sync::EngineMutexGuard<'a, CommitSection>>,
+    >,
     flag: Option<rizzdb_base::locks::SectionGuard>,
     /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
     /// again before the mutex is released.
@@ -542,12 +546,15 @@ struct CommitPipeline {
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
-    priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
+    priority_gate: (
+        rizzdb_base::sync::EngineMutex<()>,
+        rizzdb_base::sync::EngineCondvar,
+    ),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
     /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, ADR-0051).
     pub(crate) bulk_gate: rizzdb_base::sync::RwLock<()>,
-    /// The commit section; a plain std mutex (not modelled by loom).
-    pub(crate) section: std::sync::Mutex<CommitSection>,
+    /// The commit section; a plain std mutex normally, shuttle mutex under `--cfg shuttle`.
+    pub(crate) section: rizzdb_base::sync::EngineMutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
     /// (ADR-0023 decision 1).
     pub(crate) visible_ts: AtomicU64,
@@ -597,7 +604,7 @@ struct Snapshots {
     pub(crate) registry: Arc<SnapshotRegistry>,
     /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
     /// index lock at a time).
-    gc: std::sync::Mutex<()>,
+    gc: rizzdb_base::sync::EngineMutex<()>,
     retention: RetentionCounters,
     next_txn_id: AtomicU64,
 }
@@ -607,11 +614,11 @@ struct Checkpoints {
     /// The checkpoint-run mutex (rank 1): serializes `checkpoint()` calls for their whole
     /// duration; taken by nothing else. Checkpoints read rows from a maintenance pin outside
     /// the commit section.
-    checkpoint_run: std::sync::Mutex<()>,
+    checkpoint_run: rizzdb_base::sync::EngineMutex<()>,
     /// The manifest mutex (rank 6; ADR-0012's single writer of manifests): held for id
     /// allocation, an install and cleanup, never while a commit, store or authority lock is
     /// held; the commit section never takes it.
-    manifest: std::sync::Mutex<Checkpointer>,
+    manifest: rizzdb_base::sync::EngineMutex<Checkpointer>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
     pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).

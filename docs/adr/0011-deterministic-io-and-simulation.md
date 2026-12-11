@@ -4,7 +4,7 @@ title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
 amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
-issues: [ISS-0017]
+issues: [ISS-0017, ISS-zgnp]
 ---
 
 # ADR-0011 — Deterministic I/O seam and simulation testing
@@ -117,3 +117,21 @@ Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.
   `stall_timeout` (`60 s`) completes without real-time sleep; `rizzdb_seed::for_seeds` reports slow
   seeds exceeding `RIZZDB_SLOW_SEED_SECS` (`5 s` default); `rizzdb-log` joins the `loom` suite and
   `loom` models report explored interleaving counts.
+
+### 2026-12-11, ISS-zgnp
+
+- **Full-engine deterministic PCT scheduling (`--cfg shuttle`):** `rizzdb-base::sync` adds a
+  `#[cfg(all(shuttle, not(loom)))]` backend alongside `loom`, plus `EngineMutex` / `EngineCondvar`
+  aliases (`std::sync` in normal and `--cfg loom` builds; `shuttle::sync` under `--cfg shuttle`)
+  covering engine-level locks (`CommitSection`, `priority_gate`, `manifest`, `gc`,
+  `checkpoint_run`, `LsmAuthority` mutexes, `FullStateDurability`, and `SimVfs`). Per-fiber
+  `shuttle::thread_local!` preserves `SECTION`, `ROLLOVER`, and debug lock-rank (`HELD`) checks
+  during Shuttle runs.
+- **Role vs. `loom`:** `loom` stays the exhaustive weak-memory-ordering verifier for extracted
+  atomic/lock protocols; `shuttle` runs deterministic PCT schedules (`rizzdb_base::sync::check_pct`,
+  reproducible via `RIZZDB_SEED`) directly over the unmodified production `EngineInner` + `SimVfs`
+  (`Maintenance::Manual`) to catch cross-subsystem races (MVCC FCW + two-horizon GC, direct
+  `bulk_load`, online `backup`, `DROP INDEX` vs. compaction, and `Engine::close`) without manual
+  test hooks or sleeps. `shuttle` is strictly gated under `[target.'cfg(shuttle)'.dependencies]`
+  so production builds carry zero extra dependencies (`ADR-0050`).
+- **CI integration:** Runs as `RUSTFLAGS="--cfg shuttle -D warnings" CARGO_TARGET_DIR=target/shuttle cargo test -p rizzdb-txn --release --lib shuttle_` in `nightly.yml` and full `scripts/check-closeout.py`.

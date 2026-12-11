@@ -18,4 +18,19 @@ cloud deployments ([positioning.md](../positioning.md)):
 - Explicit on-disk format stability, versioning contract, and backward-compatible upgrade test
   coverage across manifest, WAL, LSM runs, `.fts`, and `.jbm` files (`ISS-t5ag`).
 
+### Formal verification / model-checking note (selection deferred to milestone start)
+
+Before implementing the primary-follower WAL replication and failover protocol (`ISS-0021`), plan
+to model-check the protocol state machine alongside implementation-level `shuttle` / `SimVfs`
+simulation. Candidate approaches identified so far (final choice deferred until `MS-0025` is
+activated):
+
+- **TLA+ (`.tla` / `.cfg`):** concise protocol specification with fast native local iteration
+  (`tlx` in Rust or `Manyan` in C11, no JVM) and reference exhaustive checking via Java `TLC` in
+  nightly CI (optionally paired with trace validation).
+- **Stateright (pure Rust):** exhaustive multi-threaded BFS model checking in Rust over a clean
+  Sans-I/O protocol state machine shared directly with production code (zero spec-to-code gap).
+- **Quint (+ `quint-connect`):** typed TLA+-family syntax with fast simulation and model-based
+  testing hooks against Rust (exhaustive verification still uses Apalache/TLC).
+
 Exit criteria and a protocol are set with the user before the milestone becomes active.

@@ -88,7 +88,7 @@ struct Fixture {
     vfs: Arc<dyn Vfs>,
     /// `vfs` as the simulated file system (corruption tests overwrite run files).
     sim: SimVfs,
-    manifest: std::sync::Mutex<Checkpointer>,
+    manifest: rizzdb_base::sync::EngineMutex<Checkpointer>,
     lsm: LsmAuthority,
     env: Arc<LsmEnv>,
     locks: Arc<LockStats>,
@@ -114,7 +114,7 @@ impl Fixture {
         Self {
             vfs,
             sim,
-            manifest: std::sync::Mutex::new(checkpointer),
+            manifest: rizzdb_base::sync::EngineMutex::new(checkpointer),
             lsm,
             env,
             locks,

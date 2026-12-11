@@ -30,3 +30,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 
+- 2026-12-11 (ISS-zgnp): Cold check-closeout.py --fast took 415.3s (> 390s target on 2-vCPU; nextest ci 167.9s, doctests 79.5s) and two rizzdb::suite bulk_load tests exceeded 1.0s (1.21s bulk_load_fallbacks_nonempty_indexed_dropped_column_and_in_memory, 1.05s bulk_load_column_reopen_wal_replay_and_indexes); shrinking those fixtures or splitting heavy checks to tests/diff would bring --fast back under budget.

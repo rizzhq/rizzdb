@@ -98,6 +98,7 @@ cargo test --doc --workspace
 scripts/check-closeout.py --differentials            # release differentials scoped to .config/nextest.toml
 cargo clippy --workspace --all-targets --release -- -D warnings
 RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p rizzdb-log -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_
+RUSTFLAGS="--cfg shuttle -D warnings" CARGO_TARGET_DIR=target/shuttle cargo test -p rizzdb-txn --release --lib shuttle_
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 scripts/check-bench-plain.py                         # measurement build (no `verify`) runs
