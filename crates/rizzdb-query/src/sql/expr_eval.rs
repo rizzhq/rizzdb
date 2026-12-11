@@ -901,8 +901,760 @@ fn eval_scalar_func(
             };
             source.eval_extract(&field_str)
         }
+        "VERSION" => {
+            if !args.is_empty() {
+                return Err(invalid("VERSION takes no arguments"));
+            }
+            Ok(Value::text("PostgreSQL 15.0 (RizzDB)"))
+        }
+        "CURRENT_DATABASE" => {
+            if !args.is_empty() {
+                return Err(invalid("CURRENT_DATABASE takes no arguments"));
+            }
+            Ok(Value::text("rizzdb"))
+        }
+        "CURRENT_SCHEMA" => {
+            if !args.is_empty() {
+                return Err(invalid("CURRENT_SCHEMA takes no arguments"));
+            }
+            Ok(Value::text("public"))
+        }
+        "CURRENT_SCHEMAS" => {
+            if args.len() != 1 {
+                return Err(invalid("CURRENT_SCHEMAS requires 1 boolean argument"));
+            }
+            let include_implicit = match eval(&args[0])? {
+                Value::Bool(b) => b,
+                Value::Null => return Ok(Value::Null),
+                other => {
+                    return Err(invalid(format!(
+                        "CURRENT_SCHEMAS expects Bool, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            Ok(Value::text(if include_implicit {
+                "{pg_catalog,public}"
+            } else {
+                "{public}"
+            }))
+        }
+        "CURRENT_USER" | "SESSION_USER" => {
+            if !args.is_empty() {
+                return Err(invalid(format!("{name} takes no arguments")));
+            }
+            Ok(Value::text("rizzdb"))
+        }
+        "PG_BACKEND_PID" => {
+            if !args.is_empty() {
+                return Err(invalid("PG_BACKEND_PID takes no arguments"));
+            }
+            Ok(Value::Int64(i64::from(std::process::id())))
+        }
+        "PG_TABLE_IS_VISIBLE" | "PG_TYPE_IS_VISIBLE" => {
+            if args.len() != 1 {
+                return Err(invalid(format!("{name} requires 1 argument")));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                _ => Ok(Value::Bool(true)),
+            }
+        }
+        "PG_GET_USERBYID" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_GET_USERBYID requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                _ => Ok(Value::text("rizzdb")),
+            }
+        }
+        "FORMAT_TYPE" => {
+            if args.len() != 2 {
+                return Err(invalid("FORMAT_TYPE requires 2 arguments"));
+            }
+            let oid = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Int64(n) => n,
+                Value::Text(s) => s
+                    .parse::<i64>()
+                    .map_err(|_| invalid(format!("invalid type oid {s:?}")))?,
+                other => {
+                    return Err(invalid(format!(
+                        "FORMAT_TYPE expects integer oid, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            let typmod = match eval(&args[1])? {
+                Value::Null => -1,
+                Value::Int64(n) => n,
+                Value::Text(s) => s.parse::<i64>().unwrap_or(-1),
+                other => {
+                    return Err(invalid(format!(
+                        "FORMAT_TYPE expects integer typmod, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            Ok(Value::text(&DataType::format_pg_type_oid(oid, typmod)))
+        }
+        "PG_GET_EXPR" => {
+            if !(2..=3).contains(&args.len()) {
+                return Err(invalid("PG_GET_EXPR requires 2 or 3 arguments"));
+            }
+            let expr_val = eval(&args[0])?;
+            let _ = eval(&args[1])?;
+            if let Some(a2) = args.get(2) {
+                let _ = eval(a2)?;
+            }
+            match expr_val {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => Ok(Value::Text(s)),
+                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+            }
+        }
+        "PG_GET_CONSTRAINTDEF" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(invalid("PG_GET_CONSTRAINTDEF requires 1 or 2 arguments"));
+            }
+            let oid = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Int64(n) => n,
+                Value::Text(s) => s.parse::<i64>().unwrap_or(0),
+                _ => return Ok(Value::Null),
+            };
+            if let Some(a1) = args.get(1) {
+                let _ = eval(a1)?;
+            }
+            Ok(super::pg_catalog::lookup_constraintdef(oid)
+                .map_or(Value::Null, |s| Value::text(&s)))
+        }
+        "PG_GET_INDEXDEF" => {
+            if !(1..=3).contains(&args.len()) {
+                return Err(invalid("PG_GET_INDEXDEF requires 1 to 3 arguments"));
+            }
+            let oid = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Int64(n) => n,
+                Value::Text(s) => s.parse::<i64>().unwrap_or(0),
+                _ => return Ok(Value::Null),
+            };
+            for a in &args[1..] {
+                let _ = eval(a)?;
+            }
+            Ok(super::pg_catalog::lookup_indexdef(oid).map_or(Value::Null, |s| Value::text(&s)))
+        }
+        "OBJ_DESCRIPTION" | "COL_DESCRIPTION" | "PG_GET_SERIAL_SEQUENCE" => {
+            for a in args {
+                let _ = eval(a)?;
+            }
+            Ok(Value::Null)
+        }
+        "PG_ENCODING_TO_CHAR" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_ENCODING_TO_CHAR requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                _ => Ok(Value::text("UTF8")),
+            }
+        }
+        "QUOTE_IDENT" => {
+            if args.len() != 1 {
+                return Err(invalid("QUOTE_IDENT requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => {
+                    let simple = !s.is_empty()
+                        && s.bytes().enumerate().all(|(i, b)| {
+                            b.is_ascii_lowercase() || b == b'_' || (i > 0 && b.is_ascii_digit())
+                        });
+                    if simple {
+                        Ok(Value::Text(s))
+                    } else {
+                        Ok(Value::text(&format!("\"{}\"", s.replace('"', "\"\""))))
+                    }
+                }
+                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+            }
+        }
+        "CURRENT_SETTING" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(invalid("CURRENT_SETTING requires 1 or 2 arguments"));
+            }
+            let key = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Text(s) => s.to_ascii_lowercase(),
+                other => {
+                    return Err(invalid(format!(
+                        "CURRENT_SETTING expects Text, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            let missing_ok = match args.get(1) {
+                Some(a) => matches!(eval(a)?, Value::Bool(true)),
+                None => false,
+            };
+            let val = match key.as_str() {
+                "server_version" => Some("15.0 (RizzDB)"),
+                "server_version_num" => Some("150000"),
+                "server_encoding" | "client_encoding" => Some("UTF8"),
+                "standard_conforming_strings" => Some("on"),
+                "timezone" => Some("UTC"),
+                "datestyle" => Some("ISO, MDY"),
+                "intervalstyle" => Some("postgres"),
+                "search_path" => Some("\"$user\", public"),
+                "transaction_isolation" | "default_transaction_isolation" => {
+                    Some("repeatable read")
+                }
+                "transaction_read_only" | "default_transaction_read_only" => Some("off"),
+                _ => None,
+            };
+            match val {
+                Some(v) => Ok(Value::text(v)),
+                None if missing_ok => Ok(Value::Null),
+                None => Err(invalid(format!(
+                    "unrecognized configuration parameter {key:?}"
+                ))),
+            }
+        }
+        "PG_ARRAY" => {
+            let mut parts = Vec::with_capacity(args.len());
+            for a in args {
+                match eval(a)? {
+                    Value::Null => parts.push("NULL".to_owned()),
+                    Value::Text(s) => parts.push(s.to_string()),
+                    other => parts.push(other.format_text().unwrap_or_default()),
+                }
+            }
+            Ok(Value::text(&format!("{{{}}}", parts.join(","))))
+        }
+        "PG_ARRAY_SUBQUERY" => {
+            if args.len() != 1 {
+                return Err(invalid("ARRAY(subquery) requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::text("{}")),
+                Value::Text(s) => Ok(Value::text(&format!("{{{s}}}"))),
+                other => Ok(Value::text(&format!(
+                    "{{{}}}",
+                    other.format_text().unwrap_or_default()
+                ))),
+            }
+        }
+        "ARRAY_TO_STRING" => {
+            if !(2..=3).contains(&args.len()) {
+                return Err(invalid("ARRAY_TO_STRING requires 2 or 3 arguments"));
+            }
+            let arr = eval(&args[0])?;
+            let delim = eval(&args[1])?;
+            if let Some(a2) = args.get(2) {
+                let _ = eval(a2)?;
+            }
+            if arr == Value::Null || delim == Value::Null {
+                return Ok(Value::Null);
+            }
+            let delim_str = match &delim {
+                Value::Text(s) => s.as_ref(),
+                other => {
+                    return Err(invalid(format!(
+                        "ARRAY_TO_STRING delimiter must be Text, found {:?}",
+                        value_data_type(other)
+                    )));
+                }
+            };
+            let raw = match &arr {
+                Value::Text(s) => s.as_ref(),
+                other => {
+                    return Ok(Value::text(&other.format_text().unwrap_or_default()));
+                }
+            };
+            let trimmed = raw.trim();
+            let elems: Vec<&str> = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                if inner.is_empty() {
+                    Vec::new()
+                } else {
+                    inner
+                        .split(',')
+                        .map(|e| e.trim().trim_matches('"'))
+                        .collect()
+                }
+            } else {
+                trimmed.split_whitespace().collect()
+            };
+            Ok(Value::text(&elems.join(delim_str)))
+        }
+        "PG_ANY_EQ" => {
+            if args.len() != 2 {
+                return Err(invalid("ANY() requires 2 operands"));
+            }
+            let lhs = eval(&args[0])?;
+            let rhs = eval(&args[1])?;
+            if lhs == Value::Null || rhs == Value::Null {
+                return Ok(Value::Null);
+            }
+            let lhs_str = match &lhs {
+                Value::Text(s) => s.to_string(),
+                other => other.format_text().unwrap_or_default(),
+            };
+            let rhs_str = match &rhs {
+                Value::Text(s) => s.as_ref(),
+                other => {
+                    return Ok(Value::Bool(
+                        safe_sql_cmp(&lhs, other)? == Some(Ordering::Equal),
+                    ));
+                }
+            };
+            let trimmed = rhs_str.trim();
+            let elems: Vec<&str> = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                if inner.is_empty() {
+                    Vec::new()
+                } else {
+                    inner
+                        .split(',')
+                        .map(|e| e.trim().trim_matches('"'))
+                        .collect()
+                }
+            } else {
+                // Space-separated int2vector (e.g. `pg_index.indkey` = `"1 2"`).
+                trimmed.split_whitespace().collect()
+            };
+            Ok(Value::Bool(elems.iter().any(|e| *e == lhs_str)))
+        }
+        "PG_REGEX_MATCH" | "PG_REGEX_IMATCH" => {
+            if args.len() != 2 {
+                return Err(invalid(format!("{name} requires 2 arguments")));
+            }
+            let lhs = eval(&args[0])?;
+            let rhs = eval(&args[1])?;
+            if lhs == Value::Null || rhs == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(text), Value::Text(pat)) = (lhs, rhs) else {
+                return Err(invalid("regex match requires Text operands"));
+            };
+            let case_insensitive = name == "PG_REGEX_IMATCH";
+            Ok(Value::Bool(pg_regex_match(&text, &pat, case_insensitive)))
+        }
+        "PG_REGCLASS" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_REGCLASS requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                // `oid::regclass` formats as relation name (regclassout).
+                Value::Int64(oid) => Ok(Value::text(
+                    &super::pg_catalog::lookup_regclass(oid).unwrap_or_else(|| oid.to_string()),
+                )),
+                // `'100001'::regclass` or `'users'::regclass` resolves to OID (regclassin).
+                Value::Text(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(oid) = trimmed.parse::<i64>() {
+                        return Ok(Value::Int64(oid));
+                    }
+                    if let Some(oid) = super::pg_catalog::lookup_regclass_oid(trimmed) {
+                        return Ok(Value::Int64(oid));
+                    }
+                    Ok(Value::Text(s))
+                }
+                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+            }
+        }
+        "PG_PARTITION_ANCESTORS" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_PARTITION_ANCESTORS requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                Value::Int64(oid) => Ok(Value::Int64(oid)),
+                Value::Text(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(oid) = trimmed.parse::<i64>() {
+                        Ok(Value::Int64(oid))
+                    } else {
+                        Ok(super::pg_catalog::lookup_regclass_oid(trimmed)
+                            .map(Value::Int64)
+                            .unwrap_or(Value::Null))
+                    }
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        "PG_GET_TRIGGERDEF" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(invalid("PG_GET_TRIGGERDEF requires 1 or 2 arguments"));
+            }
+            for a in args {
+                let _ = eval(a)?;
+            }
+            Ok(Value::Null)
+        }
+        "PG_RELATION_IS_PUBLISHABLE" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_RELATION_IS_PUBLISHABLE requires 1 argument"));
+            }
+            let _ = eval(&args[0])?;
+            Ok(Value::Bool(false))
+        }
+        "PG_GET_STATISTICSOBJDEF_COLUMNS" => {
+            if args.len() != 1 {
+                return Err(invalid(
+                    "PG_GET_STATISTICSOBJDEF_COLUMNS requires 1 argument",
+                ));
+            }
+            let _ = eval(&args[0])?;
+            Ok(Value::Null)
+        }
+        "ARRAY_UPPER" => {
+            if args.len() != 2 {
+                return Err(invalid("ARRAY_UPPER requires 2 arguments"));
+            }
+            let arr = eval(&args[0])?;
+            let _dim = eval(&args[1])?;
+            let Value::Text(raw) = arr else {
+                return Ok(Value::Null);
+            };
+            let elems = split_pg_array(&raw);
+            if elems.is_empty() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Int64(elems.len() as i64))
+            }
+        }
+        "PG_ARRAY_INDEX" => {
+            if args.len() != 2 {
+                return Err(invalid("array subscript requires 2 operands"));
+            }
+            let arr = eval(&args[0])?;
+            let idx = eval(&args[1])?;
+            let (Value::Text(raw), Value::Int64(i)) = (arr, idx) else {
+                return Ok(Value::Null);
+            };
+            if i < 1 {
+                return Ok(Value::Null);
+            }
+            let elems = split_pg_array(&raw);
+            Ok(elems
+                .get((i - 1) as usize)
+                .map(|s| Value::text(s))
+                .unwrap_or(Value::Null))
+        }
+        "STRING_AGG" => {
+            if args.len() != 2 {
+                return Err(invalid("STRING_AGG requires 2 arguments"));
+            }
+            let v = eval(&args[0])?;
+            let _delim = eval(&args[1])?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => Ok(Value::Text(s)),
+                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+            }
+        }
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
+}
+
+fn split_pg_array(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.is_empty() {
+            Vec::new()
+        } else {
+            inner
+                .split(',')
+                .map(|e| e.trim().trim_matches('"'))
+                .collect()
+        }
+    } else {
+        trimmed.split_whitespace().collect()
+    }
+}
+
+/// Lightweight zero-dependency POSIX regex matcher supporting anchors (`^`, `$`), `.`, `*`, `+`,
+/// `?`, character classes (`[...]`, `[^...]`), escapes (`\.`, `\d`, `\w`, `\s`, etc.), grouping
+/// (`(...)`), and alternation (`|`) for PostgreSQL `~` / `!~` / `~*` / `!~*` predicates.
+fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let text_chars: Vec<char> = if case_insensitive {
+        text.to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    let pat_str = if case_insensitive {
+        pattern.to_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    let pat_chars: Vec<char> = pat_str.chars().collect();
+    let ast = parse_regex_alt(&pat_chars, &mut 0);
+    // Unanchored patterns match anywhere in `text_chars`; `^` anchors inside the AST constrain pos == 0.
+    for start in 0..=text_chars.len() {
+        if regex_match_node(&ast, &text_chars, start).next().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+enum RxNode {
+    Alt(Vec<RxNode>),
+    Seq(Vec<RxNode>),
+    StartAnchor,
+    EndAnchor,
+    AnyChar,
+    Literal(char),
+    CharClass {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+    Repeat {
+        inner: Box<RxNode>,
+        min: usize,
+        max: Option<usize>,
+    },
+}
+
+fn parse_regex_alt(pat: &[char], pos: &mut usize) -> RxNode {
+    let mut branches = vec![parse_regex_seq(pat, pos)];
+    while *pos < pat.len() && pat[*pos] == '|' {
+        *pos += 1;
+        branches.push(parse_regex_seq(pat, pos));
+    }
+    if branches.len() == 1 {
+        branches.pop().expect("non-empty")
+    } else {
+        RxNode::Alt(branches)
+    }
+}
+
+fn parse_regex_seq(pat: &[char], pos: &mut usize) -> RxNode {
+    let mut items = Vec::new();
+    while *pos < pat.len() && pat[*pos] != '|' && pat[*pos] != ')' {
+        let atom = match pat[*pos] {
+            '^' => {
+                *pos += 1;
+                RxNode::StartAnchor
+            }
+            '$' => {
+                *pos += 1;
+                RxNode::EndAnchor
+            }
+            '.' => {
+                *pos += 1;
+                RxNode::AnyChar
+            }
+            '(' => {
+                *pos += 1;
+                // Skip non-capturing group prefix `(?:...)`.
+                if *pos + 1 < pat.len() && pat[*pos] == '?' && pat[*pos + 1] == ':' {
+                    *pos += 2;
+                }
+                let inner = parse_regex_alt(pat, pos);
+                if *pos < pat.len() && pat[*pos] == ')' {
+                    *pos += 1;
+                }
+                inner
+            }
+            '[' => parse_regex_class(pat, pos),
+            '\\' => {
+                *pos += 1;
+                if *pos < pat.len() {
+                    let c = pat[*pos];
+                    *pos += 1;
+                    match c {
+                        'd' => RxNode::CharClass {
+                            negated: false,
+                            ranges: vec![('0', '9')],
+                        },
+                        'w' => RxNode::CharClass {
+                            negated: false,
+                            ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
+                        },
+                        's' => RxNode::CharClass {
+                            negated: false,
+                            ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
+                        },
+                        other => RxNode::Literal(other),
+                    }
+                } else {
+                    RxNode::Literal('\\')
+                }
+            }
+            c => {
+                *pos += 1;
+                RxNode::Literal(c)
+            }
+        };
+        let node = if *pos < pat.len() {
+            match pat[*pos] {
+                '*' => {
+                    *pos += 1;
+                    RxNode::Repeat {
+                        inner: Box::new(atom),
+                        min: 0,
+                        max: None,
+                    }
+                }
+                '+' => {
+                    *pos += 1;
+                    RxNode::Repeat {
+                        inner: Box::new(atom),
+                        min: 1,
+                        max: None,
+                    }
+                }
+                '?' => {
+                    *pos += 1;
+                    RxNode::Repeat {
+                        inner: Box::new(atom),
+                        min: 0,
+                        max: Some(1),
+                    }
+                }
+                _ => atom,
+            }
+        } else {
+            atom
+        };
+        items.push(node);
+    }
+    if items.len() == 1 {
+        items.pop().expect("non-empty")
+    } else {
+        RxNode::Seq(items)
+    }
+}
+
+fn parse_regex_class(pat: &[char], pos: &mut usize) -> RxNode {
+    *pos += 1; // skip '['
+    let negated = if *pos < pat.len() && pat[*pos] == '^' {
+        *pos += 1;
+        true
+    } else {
+        false
+    };
+    let mut ranges = Vec::new();
+    while *pos < pat.len() && pat[*pos] != ']' {
+        let start = if pat[*pos] == '\\' && *pos + 1 < pat.len() {
+            *pos += 2;
+            pat[*pos - 1]
+        } else {
+            let c = pat[*pos];
+            *pos += 1;
+            c
+        };
+        if *pos + 1 < pat.len() && pat[*pos] == '-' && pat[*pos + 1] != ']' {
+            *pos += 1;
+            let end = pat[*pos];
+            *pos += 1;
+            ranges.push((start, end));
+        } else {
+            ranges.push((start, start));
+        }
+    }
+    if *pos < pat.len() && pat[*pos] == ']' {
+        *pos += 1;
+    }
+    RxNode::CharClass { negated, ranges }
+}
+
+fn regex_match_node(node: &RxNode, text: &[char], idx: usize) -> std::vec::IntoIter<usize> {
+    let mut out = Vec::new();
+    match node {
+        RxNode::StartAnchor => {
+            if idx == 0 {
+                out.push(idx);
+            }
+        }
+        RxNode::EndAnchor => {
+            if idx == text.len() {
+                out.push(idx);
+            }
+        }
+        RxNode::AnyChar => {
+            if idx < text.len() {
+                out.push(idx + 1);
+            }
+        }
+        RxNode::Literal(c) => {
+            if text.get(idx) == Some(c) {
+                out.push(idx + 1);
+            }
+        }
+        RxNode::CharClass { negated, ranges } => {
+            if let Some(&ch) = text.get(idx) {
+                let in_set = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                if in_set != *negated {
+                    out.push(idx + 1);
+                }
+            }
+        }
+        RxNode::Alt(branches) => {
+            for b in branches {
+                for end in regex_match_node(b, text, idx) {
+                    if !out.contains(&end) {
+                        out.push(end);
+                    }
+                }
+            }
+        }
+        RxNode::Seq(items) => {
+            let mut positions = vec![idx];
+            for item in items {
+                let mut next_positions = Vec::new();
+                for p in positions {
+                    for end in regex_match_node(item, text, p) {
+                        if !next_positions.contains(&end) {
+                            next_positions.push(end);
+                        }
+                    }
+                }
+                positions = next_positions;
+                if positions.is_empty() {
+                    break;
+                }
+            }
+            out = positions;
+        }
+        RxNode::Repeat { inner, min, max } => {
+            let mut cur = vec![idx];
+            let mut count = 0usize;
+            if *min == 0 {
+                out.push(idx);
+            }
+            while max.is_none_or(|m| count < m) {
+                let mut next = Vec::new();
+                for &p in &cur {
+                    for end in regex_match_node(inner, text, p) {
+                        // Guard against zero-width infinite loops.
+                        if end > p && !next.contains(&end) {
+                            next.push(end);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                count += 1;
+                if count >= *min {
+                    for &end in &next {
+                        if !out.contains(&end) {
+                            out.push(end);
+                        }
+                    }
+                }
+                cur = next;
+            }
+        }
+    }
+    out.into_iter()
 }
 
 /// Executes a `SELECT` statement that uses computed expression features (`SELECT` without `FROM`,
@@ -1006,6 +1758,7 @@ pub(crate) fn try_stream_select_with_exprs(
         } else {
             None
         },
+        unions: Vec::new(),
     };
     super::vec_expr::try_stream_scan_vectorized(
         reader,
@@ -1122,6 +1875,7 @@ fn exec_scan_with_exprs(
         } else {
             None
         },
+        unions: Vec::new(),
     };
     if let Some(rs) = super::vec_expr::try_exec_scan_vectorized(
         reader,
@@ -1507,6 +2261,7 @@ fn exec_agg_with_exprs(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        unions: Vec::new(),
     };
     let base_rs = exec_plain(&base_stmt)?;
     let base_cols = base_rs.columns().to_vec();
@@ -1731,6 +2486,7 @@ fn exec_agg_from_rows(
         order_by: Vec::new(),
         limit: None,
         offset: None,
+        unions: Vec::new(),
     };
     if let Some(rs) = super::vec_expr::try_exec_agg_vectorized(
         reader,
@@ -2674,7 +3430,11 @@ pub(super) fn build_scan_schema(
     };
     let tid = reader.table_id(&from.name)?;
     let def = reader.table_def(tid)?;
-    let q = from.alias.as_deref().unwrap_or(&from.name).to_owned();
+    let q = from.alias.clone().unwrap_or_else(|| {
+        from.name
+            .rsplit_once('.')
+            .map_or_else(|| from.name.clone(), |(_, tbl)| tbl.to_owned())
+    });
     for (_, col) in def.live_columns() {
         schema.push((q.clone(), col.name.clone(), col.data_type));
     }
@@ -2682,12 +3442,12 @@ pub(super) fn build_scan_schema(
         if matches!(jc.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
             let rtid = reader.table_id(&jc.table.name)?;
             let rdef = reader.table_def(rtid)?;
-            let rq = jc
-                .table
-                .alias
-                .as_deref()
-                .unwrap_or(&jc.table.name)
-                .to_owned();
+            let rq = jc.table.alias.clone().unwrap_or_else(|| {
+                jc.table
+                    .name
+                    .rsplit_once('.')
+                    .map_or_else(|| jc.table.name.clone(), |(_, tbl)| tbl.to_owned())
+            });
             for (_, col) in rdef.live_columns() {
                 if jc.natural
                     && schema

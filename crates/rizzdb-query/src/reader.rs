@@ -19,6 +19,10 @@ pub trait Reader {
     fn table_def(&self, t: TableId) -> Result<TableDef>;
     /// The table's indexes.
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef>;
+    /// All live (not dropped) user tables in the snapshot, in `TableId` order (ADR-0057).
+    fn live_tables(&self) -> Vec<TableDef> {
+        Vec::new()
+    }
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR-0025).
@@ -792,6 +796,9 @@ impl Reader for Txn<'_> {
     }
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
         Txn::indexes_of(self, t)
+    }
+    fn live_tables(&self) -> Vec<TableDef> {
+        Txn::live_tables(self)
     }
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let rows = profile::timed(Phase::Scan, || Txn::scan(self, t))?;

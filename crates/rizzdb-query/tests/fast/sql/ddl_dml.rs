@@ -1563,6 +1563,8 @@ fn dml_insert_on_conflict_upsert_and_unique_constraints() {
         )",
     )
     .unwrap();
+    wait_ordered_indexes_ready(&engine, "users");
+    wait_ordered_indexes_ready(&engine, "pairs");
 
     assert_eq!(
         execute_sql(
@@ -1982,6 +1984,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
             )",
         )
         .unwrap();
+        wait_ordered_indexes_ready(&engine, "orgs");
 
         execute_sql(
             &engine,
@@ -2338,5 +2341,320 @@ print(json.dumps({"outcomes": outcomes, "tables": tables}))
     assert!(
         stdout.contains(&expected_tables_json),
         "RizzDB vs SQLite FK final table state differed!\nrizz={expected_tables_json}\nsqlite={stdout}"
+    );
+}
+
+#[test]
+fn pg_catalog_and_information_schema_introspection() {
+    let vfs = Arc::new(SimVfs::new(5701));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE public.users ( \
+            id BIGINT PRIMARY KEY, \
+            email VARCHAR(255) UNIQUE NOT NULL, \
+            age BIGINT DEFAULT 18 CHECK (age >= 0), \
+            balance NUMERIC(12, 2) DEFAULT 0.00 \
+         )",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_users_age ON public.users (age)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE public.orders ( \
+            id BIGINT PRIMARY KEY, \
+            user_id BIGINT REFERENCES public.users(id) ON DELETE CASCADE, \
+            total NUMERIC(12, 2) NOT NULL \
+         )",
+    )
+    .unwrap();
+
+    // pg_namespace exposes pg_catalog, public, information_schema.
+    let ns = query_rows(
+        &engine,
+        "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname",
+    );
+    assert_eq!(
+        ns,
+        vec![
+            vec![Value::text("information_schema")],
+            vec![Value::text("pg_catalog")],
+            vec![Value::text("public")],
+        ]
+    );
+
+    // pg_class exposes both tables (relkind = 'r') and all indexes (relkind = 'i').
+    let tables = query_rows(
+        &engine,
+        "SELECT relname, relkind, relchecks, relhastriggers \
+         FROM pg_catalog.pg_class WHERE relkind = 'r' ORDER BY relname",
+    );
+    assert_eq!(
+        tables,
+        vec![
+            vec![
+                Value::text("orders"),
+                Value::text("r"),
+                Value::Int64(0),
+                Value::Bool(true),
+            ],
+            vec![
+                Value::text("users"),
+                Value::text("r"),
+                Value::Int64(1),
+                Value::Bool(true),
+            ],
+        ]
+    );
+
+    // pg_attribute + format_type + correlated pg_attrdef lookup.
+    let cols = query_rows(
+        &engine,
+        "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+                (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) \
+                 FROM pg_catalog.pg_attrdef d \
+                 WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef) \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         WHERE c.relname = 'users' AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            vec![
+                Value::text("id"),
+                Value::text("bigint"),
+                Value::Bool(true),
+                Value::Null,
+            ],
+            vec![
+                Value::text("email"),
+                Value::text("text"),
+                Value::Bool(true),
+                Value::Null,
+            ],
+            vec![
+                Value::text("age"),
+                Value::text("bigint"),
+                Value::Bool(false),
+                Value::text("18"),
+            ],
+            vec![
+                Value::text("balance"),
+                Value::text("numeric(12,2)"),
+                Value::Bool(false),
+                Value::text("0.00"),
+            ],
+        ]
+    );
+
+    // pg_constraint + pg_get_constraintdef + ::regclass lookup.
+    let fks = query_rows(
+        &engine,
+        "SELECT conname, conrelid::pg_catalog.regclass, confrelid::pg_catalog.regclass, \
+                pg_catalog.pg_get_constraintdef(oid, true) \
+         FROM pg_catalog.pg_constraint \
+         WHERE contype = 'f'",
+    );
+    assert_eq!(
+        fks,
+        vec![vec![
+            Value::text("orders_user_id_fkey"),
+            Value::text("orders"),
+            Value::text("users"),
+            Value::text("FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"),
+        ]]
+    );
+
+    // pg_index + pg_get_indexdef.
+    let idxs = query_rows(
+        &engine,
+        "SELECT c2.relname, i.indisprimary, i.indisunique, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) \
+         FROM pg_catalog.pg_index i \
+         JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+         JOIN pg_catalog.pg_class c2 ON c2.oid = i.indexrelid \
+         WHERE c.relname = 'users' \
+         ORDER BY i.indisprimary DESC, c2.relname",
+    );
+    assert_eq!(idxs.len(), 3);
+    assert_eq!(idxs[0][0], Value::text("users_pkey"));
+    assert_eq!(idxs[0][1], Value::Bool(true));
+    assert_eq!(idxs[1][0], Value::text("idx_users_age"));
+    assert_eq!(idxs[1][2], Value::Bool(false));
+    assert_eq!(idxs[2][0], Value::text("users_email_key"));
+    assert_eq!(idxs[2][2], Value::Bool(true));
+
+    // information_schema views.
+    let info_tables = query_rows(
+        &engine,
+        "SELECT table_schema, table_name, table_type \
+         FROM information_schema.tables ORDER BY table_name",
+    );
+    assert_eq!(
+        info_tables,
+        vec![
+            vec![
+                Value::text("public"),
+                Value::text("orders"),
+                Value::text("BASE TABLE"),
+            ],
+            vec![
+                Value::text("public"),
+                Value::text("users"),
+                Value::text("BASE TABLE"),
+            ],
+        ]
+    );
+    let info_ref = query_rows(
+        &engine,
+        "SELECT constraint_name, delete_rule, update_rule \
+         FROM information_schema.referential_constraints",
+    );
+    assert_eq!(
+        info_ref,
+        vec![vec![
+            Value::text("orders_user_id_fkey"),
+            Value::text("CASCADE"),
+            Value::text("RESTRICT"),
+        ]]
+    );
+    let info_chk = query_rows(
+        &engine,
+        "SELECT check_clause FROM information_schema.check_constraints",
+    );
+    assert_eq!(info_chk, vec![vec![Value::text("age >= 0")]]);
+
+    // Session info functions & PreparedSql::describe on catalog views.
+    let sess = query_rows(
+        &engine,
+        "SELECT version(), current_database(), current_schema(), current_user, current_schemas(false)",
+    );
+    assert_eq!(sess.len(), 1);
+    assert!(sess[0][0].format_text().unwrap().contains("PostgreSQL"));
+    assert_eq!(sess[0][1], Value::text("rizzdb"));
+    assert_eq!(sess[0][2], Value::text("public"));
+    assert_eq!(sess[0][3], Value::text("rizzdb"));
+    assert_eq!(sess[0][4], Value::text("{public}"));
+
+    let prep = rizzdb_query::sql::prepare_sql(
+        "SELECT table_name, column_name, ordinal_position \
+         FROM information_schema.columns WHERE table_name = $1",
+    )
+    .unwrap();
+    let ro = engine.begin();
+    let desc = prep.describe(&ro).unwrap();
+    assert_eq!(desc.param_types, vec![Some(rizzdb_core::DataType::Text)]);
+    assert_eq!(
+        desc.columns,
+        Some(vec![
+            ("table_name".to_owned(), rizzdb_core::DataType::Text),
+            ("column_name".to_owned(), rizzdb_core::DataType::Text),
+            ("ordinal_position".to_owned(), rizzdb_core::DataType::Int64),
+        ])
+    );
+    let rs = prep.query(&ro, &[Value::text("orders")]).unwrap();
+    assert_eq!(rs.to_rows().len(), 3);
+    drop(ro);
+
+    // Snapshot isolation: a reader opened before CREATE TABLE does not observe the new table.
+    let before_snap = engine.begin();
+    execute_sql(&engine, "CREATE TABLE later_tbl (k BIGINT PRIMARY KEY)").unwrap();
+    let prep_later = rizzdb_query::sql::prepare_sql(
+        "SELECT table_name FROM information_schema.tables WHERE table_name = 'later_tbl'",
+    )
+    .unwrap();
+    assert!(
+        prep_later
+            .query(&before_snap, &[])
+            .unwrap()
+            .to_rows()
+            .is_empty()
+    );
+    drop(before_snap);
+    let after_rows = query_rows(
+        &engine,
+        "SELECT table_name FROM information_schema.tables WHERE table_name = 'later_tbl'",
+    );
+    assert_eq!(after_rows, vec![vec![Value::text("later_tbl")]]);
+}
+
+#[test]
+fn sql_union_correlated_subqueries_regex_and_generate_series() {
+    let vfs = Arc::new(SimVfs::new(5702));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, flag BOOL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t VALUES (1, 'Alpha', true), (2, 'beta', false), (3, 'Gamma', NULL)",
+    )
+    .unwrap();
+
+    // UNION deduplicates, UNION ALL keeps duplicates, ORDER BY + LIMIT + OFFSET apply to combined set.
+    let u = query_rows(
+        &engine,
+        "SELECT id FROM t WHERE id <= 2 UNION SELECT id FROM t WHERE id >= 2 ORDER BY 1 DESC LIMIT 2 OFFSET 1",
+    );
+    assert_eq!(u, vec![vec![Value::Int64(2)], vec![Value::Int64(1)]]);
+
+    let ua = query_rows(
+        &engine,
+        "SELECT 1 AS n UNION ALL VALUES (1), (2) ORDER BY n",
+    );
+    assert_eq!(
+        ua,
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+        ]
+    );
+
+    // Correlated scalar subquery and EXISTS.
+    let corr = query_rows(
+        &engine,
+        "SELECT a.id, (SELECT COUNT(*) FROM t b WHERE b.id <= a.id) AS prefix_cnt \
+         FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id AND b.flag IS NOT FALSE) \
+         ORDER BY a.id",
+    );
+    assert_eq!(
+        corr,
+        vec![
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Int64(3), Value::Int64(3)],
+        ]
+    );
+
+    // Table function generate_series.
+    let gs = query_rows(
+        &engine,
+        "SELECT s FROM pg_catalog.generate_series(1, 5, 2) AS s ORDER BY s",
+    );
+    assert_eq!(
+        gs,
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(5)],
+        ]
+    );
+
+    // POSIX regex (~, !~, ~*, !~*), ILIKE, and = ANY(ARRAY[...]) / <> ALL(ARRAY[...]).
+    let rx = query_rows(
+        &engine,
+        "SELECT name FROM t \
+         WHERE name OPERATOR(pg_catalog.~) '^[A-Z]' AND name ILIKE '%a%' \
+           AND id = ANY(ARRAY[1, 3]) AND name <> ALL(ARRAY['Delta']) \
+         ORDER BY id",
+    );
+    assert_eq!(
+        rx,
+        vec![vec![Value::text("Alpha")], vec![Value::text("Gamma")]]
     );
 }

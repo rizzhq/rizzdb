@@ -151,12 +151,64 @@ fn infer_expr_type(
                 ),
         ),
         SqlExpr::Func { name, args } => match name.as_str() {
-            "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
+            "LENGTH"
+            | "CHAR_LENGTH"
+            | "JSON_INT"
+            | "PG_BACKEND_PID"
+            | "ARRAY_UPPER"
+            | "PG_PARTITION_ANCESTORS" => Some(DataType::Int64),
             "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" => Some(DataType::Float64),
-            "JSON_BOOL" | "FTS_MATCH" | "FTS_MATCH_COLS" => Some(DataType::Bool),
+            "JSON_BOOL"
+            | "FTS_MATCH"
+            | "FTS_MATCH_COLS"
+            | "PG_TABLE_IS_VISIBLE"
+            | "PG_TYPE_IS_VISIBLE"
+            | "PG_REGEX_MATCH"
+            | "PG_REGEX_IMATCH"
+            | "PG_ANY_EQ"
+            | "PG_RELATION_IS_PUBLISHABLE" => Some(DataType::Bool),
             "JSON_EXTRACT" => Some(DataType::Json),
-            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" | "CONCAT_OP"
-            | "CONCAT" => Some(DataType::Text),
+            "PG_REGCLASS" => {
+                if args.first().and_then(|a| infer_expr_type(a, scope, params))
+                    == Some(DataType::Text)
+                {
+                    Some(DataType::Int64)
+                } else {
+                    Some(DataType::Text)
+                }
+            }
+            "LOWER"
+            | "UPPER"
+            | "TRIM"
+            | "SUBSTR"
+            | "SUBSTRING"
+            | "JSON_TEXT"
+            | "CONCAT_OP"
+            | "CONCAT"
+            | "VERSION"
+            | "CURRENT_DATABASE"
+            | "CURRENT_SCHEMA"
+            | "CURRENT_SCHEMAS"
+            | "CURRENT_USER"
+            | "SESSION_USER"
+            | "PG_GET_USERBYID"
+            | "FORMAT_TYPE"
+            | "PG_GET_EXPR"
+            | "PG_GET_CONSTRAINTDEF"
+            | "PG_GET_INDEXDEF"
+            | "PG_GET_TRIGGERDEF"
+            | "OBJ_DESCRIPTION"
+            | "COL_DESCRIPTION"
+            | "PG_GET_SERIAL_SEQUENCE"
+            | "PG_ENCODING_TO_CHAR"
+            | "CURRENT_SETTING"
+            | "QUOTE_IDENT"
+            | "PG_ARRAY"
+            | "PG_ARRAY_SUBQUERY"
+            | "ARRAY_TO_STRING"
+            | "PG_ARRAY_INDEX"
+            | "PG_GET_STATISTICSOBJDEF_COLUMNS"
+            | "STRING_AGG" => Some(DataType::Text),
             "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => DataType::from_sql_name("TIMESTAMP"),
             "CURRENT_DATE" => DataType::from_sql_name("DATE"),
             "COALESCE" | "MOD" => {
@@ -338,6 +390,24 @@ fn describe_table_ref(
     params: &mut [Option<DataType>],
 ) -> Result<Vec<ScopeCol>> {
     let qual = tref.alias.clone().unwrap_or_else(|| tref.name.clone());
+    if let Some((func_name, args)) = &tref.table_func {
+        for a in args {
+            infer_expr_params(a, &[], params);
+        }
+        let col_ty = match func_name.as_str() {
+            "GENERATE_SERIES" | "PG_PARTITION_ANCESTORS" => DataType::Int64,
+            _ => {
+                return Err(Error::InvalidQuery {
+                    message: format!("unknown table function {func_name}"),
+                });
+            }
+        };
+        return Ok(vec![ScopeCol {
+            qualifier: Some(qual.clone()),
+            name: qual,
+            data_type: col_ty,
+        }]);
+    }
     if let Some(sub) = &tref.subquery {
         let sub_cols = describe_select(reader, sub, ctes, params)?;
         return Ok(sub_cols
@@ -460,6 +530,23 @@ fn describe_select(
                 let dt = infer_expr_type(expr, &scope, params).unwrap_or(DataType::Int64);
                 let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
                 out.push((name, dt));
+            }
+        }
+    }
+    for (_, branch) in &select.unions {
+        let branch_cols = describe_select(reader, branch, &ctes, params)?;
+        if branch_cols.len() != out.len() {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "each UNION query must have the same number of columns ({} vs {})",
+                    out.len(),
+                    branch_cols.len()
+                ),
+            });
+        }
+        for (dst, (_, src_ty)) in out.iter_mut().zip(branch_cols) {
+            if let Some(common) = dst.1.common_type(src_ty) {
+                dst.1 = common;
             }
         }
     }
@@ -709,7 +796,11 @@ pub fn rewrite_json_dot_paths(
     let mut qualifiers: Vec<String> = Vec::new();
     let mut json_cols: Vec<String> = Vec::new();
     let mut inspect_tref = |tr: &TableRef| {
-        qualifiers.push(tr.alias.clone().unwrap_or_else(|| tr.name.clone()));
+        qualifiers.push(tr.alias.clone().unwrap_or_else(|| {
+            tr.name
+                .rsplit_once('.')
+                .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
+        }));
         if tr.subquery.is_none()
             && let Ok(tid) = reader.table_id(&tr.name)
             && let Ok(def) = reader.table_def(tid)
@@ -969,5 +1060,6 @@ pub fn rewrite_json_dot_paths(
         order_by,
         limit: select.limit,
         offset: select.offset,
+        unions: select.unions.clone(),
     })
 }
