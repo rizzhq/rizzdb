@@ -17,25 +17,41 @@ scripts/records.py issue next                       # what to work on
 
 ## Next
 
-- [MS-0020 — PostgreSQL SQL and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
-  `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), ordinary SQL
-  breadth (`ISS-ts8q`), `pg_catalog` & `information_schema` introspection (`ISS-c4ve`),
-  `COPY FROM STDIN` (`ISS-e62k`), streaming pgwire & pooler compatibility (`ISS-2wpb`), views /
-  set operations / `WITH RECURSIVE` (`ISS-hxbe`), and window functions (`ISS-tqcm`).
-- [MS-0022 — Production hosted-server demo on GCP Kubernetes and PG+extensions parity](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
-  true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS tie-breaker & JSON/checkout perf fixes
-  (`ISS-t53m`, `ISS-egeb`), decouple `demo-shop` + OTel onto standalone `rizzdb-server` over
-  pgwire (`ISS-gax7`), K8s probes/graceful shutdown/GCS backups (`ISS-g798`), and production GCP
-  Kubernetes (GKE) deployment (`ISS-c30j`).
-- [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
-  parallel scan execution (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
-  `ISS-0105`), whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`),
-  partitions (`ISS-0020`), primary-follower replication (`ISS-0021`).
+- [MS-0020 — PostgreSQL core SQL, poolers, and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
+  streaming pgwire & pooler compatibility (`ISS-2wpb`), `COPY FROM STDIN` (`ISS-e62k`),
+  `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `FOREIGN KEY` constraints (`ISS-47m6`), `DECIMAL`
+  arithmetic / coercion / scalar & date functions (`ISS-ts8q`), `INSERT ... SELECT` / `DEFAULT` /
+  `CHECK` / SQL `SAVEPOINT` / embedded transactions (`ISS-fwmy`), `pg_catalog` &
+  `information_schema` introspection (`ISS-c4ve`), and a real-world ORM & PostgreSQL software
+  compatibility suite (`ISS-gfb5`).
+- [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
+  true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown
+  (`ISS-t53m`), and ordered-index + JSON-filter Top-N pushdown & multi-index concurrent checkout
+  throughput (`ISS-egeb`), verified head-to-head via `pg_extensions_bench.py`.
+- [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
+  `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
+  (`ISS-g798`), parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto
+  standalone `rizzdb-server` over `pgwire` (`ISS-gax7`), and production GCP deployment (`ISS-c30j`).
+- [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
+  parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
+  whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`), flat join hash
+  tables (`ISS-0105`), join/`DISTINCT` hash bit-mixing (`ISS-0115`), and idle regrouping of
+  insert-only runs (`ISS-0075`).
+- [MS-0023 — Advanced SQL: views, set operations, subqueries, and window functions](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md):
+  `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
+  `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), and window functions
+  (`ISS-tqcm`).
+- [MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):
+  primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving & PITR
+  (`ISS-8ytk`), and on-disk format stability / versioning contract & upgrade tests (`ISS-t5ag`).
 
 ## Later
 
-- [MS-0011 — Extensions](milestones/0011-extensions.md): new index families, an extension
-  framework, serializable isolation.
+- Post-v1 unattached backlog (`P3`): single-node partitions (`ISS-0020`), vector ANN & geospatial
+  index families (`ISS-0022`), serializable snapshot isolation & optional extension API
+  (`ISS-0023`; [MS-0011](milestones/0011-extensions.md) dropped as out of v1 scope), larger-than-
+  memory / LTO benchmarks (`ISS-0018`), embedded range-scan cache (`ISS-0029`), and long `IN` list
+  parser optimization (`ISS-0108`).
 
 ## Done
 

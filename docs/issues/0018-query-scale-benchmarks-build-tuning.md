@@ -2,7 +2,7 @@
 id: ISS-0018
 title: "Query/scale benchmarks & build tuning"
 status: planned
-priority: P2
+priority: P3
 depends: [ISS-0003]
 ---
 
@@ -10,8 +10,6 @@ depends: [ISS-0003]
 
 ## Goal
 
-- Add e-shop join queries, DataFusion comparison, and orders-shaped larger-than-memory run
-  (replacing P2 criterion 7's proxy).
-- Evaluate `lto = "thin"` on the measurement host; compare row-primary vs. column-primary on
-  the same workload, single-commit-section scaling, and column-primary key-tree overhead
-  (~43 B/row).
+- Remaining backlog items after `MS-0013`, `MS-0014`, and `ISS-pntd`: orders-shaped
+  larger-than-memory benchmark run, DataFusion comparison, and evaluating `lto = "thin"` on the
+  dedicated measurement host.

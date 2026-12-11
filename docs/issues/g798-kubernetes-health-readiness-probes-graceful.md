@@ -3,7 +3,7 @@ id: ISS-g798
 title: "Kubernetes health/readiness probes, graceful SIGTERM shutdown, and GCS backup/restore for rizzdb-server"
 status: planned
 priority: P1
-milestone: MS-0022
+milestone: MS-0024
 depends: []
 created: 2026-12-11
 ---

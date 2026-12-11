@@ -2,7 +2,8 @@
 id: ISS-0115
 title: "The hash maps of joins and DISTINCT take few distinct bits from texts that differ in their last bytes"
 status: planned
-priority: P3
+priority: P2
+milestone: MS-0010
 depends: []
 split-from: ISS-0084
 created: 2026-12-05

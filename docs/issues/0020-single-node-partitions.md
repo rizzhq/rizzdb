@@ -3,7 +3,6 @@ id: ISS-0020
 title: "Single-node partitions"
 status: planned
 priority: P3
-milestone: MS-0010
 depends: []
 ---
 

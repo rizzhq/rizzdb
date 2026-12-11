@@ -3,8 +3,8 @@ id: ISS-gax7
 title: "Decouple demo-shop web service and OTel onto standalone rizzdb-server over PostgreSQL wire protocol"
 status: planned
 priority: P1
-milestone: MS-0022
-depends: [ISS-c0mf, ISS-t53m, ISS-egeb]
+milestone: MS-0024
+depends: [ISS-2wpb, ISS-e62k]
 created: 2026-12-11
 ---
 

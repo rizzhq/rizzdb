@@ -2,7 +2,7 @@
 id: ISS-egeb
 title: "Optimize ordered-index plus JSON-filter Top-N pushdown and multi-index concurrent checkout throughput"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0022
 depends: []
 created: 2026-12-11

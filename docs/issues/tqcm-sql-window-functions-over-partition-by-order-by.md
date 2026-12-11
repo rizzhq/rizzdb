@@ -3,7 +3,7 @@ id: ISS-tqcm
 title: "SQL window functions (OVER, PARTITION BY, ORDER BY, frames)"
 status: planned
 priority: P2
-milestone: MS-0020
+milestone: MS-0023
 depends: []
 created: 2026-12-11
 ---

@@ -91,16 +91,21 @@ extensions**:
 To credibly compete with PostgreSQL (and PostgreSQL + extensions) in real cloud deployments,
 RizzDB still needs:
 
-- **Format stability & cloud durability:** Stable, versioned on-disk format with upgrade paths,
-  primary-follower replication / HA ([MS-0010](milestones/0010-scaling-on-one-node-and-beyond.md),
-  `ISS-0021`), and point-in-time recovery (PITR) on top of existing online backup.
-- **PostgreSQL SQL & ORM compatibility ([MS-0020](milestones/0020-postgresql-sql-and-orm-compatibility.md)):**
-  `FOREIGN KEY` constraints (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `VIEW`, window
-  functions (`ISS-tqcm`), `UNION`/`INTERSECT`/`EXCEPT` (`ISS-hxbe`), and `pg_catalog` introspection
-  (`ISS-c4ve`) required by mainstream ORMs and migration tools.
-- **Analytical scaling:** Pipelined multi-way joins and spilling (`ISS-0019`, `ISS-0105`),
-  multi-core parallel scans (`ISS-0016`), and whole-buffer SIMD `LIKE` / zero-copy high-cardinality
-  text `GROUP BY` (`ISS-0146`).
+- **Format stability & cloud durability ([MS-0025](milestones/0025-production-durability-ha-and-replication.md)):**
+  Stable, versioned on-disk format with upgrade paths (`ISS-t5ag`), primary-follower replication /
+  HA (`ISS-0021`), and continuous WAL archiving / point-in-time recovery (`ISS-8ytk`) on top of
+  existing online backup.
+- **PostgreSQL SQL & ORM compatibility ([MS-0020](milestones/0020-postgresql-sql-and-orm-compatibility.md),
+  [MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md)):**
+  streaming pgwire/poolers (`ISS-2wpb`), `COPY` (`ISS-e62k`), `FOREIGN KEY` constraints
+  (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `pg_catalog` introspection (`ISS-c4ve`),
+  real-world ORM suite (`ISS-gfb5`), plus advanced SQL (`VIEW`, `UNION`/`INTERSECT`/`EXCEPT`,
+  `WITH RECURSIVE` `ISS-hxbe`, window functions `ISS-tqcm`, `RIGHT`/`FULL` joins & correlated
+  subqueries `ISS-xwph`).
+- **Analytical scaling ([MS-0010](milestones/0010-scaling-on-one-node-and-beyond.md)):**
+  Multi-core parallel scans (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
+  `ISS-0105`), and whole-buffer SIMD `LIKE` / zero-copy high-cardinality text `GROUP BY`
+  (`ISS-0146`).
 
 ## Evaluation Agenda: RizzDB vs. PostgreSQL + Extensions
 

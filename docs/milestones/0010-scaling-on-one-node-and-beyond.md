@@ -1,17 +1,29 @@
 ---
 id: MS-0010
-title: "Scaling on one node and beyond"
+title: "Single-node analytical scaling"
 status: planned
 created: 2026-12-03
 ---
 
-# MS-0010 — Scaling on one node and beyond
+# MS-0010 — Single-node analytical scaling
 
 ## Goal
 
-Multi-core OLAP execution (`ISS-0016` morsel parallelism, closing the 2.4–3.9× 4-thread DuckDB gap),
-pipelined multi-way joins & spilling (`ISS-0019` closing the 60× 3-way join cliff; `ISS-0105`),
-whole-buffer SIMD `LIKE` and zero-copy string-view high-cardinality `GROUP BY` (`ISS-0146`),
-single-node partitions (`ISS-0020`), and primary-follower replication (`ISS-0021`).
+Scale single-node HTAP and analytical query execution to match multi-threaded columnar engines
+(DuckDB, ClickHouse, and `pg_mooncake` without dual storage or staleness):
+
+- Multi-core parallel (morsel) execution, packed validity, and RLE/DICT encoded filters
+  (`ISS-0016`, closing the 2.4–3.9× multi-thread gap vs. DuckDB and `pg_mooncake`);
+- Vectorized pipelined multi-way hash joins, join reordering, and spill-to-disk above memory budget
+  (`ISS-0019`, closing the 60× 3-way join cliff);
+- Whole-buffer SIMD `LIKE` search and zero-copy string-view high-cardinality `GROUP BY`
+  (`ISS-0146`);
+- Flat hash tables for joins with repeating or sparse keys (`ISS-0105`) and improved hash
+  bit-mixing in joins and `DISTINCT` (`ISS-0115`);
+- Automatic idle regrouping of insert-only runs into full-size row groups for append-only tables
+  (`ISS-0075`).
+
+Primary-follower replication and durability/HA are moved to `MS-0025`; single-node table
+partitioning (`ISS-0020`) is deferred to post-v1 backlog.
 
 Exit criteria and a protocol are set with the user before the milestone becomes active.

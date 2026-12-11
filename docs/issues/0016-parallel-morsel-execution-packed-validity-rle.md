@@ -2,7 +2,7 @@
 id: ISS-0016
 title: "Parallel (morsel) execution, packed validity & RLE/DICT filters"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0010
 depends: [ISS-0002]
 ---

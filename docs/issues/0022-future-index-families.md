@@ -3,7 +3,6 @@ id: ISS-0022
 title: "Future index families"
 status: planned
 priority: P3
-milestone: MS-0011
 depends: []
 ---
 
@@ -11,4 +10,5 @@ depends: []
 
 ## Goal
 
-- JSON-path, vector (ANN) with exact MVCC visibility, geospatial.
+- Post-v1 index families: vector (ANN / HNSW) with exact MVCC visibility and geospatial.
+  (JSON indexing shipped in `MS-0019` via `JsonShredded` and `JsonBitmap`.)
