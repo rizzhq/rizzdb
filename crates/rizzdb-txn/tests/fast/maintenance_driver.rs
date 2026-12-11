@@ -576,6 +576,7 @@ fn slow_the_default_configuration_runs_unattended() {
     let mut max_versions = 0;
     let mut max_wal = 0;
     loop {
+        let round_start = std::time::Instant::now();
         round += 1;
         for chunk in ids.chunks(20) {
             let mut tx = e.begin();
@@ -590,7 +591,11 @@ fn slow_the_default_configuration_runs_unattended() {
         assert_eq!(e.begin_read_only().scan(t).unwrap().len(), ids.len());
         max_versions = max_versions.max(e.version_count(t));
         max_wal = max_wal.max(e.wal_retained_bytes());
-        std::thread::sleep(Duration::from_millis(10));
+        // Pace to at most 20 rounds/s regardless of optimization level so the default 1 s
+        // `gc_interval` can prune superseded versions under both `dev` and `release-checked`.
+        if let Some(rem) = Duration::from_millis(50).checked_sub(round_start.elapsed()) {
+            std::thread::sleep(rem);
+        }
         let (lsm, retention) = (e.lsm_stats(), e.retention());
         let done = lsm.flushes > 0
             && lsm.compactions > 0
