@@ -13,10 +13,6 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- *(Between milestones — `MS-0021` closed on 2026-12-11; pick the next milestone from `## Next`.)*
-
-## Next
-
 - [MS-0020 — PostgreSQL core SQL, poolers, and ORM compatibility](milestones/0020-postgresql-sql-and-orm-compatibility.md):
   streaming pgwire & pooler compatibility (`ISS-2wpb`), `COPY FROM STDIN` (`ISS-e62k`),
   `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `FOREIGN KEY` constraints (`ISS-47m6`), `DECIMAL`
@@ -24,6 +20,9 @@ scripts/records.py issue next                       # what to work on
   `CHECK` / SQL `SAVEPOINT` / embedded transactions (`ISS-fwmy`), `pg_catalog` &
   `information_schema` introspection (`ISS-c4ve`), and a real-world ORM & PostgreSQL software
   compatibility suite (`ISS-gfb5`).
+
+## Next
+
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
   true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown
   (`ISS-t53m`), and ordered-index + JSON-filter Top-N pushdown & multi-index concurrent checkout

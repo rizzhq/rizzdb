@@ -6,7 +6,10 @@ risky once, and tell the user what happened.
 ## Delegation and the user's checkpoints
 
 An agent (the coordinator) plans, implements, reviews and closes issues without waiting for
-the user.
+the user. Once a milestone is active, implement all of its issues sequentially in one continuous
+run without stopping between issues (close and push each issue, start `scripts/watch-ci.py` in the
+background, and move straight to the next issue), stopping only for a fundamental blocker, a
+checkpoint listed below, or final milestone closeout review.
 
 **The agent stops and asks the user before:**
 

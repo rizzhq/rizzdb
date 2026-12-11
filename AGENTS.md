@@ -31,6 +31,10 @@
 - **Guardrails:**
   - Engine changes help every user, not a benchmark or demo — no query/schema/dataset special cases
     ([Measurements](docs/development-process.md#measurements)).
+  - **Continuous milestone execution:** Once a milestone is active, work through all of its issues
+    sequentially in one continuous run without stopping between issues (push each completed issue,
+    watch CI in the background, and immediately proceed to the next issue), pausing only for a
+    fundamental blocker, milestone review sign-off, or a checkpoint below.
   - Stop and ask the user before: changing a milestone exit criterion, filing a safety/liveness/
     resource-bound defect below P0, or spending above plan limits.
   - Independent reviews (`docs/reviews/`): do not read existing reviews (`docs/reviews/` or
