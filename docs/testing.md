@@ -40,7 +40,7 @@ Actions runners with `rust-cache` + `mold`):
 | **Pre-push** | `scripts/check-closeout.py --pre-push` | **≤ 75 s** | **≤ 5.5 min** (`330 s`) | `fmt`, `records check`, cached `xtask`, `clippy --all-targets`, `nextest (ci)` |
 | **Fast closeout** | `scripts/check-closeout.py --fast` | **≤ 85 s** | **≤ 6.5 min** (`390 s`) | All CI `fast` Rust checks + `--no-default-features` + `doctests` + `nextest (ci)` |
 | **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` + JUnit timing budget check |
-| **Full closeout** | `scripts/check-closeout.py` / `nightly.yml` | No hard local cap | — | Full uncapped matrix: per-crate checks, `rustdoc --all-features`, `loom`, `check-bench-plain`, `clippy --release`, `nextest --workspace`, release differentials, `lsm-tiny`, `storage-column` |
+| **Full closeout** | `scripts/check-closeout.py` / `nightly.yml` | No hard local cap | — | Full uncapped matrix: per-crate checks, `rustdoc --all-features`, `loom`, `check-bench-plain`, `clippy --release`, `nextest --workspace` (`--cargo-profile release-checked` in `nightly.yml` `full`/`lsm-tiny`/`storage-column`), release differentials, `lsm-tiny`, `storage-column` |
 
 On 2-vCPU cloud devboxes where the harness enforces a `600 s` per-command wall-clock cap, uncapped
 debug `cargo nextest run --workspace` (`~18–20 min`) exceeds a single command budget. Run
