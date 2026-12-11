@@ -17,6 +17,13 @@ One database that handles transactional OLTP, columnar analytics, faceted filter
 search, and event/cohort analytics on **one MVCC transactional core** instead of several
 synchronized systems.
 
+**Positioning ([docs/positioning.md](docs/positioning.md)):** RizzDB targets cloud applications as
+a **single-node-first, PostgreSQL-compatible hosted database server** (`rizzdb-server`) that
+replaces multi-database stacks (PostgreSQL + Elasticsearch/Meilisearch + ClickHouse/DuckDB + CDC
+glue) with one transactional engine. Its in-process embedded mode (`rizzdb`) serves primarily as a
+fast, container-free tool for local testing and experimentation (and an optional zero-hop deployment
+mode for self-contained Rust services), rather than a SQLite replacement.
+
 **The transaction commits logical changes; physical storage materializes them**
 ([ADR-0035](docs/adr/0035-resident-projections-retired.md)):
 
@@ -146,6 +153,8 @@ Commands and CI gates are documented in [AGENTS.md](AGENTS.md).
 
 ## Documentation Map
 
+- **Positioning & competitive landscape:** [docs/positioning.md](docs/positioning.md) (hosted
+  server target, embedded DX role, alternatives, differentiation, and PG+extensions evaluation plan)
 - **Roadmap, issues and decisions:** [docs/roadmap.md](docs/roadmap.md) (the milestones),
   [docs/issues/](docs/issues/README.md), [docs/adr/](docs/adr/README.md); history in
   [docs/archive/](docs/archive/)
