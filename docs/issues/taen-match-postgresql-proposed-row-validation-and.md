@@ -3,6 +3,7 @@ id: ISS-taen
 title: "Match PostgreSQL proposed-row validation and cardinality in upserts"
 status: planned
 priority: P0
+milestone: MS-0026
 depends: []
 split-from: ISS-z1w5
 created: 2026-12-11

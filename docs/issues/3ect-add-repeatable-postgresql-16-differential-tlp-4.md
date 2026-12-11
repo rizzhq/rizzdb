@@ -4,7 +4,7 @@ title: "Add repeatable PostgreSQL 16 differential, TLP/4-way, and isolation veri
 status: planned
 priority: P1
 milestone: MS-0026
-depends: [ISS-7yc5, ISS-6y3w, ISS-taen, ISS-0n52, ISS-mstp, ISS-yt0r, ISS-dkt4]
+depends: [ISS-7yc5, ISS-6y3w, ISS-taen, ISS-epex, ISS-xymt, ISS-yebh, ISS-0n52, ISS-mstp, ISS-yt0r, ISS-dkt4]
 created: 2026-12-11
 ---
 
@@ -18,7 +18,8 @@ foreign keys, `ISS-6y3w` inexact decimal literals/predicates, `ISS-taen` `ON CON
 duplicate updates) plus four additional SQL and wire-protocol defects (`ISS-0n52`, `ISS-mstp`,
 `ISS-yt0r`, `ISS-dkt4`) that had all slipped past our existing SQLite differential oracle
 (`crates/rizzdb-query/tests/diff/sql_oracle.rs`) and ORM smoke harness
-(`scripts/verify-orm-compat.py`).
+(`scripts/verify-orm-compat.py`). Alongside Astra's schema-integrity P0s (`ISS-epex`, `ISS-xymt`,
+`ISS-yebh`), all of these belong under one live PostgreSQL 16 regression gate.
 
 To prevent regressions and continuously verify new SQL/storage features (including upcoming
 `MS-0023` views, outer joins, set operations, and window functions) against real PostgreSQL
@@ -32,8 +33,9 @@ semantics, add a permanent, repeatable PostgreSQL 16 verification suite:
      (including `p > 18`), `int8`/`float8`, 3VL/`boolean`/`IS DISTINCT FROM`, `strings`/`regex`,
      `date`/`timestamp`, `json` (objects + integer array indexing), `join`, `aggregates`,
      `subselect`, `union`, `with`, `limit`, `order by` (`NULLS FIRST/LAST` + default NULL order),
-     `insert_conflict`, `returning`, `foreign_key`, `constraints`, `transactions` (`SAVEPOINT`),
-     and `copy2` (`COPY FROM STDIN` text/CSV edge cases & error atomicity).
+     `insert_conflict`, `returning`, `foreign_key`, `constraints`, `TRUNCATE`/`RENAME COLUMN`/
+     `CREATE TABLE ... UNIQUE` DDL constraint preservation, `transactions` (`SAVEPOINT`), and
+     `copy2` (`COPY FROM STDIN` text/CSV edge cases & error atomicity).
    - **SQLancer-style metamorphic TLP + 4-way differential oracle** (`--seed` reproducible):
      randomized predicates and queries checked for TLP partition invariance (`T + F + NULL = all`)
      and exact 4-way agreement across `PostgreSQL 16`, RizzDB `row` (plain), RizzDB `row`

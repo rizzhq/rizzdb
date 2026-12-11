@@ -3,6 +3,7 @@ id: ISS-yebh
 title: "Keep CHECK bound to the same column across renames"
 status: planned
 priority: P0
+milestone: MS-0026
 depends: []
 split-from: ISS-z1w5
 created: 2026-12-11

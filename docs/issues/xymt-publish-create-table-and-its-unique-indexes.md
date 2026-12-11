@@ -3,6 +3,7 @@ id: ISS-xymt
 title: "Publish CREATE TABLE and its unique indexes atomically"
 status: planned
 priority: P0
+milestone: MS-0026
 depends: []
 split-from: ISS-z1w5
 created: 2026-12-11

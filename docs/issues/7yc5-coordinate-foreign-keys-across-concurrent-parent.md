@@ -3,6 +3,7 @@ id: ISS-7yc5
 title: "Coordinate foreign keys across concurrent parent and child commits"
 status: planned
 priority: P0
+milestone: MS-0026
 depends: []
 split-from: ISS-z1w5
 created: 2026-12-11

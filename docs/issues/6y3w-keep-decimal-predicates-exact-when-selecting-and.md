@@ -3,6 +3,7 @@ id: ISS-6y3w
 title: "Keep decimal predicates exact when selecting and mutating rows"
 status: planned
 priority: P0
+milestone: MS-0026
 depends: []
 split-from: ISS-z1w5
 created: 2026-12-11
