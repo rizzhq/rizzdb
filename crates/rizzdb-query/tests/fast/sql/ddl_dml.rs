@@ -3017,3 +3017,262 @@ fn concurrent_foreign_keys_prevent_orphans_across_shapes_actions_orders_and_reop
         }
     }
 }
+
+#[test]
+fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_and_reopen() {
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4109));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE parents (id BIGINT PRIMARY KEY, code TEXT NOT NULL UNIQUE)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO parents VALUES (1, 'p1')").unwrap();
+
+        // Keyed table with a dropped leading column (shifting every live slot), DEFAULT, CHECK,
+        // external FK, self-referencing FK, and an ALTER TABLE ADD COLUMN default.
+        execute_sql(
+            &engine,
+            "CREATE TABLE items (\
+                drop_me INT, \
+                id BIGINT PRIMARY KEY, \
+                pid BIGINT NOT NULL REFERENCES parents(id), \
+                self_id BIGINT REFERENCES items(id), \
+                qty INT NOT NULL DEFAULT 7 CHECK (qty > 0)\
+            )",
+        )
+        .unwrap();
+        execute_sql(&engine, "ALTER TABLE items DROP COLUMN drop_me").unwrap();
+        execute_sql(
+            &engine,
+            "ALTER TABLE items ADD COLUMN note TEXT NOT NULL DEFAULT 'added''s'",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "ALTER TABLE items ADD COLUMN price DECIMAL(10, 2) NOT NULL DEFAULT 12.50",
+        )
+        .unwrap();
+
+        // Keyless table with UNIQUE, dropped leading column, DEFAULT, CHECK, external FK, and
+        // self-referencing FK targeting its UNIQUE column.
+        execute_sql(
+            &engine,
+            "CREATE TABLE keyless_items (\
+                obsolete TEXT, \
+                code TEXT NOT NULL UNIQUE, \
+                pcode TEXT NOT NULL REFERENCES parents(code), \
+                parent_code TEXT REFERENCES keyless_items(code), \
+                qty INT NOT NULL DEFAULT 5 CHECK (qty >= 1)\
+            )",
+        )
+        .unwrap();
+        execute_sql(&engine, "ALTER TABLE keyless_items DROP COLUMN obsolete").unwrap();
+        execute_sql(
+            &engine,
+            "ALTER TABLE keyless_items ADD COLUMN active BOOL NOT NULL DEFAULT TRUE",
+        )
+        .unwrap();
+
+        let assert_contract = |eng: &Engine, stage: &str| {
+            // Keyed table: valid inserts use preserved DEFAULTs and self/external FKs.
+            execute_sql(eng, "INSERT INTO items (id, pid) VALUES (10, 1)").unwrap();
+            execute_sql(
+                eng,
+                "INSERT INTO items (id, pid, self_id) VALUES (11, 1, 10)",
+            )
+            .unwrap();
+            assert_eq!(
+                query_rows(
+                    eng,
+                    "SELECT id, pid, self_id, qty, note, price FROM items ORDER BY id"
+                ),
+                vec![
+                    vec![
+                        Value::Int64(10),
+                        Value::Int64(1),
+                        Value::Null,
+                        Value::Int64(7),
+                        Value::text("added's"),
+                        Value::decimal(1250, 2).unwrap(),
+                    ],
+                    vec![
+                        Value::Int64(11),
+                        Value::Int64(1),
+                        Value::Int64(10),
+                        Value::Int64(7),
+                        Value::text("added's"),
+                        Value::decimal(1250, 2).unwrap(),
+                    ],
+                ],
+                "[{storage:?} {stage}] keyed defaults/FK mismatch"
+            );
+
+            // Keyed table: invalid inserts return the same error variants before and after TRUNCATE.
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO items (id, pid, qty) VALUES (12, 1, -1)"),
+                    Err(Error::CheckViolation { .. })
+                ),
+                "[{storage:?} {stage}] CHECK must reject qty = -1"
+            );
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO items (id, pid) VALUES (13, 999)"),
+                    Err(Error::ForeignKeyViolation { .. })
+                ),
+                "[{storage:?} {stage}] external FK must reject missing parent"
+            );
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        "INSERT INTO items (id, pid, self_id) VALUES (14, 1, 999)"
+                    ),
+                    Err(Error::ForeignKeyViolation { .. })
+                ),
+                "[{storage:?} {stage}] self FK must reject missing self parent"
+            );
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO items (id, pid, qty) VALUES (15, 1, NULL)"),
+                    Err(Error::NullViolation { .. })
+                ),
+                "[{storage:?} {stage}] NOT NULL must reject NULL qty"
+            );
+            assert!(
+                matches!(
+                    execute_sql(eng, "DELETE FROM items WHERE id = 10"),
+                    Err(Error::ForeignKeyViolation { .. })
+                ),
+                "[{storage:?} {stage}] self FK must reject deleting referenced row 10"
+            );
+            execute_sql(eng, "UPDATE items SET qty = 20 WHERE id = 11").unwrap();
+            execute_sql(eng, "UPDATE items SET qty = DEFAULT WHERE id = 11").unwrap();
+            assert_eq!(
+                query_rows(eng, "SELECT qty FROM items WHERE id = 11"),
+                vec![vec![Value::Int64(7)]],
+                "[{storage:?} {stage}] UPDATE SET qty = DEFAULT must restore 7"
+            );
+
+            // Keyless table: valid inserts preserve defaults, UNIQUE, CHECK, external & self FK.
+            execute_sql(
+                eng,
+                "INSERT INTO keyless_items (code, pcode) VALUES ('k1', 'p1')",
+            )
+            .unwrap();
+            execute_sql(
+                eng,
+                "INSERT INTO keyless_items (code, pcode, parent_code) VALUES ('k2', 'p1', 'k1')",
+            )
+            .unwrap();
+            assert_eq!(
+                query_rows(
+                    eng,
+                    "SELECT code, pcode, parent_code, qty, active FROM keyless_items ORDER BY code"
+                ),
+                vec![
+                    vec![
+                        Value::text("k1"),
+                        Value::text("p1"),
+                        Value::Null,
+                        Value::Int64(5),
+                        Value::Bool(true),
+                    ],
+                    vec![
+                        Value::text("k2"),
+                        Value::text("p1"),
+                        Value::text("k1"),
+                        Value::Int64(5),
+                        Value::Bool(true),
+                    ],
+                ],
+                "[{storage:?} {stage}] keyless defaults/FK mismatch"
+            );
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        "INSERT INTO keyless_items (code, pcode, qty) VALUES ('k3', 'p1', 0)"
+                    ),
+                    Err(Error::CheckViolation { .. })
+                ),
+                "[{storage:?} {stage}] keyless CHECK must reject qty = 0"
+            );
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        "INSERT INTO keyless_items (code, pcode) VALUES ('k4', 'missing')"
+                    ),
+                    Err(Error::ForeignKeyViolation { .. })
+                ),
+                "[{storage:?} {stage}] keyless external FK must reject missing parent"
+            );
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        "INSERT INTO keyless_items (code, pcode, parent_code) VALUES ('k5', 'p1', 'nope')"
+                    ),
+                    Err(Error::ForeignKeyViolation { .. })
+                ),
+                "[{storage:?} {stage}] keyless self FK must reject missing self parent"
+            );
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        "INSERT INTO keyless_items (code, pcode) VALUES ('k1', 'p1')"
+                    ),
+                    Err(Error::UniqueViolation { .. })
+                ),
+                "[{storage:?} {stage}] keyless UNIQUE must reject duplicate code"
+            );
+
+            // External parent cannot be truncated while referenced.
+            assert!(
+                matches!(
+                    execute_sql(eng, "TRUNCATE TABLE parents"),
+                    Err(Error::ForeignKeyViolation { .. })
+                ),
+                "[{storage:?} {stage}] TRUNCATE parents must fail while referenced"
+            );
+        };
+
+        assert_contract(&engine, "before-truncate");
+
+        execute_sql(&engine, "TRUNCATE TABLE items").unwrap();
+        execute_sql(&engine, "TRUNCATE TABLE keyless_items").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM items"),
+            Vec::<Vec<Value>>::new()
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT code FROM keyless_items"),
+            Vec::<Vec<Value>>::new()
+        );
+        assert_contract(&engine, "after-truncate");
+
+        // Reopen via WAL replay without checkpointing first.
+        execute_sql(&engine, "TRUNCATE TABLE items").unwrap();
+        execute_sql(&engine, "TRUNCATE TABLE keyless_items").unwrap();
+        drop(engine);
+        let reopened_wal = Engine::open(Arc::clone(&vfs), cfg.clone()).unwrap();
+        assert_contract(&reopened_wal, "after-wal-reopen");
+
+        // Checkpoint + reopen, then truncate and verify again.
+        reopened_wal.checkpoint_flushing().unwrap();
+        drop(reopened_wal);
+        let reopened_ckpt = Engine::open(Arc::clone(&vfs), cfg.clone()).unwrap();
+        execute_sql(&reopened_ckpt, "TRUNCATE TABLE items").unwrap();
+        execute_sql(&reopened_ckpt, "TRUNCATE TABLE keyless_items").unwrap();
+        assert_contract(&reopened_ckpt, "after-checkpoint-reopen");
+    }
+}

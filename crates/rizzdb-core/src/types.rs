@@ -1679,6 +1679,36 @@ impl Value {
         }
     }
 
+    /// Formats `self` as a SQL literal expression that evaluates back to the same value for its
+    /// column type (e.g., when materializing `ALTER TABLE ADD COLUMN` defaults across `TRUNCATE`).
+    pub fn to_sql_literal(&self) -> String {
+        match self {
+            Value::Null => "NULL".to_owned(),
+            Value::Bool(true) => "TRUE".to_owned(),
+            Value::Bool(false) => "FALSE".to_owned(),
+            Value::Int64(n) => n.to_string(),
+            Value::Float64(f) => {
+                let v = f.get();
+                if !v.is_finite() {
+                    format!("'{v}'")
+                } else {
+                    let s = v.to_string();
+                    if s.contains(['e', 'E']) {
+                        s
+                    } else {
+                        format!("{s}e0")
+                    }
+                }
+            }
+            Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Value::Json(j) => format!("'{}'", j.as_str().replace('\'', "''")),
+            Value::Decimal(d) => d.to_string(),
+            Value::Date(d) => format!("'{d}'"),
+            Value::Timestamp(t) => format!("'{t}'"),
+            Value::Bytes(b) => format!("'{}'", bytes_to_pg_hex(b)),
+        }
+    }
+
     /// Encodes `self` in PostgreSQL v3 binary wire format (`None` for SQL `NULL`).
     pub fn pg_binary(&self) -> Option<Vec<u8>> {
         const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
@@ -3242,5 +3272,38 @@ mod tests {
                 .try_coerce_cmp_literal(DataType::Int64),
             None
         );
+    }
+
+    #[test]
+    fn value_to_sql_literal_formats_all_types() {
+        assert_eq!(Value::Null.to_sql_literal(), "NULL");
+        assert_eq!(Value::Bool(true).to_sql_literal(), "TRUE");
+        assert_eq!(Value::Bool(false).to_sql_literal(), "FALSE");
+        assert_eq!(Value::Int64(42).to_sql_literal(), "42");
+        assert_eq!(Value::Int64(-7).to_sql_literal(), "-7");
+        assert_eq!(
+            Value::Int64(i64::MIN).to_sql_literal(),
+            "-9223372036854775808"
+        );
+        assert_eq!(Value::float(1.5).to_sql_literal(), "1.5e0");
+        assert_eq!(Value::float(f64::NAN).to_sql_literal(), "'NaN'");
+        assert_eq!(Value::float(f64::INFINITY).to_sql_literal(), "'inf'");
+        assert_eq!(Value::float(f64::NEG_INFINITY).to_sql_literal(), "'-inf'");
+        assert_eq!(Value::text("it's ok").to_sql_literal(), "'it''s ok'");
+        assert_eq!(
+            Value::Json(Json::parse("{\"a\":\"b'c\"}").unwrap()).to_sql_literal(),
+            "'{\"a\":\"b''c\"}'"
+        );
+        assert_eq!(Value::decimal(-150, 2).unwrap().to_sql_literal(), "-1.50");
+        assert_eq!(
+            Value::Date(Date::parse("2026-12-11").unwrap()).to_sql_literal(),
+            "'2026-12-11'"
+        );
+        assert_eq!(
+            Value::Timestamp(TimestampMicros::parse("2026-12-11 01:02:03").unwrap())
+                .to_sql_literal(),
+            "'2026-12-11T01:02:03'"
+        );
+        assert_eq!(Value::bytes([0x0a, 0xff]).to_sql_literal(), "'\\x0aff'");
     }
 }
