@@ -238,18 +238,45 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
     out
 }
 
-/// Tokenizes a search query identically to [`tokenize`] with `emit_parts = false`, while also
-/// recording whether each normalized token was explicitly suffixed with `'*'` (e.g. `"pro*"`).
+/// Position increment gap inserted between `title` and `body` fields so exact phrase queries
+/// never match across the boundary from the end of `title` into the start of `body`.
+pub(super) const FIELD_POS_GAP: u32 = 100;
+
+/// Parsed FTS search query with free tokens and exact-phrase clauses (`"term1 term2 ..."`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ParsedQuery {
+    /// Free tokens: `(normalized_term, explicit_prefix_star, exact_only)`.
+    /// Single-term quoted strings like `"oled"` become `exact_only = true` (no prefix or typo
+    /// fallback).
+    pub(super) free_tokens: Vec<(String, bool, bool)>,
+    /// Multi-term exact phrase clauses (`len >= 2`), each normalized/stemmed identically to
+    /// [`tokenize`] with `emit_parts = false`.
+    pub(super) phrases: Vec<Vec<String>>,
+}
+
+impl ParsedQuery {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.free_tokens.is_empty() && self.phrases.is_empty()
+    }
+}
+
+/// Parses a search query into free tokens (supporting explicit `tok*` prefixes and single-token
+/// `"exact"` quotes) and multi-token exact phrase clauses (`"term1 term2 ..."`).
 ///
 /// Tokens with an explicit `'*'` prefix marker are NOT stemmed so prefix lookups like `"teles*"`,
 /// `"series*"`, or `"movie*"` match the exact indexed prefix instead of an over-stemmed stem.
-pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
+pub(super) fn parse_query(text: &str) -> ParsedQuery {
+    let mut parsed = ParsedQuery::default();
+    let mut in_quote = false;
+    let mut cur_phrase: Vec<String> = Vec::new();
     let mut compound = String::new();
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
 
-    let flush = |out: &mut Vec<(String, bool)>,
+    let flush = |parsed: &mut ParsedQuery,
+                 in_quote: bool,
+                 cur_phrase: &mut Vec<String>,
                  compound: &mut String,
                  parts: &mut Vec<String>,
                  cur: &mut String,
@@ -261,18 +288,56 @@ pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
             compound.clear();
             return;
         }
-        if parts.len() == 1 {
-            out.push((parts.pop().unwrap_or_default(), explicit_prefix));
+        let mut tok = if parts.len() == 1 {
+            parts.pop().unwrap_or_default()
         } else {
             parts.clear();
-            if !compound.is_empty() {
-                out.push((std::mem::take(compound), explicit_prefix));
-            }
-        }
+            std::mem::take(compound)
+        };
         compound.clear();
+        if tok.is_empty() {
+            return;
+        }
+        truncate_token(&mut tok, 0);
+        if in_quote {
+            stem(&mut tok);
+            cur_phrase.push(tok);
+        } else {
+            if !explicit_prefix {
+                stem(&mut tok);
+            }
+            parsed.free_tokens.push((tok, explicit_prefix, false));
+        }
+    };
+
+    let finish_phrase = |parsed: &mut ParsedQuery, cur_phrase: &mut Vec<String>| {
+        if cur_phrase.len() == 1 {
+            let only = cur_phrase.pop().expect("len == 1");
+            parsed.free_tokens.push((only, false, true));
+        } else if cur_phrase.len() >= 2 {
+            parsed.phrases.push(std::mem::take(cur_phrase));
+        }
     };
 
     for ch in text.chars() {
+        if ch == '"' {
+            flush(
+                &mut parsed,
+                in_quote,
+                &mut cur_phrase,
+                &mut compound,
+                &mut parts,
+                &mut cur,
+                false,
+            );
+            if in_quote {
+                finish_phrase(&mut parsed, &mut cur_phrase);
+                in_quote = false;
+            } else {
+                in_quote = true;
+            }
+            continue;
+        }
         match fold_into(ch, &mut cur, &mut compound) {
             FoldAction::Token | FoldAction::CombiningSkip => {}
             FoldAction::Hyphen => {
@@ -281,18 +346,31 @@ pub(super) fn tokenize_query(text: &str) -> Vec<(String, bool)> {
                 }
             }
             FoldAction::Separator => {
-                flush(&mut out, &mut compound, &mut parts, &mut cur, ch == '*');
+                flush(
+                    &mut parsed,
+                    in_quote,
+                    &mut cur_phrase,
+                    &mut compound,
+                    &mut parts,
+                    &mut cur,
+                    !in_quote && ch == '*',
+                );
             }
         }
     }
-    flush(&mut out, &mut compound, &mut parts, &mut cur, false);
-    for (t, explicit_prefix) in &mut out {
-        truncate_token(t, 0);
-        if !*explicit_prefix {
-            stem(t);
-        }
+    flush(
+        &mut parsed,
+        in_quote,
+        &mut cur_phrase,
+        &mut compound,
+        &mut parts,
+        &mut cur,
+        false,
+    );
+    if in_quote {
+        finish_phrase(&mut parsed, &mut cur_phrase);
     }
-    out
+    parsed
 }
 
 /// A light English plural stemmer (after Harman's S-stemmer), applied to every non-prefix token
@@ -409,8 +487,8 @@ pub(super) struct TokenizeScratch {
     compound: String,
     parts_buf: String,
     part_ranges: Vec<(usize, usize)>,
-    /// `(hash32, start, end, is_title)` spans into `tok_buf`.
-    pub(super) doc_tokens: Vec<(u32, u32, u32, bool)>,
+    /// `(hash32, start, end, pos, is_title)` spans into `tok_buf`.
+    pub(super) doc_tokens: Vec<(u32, u32, u32, u32, bool)>,
 }
 
 impl TokenizeScratch {
@@ -420,16 +498,22 @@ impl TokenizeScratch {
     }
 
     #[inline]
-    fn push_stemmed(&mut self, start: usize, is_title: bool) {
+    fn push_stemmed(&mut self, start: usize, pos: u32, is_title: bool) {
         truncate_token(&mut self.tok_buf, start);
         stem_tail(&mut self.tok_buf, start);
         let end = self.tok_buf.len();
         let h = hash_term32(&self.tok_buf.as_bytes()[start..end]);
         self.doc_tokens
-            .push((h, start as u32, end as u32, is_title));
+            .push((h, start as u32, end as u32, pos, is_title));
     }
 
-    fn flush_word(&mut self, cur_start: &mut usize, is_title: bool) {
+    fn flush_word(
+        &mut self,
+        cur_start: &mut usize,
+        word_slots: &mut u32,
+        base_pos: u32,
+        is_title: bool,
+    ) {
         if self.parts_buf.len() > *cur_start {
             self.part_ranges.push((*cur_start, self.parts_buf.len()));
         }
@@ -439,22 +523,24 @@ impl TokenizeScratch {
             *cur_start = 0;
             return;
         }
+        let pos = base_pos.saturating_add(*word_slots);
+        *word_slots = word_slots.saturating_add(1);
         if self.part_ranges.len() == 1 {
             let (a, b) = self.part_ranges[0];
             let start = self.tok_buf.len();
             self.tok_buf.push_str(&self.parts_buf[a..b]);
-            self.push_stemmed(start, is_title);
+            self.push_stemmed(start, pos, is_title);
         } else {
             for idx in 0..self.part_ranges.len() {
                 let (a, b) = self.part_ranges[idx];
                 let start = self.tok_buf.len();
                 self.tok_buf.push_str(&self.parts_buf[a..b]);
-                self.push_stemmed(start, is_title);
+                self.push_stemmed(start, pos, is_title);
             }
             if !self.compound.is_empty() {
                 let start = self.tok_buf.len();
                 self.tok_buf.push_str(&self.compound);
-                self.push_stemmed(start, is_title);
+                self.push_stemmed(start, pos, is_title);
             }
         }
         self.compound.clear();
@@ -464,12 +550,14 @@ impl TokenizeScratch {
     }
 
     /// Tokenizes `text` identically to [`tokenize`] with `emit_parts = true`, appending
-    /// `(hash32, start, end, is_title)` spans into `self.doc_tokens` over `self.tok_buf`.
-    pub(super) fn tokenize_field(&mut self, text: &str, is_title: bool) {
+    /// `(hash32, start, end, pos, is_title)` spans into `self.doc_tokens` over `self.tok_buf`
+    /// starting at `base_pos`, and returns the number of word slots emitted.
+    pub(super) fn tokenize_field(&mut self, text: &str, is_title: bool, base_pos: u32) -> u32 {
         self.compound.clear();
         self.parts_buf.clear();
         self.part_ranges.clear();
         let mut cur_start = 0usize;
+        let mut word_slots = 0u32;
 
         if text.is_ascii() {
             for &b in text.as_bytes() {
@@ -483,7 +571,7 @@ impl TokenizeScratch {
                         cur_start = self.parts_buf.len();
                     }
                 } else if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
-                    self.flush_word(&mut cur_start, is_title);
+                    self.flush_word(&mut cur_start, &mut word_slots, base_pos, is_title);
                 }
             }
         } else {
@@ -498,14 +586,15 @@ impl TokenizeScratch {
                     }
                     FoldAction::Separator => {
                         if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
-                            self.flush_word(&mut cur_start, is_title);
+                            self.flush_word(&mut cur_start, &mut word_slots, base_pos, is_title);
                         }
                     }
                 }
             }
         }
         if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
-            self.flush_word(&mut cur_start, is_title);
+            self.flush_word(&mut cur_start, &mut word_slots, base_pos, is_title);
         }
+        word_slots
     }
 }

@@ -1,4 +1,5 @@
-//! Native inverted roaring-bitmap Full-Text Search index.
+//! Native inverted roaring-bitmap Full-Text Search index with true per-document term frequency
+//! (`tf`) Okapi BM25 ranking and exact phrase search (`"exact phrase"`).
 //!
 //! Designed for embedded HTAP and faceted catalog search under tight memory budgets
 //! (e.g. 1,000,000 products with unique SKU tokens inside 512 MiB RAM):
@@ -6,17 +7,20 @@
 //! - **Normalization:** ASCII lowercasing, Latin diacritics folding (`á→a`, `č→c`, `ř→r`,
 //!   `ü→u`, `é→e`, …), light English plural stemming, and hyphen/slash compound folding so
 //!   `"wifi"` matches `"Wi-Fi 7"` and `"usbc"` matches `"USB-C"`.
-//! - **Lazy disk-backed blocked dictionary (`RZFTS\0\0\x04`, format v4):** Persisted `.fts` segments
-//!   store a compact front-coded sorted term dictionary in 128-term CRC32C-checked blocks with
-//!   a tiny sparse index loaded at open (`O(vocab / 128)` RAM). Singleton postings (`df == 1`,
-//!   such as unique SKUs) are stored inline as a 4-byte `doc_id` inside the dictionary entry
-//!   (zero extra disk I/O), while multi-doc roaring bitmaps are loaded on demand into a bounded
-//!   cache. Live commits write into a small in-memory delta + tombstone bitmap merged lazily on
-//!   query and streamed out in a single sequential pass on checkpoint.
-//! - **Matching:** Multi-token AND, exact + prefix expansion, and Damerau-Levenshtein
-//!   edit-distance-1 typo fallback when a token (len ≥ 4) has no exact or prefix match.
-//! - **Ranking:** BM25 (`k1 = 1.2`, `b = 0.75`) with 2× title-field boost and exact-match
-//!   boost, bounded over top candidates so broad queries stay sub-5 ms even at 1M documents.
+//! - **Lazy disk-backed blocked dictionary (`RZFTS\0\0\x05`, format v5, `ADR-0046`):** Persisted
+//!   `.fts` segments store a compact front-coded sorted term dictionary in 128-term CRC32C-checked
+//!   blocks with a tiny sparse index + per-block 1024-bit Bloom filters loaded at open
+//!   (`O(vocab / 128)` RAM). Singleton postings (`df == 1, tf == 1`, such as unique SKUs) inline
+//!   `(doc_id, pos)` directly inside the dictionary entry (zero extra disk I/O), while multi-doc
+//!   postings+TF and lazy position lists are loaded on demand into bounded caches. Live commits
+//!   write into an in-memory delta + tombstone bitmap merged lazily on query and streamed out in
+//!   one sequential pass on checkpoint.
+//! - **Matching:** Multi-token AND, exact phrase clauses (`"term1 term2"`), exact + prefix
+//!   expansion, and Damerau-Levenshtein edit-distance-1 typo fallback when an unquoted token
+//!   (len ≥ 4) has no exact or prefix match.
+//! - **Ranking:** Exact Okapi BM25 (`k1 = 1.2`, `b = 0.75`) with true per-document `tf`, 2×
+//!   title-field weighting (`tf_body + 2 * tf_title`), and exact Block-Max WAND over 128-doc
+//!   blocks.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,42 +28,48 @@ use std::sync::Arc as StdArc;
 
 use rizzdb_base::sync::{Arc, Mutex};
 use rizzdb_core::{Error, Result};
+use rizzdb_log::VfsReadFile;
+use roaring::RoaringBitmap;
 
 /// Immutable shared term key for in-memory FTS deltas and their per-doc forward index.
 /// Uses `std::sync::Arc` rather than the loom shim because term slices are immutable once created.
 pub(super) type TermKey = StdArc<str>;
-use rizzdb_log::VfsReadFile;
-use roaring::RoaringBitmap;
 
 /// Maximum prefix terms expanded per query token (prevents 1-char prefixes from unioning the
 /// entire vocabulary).
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 
 /// Magic header & footer tag for lazy disk-backed blocked `.fts` files (ADR-0046, ADR-0053).
-const MAGIC_V4: &[u8; 8] = b"RZFTS\0\0\x04";
+const MAGIC_V5: &[u8; 8] = b"RZFTS\0\0\x05";
 
-/// The `.fts` file format version: 4 adds a 1024-bit per-block Bloom filter (`BLOCK_BLOOM_BYTES`
-/// = 128 B) in the sparse block index for O(1) negative lookups and sub-millisecond automaton typo
-/// pruning; older versions (1, 2, 3) and pre-unification magics are automatically rebuilt on open.
-const FORMAT_VERSION: u32 = 4;
+/// The `.fts` file format version: 5 adds compact per-document term frequencies (`extra_tf`),
+/// `TITLE_SAME_AS_ALL` deduplication, and lazy CRC32C-checked delta-varint token position blobs
+/// for exact phrase search; older versions (1–4) rebuild automatically on open.
+const FORMAT_VERSION: u32 = 5;
 
 /// Number of sorted terms packed into each front-coded dictionary block.
 const DICT_BLOCK_TERMS: usize = 128;
 
-/// Fixed footer length in bytes at the end of a v4 `.fts` file.
+/// Fixed footer length in bytes at the end of a v5 `.fts` file.
 const FOOTER_LEN: usize = 76;
 
-/// Header length in bytes at offset 0 of a v4 `.fts` file (`MAGIC_V4` + `FORMAT_VERSION`).
+/// Header length in bytes at offset 0 of a v5 `.fts` file (`MAGIC_V5` + `FORMAT_VERSION`).
 const HEADER_LEN: usize = 12;
 
 /// Maximum decoded dictionary blocks retained in the per-segment bounded cache.
 const MAX_CACHED_DICT_BLOCKS: usize = 256;
 
-/// Maximum deserialized roaring bitmaps retained in the per-segment bounded posting cache.
+/// Maximum deserialized posting+TF lists retained in the per-segment bounded posting cache.
 const MAX_CACHED_POSTINGS: usize = 256;
 
-/// Maximum aggregate serialized bytes retained in the per-segment bounded posting cache.
+/// Maximum aggregate bytes retained in the per-segment bounded posting cache.
 const MAX_CACHED_POSTING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum deserialized position lists retained in the per-segment bounded position cache.
+const MAX_CACHED_POSITIONS: usize = 128;
+
+/// Maximum aggregate bytes retained in the per-segment bounded position cache.
+const MAX_CACHED_POSITION_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum typo-matched vocabulary terms unioned per query token.
 const MAX_TYPO_EXPANSIONS: usize = 16;
@@ -83,11 +93,11 @@ use automaton::{
     for_each_edit_distance_one,
 };
 use disk::{
-    BaseTermCursor, BoundedCache, DictEntry, DiskFtsSegment, SliceReadFile, SparseBlockRef,
-    StreamWriter, flush_dict_block, write_posting_bm, write_posting_set,
-    write_v4_header_and_doc_lengths, write_v4_sparse_and_footer,
+    BaseTermCursor, BoundedCache, DictEntry, DiskFtsSegment, PositionList, PostingList,
+    SliceReadFile, SparseBlockRef, StreamWriter, flush_dict_block, write_term_blobs_buf,
+    write_v5_header_and_doc_lengths, write_v5_sparse_and_footer,
 };
-use tokenize::{TokenizeScratch, tokenize_query};
+use tokenize::{FIELD_POS_GAP, TokenizeScratch, parse_query};
 use wand::{
     ResolvedToken, TokenBitmap, WAND_BLOCK_SHIFT, rebuild_block_min_dl, recompute_global_min,
     recompute_single_block_min, score_top_k, score_top_k_with_dl_fn,
@@ -182,7 +192,7 @@ impl PostingSet {
         }
     }
 
-    fn to_bitmap(&self) -> RoaringBitmap {
+    pub(super) fn to_bitmap(&self) -> RoaringBitmap {
         match self {
             Self::One(id) => {
                 let mut bm = RoaringBitmap::new();
@@ -190,17 +200,6 @@ impl PostingSet {
                 bm
             }
             Self::Many(bm) => bm.clone(),
-        }
-    }
-
-    fn union_into(&self, dst: &mut RoaringBitmap) {
-        match self {
-            Self::One(id) => {
-                dst.insert(*id);
-            }
-            Self::Many(bm) => {
-                *dst |= bm;
-            }
         }
     }
 
@@ -212,26 +211,258 @@ impl PostingSet {
     }
 }
 
+/// Compact in-memory per-document position storage for live delta terms: singletons (`df == 1,
+/// tf == 1`) stay inline with zero heap allocation.
+#[derive(Clone, Debug)]
+pub(super) enum DeltaPositions {
+    One(u32, u32),
+    Many(BTreeMap<u32, Vec<u32>>),
+}
+
+impl DeltaPositions {
+    fn singleton(doc_id: u32, positions: &[u32]) -> Self {
+        if positions.len() == 1 {
+            Self::One(doc_id, positions[0])
+        } else {
+            let mut m = BTreeMap::new();
+            m.insert(doc_id, positions.to_vec());
+            Self::Many(m)
+        }
+    }
+
+    pub(in crate::fts) fn from_position_list(pl: &PositionList) -> Self {
+        if pl.doc_ids.len() == 1 && pl.positions.len() == 1 {
+            return Self::One(pl.doc_ids[0], pl.positions[0]);
+        }
+        let mut m = BTreeMap::new();
+        for (i, &d) in pl.doc_ids.iter().enumerate() {
+            let s = pl.offsets[i] as usize;
+            let e = pl.offsets[i + 1] as usize;
+            m.insert(d, pl.positions[s..e].to_vec());
+        }
+        Self::Many(m)
+    }
+
+    fn insert(&mut self, doc_id: u32, positions: &[u32]) {
+        match self {
+            Self::One(prev_d, prev_p) => {
+                if *prev_d == doc_id {
+                    *self = Self::singleton(doc_id, positions);
+                } else {
+                    let mut m = BTreeMap::new();
+                    m.insert(*prev_d, vec![*prev_p]);
+                    m.insert(doc_id, positions.to_vec());
+                    *self = Self::Many(m);
+                }
+            }
+            Self::Many(m) => {
+                m.insert(doc_id, positions.to_vec());
+            }
+        }
+    }
+
+    fn remove(&mut self, doc_id: u32) {
+        if let Self::Many(m) = self {
+            m.remove(&doc_id);
+            if m.len() == 1
+                && let Some((&only_d, only_ps)) = m.iter().next()
+                && only_ps.len() == 1
+            {
+                *self = Self::One(only_d, only_ps[0]);
+            }
+        }
+    }
+
+    fn to_position_list(&self) -> PositionList {
+        match self {
+            Self::One(d, p) => PositionList::singleton(*d, *p),
+            Self::Many(m) => {
+                let mut doc_ids = Vec::with_capacity(m.len());
+                let mut offsets = Vec::with_capacity(m.len() + 1);
+                let total_pos: usize = m.values().map(Vec::len).sum();
+                let mut positions = Vec::with_capacity(total_pos);
+                offsets.push(0);
+                for (&d, ps) in m {
+                    doc_ids.push(d);
+                    positions.extend_from_slice(ps);
+                    offsets.push(positions.len() as u32);
+                }
+                PositionList {
+                    doc_ids,
+                    offsets,
+                    positions,
+                }
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::One(_, _) => 0,
+            Self::Many(m) => m.values().map(|v| 48 + v.len() * 4).sum(),
+        }
+    }
+}
+
+/// Live in-memory delta posting entry for `all` occurrences of a term (bitmap + sparse `tf >= 2` +
+/// positions).
+#[derive(Clone, Debug)]
+pub(super) struct DeltaAllPosting {
+    pub(super) docs: PostingSet,
+    pub(super) extra_tf: Option<BTreeMap<u32, u16>>,
+    pub(super) positions: DeltaPositions,
+}
+
+impl DeltaAllPosting {
+    pub(super) fn singleton(doc_id: u32, positions: &[u32]) -> Self {
+        let tf = positions.len().min(u16::MAX as usize) as u16;
+        let extra_tf = if tf >= 2 {
+            let mut m = BTreeMap::new();
+            m.insert(doc_id, tf);
+            Some(m)
+        } else {
+            None
+        };
+        Self {
+            docs: PostingSet::One(doc_id),
+            extra_tf,
+            positions: DeltaPositions::singleton(doc_id, positions),
+        }
+    }
+
+    fn insert(&mut self, doc_id: u32, positions: &[u32]) {
+        self.docs.insert(doc_id);
+        let tf = positions.len().min(u16::MAX as usize) as u16;
+        if tf >= 2 {
+            self.extra_tf
+                .get_or_insert_with(BTreeMap::new)
+                .insert(doc_id, tf);
+        } else if let Some(m) = &mut self.extra_tf {
+            m.remove(&doc_id);
+            if m.is_empty() {
+                self.extra_tf = None;
+            }
+        }
+        self.positions.insert(doc_id, positions);
+    }
+
+    fn remove(&mut self, doc_id: u32) -> bool {
+        let still_live = self.docs.remove(doc_id);
+        if let Some(m) = &mut self.extra_tf {
+            m.remove(&doc_id);
+            if m.is_empty() {
+                self.extra_tf = None;
+            }
+        }
+        self.positions.remove(doc_id);
+        still_live
+    }
+
+    fn len(&self) -> u64 {
+        self.docs.len()
+    }
+
+    fn to_posting_list(&self) -> PostingList {
+        let bm = self.docs.to_bitmap();
+        let extra: Vec<(u32, u16)> = self
+            .extra_tf
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.iter().map(|(&d, &tf)| (d, tf)).collect());
+        PostingList::from_parts(bm, extra)
+    }
+
+    fn to_position_list(&self) -> PositionList {
+        self.positions.to_position_list()
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.docs.approx_bytes()
+            + self.extra_tf.as_ref().map_or(0, |m| m.len() * 24)
+            + self.positions.approx_bytes()
+    }
+}
+
+/// Live in-memory delta posting entry for `title` occurrences of a term (bitmap + sparse `tf >= 2`).
+#[derive(Clone, Debug)]
+pub(super) struct DeltaTitlePosting {
+    pub(super) docs: PostingSet,
+    pub(super) extra_tf: Option<BTreeMap<u32, u16>>,
+}
+
+impl DeltaTitlePosting {
+    pub(super) fn singleton(doc_id: u32, tf_title: u16) -> Self {
+        let extra_tf = if tf_title >= 2 {
+            let mut m = BTreeMap::new();
+            m.insert(doc_id, tf_title);
+            Some(m)
+        } else {
+            None
+        };
+        Self {
+            docs: PostingSet::One(doc_id),
+            extra_tf,
+        }
+    }
+
+    fn insert(&mut self, doc_id: u32, tf_title: u16) {
+        self.docs.insert(doc_id);
+        if tf_title >= 2 {
+            self.extra_tf
+                .get_or_insert_with(BTreeMap::new)
+                .insert(doc_id, tf_title);
+        } else if let Some(m) = &mut self.extra_tf {
+            m.remove(&doc_id);
+            if m.is_empty() {
+                self.extra_tf = None;
+            }
+        }
+    }
+
+    fn remove(&mut self, doc_id: u32) -> bool {
+        let still_live = self.docs.remove(doc_id);
+        if let Some(m) = &mut self.extra_tf {
+            m.remove(&doc_id);
+            if m.is_empty() {
+                self.extra_tf = None;
+            }
+        }
+        still_live
+    }
+
+    fn to_posting_list(&self) -> PostingList {
+        let bm = self.docs.to_bitmap();
+        let extra: Vec<(u32, u16)> = self
+            .extra_tf
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.iter().map(|(&d, &tf)| (d, tf)).collect());
+        PostingList::from_parts(bm, extra)
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.docs.approx_bytes() + self.extra_tf.as_ref().map_or(0, |m| m.len() * 24)
+    }
+}
+
 /// Compact hybrid inverted roaring-bitmap Full-Text Search index: an optional lazy disk-backed
-/// base segment (`RZFTS\0\0\x04`) overlaid with a small in-memory delta and tombstone bitmap for
+/// base segment (`RZFTS\0\0\x05`) overlaid with a small in-memory delta and tombstone bitmap for
 /// recent commits.
 #[derive(Clone, Debug, Default)]
 pub struct FtsIndex {
     /// Immutable lazy disk-backed segment (populated on `open_reader` / after `persist_one`).
     base: Option<Arc<DiskFtsSegment>>,
-    /// In-memory delta: term -> posting set of documents added/updated since `base`.
-    postings: BTreeMap<TermKey, PostingSet>,
-    /// In-memory delta: term -> title-field posting set since `base`.
-    title_postings: BTreeMap<TermKey, PostingSet>,
+    /// In-memory delta: term -> posting set + TF + positions added/updated since `base`.
+    postings: BTreeMap<TermKey, DeltaAllPosting>,
+    /// In-memory delta: term -> title-field posting set + TF since `base`.
+    title_postings: BTreeMap<TermKey, DeltaTitlePosting>,
     /// Forward index for documents currently present in `postings` / `title_postings`: maps
     /// `doc_id -> (all_terms, title_term_count)` where `&all_terms[..title_term_count]` are in
     /// `title_postings` and all entries are in `postings`. Empty after lazy `open_reader`.
     delta_docs: HashMap<u32, (Box<[TermKey]>, u32)>,
     /// Document IDs deleted or replaced since `base` (subtracted from `base` postings on read).
     tombstones: RoaringBitmap,
-    /// Dense document token lengths indexed by `doc_id < MAX_DENSE_DOC_LENGTHS` (`0` = absent).
+    /// Dense document word-slot lengths indexed by `doc_id < MAX_DENSE_DOC_LENGTHS` (`0` = absent).
     doc_lengths: Vec<u16>,
-    /// Overflow document token lengths for sparse `doc_id >= MAX_DENSE_DOC_LENGTHS`.
+    /// Overflow document word-slot lengths for sparse `doc_id >= MAX_DENSE_DOC_LENGTHS`.
     sparse_doc_lengths: HashMap<u32, u16>,
     /// Minimum non-zero `doc_lengths[d]` per 128-doc block (`0` = no live docs in block).
     block_min_dl: Vec<u16>,
@@ -249,6 +480,8 @@ pub struct FtsIndex {
 pub struct FtsInsertScratch {
     tok: TokenizeScratch,
     doc_terms: Vec<TermKey>,
+    body_terms: Vec<TermKey>,
+    pos_buf: Vec<u32>,
 }
 
 impl FtsIndex {
@@ -309,20 +542,23 @@ impl FtsIndex {
         }
     }
 
-    /// Inserts `doc_id` into `self.postings` for `tok`, returning a shared [`TermKey`] that
-    /// reuses the existing key allocation whenever `tok` is already present in the delta.
+    /// Inserts `doc_id` with its sorted `positions` into `self.postings` for `tok`, returning a
+    /// shared [`TermKey`] that reuses the existing key allocation whenever `tok` is already in
+    /// the delta.
     #[inline]
-    fn insert_delta_posting(&mut self, tok: &str, doc_id: u32) -> TermKey {
+    fn insert_delta_posting(&mut self, tok: &str, doc_id: u32, positions: &[u32]) -> TermKey {
         if let Some((existing_key, _)) = self.postings.get_key_value(tok) {
             let key = StdArc::clone(existing_key);
-            if let Some(ps) = self.postings.get_mut(tok) {
-                ps.insert(doc_id);
+            if let Some(dp) = self.postings.get_mut(tok) {
+                dp.insert(doc_id, positions);
             }
             return key;
         }
         let key: TermKey = StdArc::from(tok);
-        self.postings
-            .insert(StdArc::clone(&key), PostingSet::One(doc_id));
+        self.postings.insert(
+            StdArc::clone(&key),
+            DeltaAllPosting::singleton(doc_id, positions),
+        );
         key
     }
 
@@ -345,8 +581,14 @@ impl FtsIndex {
             self.remove_doc(doc_id);
         }
         scratch.tok.clear();
-        scratch.tok.tokenize_field(title, true);
-        scratch.tok.tokenize_field(body, false);
+        let title_slots = scratch.tok.tokenize_field(title, true, 0);
+        let body_base = if title_slots > 0 {
+            title_slots.saturating_add(FIELD_POS_GAP)
+        } else {
+            0
+        };
+        let body_slots = scratch.tok.tokenize_field(body, false, body_base);
+        let total_slots = title_slots.saturating_add(body_slots);
 
         let tok_buf = scratch.tok.tok_buf.as_str();
         scratch.tok.doc_tokens.sort_unstable_by(|a, b| {
@@ -354,47 +596,61 @@ impl FtsIndex {
                 .then_with(|| {
                     tok_buf[a.1 as usize..a.2 as usize].cmp(&tok_buf[b.1 as usize..b.2 as usize])
                 })
-                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| b.4.cmp(&a.4))
         });
-        scratch.tok.doc_tokens.dedup_by(|a, b| {
-            a.0 == b.0 && tok_buf[a.1 as usize..a.2 as usize] == tok_buf[b.1 as usize..b.2 as usize]
+        scratch.tok.doc_tokens.dedup_by(|later, earlier| {
+            later.0 == earlier.0
+                && later.3 == earlier.3
+                && tok_buf[later.1 as usize..later.2 as usize]
+                    == tok_buf[earlier.1 as usize..earlier.2 as usize]
         });
 
         scratch.doc_terms.clear();
-        scratch.doc_terms.reserve(scratch.tok.doc_tokens.len());
+        scratch.body_terms.clear();
 
-        for &(_, start, end, is_title) in &scratch.tok.doc_tokens {
-            if !is_title {
-                continue;
+        let mut i = 0usize;
+        while i < scratch.tok.doc_tokens.len() {
+            let (h, s, e, _, _) = scratch.tok.doc_tokens[i];
+            let tok = &scratch.tok.tok_buf[s as usize..e as usize];
+            scratch.pos_buf.clear();
+            let mut tf_title: u32 = 0;
+            while i < scratch.tok.doc_tokens.len() {
+                let (h2, s2, e2, pos, is_title) = scratch.tok.doc_tokens[i];
+                if h2 != h || &scratch.tok.tok_buf[s2 as usize..e2 as usize] != tok {
+                    break;
+                }
+                scratch.pos_buf.push(pos);
+                if is_title {
+                    tf_title = tf_title.saturating_add(1);
+                }
+                i += 1;
             }
-            let tok = &scratch.tok.tok_buf[start as usize..end as usize];
-            let key = self.insert_delta_posting(tok, doc_id);
-            if let Some(ps) = self.title_postings.get_mut(tok) {
-                ps.insert(doc_id);
+            let key = self.insert_delta_posting(tok, doc_id, &scratch.pos_buf);
+            if tf_title > 0 {
+                let tf_t = tf_title.min(u32::from(u16::MAX)) as u16;
+                if let Some(tp) = self.title_postings.get_mut(tok) {
+                    tp.insert(doc_id, tf_t);
+                } else {
+                    self.title_postings.insert(
+                        StdArc::clone(&key),
+                        DeltaTitlePosting::singleton(doc_id, tf_t),
+                    );
+                }
+                scratch.doc_terms.push(key);
             } else {
-                self.title_postings
-                    .insert(StdArc::clone(&key), PostingSet::One(doc_id));
+                scratch.body_terms.push(key);
             }
-            scratch.doc_terms.push(key);
         }
         let title_count = u32::try_from(scratch.doc_terms.len()).unwrap_or(u32::MAX);
+        scratch.doc_terms.append(&mut scratch.body_terms);
 
-        for &(_, start, end, is_title) in &scratch.tok.doc_tokens {
-            if is_title {
-                continue;
-            }
-            let tok = &scratch.tok.tok_buf[start as usize..end as usize];
-            let key = self.insert_delta_posting(tok, doc_id);
-            scratch.doc_terms.push(key);
-        }
-
-        let unique_count = scratch.doc_terms.len();
         if !scratch.doc_terms.is_empty() {
             let boxed: Box<[TermKey]> = scratch.doc_terms.drain(..).collect();
             self.delta_docs.insert(doc_id, (boxed, title_count));
         }
 
-        let dl = (unique_count.max(1)).min(u16::MAX as usize) as u16;
+        let dl = total_slots.max(1).min(u32::from(u16::MAX)) as u16;
         let idx = doc_id as usize;
         if idx < MAX_DENSE_DOC_LENGTHS {
             if idx >= self.doc_lengths.len() {
@@ -479,11 +735,16 @@ impl FtsIndex {
 
     /// Approximate heap memory footprint in bytes (including sparse index and bounded caches).
     pub fn memory_bytes(&self) -> usize {
-        let map_bytes = |m: &BTreeMap<TermKey, PostingSet>| -> usize {
-            m.iter()
-                .map(|(k, ps)| k.len() + 48 + ps.approx_bytes())
-                .sum()
-        };
+        let all_bytes: usize = self
+            .postings
+            .iter()
+            .map(|(k, ps)| k.len() + 48 + ps.approx_bytes())
+            .sum();
+        let title_bytes: usize = self
+            .title_postings
+            .iter()
+            .map(|(k, ps)| k.len() + 48 + ps.approx_bytes())
+            .sum();
         let forward_bytes: usize = self
             .delta_docs
             .values()
@@ -491,8 +752,8 @@ impl FtsIndex {
             .sum();
         let base_bytes = self.base.as_ref().map_or(0, |s| s.memory_bytes());
         base_bytes
-            + map_bytes(&self.postings)
-            + map_bytes(&self.title_postings)
+            + all_bytes
+            + title_bytes
             + forward_bytes
             + self.tombstones.serialized_size()
             + self.doc_lengths.capacity() * std::mem::size_of::<u16>()
@@ -501,7 +762,7 @@ impl FtsIndex {
     }
 
     /// Streams this [`FtsIndex`] (merging any lazy disk base + live delta + tombstones in O(1)
-    /// memory) and its `persisted_ts` into an append-only byte sink in format v4 (`RZFTS\0\0\x04`).
+    /// memory) and its `persisted_ts` into an append-only byte sink in format v5 (`RZFTS\0\0\x05`).
     ///
     /// # Errors
     ///
@@ -512,7 +773,7 @@ impl FtsIndex {
     {
         let mut w = StreamWriter::new(&mut sink);
         let (doc_lengths_offset, sparse_doc_lengths_count) =
-            write_v4_header_and_doc_lengths(&mut w, &self.doc_lengths, &self.sparse_doc_lengths)?;
+            write_v5_header_and_doc_lengths(&mut w, &self.doc_lengths, &self.sparse_doc_lengths)?;
 
         // 3. Streaming 2-way merge of base disk segment (minus tombstones) and live delta.
         let mut base_cur = self.base.as_deref().map(BaseTermCursor::new);
@@ -525,6 +786,7 @@ impl FtsIndex {
         let mut vocab_size: u32 = 0;
         let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
         let mut pending_block: Vec<DictEntry> = Vec::with_capacity(DICT_BLOCK_TERMS);
+        let mut tmp_buf: Vec<u8> = Vec::new();
 
         loop {
             enum Pick {
@@ -547,20 +809,25 @@ impl FtsIndex {
             let maybe_entry: Option<DictEntry> = match pick {
                 Pick::Done => break,
                 Pick::Delta => {
-                    let (term, ps) = delta_iter.next().expect("peeked");
-                    if let Some(all_ref) = write_posting_set(&mut w, ps)? {
-                        let title_ref = match self.title_postings.get(term.as_ref()) {
-                            Some(tps) => write_posting_set(&mut w, tps)?,
-                            None => None,
-                        };
-                        Some(DictEntry {
-                            term: Box::from(term.as_ref()),
-                            all: all_ref,
-                            title: title_ref,
-                        })
-                    } else {
-                        None
-                    }
+                    let (term, dp) = delta_iter.next().expect("peeked");
+                    let all_pl = dp.to_posting_list();
+                    let pos_list = dp.to_position_list();
+                    let title_pl = self
+                        .title_postings
+                        .get(term.as_ref())
+                        .map(DeltaTitlePosting::to_posting_list);
+                    write_term_blobs_buf(
+                        &mut w,
+                        &all_pl,
+                        &pos_list,
+                        title_pl.as_ref(),
+                        &mut tmp_buf,
+                    )?
+                    .map(|(all, title)| DictEntry {
+                        term: Box::from(term.as_ref()),
+                        all,
+                        title,
+                    })
                 }
                 Pick::Base => {
                     let b = base_next.take().expect("base_next");
@@ -569,28 +836,31 @@ impl FtsIndex {
                         None => None,
                     };
                     let seg = self.base.as_deref().expect("base seg");
-                    let mut all_bm = seg.read_posting(b.all)?.as_ref().clone();
-                    if !self.tombstones.is_empty() {
-                        all_bm -= &self.tombstones;
-                    }
-                    if let Some(all_ref) = write_posting_bm(&mut w, &all_bm)? {
-                        let title_ref = if let Some(tp) = b.title {
-                            let mut t_bm = seg.read_posting(tp)?.as_ref().clone();
-                            if !self.tombstones.is_empty() {
-                                t_bm -= &self.tombstones;
-                            }
-                            write_posting_bm(&mut w, &t_bm)?
-                        } else {
-                            None
-                        };
-                        Some(DictEntry {
-                            term: b.term,
-                            all: all_ref,
-                            title: title_ref,
-                        })
-                    } else {
-                        None
-                    }
+                    let raw_all = seg.read_all_posting(b.all)?;
+                    let Some(all_pl) = raw_all.subtract_docs(&self.tombstones) else {
+                        continue;
+                    };
+                    let raw_pos = seg.read_positions(b.all, &raw_all.bm)?;
+                    let pos_list = raw_pos.filter_out(&self.tombstones);
+                    let title_pl = match b.title {
+                        Some(tr) => {
+                            let raw_t = seg.read_title_posting(tr, &raw_all)?;
+                            raw_t.subtract_docs(&self.tombstones)
+                        }
+                        None => None,
+                    };
+                    write_term_blobs_buf(
+                        &mut w,
+                        &all_pl,
+                        &pos_list,
+                        title_pl.as_ref(),
+                        &mut tmp_buf,
+                    )?
+                    .map(|(all, title)| DictEntry {
+                        term: b.term,
+                        all,
+                        title,
+                    })
                 }
                 Pick::Both => {
                     let b = base_next.take().expect("base_next");
@@ -598,35 +868,48 @@ impl FtsIndex {
                         Some(c) => c.next_entry()?,
                         None => None,
                     };
-                    let (term, ps) = delta_iter.next().expect("peeked");
+                    let (term, dp) = delta_iter.next().expect("peeked");
                     let seg = self.base.as_deref().expect("base seg");
-                    let mut all_bm = seg.read_posting(b.all)?.as_ref().clone();
-                    if !self.tombstones.is_empty() {
-                        all_bm -= &self.tombstones;
-                    }
-                    ps.union_into(&mut all_bm);
-                    if let Some(all_ref) = write_posting_bm(&mut w, &all_bm)? {
-                        let mut t_bm = if let Some(tp) = b.title {
-                            let mut bm = seg.read_posting(tp)?.as_ref().clone();
-                            if !self.tombstones.is_empty() {
-                                bm -= &self.tombstones;
-                            }
-                            bm
-                        } else {
-                            RoaringBitmap::new()
-                        };
-                        if let Some(tps) = self.title_postings.get(term.as_ref()) {
-                            tps.union_into(&mut t_bm);
+                    let raw_all = seg.read_all_posting(b.all)?;
+                    let base_all = raw_all.subtract_docs(&self.tombstones);
+                    let delta_all = dp.to_posting_list();
+                    let merged_all = match base_all {
+                        Some(ba) => ba.merge_disjoint(&delta_all),
+                        None => delta_all,
+                    };
+                    let raw_pos = seg.read_positions(b.all, &raw_all.bm)?;
+                    let base_pos = raw_pos.filter_out(&self.tombstones);
+                    let delta_pos = dp.to_position_list();
+                    let merged_pos = PositionList::merge_disjoint(&base_pos, &delta_pos);
+
+                    let base_title = match b.title {
+                        Some(tr) => {
+                            let raw_t = seg.read_title_posting(tr, &raw_all)?;
+                            raw_t.subtract_docs(&self.tombstones)
                         }
-                        let title_ref = write_posting_bm(&mut w, &t_bm)?;
-                        Some(DictEntry {
-                            term: Box::from(term.as_ref()),
-                            all: all_ref,
-                            title: title_ref,
-                        })
-                    } else {
-                        None
-                    }
+                        None => None,
+                    };
+                    let delta_title = self
+                        .title_postings
+                        .get(term.as_ref())
+                        .map(DeltaTitlePosting::to_posting_list);
+                    let merged_title = match (base_title, delta_title) {
+                        (None, None) => None,
+                        (Some(t), None) | (None, Some(t)) => Some(t),
+                        (Some(bt), Some(dt)) => Some(bt.merge_disjoint(&dt)),
+                    };
+                    write_term_blobs_buf(
+                        &mut w,
+                        &merged_all,
+                        &merged_pos,
+                        merged_title.as_ref(),
+                        &mut tmp_buf,
+                    )?
+                    .map(|(all, title)| DictEntry {
+                        term: Box::from(term.as_ref()),
+                        all,
+                        title,
+                    })
                 }
             };
 
@@ -644,7 +927,7 @@ impl FtsIndex {
             u32::try_from(self.doc_lengths.len()).map_err(|_| Error::InvalidQuery {
                 message: "FTS doc_lengths exceeds u32::MAX".to_owned(),
             })?;
-        write_v4_sparse_and_footer(
+        write_v5_sparse_and_footer(
             &mut w,
             persisted_ts,
             self.doc_count,
@@ -658,7 +941,7 @@ impl FtsIndex {
     }
 
     /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
-    /// CRC32C-checked v4 (`RZFTS\0\0\x04`) binary buffer.
+    /// CRC32C-checked v5 (`RZFTS\0\0\x05`) binary buffer.
     pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.memory_bytes().min(16 * 1024 * 1024));
         let _ = self.write_with_ts(persisted_ts, |chunk| {
@@ -668,10 +951,10 @@ impl FtsIndex {
         out
     }
 
-    /// Lazily opens a persisted v4 (`RZFTS\0\0\x04`) `.fts` file from a random-access
+    /// Lazily opens a persisted v5 (`RZFTS\0\0\x05`) `.fts` file from a random-access
     /// [`VfsReadFile`]: reads only the 12-byte header, 76-byte footer, `doc_lengths`, and the
-    /// tiny sparse block index (`O(vocab / 128)`), leaving dictionary blocks and posting bitmaps
-    /// on disk until queried.
+    /// tiny sparse block index (`O(vocab / 128)`), leaving dictionary blocks, postings+TF, and
+    /// positions on disk until queried.
     ///
     /// # Errors
     ///
@@ -691,7 +974,7 @@ impl FtsIndex {
 
         // 1. Verify leading magic & format version.
         let hdr = reader.read_at(0, HEADER_LEN)?;
-        if hdr.len() != HEADER_LEN || &hdr[0..8] != MAGIC_V4 {
+        if hdr.len() != HEADER_LEN || &hdr[0..8] != MAGIC_V5 {
             return Err(corrupt(0, "invalid fts magic"));
         }
         let hdr_ver = u32::from_le_bytes(hdr[8..12].try_into().expect("u32"));
@@ -709,7 +992,7 @@ impl FtsIndex {
         if rizzdb_log::crc32c(&footer[..72]) != expected_fcrc {
             return Err(corrupt(footer_off + 72, "fts footer crc32c mismatch"));
         }
-        if &footer[56..64] != MAGIC_V4 {
+        if &footer[56..64] != MAGIC_V5 {
             return Err(corrupt(footer_off + 56, "invalid fts footer magic"));
         }
         let f_ver = u32::from_le_bytes(footer[64..68].try_into().expect("ver"));
@@ -757,7 +1040,7 @@ impl FtsIndex {
             doc_lengths.push(u16::from_le_bytes(chunk));
         }
 
-        // 3b. Read & verify optional sparse doc_lengths section (when footer[68..72] > 0).
+        // 3b. Read & verify optional sparse doc_lengths section.
         let mut sparse_doc_lengths = HashMap::new();
         if sparse_dl_count > 0 {
             let sp_bytes = sparse_dl_count
@@ -810,7 +1093,6 @@ impl FtsIndex {
             ));
         }
 
-        // Minimum sparse entry size is 2 (tlen) + 8 (off) + 4 (len) + BLOCK_BLOOM_BYTES.
         let min_sparse_entry = 2 + 12 + BLOCK_BLOOM_BYTES;
         if dict_block_count > idx_body / min_sparse_entry {
             return Err(corrupt(
@@ -818,7 +1100,7 @@ impl FtsIndex {
                 "dict_block_count exceeds dict_index bytes",
             ));
         }
-        let mut blocks = Vec::with_capacity(dict_block_count);
+        let mut blocks: Vec<SparseBlockRef> = Vec::with_capacity(dict_block_count);
         let mut pos = 0usize;
         for _ in 0..dict_block_count {
             let tlen_end = pos
@@ -828,6 +1110,12 @@ impl FtsIndex {
                     corrupt(dict_index_offset + pos as u64, "truncated sparse term len")
                 })?;
             let tlen = u16::from_le_bytes(idx_raw[pos..tlen_end].try_into().expect("u16")) as usize;
+            if tlen > tokenize::MAX_TOKEN_BYTES {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "sparse index term exceeds MAX_TOKEN_BYTES",
+                ));
+            }
             pos = tlen_end;
             let entry_end = pos
                 .checked_add(tlen)
@@ -842,6 +1130,14 @@ impl FtsIndex {
             let term = std::str::from_utf8(&idx_raw[pos..pos + tlen]).map_err(|_| {
                 corrupt(dict_index_offset + pos as u64, "invalid utf8 in dict_index")
             })?;
+            if let Some(prev) = blocks.last()
+                && term <= prev.first_term.as_ref()
+            {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "non-increasing sparse block first_term in dict_index",
+                ));
+            }
             pos += tlen;
             let block_off = u64::from_le_bytes(idx_raw[pos..pos + 8].try_into().expect("u64"));
             pos += 8;
@@ -889,6 +1185,10 @@ impl FtsIndex {
                 MAX_CACHED_POSTINGS,
                 MAX_CACHED_POSTING_BYTES,
             )),
+            position_cache: Mutex::new(BoundedCache::new(
+                MAX_CACHED_POSITIONS,
+                MAX_CACHED_POSITION_BYTES,
+            )),
         });
 
         let (block_min_dl, global_min_dl) = rebuild_block_min_dl(&doc_lengths);
@@ -910,7 +1210,7 @@ impl FtsIndex {
         ))
     }
 
-    /// Decodes a CRC32C-checked v4 (`RZFTS\0\0\x04`) buffer written by [`FtsIndex::encode_with_ts`].
+    /// Decodes a CRC32C-checked v5 (`RZFTS\0\0\x05`) buffer written by [`FtsIndex::encode_with_ts`].
     ///
     /// # Errors
     ///
@@ -926,16 +1226,16 @@ impl FtsIndex {
     fn resolve_entry(
         &self,
         base_entry: Option<&DictEntry>,
-        delta_all: Option<&PostingSet>,
-        delta_title: Option<&PostingSet>,
+        delta_all: Option<&DeltaAllPosting>,
+        delta_title: Option<&DeltaTitlePosting>,
         need_title: bool,
     ) -> Result<Option<PostingPair>> {
         match (base_entry, delta_all) {
             (None, None) => Ok(None),
-            (None, Some(ps)) => {
-                let all = Arc::new(ps.to_bitmap());
+            (None, Some(dp)) => {
+                let all = dp.to_posting_list();
                 let title = if need_title {
-                    delta_title.map(|tps| Arc::new(tps.to_bitmap()))
+                    delta_title.map(DeltaTitlePosting::to_posting_list)
                 } else {
                     None
                 };
@@ -945,28 +1245,16 @@ impl FtsIndex {
                 let Some(seg) = self.base.as_deref() else {
                     return Ok(None);
                 };
-                let all_arc = seg.read_posting(be.all)?;
-                let all = if self.tombstones.is_empty() {
-                    all_arc
-                } else {
-                    let mut bm = all_arc.as_ref().clone();
-                    bm -= &self.tombstones;
-                    if bm.is_empty() {
-                        return Ok(None);
-                    }
-                    Arc::new(bm)
+                let raw_all = seg.read_all_posting(be.all)?;
+                let Some(all) = raw_all.subtract_docs(&self.tombstones) else {
+                    return Ok(None);
                 };
                 let title = if need_title {
                     match be.title {
+                        Some(disk::DiskTitleRef::SameAsAll) => Some(all.clone()),
                         Some(tp) => {
-                            let t_arc = seg.read_posting(tp)?;
-                            if self.tombstones.is_empty() {
-                                Some(t_arc)
-                            } else {
-                                let mut bm = t_arc.as_ref().clone();
-                                bm -= &self.tombstones;
-                                (!bm.is_empty()).then(|| Arc::new(bm))
-                            }
+                            let raw_t = seg.read_title_posting(tp, &raw_all)?;
+                            raw_t.subtract_docs(&self.tombstones)
                         }
                         None => None,
                     }
@@ -975,44 +1263,43 @@ impl FtsIndex {
                 };
                 Ok(Some((all, title)))
             }
-            (Some(be), Some(ps)) => {
+            (Some(be), Some(dp)) => {
                 let Some(seg) = self.base.as_deref() else {
                     return Ok(None);
                 };
-                let mut bm = seg.read_posting(be.all)?.as_ref().clone();
-                if !self.tombstones.is_empty() {
-                    bm -= &self.tombstones;
-                }
-                ps.union_into(&mut bm);
-                if bm.is_empty() {
+                let raw_all = seg.read_all_posting(be.all)?;
+                let base_all = raw_all.subtract_docs(&self.tombstones);
+                let delta_pl = dp.to_posting_list();
+                let all = match base_all {
+                    Some(ba) => ba.merge_disjoint(&delta_pl),
+                    None => delta_pl,
+                };
+                if all.bm.is_empty() {
                     return Ok(None);
                 }
                 let title = if need_title {
-                    let mut t_bm = match be.title {
+                    let base_t = match be.title {
                         Some(tp) => {
-                            let arc = seg.read_posting(tp)?;
-                            let mut b = arc.as_ref().clone();
-                            if !self.tombstones.is_empty() {
-                                b -= &self.tombstones;
-                            }
-                            b
+                            let raw_t = seg.read_title_posting(tp, &raw_all)?;
+                            raw_t.subtract_docs(&self.tombstones)
                         }
-                        None => RoaringBitmap::new(),
+                        None => None,
                     };
-                    if let Some(tps) = delta_title {
-                        tps.union_into(&mut t_bm);
+                    let delta_t = delta_title.map(DeltaTitlePosting::to_posting_list);
+                    match (base_t, delta_t) {
+                        (None, None) => None,
+                        (Some(t), None) | (None, Some(t)) => Some(t),
+                        (Some(bt), Some(dt)) => Some(bt.merge_disjoint(&dt)),
                     }
-                    (!t_bm.is_empty()).then(|| Arc::new(t_bm))
                 } else {
                     None
                 };
-                Ok(Some((Arc::new(bm), title)))
+                Ok(Some((all, title)))
             }
         }
     }
 
-    /// Resolves the live `(all_bitmap, optional_title_bitmap)` for one exact normalized `term`,
-    /// merging the lazy disk segment (minus tombstones) with the in-memory delta.
+    /// Resolves the live `(all_posting, optional_title_posting)` for one exact normalized `term`.
     fn resolve_exact_term(&self, term: &str, need_title: bool) -> Result<Option<PostingPair>> {
         let base_entry = match self.base.as_deref() {
             Some(seg) => seg.lookup_entry(term)?,
@@ -1025,6 +1312,61 @@ impl FtsIndex {
             None
         };
         self.resolve_entry(base_entry.as_ref(), delta_all, delta_title, need_title)
+    }
+
+    /// Lazily resolves the live [`PositionList`] for one exact normalized `term` (merging the
+    /// disk segment minus tombstones with the in-memory delta). Called only for phrase clauses.
+    fn resolve_exact_positions(&self, term: &str) -> Result<Option<Arc<PositionList>>> {
+        let base_pos = match self.base.as_deref() {
+            Some(seg) => match seg.lookup_entry(term)? {
+                Some(be) => {
+                    let raw_all = seg.read_all_posting(be.all)?;
+                    let pos_arc = seg.read_positions(be.all, &raw_all.bm)?;
+                    if self.tombstones.is_empty() {
+                        Some(pos_arc)
+                    } else {
+                        let filtered = pos_arc.filter_out(&self.tombstones);
+                        (!filtered.doc_ids.is_empty()).then(|| Arc::new(filtered))
+                    }
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let delta_pos = self
+            .postings
+            .get(term)
+            .map(DeltaAllPosting::to_position_list);
+
+        match (base_pos, delta_pos) {
+            (None, None) => Ok(None),
+            (Some(bp), None) => Ok(Some(bp)),
+            (None, Some(dp)) => Ok(Some(Arc::new(dp))),
+            (Some(bp), Some(dp)) => Ok(Some(Arc::new(PositionList::merge_disjoint(&bp, &dp)))),
+        }
+    }
+
+    /// Lazily resolves the [`PositionList`] over `(self \ affected) ∪ overlay` for one phrase term.
+    fn resolve_exact_positions_with_overlay(
+        &self,
+        term: &str,
+        affected: &RoaringBitmap,
+        overlay: &FtsIndex,
+    ) -> Result<Option<Arc<PositionList>>> {
+        let base_pos = self.resolve_exact_positions(term)?.and_then(|p| {
+            if affected.is_empty() {
+                Some(p)
+            } else {
+                let filtered = p.filter_out(affected);
+                (!filtered.doc_ids.is_empty()).then(|| Arc::new(filtered))
+            }
+        });
+        let ov_pos = overlay.resolve_exact_positions(term)?;
+        match (base_pos, ov_pos) {
+            (None, None) => Ok(None),
+            (Some(p), None) | (None, Some(p)) => Ok(Some(p)),
+            (Some(bp), Some(op)) => Ok(Some(Arc::new(PositionList::merge_disjoint(&bp, &op)))),
+        }
     }
 
     /// Resolves up to `max` prefix-matching `(term, all, title)` entries in a single sequential
@@ -1093,7 +1435,7 @@ impl FtsIndex {
         }
 
         if has_delta {
-            for (term, ps) in self.postings.range::<str, _>((
+            for (term, dp) in self.postings.range::<str, _>((
                 std::ops::Bound::Included(prefix),
                 std::ops::Bound::Unbounded,
             )) {
@@ -1111,7 +1453,7 @@ impl FtsIndex {
                 } else {
                     None
                 };
-                if let Some(pair) = self.resolve_entry(None, Some(ps), delta_title, need_title)?
+                if let Some(pair) = self.resolve_entry(None, Some(dp), delta_title, need_title)?
                     && let Some(filtered) = subtract_opt_docs(pair, exclude)
                 {
                     out.push((Box::from(term.as_ref()), filtered));
@@ -1125,8 +1467,6 @@ impl FtsIndex {
         Ok(out)
     }
 
-    /// Collects up to `max` distinct normalized terms starting with `prefix` (optionally skipping
-    /// `prefix` itself) across both the lazy disk base and the live delta.
     fn collect_prefix_terms(
         &self,
         prefix: &str,
@@ -1167,7 +1507,7 @@ impl FtsIndex {
             }
         }
 
-        for (term, ps) in self.postings.range::<str, _>((
+        for (term, dp) in self.postings.range::<str, _>((
             std::ops::Bound::Included(prefix),
             std::ops::Bound::Unbounded,
         )) {
@@ -1178,8 +1518,8 @@ impl FtsIndex {
                 continue;
             }
             seen.entry(term.to_string())
-                .and_modify(|df| *df += ps.len())
-                .or_insert_with(|| ps.len());
+                .and_modify(|df| *df += dp.len())
+                .or_insert_with(|| dp.len());
             if seen.len() >= max * 2 {
                 break;
             }
@@ -1209,10 +1549,6 @@ impl FtsIndex {
         Ok(hits)
     }
 
-    /// Finds up to [`MAX_TYPO_EXPANSIONS`] terms within Damerau-Levenshtein distance 1 of `tok`
-    /// using per-block 1024-bit Bloom pruning + [`Lev1Automaton`] on disk segments (reading each
-    /// surviving block at most once with zero candidate `String` allocations) and bounded lookups
-    /// on the live in-memory delta.
     fn collect_typo_matches(
         &self,
         tok: &str,
@@ -1222,9 +1558,6 @@ impl FtsIndex {
         let mut matches: Vec<(Box<str>, PostingPair)> = Vec::new();
         let mut visited: HashSet<Box<str>> = HashSet::new();
 
-        // 1. Disk segment: probe edit-distance-1 neighborhood against sparse blocks + Bloom
-        //    filters using a stack buffer, then scan each surviving block at most once with the
-        //    Damerau-Levenshtein-1 automaton.
         if let Some(seg) = self.base.as_deref()
             && !seg.blocks.is_empty()
         {
@@ -1280,7 +1613,6 @@ impl FtsIndex {
                     }
                 }
             } else {
-                // Rare fallback for very long (>30 byte) tokens.
                 for bi in 0..seg.blocks.len() {
                     let block = seg.read_dict_block(bi)?;
                     for e in block.iter() {
@@ -1308,7 +1640,6 @@ impl FtsIndex {
             }
         }
 
-        // 2. In-memory delta: bounded prefix / exact-probe lookup (never O(|V|) scan).
         let mut delta_err: Option<Error> = None;
         collect_btree_typo_terms(&self.postings, tok, |term| {
             if !visited.contains(term) {
@@ -1338,48 +1669,44 @@ impl FtsIndex {
         Ok(matches)
     }
 
-    /// Resolves query tokens into sorted posting bitmaps (borrowing unexpanded exact bitmaps
-    /// without cloning). Returns `Ok(None)` when any token has zero hits.
-    fn resolve_query_tokens(
-        &self,
-        query: &str,
-        need_title: bool,
-    ) -> Result<Option<(Vec<ResolvedToken>, bool)>> {
-        let tokens = tokenize_query(query);
-        if tokens.is_empty() || self.doc_count == 0 {
+    /// Resolves free tokens and exact phrase clauses into sorted [`ResolvedToken`]s plus the list
+    /// of multi-term phrase clauses to verify positionally after bitmap intersection.
+    fn resolve_query_tokens(&self, query: &str, need_title: bool) -> Result<Option<ResolvedQuery>> {
+        let parsed = parse_query(query);
+        if parsed.is_empty() || self.doc_count == 0 {
             return Ok(None);
         }
 
-        let mut resolved: Vec<ResolvedToken> = Vec::with_capacity(tokens.len());
+        let mut resolved: Vec<ResolvedToken> =
+            Vec::with_capacity(parsed.free_tokens.len() + parsed.phrases.len() * 2);
         let mut used_typo_fallback = false;
 
-        for (tok, explicit_prefix) in &tokens {
+        for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
             let exact = self.resolve_exact_term(tok.as_str(), need_title)?;
             let mut expanded = Vec::new();
 
-            // Exact match suffices unless the user explicitly requested a prefix (`tok*`) or no
-            // exact term exists (so partial words like `"sam"` / `"wirel"` still auto-complete).
-            let should_prefix = *explicit_prefix || exact.is_none();
-            if should_prefix {
-                let prefix_hits = self.resolve_prefix_postings(
-                    tok.as_str(),
-                    MAX_PREFIX_EXPANSIONS,
-                    exact.is_some(),
-                    need_title,
-                    None,
-                )?;
-                for (_, (post, title_post)) in prefix_hits {
-                    expanded.push((post, title_post, 0.75));
+            if !*exact_only {
+                let should_prefix = *explicit_prefix || exact.is_none();
+                if should_prefix {
+                    let prefix_hits = self.resolve_prefix_postings(
+                        tok.as_str(),
+                        MAX_PREFIX_EXPANSIONS,
+                        exact.is_some(),
+                        need_title,
+                        None,
+                    )?;
+                    for (_, (post, title_post)) in prefix_hits {
+                        expanded.push((post, title_post, 0.75));
+                    }
                 }
-            }
 
-            // Typo fallback (Damerau-Levenshtein <= 1) if exact + prefix found nothing.
-            if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
-                let typos = self.collect_typo_matches(tok.as_str(), need_title, None)?;
-                if !typos.is_empty() {
-                    used_typo_fallback = true;
-                    for (_, (post, title_post)) in typos {
-                        expanded.push((post, title_post, 0.55));
+                if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
+                    let typos = self.collect_typo_matches(tok.as_str(), need_title, None)?;
+                    if !typos.is_empty() {
+                        used_typo_fallback = true;
+                        for (_, (post, title_post)) in typos {
+                            expanded.push((post, title_post, 0.55));
+                        }
                     }
                 }
             }
@@ -1390,12 +1717,22 @@ impl FtsIndex {
             resolved.push(rt);
         }
 
-        // Sort smallest posting list first for fastest AND intersection.
+        for phrase in &parsed.phrases {
+            for term in phrase {
+                let Some(exact) = self.resolve_exact_term(term.as_str(), need_title)? else {
+                    return Ok(None);
+                };
+                let Some(rt) = build_resolved_token(Some(exact), Vec::new()) else {
+                    return Ok(None);
+                };
+                resolved.push(rt);
+            }
+        }
+
         resolved.sort_by_key(ResolvedToken::bitmap_len);
-        Ok(Some((resolved, used_typo_fallback)))
+        Ok(Some((resolved, parsed.phrases, used_typo_fallback)))
     }
 
-    /// Resolves query tokens over the logical snapshot view `(self \ affected) ∪ overlay`.
     fn resolve_query_tokens_with_overlay(
         &self,
         query: &str,
@@ -1403,16 +1740,17 @@ impl FtsIndex {
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
         eff_doc_count: u64,
-    ) -> Result<Option<(Vec<ResolvedToken>, bool)>> {
-        let tokens = tokenize_query(query);
-        if tokens.is_empty() || eff_doc_count == 0 {
+    ) -> Result<Option<ResolvedQuery>> {
+        let parsed = parse_query(query);
+        if parsed.is_empty() || eff_doc_count == 0 {
             return Ok(None);
         }
 
-        let mut resolved: Vec<ResolvedToken> = Vec::with_capacity(tokens.len());
+        let mut resolved: Vec<ResolvedToken> =
+            Vec::with_capacity(parsed.free_tokens.len() + parsed.phrases.len() * 2);
         let mut used_typo_fallback = false;
 
-        for (tok, explicit_prefix) in &tokens {
+        for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
             let base_exact = self
                 .resolve_exact_term(tok.as_str(), need_title)?
                 .and_then(|p| subtract_opt_docs(p, Some(affected)));
@@ -1420,38 +1758,41 @@ impl FtsIndex {
             let exact = merge_posting_pairs(base_exact, ov_exact);
 
             let mut expanded = Vec::new();
-            let should_prefix = *explicit_prefix || exact.is_none();
-            if should_prefix {
-                let base_pref = self.resolve_prefix_postings(
-                    tok.as_str(),
-                    MAX_PREFIX_EXPANSIONS,
-                    exact.is_some(),
-                    need_title,
-                    Some(affected),
-                )?;
-                let ov_pref = overlay.resolve_prefix_postings(
-                    tok.as_str(),
-                    MAX_PREFIX_EXPANSIONS,
-                    exact.is_some(),
-                    need_title,
-                    None,
-                )?;
-                for (post, title_post) in
-                    merge_named_postings(base_pref, ov_pref, MAX_PREFIX_EXPANSIONS)
-                {
-                    expanded.push((post, title_post, 0.75));
+            if !*exact_only {
+                let should_prefix = *explicit_prefix || exact.is_none();
+                if should_prefix {
+                    let base_pref = self.resolve_prefix_postings(
+                        tok.as_str(),
+                        MAX_PREFIX_EXPANSIONS,
+                        exact.is_some(),
+                        need_title,
+                        Some(affected),
+                    )?;
+                    let ov_pref = overlay.resolve_prefix_postings(
+                        tok.as_str(),
+                        MAX_PREFIX_EXPANSIONS,
+                        exact.is_some(),
+                        need_title,
+                        None,
+                    )?;
+                    for (post, title_post) in
+                        merge_named_postings(base_pref, ov_pref, MAX_PREFIX_EXPANSIONS)
+                    {
+                        expanded.push((post, title_post, 0.75));
+                    }
                 }
-            }
 
-            if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
-                let base_typos =
-                    self.collect_typo_matches(tok.as_str(), need_title, Some(affected))?;
-                let ov_typos = overlay.collect_typo_matches(tok.as_str(), need_title, None)?;
-                let merged_typos = merge_named_postings(base_typos, ov_typos, MAX_TYPO_EXPANSIONS);
-                if !merged_typos.is_empty() {
-                    used_typo_fallback = true;
-                    for (post, title_post) in merged_typos {
-                        expanded.push((post, title_post, 0.55));
+                if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
+                    let base_typos =
+                        self.collect_typo_matches(tok.as_str(), need_title, Some(affected))?;
+                    let ov_typos = overlay.collect_typo_matches(tok.as_str(), need_title, None)?;
+                    let merged_typos =
+                        merge_named_postings(base_typos, ov_typos, MAX_TYPO_EXPANSIONS);
+                    if !merged_typos.is_empty() {
+                        used_typo_fallback = true;
+                        for (post, title_post) in merged_typos {
+                            expanded.push((post, title_post, 0.55));
+                        }
                     }
                 }
             }
@@ -1462,8 +1803,68 @@ impl FtsIndex {
             resolved.push(rt);
         }
 
+        for phrase in &parsed.phrases {
+            for term in phrase {
+                let base_exact = self
+                    .resolve_exact_term(term.as_str(), need_title)?
+                    .and_then(|p| subtract_opt_docs(p, Some(affected)));
+                let ov_exact = overlay.resolve_exact_term(term.as_str(), need_title)?;
+                let Some(exact) = merge_posting_pairs(base_exact, ov_exact) else {
+                    return Ok(None);
+                };
+                let Some(rt) = build_resolved_token(Some(exact), Vec::new()) else {
+                    return Ok(None);
+                };
+                resolved.push(rt);
+            }
+        }
+
         resolved.sort_by_key(ResolvedToken::bitmap_len);
-        Ok(Some((resolved, used_typo_fallback)))
+        Ok(Some((resolved, parsed.phrases, used_typo_fallback)))
+    }
+
+    /// Filters candidate `matched` bitmap to documents satisfying every contiguous phrase clause.
+    fn filter_phrases(
+        &self,
+        mut matched: RoaringBitmap,
+        phrases: &[Vec<String>],
+        overlay: Option<(&RoaringBitmap, &FtsIndex)>,
+    ) -> Result<RoaringBitmap> {
+        if phrases.is_empty() || matched.is_empty() {
+            return Ok(matched);
+        }
+        let mut pos_cache: HashMap<&str, Arc<PositionList>> = HashMap::new();
+        for phrase in phrases {
+            if matched.is_empty() {
+                break;
+            }
+            for term in phrase {
+                if !pos_cache.contains_key(term.as_str()) {
+                    let loaded = match overlay {
+                        Some((affected, ov)) => {
+                            self.resolve_exact_positions_with_overlay(term, affected, ov)?
+                        }
+                        None => self.resolve_exact_positions(term)?,
+                    };
+                    let Some(pl) = loaded else {
+                        return Ok(RoaringBitmap::new());
+                    };
+                    pos_cache.insert(term.as_str(), pl);
+                }
+            }
+            let lists: Vec<&PositionList> = phrase
+                .iter()
+                .map(|t| pos_cache[t.as_str()].as_ref())
+                .collect();
+            let mut next_matched = RoaringBitmap::new();
+            for doc_id in matched.iter() {
+                if doc_matches_phrase(doc_id, &lists) {
+                    next_matched.push(doc_id);
+                }
+            }
+            matched = next_matched;
+        }
+        Ok(matched)
     }
 
     /// Computes exact `(eff_doc_count, eff_total_doc_len)` for `(self \ affected) ∪ overlay`.
@@ -1485,7 +1886,7 @@ impl FtsIndex {
 
     /// Searches the index for `query`, optionally intersecting with a pre-computed `filter`
     /// roaring bitmap, and returns both the exact `matched` bitmap and up to `limit` exact
-    /// Block-Max WAND BM25-ranked document IDs.
+    /// Block-Max WAND Okapi BM25-ranked document IDs.
     ///
     /// # Errors
     ///
@@ -1505,7 +1906,7 @@ impl FtsIndex {
             });
         }
         let need_title = limit > 0;
-        let Some((mut resolved, used_typo_fallback)) =
+        let Some((mut resolved, phrases, used_typo_fallback)) =
             self.resolve_query_tokens(query, need_title)?
         else {
             return Ok(FtsSearchResult {
@@ -1516,11 +1917,10 @@ impl FtsIndex {
             });
         };
 
-        let matched = if let Some(f) = filter {
+        let mut matched = if let Some(f) = filter {
             intersect_with_filter(&resolved, f)
         } else if resolved.len() == 1 {
-            if limit == 0 {
-                // Move the single token's owned bitmap directly without cloning.
+            if limit == 0 && phrases.is_empty() {
                 let only = resolved.pop().expect("len == 1");
                 let matched = only.bitmap.into_owned();
                 let total_hits = matched.len();
@@ -1535,6 +1935,10 @@ impl FtsIndex {
         } else {
             intersect_resolved(&resolved)
         };
+
+        if !phrases.is_empty() {
+            matched = self.filter_phrases(matched, &phrases, None)?;
+        }
 
         let total_hits = matched.len();
         if total_hits == 0 || limit == 0 {
@@ -1577,7 +1981,7 @@ impl FtsIndex {
     }
 
     /// Searches the index for `query` and returns `(total_hits, top_docs, used_typo_fallback)`
-    /// without cloning the full `matched` bitmap for single-token unfiltered queries.
+    /// without cloning the full `matched` bitmap for single-token unfiltered non-phrase queries.
     ///
     /// # Errors
     ///
@@ -1592,17 +1996,27 @@ impl FtsIndex {
             return Ok((0, Vec::new(), false));
         }
         let need_title = limit > 0;
-        let Some((resolved, used_typo_fallback)) = self.resolve_query_tokens(query, need_title)?
+        let Some((resolved, phrases, used_typo_fallback)) =
+            self.resolve_query_tokens(query, need_title)?
         else {
             return Ok((0, Vec::new(), false));
         };
 
         let owned_matched;
-        let matched: &RoaringBitmap = if let Some(f) = filter {
+        let matched: &RoaringBitmap = if !phrases.is_empty() {
+            let cand = if let Some(f) = filter {
+                intersect_with_filter(&resolved, f)
+            } else if resolved.len() == 1 {
+                resolved[0].bitmap.as_ref().clone()
+            } else {
+                intersect_resolved(&resolved)
+            };
+            owned_matched = self.filter_phrases(cand, &phrases, None)?;
+            &owned_matched
+        } else if let Some(f) = filter {
             owned_matched = intersect_with_filter(&resolved, f);
             &owned_matched
         } else if resolved.len() == 1 {
-            // Borrow directly with zero roaring bitmap clone!
             resolved[0].bitmap.as_ref()
         } else {
             owned_matched = intersect_resolved(&resolved);
@@ -1640,8 +2054,9 @@ impl FtsIndex {
     }
 
     /// Searches the exact MVCC snapshot view `(self \ affected) ∪ overlay`, adjusting membership,
-    /// document frequencies, corpus statistics (`doc_count`, `total_doc_len`), and BM25 top-K
-    /// ranking for rows mutated after the snapshot or in the transaction's own write set.
+    /// document frequencies, corpus statistics (`doc_count`, `total_doc_len`), true per-doc `tf`,
+    /// exact phrases, and BM25 top-K ranking for rows mutated after the snapshot or in the
+    /// transaction's own write set.
     ///
     /// # Errors
     ///
@@ -1667,13 +2082,14 @@ impl FtsIndex {
         }
         let (eff_doc_count, eff_total_doc_len) = self.overlay_corpus_stats(affected, overlay);
         let need_title = limit > 0;
-        let Some((mut resolved, used_typo_fallback)) = self.resolve_query_tokens_with_overlay(
-            query,
-            need_title,
-            affected,
-            overlay,
-            eff_doc_count,
-        )?
+        let Some((mut resolved, phrases, used_typo_fallback)) = self
+            .resolve_query_tokens_with_overlay(
+                query,
+                need_title,
+                affected,
+                overlay,
+                eff_doc_count,
+            )?
         else {
             return Ok(FtsSearchResult {
                 total_hits: 0,
@@ -1683,10 +2099,10 @@ impl FtsIndex {
             });
         };
 
-        let matched = if let Some(f) = filter {
+        let mut matched = if let Some(f) = filter {
             intersect_with_filter(&resolved, f)
         } else if resolved.len() == 1 {
-            if limit == 0 {
+            if limit == 0 && phrases.is_empty() {
                 let only = resolved.pop().expect("len == 1");
                 let matched = only.bitmap.into_owned();
                 let total_hits = matched.len();
@@ -1701,6 +2117,10 @@ impl FtsIndex {
         } else {
             intersect_resolved(&resolved)
         };
+
+        if !phrases.is_empty() {
+            matched = self.filter_phrases(matched, &phrases, Some((affected, overlay)))?;
+        }
 
         let total_hits = matched.len();
         if total_hits == 0 || limit == 0 {
@@ -1718,8 +2138,11 @@ impl FtsIndex {
             eff_doc_count,
             eff_total_doc_len,
             |d| {
-                if affected.contains(d) {
-                    overlay.doc_len(d)
+                let ov_dl = overlay.doc_len(d);
+                if ov_dl > 0 {
+                    ov_dl
+                } else if affected.contains(d) {
+                    0
                 } else {
                     self.doc_len(d)
                 }
@@ -1736,7 +2159,7 @@ impl FtsIndex {
     }
 
     /// Top-K variant of [`Self::search_with_overlay`] that avoids cloning the full match bitmap
-    /// for single-token unfiltered queries.
+    /// for single-token unfiltered non-phrase queries.
     ///
     /// # Errors
     ///
@@ -1757,19 +2180,30 @@ impl FtsIndex {
         }
         let (eff_doc_count, eff_total_doc_len) = self.overlay_corpus_stats(affected, overlay);
         let need_title = limit > 0;
-        let Some((resolved, used_typo_fallback)) = self.resolve_query_tokens_with_overlay(
-            query,
-            need_title,
-            affected,
-            overlay,
-            eff_doc_count,
-        )?
+        let Some((resolved, phrases, used_typo_fallback)) = self
+            .resolve_query_tokens_with_overlay(
+                query,
+                need_title,
+                affected,
+                overlay,
+                eff_doc_count,
+            )?
         else {
             return Ok((0, Vec::new(), false));
         };
 
         let owned_matched;
-        let matched: &RoaringBitmap = if let Some(f) = filter {
+        let matched: &RoaringBitmap = if !phrases.is_empty() {
+            let cand = if let Some(f) = filter {
+                intersect_with_filter(&resolved, f)
+            } else if resolved.len() == 1 {
+                resolved[0].bitmap.as_ref().clone()
+            } else {
+                intersect_resolved(&resolved)
+            };
+            owned_matched = self.filter_phrases(cand, &phrases, Some((affected, overlay)))?;
+            &owned_matched
+        } else if let Some(f) = filter {
             owned_matched = intersect_with_filter(&resolved, f);
             &owned_matched
         } else if resolved.len() == 1 {
@@ -1790,8 +2224,11 @@ impl FtsIndex {
             eff_doc_count,
             eff_total_doc_len,
             |d| {
-                if affected.contains(d) {
-                    overlay.doc_len(d)
+                let ov_dl = overlay.doc_len(d);
+                if ov_dl > 0 {
+                    ov_dl
+                } else if affected.contains(d) {
+                    0
                 } else {
                     self.doc_len(d)
                 }
@@ -1803,7 +2240,34 @@ impl FtsIndex {
     }
 }
 
-type PostingPair = (Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>);
+/// Returns `true` if `doc_id` contains consecutive positions `p, p+1, ..., p+(k-1)` across `lists`.
+#[inline]
+fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList]) -> bool {
+    debug_assert!(lists.len() >= 2);
+    let p0 = lists[0].positions_of(doc_id);
+    if p0.is_empty() {
+        return false;
+    }
+    let rest: Vec<&[u32]> = lists[1..].iter().map(|l| l.positions_of(doc_id)).collect();
+    if rest.iter().any(|s| s.is_empty()) {
+        return false;
+    }
+    'outer: for &start_pos in p0 {
+        for (offset_idx, slice) in rest.iter().enumerate() {
+            let Some(target) = start_pos.checked_add((offset_idx + 1) as u32) else {
+                continue 'outer;
+            };
+            if slice.binary_search(&target).is_err() {
+                continue 'outer;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+type PostingPair = (PostingList, Option<PostingList>);
+type ResolvedQuery = (Vec<ResolvedToken>, Vec<Vec<String>>, bool);
 
 fn subtract_opt_docs(pair: PostingPair, exclude: Option<&RoaringBitmap>) -> Option<PostingPair> {
     let Some(ex) = exclude else {
@@ -1812,18 +2276,10 @@ fn subtract_opt_docs(pair: PostingPair, exclude: Option<&RoaringBitmap>) -> Opti
     if ex.is_empty() {
         return Some(pair);
     }
-    let (all_arc, title_opt) = pair;
-    let mut all = all_arc.as_ref().clone();
-    all -= ex;
-    if all.is_empty() {
-        return None;
-    }
-    let title = title_opt.and_then(|t_arc| {
-        let mut t = t_arc.as_ref().clone();
-        t -= ex;
-        (!t.is_empty()).then(|| Arc::new(t))
-    });
-    Some((Arc::new(all), title))
+    let (all_pl, title_opt) = pair;
+    let all = all_pl.subtract_docs(ex)?;
+    let title = title_opt.and_then(|t| t.subtract_docs(ex));
+    Some((all, title))
 }
 
 fn merge_posting_pairs(a: Option<PostingPair>, b: Option<PostingPair>) -> Option<PostingPair> {
@@ -1831,18 +2287,13 @@ fn merge_posting_pairs(a: Option<PostingPair>, b: Option<PostingPair>) -> Option
         (None, None) => None,
         (Some(p), None) | (None, Some(p)) => Some(p),
         (Some((a_all, a_title)), Some((b_all, b_title))) => {
-            let mut all = a_all.as_ref().clone();
-            all |= b_all.as_ref();
+            let all = a_all.merge_disjoint(&b_all);
             let title = match (a_title, b_title) {
                 (None, None) => None,
                 (Some(t), None) | (None, Some(t)) => Some(t),
-                (Some(at), Some(bt)) => {
-                    let mut t = at.as_ref().clone();
-                    t |= bt.as_ref();
-                    Some(Arc::new(t))
-                }
+                (Some(at), Some(bt)) => Some(at.merge_disjoint(&bt)),
             };
-            Some((Arc::new(all), title))
+            Some((all, title))
         }
     }
 }
@@ -1876,23 +2327,23 @@ fn merge_named_postings(
 
 fn build_resolved_token(
     exact: Option<PostingPair>,
-    expanded: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>, f32)>,
+    expanded: Vec<(PostingList, Option<PostingList>, f32)>,
 ) -> Option<ResolvedToken> {
     let bitmap = match (&exact, expanded.as_slice()) {
         (None, []) => return None,
-        (Some((exact_bm, _)), []) => TokenBitmap::Shared(Arc::clone(exact_bm)),
-        (None, [(only_bm, _, _)]) => TokenBitmap::Shared(Arc::clone(only_bm)),
-        (Some((exact_bm, _)), _) => {
-            let mut bm = exact_bm.as_ref().clone();
+        (Some((exact_all, _)), []) => TokenBitmap::Shared(Arc::clone(&exact_all.bm)),
+        (None, [(only_all, _, _)]) => TokenBitmap::Shared(Arc::clone(&only_all.bm)),
+        (Some((exact_all, _)), _) => {
+            let mut bm = exact_all.bm.as_ref().clone();
             for (post, _, _) in &expanded {
-                bm |= post.as_ref();
+                bm |= post.bm.as_ref();
             }
             TokenBitmap::Owned(bm)
         }
         (None, _) => {
-            let mut bm = expanded[0].0.as_ref().clone();
+            let mut bm = expanded[0].0.bm.as_ref().clone();
             for (post, _, _) in &expanded[1..] {
-                bm |= post.as_ref();
+                bm |= post.bm.as_ref();
             }
             TokenBitmap::Owned(bm)
         }

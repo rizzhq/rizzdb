@@ -1,13 +1,18 @@
-//! Exact Block-Max WAND top-K BM25 scoring over 128-document blocks (`ADR-0046`).
+//! Exact Block-Max WAND top-K Okapi BM25 scoring with true per-document term frequencies (`tf`)
+//! over 128-document blocks (`ADR-0046`).
 //!
 //! Removes any fixed candidate truncation cap while skipping non-competitive 128-doc blocks and
-//! lower `tf_weight` tiers using exact per-block minimum document lengths (`block_min_dl`).
+//! lower `tf_weight` tiers using exact per-block minimum document lengths (`block_min_dl`) and
+//! exact per-block maximum term frequencies (`extra_tf`), guaranteeing bit-identical results to
+//! full-corpus brute-force Okapi BM25.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use rizzdb_base::sync::Arc;
 use roaring::RoaringBitmap;
+
+use super::disk::PostingList;
 
 /// Shift for Block-Max WAND document-length blocks (`1 << 7 = 128` docs per block).
 pub(super) const WAND_BLOCK_SHIFT: u32 = 7;
@@ -47,11 +52,11 @@ impl TokenBitmap {
     }
 }
 
-/// Resolved posting bitmaps for one query token.
+/// Resolved posting lists (roaring bitmaps + compact `extra_tf`) for one query token.
 pub(super) struct ResolvedToken {
     pub(super) bitmap: TokenBitmap,
-    pub(super) exact: Option<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)>,
-    pub(super) expanded: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>, f32)>,
+    pub(super) exact: Option<(PostingList, Option<PostingList>)>,
+    pub(super) expanded: Vec<(PostingList, Option<PostingList>, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,9 +140,28 @@ pub(super) fn recompute_global_min(block_min_dl: &[u16]) -> u16 {
 }
 
 #[inline]
+fn bm25_norm(dl: u16, avgdl: f32) -> f32 {
+    BM25_K1 * (1.0 - BM25_B + BM25_B * f32::from(dl.max(1)) / avgdl)
+}
+
+/// Exact Okapi BM25 term contribution written in `1 / (1 + norm / tf_weight)` form so IEEE-754
+/// round-to-nearest-even guarantees strict monotonicity in both `tf_weight` (non-decreasing) and
+/// `norm` (non-increasing) across all positive finite `f32` inputs, preserving exact Block-Max
+/// WAND upper-bound soundness even at very high term frequencies.
+#[inline]
+fn bm25_term_with_norm(idf: f32, tf_weight: f32, norm: f32) -> f32 {
+    (idf * (BM25_K1 + 1.0)) / (1.0 + norm / tf_weight)
+}
+
+#[inline]
 pub(super) fn bm25_term(idf: f32, tf_weight: f32, dl: u16, avgdl: f32) -> f32 {
-    let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * f32::from(dl.max(1)) / avgdl);
-    idf * (tf_weight * (BM25_K1 + 1.0)) / (tf_weight + norm)
+    bm25_term_with_norm(idf, tf_weight, bm25_norm(dl, avgdl))
+}
+
+/// BM25F weighted term frequency: `tf_body + 2 * tf_title = tf_all + tf_title`.
+#[inline]
+fn weighted_tf(tf_all: u16, tf_title: u16) -> f32 {
+    (u32::from(tf_all) + u32::from(tf_title)) as f32
 }
 
 #[inline]
@@ -205,10 +229,85 @@ fn heap_push_top_k(heap: &mut BinaryHeap<ScoredDoc>, limit: usize, item: ScoredD
     }
 }
 
-/// Scores a single constant-`tf_weight` candidate bitmap using exact 128-doc block skipping.
+/// Forward-advancing cursor over a sorted `extra_tf: &[(u32, u16)]` slice for O(1)-amortized
+/// per-block slicing and skip checks.
+struct ExtraTfCursor<'a> {
+    slice: &'a [(u32, u16)],
+    idx: usize,
+}
+
+impl<'a> ExtraTfCursor<'a> {
+    #[inline]
+    fn new(slice: &'a [(u32, u16)]) -> Self {
+        Self { slice, idx: 0 }
+    }
+
+    /// Advances `self.idx` to the first entry with `doc_id >= target` using galloping search.
+    #[inline]
+    fn advance_to(&mut self, target: u32) {
+        let len = self.slice.len();
+        if self.idx >= len || self.slice[self.idx].0 >= target {
+            return;
+        }
+        let mut step = 1usize;
+        let mut hi = self.idx + step;
+        while hi < len && self.slice[hi].0 < target {
+            self.idx = hi;
+            step <<= 1;
+            hi = self.idx.saturating_add(step);
+        }
+        let end = hi.min(len);
+        let rel = self.slice[self.idx..end].partition_point(|&(d, _)| d < target);
+        self.idx += rel;
+    }
+
+    /// Returns `true` if `target` is present in `self.slice` (requires non-decreasing `target`).
+    #[inline]
+    fn contains_sorted(&mut self, target: u32) -> bool {
+        self.advance_to(target);
+        self.idx < self.slice.len() && self.slice[self.idx].0 == target
+    }
+
+    /// Returns the subslice of entries within `[block_start, block_end)` and the maximum `tf`
+    /// among them (`0` if empty).
+    #[inline]
+    fn block_slice(&mut self, block_start: u32, block_end: Option<u32>) -> (&'a [(u32, u16)], u16) {
+        self.advance_to(block_start);
+        let start = self.idx;
+        let mut end = start;
+        let mut max_tf = 0u16;
+        while end < self.slice.len() {
+            let (d, tf) = self.slice[end];
+            if block_end.is_some_and(|be| d >= be) {
+                break;
+            }
+            if tf > max_tf {
+                max_tf = tf;
+            }
+            end += 1;
+        }
+        (&self.slice[start..end], max_tf)
+    }
+}
+
+#[inline]
+fn lookup_tf_in_block(block_slice: &[(u32, u16)], doc_id: u32) -> u16 {
+    if block_slice.is_empty() {
+        return 1;
+    }
+    match block_slice.binary_search_by_key(&doc_id, |&(d, _)| d) {
+        Ok(i) => block_slice[i].1,
+        Err(_) => 1,
+    }
+}
+
+/// Scores a single constant-`tf_weight` candidate bitmap using exact 128-doc block skipping,
+/// optionally skipping any `doc_id` present in `skip_extra` (which was already scored with
+/// `tf >= 2` in an earlier pass).
 #[allow(clippy::too_many_arguments)]
 fn score_single_tier(
     tier_bm: &RoaringBitmap,
+    skip_extra: &[(u32, u16)],
     idf: f32,
     tf_weight: f32,
     avgdl: f32,
@@ -235,6 +334,8 @@ fn score_single_tier(
         u16::MAX
     };
 
+    let mut skip_cur = ExtraTfCursor::new(skip_extra);
+    let has_skip = !skip_extra.is_empty();
     let mut iter = tier_bm.iter();
     let mut pending = iter.next();
     while let Some(first_doc) = pending {
@@ -277,6 +378,10 @@ fn score_single_tier(
                 pending = Some(doc_id);
                 break;
             }
+            if has_skip && skip_cur.contains_sorted(doc_id) {
+                cur = iter.next();
+                continue;
+            }
             let dl = doc_len_of(doc_lengths, doc_id);
             if heap.len() < limit || dl <= dl_cap {
                 let score = bm25_term(idf, tf_weight, dl, avgdl);
@@ -294,7 +399,75 @@ fn score_single_tier(
     }
 }
 
-/// Exact tiered Block-Max WAND scorer for single-token queries.
+/// Scores exact-match docs with `tf_all >= 2` (from `all.extra_tf`) using 128-doc block pruning.
+#[allow(clippy::too_many_arguments)]
+fn score_exact_high_tf(
+    matched: &RoaringBitmap,
+    all_pl: &PostingList,
+    title_pl: Option<&PostingList>,
+    idf: f32,
+    avgdl: f32,
+    doc_lengths: &[u16],
+    block_min_dl: &[u16],
+    limit: usize,
+    heap: &mut BinaryHeap<ScoredDoc>,
+) {
+    let extra = all_pl.extra_tf.as_slice();
+    if extra.is_empty() {
+        return;
+    }
+    let title_same_as_all = title_pl.is_some_and(|t| {
+        Arc::ptr_eq(&t.bm, &all_pl.bm) && Arc::ptr_eq(&t.extra_tf, &all_pl.extra_tf)
+    });
+    let mut idx = 0usize;
+    while idx < extra.len() {
+        let first_doc = extra[idx].0;
+        let block = (first_doc >> WAND_BLOCK_SHIFT) as usize;
+        let block_start = (block as u32) << WAND_BLOCK_SHIFT;
+        let block_end = block_start.checked_add(WAND_BLOCK_SIZE);
+
+        let mut end = idx;
+        let mut block_max_all = 0u16;
+        while end < extra.len() {
+            let (d, tf) = extra[end];
+            if block_end.is_some_and(|be| d >= be) {
+                break;
+            }
+            if tf > block_max_all {
+                block_max_all = tf;
+            }
+            end += 1;
+        }
+
+        if heap.len() == limit {
+            let bmin = block_min_dl_of(block_min_dl, block);
+            let max_title = if title_pl.is_some() { block_max_all } else { 0 };
+            let upper = bm25_term(idf, weighted_tf(block_max_all, max_title), bmin, avgdl);
+            let worst = *heap.peek().expect("non-empty heap");
+            if upper < worst.score || (upper == worst.score && first_doc > worst.doc_id) {
+                idx = end;
+                continue;
+            }
+        }
+
+        for &(doc_id, tf_all) in &extra[idx..end] {
+            if !matched.contains(doc_id) {
+                continue;
+            }
+            let tf_title = if title_same_as_all {
+                tf_all
+            } else {
+                title_pl.map_or(0, |tp| tp.tf_of(doc_id))
+            };
+            let dl = doc_len_of(doc_lengths, doc_id);
+            let score = bm25_term(idf, weighted_tf(tf_all, tf_title), dl, avgdl);
+            heap_push_top_k(heap, limit, ScoredDoc { score, doc_id });
+        }
+        idx = end;
+    }
+}
+
+/// Exact tiered Block-Max WAND scorer for single-token queries with true per-document TF.
 #[allow(clippy::too_many_arguments)]
 fn score_single_token(
     matched: &RoaringBitmap,
@@ -317,29 +490,39 @@ fn score_single_token(
         bm25_term(idf, tf_weight, gmin, avgdl) >= worst
     };
 
-    // 1. Exact matches (`tf_weight = 2.4` in title, `1.2` in body).
-    if let Some((exact_bm, title_bm)) = &rt.exact {
+    // 1. Exact matches:
+    //    Stage A: high-TF docs (`tf_all >= 2`, from `extra_tf`), populating the heap with top TF hits.
+    //    Stage B: `tf_all == 1` docs (`tf_weight = 2.0` in title, `1.0` in body), skipped in O(1)
+    //             whenever `tf >= 2` winners already beat the maximum possible `tf == 1` score.
+    if let Some((exact_all, exact_title)) = &rt.exact {
+        let skip_extra = exact_all.extra_tf.as_slice();
+        if !skip_extra.is_empty() {
+            score_exact_high_tf(
+                matched,
+                exact_all,
+                exact_title.as_ref(),
+                idf,
+                avgdl,
+                doc_lengths,
+                block_min_dl,
+                limit,
+                &mut heap,
+            );
+        }
+
+        let title_same_as_all = exact_title.as_ref().is_some_and(|t| {
+            Arc::ptr_eq(&t.bm, &exact_all.bm) && Arc::ptr_eq(&t.extra_tf, &exact_all.extra_tf)
+        });
+
         if rt.expanded.is_empty() {
-            // Every doc in `matched` is already an exact match: zero `exact_bm` intersection!
-            if let Some(tb) = title_bm {
-                let exact_title = matched & tb.as_ref();
-                score_single_tier(
-                    &exact_title,
-                    idf,
-                    2.4,
-                    avgdl,
-                    doc_lengths,
-                    block_min_dl,
-                    gmin,
-                    limit,
-                    &mut heap,
-                );
-                if can_tier_compete(&heap, 1.2) {
-                    let exact_body = matched - &exact_title;
+            // Every doc in `matched` is already an exact match: zero `exact_all` intersection!
+            if title_same_as_all {
+                if can_tier_compete(&heap, 2.0) {
                     score_single_tier(
-                        &exact_body,
+                        matched,
+                        skip_extra,
                         idf,
-                        1.2,
+                        2.0,
                         avgdl,
                         doc_lengths,
                         block_min_dl,
@@ -348,11 +531,48 @@ fn score_single_token(
                         &mut heap,
                     );
                 }
-            } else {
+            } else if let Some(tp) = exact_title {
+                let mut exact_title_bm = None;
+                if can_tier_compete(&heap, 2.0) {
+                    let et = matched & tp.bm.as_ref();
+                    score_single_tier(
+                        &et,
+                        skip_extra,
+                        idf,
+                        2.0,
+                        avgdl,
+                        doc_lengths,
+                        block_min_dl,
+                        gmin,
+                        limit,
+                        &mut heap,
+                    );
+                    exact_title_bm = Some(et);
+                }
+                if can_tier_compete(&heap, 1.0) {
+                    let exact_body = match exact_title_bm {
+                        Some(et) => matched - &et,
+                        None => matched - tp.bm.as_ref(),
+                    };
+                    score_single_tier(
+                        &exact_body,
+                        skip_extra,
+                        idf,
+                        1.0,
+                        avgdl,
+                        doc_lengths,
+                        block_min_dl,
+                        gmin,
+                        limit,
+                        &mut heap,
+                    );
+                }
+            } else if can_tier_compete(&heap, 1.0) {
                 score_single_tier(
                     matched,
+                    skip_extra,
                     idf,
-                    1.2,
+                    1.0,
                     avgdl,
                     doc_lengths,
                     block_min_dl,
@@ -361,28 +581,16 @@ fn score_single_token(
                     &mut heap,
                 );
             }
-        } else {
-            let exact_matched = matched & exact_bm.as_ref();
+        } else if can_tier_compete(&heap, if exact_title.is_some() { 2.0 } else { 1.0 }) {
+            let exact_matched = matched & exact_all.bm.as_ref();
             if !exact_matched.is_empty() {
-                if let Some(tb) = title_bm {
-                    let exact_title = &exact_matched & tb.as_ref();
-                    score_single_tier(
-                        &exact_title,
-                        idf,
-                        2.4,
-                        avgdl,
-                        doc_lengths,
-                        block_min_dl,
-                        gmin,
-                        limit,
-                        &mut heap,
-                    );
-                    if can_tier_compete(&heap, 1.2) {
-                        let exact_body = &exact_matched - &exact_title;
+                if title_same_as_all {
+                    if can_tier_compete(&heap, 2.0) {
                         score_single_tier(
-                            &exact_body,
+                            &exact_matched,
+                            skip_extra,
                             idf,
-                            1.2,
+                            2.0,
                             avgdl,
                             doc_lengths,
                             block_min_dl,
@@ -391,11 +599,43 @@ fn score_single_token(
                             &mut heap,
                         );
                     }
-                } else if can_tier_compete(&heap, 1.2) {
+                } else if let Some(tp) = exact_title {
+                    let exact_title_bm = &exact_matched & tp.bm.as_ref();
+                    if can_tier_compete(&heap, 2.0) {
+                        score_single_tier(
+                            &exact_title_bm,
+                            skip_extra,
+                            idf,
+                            2.0,
+                            avgdl,
+                            doc_lengths,
+                            block_min_dl,
+                            gmin,
+                            limit,
+                            &mut heap,
+                        );
+                    }
+                    if can_tier_compete(&heap, 1.0) {
+                        let exact_body = &exact_matched - &exact_title_bm;
+                        score_single_tier(
+                            &exact_body,
+                            skip_extra,
+                            idf,
+                            1.0,
+                            avgdl,
+                            doc_lengths,
+                            block_min_dl,
+                            gmin,
+                            limit,
+                            &mut heap,
+                        );
+                    }
+                } else if can_tier_compete(&heap, 1.0) {
                     score_single_tier(
                         &exact_matched,
+                        skip_extra,
                         idf,
-                        1.2,
+                        1.0,
                         avgdl,
                         doc_lengths,
                         block_min_dl,
@@ -408,48 +648,48 @@ fn score_single_token(
         }
     }
 
-    // 2. Expanded matches (prefix `0.75` or typo `0.55`), only if any expanded tier can beat heap.
+    // 2. Expanded matches (prefix `0.75` or typo `0.55`), only if any expanded entry can beat heap.
     if !rt.expanded.is_empty() {
-        let max_mult = rt
+        let max_exp_tf = rt
             .expanded
             .iter()
-            .map(|(_, _, m)| *m)
+            .map(|(all_pl, title_pl, mult)| {
+                let t_max = title_pl.as_ref().map_or(0, |t| t.max_tf);
+                weighted_tf(all_pl.max_tf, t_max) * *mult
+            })
             .fold(0.0_f32, f32::max);
-        let any_exp_title = rt.expanded.iter().any(|(_, tb, _)| tb.is_some());
-        let max_exp_tf = if any_exp_title {
-            max_mult * 1.8
-        } else {
-            max_mult
-        };
 
         if can_tier_compete(&heap, max_exp_tf) {
             let non_exact_owned;
-            let non_exact: &RoaringBitmap = if let Some((exact_bm, _)) = &rt.exact {
-                non_exact_owned = matched - exact_bm.as_ref();
+            let non_exact: &RoaringBitmap = if let Some((exact_all, _)) = &rt.exact {
+                non_exact_owned = matched - exact_all.bm.as_ref();
                 &non_exact_owned
             } else {
                 matched
             };
             if !non_exact.is_empty() {
-                // Fast common case: all expanded entries share one multiplier (all prefix or all
-                // typo), so we union their title bitmaps once and score two pure tiers.
+                let all_tf_one = rt.expanded.iter().all(|(a, _, _)| a.max_tf <= 1);
+                let first_mult = rt.expanded[0].2;
                 let uniform_mult = rt
                     .expanded
                     .iter()
-                    .all(|(_, _, m)| m.to_bits() == max_mult.to_bits());
-                if uniform_mult {
+                    .all(|(_, _, m)| m.to_bits() == first_mult.to_bits());
+                let any_exp_title = rt.expanded.iter().any(|(_, tb, _)| tb.is_some());
+
+                if all_tf_one && uniform_mult {
                     let mut exp_title = RoaringBitmap::new();
-                    if any_exp_title && can_tier_compete(&heap, max_mult * 1.8) {
+                    if any_exp_title && can_tier_compete(&heap, 2.0 * first_mult) {
                         for (_, tb, _) in &rt.expanded {
                             if let Some(t) = tb {
-                                exp_title |= t.as_ref();
+                                exp_title |= t.bm.as_ref();
                             }
                         }
                         exp_title &= non_exact;
                         score_single_tier(
                             &exp_title,
+                            &[],
                             idf,
-                            max_mult * 1.8,
+                            2.0 * first_mult,
                             avgdl,
                             doc_lengths,
                             block_min_dl,
@@ -458,12 +698,13 @@ fn score_single_token(
                             &mut heap,
                         );
                     }
-                    if can_tier_compete(&heap, max_mult) {
+                    if can_tier_compete(&heap, first_mult) {
                         if exp_title.is_empty() && !any_exp_title {
                             score_single_tier(
                                 non_exact,
+                                &[],
                                 idf,
-                                max_mult,
+                                first_mult,
                                 avgdl,
                                 doc_lengths,
                                 block_min_dl,
@@ -475,8 +716,9 @@ fn score_single_token(
                             let exp_body = non_exact - &exp_title;
                             score_single_tier(
                                 &exp_body,
+                                &[],
                                 idf,
-                                max_mult,
+                                first_mult,
                                 avgdl,
                                 doc_lengths,
                                 block_min_dl,
@@ -487,7 +729,7 @@ fn score_single_token(
                         }
                     }
                 } else {
-                    // Mixed multipliers fallback: still block-max pruned per 128-doc block.
+                    // General expanded path with true per-doc TF and 128-doc block pruning.
                     let mut iter = non_exact.iter();
                     let mut pending = iter.next();
                     while let Some(first_doc) = pending {
@@ -496,8 +738,11 @@ fn score_single_token(
                         let block_end = block_start.checked_add(WAND_BLOCK_SIZE);
                         if heap.len() == limit {
                             let bmin = block_min_dl_of(block_min_dl, block);
-                            let worst = heap.peek().expect("non-empty heap").score;
-                            if bm25_term(idf, max_exp_tf, bmin, avgdl) < worst {
+                            let worst = *heap.peek().expect("non-empty heap");
+                            let upper = bm25_term(idf, max_exp_tf, bmin, avgdl);
+                            if upper < worst.score
+                                || (upper == worst.score && first_doc > worst.doc_id)
+                            {
                                 match block_end {
                                     Some(next_start) => {
                                         iter.advance_to(next_start);
@@ -517,11 +762,12 @@ fn score_single_token(
                             }
                             let dl = doc_len_of(doc_lengths, doc_id);
                             let mut tf_weight = 0.0_f32;
-                            for (exp_bm, title_bm, mult) in &rt.expanded {
-                                if exp_bm.contains(doc_id) {
-                                    let in_title =
-                                        title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
-                                    let w = if in_title { *mult * 1.8 } else { *mult };
+                            for (exp_all, exp_title, mult) in &rt.expanded {
+                                let tf_all = exp_all.tf_of(doc_id);
+                                if tf_all > 0 {
+                                    let tf_title =
+                                        exp_title.as_ref().map_or(0, |tp| tp.tf_of(doc_id));
+                                    let w = weighted_tf(tf_all, tf_title) * *mult;
                                     if w > tf_weight {
                                         tf_weight = w;
                                     }
@@ -572,7 +818,7 @@ impl<'a> BlockCursor<'a> {
     }
 }
 
-/// Exact Block-Max WAND scorer for multi-token queries (`resolved.len() >= 2`).
+/// Exact Block-Max WAND scorer for multi-token queries (`resolved.len() >= 2`) with true per-doc TF.
 #[allow(clippy::too_many_arguments)]
 fn score_multi_token(
     matched: &RoaringBitmap,
@@ -592,7 +838,7 @@ fn score_multi_token(
             if rt.expanded.is_empty() {
                 None
             } else {
-                rt.exact.as_ref().map(|(all, _)| BlockCursor::new(all))
+                rt.exact.as_ref().map(|(all, _)| BlockCursor::new(&all.bm))
             }
         })
         .collect();
@@ -601,7 +847,26 @@ fn score_multi_token(
         .map(|rt| {
             rt.exact
                 .as_ref()
-                .and_then(|(_, tb)| tb.as_ref().map(|t| BlockCursor::new(t)))
+                .and_then(|(_, tb)| tb.as_ref().map(|t| BlockCursor::new(&t.bm)))
+        })
+        .collect();
+    let mut exact_all_tf_cursors: Vec<Option<ExtraTfCursor<'_>>> = resolved
+        .iter()
+        .map(|rt| {
+            rt.exact
+                .as_ref()
+                .filter(|(all, _)| !all.extra_tf.is_empty())
+                .map(|(all, _)| ExtraTfCursor::new(&all.extra_tf))
+        })
+        .collect();
+    let mut exact_title_tf_cursors: Vec<Option<ExtraTfCursor<'_>>> = resolved
+        .iter()
+        .map(|rt| {
+            rt.exact
+                .as_ref()
+                .and_then(|(_, tb)| tb.as_ref())
+                .filter(|t| !t.extra_tf.is_empty())
+                .map(|t| ExtraTfCursor::new(&t.extra_tf))
         })
         .collect();
     let expanded_max_tf: Vec<f32> = resolved
@@ -609,13 +874,18 @@ fn score_multi_token(
         .map(|rt| {
             rt.expanded
                 .iter()
-                .map(|(_, tb, mult)| if tb.is_some() { *mult * 1.8 } else { *mult })
+                .map(|(all_pl, title_pl, mult)| {
+                    let t_max = title_pl.as_ref().map_or(0, |t| t.max_tf);
+                    weighted_tf(all_pl.max_tf, t_max) * *mult
+                })
                 .fold(0.0_f32, f32::max)
         })
         .collect();
 
     let mut block_has_exact_all = vec![false; m];
     let mut block_has_exact_title = vec![false; m];
+    let mut block_all_tf_slices: Vec<&[(u32, u16)]> = vec![&[]; m];
+    let mut block_title_tf_slices: Vec<&[(u32, u16)]> = vec![&[]; m];
     let mut block_max_tf = vec![0.0_f32; m];
 
     let mut iter = matched.iter();
@@ -626,6 +896,7 @@ fn score_multi_token(
         let block_end = block_start.checked_add(WAND_BLOCK_SIZE);
 
         let bmin = block_min_dl_of(block_min_dl, block);
+        let bmin_norm = bm25_norm(bmin, avgdl);
         let mut block_upper = 0.0_f32;
         for t in 0..m {
             let has_title = exact_title_cursors[t]
@@ -640,16 +911,36 @@ fn score_multi_token(
             };
             block_has_exact_title[t] = has_title;
             block_has_exact_all[t] = has_all;
-            let tf_upper = if has_title {
-                2.4
-            } else if has_all {
-                1.2_f32.max(expanded_max_tf[t])
+
+            let exact_upper = if has_all {
+                let (all_sl, all_max) = match exact_all_tf_cursors[t].as_mut() {
+                    Some(c) => c.block_slice(block_start, block_end),
+                    None => (&[][..], 0),
+                };
+                block_all_tf_slices[t] = all_sl;
+                let max_all = all_max.max(1);
+                let max_title = if has_title {
+                    let (t_sl, t_max) = match exact_title_tf_cursors[t].as_mut() {
+                        Some(c) => c.block_slice(block_start, block_end),
+                        None => (&[][..], 0),
+                    };
+                    block_title_tf_slices[t] = t_sl;
+                    t_max.max(1)
+                } else {
+                    block_title_tf_slices[t] = &[];
+                    0
+                };
+                weighted_tf(max_all, max_title)
             } else {
-                expanded_max_tf[t]
+                block_all_tf_slices[t] = &[];
+                block_title_tf_slices[t] = &[];
+                0.0
             };
+
+            let tf_upper = exact_upper.max(expanded_max_tf[t]);
             block_max_tf[t] = tf_upper;
             if tf_upper > 0.0 {
-                block_upper += bm25_term(idfs[t], tf_upper, bmin, avgdl);
+                block_upper += bm25_term_with_norm(idfs[t], tf_upper, bmin_norm);
             }
         }
 
@@ -676,15 +967,14 @@ fn score_multi_token(
                 break;
             }
             let dl = doc_len_of(doc_lengths, doc_id);
-            let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * f32::from(dl) / avgdl);
+            let norm = bm25_norm(dl, avgdl);
 
-            // Fast doc-length upper bound check before any bitmap membership probes.
             if heap.len() == limit {
                 let mut doc_upper = 0.0_f32;
                 for t in 0..m {
                     let tf_u = block_max_tf[t];
                     if tf_u > 0.0 {
-                        doc_upper += idfs[t] * (tf_u * (BM25_K1 + 1.0)) / (tf_u + norm);
+                        doc_upper += bm25_term_with_norm(idfs[t], tf_u, norm);
                     }
                 }
                 let worst = *heap.peek().expect("non-empty heap");
@@ -705,21 +995,28 @@ fn score_multi_token(
                         && rt
                             .exact
                             .as_ref()
-                            .is_some_and(|(all, _)| all.contains(doc_id))
+                            .is_some_and(|(all, _)| all.bm.contains(doc_id))
                 };
                 if exact_hit {
+                    let tf_all = lookup_tf_in_block(block_all_tf_slices[t], doc_id);
                     let in_title = block_has_exact_title[t]
                         && rt
                             .exact
                             .as_ref()
                             .and_then(|(_, tb)| tb.as_ref())
-                            .is_some_and(|tb| tb.contains(doc_id));
-                    tf_weight = if in_title { 2.4 } else { 1.2 };
+                            .is_some_and(|tb| tb.bm.contains(doc_id));
+                    let tf_title = if in_title {
+                        lookup_tf_in_block(block_title_tf_slices[t], doc_id)
+                    } else {
+                        0
+                    };
+                    tf_weight = weighted_tf(tf_all, tf_title);
                 } else {
-                    for (exp_bm, title_bm, mult) in &rt.expanded {
-                        if exp_bm.contains(doc_id) {
-                            let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
-                            let w = if in_title { *mult * 1.8 } else { *mult };
+                    for (exp_all, exp_title, mult) in &rt.expanded {
+                        let tf_all = exp_all.tf_of(doc_id);
+                        if tf_all > 0 {
+                            let tf_title = exp_title.as_ref().map_or(0, |tp| tp.tf_of(doc_id));
+                            let w = weighted_tf(tf_all, tf_title) * *mult;
                             if w > tf_weight {
                                 tf_weight = w;
                             }
@@ -727,7 +1024,7 @@ fn score_multi_token(
                     }
                 }
                 if tf_weight > 0.0 {
-                    score += idfs[t] * (tf_weight * (BM25_K1 + 1.0)) / (tf_weight + norm);
+                    score += bm25_term_with_norm(idfs[t], tf_weight, norm);
                 }
             }
             heap_push_top_k(&mut heap, limit, ScoredDoc { score, doc_id });
@@ -749,7 +1046,7 @@ fn finish_heap(heap: BinaryHeap<ScoredDoc>, limit: usize) -> Vec<(u32, f32)> {
     top_docs
 }
 
-/// Scores `matched` documents with exact Block-Max WAND BM25 and returns up to `limit`
+/// Scores `matched` documents with exact Block-Max WAND Okapi BM25 and returns up to `limit`
 /// `(doc_id, score)` pairs in descending score order (tie-breaking by ascending `doc_id`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn score_top_k(
@@ -762,7 +1059,7 @@ pub(super) fn score_top_k(
     global_min_dl: u16,
     limit: usize,
 ) -> Vec<(u32, f32)> {
-    if limit == 0 || matched.is_empty() || resolved.is_empty() {
+    if limit == 0 || matched.is_empty() || resolved.is_empty() || doc_count == 0 {
         return Vec::new();
     }
     let n_docs = doc_count as f32;
@@ -799,7 +1096,7 @@ pub(super) fn score_top_k(
     }
 }
 
-/// Scores `matched` documents with exact BM25 using a custom document-length lookup (used for
+/// Scores `matched` documents with exact Okapi BM25 using a custom document-length lookup (used for
 /// MVCC / uncommitted-write overlays and sparse `doc_id >= MAX_DENSE_DOC_LENGTHS` indexes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn score_top_k_with_dl_fn(
@@ -825,20 +1122,23 @@ pub(super) fn score_top_k_with_dl_fn(
     let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
     for doc_id in matched.iter() {
         let dl = doc_len(doc_id).max(1);
-        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * f32::from(dl) / avgdl);
+        let norm = bm25_norm(dl, avgdl);
         let mut score = 0.0_f32;
         for (rt, &idf) in resolved.iter().zip(&idfs) {
             let mut tf_weight = 0.0_f32;
-            if let Some((exact_bm, title_bm)) = &rt.exact
-                && exact_bm.contains(doc_id)
-            {
-                let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
-                tf_weight = if in_title { 2.4 } else { 1.2 };
-            } else {
-                for (exp_bm, title_bm, mult) in &rt.expanded {
-                    if exp_bm.contains(doc_id) {
-                        let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
-                        let w = if in_title { *mult * 1.8 } else { *mult };
+            if let Some((exact_all, exact_title)) = &rt.exact {
+                let tf_all = exact_all.tf_of(doc_id);
+                if tf_all > 0 {
+                    let tf_title = exact_title.as_ref().map_or(0, |tp| tp.tf_of(doc_id));
+                    tf_weight = weighted_tf(tf_all, tf_title);
+                }
+            }
+            if tf_weight == 0.0 {
+                for (exp_all, exp_title, mult) in &rt.expanded {
+                    let tf_all = exp_all.tf_of(doc_id);
+                    if tf_all > 0 {
+                        let tf_title = exp_title.as_ref().map_or(0, |tp| tp.tf_of(doc_id));
+                        let w = weighted_tf(tf_all, tf_title) * *mult;
                         if w > tf_weight {
                             tf_weight = w;
                         }
@@ -846,7 +1146,7 @@ pub(super) fn score_top_k_with_dl_fn(
                 }
             }
             if tf_weight > 0.0 {
-                score += idf * (tf_weight * (BM25_K1 + 1.0)) / (tf_weight + norm);
+                score += bm25_term_with_norm(idf, tf_weight, norm);
             }
         }
         heap_push_top_k(&mut heap, limit, ScoredDoc { score, doc_id });
