@@ -329,6 +329,11 @@ pub enum Error {
         /// What parameter was invalid.
         message: String,
     },
+    /// A POSIX regular expression pattern is syntactically invalid (SQLSTATE `2201B`).
+    InvalidRegularExpression {
+        /// What is invalid about the pattern.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -480,6 +485,9 @@ impl std::fmt::Display for Error {
             Self::CardinalityViolation { message } => f.write_str(message),
             Self::InvalidParameterValue { message } => {
                 write!(f, "invalid parameter value: {message}")
+            }
+            Self::InvalidRegularExpression { message } => {
+                write!(f, "invalid regular expression: {message}")
             }
         }
     }

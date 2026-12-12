@@ -733,6 +733,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
         Error::NumericOverflow => "22003",
         Error::InvalidParameterValue { .. } => "22023",
+        Error::InvalidRegularExpression { .. } => "2201B",
         Error::NullViolation { .. } => "23502",
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
         Error::CheckViolation { .. } => "23514",
@@ -746,5 +747,33 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::PermissionDenied { .. } => "42501",
         Error::Unsupported { .. } => "0A000",
         _ => "XX000",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlstate_maps_regex_and_data_errors() {
+        assert_eq!(
+            sqlstate(&Error::InvalidRegularExpression {
+                message: "brackets [] not balanced".to_owned()
+            }),
+            "2201B"
+        );
+        assert_eq!(sqlstate(&Error::NumericOverflow), "22003");
+        assert_eq!(
+            sqlstate(&Error::InvalidParameterValue {
+                message: "bad precision".to_owned()
+            }),
+            "22023"
+        );
+        assert_eq!(
+            sqlstate(&Error::CardinalityViolation {
+                message: "duplicate target".to_owned()
+            }),
+            "21000"
+        );
     }
 }

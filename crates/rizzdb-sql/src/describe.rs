@@ -153,6 +153,7 @@ fn infer_expr_type(
         SqlExpr::Func { name, args } => match name.as_str() {
             "LENGTH"
             | "CHAR_LENGTH"
+            | "POSITION"
             | "JSON_INT"
             | "PG_BACKEND_PID"
             | "ARRAY_UPPER"
@@ -162,6 +163,8 @@ fn infer_expr_type(
             | "TO_REGNAMESPACE" => Some(DataType::Int64),
             "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" => Some(DataType::Float64),
             "JSON_BOOL"
+            | "IS_DISTINCT_FROM"
+            | "IS_NOT_DISTINCT_FROM"
             | "FTS_MATCH"
             | "FTS_MATCH_COLS"
             | "PG_TABLE_IS_VISIBLE"
@@ -186,6 +189,9 @@ fn infer_expr_type(
             "LOWER"
             | "UPPER"
             | "TRIM"
+            | "LTRIM"
+            | "RTRIM"
+            | "BTRIM"
             | "SUBSTR"
             | "SUBSTRING"
             | "JSON_TEXT"
@@ -361,10 +367,32 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
             }
             if matches!(
                 name.as_str(),
-                "LOWER" | "UPPER" | "TRIM" | "LENGTH" | "CHAR_LENGTH"
-            ) && let Some(SqlExpr::Param(idx)) = args.first()
+                "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "LENGTH" | "CHAR_LENGTH"
+            ) {
+                for a in args {
+                    if let SqlExpr::Param(idx) = a {
+                        set_param(params, *idx, DataType::Text);
+                    }
+                }
+            }
+            if name == "POSITION" {
+                for a in args {
+                    if let SqlExpr::Param(idx) = a {
+                        set_param(params, *idx, DataType::Text);
+                    }
+                }
+            }
+            if matches!(name.as_str(), "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM")
+                && args.len() == 2
             {
-                set_param(params, *idx, DataType::Text);
+                let lt = infer_expr_type(&args[0], scope, params);
+                let rt = infer_expr_type(&args[1], scope, params);
+                if let (SqlExpr::Param(idx), Some(dt)) = (&args[0], rt) {
+                    set_param(params, *idx, dt);
+                }
+                if let (SqlExpr::Param(idx), Some(dt)) = (&args[1], lt) {
+                    set_param(params, *idx, dt);
+                }
             }
             if matches!(
                 name.as_str(),

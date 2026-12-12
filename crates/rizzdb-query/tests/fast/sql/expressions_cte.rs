@@ -2693,3 +2693,191 @@ fn decimal_predicates_stay_exact_across_select_update_delete_and_reopen() {
         );
     }
 }
+
+/// Validates POSIX regex error reporting (`Error::InvalidRegularExpression`), `IS [NOT] DISTINCT
+/// FROM`, JSON integer array indexing (`->`/`->>`), `LTRIM`/`RTRIM`/`BTRIM`, and
+/// `POSITION(sub IN str)` across both `row` and `column` storage.
+#[test]
+fn pg_regex_validation_distinct_json_array_and_string_scalars() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(5151)),
+            EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Lsm,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE t (id INT PRIMARY KEY, v INT, s TEXT, doc JSON) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO t VALUES
+                (1, 10, '  hello  ', '[10, 20, 30]'::json),
+                (2, NULL, 'xxabyy', '{"arr": [{"k": "first"}, {"k": "last"}]}'::json),
+                (3, 20, 'aéb', '[null, "ok"]'::json)"#,
+        )
+        .unwrap();
+
+        // 1. Malformed POSIX regexes must return InvalidRegularExpression (never TRUE).
+        for bad in [
+            "[unclosed",
+            "[]",
+            "(unclosed",
+            "a)",
+            "*a",
+            "a**",
+            "^*",
+            r"abc\",
+            "[z-a]",
+        ] {
+            let sql = format!("SELECT 'abc' ~ '{bad}'");
+            let err = execute_sql(&engine, &sql).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidRegularExpression { .. }),
+                "{storage}: expected InvalidRegularExpression for {bad:?}, got {err:?}"
+            );
+            let where_sql = format!("SELECT id FROM t WHERE s ~ '{bad}'");
+            let err = execute_sql(&engine, &where_sql).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidRegularExpression { .. }),
+                "{storage}: expected InvalidRegularExpression in WHERE for {bad:?}, got {err:?}"
+            );
+        }
+        // Valid POSIX edge cases: leading `]` in character class and empty branch in alternation.
+        assert_eq!(
+            query_rows(&engine, "SELECT 'a' ~ '[]a]', 'b' ~ '[^]a]', 'xyz' ~ 'a|'"),
+            vec![vec![
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true)
+            ]]
+        );
+
+        // 2. IS [NOT] DISTINCT FROM (never returns NULL; coerces numeric types strictly).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT NULL IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL,
+                        1 IS DISTINCT FROM NULL, 1 IS NOT DISTINCT FROM NULL,
+                        1 IS DISTINCT FROM 1.0, 1 IS NOT DISTINCT FROM 2"
+            ),
+            vec![vec![
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+            ]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM t WHERE v IS DISTINCT FROM 10 ORDER BY id"
+            ),
+            vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM t WHERE v IS NOT DISTINCT FROM NULL ORDER BY id"
+            ),
+            vec![vec![Value::Int64(2)]]
+        );
+        assert!(execute_sql(&engine, "SELECT 1 IS DISTINCT FROM '1'").is_err());
+
+        // 3. JSON integer array indexing (`->` / `->>`), including negative indices and chaining.
+        assert_eq!(
+            query_rows(
+                &engine,
+                r#"SELECT '[10,20,30]'::json ->> 1,
+                          '[10,20,30]'::json ->> -1,
+                          '[10,20,30]'::json -> 5,
+                          '[null]'::json ->> 0,
+                          ('[null]'::json -> 0) IS NULL,
+                          '{"a":1}'::json ->> 0"#
+            ),
+            vec![vec![
+                Value::text("20"),
+                Value::text("30"),
+                Value::Null,
+                Value::Null,
+                Value::Bool(false),
+                Value::Null,
+            ]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id, doc ->> 1, doc -> 'arr' -> -1 ->> 'k' FROM t ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::text("20"), Value::Null],
+                vec![Value::Int64(2), Value::Null, Value::text("last")],
+                vec![Value::Int64(3), Value::text("ok"), Value::Null],
+            ]
+        );
+
+        // 4. LTRIM, RTRIM, BTRIM (default trims ASCII space only, matching PostgreSQL 16).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT LTRIM('  hi  '), RTRIM('  hi  '), BTRIM('  hi  '),
+                        LTRIM('xxabc', 'x'), RTRIM('abcxx', 'x'), BTRIM('xyabcyx', 'xy'),
+                        LTRIM(NULL), LTRIM('abc', NULL)"
+            ),
+            vec![vec![
+                Value::text("hi  "),
+                Value::text("  hi"),
+                Value::text("hi"),
+                Value::text("abc"),
+                Value::text("abc"),
+                Value::text("abc"),
+                Value::Null,
+                Value::Null,
+            ]]
+        );
+        // Default LTRIM/RTRIM does not strip tabs.
+        assert_eq!(
+            query_rows(&engine, "SELECT LTRIM(' \ta '), RTRIM(' a\t ')"),
+            vec![vec![Value::text("\ta "), Value::text(" a\t")]]
+        );
+
+        // 5. POSITION(sub IN str) (1-based character index, UTF-8 aware, NULL propagating).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT POSITION('bc' IN 'abcd'),
+                        POSITION('' IN 'abc'),
+                        POSITION('' IN ''),
+                        POSITION('z' IN 'abc'),
+                        POSITION('é' IN 'aéb'),
+                        POSITION(NULL IN 'abc'),
+                        POSITION('a' IN NULL)"
+            ),
+            vec![vec![
+                Value::Int64(2),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(0),
+                Value::Int64(2),
+                Value::Null,
+                Value::Null,
+            ]]
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT id, POSITION('é' IN s) FROM t ORDER BY id"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(0)],
+                vec![Value::Int64(2), Value::Int64(0)],
+                vec![Value::Int64(3), Value::Int64(2)],
+            ]
+        );
+    }
+}

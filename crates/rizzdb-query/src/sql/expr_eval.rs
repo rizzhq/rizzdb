@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use rizzdb_core::{
     Column, DataType, Error, Json, Result, ResultBatch, Value, json_extract_bool, json_extract_f64,
-    json_extract_i64, json_extract_raw, json_extract_text,
+    json_extract_i64, json_extract_index_bool, json_extract_index_f64, json_extract_index_i64,
+    json_extract_index_raw, json_extract_index_text, json_extract_raw, json_extract_text,
 };
 
 use crate::reader::Reader;
@@ -633,6 +634,82 @@ fn eval_scalar_func(
                 ))),
             }
         }
+        "LTRIM" | "RTRIM" | "BTRIM" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(invalid(format!("{name} requires 1 or 2 arguments")));
+            }
+            let src = eval(&args[0])?;
+            let chars = if args.len() == 2 {
+                Some(eval(&args[1])?)
+            } else {
+                None
+            };
+            if src == Value::Null || matches!(chars, Some(Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let Value::Text(s) = src else {
+                return Err(invalid(format!(
+                    "{name} first argument must be Text, found {:?}",
+                    value_data_type(&src)
+                )));
+            };
+            let set = match chars {
+                None => " ".to_owned(),
+                Some(Value::Text(c)) => c.to_string(),
+                Some(other) => {
+                    return Err(invalid(format!(
+                        "{name} second argument must be Text, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            let pred = |ch: char| set.contains(ch);
+            let out = match name {
+                "LTRIM" => s.trim_start_matches(pred),
+                "RTRIM" => s.trim_end_matches(pred),
+                _ => s.trim_matches(pred),
+            };
+            Ok(Value::text(out))
+        }
+        "POSITION" => {
+            if args.len() != 2 {
+                return Err(invalid("POSITION requires 2 arguments"));
+            }
+            let sub = eval(&args[0])?;
+            let hay = eval(&args[1])?;
+            if sub == Value::Null || hay == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(needle), Value::Text(haystack)) = (sub, hay) else {
+                return Err(invalid("POSITION requires Text arguments"));
+            };
+            let pos = if needle.is_empty() {
+                1
+            } else {
+                match haystack.find(needle.as_ref()) {
+                    Some(byte_idx) => haystack[..byte_idx].chars().count() as i64 + 1,
+                    None => 0,
+                }
+            };
+            Ok(Value::Int64(pos))
+        }
+        "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" => {
+            if args.len() != 2 {
+                return Err(invalid(format!("{name} requires 2 arguments")));
+            }
+            let a = eval(&args[0])?;
+            let b = eval(&args[1])?;
+            let distinct = match (&a, &b) {
+                (Value::Null, Value::Null) => false,
+                (Value::Null, _) | (_, Value::Null) => true,
+                _ => safe_sql_cmp(&a, &b)? != Some(Ordering::Equal),
+            };
+            Ok(Value::Bool(if name == "IS_NOT_DISTINCT_FROM" {
+                !distinct
+            } else {
+                distinct
+            }))
+        }
         "LENGTH" | "CHAR_LENGTH" => {
             if args.len() != 1 {
                 return Err(invalid(format!("{name} requires exactly 1 argument")));
@@ -725,19 +802,27 @@ fn eval_scalar_func(
                     value_data_type(&doc)
                 )));
             };
-            let Value::Text(p) = path else {
-                return Err(invalid(format!(
-                    "{name} path argument must be Text, found {:?}",
-                    value_data_type(&path)
-                )));
-            };
-            match name {
-                "JSON_EXTRACT" => json_extract_raw(&j, &p),
-                "JSON_TEXT" => json_extract_text(&j, &p),
-                "JSON_INT" => json_extract_i64(&j, &p),
-                "JSON_FLOAT" => json_extract_f64(&j, &p),
-                "JSON_BOOL" => json_extract_bool(&j, &p),
-                _ => unreachable!(),
+            match path {
+                Value::Text(p) => match name {
+                    "JSON_EXTRACT" => json_extract_raw(&j, &p),
+                    "JSON_TEXT" => json_extract_text(&j, &p),
+                    "JSON_INT" => json_extract_i64(&j, &p),
+                    "JSON_FLOAT" => json_extract_f64(&j, &p),
+                    "JSON_BOOL" => json_extract_bool(&j, &p),
+                    _ => unreachable!(),
+                },
+                Value::Int64(idx) => match name {
+                    "JSON_EXTRACT" => json_extract_index_raw(&j, idx),
+                    "JSON_TEXT" => json_extract_index_text(&j, idx),
+                    "JSON_INT" => json_extract_index_i64(&j, idx),
+                    "JSON_FLOAT" => json_extract_index_f64(&j, idx),
+                    "JSON_BOOL" => json_extract_index_bool(&j, idx),
+                    _ => unreachable!(),
+                },
+                other => Err(invalid(format!(
+                    "{name} path argument must be Text or Int64, found {:?}",
+                    value_data_type(&other)
+                ))),
             }
         }
         "CONCAT_OP" => {
@@ -1239,7 +1324,7 @@ fn eval_scalar_func(
                 return Err(invalid("regex match requires Text operands"));
             };
             let case_insensitive = name == "PG_REGEX_IMATCH";
-            Ok(Value::Bool(pg_regex_match(&text, &pat, case_insensitive)))
+            Ok(Value::Bool(pg_regex_match(&text, &pat, case_insensitive)?))
         }
         "PG_LIKE_ESCAPE" | "PG_ILIKE_ESCAPE" => {
             if args.len() != 3 {
@@ -1570,10 +1655,19 @@ fn split_pg_array(raw: &str) -> Vec<&str> {
     }
 }
 
+fn regex_err(message: &str) -> Error {
+    Error::InvalidRegularExpression {
+        message: message.to_owned(),
+    }
+}
+
 /// Lightweight zero-dependency POSIX regex matcher supporting anchors (`^`, `$`), `.`, `*`, `+`,
 /// `?`, character classes (`[...]`, `[^...]`), escapes (`\.`, `\d`, `\w`, `\s`, etc.), grouping
 /// (`(...)`), and alternation (`|`) for PostgreSQL `~` / `!~` / `~*` / `!~*` predicates.
-fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+///
+/// Validates pattern syntax and returns [`Error::InvalidRegularExpression`] (`SQLSTATE 2201B`)
+/// on malformed patterns instead of silently accepting them.
+fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> Result<bool> {
     let text_chars: Vec<char> = if case_insensitive {
         text.to_lowercase().chars().collect()
     } else {
@@ -1585,14 +1679,18 @@ fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
         pattern.to_owned()
     };
     let pat_chars: Vec<char> = pat_str.chars().collect();
-    let ast = parse_regex_alt(&pat_chars, &mut 0);
+    let mut pos = 0;
+    let ast = parse_regex_alt(&pat_chars, &mut pos)?;
+    if pos < pat_chars.len() {
+        return Err(regex_err("parentheses () not balanced"));
+    }
     // Unanchored patterns match anywhere in `text_chars`; `^` anchors inside the AST constrain pos == 0.
     for start in 0..=text_chars.len() {
         if regex_match_node(&ast, &text_chars, start).next().is_some() {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 #[derive(Clone, Debug)]
@@ -1614,34 +1712,37 @@ enum RxNode {
     },
 }
 
-fn parse_regex_alt(pat: &[char], pos: &mut usize) -> RxNode {
-    let mut branches = vec![parse_regex_seq(pat, pos)];
+fn parse_regex_alt(pat: &[char], pos: &mut usize) -> Result<RxNode> {
+    let mut branches = vec![parse_regex_seq(pat, pos)?];
     while *pos < pat.len() && pat[*pos] == '|' {
         *pos += 1;
-        branches.push(parse_regex_seq(pat, pos));
+        branches.push(parse_regex_seq(pat, pos)?);
     }
     if branches.len() == 1 {
-        branches.pop().expect("non-empty")
+        Ok(branches.pop().expect("non-empty"))
     } else {
-        RxNode::Alt(branches)
+        Ok(RxNode::Alt(branches))
     }
 }
 
-fn parse_regex_seq(pat: &[char], pos: &mut usize) -> RxNode {
+fn parse_regex_seq(pat: &[char], pos: &mut usize) -> Result<RxNode> {
     let mut items = Vec::new();
     while *pos < pat.len() && pat[*pos] != '|' && pat[*pos] != ')' {
-        let atom = match pat[*pos] {
+        if matches!(pat[*pos], '*' | '+' | '?') {
+            return Err(regex_err("quantifier operand invalid"));
+        }
+        let (atom, quantifiable) = match pat[*pos] {
             '^' => {
                 *pos += 1;
-                RxNode::StartAnchor
+                (RxNode::StartAnchor, false)
             }
             '$' => {
                 *pos += 1;
-                RxNode::EndAnchor
+                (RxNode::EndAnchor, false)
             }
             '.' => {
                 *pos += 1;
-                RxNode::AnyChar
+                (RxNode::AnyChar, true)
             }
             '(' => {
                 *pos += 1;
@@ -1649,69 +1750,66 @@ fn parse_regex_seq(pat: &[char], pos: &mut usize) -> RxNode {
                 if *pos + 1 < pat.len() && pat[*pos] == '?' && pat[*pos + 1] == ':' {
                     *pos += 2;
                 }
-                let inner = parse_regex_alt(pat, pos);
-                if *pos < pat.len() && pat[*pos] == ')' {
-                    *pos += 1;
+                let inner = parse_regex_alt(pat, pos)?;
+                if *pos >= pat.len() || pat[*pos] != ')' {
+                    return Err(regex_err("parentheses () not balanced"));
                 }
-                inner
+                *pos += 1;
+                (inner, true)
             }
-            '[' => parse_regex_class(pat, pos),
+            '[' => (parse_regex_class(pat, pos)?, true),
             '\\' => {
                 *pos += 1;
-                if *pos < pat.len() {
-                    let c = pat[*pos];
-                    *pos += 1;
-                    match c {
-                        'd' => RxNode::CharClass {
-                            negated: false,
-                            ranges: vec![('0', '9')],
-                        },
-                        'w' => RxNode::CharClass {
-                            negated: false,
-                            ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                        },
-                        's' => RxNode::CharClass {
-                            negated: false,
-                            ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
-                        },
-                        other => RxNode::Literal(other),
-                    }
-                } else {
-                    RxNode::Literal('\\')
+                if *pos >= pat.len() {
+                    return Err(regex_err("invalid escape \\ sequence"));
                 }
+                let c = pat[*pos];
+                *pos += 1;
+                let node = match c {
+                    'd' => RxNode::CharClass {
+                        negated: false,
+                        ranges: vec![('0', '9')],
+                    },
+                    'w' => RxNode::CharClass {
+                        negated: false,
+                        ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
+                    },
+                    's' => RxNode::CharClass {
+                        negated: false,
+                        ranges: vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
+                    },
+                    other => RxNode::Literal(other),
+                };
+                (node, true)
             }
             c => {
                 *pos += 1;
-                RxNode::Literal(c)
+                (RxNode::Literal(c), true)
             }
         };
-        let node = if *pos < pat.len() {
-            match pat[*pos] {
-                '*' => {
-                    *pos += 1;
-                    RxNode::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: None,
-                    }
-                }
-                '+' => {
-                    *pos += 1;
-                    RxNode::Repeat {
-                        inner: Box::new(atom),
-                        min: 1,
-                        max: None,
-                    }
-                }
-                '?' => {
-                    *pos += 1;
-                    RxNode::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: Some(1),
-                    }
-                }
-                _ => atom,
+        let node = if *pos < pat.len() && matches!(pat[*pos], '*' | '+' | '?') {
+            if !quantifiable {
+                return Err(regex_err("quantifier operand invalid"));
+            }
+            let q = pat[*pos];
+            *pos += 1;
+            match q {
+                '*' => RxNode::Repeat {
+                    inner: Box::new(atom),
+                    min: 0,
+                    max: None,
+                },
+                '+' => RxNode::Repeat {
+                    inner: Box::new(atom),
+                    min: 1,
+                    max: None,
+                },
+                '?' => RxNode::Repeat {
+                    inner: Box::new(atom),
+                    min: 0,
+                    max: Some(1),
+                },
+                _ => unreachable!(),
             }
         } else {
             atom
@@ -1719,13 +1817,13 @@ fn parse_regex_seq(pat: &[char], pos: &mut usize) -> RxNode {
         items.push(node);
     }
     if items.len() == 1 {
-        items.pop().expect("non-empty")
+        Ok(items.pop().expect("non-empty"))
     } else {
-        RxNode::Seq(items)
+        Ok(RxNode::Seq(items))
     }
 }
 
-fn parse_regex_class(pat: &[char], pos: &mut usize) -> RxNode {
+fn parse_regex_class(pat: &[char], pos: &mut usize) -> Result<RxNode> {
     *pos += 1; // skip '['
     let negated = if *pos < pat.len() && pat[*pos] == '^' {
         *pos += 1;
@@ -1734,10 +1832,17 @@ fn parse_regex_class(pat: &[char], pos: &mut usize) -> RxNode {
         false
     };
     let mut ranges = Vec::new();
-    while *pos < pat.len() && pat[*pos] != ']' {
-        let start = if pat[*pos] == '\\' && *pos + 1 < pat.len() {
-            *pos += 2;
-            pat[*pos - 1]
+    let mut first = true;
+    while *pos < pat.len() && (first || pat[*pos] != ']') {
+        first = false;
+        let start = if pat[*pos] == '\\' {
+            *pos += 1;
+            if *pos >= pat.len() {
+                return Err(regex_err("invalid escape \\ sequence"));
+            }
+            let c = pat[*pos];
+            *pos += 1;
+            c
         } else {
             let c = pat[*pos];
             *pos += 1;
@@ -1745,17 +1850,32 @@ fn parse_regex_class(pat: &[char], pos: &mut usize) -> RxNode {
         };
         if *pos + 1 < pat.len() && pat[*pos] == '-' && pat[*pos + 1] != ']' {
             *pos += 1;
-            let end = pat[*pos];
-            *pos += 1;
+            let end = if pat[*pos] == '\\' {
+                *pos += 1;
+                if *pos >= pat.len() {
+                    return Err(regex_err("invalid escape \\ sequence"));
+                }
+                let c = pat[*pos];
+                *pos += 1;
+                c
+            } else {
+                let c = pat[*pos];
+                *pos += 1;
+                c
+            };
+            if start > end {
+                return Err(regex_err("invalid character range"));
+            }
             ranges.push((start, end));
         } else {
             ranges.push((start, start));
         }
     }
-    if *pos < pat.len() && pat[*pos] == ']' {
-        *pos += 1;
+    if *pos >= pat.len() || pat[*pos] != ']' {
+        return Err(regex_err("brackets [] not balanced"));
     }
-    RxNode::CharClass { negated, ranges }
+    *pos += 1;
+    Ok(RxNode::CharClass { negated, ranges })
 }
 
 fn regex_match_node(node: &RxNode, text: &[char], idx: usize) -> std::vec::IntoIter<usize> {
@@ -2914,13 +3034,18 @@ fn infer_agg_expr_dt(
                 ),
         ),
         SqlExpr::Func { name, args } => match name.as_str() {
-            "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
+            "LENGTH" | "CHAR_LENGTH" | "POSITION" | "JSON_INT" => Some(DataType::Int64),
             "JSON_FLOAT" | "BM25" => Some(DataType::Float64),
-            "JSON_BOOL" | "FTS_MATCH" | "FTS_MATCH_COLS" => Some(DataType::Bool),
+            "JSON_BOOL"
+            | "IS_DISTINCT_FROM"
+            | "IS_NOT_DISTINCT_FROM"
+            | "PG_REGEX_MATCH"
+            | "PG_REGEX_IMATCH"
+            | "FTS_MATCH"
+            | "FTS_MATCH_COLS" => Some(DataType::Bool),
             "JSON_EXTRACT" => Some(DataType::Json),
-            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" => {
-                Some(DataType::Text)
-            }
+            "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "SUBSTR" | "SUBSTRING"
+            | "JSON_TEXT" => Some(DataType::Text),
             "COALESCE" => fold_common_dt(
                 args.iter()
                     .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
