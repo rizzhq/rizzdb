@@ -3617,3 +3617,165 @@ fn create_table_unique_collision_is_atomic_with_and_without_if_not_exists() {
         ));
     }
 }
+
+#[test]
+fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4419));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE ledger (\
+                id BIGINT PRIMARY KEY, \
+                amount INT NOT NULL CHECK (amount > 0), \
+                \"cap limit\" INT NOT NULL, \
+                tag TEXT NOT NULL CHECK (tag <> 'tag'), \
+                CONSTRAINT ck_multi CHECK (amount <= \"cap limit\")\
+            )",
+        )
+        .unwrap();
+
+        // Rename `amount` -> `total`, `"cap limit"` -> `max cap`, `tag` -> `label`, then reuse
+        // old name `amount` as a new unconstrained column!
+        execute_sql(&engine, "ALTER TABLE ledger RENAME COLUMN amount TO total").unwrap();
+        execute_sql(
+            &engine,
+            "ALTER TABLE ledger RENAME COLUMN \"cap limit\" TO \"max cap\"",
+        )
+        .unwrap();
+        execute_sql(&engine, "ALTER TABLE ledger RENAME COLUMN tag TO label").unwrap();
+        execute_sql(
+            &engine,
+            "ALTER TABLE ledger ADD COLUMN amount INT NOT NULL DEFAULT -99",
+        )
+        .unwrap();
+
+        let assert_behavior = |eng: &Engine, stage: &str, base_id: i64| {
+            // Valid insert: `total > 0`, `total <= "max cap"`, `label <> 'tag'`, while the new
+            // `amount` column holds -99 (no longer constrained!).
+            execute_sql(
+                eng,
+                &format!(
+                    "INSERT INTO ledger (id, total, \"max cap\", label) VALUES ({base_id}, 10, 20, 'ok')"
+                ),
+            )
+            .unwrap();
+            // `label = 'tag'` must still be rejected (string literal `'tag'` was NOT rewritten!).
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        &format!(
+                            "INSERT INTO ledger (id, total, \"max cap\", label) VALUES ({}, 10, 20, 'tag')",
+                            base_id + 1
+                        )
+                    ),
+                    Err(Error::CheckViolation { .. })
+                ),
+                "[{storage:?} {stage}] string literal 'tag' must stay intact in CHECK"
+            );
+            // Negative `total` must be rejected even when new `amount` is positive!
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        &format!(
+                            "INSERT INTO ledger (id, total, \"max cap\", label, amount) VALUES ({}, -5, 20, 'ok', 100)",
+                            base_id + 2
+                        )
+                    ),
+                    Err(Error::CheckViolation { .. })
+                ),
+                "[{storage:?} {stage}] negative total must fail CHECK"
+            );
+            // Multi-column CHECK (`total <= "max cap"`) must still bind to renamed columns.
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        &format!(
+                            "INSERT INTO ledger (id, total, \"max cap\", label) VALUES ({}, 25, 20, 'ok')",
+                            base_id + 3
+                        )
+                    ),
+                    Err(Error::CheckViolation { .. })
+                ),
+                "[{storage:?} {stage}] multi-column CHECK must reject total > \"max cap\""
+            );
+            // UPDATE violating renamed CHECK fails; UPDATE changing unconstrained `amount` passes.
+            assert!(
+                matches!(
+                    execute_sql(
+                        eng,
+                        &format!("UPDATE ledger SET total = -1 WHERE id = {base_id}")
+                    ),
+                    Err(Error::CheckViolation { .. })
+                ),
+                "[{storage:?} {stage}] UPDATE total = -1 must fail CHECK"
+            );
+            execute_sql(
+                eng,
+                &format!("UPDATE ledger SET amount = -500 WHERE id = {base_id}"),
+            )
+            .unwrap();
+
+            // Introspection reports the renamed column names in both pg_catalog and
+            // information_schema.
+            let defs = query_rows(
+                eng,
+                "SELECT pg_get_constraintdef(oid) \
+                 FROM pg_catalog.pg_constraint \
+                 WHERE contype = 'c' \
+                 ORDER BY conname",
+            );
+            let def_texts: Vec<String> = defs
+                .into_iter()
+                .map(|r| match &r[0] {
+                    Value::Text(s) => s.to_string(),
+                    other => panic!("expected Text, got {other:?}"),
+                })
+                .collect();
+            assert!(
+                def_texts.iter().any(|d| d.contains("total > 0")),
+                "[{storage:?} {stage}] pg_get_constraintdef missing `total > 0`: {def_texts:?}"
+            );
+            assert!(
+                def_texts.iter().any(|d| d.contains("total <= \"max cap\"")),
+                "[{storage:?} {stage}] pg_get_constraintdef missing multi-col rename: {def_texts:?}"
+            );
+            assert!(
+                def_texts.iter().any(|d| d.contains("label <> 'tag'")),
+                "[{storage:?} {stage}] pg_get_constraintdef missing `label <> 'tag'`: {def_texts:?}"
+            );
+
+            let info_checks = query_rows(
+                eng,
+                "SELECT check_clause FROM information_schema.check_constraints ORDER BY constraint_name",
+            );
+            assert_eq!(info_checks.len(), 3);
+        };
+
+        assert_behavior(&engine, "live", 1);
+
+        // Reopen via WAL replay without checkpointing.
+        drop(engine);
+        let reopened_wal = Engine::open(Arc::clone(&vfs), cfg.clone()).unwrap();
+        assert_behavior(&reopened_wal, "wal-reopen", 10);
+
+        // Checkpoint + reopen.
+        reopened_wal.checkpoint_flushing().unwrap();
+        drop(reopened_wal);
+        let reopened_ckpt = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        assert_behavior(&reopened_ckpt, "ckpt-reopen", 20);
+
+        // Dropping the renamed checked column `total` is rejected, while dropping the reused old
+        // column `amount` succeeds.
+        assert!(execute_sql(&reopened_ckpt, "ALTER TABLE ledger DROP COLUMN total").is_err());
+        execute_sql(&reopened_ckpt, "ALTER TABLE ledger DROP COLUMN amount").unwrap();
+    }
+}
