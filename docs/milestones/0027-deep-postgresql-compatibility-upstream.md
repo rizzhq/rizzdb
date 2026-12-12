@@ -1,8 +1,9 @@
 ---
 id: MS-0027
 title: "Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness"
-status: in-review
+status: done
 created: 2026-12-12
+closed: 2026-12-12
 ---
 
 # MS-0027 — Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness

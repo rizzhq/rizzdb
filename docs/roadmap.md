@@ -13,14 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0027 — Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness](milestones/0027-deep-postgresql-compatibility-upstream.md):
-  fix Astra's 2026-12-12 P0 transactional/savepoint defects (`ISS-f3ny`, `ISS-rqyp`), align
-  `DECIMAL` division/rounding/`AVG` (`ISS-4zqk`) and mixed/failed DDL safety (`ISS-fdw8`), pin
-  PG 16 + independent-reader checks + nightly expanded ORM compat (`ISS-xeye`), adopt & adapt
-  upstream PostgreSQL `pg_regress` & `pg_isolation` suites with explicit skip accounting
-  (`ISS-2e9h`, `ISS-4erv`), expand SQLancer NoREC/DQE/JOIN-TLP + `pgwire` SQLsmith fuzzer
-  (`ISS-5ada`), complete Hermitage + Elle-style SI cycle checker (`ISS-ygg4`), and integrate
-  curated official `sqllogictest`/DataFusion/DuckDB corpora + PCI scorecard (`ISS-pajv`).
+*(No active milestone — pick the next milestone from `## Next` and activate it in a fresh session.)*
 
 ## Next
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
@@ -152,6 +145,17 @@ scripts/records.py issue next                       # what to work on
   binary `NUMERIC` codec & `SQLSTATE` alignment, and repeatable live PG 16 suite
   `scripts/verify-pg-compat.py` passing 361/0 locally and in hosted `nightly.yml`), verified with
   8/8 green `nightly.yml` (`48927548369`) and 0 open suggestion-box entries.
+- [MS-0027 — Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness](milestones/0027-deep-postgresql-compatibility-upstream.md):
+  closed on 2026-12-12; E1–E4 met (all 10 issues done: P0 implicit-txn atomicity `ISS-f3ny` and
+  case-sensitive quoted savepoints `ISS-rqyp`, exact `DECIMAL` division/`AVG(numeric)` `ISS-4zqk`,
+  mixed-DML/DDL safety `ISS-fdw8`, pinned PG 16 + independent-reader + nightly expanded `orm-compat`
+  `ISS-xeye`, 32 adapted `pg_regress` suites incl. Tiny TPC-H + 7 `pg_isolation` specs with 107
+  machine-checked `@skip[...]` tags `ISS-2e9h`/`ISS-4erv`, SQLancer NoREC/DQE/JOIN-TLP + `pgwire`
+  SQLsmith `ISS-5ada`, complete Hermitage SI + multi-threaded Elle SI cycle checker incl. `SIGKILL`
+  `ISS-ygg4`, and external SQLite/DataFusion/DuckDB SLT corpora + repeatable PCI scorecard at
+  **81.5%** `ISS-pajv`), verified with 9/9 green `nightly.yml` (`49005508579`: live PG 16.16
+  `3,248/0`, ORM `322/0`) and 0 open suggestion-box entries.
+
 
 
 
