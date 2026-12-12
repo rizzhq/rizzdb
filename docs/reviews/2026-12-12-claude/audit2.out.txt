@@ -1,0 +1,88 @@
+DIFF: SELECT v AS id FROM pa WHERE id >= 1 ORDER BY id
+   rizz: ('ok', [(30,), (20,), (10,)])
+   pg:   ('ok', [(10,), (20,), (30,)])
+DIFF: SELECT v AS id FROM pa WHERE id >= 1 ORDER BY id LIMIT 1
+   rizz: ('ok', [(30,)])
+   pg:   ('ok', [(10,)])
+DIFF: SELECT v AS id FROM pa WHERE id >= 1 AND id < 3 ORDER BY id LIMIT 1 OFFSET 1
+   rizz: ('ok', [(20,)])
+   pg:   ('ok', [(30,)])
+DIFF: SELECT (SELECT count(*) FROM (SELECT 1 AS id) d WHERE id = 1) FROM co
+   rizz: ('ok', [(0,)])
+   pg:   ('ok', [(1,)])
+DIFF: SELECT id, (SELECT max(x.id) FROM (SELECT 7 AS id UNION ALL SELECT 8) x WHERE id > 7) FROM co
+   rizz: ('ok', [(5, None)])
+   pg:   ('ok', [(5, 8)])
+DIFF: SELECT 1 UNION SELECT 1.0
+   rizz: ('ok', [(Decimal('1.0'),), (Decimal('1.0'),)])
+   pg:   ('ok', [(Decimal('1'),)])
+DIFF: SELECT 1.0 UNION SELECT 1.00
+   rizz: ('ok', [(Decimal('1.00'),), (Decimal('1.00'),)])
+   pg:   ('ok', [(Decimal('1.0'),)])
+DIFF: SELECT count(*) FROM (SELECT 1 AS x UNION SELECT 1.0) t
+   rizz: ('ok', [(2,)])
+   pg:   ('ok', [(1,)])
+DIFF: SELECT x FROM (SELECT 1.0 AS x UNION ALL SELECT 1.00) t GROUP BY x
+   rizz: ('ok', [(Decimal('1.00'),)])
+   pg:   ('ok', [(Decimal('1.0'),)])
+DIFF: SELECT DISTINCT x FROM (SELECT 1.0 AS x UNION ALL SELECT 1.00) t
+   rizz: ('ok', [(Decimal('1.00'),)])
+   pg:   ('ok', [(Decimal('1.0'),)])
+DIFF: SELECT array_to_string(ARRAY['a,b','c'], '|')
+   rizz: ('ok', [('a|b|c',)])
+   pg:   ('ok', [('a,b|c',)])
+DIFF: SELECT (ARRAY['a,b','c'])[1]
+   rizz: ('ok', [('a',)])
+   pg:   ('ok', [('a,b',)])
+DIFF: SELECT 'a' = ANY('{"a,b",c}'::text[])
+   rizz: ('ok', [(True,)])
+   pg:   ('ok', [(False,)])
+DIFF: SELECT 2 <> ALL('{1,NULL}'::int[])
+   rizz: ('ok', [(True,)])
+   pg:   ('ok', [(None,)])
+DIFF: SELECT 10 = ANY('{010}'::int[])
+   rizz: ('ok', [(False,)])
+   pg:   ('ok', [(True,)])
+DIFF: SELECT 1e-1 + 2e-1 = 3e-1
+   rizz: ('ok', [(False,)])
+   pg:   ('ok', [(True,)])
+DIFF: SELECT 12345678901234567890.1234567890 * 12345678901234567890.1234567890
+   rizz: ('err', '22003', 'numeric overflow')
+   pg:   ('ok', [(Decimal('152415787532388367504953515625361987875.01905199875019052100'),)])
+DIFF: SELECT 1234567890123456789.123456789 * 1234567890123456789.123456789
+   rizz: ('err', '22P02', 'invalid value: decimal 1524157875323883675323883573784484098.5 overflows 38 digits when rescaled to scale 9')
+   pg:   ('ok', [(Decimal('1524157875323883675323883573784484098.515622620750190521'),)])
+DIFF: SELECT '2024-01-01 10:00:00'::timestamp::text
+   rizz: ('ok', [('2024-01-01T10:00:00',)])
+   pg:   ('ok', [('2024-01-01 10:00:00',)])
+DIFF: SELECT '2024-01-01 10:00:00'::timestamp || ''
+   rizz: ('ok', [('2024-01-01T10:00:00',)])
+   pg:   ('ok', [('2024-01-01 10:00:00',)])
+DIFF: SELECT 9007199254740993 = 9007199254740992.0::float8
+   rizz: ('ok', [(False,)])
+   pg:   ('ok', [(True,)])
+DIFF: SELECT DISTINCT v FROM pa ORDER BY id
+   rizz: ('ok', [(30,), (20,), (10,)])
+   pg:   ('err', '42P10', 'for SELECT DISTINCT, ORDER BY expressions must appear in select list')
+DIFF: SELECT avg(v) FROM pa
+   rizz: ('ok', [(20.0,)])
+   pg:   ('ok', [(Decimal('20.0000000000000000'),)])
+DIFF: SELECT avg(x) FROM (SELECT 1 AS x UNION ALL SELECT 2) t
+   rizz: ('ok', [(1.5,)])
+   pg:   ('ok', [(Decimal('1.5000000000000000'),)])
+DIFF: INSERT INTO by (id, b) VALUES (2, '\xdead00ff')
+   rizz: ('err', 'XX000', 'type mismatch in column 1')
+   pg:   ('ok', 1)
+DIFF: SELECT id, octet_length(b) FROM by ORDER BY id
+   rizz: ('ok', [(1, 10)])
+   pg:   ('ok', [(1, 4), (2, 4)])
+DIFF: SELECT octet_length('\xdead'::bytea), octet_length(CAST('\xDEAD' AS bytea))
+   rizz: ('ok', [(6, 6)])
+   pg:   ('ok', [(2, 2)])
+DIFF: INSERT INTO by (id, j) VALUES (3, '{"a":1}')
+   rizz: ('err', 'XX000', 'type mismatch in column 2')
+   pg:   ('ok', 1)
+DIFF: SELECT id, j->>'b', j->>'d' FROM by WHERE j IS NOT NULL ORDER BY id
+   rizz: ('ok', [(4, '1.2345678901234568e+22', '0.1')])
+   pg:   ('ok', [(3, None, None), (4, '12345678901234567890123', '0.10')])
+47 statements, 29 differences

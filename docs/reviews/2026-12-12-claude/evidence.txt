@@ -42,3 +42,29 @@ postgres n= 8000 inserts=  0.62s updates=  0.82s (0.10 ms/update)
 crash_bank.py --rounds 6 (row):              10,478 acked transfers, 6 SIGKILLs, 0 problems
 crash_bank.py --storage column --rounds 12:  12,436 acked transfers, 12 SIGKILLs, 0 problems
 iso_constraints.py (row and column):         33 of 34 scenarios ok; the failure is finding 1
+
+===================== second pass (same commit and binary) =====================
+
+== server_liveness.py parser-blowup / replace-mem / compact-error (limit 64 MiB, timeout 5 s) ==
+IS TRUE depth 20 (204 bytes): 2.1s peak_rss=826MiB  -> ok
+IS TRUE depth 22 (224 bytes): 8.5s peak_rss=3082MiB -> ok
+IS TRUE depth 24 (244 bytes): 33.4s peak_rss=12298MiB -> 57014 statement timeout exceeded
+replace-mem: peak_rss=7613 MiB time=5.2s result=('err', '57014')
+compact-error: first COMPACT=('err', 'XX000', 'checkpoint MANIFEST-00000000000000000001 corrupted: op 0: LSM table 0 rows tree: level 1: runs not sorted by key or overlapping (max_key >= next min_key)') second COMPACT=('ok', -1)
+
+== wire_fuzz.py heavy (22 statements; 21 bounded: 53200 memory budget / 57014 timeout / capped) ==
+heavy:  40.1s peak_rss= 2003 MiB (killed by probe watchdog; ran 10 min at 100% CPU without it)
+        SELECT sum(length(replace(repeat('a', 1000000), 'a', repeat('b', 1000)))) FROM h   <== FAIL
+== wire_fuzz.py fuzz --iters 120 ==
+fuzz: seed=1 iters=120 alive=True old_conn=ok new_conn=ok rss 11 -> 14 MiB panics_logged=0
+
+== sql_diff.py audit2.sql -> audit2.out.txt (47 statements, 29 differences) ==
+== sql_diff.py txn.sql    -> txn.out.txt    (114 statements, 11 differences) ==
+
+== passing probes ==
+index_fuzz.py seeds 1-3 (10 rounds) and 4-9 (25 rounds): 10,800 queries on row + column tables, 0 differences vs PostgreSQL
+backup_probe.py row / column: 4 online backups each under load, 0 problems
+storage_faults.py enospc: acked=5429 first_error='XX000 commit outcome unknown' acked_after_first_error=0;
+    after freeing space + restart: rows=5429 lost_acked=[] writable=True
+storage_faults.py bitflip (row and column): 27 single-byte flips each; outcomes 'refused to start' or
+    'identical results' only, no differing results and no crash

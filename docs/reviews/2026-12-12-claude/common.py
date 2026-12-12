@@ -43,9 +43,11 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def wait_port(port: int, timeout: float = 30.0) -> None:
+def wait_port(port: int, timeout: float = 30.0, proc: subprocess.Popen | None = None) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"server exited with status {proc.returncode} before listening")
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return
@@ -76,7 +78,7 @@ class Rizz:
             stdout=self.log,
             stderr=subprocess.STDOUT,
         )
-        wait_port(self.port)
+        wait_port(self.port, proc=self.proc)
 
     def kill9(self) -> None:
         if self.proc and self.proc.poll() is None:

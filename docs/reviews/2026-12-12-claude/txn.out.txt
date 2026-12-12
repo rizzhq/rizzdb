@@ -1,0 +1,34 @@
+DIFF: BEGIN READ ONLY
+   rizz: ('err', '0A000', 'unsupported: READ ONLY transactions are not supported (RizzDB executes Snapshot Isolation read-write transactions)')
+   pg:   ('ok', -1)
+DIFF: INSERT INTO tx VALUES (11, 11)
+   rizz: ('ok', 1)
+   pg:   ('err', '25006', 'cannot execute INSERT in a read-only transaction')
+DIFF: BEGIN ISOLATION LEVEL SERIALIZABLE
+   rizz: ('err', '0A000', 'unsupported: unsupported transaction isolation level (only REPEATABLE READ / Snapshot Isolation is supported)')
+   pg:   ('ok', -1)
+DIFF: SELECT count(*) FROM ddl1
+   rizz: ('ok', [(0,)])
+   pg:   ('err', '42P01', 'relation "ddl1" does not exist')
+DIFF: CREATE TABLE ddl2 (id int PRIMARY KEY)
+   rizz: ('err', '25001', 'invalid query: DDL cannot run inside a transaction block with uncommitted writes or active savepoints')
+   pg:   ('ok', -1)
+DIFF: SELECT count(*) FROM tx WHERE id = 40
+   rizz: ('ok', [(0,)])
+   pg:   ('ok', [(1,)])
+DIFF: SELECT count(*) FROM ddl2
+   rizz: ('err', '42P01', 'unknown table "ddl2"')
+   pg:   ('ok', [(0,)])
+DIFF: SELECT count(*) > 0 FROM tx
+   rizz: ('err', '42P01', 'unknown table "tx"')
+   pg:   ('ok', [(True,)])
+DIFF: ALTER TABLE tx ADD COLUMN w int
+   rizz: ('err', '42P01', 'unknown table "tx"')
+   pg:   ('ok', -1)
+DIFF: TRUNCATE tx
+   rizz: ('err', '42P01', 'unknown table "tx"')
+   pg:   ('ok', -1)
+DIFF: SELECT count(*) > 0 FROM tx
+   rizz: ('err', '42P01', 'unknown table "tx"')
+   pg:   ('ok', [(True,)])
+114 statements, 11 differences

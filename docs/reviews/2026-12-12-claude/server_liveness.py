@@ -1,6 +1,6 @@
 """Server liveness / resource-bound probes (each on a fresh throwaway server).
 
-Usage: python3 docs/reviews/2026-12-12-claude/server_liveness.py [regex-stack|regex-cpu|copy-mem|copy-partial|accept-emfile|all]
+Usage: python3 docs/reviews/2026-12-12-claude/server_liveness.py [regex-stack|regex-cpu|copy-mem|copy-partial|accept-emfile|parser-blowup|replace-mem|compact-error|all]
 """
 
 from __future__ import annotations
@@ -185,8 +185,65 @@ def accept_emfile() -> bool:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _peak_rss(rz: Rizz, sql: str):
+    c = rz.connect()
+    peak, done = [rz.rss_mb()], threading.Event()
+
+    def sample() -> None:
+        while not done.wait(0.02):
+            if rz.alive():
+                peak[0] = max(peak[0], rz.rss_mb())
+
+    th = threading.Thread(target=sample)
+    th.start()
+    t0 = time.time()
+    res = run_sql(c, sql)
+    done.set()
+    th.join()
+    return peak[0], time.time() - t0, res
+
+
+def parser_blowup() -> bool:
+    """A 224-byte statement must not need gigabytes to parse (64 MiB query limit, 5 s timeout)."""
+    ok = True
+    for depth in (16, 20, 22):
+        rz = Rizz("--query-memory-limit-mb", "64", "--statement-timeout-secs", "5")
+        e = "true"
+        for _ in range(depth):
+            e = f"({e} IS TRUE)"
+        peak, dt, res = _peak_rss(rz, "SELECT " + e)
+        print(f"parser-blowup: depth={depth} sql_bytes={len(e) + 7} peak_rss={peak:.0f} MiB time={dt:.1f}s result={res[:2]}")
+        ok &= peak < 300
+        rz.destroy()
+    return ok
+
+
+def replace_mem() -> bool:
+    """replace() output must be capped / charged to the 64 MiB query limit."""
+    rz = Rizz("--query-memory-limit-mb", "64", "--statement-timeout-secs", "5")
+    peak, dt, res = _peak_rss(rz, "SELECT length(replace(repeat('a',1000000),'a',repeat('b',4000)))")
+    print(f"replace-mem: peak_rss={peak:.0f} MiB time={dt:.1f}s result={res[:2]}")
+    return peak < 300
+
+
+def compact_error() -> bool:
+    """COMPACT of a healthy table must not report a corrupted manifest."""
+    rz = Rizz("--allow-maintenance")
+    c = rz.connect()
+    c.execute("CREATE TABLE t (id int PRIMARY KEY, v text)")
+    for a in (1, 3, 5):
+        c.execute(f"INSERT INTO t VALUES ({a}, 'a'), ({a + 1}, 'a')")
+        c.execute("CHECKPOINT")
+        time.sleep(1.5)  # let background compaction move each flush run to level 1
+    c.execute("UPDATE t SET v = 'b' WHERE id = 3")
+    first, second = run_sql(c, "COMPACT t"), run_sql(c, "COMPACT t")
+    print(f"compact-error: first COMPACT={first} second COMPACT={second[:2]}")
+    return first[0] == "ok"
+
+
 PROBES = {"regex-stack": regex_stack, "regex-cpu": regex_cpu, "copy-mem": copy_mem, "copy-partial": copy_partial,
-          "accept-emfile": accept_emfile}
+          "accept-emfile": accept_emfile, "parser-blowup": parser_blowup, "replace-mem": replace_mem,
+          "compact-error": compact_error}
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
