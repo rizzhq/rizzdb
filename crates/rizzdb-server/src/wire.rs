@@ -732,6 +732,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidQuery { .. } => "42601",
         Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
         Error::NumericOverflow => "22003",
+        Error::DivisionByZero => "22012",
         Error::InvalidParameterValue { .. } => "22023",
         Error::InvalidRegularExpression { .. } => "2201B",
         Error::NullViolation { .. } => "23502",
@@ -756,6 +757,7 @@ mod tests {
 
     #[test]
     fn sqlstate_maps_regex_and_data_errors() {
+        assert_eq!(sqlstate(&Error::DivisionByZero), "22012");
         assert_eq!(
             sqlstate(&Error::InvalidRegularExpression {
                 message: "brackets [] not balanced".to_owned()

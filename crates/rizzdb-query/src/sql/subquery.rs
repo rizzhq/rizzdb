@@ -1976,7 +1976,12 @@ fn materialize_expr<R: Reader>(
                         .next()
                         .expect("single column"),
                 ),
-                _ => return Err(invalid("scalar subquery returned more than one row")),
+                _ => {
+                    return Err(Error::CardinalityViolation {
+                        message: "more than one row returned by a subquery used as an expression"
+                            .to_owned(),
+                    });
+                }
             }
         }
     })
@@ -3066,7 +3071,11 @@ fn try_exec_correlated<R: Reader>(
                             .next()
                             .expect("single col"),
                         _ => {
-                            return Err(invalid("scalar subquery returned more than one row"));
+                            return Err(Error::CardinalityViolation {
+                                message:
+                                    "more than one row returned by a subquery used as an expression"
+                                        .to_owned(),
+                            });
                         }
                     };
                     row.push(val);
