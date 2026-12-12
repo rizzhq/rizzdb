@@ -1,8 +1,8 @@
 # Independent reviews
 
-Independent project reviews by a fresh agent live here as `YYYY-MM-DD-<reviewer>.md` (with
-optional reproduction scripts or data in `YYYY-MM-DD-<reviewer>/`). Reviews before 2026-12-03 are
-in [archive/reviews/](../archive/reviews/).
+Independent project reviews by a fresh agent live here as `YYYY-MM-DD-<reviewer>.md` with an
+optional companion directory `YYYY-MM-DD-<reviewer>/` for reproduction scripts and evidence. Reviews
+before 2026-12-03 are in [archive/reviews/](../archive/reviews/).
 
 ## Process (lean)
 
@@ -14,6 +14,14 @@ in [archive/reviews/](../archive/reviews/).
 3. **What the reviewer produces:**
    - The report (`YYYY-MM-DD-<reviewer>.md`) with a short summary table of findings (one row per
      finding) so triage takes minutes.
+   - **Reproduction & artifacts (`YYYY-MM-DD-<reviewer>/`):** Put any self-contained probe or
+     reproducer script (`*.py` / `*.sql` — never `*.sh`, which `scripts/check-scripts.py` rejects),
+     compact JSON/text outputs, and inputs in a companion directory matching the report name (e.g.
+     `docs/reviews/2026-12-12-astra/`), and include the exact run command in a `## Reproduction`
+     section of the report. Keep temporary DB directories and build outputs in `/tmp` (never commit
+     binaries, data dirs, or large logs) and clean up any spawned servers on exit. These artifacts
+     stay as frozen point-in-time evidence; permanent regression tests belong in `crates/*/tests/`
+     or `scripts/verify-pg-compat.py` once triaged.
    - A `P0` issue (`scripts/records.py issue new ... --priority P0`) for every confirmed
      data-safety, isolation, or liveness defect.
    - Any process or tooling friction in [docs/suggestions.md](../suggestions.md)

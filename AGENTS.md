@@ -36,8 +36,10 @@
     fundamental blocker, milestone review sign-off, or a checkpoint below.
   - Stop and ask the user before: changing a milestone exit criterion, filing a safety/liveness/
     resource-bound defect below P0, or spending above plan limits.
-  - Independent reviews (`docs/reviews/`): do not read existing reviews (`docs/reviews/` or
-    `docs/archive/reviews/`) when writing a new one unless explicitly asked.
+  - Independent reviews ([docs/reviews/README.md](docs/reviews/README.md)): do not read existing
+    reviews (`docs/reviews/` or `docs/archive/reviews/`) when writing a new one unless explicitly
+    asked; put any reproducer scripts (`*.py`/`*.sql`, no `*.sh`) and evidence in
+    `docs/reviews/YYYY-MM-DD-<reviewer>/`.
   - Performance questions: test the same query/data on a reference DB first ([docs/references.md](docs/references.md),
     `./scripts/fetch-refs.py`); measure on a dedicated bench host, never the production demo.
   - Mainline development: commit and push directly to `main`, also from cloud sessions (no feature
