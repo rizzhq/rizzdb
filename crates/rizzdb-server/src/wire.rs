@@ -743,6 +743,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
         Error::CheckViolation { .. } => "23514",
         Error::ForeignKeyViolation { .. } => "23503",
+        Error::RestrictViolation { .. } => "23001",
         Error::CardinalityViolation { .. } => "21000",
         Error::InvalidSavepoint { .. } => "3B001",
         Error::NoActiveTransaction => "25P01",
@@ -780,6 +781,13 @@ mod tests {
                 message: "duplicate target".to_owned()
             }),
             "21000"
+        );
+        assert_eq!(
+            sqlstate(&Error::RestrictViolation {
+                table: "child".to_owned(),
+                constraint: "child_fk".to_owned(),
+            }),
+            "23001"
         );
         assert_eq!(
             sqlstate(&Error::InvalidDatetimeFormat {

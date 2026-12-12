@@ -508,6 +508,12 @@ pub(super) fn enforce_parent_delete(
         }
         match fk.on_delete {
             ForeignKeyAction::Restrict => {
+                return Err(Error::RestrictViolation {
+                    table: child_def.name.clone(),
+                    constraint: fk_display_name(&child_def, &fk),
+                });
+            }
+            ForeignKeyAction::NoAction => {
                 return Err(Error::ForeignKeyViolation {
                     table: child_def.name.clone(),
                     constraint: fk_display_name(&child_def, &fk),
@@ -602,6 +608,12 @@ pub(super) fn enforce_parent_update(
         }
         match fk.on_update {
             ForeignKeyAction::Restrict => {
+                return Err(Error::RestrictViolation {
+                    table: child_def.name.clone(),
+                    constraint: fk_display_name(&child_def, &fk),
+                });
+            }
+            ForeignKeyAction::NoAction => {
                 return Err(Error::ForeignKeyViolation {
                     table: child_def.name.clone(),
                     constraint: fk_display_name(&child_def, &fk),

@@ -1936,8 +1936,8 @@ impl<'a> Parser<'a> {
             columns,
             parent_table,
             parent_columns,
-            on_delete: on_delete.unwrap_or(ForeignKeyAction::Restrict),
-            on_update: on_update.unwrap_or(ForeignKeyAction::Restrict),
+            on_delete: on_delete.unwrap_or(ForeignKeyAction::NoAction),
+            on_update: on_update.unwrap_or(ForeignKeyAction::NoAction),
         })
     }
 
@@ -1946,7 +1946,7 @@ impl<'a> Parser<'a> {
             Ok(ForeignKeyAction::Restrict)
         } else if self.eat_kw("NO") {
             self.expect_kw("ACTION")?;
-            Ok(ForeignKeyAction::Restrict)
+            Ok(ForeignKeyAction::NoAction)
         } else if self.eat_kw("CASCADE") {
             Ok(ForeignKeyAction::Cascade)
         } else if self.eat_kw("SET") {

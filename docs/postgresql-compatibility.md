@@ -79,14 +79,19 @@ PostgreSQL ORMs on the same database:
 | Full-text search | `CREATE INDEX ... USING FULLTEXT (text_col, json_col)`, `fts_match('...')`, `MATCH (...) AGAINST (...)`, `bm25()` | Disk-backed Block-Max WAND search + BM25 ranking ([ADR-0052](adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md)) |
 | Online maintenance & backup | `CHECKPOINT`, `COMPACT`, `BACKUP TO '...'` | Explicit durability/compaction/online backup (gated on pgwire by `--allow-maintenance`, [ADR-0054](adr/0054-sql-checkpoint-and-compact-maintenance.md)) |
 
-## 6. Verified ORM, Client, Live PostgreSQL 16 & PCI Scorecard
+## 6. Verified ORM, Client, Live PostgreSQL 19 & PCI Scorecard
 
+- **Wire identity:** `rizzdb-server` advertises `server_version = "19.0 (RizzDB)"` /
+  `server_version_num = 190000` (`VERSION()` = `"PostgreSQL 19.0 (RizzDB)"`) with PG 19
+  `pg_catalog` reflection columns (`pg_constraint.conenforced`/`conperiod`,
+  `pg_publication_rel.prexcept`, `pg_publication.puballsequences`) and PG 19 SQL-standard
+  `FOREIGN KEY` SQLSTATEs (`23001` on `RESTRICT`, `23503` on `NO ACTION` and missing parent).
 - **ORM & client harness (`scripts/verify-orm-compat.py --require-all`, nightly job `orm-compat`):**
   **322 passed, 0 failed** across 32 unmodified upstream `sqlalchemy.testing.suite` classes (284
-  passed), SQLAlchemy 2.x ORM + `inspect()`, Drizzle ORM 0.45, Rust `sqlx::PgPool`, `psql 16`,
+  passed), SQLAlchemy 2.x ORM + `inspect()`, Drizzle ORM 0.45, Rust `sqlx::PgPool`, `psql 19`,
   and `psycopg 3.3` + `psycopg_pool`.
-- **Live PostgreSQL 16 differential, fuzzing & isolation harness (`scripts/verify-pg-compat.py --expect-pg-major 16`, nightly job `pg-compat`):**
-  launches an isolated pinned PostgreSQL 16 instance alongside `rizzdb-server` and enforces 0
+- **Live PostgreSQL 19 differential, fuzzing & isolation harness (`scripts/verify-pg-compat.py --expect-pg-major 19`, nightly job `pg-compat`):**
+  launches an isolated pinned PostgreSQL 19 instance alongside `rizzdb-server` and enforces 0
   failures across **32** adapted `tests/pg_regress/*.sql` files (including Tiny TPC-H) in `row` &
   `column`, SQLancer TLP + NoREC + DQE + 3-table `JOIN`/`HAVING`/`DISTINCT` 4-way oracles,
   schema-aware `SQLsmith` AST fuzzer over `pgwire`, complete Kleppmann Hermitage SI suite +

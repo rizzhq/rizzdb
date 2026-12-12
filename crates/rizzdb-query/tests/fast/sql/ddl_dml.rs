@@ -2048,12 +2048,9 @@ fn dml_foreign_keys_enforcement_and_persistence() {
             vec![vec![Value::Int64(10), Value::text("acme3")]]
         );
 
-        // Parent DELETE with RESTRICT fails with ForeignKeyViolation and preserves parent row.
+        // Parent DELETE with RESTRICT fails with RestrictViolation (SQLSTATE 23001) and preserves parent row.
         let err = execute_sql(&engine, "DELETE FROM orgs WHERE id = 1").unwrap_err();
-        assert!(matches!(
-            err,
-            rizzdb_core::Error::ForeignKeyViolation { .. }
-        ));
+        assert!(matches!(err, rizzdb_core::Error::RestrictViolation { .. }));
         assert_eq!(
             query_rows(&engine, "SELECT COUNT(*) FROM orgs"),
             vec![vec![Value::Int64(2)]]
@@ -2181,7 +2178,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
     ));
     assert!(matches!(
         execute_sql(&reopened, "DELETE FROM orgs WHERE id = 5"),
-        Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+        Err(rizzdb_core::Error::RestrictViolation { .. })
     ));
     execute_sql(&reopened, "UPDATE orgs SET code = 'five_new' WHERE id = 5").unwrap();
     assert_eq!(
@@ -2517,7 +2514,7 @@ fn pg_catalog_and_information_schema_introspection() {
         vec![vec![
             Value::text("orders_user_id_fkey"),
             Value::text("CASCADE"),
-            Value::text("RESTRICT"),
+            Value::text("NO ACTION"),
         ]]
     );
     let info_chk = query_rows(
@@ -2526,17 +2523,37 @@ fn pg_catalog_and_information_schema_introspection() {
     );
     assert_eq!(info_chk, vec![vec![Value::text("age >= 0")]]);
 
-    // Session info functions & PreparedSql::describe on catalog views.
+    // Session info functions & PG 19 pg_catalog reflection columns.
     let sess = query_rows(
         &engine,
-        "SELECT version(), current_database(), current_schema(), current_user, current_schemas(false)",
+        "SELECT version(), current_database(), current_schema(), current_user, current_schemas(false), current_setting('server_version_num')",
     );
     assert_eq!(sess.len(), 1);
-    assert!(sess[0][0].format_text().unwrap().contains("PostgreSQL"));
+    assert_eq!(sess[0][0], Value::text("PostgreSQL 19.0 (RizzDB)"));
     assert_eq!(sess[0][1], Value::text("rizzdb"));
     assert_eq!(sess[0][2], Value::text("public"));
     assert_eq!(sess[0][3], Value::text("rizzdb"));
     assert_eq!(sess[0][4], Value::text("{public}"));
+    assert_eq!(sess[0][5], Value::text("190000"));
+    let con_flags = query_rows(
+        &engine,
+        "SELECT conenforced, conperiod FROM pg_catalog.pg_constraint LIMIT 1",
+    );
+    assert_eq!(con_flags, vec![vec![Value::Bool(true), Value::Bool(false)]]);
+    assert!(
+        query_rows(
+            &engine,
+            "SELECT prexcept FROM pg_catalog.pg_publication_rel",
+        )
+        .is_empty()
+    );
+    assert!(
+        query_rows(
+            &engine,
+            "SELECT puballsequences FROM pg_catalog.pg_publication",
+        )
+        .is_empty()
+    );
 
     let prep = rizzdb_query::sql::prepare_sql(
         "SELECT table_name, column_name, ordinal_position \

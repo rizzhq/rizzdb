@@ -97,7 +97,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem("PRIMARY KEY (single & composite, auto NOT NULL), NOT NULL, DEFAULT", "full", "tests/pg_regress/constraints.sql"),
             PciItem("UNIQUE constraints (single & composite, distinct NULL semantics, 23505)", "full", "tests/pg_regress/constraints.sql"),
             PciItem("CHECK constraints (column & table, 3VL NULL passing, 23514)", "full", "tests/pg_regress/constraints.sql"),
-            PciItem("FOREIGN KEY (RESTRICT, NO ACTION, CASCADE, SET NULL on DELETE/UPDATE, composite MATCH SIMPLE, 23503)", "full", "tests/pg_regress/foreign_key.sql, tests/pg_isolation/fk-*.spec"),
+            PciItem("FOREIGN KEY (RESTRICT, NO ACTION, CASCADE, SET NULL on DELETE/UPDATE, composite MATCH SIMPLE, 23001/23503)", "full", "tests/pg_regress/foreign_key.sql, tests/pg_isolation/fk-*.spec"),
             PciItem("DEFERRABLE / EXCLUDE / INHERITS / PARTITION BY constraints", "unsupported", "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:ISS-0020"),
         ),
     ),
@@ -183,7 +183,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
         "C12",
         "Ecosystem ORMs, Drivers & Procedural",
         (
-            PciItem("psycopg 3 (+ psycopg_pool, binary, pipelining, COPY) & psql 16", "full", "verify-orm-compat.py"),
+            PciItem("psycopg 3 (+ psycopg_pool, binary, pipelining, COPY) & psql 19", "full", "verify-orm-compat.py"),
             PciItem("SQLAlchemy 2.x ORM + upstream sqlalchemy.testing.suite (32 classes, 284 passed)", "full", "verify-orm-compat.py"),
             PciItem("Drizzle ORM 0.45 (Node.js/pg) & Rust sqlx::PgPool", "full", "verify-orm-compat.py"),
             PciItem("PL/pgSQL, SQL triggers, rules, stored procedures, C extensions (.so)", "unsupported", "non-goal:plpgsql, non-goal:trigger, non-goal:rules"),

@@ -170,10 +170,10 @@ jobs:
       - name: Run psycopg, tokio-postgres, and sqlx E2E tests
         run: python3 scripts/test-pg-drivers.py --server-bin target/debug/rizzdb-server
 
-  # Live PostgreSQL 16 differential, SQLancer TLP/4-way, Hermitage/FK/UNIQUE isolation, and
-  # pgwire binary/SQLSTATE verification (0 failures enforced).
+  # Live PostgreSQL 19 differential, SQLancer TLP/NoREC/DQE/SQLsmith, Hermitage + Elle isolation,
+  # and pgwire binary/SQLSTATE verification (0 failures enforced).
   pg-compat:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -183,23 +183,25 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: mold
-      - name: Ensure PostgreSQL 16 server binaries and psycopg v3 are installed
+      - name: Ensure PostgreSQL 19 server binaries and psycopg v3 are installed
         run: |
-          if [ ! -x /usr/lib/postgresql/16/bin/postgres ]; then
+          if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq postgresql-16
+            sudo apt-get install -y -qq postgresql-common ca-certificates
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y -qq postgresql-19
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2"
       - name: Build rizzdb-server
         run: cargo build -p rizzdb-server --bin rizzdb-server
-      - name: Run live PostgreSQL 16 differential, TLP/4-way, isolation, and pgwire suite
+      - name: Run live PostgreSQL 19 differential, TLP/4-way, isolation, sqlsmith, and pgwire suite
         run: >-
           python3 scripts/verify-pg-compat.py
-          --pg-bin /usr/lib/postgresql/16/bin
-          --expect-pg-major 16
+          --pg-bin /usr/lib/postgresql/19/bin
+          --expect-pg-major 19
           --server-bin target/debug/rizzdb-server
 
-  # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql, psycopg).
+  # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql 19, psycopg).
   orm-compat:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -211,11 +213,13 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: mold
-      - name: Install ORM test dependencies (psql, SQLAlchemy, pytest, psycopg)
+      - name: Install ORM test dependencies (psql 19, SQLAlchemy, pytest, psycopg)
         run: |
-          if ! command -v psql >/dev/null 2>&1; then
+          if [ ! -x /usr/lib/postgresql/19/bin/psql ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq postgresql-client
+            sudo apt-get install -y -qq postgresql-common ca-certificates
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y -qq postgresql-client-19
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "pytest>=8.0"
       - name: Build rizzdb-server
