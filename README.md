@@ -56,10 +56,10 @@ production readiness.
   - **Ordered indexes** (`ASC`/`DESC`, `UNIQUE`, online builds, `ORDER BY ... LIMIT` pushdown).
   - **Bitmap / facet indexes** (`USING BITMAP`, numeric `BANDS (...)`, dynamic JSON paths) for
     disjunctive faceted filtering.
-  - **Full-text search** (`USING FULLTEXT` over `TEXT` and `JSON`) with disk-backed IDF-weighted
-    BM25-style ranking (per-field-tier weights over bitmap postings; per-document term-frequency
-    BM25 is tracked in [ISS-c0mf](docs/issues/c0mf-true-per-document-term-frequency-bm25-scoring.md)),
-    typo tolerance, and SQL `fts_match` / `MATCH ... AGAINST` / `bm25()`.
+  - **Full-text search** (`USING FULLTEXT` over `TEXT` and `JSON`) with disk-backed exact Okapi
+    BM25 ranking (per-document term frequencies, title/body field weighting, Block-Max WAND),
+    exact phrase search (`"exact phrase"`), typo tolerance, and SQL `fts_match` / `MATCH ...
+    AGAINST` / `bm25()`.
   - **Semi-structured `JSON`** with automatic dynamic subcolumn shredding, zone maps, and SQL path
     expressions (`->`, `->>`, `col.key`).
 

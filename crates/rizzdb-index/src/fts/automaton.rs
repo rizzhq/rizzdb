@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use super::TermKey;
 use super::bulk::hash_term32;
 use super::tokenize::within_edit_distance_one;
-use super::{PostingSet, TermKey};
 
 /// Size of each per-block Bloom filter in bytes (`1024` bits / 128 terms = 8 bits/term, ~2.17%
 /// false-positive rate with `BLOOM_HASHES = 5`).
@@ -312,8 +312,8 @@ where
 
 /// Finds terms in an in-memory `BTreeMap` delta within Damerau-Levenshtein distance ≤ 1 of `tok`
 /// without scanning unrelated vocabulary buckets.
-pub(super) fn collect_btree_typo_terms<'a, F>(
-    postings: &'a BTreeMap<TermKey, PostingSet>,
+pub(super) fn collect_btree_typo_terms<'a, V, F>(
+    postings: &'a BTreeMap<TermKey, V>,
     tok: &str,
     mut on_match: F,
 ) where

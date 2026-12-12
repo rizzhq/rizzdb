@@ -587,22 +587,22 @@ pub fn fuzz_lsm_run_bytes(data: &[u8]) {
     }
 }
 
-fn patch_fts_v4_crcs(data: &[u8]) -> Option<Vec<u8>> {
+fn patch_fts_v5_crcs(data: &[u8]) -> Option<Vec<u8>> {
     const HEADER_LEN: usize = 12;
     const FOOTER_LEN: usize = 76;
-    const MAGIC_V4: &[u8; 8] = b"RZFTS\0\0\x04";
+    const MAGIC_V5: &[u8; 8] = b"RZFTS\0\0\x05";
     const BLOCK_BLOOM_BYTES: usize = 128;
 
     if data.len() < HEADER_LEN + FOOTER_LEN {
         return None;
     }
     let mut out = data.to_vec();
-    out[0..8].copy_from_slice(MAGIC_V4);
-    out[8..12].copy_from_slice(&4u32.to_le_bytes());
+    out[0..8].copy_from_slice(MAGIC_V5);
+    out[8..12].copy_from_slice(&5u32.to_le_bytes());
 
     let f_off = out.len() - FOOTER_LEN;
-    out[f_off + 56..f_off + 64].copy_from_slice(MAGIC_V4);
-    out[f_off + 64..f_off + 68].copy_from_slice(&4u32.to_le_bytes());
+    out[f_off + 56..f_off + 64].copy_from_slice(MAGIC_V5);
+    out[f_off + 64..f_off + 68].copy_from_slice(&5u32.to_le_bytes());
 
     let dl_len = u32::from_le_bytes(out[f_off + 24..f_off + 28].try_into().expect("4")) as usize;
     let dl_off = u64::from_le_bytes(out[f_off + 28..f_off + 36].try_into().expect("8")) as usize;
@@ -692,13 +692,14 @@ fn exercise_fts_index(idx: &FtsIndex) {
     let _ = idx.search("alpha", None, 5);
     let _ = idx.search("wi*", None, 5);
     let _ = idx.search("alphz", None, 5);
+    let _ = idx.search("\"alpha beta\"", None, 5);
     let _ = idx.search_top_k("alpha beta", None, 3);
     let _ = idx.suggest_terms("a", 5);
 }
 
-/// Fuzzes `.fts` v4 (`RZFTS\0\0\x04`) segment decoding plus lazy dictionary block, posting bitmap,
-/// prefix, Levenshtein-1 typo automaton, and Block-Max WAND BM25 evaluation over raw and
-/// CRC32C-recomputed inputs.
+/// Fuzzes `.fts` v5 (`RZFTS\0\0\x05`) segment decoding plus lazy dictionary block, posting+TF
+/// blob, lazy positions blob, phrase search, prefix, Levenshtein-1 typo automaton, and Block-Max
+/// WAND Okapi BM25 evaluation over raw and CRC32C-recomputed inputs.
 pub fn fuzz_fts_bytes(data: &[u8]) {
     if data.len() > MAX_FUZZ_DECODER_BYTES {
         return;
@@ -706,7 +707,7 @@ pub fn fuzz_fts_bytes(data: &[u8]) {
     if let Ok((_, idx)) = FtsIndex::decode_with_ts("fuzz.fts", data) {
         exercise_fts_index(&idx);
     }
-    if let Some(patched) = patch_fts_v4_crcs(data)
+    if let Some(patched) = patch_fts_v5_crcs(data)
         && let Ok((_, idx)) = FtsIndex::decode_with_ts("fuzz.fts", &patched)
     {
         exercise_fts_index(&idx);
