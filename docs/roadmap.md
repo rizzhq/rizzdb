@@ -25,9 +25,11 @@ _(No active milestone — choose the next milestone from `## Next` below.)_
   (`ISS-5ada`), complete Hermitage + Elle-style SI cycle checker (`ISS-ygg4`), and integrate
   curated official `sqllogictest`/DataFusion/DuckDB corpora + PCI scorecard (`ISS-pajv`).
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
-  true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown
-  (`ISS-t53m`), and ordered-index + JSON-filter Top-N pushdown & multi-index concurrent checkout
-  throughput (`ISS-egeb`), verified head-to-head via `pg_extensions_bench.py`.
+  harden `pg_extensions_bench.py` methodology (confirmed commits, matched container memory,
+  mandatory fingerprints, judged search relevance; `ISS-4v9c`), true per-doc TF BM25 & phrase
+  search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown (`ISS-t53m`), and ordered-index +
+  JSON-filter Top-N pushdown & multi-index concurrent checkout throughput (`ISS-egeb`), verified
+  head-to-head via `pg_extensions_bench.py`.
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
   (`ISS-g798`), parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto
@@ -42,8 +44,9 @@ _(No active milestone — choose the next milestone from `## Next` below.)_
   `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), and window functions
   (`ISS-tqcm`).
 - [MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):
-  primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving & PITR
-  (`ISS-8ytk`), and on-disk format stability / versioning contract & upgrade tests (`ISS-t5ag`).
+  primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving, PITR,
+  cross-host restore, RPO/RTO & compaction-pressure drills (`ISS-8ytk`), and on-disk format
+  stability / versioning contract & cross-version upgrade transitions (`ISS-t5ag`).
 
 ## Later
 

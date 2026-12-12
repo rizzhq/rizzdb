@@ -112,8 +112,10 @@ All four exit criteria are met (`status: done`):
 - **E2 (`scripts/verify-pg-compat.py` 0 failures locally and in hosted `nightly.yml`) — MET:**
   - Local run against PostgreSQL 16.16: **361 passed, 0 failed** in 7.4 s (`pg-regress` 144,
     `tlp-4way` 180, `isolation` 20, `pgwire` 17).
-  - Hosted `nightly.yml` run `48927548369` (`pg-compat` job): **passed** in 37 s against live
-    PostgreSQL 16.
+  - Hosted `nightly.yml` run `48927548369` (`pg-compat` job): **passed** in 37 s (note from
+    [2026-12-12-astra.md](../reviews/2026-12-12-astra.md): runner auto-discovery selected
+    PostgreSQL `18.7` on `ubuntu-latest` rather than `16`; explicit PG 16 pinning and
+    `server_version_num` assertion are tracked in `ISS-xeye` under `MS-0027`).
 - **E3 (Push CI green on every commit & full `nightly.yml` green on final code commit) — MET:**
   - Push CI green through `4860e1f` (`CI` `48927536391`, `Deploy demo` `48927710643`; plus
     `Records` `48924598435`, `Scripts` `48924598468`, and `PG Drivers E2E` `48924598497` on

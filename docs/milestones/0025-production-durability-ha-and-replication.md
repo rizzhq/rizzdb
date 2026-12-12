@@ -14,9 +14,12 @@ cloud deployments ([positioning.md](../positioning.md)):
 
 - Primary-follower streaming WAL replication seeded from online backup with bounded lag,
   consistent snapshot reads on followers, and crash/failover verification (`ISS-0021`);
-- Continuous WAL archiving and Point-in-Time Recovery (PITR) on top of online backups (`ISS-8ytk`);
-- Explicit on-disk format stability, versioning contract, and backward-compatible upgrade test
-  coverage across manifest, WAL, LSM runs, `.fts`, and `.jbm` files (`ISS-t5ag`).
+- Continuous WAL archiving and Point-in-Time Recovery (PITR) on top of online backups (`ISS-8ytk`),
+  including cross-host restore drills, measured recovery-window (RPO/RTO) verification, and
+  recovery under long-running compaction pressure ([2026-12-12-astra.md](../reviews/2026-12-12-astra.md));
+- Explicit on-disk format stability, versioning contract, and backward-compatible upgrade /
+  cross-version transition test coverage across manifest, WAL, LSM runs, `.fts`, and `.jbm` files
+  (`ISS-t5ag`).
 
 ### Formal verification / model-checking note (selection deferred to milestone start)
 
