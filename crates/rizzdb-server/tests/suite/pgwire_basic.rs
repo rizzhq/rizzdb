@@ -2212,3 +2212,78 @@ fn pgwire_concurrent_copy_and_insert_vs_parent_delete_prevent_orphans() {
     c2.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_check_constraint_across_rename_copy_and_introspection() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    assert!(
+        c.query(
+            "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount INT NOT NULL CHECK (amount > 0))"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        c.query("ALTER TABLE ledger RENAME COLUMN amount TO total")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("ALTER TABLE ledger ADD COLUMN amount INT NOT NULL DEFAULT -10")
+            .errors
+            .is_empty()
+    );
+
+    // Valid INSERT and COPY with negative reused `amount` and positive `total` succeed.
+    assert!(
+        c.query("INSERT INTO ledger (id, total, amount) VALUES (1, 5, -10)")
+            .errors
+            .is_empty()
+    );
+    let copy_ok = c.copy_in(
+        "COPY ledger (id, total, amount) FROM STDIN",
+        &[b"2\t7\t-20\n"],
+        None,
+    );
+    assert!(copy_ok.errors.is_empty(), "{copy_ok:?}");
+
+    // COPY with negative `total` fails with SQLSTATE 23514 (even with positive reused `amount`).
+    let copy_bad = c.copy_in(
+        "COPY ledger (id, total, amount) FROM STDIN",
+        &[b"3\t-5\t100\n"],
+        None,
+    );
+    assert_eq!(copy_bad.errors.len(), 1, "{copy_bad:?}");
+    assert_eq!(copy_bad.errors[0].0, "23514");
+
+    // Introspection reflects `total > 0`.
+    let def = c.query(
+        "SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint WHERE contype = 'c'",
+    );
+    assert!(def.errors.is_empty(), "{def:?}");
+    assert_eq!(def.rows.len(), 1);
+    assert!(
+        def.rows[0][0]
+            .as_deref()
+            .is_some_and(|s| s.contains("total > 0")),
+        "unexpected constraintdef: {:?}",
+        def.rows
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

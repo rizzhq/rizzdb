@@ -314,7 +314,11 @@ impl TableDef {
                 if !name_free(name, Some(*column)) {
                     return invalid(format!("column name {name:?} empty or taken"));
                 }
+                let old_name = next.columns[column.index()].name.clone();
                 next.columns[column.index()].name.clone_from(name);
+                for ck in &mut next.constraints.checks {
+                    ck.expr = rewrite_check_column_ident(&ck.expr, &self.name, &old_name, name);
+                }
             }
             SchemaChange::DropColumn { column } => {
                 if !live(*column) {
@@ -322,6 +326,17 @@ impl TableDef {
                 }
                 if self.is_key_column(*column) {
                     return invalid("a primary key column cannot be dropped".into());
+                }
+                let col_name = &self.columns[column.index()].name;
+                if self
+                    .constraints
+                    .checks
+                    .iter()
+                    .any(|ck| check_expr_references_column(&ck.expr, &self.name, col_name))
+                {
+                    return invalid(format!(
+                        "cannot drop column {col_name:?} because a CHECK constraint depends on it"
+                    ));
                 }
                 next.evolution.dropped.insert(*column, ts);
                 next.constraints.default_exprs.remove(column);
@@ -857,6 +872,299 @@ impl Row {
         }
         self.0.get(c.index()).unwrap_or_else(|| def.default_of(c))
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CheckTokKind {
+    Ident(String),
+    QuotedIdent(String),
+    LParen,
+    Dot,
+    DoubleColon,
+    Other,
+}
+
+struct CheckTok {
+    kind: CheckTokKind,
+    start: usize,
+    end: usize,
+}
+
+fn scan_check_tokens(sql: &str) -> Vec<CheckTok> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // `--` line comment
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // `/* ... */` nested block comment
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let start = i;
+        let kind = match b {
+            b'(' => {
+                i += 1;
+                CheckTokKind::LParen
+            }
+            b'.' => {
+                i += 1;
+                CheckTokKind::Dot
+            }
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                i += 2;
+                CheckTokKind::DoubleColon
+            }
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += sql[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                CheckTokKind::Other
+            }
+            b'"' => {
+                i += 1;
+                let mut name = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            name.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        let ch = sql[i..].chars().next().expect("valid utf8");
+                        name.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                CheckTokKind::QuotedIdent(name)
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    i += 1;
+                    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                        i += 1;
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                CheckTokKind::Other
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                CheckTokKind::Ident(sql[start..i].to_owned())
+            }
+            _ => {
+                i += sql[i..].chars().next().map_or(1, char::len_utf8);
+                CheckTokKind::Other
+            }
+        };
+        out.push(CheckTok {
+            kind,
+            start,
+            end: i,
+        });
+    }
+    out
+}
+
+fn is_check_sql_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "AND"
+            | "OR"
+            | "NOT"
+            | "IS"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "IN"
+            | "BETWEEN"
+            | "LIKE"
+            | "ILIKE"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "CAST"
+            | "AS"
+            | "FROM"
+            | "FOR"
+            | "ESCAPE"
+            | "DISTINCT"
+            | "SIMILAR"
+            | "TO"
+            | "LEADING"
+            | "TRAILING"
+            | "BOTH"
+            | "CURRENT_DATE"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_TIME"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIME"
+            | "DEFAULT"
+    )
+}
+
+fn format_check_ident(name: &str) -> String {
+    let simple = !name.is_empty()
+        && matches!(name.as_bytes()[0], b'a'..=b'z' | b'A'..=b'Z' | b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !is_check_sql_keyword(name);
+    if simple {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn check_column_token_spans(expr: &str, table_name: &str, target_col: &str) -> Vec<(usize, usize)> {
+    let toks = scan_check_tokens(expr);
+    let mut spans = Vec::new();
+    let mut in_type_spec = false;
+
+    for idx in 0..toks.len() {
+        let tok = &toks[idx];
+        let prev = idx.checked_sub(1).map(|p| &toks[p].kind);
+        let prev2 = idx.checked_sub(2).map(|p| &toks[p].kind);
+        let next = toks.get(idx + 1).map(|n| &n.kind);
+
+        // Track type names immediately following `::` or `CAST(... AS <type>)` (including
+        // multi-word SQL types such as `DOUBLE PRECISION`, `CHARACTER VARYING`,
+        // `TIMESTAMP WITHOUT TIME ZONE`).
+        if matches!(prev, Some(CheckTokKind::DoubleColon))
+            || matches!(prev, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("AS"))
+        {
+            in_type_spec = true;
+        } else if in_type_spec {
+            let is_type_cont = matches!(
+                &tok.kind,
+                CheckTokKind::Ident(w)
+                    if matches!(
+                        w.to_ascii_uppercase().as_str(),
+                        "PRECISION" | "VARYING" | "WITH" | "WITHOUT" | "TIME" | "ZONE"
+                    )
+            );
+            if !is_type_cont {
+                in_type_spec = false;
+            }
+        }
+        if in_type_spec {
+            continue;
+        }
+
+        let (ident, quoted) = match &tok.kind {
+            CheckTokKind::Ident(s) => (s.as_str(), false),
+            CheckTokKind::QuotedIdent(s) => (s.as_str(), true),
+            _ => continue,
+        };
+        if !ident.eq_ignore_ascii_case(target_col) {
+            continue;
+        }
+        if !quoted && is_check_sql_keyword(ident) {
+            continue;
+        }
+        // Skip function call names (`ident(`) and table qualifiers (`ident.`).
+        if matches!(next, Some(CheckTokKind::LParen | CheckTokKind::Dot)) {
+            continue;
+        }
+        // Skip `EXTRACT(<field> FROM ...)`.
+        if matches!(prev2, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("EXTRACT"))
+            && matches!(prev, Some(CheckTokKind::LParen))
+            && matches!(next, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("FROM"))
+        {
+            continue;
+        }
+        // For qualified references (`qual.col`), only match when `qual` is this table.
+        if matches!(prev, Some(CheckTokKind::Dot)) {
+            let matches_table = match prev2 {
+                Some(CheckTokKind::Ident(t) | CheckTokKind::QuotedIdent(t)) => {
+                    t.eq_ignore_ascii_case(table_name)
+                }
+                _ => false,
+            };
+            if !matches_table {
+                continue;
+            }
+        }
+        spans.push((tok.start, tok.end));
+    }
+    spans
+}
+
+fn check_expr_references_column(expr: &str, table_name: &str, col_name: &str) -> bool {
+    !check_column_token_spans(expr, table_name, col_name).is_empty()
+}
+
+fn rewrite_check_column_ident(
+    expr: &str,
+    table_name: &str,
+    old_name: &str,
+    new_name: &str,
+) -> String {
+    let spans = check_column_token_spans(expr, table_name, old_name);
+    if spans.is_empty() {
+        return expr.to_owned();
+    }
+    let replacement = format_check_ident(new_name);
+    let mut out = String::with_capacity(expr.len() + spans.len() * replacement.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        out.push_str(&expr[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&expr[cursor..]);
+    out
 }
 
 #[cfg(test)]
@@ -1514,5 +1822,157 @@ mod tests {
             )
             .unwrap();
         assert!(message(def(vec![plain(1)]), &table).contains("dropped"));
+    }
+
+    #[test]
+    fn check_constraint_rewrites_on_rename_and_blocks_drop() {
+        let mut table = TableDef {
+            id: TableId::ZERO,
+            name: "orders".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("amount", DataType::Int64, false),
+                col("status", DataType::Text, false),
+                col("lower", DataType::Text, false),
+                col("order", DataType::Int64, false),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: TableConstraints {
+                default_exprs: BTreeMap::new(),
+                checks: vec![
+                    CheckConstraint {
+                        name: Some("ck_amount".to_owned()),
+                        expr: "amount > 0 AND orders.amount < 1000".to_owned(),
+                    },
+                    CheckConstraint {
+                        name: Some("ck_status".to_owned()),
+                        expr: "status <> 'status' AND status <> 'a''status' -- status\n AND /* status */ \"status\" <> ''".to_owned(),
+                    },
+                    CheckConstraint {
+                        name: Some("ck_lower".to_owned()),
+                        expr: "lower(lower) <> 'lower' AND CAST(amount AS INT) > 0 AND amount::INT > 0".to_owned(),
+                    },
+                    CheckConstraint {
+                        name: Some("ck_quoted".to_owned()),
+                        expr: "\"order\" >= 0".to_owned(),
+                    },
+                ],
+                foreign_keys: Vec::new(),
+            },
+        };
+
+        // Dropping a checked column fails atomically inside `evolve`.
+        assert!(
+            table
+                .evolve(
+                    &SchemaChange::DropColumn {
+                        column: ColumnId::new(1),
+                    },
+                    Timestamp::new(2),
+                    2,
+                )
+                .is_err()
+        );
+
+        // Renaming `amount` -> `total amount` (needs quoting) rewrites bare & table-qualified refs.
+        table = table
+            .evolve(
+                &SchemaChange::RenameColumn {
+                    column: ColumnId::new(1),
+                    name: "total amount".to_owned(),
+                },
+                Timestamp::new(3),
+                3,
+            )
+            .unwrap();
+        assert_eq!(
+            table.constraints.checks[0].expr,
+            "\"total amount\" > 0 AND orders.\"total amount\" < 1000"
+        );
+        assert_eq!(
+            table.constraints.checks[2].expr,
+            "lower(lower) <> 'lower' AND CAST(\"total amount\" AS INT) > 0 AND \"total amount\"::INT > 0"
+        );
+
+        // Renaming `status` -> `state` preserves string literals & comments verbatim.
+        table = table
+            .evolve(
+                &SchemaChange::RenameColumn {
+                    column: ColumnId::new(2),
+                    name: "state".to_owned(),
+                },
+                Timestamp::new(4),
+                4,
+            )
+            .unwrap();
+        assert_eq!(
+            table.constraints.checks[1].expr,
+            "state <> 'status' AND state <> 'a''status' -- status\n AND /* status */ state <> ''"
+        );
+
+        // Renaming `lower` -> `label` leaves `lower(` function name untouched.
+        table = table
+            .evolve(
+                &SchemaChange::RenameColumn {
+                    column: ColumnId::new(3),
+                    name: "label".to_owned(),
+                },
+                Timestamp::new(5),
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            table.constraints.checks[2].expr,
+            "lower(label) <> 'lower' AND CAST(\"total amount\" AS INT) > 0 AND \"total amount\"::INT > 0"
+        );
+
+        // Renaming quoted keyword column `"order"` -> `seq` rewrites `"order"` cleanly.
+        table = table
+            .evolve(
+                &SchemaChange::RenameColumn {
+                    column: ColumnId::new(4),
+                    name: "seq".to_owned(),
+                },
+                Timestamp::new(6),
+                6,
+            )
+            .unwrap();
+        assert_eq!(table.constraints.checks[3].expr, "seq >= 0");
+
+        // Adding a new column with old name `amount` can be dropped freely while `"total amount"`
+        // remains protected by its CHECK constraint.
+        table = table
+            .evolve(
+                &SchemaChange::AddColumn {
+                    column: col("amount", DataType::Int64, true),
+                    default: Value::Null,
+                },
+                Timestamp::new(7),
+                7,
+            )
+            .unwrap();
+        assert!(
+            table
+                .evolve(
+                    &SchemaChange::DropColumn {
+                        column: ColumnId::new(1),
+                    },
+                    Timestamp::new(8),
+                    8,
+                )
+                .is_err()
+        );
+        table = table
+            .evolve(
+                &SchemaChange::DropColumn {
+                    column: ColumnId::new(5),
+                },
+                Timestamp::new(8),
+                8,
+            )
+            .unwrap();
+        assert!(table.is_dropped(ColumnId::new(5)));
     }
 }
