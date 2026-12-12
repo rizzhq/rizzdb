@@ -20,8 +20,7 @@
   right away via `scripts/records.py suggest ISS-XXXX "..."` (do not fix out-of-scope nits in the
   current issue). If you had to work around, retry, wait unexpectedly long for, or guess around
   something during the session, it belongs here — never treat worked-around pain as normal noise.
-  Engine defects/features are issues (`issue new`). Triage at **milestone close or ≥ 5 open
-  entries**.
+  Engine defects/features are issues (`issue new`). Triage at **milestone close**.
 - **Issue close checklist:** Run closeout checks, pause to review the whole session (including
   verification) and log any friction via `scripts/records.py suggest`, write `## Outcome`,
   add/amend an ADR if warranted, update `README.md` if crates/architecture/public capabilities

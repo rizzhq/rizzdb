@@ -22,10 +22,9 @@ checkpoint listed below, or final milestone closeout review.
 **At each issue close** the coordinator sends the user a short report: the criteria with
 verdicts, what was cut or missed, anything the user should know, and a 1-line
 `Friction / suggestions:` line naming any entries added to the [suggestion box](suggestions.md)
-(or `none`). **Suggestion-box triage** runs at each milestone close or as soon as 5 or more open
-entries accumulate (whichever comes first): the coordinator proposes a disposition for each open
-entry (an issue, a process or tooling change, a merge, or a drop with its reason), the user
-decides, and one commit applies them. **A milestone close waits for the user:** once all milestone issues are `done`, the coordinator
+(or `none`). **Suggestion-box triage** runs at each milestone close: the coordinator proposes a
+disposition for each open entry (an issue, a process or tooling change, a merge, or a drop with its
+reason), the user decides, and one commit applies them. **A milestone close waits for the user:** once all milestone issues are `done`, the coordinator
 moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`) to run the
 closeout gate (including a green full `nightly.yml` run on the milestone-closing commit) and
 measure exit criteria by its protocol, writes `## Outcome` and a brief
@@ -45,7 +44,7 @@ fresh session so it begins with clean context.
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
 | Testing guide | `docs/testing.md` | Test tiers, signal-vs-cost placement rules, warm/cold closeout time budgets, and fast-test guidelines |
-| Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close or ≥ 5 open entries. An engine defect or idea is an issue instead |
+| Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close. An engine defect or idea is an issue instead |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
 Milestones, issues and ADRs are records of the same shape: one file each, named `<id>-<slug>.md`,

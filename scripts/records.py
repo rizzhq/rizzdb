@@ -463,7 +463,6 @@ def close_milestone(records: list[Record], mid: str, today: str | None = None) -
 
 
 SUGGESTION = re.compile(r"- \d{4}-\d\d-\d\d \([^)]+\): \S")
-SUGGESTION_TRIAGE_THRESHOLD = 5
 STRUCTURAL_HINTS = (
     "Cargo.toml",
     "web/package.json",
@@ -652,13 +651,8 @@ def close_reminders(record: Record, open_suggestions: int,
                 f"no 'adrs:' linked — if {record.id} made or changed a lasting design, "
                 f"contract, or stack decision, add or amend an ADR"
             )
-    triage = (
-        f"triage due (>= {SUGGESTION_TRIAGE_THRESHOLD})"
-        if open_suggestions >= SUGGESTION_TRIAGE_THRESHOLD
-        else f"triage at milestone close or >= {SUGGESTION_TRIAGE_THRESHOLD}"
-    )
     notes.append(
-        f"suggestions box has {open_suggestions} open ({triage}); include "
+        f"suggestions box has {open_suggestions} open (triage at milestone close); include "
         "'Friction / suggestions:' in the close report"
     )
     if records is not None:
@@ -897,8 +891,7 @@ def main(argv: list[str]) -> int:
                 print(e, file=sys.stderr)
             if errors:
                 return 1
-            suffix = " — triage due" if open_suggestions >= SUGGESTION_TRIAGE_THRESHOLD else ""
-            print(f"records: {len(records)} ok (suggestions: {open_suggestions} open{suffix})")
+            print(f"records: {len(records)} ok (suggestions: {open_suggestions} open)")
             for note in milestone_notes(records):
                 print(f"records: note: {note}", file=sys.stderr)
             return 0

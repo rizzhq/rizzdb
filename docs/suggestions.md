@@ -17,16 +17,15 @@ it cost, and what would avoid it. It may wrap; indent continuation lines by two 
 - 2026-12-04 (ISS-0069): What happened and what it cost; what would avoid it.
 ```
 
-**Triage at milestone close or ≥ 5 open entries**
+**Triage at milestone close**
 ([process](development-process.md#delegation-and-the-users-checkpoints)): each issue-close report
 still includes a 1-line `Friction / suggestions:` line (entries added, or `none`), and
-`scripts/records.py check` prints the current open count. Full triage runs at milestone close or
-once 5 or more open entries accumulate (whichever comes first): the coordinator proposes a
-disposition for each open entry (an issue, a change of the process or the tooling, merging it with
-another entry, or dropping it with a reason), and the user decides. The commit that applies the
-decisions deletes those entries and names in its message where each one went. An entry that stays
-open stays here. The git history holds the closed entries, and the entries up to the first triage
-are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
+`scripts/records.py check` prints the current open count. Full triage runs at milestone close: the
+coordinator proposes a disposition for each open entry (an issue, a change of the process or the
+tooling, merging it with another entry, or dropping it with a reason), and the user decides. The
+commit that applies the decisions deletes those entries and names in its message where each one
+went. An entry that stays open stays here. The git history holds the closed entries, and the
+entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 

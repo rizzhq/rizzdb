@@ -330,18 +330,21 @@ class RecordsTest(unittest.TestCase):
                         {"issue": "ISS-9999"}, self.adrs, "2026-12-07",
                         issues_records=records.load(records.ISSUE, self.issues))
 
-    def test_close_reminders_report_missing_adr_and_triage_threshold(self) -> None:
+    def test_close_reminders_report_missing_adr_and_suggestions(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
         rec = records.load(records.ISSUE, self.issues)[0]
         notes = records.close_reminders(rec, 2, ["crates/rizzdb-index/src/fts/disk.rs"])
         self.assertEqual(len(notes), 2)
         self.assertIn("fts/disk.rs", notes[0])
         self.assertIn("2 open", notes[1])
+        self.assertIn("triage at milestone close", notes[1])
         self.write(self.issues, "0002-b.md", issue(2, "done", priority="", extra="adrs: [ADR-0001]\n"))
         rec2 = next(r for r in records.load(records.ISSUE, self.issues) if r.id == "ISS-0002")
         notes2 = records.close_reminders(rec2, 5, ["Cargo.toml"])
         self.assertEqual(len(notes2), 1)
-        self.assertIn("triage due", notes2[0])
+        self.assertIn("5 open", notes2[0])
+        self.assertIn("triage at milestone close", notes2[0])
+        self.assertNotIn("triage due", notes2[0])
 
     def test_unpushed_commits_handles_shallow_clones(self) -> None:
         base = Path(self.tmp.name)
