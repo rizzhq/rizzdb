@@ -2653,3 +2653,104 @@ fn pgwire_regex_adversarial_liveness_and_2201b() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_ast_blowup_scalar_memory_and_per_row_cancellation() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(16 * 1024 * 1024),
+            statement_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Deeply nested IS TRUE / BETWEEN / IN must parse and evaluate in O(depth) time & memory.
+    let mut nested = "true".to_owned();
+    for _ in 0..28 {
+        nested = format!("({nested} IS TRUE)");
+    }
+    let r = c.query(&format!("SELECT {nested}"));
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(r.rows, vec![vec![Some("t".to_owned())]]);
+
+    // Verify exact 3VL semantics for non-cloning predicate evaluators.
+    let r = c.query(
+        "SELECT (NULL::boolean IS TRUE), (NULL::boolean IS NOT TRUE), \
+         (NULL::boolean IS FALSE), (NULL::boolean IS NOT FALSE), \
+         ((1 + 1) BETWEEN 1 AND 3), ((1 + 1) NOT BETWEEN 1 AND 3), \
+         ((1 + 1) IN (1, 2, 3)), ((1 + 1) NOT IN (1, NULL))",
+    );
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(
+        r.rows,
+        vec![vec![
+            Some("f".to_owned()),
+            Some("t".to_owned()),
+            Some("f".to_owned()),
+            Some("t".to_owned()),
+            Some("t".to_owned()),
+            Some("f".to_owned()),
+            Some("t".to_owned()),
+            None,
+        ]]
+    );
+
+    // 2. Amplifying replace() must be rejected before allocating with SQLSTATE 53200.
+    let rep = c.query("SELECT length(replace(repeat('a', 1000000), 'a', repeat('b', 4000)))");
+    assert_eq!(rep.errors.len(), 1, "{rep:?}");
+    assert_eq!(rep.errors[0].0, "53200", "{rep:?}");
+
+    // 3. Per-row cancellation in aggregate/scalar loops must abort promptly on statement_timeout.
+    assert!(
+        c.query("CREATE TABLE h (id INT PRIMARY KEY)")
+            .errors
+            .is_empty()
+    );
+    let mut ins = String::from("INSERT INTO h VALUES ");
+    for i in 1..=2000 {
+        if i > 1 {
+            ins.push(',');
+        }
+        ins.push_str(&format!("({i})"));
+    }
+    assert!(c.query(&ins).errors.is_empty());
+    c.terminate();
+    handle.shutdown().unwrap();
+
+    // Re-open with a tight 50 ms statement_timeout and run a per-row heavy replace() aggregate.
+    let db2 = Database::in_memory().unwrap();
+    let handle2 = Server::start(
+        db2,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(64 * 1024 * 1024),
+            statement_timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c2 = PgClient::connect(handle2.local_addr(), false);
+    assert!(
+        c2.query("CREATE TABLE h (id INT PRIMARY KEY)")
+            .errors
+            .is_empty()
+    );
+    assert!(c2.query(&ins).errors.is_empty());
+    let slow =
+        c2.query("SELECT sum(length(replace(repeat('a', 100000), 'a', repeat('b', 20)))) FROM h");
+    assert_eq!(slow.errors.len(), 1, "{slow:?}");
+    assert_eq!(slow.errors[0].0, "57014", "{slow:?}");
+
+    // Server remains healthy immediately after cancellation.
+    let ok = c2.query("SELECT 1");
+    assert!(ok.errors.is_empty(), "{ok:?}");
+    assert_eq!(ok.rows, vec![vec![Some("1".to_owned())]]);
+
+    c2.terminate();
+    handle2.shutdown().unwrap();
+}

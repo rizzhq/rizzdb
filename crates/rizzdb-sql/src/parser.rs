@@ -27,6 +27,29 @@ pub const MAX_EXPR_DEPTH: usize = 64;
 /// Maximum number of operators in one unparenthesised chain of `+ -` or of `* /`.
 pub const MAX_ARITH_CHAIN: usize = 256;
 
+/// Maximum total AST expression nodes accepted in a single SQL statement.
+/// Prevents pathological inputs from amplifying memory during parsing or evaluation
+/// while still admitting legitimate wide `IN (...)` / `OR` lists (up to ~20k items).
+pub const MAX_AST_NODES: usize = 131_072;
+
+fn is_leaf_expr(e: &SqlExpr) -> bool {
+    matches!(
+        e,
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_)
+    )
+}
+
+fn cmp_op_tag(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Eq => "=",
+        CmpOp::Ne => "<>",
+        CmpOp::Lt => "<",
+        CmpOp::Le => "<=",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => ">=",
+    }
+}
+
 /// A parsed SQL statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
@@ -680,6 +703,7 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
         spans,
         pos: 0,
         depth: 0,
+        nodes: 0,
     };
     let stmt = p.parse_statement()?;
     p.consume_if(&Token::Semicolon);
@@ -701,6 +725,7 @@ pub fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
         spans,
         pos: 0,
         depth: 0,
+        nodes: 0,
     };
     let expr = p.parse_expr()?;
     if !p.is_eof() {
@@ -715,6 +740,7 @@ struct Parser<'a> {
     spans: Vec<(usize, usize)>,
     pos: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -2169,6 +2195,16 @@ impl<'a> Parser<'a> {
                 "expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"
             )));
         }
+        self.bump_nodes(1)
+    }
+
+    fn bump_nodes(&mut self, n: usize) -> Result<()> {
+        self.nodes = self.nodes.saturating_add(n);
+        if self.nodes > MAX_AST_NODES {
+            return Err(self.err(format!(
+                "statement expression exceeds maximum complexity of {MAX_AST_NODES} nodes"
+            )));
+        }
         Ok(())
     }
 
@@ -2187,6 +2223,7 @@ impl<'a> Parser<'a> {
     fn parse_or(&mut self) -> Result<SqlExpr> {
         let mut parts = vec![self.parse_and()?];
         while self.eat_kw("OR") {
+            self.bump_nodes(1)?;
             parts.push(self.parse_and()?);
         }
         Ok(balanced(parts, &|a, b| {
@@ -2197,6 +2234,7 @@ impl<'a> Parser<'a> {
     fn parse_and(&mut self) -> Result<SqlExpr> {
         let mut parts = vec![self.parse_not()?];
         while self.eat_kw("AND") {
+            self.bump_nodes(1)?;
             parts.push(self.parse_not()?);
         }
         Ok(balanced(parts, &|a, b| {
@@ -2252,6 +2290,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             if self.eat_kw("NULL") {
+                self.bump_nodes(1)?;
                 let is_null = SqlExpr::IsNull(Box::new(lhs));
                 return Ok(if negated {
                     SqlExpr::Not(Box::new(is_null))
@@ -2260,49 +2299,27 @@ impl<'a> Parser<'a> {
                 });
             }
             if self.eat_kw("TRUE") {
-                return Ok(if negated {
-                    SqlExpr::Or(
-                        Box::new(SqlExpr::IsNull(Box::new(lhs.clone()))),
-                        Box::new(SqlExpr::Cmp(
-                            CmpOp::Eq,
-                            Box::new(lhs),
-                            Box::new(SqlExpr::Literal(Value::Bool(false))),
-                        )),
-                    )
-                } else {
-                    SqlExpr::And(
-                        Box::new(SqlExpr::Not(Box::new(SqlExpr::IsNull(Box::new(
-                            lhs.clone(),
-                        ))))),
-                        Box::new(SqlExpr::Cmp(
-                            CmpOp::Eq,
-                            Box::new(lhs),
-                            Box::new(SqlExpr::Literal(Value::Bool(true))),
-                        )),
-                    )
+                self.bump_nodes(1)?;
+                return Ok(SqlExpr::Func {
+                    name: if negated {
+                        "PG_IS_NOT_TRUE"
+                    } else {
+                        "PG_IS_TRUE"
+                    }
+                    .to_owned(),
+                    args: vec![lhs],
                 });
             }
             if self.eat_kw("FALSE") {
-                return Ok(if negated {
-                    SqlExpr::Or(
-                        Box::new(SqlExpr::IsNull(Box::new(lhs.clone()))),
-                        Box::new(SqlExpr::Cmp(
-                            CmpOp::Eq,
-                            Box::new(lhs),
-                            Box::new(SqlExpr::Literal(Value::Bool(true))),
-                        )),
-                    )
-                } else {
-                    SqlExpr::And(
-                        Box::new(SqlExpr::Not(Box::new(SqlExpr::IsNull(Box::new(
-                            lhs.clone(),
-                        ))))),
-                        Box::new(SqlExpr::Cmp(
-                            CmpOp::Eq,
-                            Box::new(lhs),
-                            Box::new(SqlExpr::Literal(Value::Bool(false))),
-                        )),
-                    )
+                self.bump_nodes(1)?;
+                return Ok(SqlExpr::Func {
+                    name: if negated {
+                        "PG_IS_NOT_FALSE"
+                    } else {
+                        "PG_IS_FALSE"
+                    }
+                    .to_owned(),
+                    args: vec![lhs],
                 });
             }
             if self.eat_kw("UNKNOWN") {
@@ -2541,11 +2558,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("ARRAY") {
             self.expect(&Token::LBracket)?;
-            let mut items = Vec::new();
+            let mut elems = Vec::new();
             if self.peek() != Some(&Token::RBracket) {
                 loop {
                     let elem = self.parse_expr()?;
-                    items.push(SqlExpr::Cmp(op, Box::new(lhs.clone()), Box::new(elem)));
+                    self.bump_nodes(1)?;
+                    elems.push(elem);
                     if !self.consume_if(&Token::Comma) {
                         break;
                     }
@@ -2560,13 +2578,33 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&Token::RParen)?;
-            if items.is_empty() {
+            if elems.is_empty() {
                 return Ok(SqlExpr::Literal(Value::Bool(is_all)));
             }
-            return Ok(if is_all {
-                balanced(items, &|a, b| SqlExpr::And(Box::new(a), Box::new(b)))
-            } else {
-                balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)))
+            if is_leaf_expr(&lhs) {
+                self.bump_nodes(elems.len())?;
+                let items: Vec<SqlExpr> = elems
+                    .into_iter()
+                    .map(|elem| SqlExpr::Cmp(op, Box::new(lhs.clone()), Box::new(elem)))
+                    .collect();
+                return Ok(if is_all {
+                    balanced(items, &|a, b| SqlExpr::And(Box::new(a), Box::new(b)))
+                } else {
+                    balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)))
+                });
+            }
+            let mut args = Vec::with_capacity(elems.len() + 2);
+            args.push(SqlExpr::Literal(Value::text(cmp_op_tag(op))));
+            args.push(lhs);
+            args.extend(elems);
+            return Ok(SqlExpr::Func {
+                name: if is_all {
+                    "PG_CMP_ALL_LIST"
+                } else {
+                    "PG_CMP_ANY_LIST"
+                }
+                .to_owned(),
+                args,
             });
         }
         let rhs = self.parse_expr()?;
@@ -2590,14 +2628,23 @@ impl<'a> Parser<'a> {
         let low = self.parse_concat()?;
         self.expect_kw("AND")?;
         let high = self.parse_concat()?;
-        let pred = SqlExpr::And(
-            Box::new(SqlExpr::Cmp(
-                CmpOp::Ge,
-                Box::new(lhs.clone()),
-                Box::new(low),
-            )),
-            Box::new(SqlExpr::Cmp(CmpOp::Le, Box::new(lhs), Box::new(high))),
-        );
+        let pred = if is_leaf_expr(&lhs) {
+            self.bump_nodes(3)?;
+            SqlExpr::And(
+                Box::new(SqlExpr::Cmp(
+                    CmpOp::Ge,
+                    Box::new(lhs.clone()),
+                    Box::new(low),
+                )),
+                Box::new(SqlExpr::Cmp(CmpOp::Le, Box::new(lhs), Box::new(high))),
+            )
+        } else {
+            self.bump_nodes(1)?;
+            SqlExpr::Func {
+                name: "PG_BETWEEN".to_owned(),
+                args: vec![lhs, low, high],
+            }
+        };
         Ok(if negated {
             SqlExpr::Not(Box::new(pred))
         } else {
@@ -2619,20 +2666,32 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(&Token::RParen) {
             return Err(self.err("empty IN (...) list is not supported"));
         }
-        let mut items = Vec::new();
+        let mut elems = Vec::new();
         loop {
             let item = self.parse_concat()?;
-            items.push(SqlExpr::Cmp(
-                CmpOp::Eq,
-                Box::new(lhs.clone()),
-                Box::new(item),
-            ));
+            self.bump_nodes(1)?;
+            elems.push(item);
             if !self.consume_if(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        let expr = balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)));
+        let expr = if is_leaf_expr(&lhs) {
+            self.bump_nodes(elems.len())?;
+            let items: Vec<SqlExpr> = elems
+                .into_iter()
+                .map(|item| SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs.clone()), Box::new(item)))
+                .collect();
+            balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)))
+        } else {
+            let mut args = Vec::with_capacity(elems.len() + 1);
+            args.push(lhs);
+            args.extend(elems);
+            SqlExpr::Func {
+                name: "PG_IN_LIST".to_owned(),
+                args,
+            }
+        };
         Ok(if negated {
             SqlExpr::Not(Box::new(expr))
         } else {
@@ -3170,6 +3229,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<SqlExpr> {
+        self.bump_nodes(1)?;
         if self.consume_if(&Token::LParen) {
             if self.is_kw("SELECT") || self.is_kw("WITH") {
                 return self.parse_paren_subquery();
@@ -3593,5 +3653,58 @@ mod tests {
         handle
             .join()
             .expect("parser thread must not overflow 1 MiB stack");
+    }
+
+    #[test]
+    fn nested_is_true_between_in_and_any_do_not_blow_up_ast() {
+        // 1. Nested `IS TRUE` depth 28 (would have been 2^28 nodes with lhs cloning).
+        let mut s = "true".to_owned();
+        for _ in 0..28 {
+            s = format!("({s} IS TRUE)");
+        }
+        assert!(parse_sql(&format!("SELECT {s}")).is_ok());
+
+        // 2. Nested `BETWEEN`, `IN (...)`, and `= ANY(ARRAY[...])` depth 24.
+        let mut b = "1".to_owned();
+        for _ in 0..24 {
+            b = format!("({b} BETWEEN 0 AND 2)");
+        }
+        assert!(parse_sql(&format!("SELECT {b}")).is_ok());
+
+        let mut in_expr = "1".to_owned();
+        for _ in 0..24 {
+            in_expr = format!("({in_expr} IN (1, 2, 3))");
+        }
+        assert!(parse_sql(&format!("SELECT {in_expr}")).is_ok());
+
+        let mut any_expr = "1".to_owned();
+        for _ in 0..24 {
+            any_expr = format!("({any_expr} = ANY(ARRAY[1, 2, 3]))");
+        }
+        assert!(parse_sql(&format!("SELECT {any_expr}")).is_ok());
+
+        // 3. Leaf columns still expand to Cmp/And/Or for index pushdown.
+        let Statement::Select(sel) = parse_sql("SELECT * FROM t WHERE a BETWEEN 1 AND 10").unwrap()
+        else {
+            panic!("expected select");
+        };
+        assert!(matches!(sel.filter, Some(super::SqlExpr::And(_, _))));
+
+        let Statement::Select(sel) = parse_sql("SELECT * FROM t WHERE a IN (1, 2, 3)").unwrap()
+        else {
+            panic!("expected select");
+        };
+        assert!(matches!(sel.filter, Some(super::SqlExpr::Or(_, _))));
+
+        // 4. Exceeding MAX_AST_NODES returns a clean error instead of unbounded allocation.
+        let mut big_or = String::from("SELECT * FROM t WHERE 1 = 1");
+        for _ in 0..(super::MAX_AST_NODES / 2 + 100) {
+            big_or.push_str(" OR 1 = 1");
+        }
+        let err = parse_sql(&big_or).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum complexity"),
+            "unexpected error: {err}"
+        );
     }
 }
