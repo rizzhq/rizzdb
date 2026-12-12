@@ -2612,3 +2612,44 @@ fn pgwire_create_unique_index_synchronous_enforcement_and_23505() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_regex_adversarial_liveness_and_2201b() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Deeply nested regex must return SQLSTATE 2201B without crashing the server.
+    let nested = c.query("SELECT 'a' ~ repeat('(', 200000)");
+    assert_eq!(nested.errors.len(), 1, "{nested:?}");
+    assert_eq!(nested.errors[0].0, "2201B", "{nested:?}");
+
+    // 2. Classic exponential-backtracking pattern must finish quickly in linear time.
+    let redos = c.query("SELECT repeat('a', 30000) ~ '(a*)*b'");
+    assert!(redos.errors.is_empty(), "{redos:?}");
+    assert_eq!(redos.rows, vec![vec![Some("f".to_owned())]]);
+
+    // 3. Normal regex operators (~, ~*, !~, !~*) and server liveness check.
+    let ok =
+        c.query("SELECT 'Hello123' ~ '^[A-Z][a-z]+[0-9]{3}$', 'Hello' ~* 'hel+', 'abc' !~ 'z', 1");
+    assert!(ok.errors.is_empty(), "{ok:?}");
+    assert_eq!(
+        ok.rows,
+        vec![vec![
+            Some("t".to_owned()),
+            Some("t".to_owned()),
+            Some("t".to_owned()),
+            Some("1".to_owned()),
+        ]]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
