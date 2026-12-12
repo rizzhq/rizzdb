@@ -404,12 +404,36 @@ fn slow_group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
                 format!("SELECT s, k, COUNT(*) AS n, SUM(v) AS t FROM {table} GROUP BY s, k"),
             ),
         ] {
+            let cmp_pg = |a: &Value, b: &Value, desc: bool| match (a, b) {
+                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                (Value::Null, _) => {
+                    if desc {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                }
+                (_, Value::Null) => {
+                    if desc {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                }
+                _ => {
+                    if desc {
+                        b.cmp(a)
+                    } else {
+                        a.cmp(b)
+                    }
+                }
+            };
             for desc in [false, true] {
                 let mut want = rows_of(groups);
                 want.sort_by(|a, b| {
-                    let by_sum = a[3].cmp(&b[3]);
-                    let by_sum = if desc { by_sum.reverse() } else { by_sum };
-                    by_sum.then_with(|| a[..2].cmp(&b[..2]))
+                    cmp_pg(&a[3], &b[3], desc)
+                        .then_with(|| cmp_pg(&a[0], &b[0], false))
+                        .then_with(|| cmp_pg(&a[1], &b[1], false))
                 });
                 let order = format!("ORDER BY t{}, s, k", if desc { " DESC" } else { "" });
                 assert_eq!(
