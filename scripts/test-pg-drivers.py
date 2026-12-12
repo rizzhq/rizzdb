@@ -289,7 +289,7 @@ def run_psycopg_tests(
             assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
             conn.execute("SET application_name = 'worker-a'")
             assert conn.execute("SHOW application_name").fetchone() == ("worker-a",)
-            assert conn.execute("SHOW server_version_num").fetchone() == ("150000",)
+            assert conn.execute("SHOW server_version_num").fetchone() == ("190000",)
             conn.execute("RESET ALL")
             assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
             conn.execute("SET application_name = 'dirty-before-return'")
