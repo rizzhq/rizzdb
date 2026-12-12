@@ -200,7 +200,7 @@ impl LiveJsonBitmap {
 
     fn maybe_refresh_cached_bytes(&self, state: &LiveJsonBitmapState) {
         let u = self.updates.fetch_add(1, Ordering::Relaxed);
-        if state.index.live_docs().len() <= 2_048 || (u & 15) == 0 {
+        if state.index.live_docs().len() <= 2_048 || (u & 255) == 0 {
             self.refresh_cached_bytes(state);
         }
     }
@@ -358,7 +358,7 @@ impl JsonBitmapStore {
 
     /// Applies committed row mutations to any JSON bitmap indexes on the touched tables.
     pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
-        if self.count.load(Ordering::Acquire) == 0 {
+        if self.count.load(Ordering::Acquire) == 0 || commit.mutations.is_empty() {
             return;
         }
         let by_t = read(&self.by_table);
@@ -371,6 +371,11 @@ impl JsonBitmapStore {
                 continue;
             };
             for live in indexes {
+                if let MutationOp::Patch { slots, .. } = &m.op
+                    && !slots.iter().any(|(c, _)| *c == live.column)
+                {
+                    continue;
+                }
                 let mut state = write(&live.inner);
                 let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
                     state.has_u64_row_ids = true;

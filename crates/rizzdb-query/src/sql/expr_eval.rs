@@ -2884,6 +2884,157 @@ fn exec_scan_with_json_pushdown(
     plan: &super::json_pushdown::JsonSubcolPlan,
 ) -> Result<ResultSet> {
     super::record_analyze_plan(plan.plan_line());
+    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
+        Err(invalid("aggregate functions are not allowed here"))
+    };
+    let mut meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
+
+    // Fast path: ordered-index (or PK) walk intersected with `JsonBitmap` already selected the
+    // exact `[offset..offset+limit]` rows in `ORDER BY` order — reuse any index-covered columns
+    // directly from the walk tuples and fetch only the remaining columns for those rows!
+    if let Some(ref top_n) = plan.ordered_top_n {
+        if top_n.page_ids.is_empty() {
+            return Ok(ResultSet::new(meta, Vec::new()));
+        }
+        crate::budget::check_cancel()?;
+        let has_tuples = top_n.covered_tuples.len() == top_n.page_ids.len();
+        let mut fetch_set: std::collections::BTreeSet<rizzdb_core::ColumnId> =
+            std::collections::BTreeSet::new();
+        for &cid in &plan.needed_cols {
+            if !(has_tuples && top_n.covered_cols.contains(&cid)) {
+                fetch_set.insert(cid);
+            }
+        }
+        for jp in &plan.json_projs {
+            fetch_set.insert(jp.column);
+        }
+        let fetch_cols: Vec<rizzdb_core::ColumnId> = fetch_set.into_iter().collect();
+        let (batch_opt, id_to_row) = if fetch_cols.is_empty() {
+            (None, HashMap::new())
+        } else {
+            let mut sorted_ids = top_n.page_ids.clone();
+            sorted_ids.sort_unstable();
+            sorted_ids.dedup();
+            let batch = reader.fetch_rows_columns(plan.table_id, &sorted_ids, &fetch_cols)?;
+            crate::budget::charge_batch(&batch);
+            crate::budget::check()?;
+            let map: HashMap<rizzdb_core::RowId, usize> = batch
+                .row_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect();
+            (Some(batch), map)
+        };
+        enum ColSource {
+            Tuple(usize),
+            Batch(usize),
+        }
+        let needed_src: Vec<ColSource> = plan
+            .needed_cols
+            .iter()
+            .map(|c| {
+                if has_tuples && let Some(tp) = top_n.covered_cols.iter().position(|cc| cc == c) {
+                    ColSource::Tuple(tp)
+                } else {
+                    ColSource::Batch(
+                        fetch_cols
+                            .binary_search(c)
+                            .expect("uncovered col in fetch_cols"),
+                    )
+                }
+            })
+            .collect();
+        let json_proj_src: Vec<usize> = plan
+            .json_projs
+            .iter()
+            .map(|jp| {
+                fetch_cols
+                    .binary_search(&jp.column)
+                    .expect("json proj col in fetch_cols")
+            })
+            .collect();
+
+        let metered = crate::budget::metered();
+        let mut pending_bytes = 0usize;
+        let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(top_n.page_ids.len());
+        for (pos, &row_id) in top_n.page_ids.iter().enumerate() {
+            if pos & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
+            let batch_ri = if batch_opt.is_some() {
+                let Some(&ri) = id_to_row.get(&row_id) else {
+                    continue;
+                };
+                Some(ri)
+            } else {
+                None
+            };
+            let get_needed = |idx: usize| -> Value {
+                match needed_src[idx] {
+                    ColSource::Tuple(tp) => top_n.covered_tuples[pos][tp].clone(),
+                    ColSource::Batch(bp) => batch_opt.as_ref().expect("batch present").columns[bp]
+                        .get(batch_ri.expect("batch row present")),
+                }
+            };
+            let resolve_col = |c: &ColRef| -> Result<Value> {
+                let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
+                Ok(get_needed(idx))
+            };
+            let resolve_json = |e: &SqlExpr| -> Option<Value> {
+                let col_idx = plan.match_json_proj_col(e)?;
+                let proj_idx = col_idx - plan.needed_cols.len();
+                let jp = &plan.json_projs[proj_idx];
+                let b = batch_opt.as_ref().expect("batch present for json_projs");
+                let ri = batch_ri.expect("batch row present for json_projs");
+                let val = match b.columns[json_proj_src[proj_idx]].get(ri) {
+                    Value::Json(j) => rizzdb_core::json_extract_typed(&j, &jp.path, jp.target_type)
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                Some(val)
+            };
+            let mut out_row = Vec::new();
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard => {
+                        for ci in 0..needed_src.len() {
+                            out_row.push(get_needed(ci));
+                        }
+                    }
+                    SelectItem::Column { col, .. } => {
+                        let idx = resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
+                        out_row.push(get_needed(idx));
+                    }
+                    SelectItem::Agg { .. } => {
+                        return Err(invalid("unexpected aggregate in non-aggregate query"));
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        let val = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_json)?;
+                        out_row.push(val);
+                    }
+                }
+            }
+            if metered {
+                pending_bytes += std::mem::size_of::<Vec<Value>>()
+                    + out_row
+                        .iter()
+                        .map(crate::budget::value_bytes)
+                        .sum::<usize>();
+                if pending_bytes >= 64 * 1024 {
+                    crate::budget::charge_checked(pending_bytes)?;
+                    pending_bytes = 0;
+                }
+            }
+            out_rows.push(out_row);
+        }
+        if metered && pending_bytes > 0 {
+            crate::budget::charge_checked(pending_bytes)?;
+        }
+        reconcile_result_columns(&mut meta, &mut out_rows)?;
+        return rows_to_result_set(meta, out_rows);
+    }
+
     let eval_order_keys = !select.order_by.is_empty();
     let early_stop_at = if !eval_order_keys && !select.distinct {
         select
@@ -2893,11 +3044,6 @@ fn exec_scan_with_json_pushdown(
         None
     };
 
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("aggregate functions are not allowed here"))
-    };
-
-    let mut meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let metered = crate::budget::metered();

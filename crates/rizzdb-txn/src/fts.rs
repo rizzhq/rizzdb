@@ -262,7 +262,7 @@ impl LiveFts {
 
     fn maybe_refresh_cached_bytes(&self, state: &LiveFtsState, touched_docs: usize) {
         let u = self.updates.fetch_add(1, Ordering::Relaxed);
-        if touched_docs >= 16 || state.index.vocab_size() <= 2_048 || (u & 15) == 0 {
+        if touched_docs >= 16 || state.index.vocab_size() <= 2_048 || (u & 255) == 0 {
             self.refresh_cached_bytes(state);
         }
     }
@@ -442,6 +442,15 @@ impl FtsStore {
                 return;
             };
             for live in indexes {
+                let any_touches = commit.mutations.iter().any(|m| match &m.op {
+                    MutationOp::Patch { slots, .. } => {
+                        slots.iter().any(|(c, _)| live.columns.contains(c))
+                    }
+                    MutationOp::Put(_) | MutationOp::Delete => true,
+                });
+                if !any_touches {
+                    continue;
+                }
                 let mut state = write(&live.inner);
                 if let Some(buf) = state.build_buffer.as_mut() {
                     let mut ops = Vec::new();
@@ -550,16 +559,16 @@ impl FtsStore {
                 continue;
             };
             for live in indexes {
-                let mut state = write(&live.inner);
-                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                    state.has_u64_row_ids = true;
-                    continue;
-                };
                 if let MutationOp::Patch { slots, .. } = &m.op
                     && !slots.iter().any(|(c, _)| live.columns.contains(c))
                 {
                     continue;
                 }
+                let mut state = write(&live.inner);
+                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                    state.has_u64_row_ids = true;
+                    continue;
+                };
                 if let Some(buf) = state.build_buffer.as_mut() {
                     let op = match &m.op {
                         MutationOp::Delete => Some(BufferedFtsOp::Delete(doc_id)),
