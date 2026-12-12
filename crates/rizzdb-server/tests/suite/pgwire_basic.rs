@@ -2547,3 +2547,68 @@ fn pgwire_binary_numeric_and_sqlstate_parity() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_create_unique_index_synchronous_enforcement_and_23505() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    for storage in ["row", "column"] {
+        let t = format!("u_{storage}");
+        let r = c.query(&format!(
+            "CREATE TABLE {t} (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"
+        ));
+        assert!(r.errors.is_empty(), "{r:?}");
+        let r = c.query(&format!("INSERT INTO {t} VALUES (1, 1)"));
+        assert!(r.errors.is_empty(), "{r:?}");
+        let r = c.query(&format!("CREATE UNIQUE INDEX {t}_u ON {t} (u)"));
+        assert!(r.errors.is_empty(), "{r:?}");
+        // Immediate duplicate INSERT (0 ms delay) must fail with 23505.
+        let dup = c.query(&format!("INSERT INTO {t} VALUES (2, 1)"));
+        assert_eq!(dup.errors.len(), 1, "{storage}: {dup:?}");
+        assert_eq!(dup.errors[0].0, "23505", "{storage}: {dup:?}");
+
+        // Table with pre-existing duplicates must fail CREATE UNIQUE INDEX with 23505.
+        let td = format!("ud_{storage}");
+        assert!(
+            c.query(&format!(
+                "CREATE TABLE {td} (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"
+            ))
+            .errors
+            .is_empty()
+        );
+        assert!(
+            c.query(&format!("INSERT INTO {td} VALUES (1, 7), (2, 7)"))
+                .errors
+                .is_empty()
+        );
+        let bad = c.query(&format!("CREATE UNIQUE INDEX {td}_u ON {td} (u)"));
+        assert_eq!(bad.errors.len(), 1, "{storage}: {bad:?}");
+        assert_eq!(bad.errors[0].0, "23505", "{storage}: {bad:?}");
+        // Failed index must not appear in pg_indexes.
+        let idxs = c.query(&format!(
+            "SELECT indexname FROM pg_indexes WHERE tablename = '{td}' AND indexname = '{td}_u'"
+        ));
+        assert!(idxs.errors.is_empty(), "{idxs:?}");
+        assert!(
+            idxs.rows.is_empty(),
+            "{storage}: failed index leaked into pg_indexes: {:?}",
+            idxs.rows
+        );
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
