@@ -570,41 +570,69 @@ class RecordsTest(unittest.TestCase):
         rev_dir = Path(self.tmp.name) / "reviews"
         rev_dir.mkdir()
         (rev_dir / "README.md").write_text("# Reviews\n", encoding="utf-8")
+        (rev_dir / "template.md").write_text("---\nstatus: bogus\n---\n", encoding="utf-8")
         (rev_dir / "2026-12-10-triaged.md").write_text(
+            "---\n"
+            "date: 2026-12-10\n"
+            "reviewer: astra\n"
+            "commit: deadbeef\n"
+            "status: triaged\n"
+            "---\n\n"
             "# Review\n\n## Triage\n\n- Fixed in MS-0001.\n",
             encoding="utf-8",
         )
         (rev_dir / "2026-12-11-fenced.md").write_text(
-            "# Review\n\n```markdown\n## Triage\n```\n",
+            "# Review without front matter\n\n```markdown\n## Triage\n```\n",
             encoding="utf-8",
         )
         (rev_dir / "2026-12-12-open.md").write_text(
+            "---\n"
+            "date: 2026-12-12\n"
+            "reviewer: claude\n"
+            "status: open               # open | triaged\n"
+            "---\n\n"
             "# Review\n\nFindings without triage.\n",
             encoding="utf-8",
         )
 
-        statuses = records.review_statuses(rev_dir)
+        loaded = records.load_reviews(rev_dir)
         self.assertEqual(
-            [(p.name, ok) for p, ok in statuses],
+            [(r.path.name, r.status, r.reviewer, r.commit) for r in loaded],
             [
-                ("2026-12-10-triaged.md", True),
-                ("2026-12-11-fenced.md", False),
-                ("2026-12-12-open.md", False),
+                ("2026-12-10-triaged.md", "triaged", "astra", "deadbeef"),
+                ("2026-12-11-fenced.md", "open", "fenced", "-"),
+                ("2026-12-12-open.md", "open", "claude", "-"),
             ],
         )
+        self.assertEqual(records.check_reviews(rev_dir), [])
         notes = records.review_notes(rev_dir)
         self.assertEqual(len(notes), 1)
-        self.assertIn("2 untriaged review(s)", notes[0])
+        self.assertIn("2 open review(s)", notes[0])
         self.assertIn("2026-12-11-fenced.md", notes[0])
         self.assertIn("2026-12-12-open.md", notes[0])
 
-        formatted = records.format_reviews(statuses, root=Path(self.tmp.name))
-        self.assertIn("triaged     reviews/2026-12-10-triaged.md", formatted)
-        self.assertIn("untriaged   reviews/2026-12-12-open.md", formatted)
+        # Consistency checks catch status <-> ## Triage drift and invalid status.
+        (rev_dir / "2026-12-13-bad.md").write_text(
+            "---\ndate: 2026-12-13\nreviewer: x\nstatus: triaged\n---\n\nNo triage yet.\n",
+            encoding="utf-8",
+        )
+        (rev_dir / "2026-12-14-stale.md").write_text(
+            "---\ndate: 2026-12-14\nreviewer: y\nstatus: open\n---\n\n## Triage\n\n- Done.\n",
+            encoding="utf-8",
+        )
+        errs = records.check_reviews(rev_dir)
+        self.assertTrue(any("without a '## Triage'" in e for e in errs), errs)
+        self.assertTrue(any("still 'open'" in e for e in errs), errs)
+
+        formatted = records.format_reviews(loaded, root=Path(self.tmp.name))
+        self.assertIn("triaged  2026-12-10  astra", formatted)
+        self.assertIn("open     2026-12-12  claude", formatted)
         self.assertEqual(records.format_reviews([]), "(none)")
 
         self.assertEqual(records.main(["review", "--help"]), 0)
         self.assertEqual(records.main(["review", "list"]), 0)
+        self.assertEqual(records.main(["review", "list", "--status", "triaged", "--reviewer", "astra"]), 0)
+        self.assertEqual(records.main(["review", "list", "--status", "bogus"]), 2)
         self.assertEqual(records.main(["review", "bogus"]), 2)
 
 

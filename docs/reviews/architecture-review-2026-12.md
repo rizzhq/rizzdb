@@ -1,3 +1,10 @@
+---
+date: 2026-12-09
+reviewer: architecture
+status: triaged
+scope: "workspace architecture, module boundaries, code health"
+---
+
 # Independent Architecture, Module-Boundary, and Code-Health Review (2026-12)
 
 **Issue:** `ISS-jqcp` (`MS-0018`)  

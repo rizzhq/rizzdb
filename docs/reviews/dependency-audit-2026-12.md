@@ -1,3 +1,10 @@
+---
+date: 2026-12-08
+reviewer: dependency-audit
+status: triaged
+scope: "Cargo dependencies, compile time, footprint"
+---
+
 # Direct & Transitive Dependency Audit (2026-12-08)
 
 Baseline audit for `MS-0018` (`ISS-4kap`), evaluating every direct dependency and its transitive

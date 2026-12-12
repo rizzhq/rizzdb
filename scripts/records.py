@@ -25,12 +25,12 @@ Usage:
       Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`) and print
       non-blocking closeout reminders (ADR hints, open suggestions, milestone-drift notes).
   scripts/records.py suggest CONTEXT TEXT
-  scripts/records.py review list
-      List independent reviews in docs/reviews/ and whether each has a `## Triage` section.
+  scripts/records.py review list [--status open|triaged] [--reviewer NAME]
+      List independent reviews in docs/reviews/ with optional status/reviewer filters.
   scripts/records.py check
       Validate every record, cross-reference, template placeholder (open issues and ADRs),
-      unpushed commit status, and suggestion-box entry; print open suggestion count and any
-      non-blocking milestone-drift or untriaged-review notes.
+      unpushed commit status, suggestion-box entry, and review front-matter consistency; print
+      open suggestion count and any non-blocking milestone-drift or open-review notes.
 """
 
 from __future__ import annotations
@@ -555,6 +555,24 @@ def add_suggestion(path: Path, context: str, text: str, ids: set[str],
     return entry
 
 
+REVIEW_STATUSES = ("open", "triaged")
+REVIEW_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})-([a-z0-9-]+)\.md$")
+REVIEW_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@dataclass(frozen=True)
+class Review:
+    path: Path
+    date: str
+    reviewer: str
+    commit: str
+    status: str
+    scope: str
+    has_front_matter: bool
+    has_triage: bool
+    errors: list[str] = field(default_factory=list)
+
+
 def _has_triage_section(text: str) -> bool:
     in_fence = False
     for line in text.splitlines():
@@ -567,43 +585,119 @@ def _has_triage_section(text: str) -> bool:
     return False
 
 
-def review_statuses(directory: Path | None = None) -> list[tuple[Path, bool]]:
-    """Return sorted (path, has_triage) pairs for markdown reviews under docs/reviews/."""
+def _strip_fm_value(raw: str) -> str:
+    val = raw.strip()
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        return val[1:-1]
+    val = re.sub(r"\s+#.*$", "", val).strip()
+    return val.strip('"')
+
+
+def parse_review(path: Path) -> Review:
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.DOTALL)
+    has_fm = m is not None
+    body = m.group(2) if m else text
+    has_triage = _has_triage_section(body)
+    fields: dict[str, str] = {}
+    errors: list[str] = []
+    if m:
+        for line in m.group(1).split("\n"):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            k, sep, v = line.partition(":")
+            if not sep:
+                errors.append(f"{path.name}: front matter line without a key: {line!r}")
+                continue
+            fields[k.strip()] = _strip_fm_value(v)
+
+    name_m = REVIEW_NAME.match(path.name)
+    default_date = name_m.group(1) if name_m else "-"
+    default_reviewer = name_m.group(2) if name_m else "-"
+
+    date = fields.get("date", default_date) if has_fm else default_date
+    reviewer = fields.get("reviewer", default_reviewer) if has_fm else default_reviewer
+    commit = fields.get("commit", "-") if has_fm else "-"
+    scope = fields.get("scope", "") if has_fm else ""
+    if has_fm:
+        status = fields.get("status", "")
+        if not status:
+            errors.append(f"{path.name}: front matter missing 'status' ({'/'.join(REVIEW_STATUSES)})")
+            status = "triaged" if has_triage else "open"
+        elif status not in REVIEW_STATUSES:
+            errors.append(
+                f"{path.name}: invalid review status {status!r} (expected {'/'.join(REVIEW_STATUSES)})"
+            )
+        if "date" in fields and not REVIEW_DATE.match(fields["date"]):
+            errors.append(f"{path.name}: invalid review date {fields['date']!r} (expected YYYY-MM-DD)")
+        if status == "triaged" and not has_triage:
+            errors.append(f"{path.name}: status is 'triaged' without a '## Triage' section")
+        elif status == "open" and has_triage:
+            errors.append(
+                f"{path.name}: has a '## Triage' section while status is still 'open' "
+                "(set `status: triaged`)"
+            )
+    else:
+        status = "triaged" if has_triage else "open"
+
+    return Review(
+        path=path,
+        date=date or "-",
+        reviewer=reviewer or "-",
+        commit=commit or "-",
+        status=status,
+        scope=scope,
+        has_front_matter=has_fm,
+        has_triage=has_triage,
+        errors=errors,
+    )
+
+
+def load_reviews(directory: Path | None = None) -> list[Review]:
+    """Return sorted Review entries for markdown reports under docs/reviews/."""
     reviews_dir = directory if directory is not None else ROOT / "docs/reviews"
     if not reviews_dir.is_dir():
         return []
-    out: list[tuple[Path, bool]] = []
-    for path in sorted(reviews_dir.glob("*.md")):
-        if path.name in IGNORED_FILES:
-            continue
-        out.append((path, _has_triage_section(path.read_text(encoding="utf-8"))))
-    return out
+    return [
+        parse_review(path)
+        for path in sorted(reviews_dir.glob("*.md"))
+        if path.name not in IGNORED_FILES
+    ]
+
+
+def check_reviews(directory: Path | None = None) -> list[str]:
+    """Validate front matter and `status` <-> `## Triage` consistency across docs/reviews/."""
+    return [err for r in load_reviews(directory) for err in r.errors]
 
 
 def review_notes(directory: Path | None = None) -> list[str]:
-    """Non-blocking reminder when docs/reviews/ has reports lacking a `## Triage` section."""
-    untriaged = [p.name for p, triaged in review_statuses(directory) if not triaged]
-    if not untriaged:
+    """Non-blocking reminder when docs/reviews/ has open reviews awaiting triage."""
+    open_reviews = [r.path.name for r in load_reviews(directory) if r.status == "open"]
+    if not open_reviews:
         return []
     return [
         (
-            f"{len(untriaged)} untriaged review(s) in docs/reviews/: "
-            f"{', '.join(untriaged)} (append `## Triage`)"
+            f"{len(open_reviews)} open review(s) in docs/reviews/: "
+            f"{', '.join(open_reviews)} (triage with `## Triage` and `status: triaged`)"
         )
     ]
 
 
-def format_reviews(items: list[tuple[Path, bool]], root: Path = ROOT) -> str:
+def format_reviews(items: list[Review], root: Path = ROOT) -> str:
     if not items:
         return "(none)"
-    lines = [f"{'status':<10}  file"]
-    for path, triaged in items:
-        label = "triaged" if triaged else "untriaged"
+    rows = []
+    for r in items:
         try:
-            display = str(path.relative_to(root))
+            display = str(r.path.relative_to(root))
         except ValueError:
-            display = path.name
-        lines.append(f"{label:<10}  {display}")
+            display = r.path.name
+        rows.append((r.status, r.date, r.reviewer, r.commit, display))
+    headers = ("status", "date", "reviewer", "commit", "file")
+    widths = [max(len(h), *(len(row[i]) for row in rows)) for i, h in enumerate(headers)]
+    lines = ["  ".join(h.ljust(w) for h, w in zip(headers, widths, strict=True)).rstrip()]
+    for row in rows:
+        lines.append("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip())
     return "\n".join(lines)
 
 
@@ -935,6 +1029,7 @@ def main(argv: list[str]) -> int:
             records = load_all()
             errors = check(records) + check_open_goals(records) + check_adr_placeholders(records)
             errors += check_commits(records, unpushed_commits())
+            errors += check_reviews()
             suggestions = ROOT / "docs/suggestions.md"
             open_suggestions = 0
             if suggestions.exists():
@@ -957,9 +1052,28 @@ def main(argv: list[str]) -> int:
             print(add_suggestion(suggestions, argv[1], argv[2], ids))
             return 0
         if argv[:1] == ["review"]:
-            if argv != ["review", "list"]:
+            if len(argv) < 2 or argv[1] != "list":
                 raise ValueError("review supports only `review list`")
-            print(format_reviews(review_statuses()))
+            rargs = list(argv[2:])
+            status_filter = option(rargs, "--status")
+            reviewer_filter = option(rargs, "--reviewer")
+            if rargs:
+                raise ValueError(f"unknown argument(s) for review list: {' '.join(rargs)}")
+            allowed = set(status_filter.split(",")) if status_filter else None
+            if allowed is not None:
+                invalid = sorted(allowed - set(REVIEW_STATUSES))
+                if invalid:
+                    raise ValueError(
+                        f"unknown review status {', '.join(invalid)} "
+                        f"(expected {'/'.join(REVIEW_STATUSES)})"
+                    )
+            chosen_reviews = [
+                r
+                for r in load_reviews()
+                if (allowed is None or r.status in allowed)
+                and (not reviewer_filter or r.reviewer.lower() == reviewer_filter.lower())
+            ]
+            print(format_reviews(chosen_reviews))
             return 0
         if len(argv) < 2 or argv[0] not in KINDS:
             print(__doc__, file=sys.stderr)
