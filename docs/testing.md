@@ -49,7 +49,12 @@ debug `cargo nextest run --workspace` (`~18–20 min`) exceeds a single command 
 `scripts/check-closeout.py --fast` and `scripts/check-closeout.py --differentials` (plus targeted
 `loom` or per-package `nextest` sweeps as needed) locally, and delegate the full uncapped
 `full`/`lsm-tiny`/`storage-column` matrices to hosted 4-vCPU `gh workflow run nightly.yml` (or
-resume local `scripts/check-closeout.py --from STEP`).
+resume local `scripts/check-closeout.py --from STEP`). On minimal cloud workspaces, ensure any
+preinstalled Rust/tooling directory (such as `/workspace/.nexdb-tools`) is on `PATH`, set a
+writable `UV_CACHE_DIR` (e.g., `/tmp/uv-cache`) if the default cache is read-only, and always run
+`--profile ci` with the bounded push limits (`PROPTEST_CASES=32 RIZZDB_SEED_CAP=1`, as set by
+`scripts/check-closeout.py`) without concurrent heavy recovery tests so CPU contention does not
+trip the `5 s` per-test slow-timeout.
 
 ### Fast-tier randomized sampling vs. full sweeps
 - On the fast push gate (`scripts/check-closeout.py --pre-push` / `--fast` and `.github/workflows/ci.yml`),
