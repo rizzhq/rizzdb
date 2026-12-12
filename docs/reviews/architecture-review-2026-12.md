@@ -153,3 +153,7 @@ Audited all significant decisions since `ADR-0046`:
   (`ADR-0049`), typed column compression codecs (`ADR-0034`), per-column `DESC` ordered indexes
   (`ADR-0029`), direct-run `bulk_load` & parallel encoding (`ADR-0051`), optional `tls` feature
   (`ADR-0050`), disk-served Preact UI assets (`ADR-0048`), and `rizzdb-sqlbench`.
+
+## Triage
+
+Triaged and executed in `MS-0018` and `MS-0019`.

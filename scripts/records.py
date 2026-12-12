@@ -25,10 +25,12 @@ Usage:
       Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`) and print
       non-blocking closeout reminders (ADR hints, open suggestions, milestone-drift notes).
   scripts/records.py suggest CONTEXT TEXT
+  scripts/records.py review list
+      List independent reviews in docs/reviews/ and whether each has a `## Triage` section.
   scripts/records.py check
       Validate every record, cross-reference, template placeholder (open issues and ADRs),
       unpushed commit status, and suggestion-box entry; print open suggestion count and any
-      non-blocking milestone-drift notes.
+      non-blocking milestone-drift or untriaged-review notes.
 """
 
 from __future__ import annotations
@@ -553,6 +555,58 @@ def add_suggestion(path: Path, context: str, text: str, ids: set[str],
     return entry
 
 
+def _has_triage_section(text: str) -> bool:
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and stripped == "## Triage":
+            return True
+    return False
+
+
+def review_statuses(directory: Path | None = None) -> list[tuple[Path, bool]]:
+    """Return sorted (path, has_triage) pairs for markdown reviews under docs/reviews/."""
+    reviews_dir = directory if directory is not None else ROOT / "docs/reviews"
+    if not reviews_dir.is_dir():
+        return []
+    out: list[tuple[Path, bool]] = []
+    for path in sorted(reviews_dir.glob("*.md")):
+        if path.name in IGNORED_FILES:
+            continue
+        out.append((path, _has_triage_section(path.read_text(encoding="utf-8"))))
+    return out
+
+
+def review_notes(directory: Path | None = None) -> list[str]:
+    """Non-blocking reminder when docs/reviews/ has reports lacking a `## Triage` section."""
+    untriaged = [p.name for p, triaged in review_statuses(directory) if not triaged]
+    if not untriaged:
+        return []
+    return [
+        (
+            f"{len(untriaged)} untriaged review(s) in docs/reviews/: "
+            f"{', '.join(untriaged)} (append `## Triage`)"
+        )
+    ]
+
+
+def format_reviews(items: list[tuple[Path, bool]], root: Path = ROOT) -> str:
+    if not items:
+        return "(none)"
+    lines = [f"{'status':<10}  file"]
+    for path, triaged in items:
+        label = "triaged" if triaged else "untriaged"
+        try:
+            display = str(path.relative_to(root))
+        except ValueError:
+            display = path.name
+        lines.append(f"{label:<10}  {display}")
+    return "\n".join(lines)
+
+
 def link_front_matter_list(path: Path, key: str, item_id: str) -> bool:
     """Add `item_id` to a record's `<key>: [...]` front-matter list; returns True if modified."""
     text = path.read_text(encoding="utf-8")
@@ -892,7 +946,7 @@ def main(argv: list[str]) -> int:
             if errors:
                 return 1
             print(f"records: {len(records)} ok (suggestions: {open_suggestions} open)")
-            for note in milestone_notes(records):
+            for note in milestone_notes(records) + review_notes():
                 print(f"records: note: {note}", file=sys.stderr)
             return 0
         if argv[:1] == ["suggest"]:
@@ -901,6 +955,11 @@ def main(argv: list[str]) -> int:
             suggestions = ROOT / "docs/suggestions.md"
             ids = {r.id for r in load_all()}
             print(add_suggestion(suggestions, argv[1], argv[2], ids))
+            return 0
+        if argv[:1] == ["review"]:
+            if argv != ["review", "list"]:
+                raise ValueError("review supports only `review list`")
+            print(format_reviews(review_statuses()))
             return 0
         if len(argv) < 2 or argv[0] not in KINDS:
             print(__doc__, file=sys.stderr)
@@ -973,6 +1032,8 @@ def main(argv: list[str]) -> int:
                     f"review: suggestions box has {open_suggestions} open — triage before closing",
                     file=sys.stderr,
                 )
+            for note in review_notes():
+                print(f"review: {note}", file=sys.stderr)
         elif cmd == "close" and kind is MILESTONE:
             if len(args) != 1:
                 raise ValueError("close takes one MS-NNNN")

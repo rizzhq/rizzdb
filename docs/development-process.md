@@ -45,6 +45,7 @@ fresh session so it begins with clean context.
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
 | Testing guide | `docs/testing.md` | Test tiers, signal-vs-cost placement rules, warm/cold closeout time budgets, and fast-test guidelines |
 | Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close. An engine defect or idea is an issue instead |
+| Independent review | `docs/reviews/YYYY-MM-DD-<reviewer>.md` | Periodic fresh-agent project assessment; triaged once via an appended `## Triage` section (`scripts/records.py review list`, [rules](reviews/README.md)) |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
 Milestones, issues and ADRs are records of the same shape: one file each, named `<id>-<slug>.md`,

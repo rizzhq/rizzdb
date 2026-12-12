@@ -566,6 +566,47 @@ class RecordsTest(unittest.TestCase):
         # `suggest` text containing "--help" as its message body is not hijacked as help.
         self.assertFalse(records._wants_help(["suggest", "ISS-0001", "mentions --help in text"]))
 
+    def test_review_triage_detection_and_list_cli(self) -> None:
+        rev_dir = Path(self.tmp.name) / "reviews"
+        rev_dir.mkdir()
+        (rev_dir / "README.md").write_text("# Reviews\n", encoding="utf-8")
+        (rev_dir / "2026-12-10-triaged.md").write_text(
+            "# Review\n\n## Triage\n\n- Fixed in MS-0001.\n",
+            encoding="utf-8",
+        )
+        (rev_dir / "2026-12-11-fenced.md").write_text(
+            "# Review\n\n```markdown\n## Triage\n```\n",
+            encoding="utf-8",
+        )
+        (rev_dir / "2026-12-12-open.md").write_text(
+            "# Review\n\nFindings without triage.\n",
+            encoding="utf-8",
+        )
+
+        statuses = records.review_statuses(rev_dir)
+        self.assertEqual(
+            [(p.name, ok) for p, ok in statuses],
+            [
+                ("2026-12-10-triaged.md", True),
+                ("2026-12-11-fenced.md", False),
+                ("2026-12-12-open.md", False),
+            ],
+        )
+        notes = records.review_notes(rev_dir)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("2 untriaged review(s)", notes[0])
+        self.assertIn("2026-12-11-fenced.md", notes[0])
+        self.assertIn("2026-12-12-open.md", notes[0])
+
+        formatted = records.format_reviews(statuses, root=Path(self.tmp.name))
+        self.assertIn("triaged     reviews/2026-12-10-triaged.md", formatted)
+        self.assertIn("untriaged   reviews/2026-12-12-open.md", formatted)
+        self.assertEqual(records.format_reviews([]), "(none)")
+
+        self.assertEqual(records.main(["review", "--help"]), 0)
+        self.assertEqual(records.main(["review", "list"]), 0)
+        self.assertEqual(records.main(["review", "bogus"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

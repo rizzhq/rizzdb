@@ -139,3 +139,7 @@ commit `a9ee07b`):
 - External crates in `Cargo.lock`: **130 → ~88–90** (−30%+), duplicate versions **6 → 2** (only `ring`'s `getrandom 0.2` & Windows-only `windows-sys 0.52`).
 - Clean debug build CPU time: **~−75 to −100 unit-secs** (and up to **−170 unit-secs** for embedded/non-TLS builds).
 - Combined with integration test binary consolidation in `ISS-t47s`/`ISS-2jy4`, working `target/debug` drops from **18.0 GiB → ~2–3 GiB**.
+
+## Triage
+
+Triaged and executed in `MS-0018` (`ISS-bkrf`, `ADR-0050`).
