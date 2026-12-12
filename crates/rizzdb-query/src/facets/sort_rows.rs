@@ -359,12 +359,7 @@ fn facet_rows_inner(
 /// Returns `true` when `row` lies strictly after `cursor` under `keys`'s ordering.
 fn is_strictly_after(row: &[Value], cursor: &[Value], keys: &[(ColumnId, crate::Order)]) -> bool {
     for ((v, c), (_, o)) in row.iter().zip(cursor).zip(keys) {
-        let ord = v.cmp(c);
-        let ord = if *o == crate::Order::Desc {
-            ord.reverse()
-        } else {
-            ord
-        };
+        let ord = o.cmp_values(v, c);
         if ord.is_ne() {
             return ord.is_gt();
         }
@@ -474,16 +469,14 @@ fn page_of_candidates_by_columns(
         let (a, b) = (*a as usize, *b as usize);
         for ((c, o), ints) in keys.iter().zip(&ints) {
             let ord = match ints {
-                Some(v) => v[a].cmp(&v[b]),
+                Some(v) => {
+                    let ord = v[a].cmp(&v[b]);
+                    if o.is_desc() { ord.reverse() } else { ord }
+                }
                 None => {
                     let column = layout.column(&batch, *c);
-                    column.get(a).cmp(&column.get(b))
+                    o.cmp_values(&column.get(a), &column.get(b))
                 }
-            };
-            let ord = if *o == crate::Order::Desc {
-                ord.reverse()
-            } else {
-                ord
             };
             if ord.is_ne() {
                 return ord;
@@ -494,13 +487,11 @@ fn page_of_candidates_by_columns(
     let row_is_after = |r: usize, cursor: &[Value]| -> bool {
         for (((c, o), ints), cur) in keys.iter().zip(&ints).zip(cursor) {
             let ord = match (ints, cur) {
-                (Some(v), Value::Int64(cv)) => v[r].cmp(cv),
-                _ => layout.column(&batch, *c).get(r).cmp(cur),
-            };
-            let ord = if *o == crate::Order::Desc {
-                ord.reverse()
-            } else {
-                ord
+                (Some(v), Value::Int64(cv)) => {
+                    let ord = v[r].cmp(cv);
+                    if o.is_desc() { ord.reverse() } else { ord }
+                }
+                _ => o.cmp_values(&layout.column(&batch, *c).get(r), cur),
             };
             if ord.is_ne() {
                 return ord.is_gt();
@@ -590,9 +581,7 @@ fn page_by_values(
         Err(e) => return not_covered(e),
     };
     let mut values = counts.columns.into_iter().next().unwrap_or_default();
-    if order == crate::Order::Desc {
-        values.reverse();
-    }
+    values.sort_by(|a, b| order.cmp_values(&a.0, &b.0));
     if let Some(cursor) = after {
         let lead_after = &cursor[0];
         let tail_after = &cursor[1..];
@@ -602,12 +591,7 @@ fn page_by_values(
             if page.len() >= limit {
                 break;
             }
-            let ord = value.cmp(lead_after);
-            let ord = if order == crate::Order::Desc {
-                ord.reverse()
-            } else {
-                ord
-            };
+            let ord = order.cmp_values(&value, lead_after);
             let bucket_after = match ord {
                 std::cmp::Ordering::Less => continue,
                 std::cmp::Ordering::Equal if tail.is_empty() => continue,
@@ -733,16 +717,15 @@ fn walk_pk_sorted(
     if after.is_some() && keys.len() != pk.len() {
         return Ok(None);
     }
-    let dir = keys[0].1;
+    let desc = keys[0].1.is_desc();
     let matches_pk = pk.iter().zip(keys.iter()).all(|(&pk_col, &(c, o))| {
         c == pk_col
-            && o == dir
+            && o.is_desc() == desc
             && plan.def.columns[pk_col.index()].data_type != rizzdb_core::DataType::Float64
     });
     if !matches_pk {
         return Ok(None);
     }
-    let desc = dir == crate::Order::Desc;
     let range = if let Some(cursor) = after {
         if cursor.iter().any(|v| matches!(v, Value::Null)) {
             return Ok(None);
@@ -877,7 +860,7 @@ fn walk_sorted(
         };
         let mut chosen = None;
         for &m in &candidates {
-            if let Some(reverse) = crate::plan::match_ordered_direction(&i, m, keys) {
+            if let Some(reverse) = crate::plan::match_ordered_direction(&plan.def, &i, m, keys) {
                 chosen = Some((m, reverse));
                 break;
             }
@@ -967,12 +950,7 @@ fn cmp_sort_keys(
     keys: &[(ColumnId, crate::Order)],
 ) -> std::cmp::Ordering {
     for ((x, y), (_, o)) in a.iter().zip(b).zip(keys) {
-        let ord = x.cmp(y);
-        let ord = if *o == crate::Order::Desc {
-            ord.reverse()
-        } else {
-            ord
-        };
+        let ord = o.cmp_values(x, y);
         if ord.is_ne() {
             return ord;
         }
@@ -990,12 +968,7 @@ struct FacetSortItem {
 impl Ord for FacetSortItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         for ((x, y), o) in self.key.iter().zip(&other.key).zip(self.orders.iter()) {
-            let ord = x.cmp(y);
-            let ord = if *o == crate::Order::Desc {
-                ord.reverse()
-            } else {
-                ord
-            };
+            let ord = o.cmp_values(x, y);
             if ord.is_ne() {
                 return ord;
             }

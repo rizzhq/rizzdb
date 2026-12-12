@@ -12,7 +12,7 @@ use rizzdb_core::{ColumnId, DataType, Error, IndexDef, Result, RowId, TableDef, 
 use rizzdb_txn::RoaringBitmap;
 
 use crate::reader::Reader;
-use crate::{AggFunc, Order, ResultSet};
+use crate::{AggFunc, ResultSet};
 
 use super::expr_eval::{
     ExprAggState, apply_post_ops_with_keys, build_agg_base_cols, build_scan_schema, collect_aggs,
@@ -491,7 +491,7 @@ fn order_matches_bm25_desc(
     indexes: &[IndexDef],
     spec: &FtsSpec,
 ) -> bool {
-    if order.order != Order::Desc {
+    if !order.order.is_desc() {
         return false;
     }
     let check_expr = |e: &SqlExpr| -> bool {

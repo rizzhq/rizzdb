@@ -414,20 +414,21 @@ fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
                 other => panic!("expected Explain, got {other:?}"),
             };
 
-        // 1. Forward mixed-direction pushdown: rating DESC, id ASC -> keep=first(5).
+        // 1. Forward mixed-direction pushdown: rating DESC NULLS LAST, id ASC -> keep=first(5)
+        //    (matches nullable `rating DESC` index key encoding, ADR-0029).
         let q_fwd = "SELECT id, rating FROM items \
                      WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
-                     ORDER BY rating DESC, id ASC LIMIT 5";
+                     ORDER BY rating DESC NULLS LAST, id ASC LIMIT 5";
         let plan_fwd = explain(&engine, q_fwd);
         assert!(
             plan_fwd.contains("OrderedIndex idx_cat_mixed") && plan_fwd.contains("keep=first(5)"),
             "storage={storage}: expected idx_cat_mixed keep=first(5), got:\n{plan_fwd}"
         );
 
-        // 2. Exact reverse mixed-direction pushdown: rating ASC, id DESC -> keep=last(5).
+        // 2. Exact reverse mixed-direction pushdown: rating ASC NULLS FIRST, id DESC -> keep=last(5).
         let q_rev = "SELECT id, rating FROM items \
                      WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
-                     ORDER BY rating ASC, id DESC LIMIT 5";
+                     ORDER BY rating ASC NULLS FIRST, id DESC LIMIT 5";
         let plan_rev = explain(&engine, q_rev);
         assert!(
             plan_rev.contains("OrderedIndex idx_cat_mixed") && plan_rev.contains("keep=last(5)"),
@@ -1041,9 +1042,15 @@ fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
                 oa.is_some_and(|a| a < 2 || (a == 2 && ob.is_some_and(|b| b < 500)))
             })
             .collect();
+        let cmp_asc_nl = |x: Option<i64>, y: Option<i64>| match (x, y) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(a), Some(b)) => a.cmp(&b),
+        };
         expected_null.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| a.2.cmp(&b.2))
+            cmp_asc_nl(a.1, b.1)
+                .then_with(|| cmp_asc_nl(a.2, b.2))
                 .then_with(|| a.0.cmp(&b.0))
         });
         assert_eq!(
@@ -1114,6 +1121,237 @@ fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
                 vec![Value::Int64(11), Value::Int64(1)],
                 vec![Value::Int64(11), Value::Int64(2)],
             ]
+        );
+    }
+}
+
+/// PostgreSQL `ORDER BY` NULL ordering (`ASC` -> `NULLS LAST`, `DESC` -> `NULLS FIRST`, explicit
+/// `NULLS FIRST`/`NULLS LAST`, multi-column tie-breakers, `LIMIT`/`OFFSET`, `GROUP BY`, `UNION`,
+/// and `TopK` heap) plus ordered-index pushdown rules for nullable vs `NOT NULL` columns across
+/// both `row` and `column` storage (ADR-0029).
+#[test]
+fn order_by_nulls_first_last_and_index_pushdown() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(4242)),
+            EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Lsm,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE t (
+                    id INT PRIMARY KEY,
+                    v INT,
+                    nn INT NOT NULL,
+                    grp TEXT
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO t VALUES
+                (1, 20, 20, 'a'),
+                (2, NULL, 10, NULL),
+                (3, 10, 30, 'b'),
+                (4, NULL, 40, 'a'),
+                (5, 30, 50, NULL)",
+        )
+        .unwrap();
+
+        let ids = |sql: &str| -> Vec<i64> {
+            let SqlResult::Query(rs) = execute_sql(&engine, sql).unwrap() else {
+                panic!("expected rows for {sql}");
+            };
+            rs.to_rows()
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(v) => v,
+                    ref other => panic!("expected Int64 id, got {other:?}"),
+                })
+                .collect()
+        };
+
+        // Check every SQL syntax variant both before and after creating ASC/DESC ordered indexes.
+        for phase in ["no_index", "with_indexes"] {
+            if phase == "with_indexes" {
+                execute_sql(&engine, "CREATE INDEX idx_v_asc ON t USING ORDERED (v, id)").unwrap();
+                execute_sql(
+                    &engine,
+                    "CREATE INDEX idx_nn_asc ON t USING ORDERED (nn, id)",
+                )
+                .unwrap();
+                wait_ordered_indexes_ready(&engine, "t");
+            }
+
+            // PostgreSQL defaults: ASC -> NULLS LAST, DESC -> NULLS FIRST.
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v, id"),
+                vec![3, 1, 5, 2, 4],
+                "{storage}/{phase}: bare ORDER BY v"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v ASC, id ASC"),
+                vec![3, 1, 5, 2, 4],
+                "{storage}/{phase}: ORDER BY v ASC"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v DESC, id ASC"),
+                vec![2, 4, 5, 1, 3],
+                "{storage}/{phase}: ORDER BY v DESC"
+            );
+
+            // Explicit NULLS FIRST / NULLS LAST (with and without ASC/DESC).
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v NULLS FIRST, id ASC"),
+                vec![2, 4, 3, 1, 5],
+                "{storage}/{phase}: bare NULLS FIRST"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v NULLS LAST, id ASC"),
+                vec![3, 1, 5, 2, 4],
+                "{storage}/{phase}: bare NULLS LAST"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v ASC NULLS FIRST, id ASC"),
+                vec![2, 4, 3, 1, 5],
+                "{storage}/{phase}: ASC NULLS FIRST"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v ASC NULLS LAST, id ASC"),
+                vec![3, 1, 5, 2, 4],
+                "{storage}/{phase}: ASC NULLS LAST"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v DESC NULLS FIRST, id ASC"),
+                vec![2, 4, 5, 1, 3],
+                "{storage}/{phase}: DESC NULLS FIRST"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v DESC NULLS LAST, id ASC"),
+                vec![5, 1, 3, 2, 4],
+                "{storage}/{phase}: DESC NULLS LAST"
+            );
+
+            // LIMIT / OFFSET (exercises TopK and ordered-index pushdown).
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v ASC, id ASC LIMIT 3"),
+                vec![3, 1, 5],
+                "{storage}/{phase}: ASC LIMIT 3"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v ASC NULLS FIRST, id ASC LIMIT 3"),
+                vec![2, 4, 3],
+                "{storage}/{phase}: ASC NULLS FIRST LIMIT 3"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v DESC, id ASC LIMIT 3"),
+                vec![2, 4, 5],
+                "{storage}/{phase}: DESC LIMIT 3"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v DESC NULLS LAST, id ASC LIMIT 3"),
+                vec![5, 1, 3],
+                "{storage}/{phase}: DESC NULLS LAST LIMIT 3"
+            );
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY v DESC, id ASC LIMIT 2 OFFSET 1"),
+                vec![4, 5],
+                "{storage}/{phase}: DESC LIMIT 2 OFFSET 1"
+            );
+
+            // Secondary nullable sort key tie-breaker.
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY grp ASC, v DESC NULLS LAST, id ASC"),
+                vec![1, 4, 3, 5, 2],
+                "{storage}/{phase}: multi-column nullable sort"
+            );
+
+            // GROUP BY + ORDER BY NULL ordering.
+            let SqlResult::Query(grp_rs) = execute_sql(
+                &engine,
+                "SELECT grp, COUNT(*) FROM t GROUP BY grp ORDER BY grp ASC",
+            )
+            .unwrap() else {
+                panic!("expected rows");
+            };
+            assert_eq!(
+                grp_rs.to_rows(),
+                vec![
+                    vec![Value::text("a"), Value::Int64(2)],
+                    vec![Value::text("b"), Value::Int64(1)],
+                    vec![Value::Null, Value::Int64(2)],
+                ],
+                "{storage}/{phase}: GROUP BY ORDER BY ASC"
+            );
+
+            // UNION + ORDER BY NULLS FIRST / LAST.
+            let SqlResult::Query(u_rs) = execute_sql(
+                &engine,
+                "SELECT v FROM t WHERE id <= 3 UNION ALL SELECT v FROM t WHERE id > 3 ORDER BY v DESC NULLS LAST",
+            )
+            .unwrap() else {
+                panic!("expected rows");
+            };
+            assert_eq!(
+                u_rs.to_rows(),
+                vec![
+                    vec![Value::Int64(30)],
+                    vec![Value::Int64(20)],
+                    vec![Value::Int64(10)],
+                    vec![Value::Null],
+                    vec![Value::Null],
+                ],
+                "{storage}/{phase}: UNION ALL DESC NULLS LAST"
+            );
+        }
+
+        // Verify ordered-index pushdown rules (ADR-0029):
+        // - NOT NULL column `nn` pushes down for both SQL defaults (ASC NULLS LAST & DESC NULLS FIRST).
+        // - Nullable column `v` (index ASC stores NULL first) pushes down for ASC NULLS FIRST and
+        //   DESC NULLS LAST (reverse scan), but must NOT push down for ASC NULLS LAST or DESC NULLS FIRST.
+        let explain = |sql: &str| -> String {
+            let SqlResult::Explain(p) = execute_sql(&engine, &format!("EXPLAIN {sql}")).unwrap()
+            else {
+                panic!("expected EXPLAIN for {sql}");
+            };
+            p
+        };
+        let p_nn_asc = explain("SELECT id, nn FROM t ORDER BY nn ASC, id ASC LIMIT 2");
+        assert!(
+            p_nn_asc.contains("OrderedIndex idx_nn_asc") && p_nn_asc.contains("keep=first(2)"),
+            "{storage}: expected NOT NULL ASC pushdown, got:\n{p_nn_asc}"
+        );
+        let p_nn_desc = explain("SELECT id, nn FROM t ORDER BY nn DESC, id DESC LIMIT 2");
+        assert!(
+            p_nn_desc.contains("OrderedIndex idx_nn_asc") && p_nn_desc.contains("keep=last(2)"),
+            "{storage}: expected NOT NULL DESC reverse pushdown, got:\n{p_nn_desc}"
+        );
+        let p_v_nf = explain("SELECT id, v FROM t ORDER BY v ASC NULLS FIRST, id ASC LIMIT 2");
+        assert!(
+            p_v_nf.contains("OrderedIndex idx_v_asc") && p_v_nf.contains("keep=first(2)"),
+            "{storage}: expected nullable ASC NULLS FIRST pushdown, got:\n{p_v_nf}"
+        );
+        let p_v_desc_nl =
+            explain("SELECT id, v FROM t ORDER BY v DESC NULLS LAST, id DESC LIMIT 2");
+        assert!(
+            p_v_desc_nl.contains("OrderedIndex idx_v_asc") && p_v_desc_nl.contains("keep=last(2)"),
+            "{storage}: expected nullable DESC NULLS LAST reverse pushdown, got:\n{p_v_desc_nl}"
+        );
+        let p_v_asc_default = explain("SELECT id, v FROM t ORDER BY v ASC, id ASC LIMIT 2");
+        assert!(
+            !p_v_asc_default.contains("keep=first(2)") && !p_v_asc_default.contains("keep=last(2)"),
+            "{storage}: nullable ASC NULLS LAST must not push down to ASC NULLS FIRST index, got:\n{p_v_asc_default}"
+        );
+        let p_v_desc_default = explain("SELECT id, v FROM t ORDER BY v DESC, id DESC LIMIT 2");
+        assert!(
+            !p_v_desc_default.contains("keep=first(2)")
+                && !p_v_desc_default.contains("keep=last(2)"),
+            "{storage}: nullable DESC NULLS FIRST must not push down to ASC index reverse scan, got:\n{p_v_desc_default}"
         );
     }
 }

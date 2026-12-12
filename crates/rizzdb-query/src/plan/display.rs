@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use rizzdb_core::{ColumnId, Result, TableDef, Value};
 
-use crate::{BoundExpr, Order};
+use crate::BoundExpr;
 
 use super::pk_keyset::{row_scan, usable_conjuncts};
 use super::{ExtremeSource, Plan, Scan, full_scan, position_name};
@@ -108,7 +108,7 @@ impl fmt::Display for Plan {
                 .order_by
                 .iter()
                 .map(|(i, o)| {
-                    let dir = if *o == Order::Desc { "desc" } else { "asc" };
+                    let dir = o.label();
                     format!("{} {dir}", q.output[*i].0)
                 })
                 .collect();

@@ -61,7 +61,51 @@ for line in sys.stdin:
             conn.execute(req["sql"])
             print(json.dumps({"ok": True}), flush=True)
         elif cmd == "query":
-            cur = conn.execute(req["sql"])
+            import re as _re
+            def _pg_order_for_sqlite(q):
+                out, i, n = [], 0, len(q)
+                for m in _re.finditer(r"\bORDER\s+BY\s+", q, _re.I):
+                    if m.start() < i:
+                        continue
+                    out.append(q[i:m.end()])
+                    j, depth, items, start = m.end(), 0, [], m.end()
+                    while j < n:
+                        ch = q[j]
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            if depth == 0:
+                                break
+                            depth -= 1
+                        elif depth == 0:
+                            if ch == ";":
+                                break
+                            if ch == ",":
+                                items.append(q[start:j].strip())
+                                start = j + 1
+                            elif _re.match(r"(?i)(?:LIMIT|OFFSET|UNION|INTERSECT|EXCEPT)\b", q[j:]) and (j == m.end() or not q[j - 1].isalnum()):
+                                break
+                        j += 1
+                    tail = q[start:j].strip()
+                    if tail:
+                        items.append(tail)
+                    rewritten = []
+                    for it in items:
+                        if _re.search(r"\bNULLS\s+(FIRST|LAST)\s*$", it, _re.I):
+                            rewritten.append(it)
+                        elif _re.search(r"\bDESC\s*$", it, _re.I):
+                            rewritten.append(it + " NULLS FIRST")
+                        elif _re.search(r"\bASC\s*$", it, _re.I):
+                            rewritten.append(it + " NULLS LAST")
+                        else:
+                            rewritten.append(it + " ASC NULLS LAST")
+                    out.append(", ".join(rewritten))
+                    if j < n and q[j].isalnum():
+                        out.append(" ")
+                    i = j
+                out.append(q[i:])
+                return "".join(out)
+            cur = conn.execute(_pg_order_for_sqlite(req["sql"]))
             cols = [d[0] for d in (cur.description or [])]
             rows = []
             for r in cur.fetchall():

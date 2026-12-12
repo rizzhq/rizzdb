@@ -312,7 +312,7 @@ fn randomized_sql_matches_reference_model() {
                     .agg(sum("v"))
                     .agg(min("v"))
                     .agg(max("v"))
-                    .order_by("grp", Order::Asc);
+                    .order_by("grp", Order::AscNullsLast);
                 if let Some(n) = lim {
                     q = q.limit(n);
                 }
@@ -320,7 +320,7 @@ fn randomized_sql_matches_reference_model() {
             } else {
                 let desc = rng.gen_range(2) == 0;
                 let dir_sql = if desc { "DESC" } else { "ASC" };
-                let dir = if desc { Order::Desc } else { Order::Asc };
+                let dir = Order::sql_default(desc);
                 let lim_sql = lim.map_or_else(String::new, |n| format!(" LIMIT {n}"));
                 let sql = format!(
                     "SELECT id, grp, v FROM t WHERE {pred_sql} ORDER BY id {dir_sql}{lim_sql}"
@@ -426,7 +426,50 @@ fn sql_differential_against_sqlite() {
 
     // Execute on SQLite 3 via Python stdlib sqlite3 (zero extra Rust dependencies).
     let py = r#"
-import json, sqlite3, sys
+import json, re, sqlite3, sys
+def _pg_order_for_sqlite(q):
+    out, i, n = [], 0, len(q)
+    for m in re.finditer(r"\bORDER\s+BY\s+", q, re.I):
+        if m.start() < i:
+            continue
+        out.append(q[i:m.end()])
+        j, depth, items, start = m.end(), 0, [], m.end()
+        while j < n:
+            ch = q[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                if ch == ";":
+                    break
+                if ch == ",":
+                    items.append(q[start:j].strip())
+                    start = j + 1
+                elif re.match(r"(?i)(?:LIMIT|OFFSET|UNION|INTERSECT|EXCEPT)\b", q[j:]) and (j == m.end() or not q[j - 1].isalnum()):
+                    break
+            j += 1
+        tail = q[start:j].strip()
+        if tail:
+            items.append(tail)
+        rewritten = []
+        for it in items:
+            if re.search(r"\bNULLS\s+(FIRST|LAST)\s*$", it, re.I):
+                rewritten.append(it)
+            elif re.search(r"\bDESC\s*$", it, re.I):
+                rewritten.append(it + " NULLS FIRST")
+            elif re.search(r"\bASC\s*$", it, re.I):
+                rewritten.append(it + " NULLS LAST")
+            else:
+                rewritten.append(it + " ASC NULLS LAST")
+        out.append(", ".join(rewritten))
+        if j < n and q[j].isalnum():
+            out.append(" ")
+        i = j
+    out.append(q[i:])
+    return "".join(out)
 payload = json.loads(sys.stdin.read())
 conn = sqlite3.connect(":memory:")
 cur = conn.cursor()
@@ -435,7 +478,7 @@ for stmt in payload["setup"]:
     cur.execute(stmt)
 out = []
 for q in payload["queries"]:
-    cur.execute(q)
+    cur.execute(_pg_order_for_sqlite(q))
     rows = []
     for r in cur.fetchall():
         rows.append(["NULL" if v is None else str(v) for v in r])

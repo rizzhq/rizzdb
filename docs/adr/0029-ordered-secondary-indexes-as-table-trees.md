@@ -5,6 +5,7 @@ status: accepted
 created: 2026-11-16
 amended-by: [ADR-0041]
 note: "(Phase 23); amended in Phase 29a (another format is `UnsupportedFormat`); (Phase 29c: the ordered core in `rizzdb-index`)"
+issues: [ISS-mstp]
 ---
 
 # ADR-0029 — Ordered secondary indexes as trees of the table
@@ -206,4 +207,17 @@ Decision 2 (run value format): entries-format index runs (`Tree::Index`) now wri
 (`ADR-0014` amendment of 2026-12-07) with key-prefix compression and optional LZ4 block
 compression, omitting the redundant 8-byte owner value on index puts (reconstructed from the
 entry key's trailing 8 big-endian `RowId` sequence bytes).
+
+### 2026-12-12, ISS-mstp
+
+`Order` (`crates/rizzdb-core/src/ast.rs`) now carries explicit `NULL` placement via four variants:
+`Asc` (`ASC NULLS FIRST`), `Desc` (`DESC NULLS LAST`), `AscNullsLast` (`ASC NULLS LAST`), and
+`DescNullsFirst` (`DESC NULLS FIRST`). SQL `ORDER BY` parses optional `NULLS FIRST` / `NULLS LAST`
+and defaults to PostgreSQL semantics (`ASC` → `AscNullsLast`, `DESC` → `DescNullsFirst`), while
+Rust `Query` builders and `facet_rows` keep `Order::Asc` / `Order::Desc` matching `Value::Ord`.
+Because `key.rs` encodes nullable ordered-index columns with `NULL_MARK = 0x00` first in `ASC` and
+bitwise-inverted `0xFF` last in `DESC`, `match_ordered_direction` (`crates/rizzdb-query/src/plan/ordered.rs`)
+pushes down `ORDER BY ... LIMIT` on a nullable index column only when the scan direction's
+byte-encoded `NULL` placement matches the requested `NULLS FIRST`/`NULLS LAST` (`NOT NULL` index
+and primary-key columns match both).
 

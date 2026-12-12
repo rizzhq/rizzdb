@@ -64,6 +64,33 @@ pub(crate) fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
     }
 }
 
+/// Compares slots `i` and `j` of `col` under [`crate::Order`] (`ASC`/`DESC` and
+/// `NULLS FIRST`/`NULLS LAST`).
+#[inline]
+pub(crate) fn cmp_slots_order(col: &Column, i: usize, j: usize, order: crate::Order) -> Ordering {
+    match (col.validity()[i], col.validity()[j]) {
+        (false, false) => Ordering::Equal,
+        (false, true) => {
+            if order.nulls_first() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (true, false) => {
+            if order.nulls_first() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (true, true) => {
+            let o = cmp_slots(col, i, j);
+            if order.is_desc() { o.reverse() } else { o }
+        }
+    }
+}
+
 /// Typed `column op literal` (no per-row `Value`); `None` for unsupported type pairs.
 fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
     fn map<T>(v: &[T], valid: &[bool], f: impl Fn(&T) -> Ordering, op: CmpOp) -> Vec<Tri> {

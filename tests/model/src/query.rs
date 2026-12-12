@@ -214,12 +214,7 @@ impl Acc {
 /// Compares two output rows by the sort keys.
 fn compare(a: &[Value], b: &[Value], keys: &[(usize, Order)]) -> Ordering {
     for (i, order) in keys {
-        let o = a[*i].cmp(&b[*i]);
-        let o = if *order == Order::Desc {
-            o.reverse()
-        } else {
-            o
-        };
+        let o = order.cmp_values(&a[*i], &b[*i]);
         if o != Ordering::Equal {
             return o;
         }

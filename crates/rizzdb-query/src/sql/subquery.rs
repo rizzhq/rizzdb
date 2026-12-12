@@ -964,11 +964,7 @@ fn exec_union_in_virtual<R: Reader>(
         }
         rows.sort_by(|a, b| {
             for &(idx, order) in &keys {
-                let ord = a[idx].cmp(&b[idx]);
-                let ord = match order {
-                    crate::Order::Asc => ord,
-                    crate::Order::Desc => ord.reverse(),
-                };
+                let ord = order.cmp_values(&a[idx], &b[idx]);
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
