@@ -1,0 +1,914 @@
+//! End-to-end tests for implicit transaction atomicity across pgwire Simple Query batches and
+//! Extended Query pipelines, covering row and column storage, Flush vs. Sync, parse/bind/constraint
+//! failures, non-transactional statement guards, cancellation, disconnect, explicit transaction
+//! controls, connection reuse, and restart durability.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use rizzdb::Database;
+use rizzdb_server::{Server, ServerConfig};
+
+#[derive(Debug)]
+struct WireMsg {
+    tag: u8,
+    body: Vec<u8>,
+}
+
+struct WireClient {
+    stream: TcpStream,
+    backend_key: Option<(u32, u32)>,
+}
+
+impl WireClient {
+    fn connect(addr: SocketAddr) -> Self {
+        let tcp = TcpStream::connect(addr).expect("connect");
+        tcp.set_nodelay(true).expect("nodelay");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut client = Self {
+            stream: tcp,
+            backend_key: None,
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&196_608_i32.to_be_bytes());
+        payload.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
+        let len = (payload.len() + 4) as i32;
+        client.stream.write_all(&len.to_be_bytes()).expect("len");
+        client.stream.write_all(&payload).expect("payload");
+        client.stream.flush().expect("flush");
+        loop {
+            let msg = client.read_msg().expect("startup msg");
+            match msg.tag {
+                b'K' => {
+                    let pid = u32::from_be_bytes(msg.body[0..4].try_into().expect("pid"));
+                    let key = u32::from_be_bytes(msg.body[4..8].try_into().expect("key"));
+                    client.backend_key = Some((pid, key));
+                }
+                b'Z' => break,
+                b'E' => panic!("startup failed: {}", error_code_and_msg(&msg.body)),
+                _ => {}
+            }
+        }
+        client
+    }
+
+    fn send_msg(&mut self, tag: u8, body: &[u8]) {
+        let len = (body.len() + 4) as i32;
+        self.stream.write_all(&[tag]).expect("tag");
+        self.stream.write_all(&len.to_be_bytes()).expect("len");
+        self.stream.write_all(body).expect("body");
+    }
+
+    fn flush(&mut self) {
+        self.stream.flush().expect("flush");
+    }
+
+    fn read_msg(&mut self) -> std::io::Result<WireMsg> {
+        let mut hdr = [0u8; 5];
+        self.stream.read_exact(&mut hdr)?;
+        let tag = hdr[0];
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        self.stream.read_exact(&mut body)?;
+        Ok(WireMsg { tag, body })
+    }
+
+    fn read_until_ready(&mut self) -> (Vec<WireMsg>, u8) {
+        let mut out = Vec::new();
+        loop {
+            let msg = self.read_msg().expect("read msg");
+            if msg.tag == b'Z' {
+                return (out, msg.body[0]);
+            }
+            out.push(msg);
+        }
+    }
+
+    fn simple_query(&mut self, sql: &str) -> (Vec<WireMsg>, u8) {
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        self.send_msg(b'Q', &body);
+        self.flush();
+        self.read_until_ready()
+    }
+
+    fn send_parse(&mut self, name: &str, sql: &str, oids: &[i32]) {
+        let mut body = Vec::new();
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&(oids.len() as i16).to_be_bytes());
+        for &oid in oids {
+            body.extend_from_slice(&oid.to_be_bytes());
+        }
+        self.send_msg(b'P', &body);
+    }
+
+    fn send_bind(
+        &mut self,
+        portal: &str,
+        stmt: &str,
+        param_fmts: &[i16],
+        params: &[Option<&[u8]>],
+        result_fmts: &[i16],
+    ) {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&(param_fmts.len() as i16).to_be_bytes());
+        for &f in param_fmts {
+            body.extend_from_slice(&f.to_be_bytes());
+        }
+        body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for p in params {
+            match p {
+                None => body.extend_from_slice(&(-1_i32).to_be_bytes()),
+                Some(bytes) => {
+                    body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+            }
+        }
+        body.extend_from_slice(&(result_fmts.len() as i16).to_be_bytes());
+        for &f in result_fmts {
+            body.extend_from_slice(&f.to_be_bytes());
+        }
+        self.send_msg(b'B', &body);
+    }
+
+    fn send_describe(&mut self, kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        self.send_msg(b'D', &body);
+    }
+
+    fn send_execute(&mut self, portal: &str, max_rows: i32) {
+        let mut body = portal.as_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(&max_rows.to_be_bytes());
+        self.send_msg(b'E', &body);
+    }
+
+    fn send_flush(&mut self) {
+        self.send_msg(b'H', &[]);
+        self.flush();
+    }
+
+    fn send_sync(&mut self) {
+        self.send_msg(b'S', &[]);
+        self.flush();
+    }
+
+    fn send_exec_unnamed(&mut self, sql: &str) {
+        self.send_parse("", sql, &[]);
+        self.send_bind("", "", &[], &[], &[]);
+        self.send_describe(b'P', "");
+        self.send_execute("", 0);
+    }
+
+    fn query_ids(&mut self, table: &str) -> Vec<i64> {
+        let (msgs, status) = self.simple_query(&format!("SELECT id FROM {table} ORDER BY id"));
+        assert_eq!(status, b'I', "observer query must stay idle");
+        assert!(
+            error_sqlstate(&msgs).is_none(),
+            "observer query failed: {msgs:?}"
+        );
+        data_rows(&msgs)
+            .into_iter()
+            .map(|r| {
+                std::str::from_utf8(r[0].as_deref().expect("non-null id"))
+                    .expect("utf8")
+                    .parse::<i64>()
+                    .expect("i64")
+            })
+            .collect()
+    }
+
+    fn terminate(mut self) {
+        self.send_msg(b'X', &[]);
+        self.flush();
+    }
+}
+
+fn error_code_and_msg(body: &[u8]) -> String {
+    let mut i = 0;
+    let mut code = String::new();
+    let mut msg = String::new();
+    while i < body.len() && body[i] != 0 {
+        let kind = body[i];
+        i += 1;
+        let end = body[i..].iter().position(|&b| b == 0).expect("nul");
+        let val = String::from_utf8_lossy(&body[i..i + end]).into_owned();
+        i += end + 1;
+        if kind == b'C' {
+            code = val;
+        } else if kind == b'M' {
+            msg = val;
+        }
+    }
+    format!("{code}: {msg}")
+}
+
+fn error_sqlstate(msgs: &[WireMsg]) -> Option<String> {
+    msgs.iter().find(|m| m.tag == b'E').map(|m| {
+        let mut i = 0;
+        while i < m.body.len() && m.body[i] != 0 {
+            let kind = m.body[i];
+            i += 1;
+            let end = m.body[i..].iter().position(|&b| b == 0).expect("nul");
+            let val = String::from_utf8_lossy(&m.body[i..i + end]).into_owned();
+            i += end + 1;
+            if kind == b'C' {
+                return val;
+            }
+        }
+        String::new()
+    })
+}
+
+fn data_rows(msgs: &[WireMsg]) -> Vec<Vec<Option<Vec<u8>>>> {
+    msgs.iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| {
+            let n = i16::from_be_bytes([m.body[0], m.body[1]]) as usize;
+            let mut off = 2;
+            let mut cells = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = i32::from_be_bytes(m.body[off..off + 4].try_into().expect("len"));
+                off += 4;
+                if len < 0 {
+                    cells.push(None);
+                } else {
+                    let len = len as usize;
+                    cells.push(Some(m.body[off..off + len].to_vec()));
+                    off += len;
+                }
+            }
+            cells
+        })
+        .collect()
+}
+
+fn send_cancel_request(addr: SocketAddr, pid: u32, secret_key: u32) {
+    let mut tcp = TcpStream::connect(addr).expect("connect cancel");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let mut pkt = Vec::with_capacity(16);
+    pkt.extend_from_slice(&16_i32.to_be_bytes());
+    pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+    pkt.extend_from_slice(&pid.to_be_bytes());
+    pkt.extend_from_slice(&secret_key.to_be_bytes());
+    tcp.write_all(&pkt).expect("write cancel");
+    tcp.flush().expect("flush cancel");
+    // The server handles CancelRequest synchronously and immediately closes the connection,
+    // so reading until EOF deterministically synchronizes without sleeping.
+    let mut buf = [0u8; 1];
+    let _ = tcp.read(&mut buf);
+}
+
+#[test]
+fn simple_query_implicit_txn_atomicity_row_and_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create(dir.path()).expect("create");
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                allow_maintenance: true,
+                ..Default::default()
+            },
+        )
+        .expect("start");
+        let addr = handle.local_addr();
+        let mut w = WireClient::connect(addr);
+        let mut obs = WireClient::connect(addr);
+
+        for layout in ["row", "column"] {
+            let t = format!("ledger_sq_{layout}");
+            let (msgs, status) = w.simple_query(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, qty INT CHECK (qty > 0)) WITH (storage = '{layout}')"
+            ));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+
+            // 1. Multi-statement batch success commits both rows atomically.
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (1, 1); INSERT INTO {t} VALUES (2, 1);"
+            ));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 2. Duplicate PK on 2nd statement rolls back 1st statement (no partial write).
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (10, 1); INSERT INTO {t} VALUES (10, 1);"
+            ));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 3. CHECK failure on 2nd statement rolls back 1st statement.
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (11, 1); INSERT INTO {t} VALUES (12, -1);"
+            ));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23514"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 4. Parse error on 2nd statement rolls back 1st statement.
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (13, 1); SELECT * FROM (BROKEN;"
+            ));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42601"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 5. Read-your-writes inside batch, followed by constraint failure -> rolled back.
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (14, 1); SELECT id FROM {t} WHERE id = 14; INSERT INTO {t} VALUES (14, 1);"
+            ));
+            assert_eq!(status, b'I');
+            assert_eq!(data_rows(&msgs), vec![vec![Some(b"14".to_vec())]]);
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 6. Statements that cannot join an implicit group fail with 25001/25P01 before
+            // committing prior writes.
+            let bad_ddl_tbl = format!("never_created_{layout}");
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (15, 1); CREATE TABLE {bad_ddl_tbl} (id INT PRIMARY KEY);"
+            ));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+            let (probe_msgs, _) = obs.simple_query(&format!("SELECT * FROM {bad_ddl_tbl}"));
+            assert_eq!(error_sqlstate(&probe_msgs).as_deref(), Some("42P01"));
+
+            let (msgs, status) =
+                w.simple_query(&format!("INSERT INTO {t} VALUES (16, 1); CHECKPOINT;"));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            let (msgs, status) =
+                w.simple_query(&format!("INSERT INTO {t} VALUES (17, 1); DISCARD ALL;"));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            let (msgs, status) =
+                w.simple_query(&format!("INSERT INTO {t} VALUES (18, 1); SAVEPOINT s;"));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25P01"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 7. Explicit rollback control: BEGIN + duplicate pair -> 'E' -> ROLLBACK -> 'I'.
+            let (_, status) = w.simple_query("BEGIN");
+            assert_eq!(status, b'T');
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (20, 1); INSERT INTO {t} VALUES (20, 1);"
+            ));
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            let (_, status) = w.simple_query("ROLLBACK");
+            assert_eq!(status, b'I');
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+
+            // 8. Explicit commit inside batch commits earlier group; later implicit group rolls back.
+            let (msgs, status) = w.simple_query(&format!(
+                "BEGIN; INSERT INTO {t} VALUES (3, 1); COMMIT; INSERT INTO {t} VALUES (21, 1); INSERT INTO {t} VALUES (21, 1);"
+            ));
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            assert_eq!(obs.query_ids(&t), vec![1, 2, 3]);
+
+            // 9. BEGIN after implicit DML promotes the implicit txn to explicit.
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (22, 1); BEGIN; INSERT INTO {t} VALUES (23, 1);"
+            ));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 2, 3]);
+            let (_, status) = w.simple_query("ROLLBACK");
+            assert_eq!(status, b'I');
+            assert_eq!(obs.query_ids(&t), vec![1, 2, 3]);
+
+            // 10. Explicit COMMIT/ROLLBACK on implicit group & connection reuse.
+            let (msgs, status) = w.simple_query(&format!(
+                "INSERT INTO {t} VALUES (4, 1); COMMIT; INSERT INTO {t} VALUES (24, 1); ROLLBACK;"
+            ));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 2, 3, 4]);
+
+            let (msgs, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (5, 1)"));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 2, 3, 4, 5]);
+        }
+
+        w.terminate();
+        obs.terminate();
+        handle.shutdown().expect("shutdown");
+    }
+
+    // Restart durability verification across both layouts.
+    let db = Database::open(dir.path()).expect("reopen");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("restart");
+    let mut obs = WireClient::connect(handle.local_addr());
+    for layout in ["row", "column"] {
+        assert_eq!(
+            obs.query_ids(&format!("ledger_sq_{layout}")),
+            vec![1, 2, 3, 4, 5],
+            "reopened {layout} table must match committed rows"
+        );
+    }
+    obs.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn extended_query_pipeline_atomicity_flush_sync_and_controls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create(dir.path()).expect("create");
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("start");
+        let addr = handle.local_addr();
+        let mut w = WireClient::connect(addr);
+        let mut obs = WireClient::connect(addr);
+
+        for layout in ["row", "column"] {
+            let t = format!("ledger_ext_{layout}");
+            let (msgs, status) = w.simple_query(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, qty INT CHECK (qty > 0)) WITH (storage = '{layout}')"
+            ));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+
+            // 1. Pipeline duplicate pair without intervening Sync rolls back 1st insert.
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (1, 1)"));
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (1, 1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // 2. Flush ('H') delivers read-your-writes without committing; subsequent failure rolls back.
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (1, 1)"));
+            w.send_exec_unnamed(&format!("SELECT id FROM {t} ORDER BY id"));
+            w.send_flush();
+            let mut flush_msgs = Vec::new();
+            loop {
+                let m = w.read_msg().expect("flush reply");
+                let is_second_complete =
+                    m.tag == b'C' && flush_msgs.iter().any(|prev: &WireMsg| prev.tag == b'C');
+                flush_msgs.push(m);
+                if is_second_complete {
+                    break;
+                }
+            }
+            assert_eq!(data_rows(&flush_msgs), vec![vec![Some(b"1".to_vec())]]);
+            assert_eq!(
+                obs.query_ids(&t),
+                Vec::<i64>::new(),
+                "Flush must not commit implicit pipeline writes"
+            );
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (1, 1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // 3. Parse error mid-pipeline rolls back earlier executed insert.
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (2, 1)"));
+            w.send_parse("bad_parse", "SELECT * FROM (BROKEN", &[]);
+            w.send_bind("", "bad_parse", &[], &[], &[]);
+            w.send_execute("", 0);
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42601"));
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // 4. Bind error mid-pipeline rolls back earlier executed insert.
+            w.send_parse(
+                "param_ins",
+                &format!("INSERT INTO {t} VALUES ($1, 1)"),
+                &[23],
+            );
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (3, 1)"));
+            w.send_bind("", "param_ins", &[0], &[Some(b"not_an_int")], &[]);
+            w.send_execute("", 0);
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("22P02"));
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // 5. Non-transactional DDL mid-pipeline fails with 25001 and rolls back prior insert.
+            let bad_tbl = format!("pipe_never_{layout}");
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (4, 1)"));
+            w.send_exec_unnamed(&format!("CREATE TABLE {bad_tbl} (id INT PRIMARY KEY)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+            let (probe_msgs, _) = obs.simple_query(&format!("SELECT * FROM {bad_tbl}"));
+            assert_eq!(error_sqlstate(&probe_msgs).as_deref(), Some("42P01"));
+
+            // 6. Split-Sync control: first group commits at Sync; later duplicate fails independently.
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (1, 1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1]);
+
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (1, 1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+            assert_eq!(obs.query_ids(&t), vec![1]);
+
+            // 7. Explicit BEGIN + pipeline failure -> 'E' -> ROLLBACK -> 'I'.
+            w.send_exec_unnamed("BEGIN");
+            w.send_sync();
+            let (_, status) = w.read_until_ready();
+            assert_eq!(status, b'T');
+
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (2, 1)"));
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (2, 1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+
+            w.send_exec_unnamed("ROLLBACK");
+            w.send_sync();
+            let (_, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(obs.query_ids(&t), vec![1]);
+
+            // 8. Successful multi-statement pipeline commits all writes at Sync on the reused conn.
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (2, 1)"));
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (3, 1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 2, 3]);
+        }
+
+        w.terminate();
+        obs.terminate();
+        handle.shutdown().expect("shutdown");
+    }
+
+    // Restart durability verification across both layouts.
+    let db = Database::open(dir.path()).expect("reopen");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("restart");
+    let mut obs = WireClient::connect(handle.local_addr());
+    for layout in ["row", "column"] {
+        assert_eq!(
+            obs.query_ids(&format!("ledger_ext_{layout}")),
+            vec![1, 2, 3],
+            "reopened {layout} table must preserve split-Sync and pipeline commits only"
+        );
+    }
+    obs.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn implicit_txn_cancellation_and_disconnect_roll_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create(dir.path()).expect("create");
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("start");
+        let addr = handle.local_addr();
+        let mut obs = WireClient::connect(addr);
+
+        for layout in ["row", "column"] {
+            let t = format!("ledger_cd_{layout}");
+            let (msgs, status) = obs.simple_query(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, qty INT CHECK (qty > 0)) WITH (storage = '{layout}')"
+            ));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+
+            // 1. Abrupt disconnect after Flush without Sync rolls back implicit pipeline writes.
+            {
+                let mut c = WireClient::connect(addr);
+                c.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (100, 1)"));
+                c.send_flush();
+                loop {
+                    if c.read_msg().expect("reply").tag == b'C' {
+                        break;
+                    }
+                }
+                // Drop TCP connection without sending Sync.
+            }
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // 2. Graceful Terminate ('X') after Flush without Sync rolls back implicit writes.
+            {
+                let mut c = WireClient::connect(addr);
+                c.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (101, 1)"));
+                c.send_flush();
+                loop {
+                    if c.read_msg().expect("reply").tag == b'C' {
+                        break;
+                    }
+                }
+                c.terminate();
+            }
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // 3. CancelRequest during an open implicit pipeline aborts and rolls back at Sync
+            // with SQLSTATE 57014, leaving the connection idle and reusable.
+            let mut c = WireClient::connect(addr);
+            let (pid, key) = c.backend_key.expect("BackendKeyData");
+            c.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (102, 1)"));
+            c.send_flush();
+            loop {
+                if c.read_msg().expect("reply").tag == b'C' {
+                    break;
+                }
+            }
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            send_cancel_request(addr, pid, key);
+
+            c.send_sync();
+            let (msgs, status) = c.read_until_ready();
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("57014"));
+            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+
+            // Connection remains healthy and reusable after cancellation.
+            c.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (103, 1)"));
+            c.send_sync();
+            let (msgs, status) = c.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![103]);
+            c.terminate();
+        }
+
+        obs.terminate();
+        handle.shutdown().expect("shutdown");
+    }
+
+    let db = Database::open(dir.path()).expect("reopen");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("restart");
+    let mut obs = WireClient::connect(handle.local_addr());
+    for layout in ["row", "column"] {
+        assert_eq!(obs.query_ids(&format!("ledger_cd_{layout}")), vec![103]);
+    }
+    obs.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn implicit_txn_dml_copy_pins_and_commit_conflict() {
+    let db = Database::in_memory().expect("in_memory");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let addr = handle.local_addr();
+    let mut w = WireClient::connect(addr);
+    let mut w2 = WireClient::connect(addr);
+    let mut obs = WireClient::connect(addr);
+
+    let rw_pins = || {
+        handle
+            .database_metrics()
+            .engine
+            .retention
+            .ages
+            .read_write
+            .count
+    };
+
+    for layout in ["row", "column"] {
+        let t = format!("ledger_extra_{layout}");
+        let (msgs, status) = w.simple_query(&format!(
+            "CREATE TABLE {t} (id INT PRIMARY KEY, qty INT CHECK (qty > 0)) WITH (storage = '{layout}')"
+        ));
+        assert_eq!(status, b'I');
+        assert!(error_sqlstate(&msgs).is_none());
+        let (_, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (1, 10), (2, 20)"));
+        assert_eq!(status, b'I');
+        assert_eq!(rw_pins(), 0);
+
+        // 1. UPDATE, DELETE, and TRUNCATE in implicit groups roll back completely on error.
+        let (msgs, status) = w.simple_query(&format!(
+            "UPDATE {t} SET qty = 99 WHERE id = 1; DELETE FROM {t} WHERE id = 2; INSERT INTO {t} VALUES (1, 1);"
+        ));
+        assert_eq!(status, b'I');
+        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        let (q_msgs, _) = obs.simple_query(&format!("SELECT qty FROM {t} WHERE id = 1"));
+        assert_eq!(data_rows(&q_msgs), vec![vec![Some(b"10".to_vec())]]);
+        assert_eq!(rw_pins(), 0);
+
+        let (msgs, status) = w.simple_query(&format!(
+            "TRUNCATE TABLE {t}; INSERT INTO {t} VALUES (3, -5);"
+        ));
+        assert_eq!(status, b'I');
+        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23514"));
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+
+        // Explicit BEGIN; TRUNCATE; ROLLBACK; preserves rows too.
+        let (_, status) = w.simple_query(&format!("BEGIN; TRUNCATE TABLE {t}; ROLLBACK;"));
+        assert_eq!(status, b'I');
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+
+        // 2. Non-transactional controls without prior DML in multi-statement Simple Query.
+        for sql in [
+            "SELECT 1; DISCARD ALL;".to_owned(),
+            "SELECT 1; CHECKPOINT;".to_owned(),
+            format!("INSERT INTO {t} VALUES (3, 1); RELEASE SAVEPOINT s;"),
+            format!("INSERT INTO {t} VALUES (4, 1); ROLLBACK TO SAVEPOINT s;"),
+        ] {
+            let (msgs, status) = w.simple_query(&sql);
+            assert_eq!(status, b'I');
+            let code = error_sqlstate(&msgs).expect("expected error");
+            assert!(code == "25001" || code == "25P01", "got {code} for {sql}");
+            assert_eq!(obs.query_ids(&t), vec![1, 2]);
+            assert_eq!(rw_pins(), 0);
+        }
+
+        // 3. MVCC pin held across Flush before Sync, and released on Describe/Close error,
+        // mid-pipeline CancelRequest at Execute, and Sync commit.
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (10, 1)"));
+        w.send_flush();
+        loop {
+            if w.read_msg().expect("reply").tag == b'C' {
+                break;
+            }
+        }
+        assert_eq!(rw_pins(), 1, "implicit txn must hold pin until Sync");
+        // Describe error mid-pipeline aborts and releases the pin.
+        w.send_describe(b'S', "no_such_stmt");
+        w.send_sync();
+        let (msgs, status) = w.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(error_sqlstate(&msgs).is_some());
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+
+        // Close error mid-pipeline aborts and releases the pin.
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (11, 1)"));
+        w.send_msg(b'C', b"?bad\0");
+        w.send_sync();
+        let (msgs, status) = w.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(error_sqlstate(&msgs).is_some());
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+
+        // CancelRequest caught at a subsequent pipelined Execute skips remaining messages.
+        let (pid, key) = w.backend_key.expect("BackendKeyData");
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (12, 1)"));
+        w.send_flush();
+        loop {
+            if w.read_msg().expect("reply").tag == b'C' {
+                break;
+            }
+        }
+        send_cancel_request(addr, pid, key);
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (13, 1)"));
+        w.send_sync();
+        let (msgs, status) = w.read_until_ready();
+        assert_eq!(status, b'I');
+        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("57014"));
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+
+        // 4. Extended Query BEGIN promotion from Implicit to Explicit survives Sync with 'T'.
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (14, 1)"));
+        w.send_exec_unnamed("BEGIN");
+        w.send_sync();
+        let (msgs, status) = w.read_until_ready();
+        assert_eq!(status, b'T');
+        assert!(error_sqlstate(&msgs).is_none());
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        let (_, status) = w.simple_query("ROLLBACK");
+        assert_eq!(status, b'I');
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+
+        // 5. Commit-time 40001 (WriteConflict) at Sync rolls back the entire implicit pipeline
+        // cleanly with ReadyForQuery('I') and releases the pin.
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (20, 1)"));
+        w.send_exec_unnamed(&format!("UPDATE {t} SET qty = 11 WHERE id = 1"));
+        w.send_flush();
+        let mut completes = 0;
+        while completes < 2 {
+            if w.read_msg().expect("reply").tag == b'C' {
+                completes += 1;
+            }
+        }
+        assert_eq!(rw_pins(), 1);
+        // Concurrent session updates row 1 and commits first.
+        let (msgs, status) = w2.simple_query(&format!("UPDATE {t} SET qty = 12 WHERE id = 1"));
+        assert_eq!(status, b'I');
+        assert!(error_sqlstate(&msgs).is_none());
+        // Now w sends Sync -> first-committer-wins returns 40001 and discards row 20 as well.
+        w.send_sync();
+        let (msgs, status) = w.read_until_ready();
+        assert_eq!(status, b'I');
+        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("40001"));
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        let (q_msgs, _) = obs.simple_query(&format!("SELECT qty FROM {t} WHERE id = 1"));
+        assert_eq!(data_rows(&q_msgs), vec![vec![Some(b"12".to_vec())]]);
+        assert_eq!(rw_pins(), 0);
+
+        // 6. COPY FROM STDIN in an Extended Query pipeline rolls back when followed by a failing
+        // statement before Sync.
+        w.send_parse("cp_stmt", &format!("COPY {t} FROM STDIN"), &[]);
+        w.send_bind("", "cp_stmt", &[], &[], &[]);
+        w.send_execute("", 0);
+        w.send_flush();
+        loop {
+            let m = w.read_msg().expect("copy in response");
+            if m.tag == b'G' {
+                break;
+            }
+        }
+        w.send_msg(b'd', b"30\t1\n31\t1\n");
+        w.send_msg(b'c', &[]);
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (30, 1)"));
+        w.send_sync();
+        let (msgs, status) = w.read_until_ready();
+        assert_eq!(status, b'I');
+        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
+        assert_eq!(obs.query_ids(&t), vec![1, 2]);
+        assert_eq!(rw_pins(), 0);
+    }
+
+    w.terminate();
+    w2.terminate();
+    obs.terminate();
+    handle.shutdown().expect("shutdown");
+}

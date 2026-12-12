@@ -1,7 +1,7 @@
 ---
 id: MS-0027
 title: "Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness"
-status: planned
+status: active
 created: 2026-12-12
 ---
 
@@ -71,8 +71,6 @@ own upstream test suites and the broader database correctness ecosystem:
   scorecard report.
 
 ## Exit criteria
-
-*(Proposed — to be confirmed with the user before activating `MS-0027`.)*
 
 1. **E1 — All 10 milestone issues done:** `ISS-f3ny`, `ISS-rqyp`, `ISS-4zqk`, `ISS-fdw8`,
    `ISS-xeye`, `ISS-2e9h`, `ISS-4erv`, `ISS-5ada`, `ISS-ygg4`, and `ISS-pajv` are `done`, with
