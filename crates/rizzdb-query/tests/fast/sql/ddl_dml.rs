@@ -3276,3 +3276,182 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
         assert_contract(&reopened_ckpt, "after-checkpoint-reopen");
     }
 }
+
+#[test]
+fn upsert_proposed_row_validation_and_cardinality_matches_postgres() {
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4211));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg).unwrap();
+
+        execute_sql(&engine, "CREATE TABLE parents (id BIGINT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "INSERT INTO parents VALUES (1)").unwrap();
+
+        // Keyed table with PK, secondary UNIQUE, NOT NULL, CHECK, and FK.
+        execute_sql(
+            &engine,
+            "CREATE TABLE items (\
+                id BIGINT PRIMARY KEY, \
+                code TEXT NOT NULL UNIQUE, \
+                qty INT NOT NULL CHECK (qty > 0), \
+                pid BIGINT REFERENCES parents(id), \
+                tag TEXT\
+            )",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO items VALUES (1, 'a', 10, 1, 'init')").unwrap();
+
+        // Keyless table with UNIQUE arbiter, NOT NULL, and CHECK.
+        execute_sql(
+            &engine,
+            "CREATE TABLE keyless_items (\
+                code TEXT NOT NULL UNIQUE, \
+                qty INT NOT NULL CHECK (qty > 0)\
+            )",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO keyless_items VALUES ('k1', 10)").unwrap();
+
+        // 1. Proposed NOT NULL and CHECK are validated BEFORE conflict handling, even on DO NOTHING
+        //    and even when DO UPDATE SET would overwrite the invalid proposed column.
+        for bad_sql in [
+            "INSERT INTO items VALUES (1, 'b', -5, 1, 'x') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO items VALUES (1, 'b', -5, 1, 'x') ON CONFLICT (id) DO UPDATE SET qty = 20",
+            "INSERT INTO items VALUES (9, 'a', -5, 1, 'x') ON CONFLICT (code) DO NOTHING",
+            "INSERT INTO items VALUES (9, 'a', -5, 1, 'x') ON CONFLICT (code) DO UPDATE SET qty = 20",
+            "INSERT INTO keyless_items VALUES ('k1', -5) ON CONFLICT (code) DO NOTHING",
+            "INSERT INTO keyless_items VALUES ('k1', -5) ON CONFLICT (code) DO UPDATE SET qty = 20",
+        ] {
+            let err = execute_sql(&engine, bad_sql);
+            assert!(
+                matches!(err, Err(Error::CheckViolation { .. })),
+                "[{storage:?}] expected CheckViolation for `{bad_sql}`, got {err:?}"
+            );
+        }
+        for null_sql in [
+            "INSERT INTO items VALUES (1, 'b', NULL, 1, 'x') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO items VALUES (1, 'b', NULL, 1, 'x') ON CONFLICT (id) DO UPDATE SET qty = 20",
+            "INSERT INTO items VALUES (9, 'a', NULL, 1, 'x') ON CONFLICT (code) DO NOTHING",
+            "INSERT INTO keyless_items VALUES ('k1', NULL) ON CONFLICT (code) DO UPDATE SET qty = 20",
+        ] {
+            let err = execute_sql(&engine, null_sql);
+            assert!(
+                matches!(err, Err(Error::NullViolation { .. })),
+                "[{storage:?}] expected NullViolation for `{null_sql}`, got {err:?}"
+            );
+        }
+
+        // 2. Foreign-key checks still apply only to rows actually inserted or updated (NOT skipped
+        //    DO NOTHING rows or proposed FK values overwritten by DO UPDATE SET).
+        let SqlResult::Affected(0) = execute_sql(
+            &engine,
+            "INSERT INTO items VALUES (1, 'x', 5, 999, 'skip') ON CONFLICT (id) DO NOTHING",
+        )
+        .unwrap() else {
+            panic!("expected Affected(0)");
+        };
+        let SqlResult::Affected(1) = execute_sql(
+            &engine,
+            "INSERT INTO items VALUES (1, 'x', 5, 999, 'ok') \
+             ON CONFLICT (id) DO UPDATE SET qty = 15, pid = 1",
+        )
+        .unwrap() else {
+            panic!("expected Affected(1)");
+        };
+        assert_eq!(
+            query_rows(&engine, "SELECT id, qty, pid FROM items WHERE id = 1"),
+            vec![vec![Value::Int64(1), Value::Int64(15), Value::Int64(1)]]
+        );
+
+        // 3. Cardinality violation (SQLSTATE 21000) across PK, secondary UNIQUE, keyless UNIQUE,
+        //    existing targets, same-statement inserted targets, moved secondary arbiter keys, and
+        //    WHERE true followed by WHERE false.
+        for dup_sql in [
+            // Existing target updated twice via PK
+            "INSERT INTO items VALUES (2, 'b', 5, 1, 'ok'), (1, 'a', 20, 1, 'u1'), (1, 'a', 30, 1, 'u2') \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty RETURNING id, qty",
+            // Newly inserted row hit by a later DO UPDATE in the same statement
+            "INSERT INTO items VALUES (2, 'b', 20, 1, 'ins'), (2, 'c', 30, 1, 'upd') \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty RETURNING id, qty",
+            // Secondary UNIQUE arbiter updated twice
+            "INSERT INTO items VALUES (9, 'a', 20, 1, 'u1'), (10, 'a', 30, 1, 'u2') \
+             ON CONFLICT (code) DO UPDATE SET qty = EXCLUDED.qty",
+            // Secondary UNIQUE arbiter moved from 'a' -> 'z', then second row hits 'z'
+            "INSERT INTO items VALUES (9, 'a', 20, 1, 'm1'), (10, 'z', 30, 1, 'm2') \
+             ON CONFLICT (code) DO UPDATE SET code = 'z', qty = EXCLUDED.qty",
+            // WHERE true updates row 1, then second row hits row 1 even with WHERE false -> 21000
+            "INSERT INTO items VALUES (1, 'a', 25, 1, 'take'), (1, 'a', 35, 1, 'skip') \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty WHERE EXCLUDED.tag = 'take'",
+            // Row inserted earlier in statement then hit by DO UPDATE even with WHERE false -> 21000
+            "INSERT INTO items VALUES (4, 'd', 20, 1, 'skip'), (4, 'd', 30, 1, 'skip') \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty WHERE EXCLUDED.tag = 'take'",
+            // Keyless table UNIQUE arbiter updated twice
+            "INSERT INTO keyless_items VALUES ('k2', 5), ('k1', 20), ('k1', 30) \
+             ON CONFLICT (code) DO UPDATE SET qty = EXCLUDED.qty",
+        ] {
+            let err = execute_sql(&engine, dup_sql);
+            assert!(
+                matches!(err, Err(Error::CardinalityViolation { .. })),
+                "[{storage:?}] expected CardinalityViolation for `{dup_sql}`, got {err:?}"
+            );
+        }
+
+        // Verify full statement rollback: none of the failed statements inserted row 2/4/k2 or
+        // mutated row 1/k1.
+        assert_eq!(
+            query_rows(&engine, "SELECT id, code, qty FROM items ORDER BY id"),
+            vec![vec![Value::Int64(1), Value::text("a"), Value::Int64(15)]]
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT code, qty FROM keyless_items ORDER BY code"),
+            vec![vec![Value::text("k1"), Value::Int64(10)]]
+        );
+
+        // Explicit transaction statement rollback: earlier txn write survives while failed upsert
+        // rolls back cleanly.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(&mut tx, "INSERT INTO items VALUES (5, 'e', 50, 1, 'kept')").unwrap();
+        let err = execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO items VALUES (6, 'f', 60, 1, 'rb'), (1, 'a', 20, 1, 'u1'), (1, 'a', 30, 1, 'u2') \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty",
+        );
+        assert!(matches!(err, Err(Error::CardinalityViolation { .. })));
+        tx.commit().unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id, qty FROM items ORDER BY id"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(15)],
+                vec![Value::Int64(5), Value::Int64(50)],
+            ]
+        );
+
+        // 4. Allowed cases matching PG 16:
+        //    - DO UPDATE WHERE false then WHERE true on the same existing row updates once and
+        //      RETURNING emits only the updated row.
+        let SqlResult::Query(rs) = execute_sql(
+            &engine,
+            "INSERT INTO items VALUES (1, 'a', 20, 1, 'skip'), (1, 'a', 30, 1, 'take') \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty WHERE EXCLUDED.tag = 'take' \
+             RETURNING id, qty",
+        )
+        .unwrap() else {
+            panic!("expected RETURNING result set");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(1), Value::Int64(30)]]);
+
+        //    - DO NOTHING with duplicate proposed keys inserts the first and ignores the second.
+        let SqlResult::Query(rs) = execute_sql(
+            &engine,
+            "INSERT INTO items VALUES (7, 'g', 70, 1, 'first'), (7, 'g', 80, 1, 'second') \
+             ON CONFLICT (id) DO NOTHING RETURNING id, qty",
+        )
+        .unwrap() else {
+            panic!("expected RETURNING result set");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(7), Value::Int64(70)]]);
+    }
+}

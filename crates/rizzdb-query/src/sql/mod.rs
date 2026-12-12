@@ -2129,8 +2129,20 @@ fn exec_insert(
     let has_parent_refs = compiled_conflict.is_some() && fk::has_referencing_fks(txn, table_id);
     let mut fk_rows_to_check: Vec<Row> = Vec::new();
     let mut parent_updates: Vec<(Row, Row)> = Vec::new();
+    let track_cardinality = matches!(
+        compiled_conflict.as_ref().map(|oc| &oc.action),
+        Some(BoundConflictAction::DoUpdate { .. })
+    );
+    let mut affected_targets: std::collections::HashSet<rizzdb_core::RowId> =
+        std::collections::HashSet::new();
 
     let mut insert_one = |txn: &mut Txn<'_>, proposed: Row| -> Result<()> {
+        // PostgreSQL validates NOT NULL (23502) and CHECK (23514) on every proposed row before
+        // probing conflict arbiters, even for `DO NOTHING` or when `DO UPDATE SET` would rewrite
+        // the offending column. Foreign-key checks remain deferred to rows actually written.
+        def.check_row(&proposed)?;
+        compiled.check_row(&def, &proposed)?;
+
         if let Some(oc) = &compiled_conflict
             && let Some(existing_rid) =
                 probe_conflict_row(txn, table_id, &def, &oc.arbiter, &proposed)?
@@ -2141,6 +2153,13 @@ fn exec_insert(
                     assignments,
                     filter,
                 } => {
+                    if affected_targets.contains(&existing_rid) {
+                        return Err(Error::CardinalityViolation {
+                            message:
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                    .to_owned(),
+                        });
+                    }
                     let Some(existing) = txn.get(table_id, existing_rid)? else {
                         return Err(Error::InvalidQuery {
                             message: "conflicting row disappeared during ON CONFLICT DO UPDATE"
@@ -2172,6 +2191,7 @@ fn exec_insert(
                             v.coerce_numeric_literal(def.columns[cid.index()].data_type)?;
                     }
                     let updated = Row::new(values);
+                    def.check_row(&updated)?;
                     compiled.check_row(&def, &updated)?;
                     if collect_returning {
                         returned_rows.push(updated.clone());
@@ -2183,19 +2203,22 @@ fn exec_insert(
                         parent_updates.push((existing, updated.clone()));
                     }
                     txn.update(table_id, existing_rid, updated)?;
+                    affected_targets.insert(existing_rid);
                     affected += 1;
                     return Ok(());
                 }
             }
         }
-        compiled.check_row(&def, &proposed)?;
         if collect_returning {
             returned_rows.push(proposed.clone());
         }
         if has_child_fks {
             fk_rows_to_check.push(proposed.clone());
         }
-        txn.insert(table_id, proposed)?;
+        let inserted_rid = txn.insert(table_id, proposed)?;
+        if track_cardinality {
+            affected_targets.insert(inserted_rid);
+        }
         affected += 1;
         Ok(())
     };

@@ -1726,6 +1726,31 @@ fn pgwire_on_conflict_and_returning_simple_and_extended() {
     assert_eq!(bad.errors.len(), 1, "{bad:?}");
     assert_eq!(bad.errors[0].0, "42P10");
 
+    // 5. Cardinality violation (21000), NOT NULL (23502), and CHECK (23514) on ON CONFLICT.
+    let dup = c.query(
+        "INSERT INTO kv VALUES ('b', 10), ('b', 20) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+    );
+    assert_eq!(dup.errors.len(), 1, "{dup:?}");
+    assert_eq!(dup.errors[0].0, "21000");
+
+    assert!(
+        c.query("CREATE TABLE chk_kv (k TEXT PRIMARY KEY, v INT NOT NULL CHECK (v > 0))")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("INSERT INTO chk_kv VALUES ('a', 1)")
+            .errors
+            .is_empty()
+    );
+    let bad_null = c.query("INSERT INTO chk_kv VALUES ('a', NULL) ON CONFLICT (k) DO NOTHING");
+    assert_eq!(bad_null.errors.len(), 1, "{bad_null:?}");
+    assert_eq!(bad_null.errors[0].0, "23502");
+    let bad_chk =
+        c.query("INSERT INTO chk_kv VALUES ('a', -1) ON CONFLICT (k) DO UPDATE SET v = 5");
+    assert_eq!(bad_chk.errors.len(), 1, "{bad_chk:?}");
+    assert_eq!(bad_chk.errors[0].0, "23514");
+
     c.terminate();
     handle.shutdown().unwrap();
 }
