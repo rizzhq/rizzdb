@@ -3,7 +3,7 @@ id: ADR-0051
 title: "Direct-run bulk load and Executor-based parallel encoding and index builds"
 status: accepted
 created: 2026-12-09
-issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w, ISS-t4bf]
+issues: [ISS-tnbh, ISS-tcj1, ISS-jqcp, ISS-5w3w, ISS-t4bf, ISS-xzwx]
 ---
 
 # ADR-0051 — Direct-run bulk load and Executor-based parallel encoding and index builds
@@ -98,4 +98,21 @@ Hardened manifest sync failure safety and made bulk-load atomicity explicit:
    `BulkLoadMode::DirectOnly`, which rejects ineligible tables (`Unsupported`) or concurrent races
    (`WriteConflict`) with zero rows committed; `BestEffort` (`bulk_load`) continues to fall back
    to non-atomic 5,000-row batches and reports `BatchedNonAtomic`.
+
+### 2026-12-12, ISS-xzwx
+
+Added all-or-nothing atomic fallback mode for `COPY FROM STDIN` and unified constraint parity:
+
+1. **`BulkLoadMode::Atomic` and `BulkLoadPath::SingleTxnAtomic`:** attempts the direct-run
+   atomic manifest path (`DirectAtomic`), and on any ineligibility, active backup hold, or
+   concurrent writer/manifest race falls back to a **single** WAL-logged MVCC transaction
+   (`SingleTxnAtomic`) instead of 5,000-row batched commits. `COPY ... FROM STDIN` now uses
+   `BulkLoadMode::Atomic`, guaranteeing PostgreSQL all-or-nothing semantics (zero committed rows on
+   any parse error, constraint violation, `CopyFail`, timeout, or cancellation).
+2. **Bounded COPY buffering and cancellation:** `CopyRecordParser` enforces a `16 MiB` per-row cap
+   and reserves buffered bytes against `QueryMemoryPool` before allocating, and `CopyWireIter`
+   enforces `statement_timeout` and `CancelRequest` across chunks.
+3. **Write-path `CHECK` and `FOREIGN KEY` parity:** `Database::bulk_load_with_mode` and
+   `Database::insert_rows_with_durability` enforce table `CHECK` and `FOREIGN KEY` constraints
+   identically to SQL `INSERT` and `COPY` (rejecting `DirectOnly` on tables with foreign keys).
 

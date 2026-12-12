@@ -851,3 +851,71 @@ fn bulk_load_with_mode_reports_path_and_enforces_direct_only() {
     assert!(matches!(err, Error::WriteConflict { .. }), "got {err:?}");
     assert_eq!(e.begin_read_only().scan(race_t).unwrap().len(), 0);
 }
+
+#[test]
+fn bulk_load_atomic_mode_is_all_or_nothing_on_fallback_and_error() {
+    use rizzdb_txn::{BulkLoadMode, BulkLoadPath};
+
+    let vfs = SimVfs::new(0xA701);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (t, _) = e.create_table(kv_table("atomic_t")).unwrap();
+    let (other_t, _) = e.create_table(kv_table("other_t")).unwrap();
+
+    // Seed 1 row in `t` so direct-run is ineligible and Atomic must take SingleTxnAtomic.
+    let mut tx = e.begin();
+    tx.insert(t, kv_row(0, 0)).unwrap();
+    tx.commit().unwrap();
+
+    // Stream 6,000 valid rows (> 5,000 batch threshold) followed by a mid-stream error.
+    // Under BulkLoadMode::Atomic, zero of the 6,000 rows may be committed.
+    let failing_stream = (1..=6_001i64).map(|k| {
+        if k == 6_001 {
+            Err(Error::InvalidValue {
+                message: "bad row at 6001".to_owned(),
+            })
+        } else {
+            Ok(kv_row(k, k))
+        }
+    });
+    let err = e
+        .bulk_load_try_with_mode(t, failing_stream, BulkLoadMode::Atomic)
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+    assert_eq!(
+        e.begin_read_only().scan(t).unwrap().len(),
+        1,
+        "only the pre-existing seed row may remain"
+    );
+
+    // Valid Atomic fallback on non-empty table commits all rows via SingleTxnAtomic.
+    let rep = e
+        .bulk_load_with_mode(t, (1..=20i64).map(|k| kv_row(k, k)), BulkLoadMode::Atomic)
+        .unwrap();
+    assert_eq!(rep.rows, 20);
+    assert_eq!(rep.path, BulkLoadPath::SingleTxnAtomic);
+    assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 21);
+
+    // Racing concurrent commit on `other_t` mid-stream forces post-write fallback via SingleTxnAtomic.
+    let (race_t, _) = e.create_table(kv_table("atomic_race_t")).unwrap();
+    let mut fired = false;
+    let racing_rows = (1..=30i64).map(|k| {
+        if k == 10 && !fired {
+            fired = true;
+            let mut tx = e.begin();
+            tx.insert(other_t, kv_row(999, 1)).unwrap();
+            tx.commit().unwrap();
+        }
+        kv_row(k, k * 2)
+    });
+    let rep2 = e
+        .bulk_load_with_mode(race_t, racing_rows, BulkLoadMode::Atomic)
+        .unwrap();
+    assert_eq!(rep2.rows, 30);
+    assert_eq!(rep2.path, BulkLoadPath::SingleTxnAtomic);
+    assert_eq!(e.begin_read_only().scan(race_t).unwrap().len(), 30);
+}

@@ -2754,3 +2754,222 @@ fn pgwire_ast_blowup_scalar_memory_and_per_row_cancellation() {
     c2.terminate();
     handle2.shutdown().unwrap();
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // spawns concurrent client writer for COPY fallback race
+fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
+    use rizzdb::Value;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+
+    // 1. Unified CHECK and FOREIGN KEY enforcement on Database::insert_rows and bulk_load_with_mode.
+    db.execute("CREATE TABLE parents (id INT PRIMARY KEY)")
+        .unwrap();
+    db.execute("INSERT INTO parents VALUES (1)").unwrap();
+    db.execute(
+        "CREATE TABLE kids (id INT PRIMARY KEY, pid INT REFERENCES parents(id), v INT CHECK (v > 0))",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE checked_only (id INT PRIMARY KEY, v INT CHECK (v > 0))")
+        .unwrap();
+
+    // insert_rows rejects CHECK violation (0 rows committed).
+    let err = db
+        .insert_rows(
+            "kids",
+            vec![
+                vec![Value::Int64(1), Value::Int64(1), Value::Int64(10)],
+                vec![Value::Int64(2), Value::Int64(1), Value::Int64(-5)],
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::CheckViolation { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) AS n FROM kids")
+            .unwrap()
+            .row(0)
+            .get("n")
+            .unwrap(),
+        &Value::Int64(0)
+    );
+
+    // insert_rows rejects FK violation (0 rows committed).
+    let err = db
+        .insert_rows(
+            "kids",
+            vec![
+                vec![Value::Int64(1), Value::Int64(1), Value::Int64(10)],
+                vec![Value::Int64(2), Value::Int64(999), Value::Int64(20)],
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) AS n FROM kids")
+            .unwrap()
+            .row(0)
+            .get("n")
+            .unwrap(),
+        &Value::Int64(0)
+    );
+
+    // bulk_load rejects CHECK violation on empty direct-eligible table (0 rows committed).
+    let err = db
+        .bulk_load_with_mode(
+            "checked_only",
+            vec![
+                vec![Value::Int64(1), Value::Int64(5)],
+                vec![Value::Int64(2), Value::Int64(0)],
+            ],
+            rizzdb::BulkLoadMode::Atomic,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::CheckViolation { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        db.query("SELECT count(*) AS n FROM checked_only")
+            .unwrap()
+            .row(0)
+            .get("n")
+            .unwrap(),
+        &Value::Int64(0)
+    );
+
+    // bulk_load rejects DirectOnly on FK table and enforces FK on Atomic/BestEffort.
+    let err = db
+        .bulk_load_with_mode(
+            "kids",
+            vec![vec![Value::Int64(1), Value::Int64(1), Value::Int64(10)]],
+            rizzdb::BulkLoadMode::DirectOnly,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::Unsupported { .. }),
+        "{err:?}"
+    );
+    let err = db
+        .bulk_load_with_mode(
+            "kids",
+            vec![vec![Value::Int64(1), Value::Int64(999), Value::Int64(10)]],
+            rizzdb::BulkLoadMode::Atomic,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        "{err:?}"
+    );
+    let rep = db
+        .bulk_load_with_mode(
+            "kids",
+            vec![vec![Value::Int64(1), Value::Int64(1), Value::Int64(10)]],
+            rizzdb::BulkLoadMode::Atomic,
+        )
+        .unwrap();
+    assert_eq!(rep.rows, 1);
+
+    // 2. Start pgwire server with a tight 4 MiB QueryMemoryPool and test COPY atomicity + bounds.
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(4 * 1024 * 1024),
+            statement_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let mut c = PgClient::connect(addr, false);
+    assert!(
+        c.query("CREATE TABLE b (id INT PRIMARY KEY, v INT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE TABLE b2 (id INT PRIMARY KEY, v INT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE TABLE b3 (id INT PRIMARY KEY, s TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE TABLE noise (id INT PRIMARY KEY)")
+            .errors
+            .is_empty()
+    );
+
+    // Build 5,100 valid rows (> 5,000 old batch size) + 1 bad row.
+    let mut good_buf = String::with_capacity(5100 * 12);
+    for i in 1..=5100 {
+        good_buf.push_str(&format!("{i}\t{i}\n"));
+    }
+    let bad_chunk = b"5101\tnot_an_int\n";
+
+    // Concurrent writer commits to `noise` so `b`'s COPY cannot stay on the direct path.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        let mut cw = PgClient::connect(addr, false);
+        let mut k = 1;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let _ = cw.query(&format!("INSERT INTO noise VALUES ({k})"));
+            k += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cw.terminate();
+    });
+    std::thread::sleep(Duration::from_millis(10));
+
+    // Autocommit COPY failing after 6,200 rows must leave 0 rows in `b`.
+    let r = c.copy_in("COPY b FROM STDIN", &[good_buf.as_bytes(), bad_chunk], None);
+    assert_eq!(r.errors.len(), 1, "{r:?}");
+    let cnt = c.query("SELECT count(*) FROM b");
+    assert!(cnt.errors.is_empty(), "{cnt:?}");
+    assert_eq!(cnt.rows, vec![vec![Some("0".to_owned())]]);
+
+    // Autocommit COPY aborted via CopyFail after 6,200 rows must leave 0 rows in `b2`.
+    let r2 = c.copy_in(
+        "COPY b2 FROM STDIN",
+        &[good_buf.as_bytes()],
+        Some("client aborted"),
+    );
+    assert_eq!(r2.errors.len(), 1, "{r2:?}");
+    let cnt2 = c.query("SELECT count(*) FROM b2");
+    assert!(cnt2.errors.is_empty(), "{cnt2:?}");
+    assert_eq!(cnt2.rows, vec![vec![Some("0".to_owned())]]);
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    // 3. Unterminated COPY row exceeding the 4 MiB QueryMemoryPool fails with 53200 cleanly.
+    let chunk_64k = vec![b'x'; 64 * 1024];
+    let mut chunks: Vec<&[u8]> = vec![b"1\t"];
+    for _ in 0..80 {
+        chunks.push(&chunk_64k);
+    }
+    let big = c.copy_in("COPY b3 FROM STDIN", &chunks, None);
+    assert_eq!(big.errors.len(), 1, "{big:?}");
+    assert_eq!(big.errors[0].0, "53200", "{big:?}");
+
+    // Connection remains synchronized and table `b3` remains empty.
+    let cnt3 = c.query("SELECT count(*) FROM b3");
+    assert!(cnt3.errors.is_empty(), "{cnt3:?}");
+    assert_eq!(cnt3.rows, vec![vec![Some("0".to_owned())]]);
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

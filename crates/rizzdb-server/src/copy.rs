@@ -2,11 +2,17 @@
 //! `bulk_load` / transactional ingest handler.
 
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rizzdb_core::{ColumnId, DataType, Error, Result, Row, TableDef, TableId, Value};
+use rizzdb_query::{MemoryReservation, QueryMemoryPool};
 use rizzdb_txn::{BulkLoadMode, Engine, OwnedTxn, Session};
+
+/// Maximum buffered bytes allowed for a single unterminated COPY row (hard ceiling in addition
+/// to the shared `QueryMemoryPool` limit).
+const MAX_COPY_ROW_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::wire::{
     ClientStream, MAX_MESSAGE_LEN, try_read_message, write_command_complete, write_copy_in_response,
@@ -597,8 +603,8 @@ fn resolve_copy_target(
 }
 
 /// Executes a validated `COPY ... FROM STDIN` over `stream`, streaming `CopyData` chunks directly
-/// into `bulk_load_try_with_mode` (eligible empty unindexed LSM/column tables in autocommit mode)
-/// or an atomic transaction (`OwnedTxn` / `TxnSavepoint`).
+/// into `bulk_load_try_with_mode` (`BulkLoadMode::Atomic`) or an active transaction (`OwnedTxn` /
+/// `TxnSavepoint`). Any failure or `CopyFail` commits zero rows.
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
 pub(crate) fn handle_copy_from_stdin(
     stream: &mut ClientStream,
@@ -608,8 +614,12 @@ pub(crate) fn handle_copy_from_stdin(
     spec: &CopySpec,
     shutdown: &AtomicBool,
     frame_timeout: Duration,
+    query_pool: Option<&Arc<QueryMemoryPool>>,
+    statement_timeout: Option<Duration>,
+    cancel_flag: &AtomicBool,
 ) -> Result<()> {
     let target = resolve_copy_target(engine, txn.as_ref(), spec)?;
+    let deadline = statement_timeout.map(|d| Instant::now() + d);
 
     write_copy_in_response(stream, target.target_slots.len())
         .map_err(|e| crate::io_err("pgwire_write", e))?;
@@ -617,7 +627,16 @@ pub(crate) fn handle_copy_from_stdin(
         .flush()
         .map_err(|e| crate::io_err("pgwire_write", e))?;
 
-    let mut wire_iter = CopyWireIter::new(stream, shutdown, frame_timeout, spec, &target);
+    let mut wire_iter = CopyWireIter::new(
+        stream,
+        shutdown,
+        frame_timeout,
+        spec,
+        &target,
+        query_pool,
+        deadline,
+        cancel_flag,
+    );
 
     let has_fks = !target.def.constraints.foreign_keys.is_empty();
     let has_self_ref_fk = target
@@ -631,11 +650,21 @@ pub(crate) fn handle_copy_from_stdin(
         |tx: &mut rizzdb_txn::Txn<'_>, iter: &mut CopyWireIter<'_>| -> Result<usize> {
             let mut count = 0usize;
             let mut deferred_rows: Vec<Row> = Vec::new();
+            let mut deferred_bytes = 0usize;
+            let mut deferred_reservations: Vec<MemoryReservation> = Vec::new();
             for row_res in iter {
                 let row = row_res?;
                 if has_fks && !has_self_ref_fk {
                     rizzdb_query::check_row_foreign_keys(tx, &target.def, &row)?;
                 } else if has_self_ref_fk {
+                    if let Some(pool) = query_pool {
+                        let est = std::mem::size_of::<Row>() + row.values().len() * 64;
+                        deferred_bytes = deferred_bytes.saturating_add(est);
+                        if deferred_bytes >= 64 * 1024 {
+                            deferred_reservations.push(pool.reserve(deferred_bytes)?);
+                            deferred_bytes = 0;
+                        }
+                    }
                     deferred_rows.push(row.clone());
                 }
                 tx.insert(target.table_id, row)?;
@@ -658,7 +687,7 @@ pub(crate) fn handle_copy_from_stdin(
         }
     } else if !has_fks && engine.can_direct_bulk_load(target.table_id) {
         engine
-            .bulk_load_try_with_mode(target.table_id, &mut wire_iter, BulkLoadMode::BestEffort)
+            .bulk_load_try_with_mode(target.table_id, &mut wire_iter, BulkLoadMode::Atomic)
             .map(|r| r.rows)
     } else {
         let mut tx = session.begin()?;
@@ -674,10 +703,18 @@ pub(crate) fn handle_copy_from_stdin(
         }
     };
 
-    // Keep the PostgreSQL v3.0 connection synchronized by draining any remaining CopyData frames
-    // until CopyDone ('c') or CopyFail ('f') before emitting ErrorResponse.
-    if result.is_err() {
-        wire_iter.drain_until_done();
+    // Keep the PostgreSQL v3.0 connection synchronized by releasing parser buffers and draining
+    // any remaining CopyData frames until CopyDone ('c') or CopyFail ('f') before ErrorResponse.
+    // If the wire stream could not be cleanly synchronized (timeout, cancellation, framing error),
+    // return a connection-fatal `copy_desync` I/O error so the caller closes the socket.
+    if let Err(err) = result {
+        if !wire_iter.drain_until_done() {
+            return Err(crate::io_err(
+                "copy_desync",
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
+            ));
+        }
+        return Err(err);
     }
 
     let count = result?;
@@ -691,17 +728,24 @@ struct CopyWireIter<'a> {
     frame_timeout: Duration,
     parser: CopyRecordParser,
     target: &'a ResolvedCopyTarget,
+    query_pool: Option<&'a Arc<QueryMemoryPool>>,
+    deadline: Option<Instant>,
+    cancel_flag: &'a AtomicBool,
     done_on_wire: bool,
     emitted_error: bool,
 }
 
 impl<'a> CopyWireIter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         stream: &'a mut ClientStream,
         shutdown: &'a AtomicBool,
         frame_timeout: Duration,
         spec: &CopySpec,
         target: &'a ResolvedCopyTarget,
+        query_pool: Option<&'a Arc<QueryMemoryPool>>,
+        deadline: Option<Instant>,
+        cancel_flag: &'a AtomicBool,
     ) -> Self {
         Self {
             stream,
@@ -709,37 +753,82 @@ impl<'a> CopyWireIter<'a> {
             frame_timeout,
             parser: CopyRecordParser::new(spec),
             target,
+            query_pool,
+            deadline,
+            cancel_flag,
             done_on_wire: false,
             emitted_error: false,
         }
     }
 
     #[allow(clippy::disallowed_methods)]
-    fn drain_until_done(&mut self) {
-        let deadline = Instant::now() + self.frame_timeout;
+    fn check_cancelled(&self) -> Result<()> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(Error::QueryCancelled {
+                reason: "server shutting down during COPY".to_owned(),
+            });
+        }
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return Err(Error::QueryCancelled {
+                reason: "statement cancelled".to_owned(),
+            });
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(Error::QueryCancelled {
+                reason: "statement timeout exceeded".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Releases parser buffers and drains remaining COPY frames until `CopyDone` (`'c'`) or
+    /// `CopyFail` (`'f'`). Returns `true` only if the wire stream reached a clean COPY terminator.
+    #[allow(clippy::disallowed_methods)]
+    fn drain_until_done(&mut self) -> bool {
+        self.parser.clear();
+        if self.done_on_wire {
+            return true;
+        }
+        // Do not block a cancelled or already timed-out session waiting for a peer that stopped
+        // sending `CopyDone`; let the caller close the connection immediately.
+        if self.shutdown.load(Ordering::Acquire)
+            || self.cancel_flag.load(Ordering::Acquire)
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            return false;
+        }
+        let max_drain = self.frame_timeout.min(Duration::from_secs(5));
+        let now = Instant::now();
+        let drain_deadline = match self.deadline {
+            Some(d) => d.min(now + max_drain),
+            None => now + max_drain,
+        };
         while !self.done_on_wire {
-            if self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                self.done_on_wire = true;
-                return;
+            if self.shutdown.load(Ordering::Acquire)
+                || self.cancel_flag.load(Ordering::Acquire)
+                || Instant::now() >= drain_deadline
+            {
+                return false;
             }
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
             match try_read_message(
                 self.stream,
                 self.shutdown,
                 MAX_MESSAGE_LEN,
-                self.frame_timeout,
+                rem.max(Duration::from_millis(1)),
             ) {
                 Ok(Some((b'd' | b'H', _))) => continue,
                 Ok(Some((b'c' | b'f', _))) => {
                     self.done_on_wire = true;
-                    return;
+                    return true;
                 }
                 Ok(None) => continue,
-                _ => {
-                    self.done_on_wire = true;
-                    return;
-                }
+                _ => return false,
             }
         }
+        true
     }
 }
 
@@ -751,9 +840,18 @@ impl Iterator for CopyWireIter<'_> {
         if self.emitted_error {
             return None;
         }
+        if let Err(e) = self.check_cancelled() {
+            self.emitted_error = true;
+            return Some(Err(e));
+        }
         loop {
             match self.parser.next_row(self.target, self.done_on_wire) {
                 Ok(Some(row)) => {
+                    self.parser.reconcile_memory();
+                    if let Err(e) = self.target.def.check_row(&row) {
+                        self.emitted_error = true;
+                        return Some(Err(e));
+                    }
                     if let Err(e) = self.target.compiled.check_row(&self.target.def, &row) {
                         self.emitted_error = true;
                         return Some(Err(e));
@@ -765,6 +863,7 @@ impl Iterator for CopyWireIter<'_> {
                     return Some(Err(e));
                 }
                 Ok(None) => {
+                    self.parser.reconcile_memory();
                     if self.done_on_wire {
                         return None;
                     }
@@ -772,21 +871,23 @@ impl Iterator for CopyWireIter<'_> {
             }
             let wait_start = Instant::now();
             loop {
-                if self.shutdown.load(Ordering::Acquire) {
-                    self.done_on_wire = true;
+                if let Err(e) = self.check_cancelled() {
                     self.emitted_error = true;
-                    return Some(Err(Error::QueryCancelled {
-                        reason: "server shutting down during COPY".to_owned(),
-                    }));
+                    return Some(Err(e));
                 }
-                match try_read_message(
-                    self.stream,
-                    self.shutdown,
-                    MAX_MESSAGE_LEN,
-                    self.frame_timeout,
-                ) {
+                let read_timeout = match self.deadline {
+                    Some(d) => self.frame_timeout.min(
+                        d.saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    ),
+                    None => self.frame_timeout,
+                };
+                match try_read_message(self.stream, self.shutdown, MAX_MESSAGE_LEN, read_timeout) {
                     Ok(Some((b'd', body))) => {
-                        self.parser.push_chunk(&body);
+                        if let Err(e) = self.parser.push_chunk(&body, self.query_pool) {
+                            self.emitted_error = true;
+                            return Some(Err(e));
+                        }
                         break;
                     }
                     Ok(Some((b'c', _))) => {
@@ -808,7 +909,6 @@ impl Iterator for CopyWireIter<'_> {
                     }
                     Ok(Some((b'H', _))) => continue,
                     Ok(Some((tag, _))) => {
-                        self.done_on_wire = true;
                         self.emitted_error = true;
                         return Some(Err(Error::InvalidQuery {
                             message: format!(
@@ -818,8 +918,11 @@ impl Iterator for CopyWireIter<'_> {
                         }));
                     }
                     Ok(None) => {
+                        if let Err(e) = self.check_cancelled() {
+                            self.emitted_error = true;
+                            return Some(Err(e));
+                        }
                         if wait_start.elapsed() >= self.frame_timeout {
-                            self.done_on_wire = true;
                             self.emitted_error = true;
                             return Some(Err(Error::QueryCancelled {
                                 reason: "COPY FROM STDIN read timeout".to_owned(),
@@ -828,7 +931,6 @@ impl Iterator for CopyWireIter<'_> {
                         continue;
                     }
                     Err(e) => {
-                        self.done_on_wire = true;
                         self.emitted_error = true;
                         return Some(Err(crate::io_err("copy_read", e)));
                     }
@@ -850,6 +952,7 @@ struct CopyRecordParser {
     saw_eof_marker: bool,
     scratch: Vec<u8>,
     line_num: usize,
+    buf_reservation: Option<MemoryReservation>,
 }
 
 impl CopyRecordParser {
@@ -866,18 +969,73 @@ impl CopyRecordParser {
             saw_eof_marker: false,
             scratch: Vec::with_capacity(256),
             line_num: 0,
+            buf_reservation: None,
         }
     }
 
-    fn push_chunk(&mut self, chunk: &[u8]) {
-        if self.saw_eof_marker || chunk.is_empty() {
-            return;
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.buf.shrink_to(0);
+        self.scratch.clear();
+        self.scratch.shrink_to(0);
+        self.pos = 0;
+        self.buf_reservation = None;
+    }
+
+    fn reconcile_memory(&mut self) {
+        if self.scratch.capacity() > 1024 * 1024 {
+            self.scratch.clear();
+            self.scratch.shrink_to(256);
         }
-        if self.pos > 0 && (self.pos >= self.buf.len() || self.pos >= 64 * 1024) {
+        let unread = self.buf.len().saturating_sub(self.pos);
+        if unread == 0 {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > 1024 * 1024 {
+                self.buf.shrink_to(64 * 1024);
+            }
+            self.buf_reservation = None;
+        } else {
+            if self.pos >= 64 * 1024 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            if self.buf.capacity() > 1024 * 1024 && self.buf.len() <= 64 * 1024 {
+                self.buf.shrink_to(64 * 1024);
+            }
+            if let Some(res) = self.buf_reservation.as_mut() {
+                res.shrink_to(self.buf.len());
+            }
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8], pool: Option<&Arc<QueryMemoryPool>>) -> Result<()> {
+        if self.saw_eof_marker || chunk.is_empty() {
+            return Ok(());
+        }
+        if self.pos > 0
+            && (self.pos >= self.buf.len()
+                || self.pos >= 64 * 1024
+                || self.buf.len().saturating_add(chunk.len()) > 64 * 1024)
+        {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
+        let new_len = self.buf.len().saturating_add(chunk.len());
+        if new_len > MAX_COPY_ROW_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: new_len,
+                budget: MAX_COPY_ROW_BYTES,
+            });
+        }
+        if let Some(pool) = pool {
+            match self.buf_reservation.as_mut() {
+                Some(res) => res.resize(new_len)?,
+                None => self.buf_reservation = Some(pool.reserve(new_len)?),
+            }
+        }
         self.buf.extend_from_slice(chunk);
+        Ok(())
     }
 
     fn next_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {

@@ -1030,6 +1030,18 @@ fn handle_post_startup(
             }) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
+                    if matches!(
+                        err,
+                        Error::Io {
+                            op: "pgwire_write" | "copy_read" | "copy_desync",
+                            ..
+                        }
+                    ) {
+                        let code = aborted_sqlstate(&state, &err);
+                        let _ = write_fatal(stream, code, &err.to_string());
+                        let _ = stream.flush();
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                    }
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
@@ -1764,10 +1776,21 @@ fn handle_simple_query(
             if matches!(
                 err,
                 Error::Io {
-                    op: "pgwire_write",
+                    op: "pgwire_write" | "copy_read" | "copy_desync",
                     ..
                 }
             ) {
+                if !matches!(
+                    err,
+                    Error::Io {
+                        op: "pgwire_write",
+                        ..
+                    }
+                ) {
+                    let code = aborted_sqlstate(state, &err);
+                    let _ = write_fatal(stream, code, &err.to_string());
+                    let _ = stream.flush();
+                }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
             }
             let code = aborted_sqlstate(state, &err);
@@ -2040,6 +2063,9 @@ fn execute_simple_statement(
                 &spec,
                 &state.shutdown,
                 state.frame_timeout,
+                state.query_pool.as_ref(),
+                state.statement_timeout,
+                &state.cancel_flag,
             );
         }
         let res = execute_control(state, runtime, &cmd, &[], is_multi)?;
@@ -2707,6 +2733,9 @@ fn handle_execute(
                 &spec,
                 &state.shutdown,
                 state.frame_timeout,
+                state.query_pool.as_ref(),
+                state.statement_timeout,
+                &state.cancel_flag,
             );
         }
         let exec_res = match state.statements.get(&portal.stmt_name) {
