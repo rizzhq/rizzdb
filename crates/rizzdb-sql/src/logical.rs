@@ -267,7 +267,7 @@ impl LogicalPlan {
                 let parts: Vec<String> = keys
                     .iter()
                     .map(|(pos, ord)| {
-                        let dir = if *ord == Order::Desc { "desc" } else { "asc" };
+                        let dir = ord.label();
                         let name = schema.get(*pos).map_or("?", |(n, _)| n.as_str());
                         format!("{name} {dir}")
                     })

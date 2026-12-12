@@ -261,13 +261,90 @@ macro_rules! agg_builders {
 
 agg_builders!(count => Count, sum => Sum, min => Min, max => Max, avg => Avg);
 
-/// Sort direction. `Asc` is the total value order with `NULL` first; `Desc` its reverse.
+/// Sort direction and `NULL` placement (`ADR-0029`).
+///
+/// `Asc` (`ASC NULLS FIRST`) and `Desc` (`DESC NULLS LAST`) match Rust `Value::Ord` and the
+/// ordered-index key encoding. `AscNullsLast` (`ASC NULLS LAST`) and `DescNullsFirst`
+/// (`DESC NULLS FIRST`) match PostgreSQL SQL `ORDER BY` defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
-    /// Ascending.
+    /// Ascending, `NULL` first (`ASC NULLS FIRST`, `Value::Ord`).
     Asc,
-    /// Descending.
+    /// Descending, `NULL` last (`DESC NULLS LAST`, reverse of `Value::Ord`).
     Desc,
+    /// Ascending, `NULL` last (`ASC NULLS LAST`, PostgreSQL SQL default for `ASC`).
+    AscNullsLast,
+    /// Descending, `NULL` first (`DESC NULLS FIRST`, PostgreSQL SQL default for `DESC`).
+    DescNullsFirst,
+}
+
+impl Order {
+    /// Whether non-`NULL` values sort descending.
+    #[inline]
+    pub const fn is_desc(self) -> bool {
+        matches!(self, Self::Desc | Self::DescNullsFirst)
+    }
+
+    /// Whether `NULL` sorts before all non-`NULL` values (`NULLS FIRST`).
+    #[inline]
+    pub const fn nulls_first(self) -> bool {
+        matches!(self, Self::Asc | Self::DescNullsFirst)
+    }
+
+    /// Constructs an [`Order`] from `(desc, nulls_first)`.
+    #[inline]
+    pub const fn new(desc: bool, nulls_first: bool) -> Self {
+        match (desc, nulls_first) {
+            (false, true) => Self::Asc,
+            (true, false) => Self::Desc,
+            (false, false) => Self::AscNullsLast,
+            (true, true) => Self::DescNullsFirst,
+        }
+    }
+
+    /// PostgreSQL SQL default for `ASC` (`NULLS LAST`) / `DESC` (`NULLS FIRST`).
+    #[inline]
+    pub const fn sql_default(desc: bool) -> Self {
+        Self::new(desc, desc)
+    }
+
+    /// Compares two values under this sort direction and `NULL` placement.
+    #[inline]
+    pub fn cmp_values(self, a: &Value, b: &Value) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (a, b) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => {
+                if self.nulls_first() {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (_, Value::Null) => {
+                if self.nulls_first() {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (x, y) => {
+                let ord = x.cmp(y);
+                if self.is_desc() { ord.reverse() } else { ord }
+            }
+        }
+    }
+
+    /// Short display label for plan explain output.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+            Self::AscNullsLast => "asc nulls last",
+            Self::DescNullsFirst => "desc nulls first",
+        }
+    }
 }
 
 /// A logical query on one table.
@@ -1214,5 +1291,49 @@ mod tests {
             b.filter.unwrap().as_column_cmp(),
             Some((ColumnId::ZERO, CmpOp::Gt, &Value::Int64(3)))
         );
+    }
+
+    #[test]
+    fn order_nulls_semantics() {
+        use std::cmp::Ordering;
+        assert_eq!(Order::sql_default(false), Order::AscNullsLast);
+        assert_eq!(Order::sql_default(true), Order::DescNullsFirst);
+
+        for (desc, nulls_first, expected) in [
+            (false, true, Order::Asc),
+            (false, false, Order::AscNullsLast),
+            (true, false, Order::Desc),
+            (true, true, Order::DescNullsFirst),
+        ] {
+            let ord = Order::new(desc, nulls_first);
+            assert_eq!(ord, expected);
+            assert_eq!(ord.is_desc(), desc);
+            assert_eq!(ord.nulls_first(), nulls_first);
+            assert_eq!(ord.cmp_values(&Value::Null, &Value::Null), Ordering::Equal);
+            assert_eq!(
+                ord.cmp_values(&Value::Null, &Value::Int64(1)),
+                if nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            );
+            assert_eq!(
+                ord.cmp_values(&Value::Int64(1), &Value::Null),
+                if nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            );
+            assert_eq!(
+                ord.cmp_values(&Value::Int64(1), &Value::Int64(2)),
+                if desc {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            );
+        }
     }
 }

@@ -98,8 +98,11 @@ pub(crate) fn match_pk_order(
             if !tail[..matched].iter().zip(ord).all(|(c, (o, _))| c == o) {
                 return None;
             }
-            let first_dir = ord[0].1;
-            if !ord[..matched].iter().all(|(_, d)| *d == first_dir) {
+            let first_desc = ord[0].1.is_desc();
+            if !ord[..matched]
+                .iter()
+                .all(|(_, d)| d.is_desc() == first_desc)
+            {
                 return None;
             }
             if tail[..matched]
@@ -108,7 +111,7 @@ pub(crate) fn match_pk_order(
             {
                 return None;
             }
-            Some((first_dir == Order::Desc, start..start + matched))
+            Some((first_desc, start..start + matched))
         };
 
     if let Some(m) = check_tail(0, order) {

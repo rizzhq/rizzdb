@@ -25,7 +25,7 @@ use crate::logical::LogicalPlan;
 use crate::plan::plan_logical;
 use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
-use crate::{CmpOp, Order, ResultSet, run};
+use crate::{CmpOp, ResultSet, run};
 
 pub use fk::check_row_foreign_keys;
 pub use rizzdb_sql::{
@@ -3224,7 +3224,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         let OrderTarget::Col(ref col) = o.target else {
             return None;
         };
-        if o.order != Order::Asc
+        if o.order.is_desc()
             || !col_matches_table(col, from)
             || !col.column.eq_ignore_ascii_case(&key_col)
         {

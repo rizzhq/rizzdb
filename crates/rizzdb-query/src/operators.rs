@@ -114,29 +114,41 @@ impl Operator for FilterProjectOp<'_> {
     }
 }
 
-/// Compares `col[row]` against `val` in the total value order (NULL first, ADR-0010) without
-/// allocating a `Value` for `col[row]`.
-fn cmp_slot_value(col: &Column, row: usize, val: &Value) -> Ordering {
+/// Compares `col[row]` against `val` under `order` (`ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST`)
+/// without allocating a `Value` for `col[row]`.
+fn cmp_slot_value_order(col: &Column, row: usize, val: &Value, order: Order) -> Ordering {
     let valid = col.validity()[row];
     let val_null = *val == Value::Null;
     match (valid, val_null) {
         (false, true) => return Ordering::Equal,
-        (false, false) => return Ordering::Less,
-        (true, true) => return Ordering::Greater,
+        (false, false) => {
+            return if order.nulls_first() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        (true, true) => {
+            return if order.nulls_first() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
         (true, false) => {}
     }
-    match (col.data(), val.physical_for(col.data_type())) {
-        (ColumnVec::Int64(v), Physical::I64(x)) => return v[row].cmp(&x),
-        (ColumnVec::Int128(v), Physical::I128(x)) => return v[row].cmp(&x),
-        _ => {}
-    }
-    match (col.data(), val) {
-        (ColumnVec::Float64(v), Value::Float64(x)) => v[row].cmp(x),
-        (ColumnVec::Bool(v), Value::Bool(x)) => v[row].cmp(x),
-        (ColumnVec::Text(v), Value::Text(x)) => v[row].as_ref().cmp(x.as_ref()),
-        (ColumnVec::Dict(d), Value::Text(x)) => d.string(d.codes[row]).as_ref().cmp(x.as_ref()),
-        _ => col.get(row).cmp(val),
-    }
+    let ord = match (col.data(), val.physical_for(col.data_type())) {
+        (ColumnVec::Int64(v), Physical::I64(x)) => v[row].cmp(&x),
+        (ColumnVec::Int128(v), Physical::I128(x)) => v[row].cmp(&x),
+        _ => match (col.data(), val) {
+            (ColumnVec::Float64(v), Value::Float64(x)) => v[row].cmp(x),
+            (ColumnVec::Bool(v), Value::Bool(x)) => v[row].cmp(x),
+            (ColumnVec::Text(v), Value::Text(x)) => v[row].as_ref().cmp(x.as_ref()),
+            (ColumnVec::Dict(d), Value::Text(x)) => d.string(d.codes[row]).as_ref().cmp(x.as_ref()),
+            _ => col.get(row).cmp(val),
+        },
+    };
+    if order.is_desc() { ord.reverse() } else { ord }
 }
 
 /// An entry in [`TopKOp`]'s bounded max-heap: the *worst* entry compares greatest so it sits
@@ -165,8 +177,7 @@ impl PartialOrd for TopKEntry {
 impl Ord for TopKEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         for ((a, b), dir) in self.sort_keys.iter().zip(&other.sort_keys).zip(&self.dirs) {
-            let o = a.cmp(b);
-            let o = if *dir == Order::Desc { o.reverse() } else { o };
+            let o = dir.cmp_values(a, b);
             if o != Ordering::Equal {
                 return o;
             }
@@ -233,7 +244,7 @@ impl Operator for TopKOp<'_> {
                 ColumnVec::Int64(v) => (Some(v.as_slice()), first.validity()),
                 _ => (None, first.validity()),
             };
-            let desc = sort_cols[0].1 == Order::Desc;
+            let desc = sort_cols[0].1.is_desc();
             // With the heap full: the rows whose first key is not beyond the worst kept one,
             // found in one pass without a branch a row (most rows of a long input are
             // beyond it). The bound only tightens while the batch is taken, so these are
@@ -266,8 +277,7 @@ impl Operator for TopKOp<'_> {
                     let worst = heap.peek().expect("non-empty heap");
                     let mut ord = Ordering::Equal;
                     for (&(col_pos, dir), worst_key) in sort_cols.iter().zip(&worst.sort_keys) {
-                        let o = cmp_slot_value(&batch.columns[col_pos], r, worst_key);
-                        let o = if dir == Order::Desc { o.reverse() } else { o };
+                        let o = cmp_slot_value_order(&batch.columns[col_pos], r, worst_key, dir);
                         if o != Ordering::Equal {
                             ord = o;
                             break;

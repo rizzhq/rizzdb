@@ -10,7 +10,7 @@ use rizzdb_core::{
     Batch, Column, ColumnVec, DataType, Error, Result, ResultBatch, Row, RowId, Value,
 };
 
-use crate::kernels::{Layout, cmp_slots, select};
+use crate::kernels::{Layout, select};
 use crate::operators::{FilterProjectOp, Operator, SortOp, TOP_K_MAX_LIMIT, TopKOp};
 use crate::plan::{ExtremeSource, Plan, Scan, plan};
 use crate::reader::{Batches, Reader};
@@ -426,12 +426,7 @@ pub(crate) fn order_rows(
     let keys: Vec<(&Column, Order)> = order_by.iter().map(|(p, o)| (outputs[*p], *o)).collect();
     sel.sort_by(|&a, &b| {
         for (col, order) in &keys {
-            let o = cmp_slots(col, a, b);
-            let o = if *order == Order::Desc {
-                o.reverse()
-            } else {
-                o
-            };
+            let o = crate::kernels::cmp_slots_order(col, a, b, *order);
             if o != Ordering::Equal {
                 return o;
             }
@@ -463,7 +458,7 @@ pub(crate) fn top_rows_by(
         && rows.len() / 8 >= limit
         && crate::kernels::all_valid(col.validity())
     {
-        let desc = *order == Order::Desc;
+        let desc = order.is_desc();
         let mut firsts: Vec<i64> = rows.iter().map(|r| v[*r]).collect();
         let (_, bound, _) = if desc {
             firsts.select_nth_unstable_by(limit - 1, |a, b| b.cmp(a))
@@ -475,12 +470,7 @@ pub(crate) fn top_rows_by(
     }
     let cmp = |x: &usize, y: &usize| {
         for (col, order) in &keys {
-            let o = cmp_slots(col, *x, *y);
-            let o = if *order == Order::Desc {
-                o.reverse()
-            } else {
-                o
-            };
+            let o = crate::kernels::cmp_slots_order(col, *x, *y, *order);
             if o != Ordering::Equal {
                 return o;
             }

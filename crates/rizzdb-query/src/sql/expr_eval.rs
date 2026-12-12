@@ -3988,18 +3988,27 @@ pub(super) fn eval_row_order_keys(
 }
 
 fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
-    let ord = match (a, b) {
+    match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
+        (Value::Null, _) => {
+            if order.nulls_first() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (_, Value::Null) => {
+            if order.nulls_first() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
         (x, y) if x.kind().is_some() && x.kind() == y.kind() => {
-            x.sql_cmp(y).unwrap_or(Ordering::Equal)
+            let ord = x.sql_cmp(y).unwrap_or(Ordering::Equal);
+            if order.is_desc() { ord.reverse() } else { ord }
         }
         _ => Ordering::Equal,
-    };
-    match order {
-        Order::Asc => ord,
-        Order::Desc => ord.reverse(),
     }
 }
 

@@ -186,7 +186,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
         .group_by(["grp"])
         .agg(count_star())
         .agg(sum("v"))
-        .order_by("grp", Order::Asc);
+        .order_by("grp", Order::AscNullsLast);
     let expected = rizzdb_model::query::evaluate(&prog.bind(&def).unwrap(), snap).unwrap();
     rizzdb_model::query::matches(&expected, &sql_rs).unwrap();
 

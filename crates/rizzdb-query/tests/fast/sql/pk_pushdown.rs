@@ -43,8 +43,30 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
         for two in [false, true] {
             let mut sorted = rows.clone();
             sorted.sort_by(|a, b| {
-                let o = a.1.cmp(&b.1);
-                let o = if desc { o.reverse() } else { o };
+                let o = match (a.1, b.1) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => {
+                        if desc {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    }
+                    (Some(_), None) => {
+                        if desc {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }
+                    }
+                    (Some(x), Some(y)) => {
+                        if desc {
+                            y.cmp(&x)
+                        } else {
+                            x.cmp(&y)
+                        }
+                    }
+                };
                 let o = if two { o.then(b.2.cmp(&a.2)) } else { o };
                 o.then(a.0.cmp(&b.0))
             });

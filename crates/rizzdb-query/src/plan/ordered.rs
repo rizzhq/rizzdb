@@ -124,7 +124,7 @@ pub(super) fn keep_of_in(
         .map(|(p, o)| (bound.select[*p], *o))
         .collect();
     if order[0].0 == cols[0] {
-        let reverse_lead = order[0].1 == Order::Desc;
+        let reverse_lead = order[0].1.is_desc();
         if order.len() == 1 {
             return (IndexKeep::First { n, tie: 0..1 }, true, reverse_lead);
         }
@@ -613,7 +613,13 @@ pub(super) struct OrderedChoice {
 /// Each column `m + k` of `index` has its own stored direction (`ordered_desc()[m + k]`):
 /// - Forward scan yields column `m + k` as `Desc` iff `idx_desc` is `true`.
 /// - Reverse scan yields column `m + k` as `Desc` iff `idx_desc` is `false`.
+///
+/// For nullable index columns, `key.rs` encodes `NULL_MARK = 0x00` first in `ASC` (`!idx_desc`)
+/// and bitwise-inverted `0xFF` last in `DESC` (`idx_desc`). A forward scan therefore yields
+/// `NULLS FIRST` iff `!idx_desc`, and a reverse scan yields `NULLS FIRST` iff `idx_desc`.
+/// `NOT NULL` columns have no `NULL`s and match either `NULLS FIRST` or `NULLS LAST` (`ADR-0029`).
 pub(crate) fn match_ordered_direction(
+    def: &TableDef,
     index: &IndexDef,
     m: usize,
     order: &[(ColumnId, Order)],
@@ -628,17 +634,18 @@ pub(crate) fn match_ordered_direction(
         return None;
     }
     let idx_desc = |k: usize| descs.get(m + k).copied().unwrap_or(false);
-    let forward = order
-        .iter()
-        .enumerate()
-        .all(|(k, (_, o))| (*o == Order::Desc) == idx_desc(k));
+    let col_nullable = |c: ColumnId| def.columns[c.index()].nullable;
+    let forward = order.iter().enumerate().all(|(k, &(c, o))| {
+        let d = idx_desc(k);
+        o.is_desc() == d && (!col_nullable(c) || o.nulls_first() == !d)
+    });
     if forward {
         return Some(false);
     }
-    let reverse = order
-        .iter()
-        .enumerate()
-        .all(|(k, (_, o))| (*o == Order::Desc) != idx_desc(k));
+    let reverse = order.iter().enumerate().all(|(k, &(c, o))| {
+        let d = idx_desc(k);
+        o.is_desc() != d && (!col_nullable(c) || o.nulls_first() == d)
+    });
     if reverse {
         return Some(true);
     }
@@ -678,7 +685,7 @@ pub(super) fn match_ordered_order_pinned(
     if effective.is_empty() {
         return None;
     }
-    let reverse = match_ordered_direction(index, m, &effective)?;
+    let reverse = match_ordered_direction(def, index, m, &effective)?;
     let j = effective.len();
     if cols[m..m + j]
         .iter()

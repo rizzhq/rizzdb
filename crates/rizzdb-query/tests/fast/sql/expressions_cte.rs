@@ -138,9 +138,9 @@ fn phase44_in_like_distinct_and_offset() {
             "SELECT DISTINCT category FROM products ORDER BY category ASC"
         ),
         vec![
-            vec![Value::Null],
             vec![Value::text("books")],
             vec![Value::text("music")],
+            vec![Value::Null],
         ]
     );
     assert_eq!(
@@ -148,7 +148,7 @@ fn phase44_in_like_distinct_and_offset() {
             &engine,
             "SELECT DISTINCT category FROM products ORDER BY category ASC LIMIT 1 OFFSET 1"
         ),
-        vec![vec![Value::text("books")]]
+        vec![vec![Value::text("music")]]
     );
 
     // LIMIT + OFFSET pagination (full planner and PreparedSql PK range fast path).
@@ -1609,9 +1609,9 @@ fn case_int_bands_matches_general_case_and_handles_nulls() {
     assert_eq!(
         no_else,
         vec![
-            vec![Value::Null, Value::Int64(3)],
             vec![Value::Int64(10), Value::Int64(3)],
             vec![Value::Int64(20), Value::Int64(2)],
+            vec![Value::Null, Value::Int64(3)],
         ]
     );
 }

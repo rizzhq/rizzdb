@@ -1007,12 +1007,25 @@ impl<'a> Parser<'a> {
                     },
                     other => OrderTarget::Expr(other),
                 };
-                let order = if self.eat_kw("DESC") {
-                    Order::Desc
+                let is_desc = if self.eat_kw("DESC") {
+                    true
                 } else {
                     let _ = self.eat_kw("ASC");
-                    Order::Asc
+                    false
                 };
+                let nulls_first = if self.eat_kw("NULLS") {
+                    if self.eat_kw("FIRST") {
+                        true
+                    } else if self.eat_kw("LAST") {
+                        false
+                    } else {
+                        return Err(self.err("expected FIRST or LAST after NULLS"));
+                    }
+                } else {
+                    // PostgreSQL default: ASC -> NULLS LAST, DESC -> NULLS FIRST.
+                    is_desc
+                };
+                let order = Order::new(is_desc, nulls_first);
                 order_by.push(OrderItem { target, order });
                 if !self.consume_if(&Token::Comma) {
                     break;
