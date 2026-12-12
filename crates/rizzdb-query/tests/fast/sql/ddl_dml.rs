@@ -2743,3 +2743,277 @@ fn orm_dialect_extensions_limit_escape_json_and_three_part_refs() {
         r#"{"n":2,"tbl":"accounts"}"#
     );
 }
+
+#[test]
+fn concurrent_foreign_keys_prevent_orphans_across_shapes_actions_orders_and_reopen() {
+    use rizzdb_core::Error;
+    use rizzdb_log::Vfs;
+    use rizzdb_query::execute_sql_in_txn;
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0xF02E_1601));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..Default::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        // Three parent shapes: primary key, alternate UNIQUE with separate PK, keyless UNIQUE.
+        execute_sql(
+            &engine,
+            "CREATE TABLE par_pk (id BIGINT PRIMARY KEY, tag TEXT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE par_alt (id BIGINT PRIMARY KEY, code BIGINT UNIQUE, tag TEXT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE par_keyless (code BIGINT UNIQUE, tag TEXT)",
+        )
+        .unwrap();
+
+        // Children for all three actions and parent shapes.
+        for (tbl, fk_sql) in [
+            ("ch_pk_r", "REFERENCES par_pk(id) ON DELETE RESTRICT"),
+            ("ch_pk_c", "REFERENCES par_pk(id) ON DELETE CASCADE"),
+            ("ch_pk_n", "REFERENCES par_pk(id) ON DELETE SET NULL"),
+            (
+                "ch_alt_r",
+                "REFERENCES par_alt(code) ON DELETE RESTRICT ON UPDATE RESTRICT",
+            ),
+            (
+                "ch_alt_c",
+                "REFERENCES par_alt(code) ON DELETE CASCADE ON UPDATE CASCADE",
+            ),
+            (
+                "ch_alt_n",
+                "REFERENCES par_alt(code) ON DELETE SET NULL ON UPDATE SET NULL",
+            ),
+            (
+                "ch_kl_r",
+                "REFERENCES par_keyless(code) ON DELETE RESTRICT ON UPDATE RESTRICT",
+            ),
+        ] {
+            execute_sql(
+                &engine,
+                &format!("CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, pid BIGINT {fk_sql})"),
+            )
+            .unwrap();
+        }
+        assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
+
+        let mut next_k = 1i64;
+        // 1. PK DELETE vs child INSERT across RESTRICT / CASCADE / SET NULL and both commit orders.
+        for ch in ["ch_pk_r", "ch_pk_c", "ch_pk_n"] {
+            for child_first in [true, false] {
+                let k = next_k;
+                next_k += 1;
+                execute_sql(&engine, &format!("INSERT INTO par_pk VALUES ({k}, 'init')")).unwrap();
+
+                let mut t_child = engine.begin();
+                let mut t_parent = engine.begin();
+                execute_sql_in_txn(&mut t_child, &format!("INSERT INTO {ch} VALUES ({k}, {k})"))
+                    .unwrap();
+                execute_sql_in_txn(&mut t_parent, &format!("DELETE FROM par_pk WHERE id = {k}"))
+                    .unwrap();
+
+                let (c_res, p_res) = if child_first {
+                    let c = t_child.commit();
+                    let p = t_parent.commit();
+                    (c, p)
+                } else {
+                    let p = t_parent.commit();
+                    let c = t_child.commit();
+                    (c, p)
+                };
+                if child_first {
+                    assert!(c_res.is_ok(), "first committer (child) must succeed");
+                    assert!(
+                        matches!(p_res, Err(Error::WriteConflict { .. })),
+                        "second committer (parent delete) must conflict, got {p_res:?}"
+                    );
+                } else {
+                    assert!(
+                        p_res.is_ok(),
+                        "first committer (parent delete) must succeed"
+                    );
+                    assert!(
+                        matches!(c_res, Err(Error::WriteConflict { .. })),
+                        "second committer (child insert) must conflict, got {c_res:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Alternate UNIQUE (with PK and keyless) DELETE & unique-key UPDATE vs child INSERT
+        //    in both commit orders.
+        for (par, ch, seed_sql, is_update) in [
+            (
+                "par_alt",
+                "ch_alt_r",
+                "INSERT INTO par_alt VALUES ({k}, {k}, 'init')",
+                false,
+            ),
+            (
+                "par_alt",
+                "ch_alt_c",
+                "INSERT INTO par_alt VALUES ({k}, {k}, 'init')",
+                true,
+            ),
+            (
+                "par_alt",
+                "ch_alt_n",
+                "INSERT INTO par_alt VALUES ({k}, {k}, 'init')",
+                true,
+            ),
+            (
+                "par_keyless",
+                "ch_kl_r",
+                "INSERT INTO par_keyless VALUES ({k}, 'init')",
+                false,
+            ),
+            (
+                "par_keyless",
+                "ch_kl_r",
+                "INSERT INTO par_keyless VALUES ({k}, 'init')",
+                true,
+            ),
+        ] {
+            for child_first in [true, false] {
+                let k = next_k;
+                next_k += 1;
+                execute_sql(&engine, &seed_sql.replace("{k}", &k.to_string())).unwrap();
+
+                let mut t_child = engine.begin();
+                let mut t_parent = engine.begin();
+                execute_sql_in_txn(&mut t_child, &format!("INSERT INTO {ch} VALUES ({k}, {k})"))
+                    .unwrap();
+                let parent_dml = if is_update {
+                    format!("UPDATE {par} SET code = {} WHERE code = {k}", k + 10_000)
+                } else {
+                    format!("DELETE FROM {par} WHERE code = {k}")
+                };
+                execute_sql_in_txn(&mut t_parent, &parent_dml).unwrap();
+
+                let (c_res, p_res) = if child_first {
+                    let c = t_child.commit();
+                    let p = t_parent.commit();
+                    (c, p)
+                } else {
+                    let p = t_parent.commit();
+                    let c = t_child.commit();
+                    (c, p)
+                };
+                assert!(
+                    !(c_res.is_ok() && p_res.is_ok()),
+                    "both child and parent committed on {par}/{ch} (update={is_update}, child_first={child_first})"
+                );
+                assert!(
+                    matches!(
+                        if child_first { &p_res } else { &c_res },
+                        Err(Error::WriteConflict { .. })
+                    ),
+                    "expected WriteConflict for second committer"
+                );
+            }
+        }
+
+        // 3. Disjoint keys AND non-key parent UPDATE stay fully concurrent!
+        let k_a = next_k;
+        let k_b = next_k + 1;
+        next_k += 2;
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO par_pk VALUES ({k_a}, 'a'), ({k_b}, 'b')"),
+        )
+        .unwrap();
+        {
+            let mut t_child = engine.begin();
+            let mut t_parent = engine.begin();
+            execute_sql_in_txn(
+                &mut t_child,
+                &format!("INSERT INTO ch_pk_r VALUES ({k_a}, {k_a})"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut t_parent,
+                &format!("DELETE FROM par_pk WHERE id = {k_b}"),
+            )
+            .unwrap();
+            t_child.commit().unwrap();
+            t_parent.commit().unwrap();
+        }
+        {
+            let mut t_child = engine.begin();
+            let mut t_parent = engine.begin();
+            execute_sql_in_txn(
+                &mut t_child,
+                &format!("INSERT INTO ch_pk_r VALUES ({}, {k_a})", k_a + 1000),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut t_parent,
+                &format!("UPDATE par_pk SET tag = 'renamed' WHERE id = {k_a}"),
+            )
+            .unwrap();
+            t_child.commit().unwrap();
+            t_parent.commit().unwrap();
+        }
+
+        // 4. SAVEPOINT rollback drops the rolled-back key_ref so parent DELETE can commit!
+        let k_sp = next_k;
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO par_pk VALUES ({k_sp}, 'sp')"),
+        )
+        .unwrap();
+        {
+            let mut t_child = engine.begin();
+            let mut t_parent = engine.begin();
+            let sp = t_child.savepoint();
+            execute_sql_in_txn(
+                &mut t_child,
+                &format!("INSERT INTO ch_pk_r VALUES ({k_sp}, {k_sp})"),
+            )
+            .unwrap();
+            t_child.rollback_to(sp);
+            execute_sql_in_txn(
+                &mut t_parent,
+                &format!("DELETE FROM par_pk WHERE id = {k_sp}"),
+            )
+            .unwrap();
+            t_child.commit().unwrap();
+            t_parent.commit().unwrap();
+        }
+
+        // 5. Reopen engine and assert ZERO orphaned non-null foreign keys across every child table.
+        drop(engine);
+        let reopened = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        for (ch, par, pcol) in [
+            ("ch_pk_r", "par_pk", "id"),
+            ("ch_pk_c", "par_pk", "id"),
+            ("ch_pk_n", "par_pk", "id"),
+            ("ch_alt_r", "par_alt", "code"),
+            ("ch_alt_c", "par_alt", "code"),
+            ("ch_alt_n", "par_alt", "code"),
+            ("ch_kl_r", "par_keyless", "code"),
+        ] {
+            let orphans = query_rows(
+                &reopened,
+                &format!(
+                    "SELECT c.id, c.pid FROM {ch} c \
+                     WHERE c.pid IS NOT NULL \
+                       AND NOT EXISTS (SELECT 1 FROM {par} p WHERE p.{pcol} = c.pid)"
+                ),
+            );
+            assert!(
+                orphans.is_empty(),
+                "[{storage:?}] orphaned FK rows in {ch} referencing {par}.{pcol}: {orphans:?}"
+            );
+        }
+    }
+}

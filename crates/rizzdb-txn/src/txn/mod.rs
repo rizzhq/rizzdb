@@ -127,6 +127,9 @@ pub struct Txn<'e> {
     pub(crate) catalog: rizzdb_base::sync::Arc<CatalogSnapshot>,
     /// Ordered-index bookkeeping of the write set (`crate::ordered`).
     indexes: rizzdb_index::ordered::TxnIndexes,
+    /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
+    /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
+    pub(crate) key_refs: std::collections::BTreeSet<(TableId, crate::conflict::KeyRefSpace, Key)>,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
@@ -242,6 +245,7 @@ impl<'e> Txn<'e> {
             durability: Durability::default(),
             catalog,
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
+            key_refs: std::collections::BTreeSet::new(),
         }
     }
 
@@ -295,13 +299,14 @@ struct TxnSavepointState {
     writes_bytes: usize,
     own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
     indexes: rizzdb_index::ordered::TxnIndexes,
+    key_refs: std::collections::BTreeSet<(TableId, crate::conflict::KeyRefSpace, Key)>,
 }
 
 impl<'e> Txn<'e> {
     /// Captures the transaction's uncommitted write state so a failing multi-row statement can
     /// roll back its partial writes without aborting earlier statements in the same transaction.
     pub fn savepoint(&self) -> TxnSavepoint {
-        if self.writes.is_empty() {
+        if self.writes.is_empty() && self.key_refs.is_empty() {
             TxnSavepoint { state: None }
         } else {
             TxnSavepoint {
@@ -310,6 +315,7 @@ impl<'e> Txn<'e> {
                     writes_bytes: self.writes_bytes,
                     own_keys: self.own_keys.clone(),
                     indexes: self.indexes.clone(),
+                    key_refs: self.key_refs.clone(),
                 }),
             }
         }
@@ -323,12 +329,14 @@ impl<'e> Txn<'e> {
                 self.writes_bytes = 31;
                 self.own_keys.clear();
                 self.indexes = rizzdb_index::ordered::TxnIndexes::default();
+                self.key_refs.clear();
             }
             Some(state) => {
                 self.writes = state.writes;
                 self.writes_bytes = state.writes_bytes;
                 self.own_keys = state.own_keys;
                 self.indexes = state.indexes;
+                self.key_refs = state.key_refs;
             }
         }
     }
@@ -365,6 +373,29 @@ impl<'e> Txn<'e> {
             .filter(|e| e.version <= version && e.def.table == t)
             .filter(|e| !self.catalog.catalog.index_dropped(version, e.def.id))
             .map(|e| e.def.clone())
+            .collect()
+    }
+
+    /// The table's unique ordered indexes in the snapshot's catalog that are neither dropped nor
+    /// durably failed (`IndexFailed`), in id order.
+    pub fn active_unique_indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        self.catalog
+            .catalog
+            .ordered_indexes_of(self.snapshot.catalog_version, t)
+            .into_iter()
+            .filter(|ix| ix.is_unique())
+            .cloned()
+            .collect()
+    }
+
+    /// Like [`Self::active_unique_indexes_of`], additionally requiring each index build to have
+    /// completed (`index_complete`), so foreign-key DDL cannot bind to an unready unique index
+    /// that may fail and auto-drop.
+    pub fn ready_unique_indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        let authority = self.catalog.table(t);
+        self.active_unique_indexes_of(t)
+            .into_iter()
+            .filter(|ix| authority.sink.index_complete(ix.id))
             .collect()
     }
 

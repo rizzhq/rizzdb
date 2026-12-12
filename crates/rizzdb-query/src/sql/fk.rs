@@ -178,9 +178,9 @@ pub(super) fn resolve_create_table_fks(
             let parent_pk_sorted = sorted_cols(&parent_def.primary_key);
             let matches_unique = (!parent_pk_sorted.is_empty() && p_sorted == parent_pk_sorted)
                 || ro
-                    .indexes_of(parent_tid)
+                    .ready_unique_indexes_of(parent_tid)
                     .iter()
-                    .any(|ix| ix.is_unique() && sorted_cols(&ix.columns()) == p_sorted);
+                    .any(|ix| sorted_cols(&ix.columns()) == p_sorted);
             if !matches_unique {
                 return Err(Error::InvalidQuery {
                     message: format!(
@@ -309,9 +309,10 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
     if parent_def.has_primary_key() && sorted_cols(&parent_def.primary_key) == target_sorted {
         return Ok(());
     }
-    let other_unique_exists = txn.indexes_of(parent_def.id).iter().any(|other| {
-        other.id != idx_id && other.is_unique() && sorted_cols(&other.columns()) == target_sorted
-    });
+    let other_unique_exists = txn
+        .ready_unique_indexes_of(parent_def.id)
+        .iter()
+        .any(|other| other.id != idx_id && sorted_cols(&other.columns()) == target_sorted);
     if other_unique_exists {
         return Ok(());
     }
@@ -352,7 +353,7 @@ fn referencing_fks(txn: &Txn<'_>, parent_table: TableId) -> Vec<(TableDef, Forei
 }
 
 fn parent_key_exists(
-    txn: &Txn<'_>,
+    txn: &mut Txn<'_>,
     parent_table: TableId,
     parent_columns: &[ColumnId],
     vals: &[Value],
@@ -371,43 +372,37 @@ fn parent_key_exists(
             }
         }
         if all_matched {
-            return Ok(txn.row_id_by_pk(parent_table, &pk_vals)?.is_some());
+            return txn.assert_pk_exists(parent_table, &pk_vals);
         }
     }
 
-    // Fast path 2: referenced columns match a UNIQUE ordered index on the parent table.
+    // Fast path 2: referenced columns match an active (non-dropped, non-failed) UNIQUE ordered
+    // index on the parent table.
     let target_sorted = sorted_cols(parent_columns);
     if let Some(ix) = txn
-        .indexes_of(parent_table)
+        .active_unique_indexes_of(parent_table)
         .into_iter()
-        .find(|ix| ix.is_unique() && sorted_cols(&ix.columns()) == target_sorted)
+        .find(|ix| sorted_cols(&ix.columns()) == target_sorted)
     {
         let mut probe_slots = vec![Value::Null; parent_def.columns.len()];
         for (&pcid, val) in parent_columns.iter().zip(vals) {
             probe_slots[pcid.index()] = val.clone();
         }
         let probe_row = Row::new(probe_slots);
-        return Ok(txn
-            .row_id_by_unique_index(parent_table, ix.id, &probe_row)?
-            .is_some());
+        return txn.assert_unique_index_exists(parent_table, ix.id, &probe_row);
     }
 
-    // Fallback: scan visible parent rows under the current MVCC snapshot.
-    for (_, prow) in txn.scan(parent_table)? {
-        let matched = parent_columns
-            .iter()
-            .zip(vals)
-            .all(|(&pcid, v)| prow.slot(&parent_def, pcid) == v);
-        if matched {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    // Never fall through to an untracked scan that skips `Txn::key_refs` coordination: every
+    // valid foreign key must be backed by the parent's primary key or an active unique index.
+    Err(Error::SchemaChanged {
+        table: parent_table,
+    })
 }
 
 /// Validates all outgoing `FOREIGN KEY` constraints on `row` against `txn`'s MVCC snapshot
-/// using SQL `MATCH SIMPLE` semantics (if any child FK column is `NULL`, the constraint passes).
-pub fn check_row_foreign_keys(txn: &Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
+/// using SQL `MATCH SIMPLE` semantics (if any child FK column is `NULL`, the constraint passes)
+/// and registers parent-key existence dependencies on `txn` for commit-time coordination (ADR-0017).
+pub fn check_row_foreign_keys(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
     if def.constraints.foreign_keys.is_empty() {
         return Ok(());
     }
@@ -456,12 +451,17 @@ fn find_matching_children(
     if parent_keys.is_empty() {
         return Ok(Vec::new());
     }
+    let key_lookup: std::collections::HashMap<&[Value], usize> = parent_keys
+        .iter()
+        .enumerate()
+        .map(|(idx, pk)| (pk.as_slice(), idx))
+        .collect();
     let mut matches = Vec::new();
     for (rid, row) in txn.scan(child_def.id)? {
         let Some(child_vals) = extract_tuple(child_def, &row, &fk.columns) else {
             continue;
         };
-        if let Some(key_idx) = parent_keys.iter().position(|pk| pk == &child_vals) {
+        if let Some(&key_idx) = key_lookup.get(child_vals.as_slice()) {
             matches.push((rid, row, key_idx));
         }
     }

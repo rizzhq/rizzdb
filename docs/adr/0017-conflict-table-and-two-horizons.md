@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0023, ADR-0025, ADR-0029, ADR-0037]
 note: "(table part, Phase 8; horizons and pin policy, Phase 10)"
-issues: [ISS-0051]
+issues: [ISS-0051, ISS-7yc5]
 ---
 
 # ADR-0017 — Recent-change table for conflicts, and two horizons
@@ -129,3 +129,11 @@ Extends long-snapshot GC and bitmap-index dirty-set (`D`) maintenance:
 - **`O(log |D|)` dirty-set retention accounting:** `PMap` maintains exact subtree key counts (`PMap::count_le`), and `EngineInner::retained_bytes` / `RetentionStats::retained_bytes` include attached bitmap-index dirty-set entries in `(horizons.version, horizons.conflict]` (`DIRTY_ROW_BYTES = 224` per dirty position-row entry), allowing `gc()` to revoke expired-guarantee read-only horizon holders under `PinPolicy::retention_budget` even on `INSERT`-only workloads with zero superseded authority row versions.
 - **Stationary-horizon prune watermark (`IndexShared::pruned_through`):** Each bitmap position records the highest `horizon.min(visible_ts)` cleanly pruned with zero skipped rows (reset on attach, disconnect, rebuild, or drop), preventing `maintain_index` and `prune_indexes` from spinning in `size_prunes`, re-walking LSM version chains, or taking `CommitSection` while `version_horizon` is stationary.
 - **Protected-snapshot dirty shedding (`EngineConfig::max_index_dirty_bytes` = `64 MiB`):** When an attached bitmap index's `dirty_bytes` exceeds `max_index_dirty_bytes`, maintenance first prunes at the live `horizons.version` (waking `StorageTask::Gc` instead of shedding ahead of revocation if an expired-guarantee read-only snapshot holds `horizons.version` over `retention_budget`), and if a protected snapshot still keeps `dirty_bytes` above `max_index_dirty_bytes`, sheds `D` by pruning all positions of that index up to `visible_ts` (`IndexStats::dirty_shed_prunes`), advancing `IndexRoot::lower` so memory stays bounded while the protected snapshot remains unrevoked and falls back to the table authority via `NotCovered`.
+
+### 2026-12-11, ISS-7yc5
+
+Extends `ConflictTable` with symmetric cross-table key-existence conflict spaces so Snapshot Isolation transactions enforcing foreign-key references cannot leave orphaned child rows in either commit order (including against sequenced, in-flight commits):
+
+- **`KeySpace` additions:** `PrimaryFreed` (recorded for `WriteOp::Delete` primary keys), `PrimaryRef` (recorded for `Txn::assert_pk_exists` dependencies), `IndexFreed(IndexId)` (recorded for `WriteIndexes::freed` unique-index tuples), and `IndexRef(IndexId)` (recorded for `Txn::assert_unique_index_exists` dependencies). All share the existing `keys` map, `by_ts` pruning queue, `2 × recorded` prune budget, and `O(1)` `heap_bytes()` accounting.
+- **Validation symmetry:** At commit (`validate_and_assign`), a transaction holding a key reference aborts with `WriteConflict` if the referenced key space was freed (or table bulk-loaded) after `read_ts` (and checks parent table/index liveness if `catalog_version` advanced); symmetrically, a transaction deleting a primary key or freeing a unique-index tuple aborts with `WriteConflict` if the corresponding `PrimaryRef` or `IndexRef` was recorded after `read_ts`. Non-key parent updates and writes on disjoint keys remain concurrent.
+- **Savepoint & abort hygiene:** `Txn::key_refs` is captured and restored by `TxnSavepoint::savepoint` / `rollback_to`, and aborted transactions never write to `ConflictTable`.

@@ -463,9 +463,16 @@ impl<'e> Txn<'e> {
         // commit size and drains faster under memory pressure), then liveness:
         // an expired or excluded transaction fails with `SnapshotTooOld`, not counted as a
         // conflict.
+        let freed_pk_count = self
+            .writes
+            .values()
+            .zip(keys)
+            .filter(|(op, key)| matches!(op, WriteOp::Delete(..)) && key.is_some())
+            .count();
         let recorded = crate::conflict::ConflictTable::entries_of(
             keys.len(),
             tuples.taken.len() + tuples.freed.len(),
+            freed_pk_count + tuples.freed.len() + self.key_refs.len(),
         );
         let base_batch = engine.config.test_conflict_prune_batch();
         let batch =
@@ -532,6 +539,68 @@ impl<'e> Txn<'e> {
                 },
             });
         }
+        // ADR-0017 (2026-12-11): symmetric cross-table key-existence coordination.
+        // 1. Child side: any referenced parent key freed after `read_ts` aborts this commit.
+        for (table, space, key) in &self.key_refs {
+            match *space {
+                crate::conflict::KeyRefSpace::Primary => {
+                    if section
+                        .conflicts
+                        .pk_freed_after(*table, key, self.snapshot.read_ts)
+                    {
+                        return Err(Error::WriteConflict {
+                            table: *table,
+                            target: ConflictTarget::Key(key.clone()),
+                        });
+                    }
+                }
+                crate::conflict::KeyRefSpace::Index(index) => {
+                    if section.conflicts.index_freed_after(
+                        *table,
+                        index,
+                        key,
+                        self.snapshot.read_ts,
+                    ) {
+                        return Err(Error::WriteConflict {
+                            table: *table,
+                            target: ConflictTarget::IndexKey {
+                                index,
+                                key: key.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        // 2. Parent side: deleting a primary key or freeing a unique-index tuple conflicts if a
+        //    concurrent commit asserted existence of that key after `read_ts`.
+        for (((t, _), op), key) in self.writes.iter().zip(keys) {
+            if matches!(op, WriteOp::Delete(..))
+                && let Some(key) = key
+                && section
+                    .conflicts
+                    .pk_referenced_after(*t, key, self.snapshot.read_ts)
+            {
+                return Err(Error::WriteConflict {
+                    table: *t,
+                    target: ConflictTarget::Key(key.clone()),
+                });
+            }
+        }
+        for (t, index, key) in &tuples.freed {
+            if section
+                .conflicts
+                .index_referenced_after(*t, *index, key, self.snapshot.read_ts)
+            {
+                return Err(Error::WriteConflict {
+                    table: *t,
+                    target: ConflictTarget::IndexKey {
+                        index: *index,
+                        key: key.clone(),
+                    },
+                });
+            }
+        }
         let catalog_version = {
             // Review finding 1: the section's snapshot, never the transaction's own (the check
             // exists to see DDL committed after the transaction began).
@@ -567,6 +636,22 @@ impl<'e> Txn<'e> {
                             .index_version(self.snapshot.catalog_version, t)
                     {
                         return Err(Error::SchemaChanged { table: t });
+                    }
+                }
+                // Referenced parent tables must also remain live (catching concurrent DROP or
+                // TRUNCATE of a parent table, or DROP INDEX of a referenced unique index).
+                let mut checked_ref_tables: BTreeSet<TableId> = BTreeSet::new();
+                for (t, space, _) in &self.key_refs {
+                    if checked_ref_tables.insert(*t) {
+                        let _ = store.catalog.table_def(latest, *t)?;
+                    }
+                    if matches!(space, crate::conflict::KeyRefSpace::Index(_))
+                        && store.catalog.index_version(latest, *t)
+                            != store
+                                .catalog
+                                .index_version(self.snapshot.catalog_version, *t)
+                    {
+                        return Err(Error::SchemaChanged { table: *t });
                     }
                 }
             }
@@ -647,17 +732,31 @@ impl<'e> Txn<'e> {
             Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
         }
         section.mark_wal();
-        section.conflicts.record(
+        let freed_pks: Vec<(TableId, Key)> = self
+            .writes
+            .iter()
+            .zip(&keys)
+            .filter_map(|(((t, _), op), key)| {
+                if matches!(op, WriteOp::Delete(..)) {
+                    key.as_ref().map(|k| (*t, k.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        section.conflicts.record_with_refs(
             commit_ts,
             self.writes
                 .keys()
                 .zip(keys)
                 .map(|((t, id), key)| (*t, *id, key)),
+            freed_pks,
             tuples
                 .taken
                 .into_iter()
-                .map(|t| (t.table, t.index, t.prefix))
-                .chain(tuples.freed),
+                .map(|t| (t.table, t.index, t.prefix)),
+            tuples.freed,
+            self.key_refs.iter().cloned(),
         );
         engine
             .lsm_env

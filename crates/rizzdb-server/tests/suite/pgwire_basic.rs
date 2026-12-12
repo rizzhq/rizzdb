@@ -2051,3 +2051,139 @@ fn pgwire_keyless_table_and_copy_in() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_concurrent_copy_and_insert_vs_parent_delete_prevent_orphans() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c1 = PgClient::connect(handle.local_addr(), false);
+    let mut c2 = PgClient::connect(handle.local_addr(), false);
+
+    assert!(
+        c1.query("CREATE TABLE par (id INT PRIMARY KEY)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c1.query(
+            "CREATE TABLE ch (id INT PRIMARY KEY, pid INT REFERENCES par(id) ON DELETE RESTRICT)"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        c1.query("INSERT INTO par VALUES (1), (2), (3), (4)")
+            .errors
+            .is_empty()
+    );
+
+    // 1. Concurrent COPY FROM STDIN (child) vs DELETE (parent) in both commit orders.
+    for (k, child_first) in [(1, true), (2, false)] {
+        assert!(c1.query("BEGIN").errors.is_empty());
+        assert!(c2.query("BEGIN").errors.is_empty());
+        // Take snapshots seeing parent(k).
+        assert_eq!(
+            c1.query(&format!("SELECT id FROM par WHERE id = {k}"))
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            c2.query(&format!("SELECT id FROM par WHERE id = {k}"))
+                .rows
+                .len(),
+            1
+        );
+
+        let payload = format!("{k},{k}\n");
+        let cp = c1.copy_in("COPY ch FROM STDIN WITH CSV", &[payload.as_bytes()], None);
+        assert!(cp.errors.is_empty(), "{cp:?}");
+        assert!(
+            c2.query(&format!("DELETE FROM par WHERE id = {k}"))
+                .errors
+                .is_empty()
+        );
+
+        if child_first {
+            assert!(c1.query("COMMIT").errors.is_empty());
+            let r2 = c2.query("COMMIT");
+            assert_eq!(
+                r2.errors.len(),
+                1,
+                "parent DELETE must conflict with COPY child"
+            );
+            assert_eq!(r2.errors[0].0, "40001");
+        } else {
+            assert!(c2.query("COMMIT").errors.is_empty());
+            let r1 = c1.query("COMMIT");
+            assert_eq!(
+                r1.errors.len(),
+                1,
+                "child COPY must conflict with parent DELETE"
+            );
+            assert_eq!(r1.errors[0].0, "40001");
+        }
+    }
+
+    // 2. Concurrent INSERT (child) vs DELETE (parent) in both commit orders.
+    for (k, child_first) in [(3, true), (4, false)] {
+        assert!(c1.query("BEGIN").errors.is_empty());
+        assert!(c2.query("BEGIN").errors.is_empty());
+        assert_eq!(
+            c1.query(&format!("SELECT id FROM par WHERE id = {k}"))
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            c2.query(&format!("SELECT id FROM par WHERE id = {k}"))
+                .rows
+                .len(),
+            1
+        );
+
+        assert!(
+            c1.query(&format!("INSERT INTO ch VALUES ({k}, {k})"))
+                .errors
+                .is_empty()
+        );
+        assert!(
+            c2.query(&format!("DELETE FROM par WHERE id = {k}"))
+                .errors
+                .is_empty()
+        );
+
+        if child_first {
+            assert!(c1.query("COMMIT").errors.is_empty());
+            let r2 = c2.query("COMMIT");
+            assert_eq!(r2.errors.len(), 1);
+            assert_eq!(r2.errors[0].0, "40001");
+        } else {
+            assert!(c2.query("COMMIT").errors.is_empty());
+            let r1 = c1.query("COMMIT");
+            assert_eq!(r1.errors.len(), 1);
+            assert_eq!(r1.errors[0].0, "40001");
+        }
+    }
+
+    // Verify zero orphans remain.
+    let orphans =
+        c1.query("SELECT c.id FROM ch c WHERE NOT EXISTS (SELECT 1 FROM par p WHERE p.id = c.pid)");
+    assert!(orphans.errors.is_empty(), "{orphans:?}");
+    assert!(orphans.rows.is_empty(), "orphans found: {:?}", orphans.rows);
+
+    c1.terminate();
+    c2.terminate();
+    handle.shutdown().unwrap();
+}

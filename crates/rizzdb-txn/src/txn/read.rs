@@ -247,6 +247,115 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// Checks whether a live row holds primary key `key` in table `t` under this transaction's
+    /// snapshot (plus own writes) and, when present, records a primary-key existence dependency so
+    /// commit validation conflicts symmetrically against concurrent deletes of that key
+    /// (`ADR-0017`).
+    pub fn assert_pk_exists(&mut self, t: TableId, key: &[Value]) -> Result<bool> {
+        let encoded = self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let encoded = Key::encode(def, key)?;
+            let reader = &*store.table(t).reader;
+            let exists = if self.writes.is_empty() {
+                reader.key_owner(self.snapshot.read_ts, &encoded)?.is_some()
+            } else {
+                let committed = reader
+                    .key_owner(self.snapshot.read_ts, &encoded)?
+                    .filter(|id| !self.writes.contains_key(&(t, *id)));
+                let own = self
+                    .own_keys
+                    .get(&t)
+                    .and_then(|keys| keys.get(&encoded))
+                    .map(|(_, id)| *id);
+                committed.is_some() || own.is_some()
+            };
+            Ok(exists.then_some(encoded))
+        })?;
+        if let Some(key) = encoded {
+            self.key_refs
+                .insert((t, crate::conflict::KeyRefSpace::Primary, key));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Checks whether a live row holds the non-NULL unique-index tuple of `row` on unique ordered
+    /// index `index_id` in table `t` under this transaction's snapshot (plus own writes) and, when
+    /// present, records a unique-index existence dependency so commit validation conflicts
+    /// symmetrically against concurrent deletes or key updates freeing that tuple (`ADR-0017`).
+    pub fn assert_unique_index_exists(
+        &mut self,
+        t: TableId,
+        index_id: IndexId,
+        row: &Row,
+    ) -> Result<bool> {
+        let matched_prefix = self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let ixs = self.ordered_of(t)?;
+            let ix = ixs
+                .iter()
+                .find(|ix| ix.id == index_id && ix.unique)
+                .ok_or(Error::UnknownIndex { index: index_id })?;
+            // Validate indexed columns before calling `ix.prefix` (which expects a checked row):
+            // NULL in any indexed column returns `Ok(false)` without panicking, and mismatched
+            // value types return `TypeMismatch`.
+            for &cid in ix.columns() {
+                let col = &def.columns[cid.index()];
+                let val = row.slot(def, cid);
+                if matches!(val, Value::Null) {
+                    return Ok(None);
+                }
+                if !col.data_type.admits(val) {
+                    return Err(Error::TypeMismatch { column: cid });
+                }
+            }
+            let (prefix, has_null) = ix.prefix(def, row);
+            if has_null {
+                return Ok(None);
+            }
+            if self.indexes.own_holder(t, ix.id, &prefix, None).is_some() {
+                return Ok(Some(prefix));
+            }
+            let authority = store.table(t);
+            if authority.sink.index_complete(ix.id) {
+                match authority
+                    .reader
+                    .index_probe(self.snapshot.read_ts, ix.id, &prefix)
+                {
+                    Ok(probed) => {
+                        let exists = probed
+                            .filter(|owner| !self.writes.contains_key(&(t, *owner)))
+                            .is_some();
+                        return Ok(exists.then_some(prefix));
+                    }
+                    // Concurrent DROP INDEX / IndexFailed detached the tree between the complete
+                    // check and probe: fall through to the snapshot scan so commit validation can
+                    // report `SchemaChanged` rather than raising a spurious `ForeignKeyViolation`.
+                    Err(Error::UnknownIndex { .. }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let rows = self.scan_unguarded(t)?;
+            for (_, existing) in rows {
+                let (cand_prefix, cand_null) = ix.prefix(def, &existing);
+                if !cand_null && cand_prefix == prefix {
+                    return Ok(Some(prefix));
+                }
+            }
+            Ok(None)
+        })?;
+        if let Some(prefix) = matched_prefix {
+            self.key_refs
+                .insert((t, crate::conflict::KeyRefSpace::Index(index_id), prefix));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Like [`Txn::get_by_pk`], returning only the requested `columns` in order and decoding
     /// only those slots from storage when the transaction has no buffered writes.
     ///

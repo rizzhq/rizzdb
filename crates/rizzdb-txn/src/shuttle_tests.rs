@@ -475,3 +475,128 @@ fn shuttle_close_races_commits_and_backup() {
         }
     });
 }
+
+/// 6. Concurrent parent delete / unique-key update vs. child existence assertion + insert under
+///    Snapshot Isolation (ADR-0017): neither commit order may leave an orphaned child row.
+#[test]
+fn shuttle_concurrent_fk_parent_delete_and_child_insert() {
+    check_pct(
+        "concurrent_fk_parent_delete_and_child_insert",
+        3,
+        120,
+        || {
+            let cfg = lsm_config(LsmConfig::default());
+            let vfs = SimVfs::new(71);
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (parent, _) = engine.create_table(kv_table("parent")).unwrap();
+            let (child, _) = engine.create_table(kv_table("child")).unwrap();
+            let (uniq_ix, _) = engine
+                .create_ordered_index("parent_v_uniq", parent, vec![ColumnId::new(1)], true)
+                .unwrap();
+            assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
+
+            {
+                let mut tx = engine.begin();
+                tx.insert(parent, kv_row(1, 10)).unwrap();
+                tx.insert(parent, kv_row(2, 20)).unwrap();
+                tx.commit().unwrap();
+            }
+
+            // Pair 1 (PK): T1 deletes parent(1) while T2 asserts parent PK(1) exists and inserts child(101, 1).
+            let e1 = Arc::clone(&engine);
+            let t_del = thread::spawn(move || {
+                let mut tx = e1.begin();
+                if scan_tx(&tx, child).values().any(|&v| v == 1) {
+                    return false;
+                }
+                let rid = tx
+                    .row_id_by_pk(parent, &[Value::Int64(1)])
+                    .unwrap()
+                    .unwrap();
+                tx.delete(parent, rid).unwrap();
+                match tx.commit() {
+                    Ok(Some(_)) => true,
+                    Err(Error::WriteConflict { .. }) => false,
+                    other => panic!("unexpected parent delete outcome: {other:?}"),
+                }
+            });
+            let e2 = Arc::clone(&engine);
+            let t_child_pk = thread::spawn(move || {
+                let mut tx = e2.begin();
+                if !tx.assert_pk_exists(parent, &[Value::Int64(1)]).unwrap() {
+                    return false;
+                }
+                tx.insert(child, kv_row(101, 1)).unwrap();
+                match tx.commit() {
+                    Ok(Some(_)) => true,
+                    Err(Error::WriteConflict { .. }) => false,
+                    other => panic!("unexpected child PK insert outcome: {other:?}"),
+                }
+            });
+
+            // Pair 2 (UNIQUE index): T3 updates parent(2) v: 20 -> 21 while T4 asserts parent unique v=20 and inserts child(102, 20).
+            let e3 = Arc::clone(&engine);
+            let t_upd = thread::spawn(move || {
+                let mut tx = e3.begin();
+                if scan_tx(&tx, child).values().any(|&v| v == 20) {
+                    return false;
+                }
+                let rid = tx
+                    .row_id_by_pk(parent, &[Value::Int64(2)])
+                    .unwrap()
+                    .unwrap();
+                tx.update(parent, rid, kv_row(2, 21)).unwrap();
+                match tx.commit() {
+                    Ok(Some(_)) => true,
+                    Err(Error::WriteConflict { .. }) => false,
+                    other => panic!("unexpected parent unique update outcome: {other:?}"),
+                }
+            });
+            let e4 = Arc::clone(&engine);
+            let t_child_uniq = thread::spawn(move || {
+                let mut tx = e4.begin();
+                let probe = Row::new(vec![Value::Null, Value::Int64(20)]);
+                if !tx
+                    .assert_unique_index_exists(parent, uniq_ix, &probe)
+                    .unwrap()
+                {
+                    return false;
+                }
+                tx.insert(child, kv_row(102, 20)).unwrap();
+                match tx.commit() {
+                    Ok(Some(_)) => true,
+                    Err(Error::WriteConflict { .. }) => false,
+                    other => panic!("unexpected child unique insert outcome: {other:?}"),
+                }
+            });
+
+            let del_ok = t_del.join().unwrap();
+            let child_pk_ok = t_child_pk.join().unwrap();
+            let upd_ok = t_upd.join().unwrap();
+            let child_uniq_ok = t_child_uniq.join().unwrap();
+
+            assert!(
+                !(del_ok && child_pk_ok),
+                "both parent PK delete and concurrent child insert committed!"
+            );
+            assert!(
+                !(upd_ok && child_uniq_ok),
+                "both parent unique-key update and concurrent child insert committed!"
+            );
+            let parents = scan_kv(&engine, parent);
+            let children = scan_kv(&engine, child);
+            if let Some(&pid) = children.get(&101) {
+                assert!(
+                    parents.contains_key(&pid),
+                    "orphaned PK child: {children:?} vs {parents:?}"
+                );
+            }
+            if let Some(&uval) = children.get(&102) {
+                assert!(
+                    parents.values().any(|&v| v == uval),
+                    "orphaned unique-key child: {children:?} vs {parents:?}"
+                );
+            }
+        },
+    );
+}
