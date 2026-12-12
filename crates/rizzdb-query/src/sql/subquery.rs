@@ -588,6 +588,27 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
             .json_bitmap_facet_counts(index, base, base_not, ranges, selections, counts)
     }
 
+    fn fts_rank_scored(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        self.inner.fts_rank_scored(index, query, within, limit)
+    }
+
+    fn fts_rank_scored_with_ties(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        self.inner
+            .fts_rank_scored_with_ties(index, query, within, limit)
+    }
+
     fn fts_rank(
         &self,
         index: &str,

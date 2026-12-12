@@ -1424,6 +1424,7 @@ impl crate::Txn<'_> {
         within: Option<&RoaringBitmap>,
         limit: usize,
         need_matched: bool,
+        include_ties: bool,
     ) -> Result<FtsExecOutput> {
         let read_ts = self.snapshot.read_ts;
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
@@ -1453,8 +1454,15 @@ impl crate::Txn<'_> {
                     continue;
                 }
                 let Ok(doc_id) = u32::try_from(row_id.sequence) else {
-                    return self
-                        .fts_scan_fallback_u64(table, table_def, columns, query, within, limit);
+                    return self.fts_scan_fallback_u64(
+                        table,
+                        table_def,
+                        columns,
+                        query,
+                        within,
+                        limit,
+                        include_ties,
+                    );
                 };
                 title.clear();
                 body.clear();
@@ -1480,7 +1488,15 @@ impl crate::Txn<'_> {
                 WriteOp::Delete(..) => continue,
             };
             let Ok(doc_id) = u32::try_from(id.sequence) else {
-                return self.fts_scan_fallback_u64(table, table_def, columns, query, within, limit);
+                return self.fts_scan_fallback_u64(
+                    table,
+                    table_def,
+                    columns,
+                    query,
+                    within,
+                    limit,
+                    include_ties,
+                );
             };
             extract_title_body_into(row, columns, &mut title, &mut body);
             eph.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
@@ -1495,7 +1511,11 @@ impl crate::Txn<'_> {
                 .collect();
             Ok((res.total_hits, res.matched, top, res.used_typo_fallback))
         } else {
-            let (total, top_docs, typo) = eph.search_top_k(query, within, limit)?;
+            let (total, top_docs, typo) = if include_ties {
+                eph.search_top_k_with_ties(query, within, limit)?
+            } else {
+                eph.search_top_k(query, within, limit)?
+            };
             let top = top_docs
                 .into_iter()
                 .map(|(d, s)| (RowId::new(u64::from(d)), s))
@@ -1506,6 +1526,7 @@ impl crate::Txn<'_> {
 
     /// Snapshot-scan fallback supporting arbitrary 64-bit [`RowId`] sequences (`> u32::MAX`) via
     /// dense local document IDs.
+    #[allow(clippy::too_many_arguments)]
     fn fts_scan_fallback_u64(
         &self,
         table: TableId,
@@ -1514,6 +1535,7 @@ impl crate::Txn<'_> {
         query: &str,
         within: Option<&RoaringBitmap>,
         limit: usize,
+        include_ties: bool,
     ) -> Result<FtsExecOutput> {
         let read_ts = self.snapshot.read_ts;
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
@@ -1586,6 +1608,16 @@ impl crate::Txn<'_> {
             push_doc(*row_id, &title, &body)?;
         }
 
+        if include_ties {
+            let (total, top_docs, typo) =
+                eph.search_top_k_with_ties(query, local_filter.as_ref(), limit)?;
+            let top = top_docs
+                .into_iter()
+                .map(|(local_id, s)| (local_to_row[local_id as usize], s))
+                .collect();
+            return Ok((total, RoaringBitmap::new(), top, typo));
+        }
+
         let res = eph.search(query, local_filter.as_ref(), limit)?;
         let mut matched = RoaringBitmap::new();
         for local_id in res.matched.iter() {
@@ -1616,6 +1648,7 @@ impl crate::Txn<'_> {
         within: Option<&RoaringBitmap>,
         limit: usize,
         need_matched: bool,
+        include_ties: bool,
     ) -> Result<FtsExecOutput> {
         let Some(live) = live else {
             return self.fts_scan_fallback(
@@ -1626,6 +1659,7 @@ impl crate::Txn<'_> {
                 within,
                 limit,
                 need_matched,
+                include_ties,
             );
         };
         let read_ts = self.snapshot.read_ts;
@@ -1639,6 +1673,7 @@ impl crate::Txn<'_> {
                 within,
                 limit,
                 need_matched,
+                include_ties,
             );
         }
 
@@ -1663,6 +1698,7 @@ impl crate::Txn<'_> {
                         within,
                         limit,
                         need_matched,
+                        include_ties,
                     );
                 }
                 let Some(dirty) = state.dirty_after(read_ts.get()) else {
@@ -1675,6 +1711,7 @@ impl crate::Txn<'_> {
                         within,
                         limit,
                         need_matched,
+                        include_ties,
                     );
                 };
 
@@ -1689,8 +1726,11 @@ impl crate::Txn<'_> {
                             .collect();
                         return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
                     } else {
-                        let (total, top_docs, typo) =
-                            state.index.search_top_k(query, within, limit)?;
+                        let (total, top_docs, typo) = if include_ties {
+                            state.index.search_top_k_with_ties(query, within, limit)?
+                        } else {
+                            state.index.search_top_k(query, within, limit)?
+                        };
                         let top = top_docs
                             .into_iter()
                             .map(|(d, s)| (RowId::new(u64::from(d)), s))
@@ -1714,9 +1754,15 @@ impl crate::Txn<'_> {
                             .collect();
                         return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
                     } else {
-                        let (total, top_docs, typo) = state
-                            .index
-                            .search_top_k_with_overlay(query, within, limit, &affected, &overlay)?;
+                        let (total, top_docs, typo) = if include_ties {
+                            state.index.search_top_k_with_ties_overlay(
+                                query, within, limit, &affected, &overlay,
+                            )?
+                        } else {
+                            state.index.search_top_k_with_overlay(
+                                query, within, limit, &affected, &overlay,
+                            )?
+                        };
                         let top = top_docs
                             .into_iter()
                             .map(|(d, s)| (RowId::new(u64::from(d)), s))
@@ -1820,6 +1866,7 @@ impl crate::Txn<'_> {
                 within,
                 limit,
                 true,
+                false,
             )?;
 
             let mut hits = FtsHits {
@@ -1890,6 +1937,34 @@ impl crate::Txn<'_> {
         within: Option<&RoaringBitmap>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
+        self.fts_rank_scored_inner(index_name, query, within, limit, false)
+    }
+
+    /// Like [`Self::fts_rank_scored`], retaining every row whose BM25 score ties the `limit`-th
+    /// highest score so callers can resolve trailing `ORDER BY` tie-breakers without materializing
+    /// lower-scoring matches.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fts_rank_scored`].
+    pub fn fts_rank_scored_with_ties(
+        &self,
+        index_name: &str,
+        query: &str,
+        within: Option<&RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        self.fts_rank_scored_inner(index_name, query, within, limit, true)
+    }
+
+    fn fts_rank_scored_inner(
+        &self,
+        index_name: &str,
+        query: &str,
+        within: Option<&RoaringBitmap>,
+        limit: usize,
+        include_ties: bool,
+    ) -> Result<Vec<(RowId, f32)>> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
             message: format!("unknown fulltext index {index_name:?}"),
         })?;
@@ -1917,6 +1992,7 @@ impl crate::Txn<'_> {
                 within,
                 limit,
                 false,
+                include_ties,
             )?;
             Ok(top_docs)
         })
