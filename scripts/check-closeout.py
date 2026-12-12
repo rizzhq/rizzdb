@@ -76,6 +76,15 @@ PER_CRATE = (
     "rizzdb-demo-shop",
 )
 
+LOOM_CRATES = (
+    "rizzdb-log",
+    "rizzdb-txn",
+    "rizzdb-lsm",
+    "rizzdb-index",
+)
+
+SHUTTLE_CRATES = ("rizzdb-txn",)
+
 CI_NEXTEST_CMD = [
     "cargo",
     "nextest",
@@ -245,11 +254,50 @@ def differentials_cmd(config_path: Path = NEXTEST_CONFIG) -> list[str]:
     return cmd
 
 
+def concurrency_check_steps(affected: Iterable[str] | None) -> list[Step]:
+    """Return fast `cargo check` steps for `--cfg loom` / `--cfg shuttle` when relevant crates change."""
+    if affected is None:
+        need_loom = True
+        need_shuttle = True
+    else:
+        affected_set = set(affected)
+        need_loom = any(crate in affected_set for crate in LOOM_CRATES)
+        need_shuttle = any(crate in affected_set for crate in SHUTTLE_CRATES)
+
+    out: list[Step] = []
+    if need_loom:
+        cmd = ["cargo", "check"]
+        for crate in LOOM_CRATES:
+            cmd.extend(["-p", crate])
+        cmd.extend(["--lib", "--profile", "test"])
+        out.append(
+            (
+                "cargo check (loom)",
+                cmd,
+                {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
+            )
+        )
+    if need_shuttle:
+        cmd = ["cargo", "check"]
+        for crate in SHUTTLE_CRATES:
+            cmd.extend(["-p", crate])
+        cmd.extend(["--lib", "--profile", "test"])
+        out.append(
+            (
+                "cargo check (shuttle)",
+                cmd,
+                {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
+            )
+        )
+    return out
+
+
 def steps(
     fast: bool,
     differentials_only: bool = False,
     pre_push: bool = False,
     base_env: Mapping[str, str] | None = None,
+    fast_affected: Iterable[str] | None = (),
 ) -> list[Step]:
     """Return `(label, argv, extra_env)` tuples ordered fail-fast for the chosen mode."""
     caller_env: Mapping[str, str] = {} if base_env is None else base_env
@@ -308,6 +356,7 @@ def steps(
     ]
 
     if fast:
+        plan.extend(concurrency_check_steps(fast_affected))
         plan.append(("nextest (ci)", list(CI_NEXTEST_CMD), ci_nextest_env(caller_env)))
         return plan
 
@@ -779,11 +828,20 @@ def main(argv: list[str]) -> int:
             )
         plan = changed_steps(affected, scripts_changed, base_env=os.environ)
     else:
+        fast_affected: list[str] | None = []
+        if args.fast:
+            try:
+                _, changed_files = git_changed_files()
+                pkg_dirs, normal_rdeps, dev_rdeps = load_workspace_graph()
+                fast_affected, _ = affected_packages(changed_files, pkg_dirs, normal_rdeps, dev_rdeps)
+            except (subprocess.SubprocessError, OSError):
+                fast_affected = None
         plan = steps(
             args.fast,
             differentials_only=args.differentials,
             pre_push=args.pre_push,
             base_env=os.environ,
+            fast_affected=fast_affected,
         )
     try:
         plan = slice_from_step(plan, args.from_step)

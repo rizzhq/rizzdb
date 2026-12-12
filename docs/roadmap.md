@@ -13,14 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0026 — PostgreSQL correctness, isolation, and differential verification](milestones/0026-postgresql-correctness-isolation-and.md):
-  6 P0 SQL integrity & isolation fixes (`ISS-7yc5` concurrent FKs, `ISS-6y3w` exact `DECIMAL`
-  predicates, `ISS-taen` upsert validation/`21000`, `ISS-epex` `TRUNCATE` constraints, `ISS-xymt`
-  atomic `CREATE TABLE` + `UNIQUE`, `ISS-yebh` `CHECK` across `RENAME COLUMN`), plus 5 P1 items:
-  38-digit 128-bit `DECIMAL` precision (`ISS-0n52`), PG `ORDER BY` `NULL` ordering & `NULLS
-  FIRST`/`LAST` (`ISS-mstp`), invalid-regex `2201B` & core PG scalar gaps (`ISS-yt0r`), `pgwire`
-  binary `NUMERIC` encoding & `SQLSTATE` parity (`ISS-dkt4`), and permanent live PostgreSQL 16
-  differential + TLP/4-way + Hermitage isolation suite (`ISS-3ect`).
+_(No active milestone — choose the next milestone from `## Next` below.)_
 
 ## Next
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
@@ -138,6 +131,17 @@ scripts/records.py issue next                       # what to work on
   SQLAlchemy upstream+ORM, Drizzle, `sqlx`, `psql`, and `psycopg`, plus `O_NONBLOCK` streaming and
   synchronous empty-table `UNIQUE` index fixes), verified with 7/7 green `nightly.yml`
   (`48861088559`).
+- [MS-0026 — PostgreSQL correctness, isolation, and differential verification](milestones/0026-postgresql-correctness-isolation-and.md):
+  closed on 2026-12-12; E1–E4 met (all 11 issues done: 6 P0 SQL integrity & isolation fixes
+  `ISS-6y3w` exact `DECIMAL` predicates, `ISS-7yc5` symmetric concurrent `FOREIGN KEY` key-ref
+  coordination via `ADR-0017`, `ISS-epex` `TRUNCATE` constraint preservation, `ISS-taen` upsert
+  proposed-row validation & `21000` cardinality, `ISS-xymt` atomic `CREATE TABLE` + `UNIQUE`
+  publication via WAL v6 / `ADR-0056`, and `ISS-yebh` `CHECK` binding across `RENAME COLUMN`, plus
+  5 P1 parity items: 38-digit 128-bit `DECIMAL` via `ADR-0026`, PG `ORDER BY` `NULL` ordering &
+  `NULLS FIRST`/`LAST` via `ADR-0029`, `2201B` regex validation & PG scalar operators, `pgwire`
+  binary `NUMERIC` codec & `SQLSTATE` alignment, and repeatable live PG 16 suite
+  `scripts/verify-pg-compat.py` passing 361/0 locally and in hosted `nightly.yml`), verified with
+  8/8 green `nightly.yml` (`48927548369`) and 0 open suggestion-box entries.
 
 
 

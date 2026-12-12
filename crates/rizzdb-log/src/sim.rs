@@ -1761,8 +1761,8 @@ mod tests {
         let vfs = SimVfs::new(1);
         write(&vfs, "a", &[1; 10], true);
         assert_eq!(vfs.take_holds(), SimHolds::default(), "off by default");
-        vfs.measure_holds(true);
         let mut f = vfs.create("big.tbl").unwrap();
+        vfs.measure_holds(true);
         f.append(&vec![7; 1 << 20]).unwrap();
         let hold = vfs.take_holds().hold;
         assert!(hold.duration > Duration::ZERO);
@@ -1772,6 +1772,30 @@ mod tests {
         vfs.measure_holds(false);
         f.sync().unwrap();
         assert_eq!(vfs.take_holds(), SimHolds::default());
+
+        // Deterministically verify that the longest hold wins regardless of OS scheduling.
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let asked = Arc::new(AtomicBool::new(false));
+        let sim = SimVfs::new(1).with_hold_clock(Arc::clone(&clock), asked);
+        sim.measure_holds(true);
+        {
+            let mut h = sim.state();
+            h.holds.label("short", "a.tbl");
+        }
+        {
+            let mut h = sim.state();
+            h.holds.label("long", "b.tbl");
+            h.holds.len = 4096;
+            clock.fetch_add(10_000_000, std::sync::atomic::Ordering::AcqRel);
+        }
+        {
+            let mut h = sim.state();
+            h.holds.label("trailing", "c.tbl");
+        }
+        let hold = sim.take_holds().hold;
+        assert_eq!(hold.file, "b.tbl", "{hold:?}");
+        assert_eq!((hold.op, hold.len), ("long", 4096));
+        assert_eq!(hold.duration, Duration::from_millis(11));
     }
 
     /// Code review of items 2a, 2b and 8 (H1): an operation that waits for the mutex records
