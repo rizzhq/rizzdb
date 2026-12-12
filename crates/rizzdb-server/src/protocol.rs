@@ -1920,7 +1920,7 @@ fn execute_control(
             if !state.in_explicit_transaction() {
                 return Err(Error::NoActiveTransaction);
             }
-            let Some(tx) = state.txn.as_ref() else {
+            let Some(tx) = state.txn.as_mut() else {
                 return Err(Error::NoActiveTransaction);
             };
             let sp = tx.savepoint();
@@ -1934,7 +1934,10 @@ fn execute_control(
             let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == name) else {
                 return Err(Error::InvalidSavepoint { name: name.clone() });
             };
-            state.savepoints.truncate(idx);
+            let (_, sp) = state.savepoints.drain(idx..).next().expect("idx < len");
+            if let Some(tx) = state.txn.as_mut() {
+                tx.release_savepoint(sp);
+            }
             Ok(PortalResult::command("RELEASE"))
         }
         ControlCommand::RollbackToSavepoint(name) => {

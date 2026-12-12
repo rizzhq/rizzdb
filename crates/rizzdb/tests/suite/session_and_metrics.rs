@@ -327,3 +327,72 @@ fn embedded_quoted_savepoint_case_identity_row_and_column() -> rizzdb::Result<()
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn embedded_insert_returning_error_rolls_back_in_open_transaction() -> rizzdb::Result<()> {
+    use rizzdb::Value;
+    let db = Database::in_memory()?;
+    let mut conn = db.connect();
+
+    for layout in ["row", "column"] {
+        let t = format!("ins_ret_atom_{layout}");
+        db.execute(&format!(
+            "CREATE TABLE {t} (id INT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{layout}')"
+        ))?;
+
+        conn.begin()?;
+        conn.execute(&format!("INSERT INTO {t} VALUES (1, 10)"))?;
+
+        // Single-row INSERT ... RETURNING failing mid-RETURNING must roll back the inserted row.
+        assert!(
+            conn.query(&format!("INSERT INTO {t} VALUES (2, 20) RETURNING 1 / 0"))
+                .is_err(),
+            "{layout}: division by zero in RETURNING must error"
+        );
+        assert_eq!(
+            conn.query(&format!("SELECT id, v FROM {t} ORDER BY id"))?
+                .into_raw(),
+            vec![vec![Value::Int64(1), Value::Int64(10)]],
+            "{layout}: failed single-row INSERT ... RETURNING must not leave row 2 in open txn"
+        );
+
+        // Re-inserting key 2 in the same transaction must succeed cleanly.
+        let ret = conn
+            .query(&format!("INSERT INTO {t} VALUES (2, 25) RETURNING id, v"))?
+            .into_raw();
+        assert_eq!(ret, vec![vec![Value::Int64(2), Value::Int64(25)]]);
+
+        // Multi-row INSERT ... RETURNING failing on row 2 must roll back both rows.
+        assert!(
+            conn.query(&format!(
+                "INSERT INTO {t} VALUES (3, 30), (4, 40) \
+                 RETURNING CASE WHEN id = 4 THEN 1 / 0 ELSE id END"
+            ))
+            .is_err(),
+            "{layout}: failing multi-row INSERT ... RETURNING must error"
+        );
+        assert_eq!(
+            conn.query(&format!("SELECT id, v FROM {t} ORDER BY id"))?
+                .into_raw(),
+            vec![
+                vec![Value::Int64(1), Value::Int64(10)],
+                vec![Value::Int64(2), Value::Int64(25)],
+            ],
+            "{layout}: failed multi-row INSERT ... RETURNING must roll back all partial writes"
+        );
+
+        conn.commit()?;
+        assert_eq!(
+            db.query(&format!("SELECT id, v FROM {t} ORDER BY id"))?
+                .into_raw(),
+            vec![
+                vec![Value::Int64(1), Value::Int64(10)],
+                vec![Value::Int64(2), Value::Int64(25)],
+            ]
+        );
+    }
+
+    drop(conn);
+    db.close()?;
+    Ok(())
+}

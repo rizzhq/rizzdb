@@ -99,6 +99,38 @@ impl std::fmt::Debug for EngineRef<'_> {
     }
 }
 
+/// Hard ceiling on uncommitted undo-log payload bytes across nested savepoints so repeated
+/// overwrites of large rows under deeply nested savepoints cannot exhaust memory.
+pub(crate) const MAX_UNDO_BYTES: usize = 4 * rizzdb_log::wal::MAX_RECORD;
+
+/// Single reversible mutation against a [`Txn`]'s uncommitted write state.
+#[derive(Debug)]
+pub(crate) enum UndoEntry {
+    /// Restores `writes[(table, id)]` to `prev` (`None`: remove).
+    Write {
+        table: TableId,
+        id: RowId,
+        prev: Option<WriteOp>,
+    },
+    /// Restores `own_keys[table][key]` to `prev` (`None`: remove).
+    OwnKey {
+        table: TableId,
+        key: Key,
+        prev: Option<(u32, RowId)>,
+    },
+    /// Removes a newly inserted key-existence dependency from `key_refs`.
+    KeyRefAdded((TableId, crate::conflict::KeyRefSpace, Key)),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SavepointMark {
+    generation: u64,
+    undo_len: usize,
+    undo_bytes: usize,
+    index_undo_len: usize,
+    writes_bytes: usize,
+}
+
 /// A transaction. Dropping it without committing aborts it.
 #[derive(Debug)]
 pub struct Txn<'e> {
@@ -130,6 +162,14 @@ pub struct Txn<'e> {
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
     /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
     pub(crate) key_refs: std::collections::BTreeSet<(TableId, crate::conflict::KeyRefSpace, Key)>,
+    /// Nested savepoint stack; empty whenever no savepoint is active.
+    savepoints: Vec<SavepointMark>,
+    /// Monotonic savepoint handle generator for stale-handle validation.
+    next_savepoint_gen: u64,
+    /// Incremental undo log populated only while `!savepoints.is_empty()`.
+    undo: Vec<UndoEntry>,
+    /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
+    undo_bytes: usize,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
@@ -246,6 +286,10 @@ impl<'e> Txn<'e> {
             catalog,
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
             key_refs: std::collections::BTreeSet::new(),
+            savepoints: Vec::new(),
+            next_savepoint_gen: 0,
+            undo: Vec::new(),
+            undo_bytes: 0,
         }
     }
 
@@ -285,60 +329,159 @@ impl<'e> Txn<'e> {
     }
 }
 
-/// Opaque snapshot of a [`Txn`]'s uncommitted write buffer for statement-level rollback.
-///
-/// Capturing a savepoint before an empty write set allocates nothing.
+/// Opaque handle to a [`Txn`] savepoint ($O(1)$ creation and release, $O(\Delta)$ rollback).
 #[derive(Debug)]
 pub struct TxnSavepoint {
-    state: Option<TxnSavepointState>,
-}
-
-#[derive(Debug)]
-struct TxnSavepointState {
-    writes: BTreeMap<(TableId, RowId), WriteOp>,
-    writes_bytes: usize,
-    own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
-    indexes: rizzdb_index::ordered::TxnIndexes,
-    key_refs: std::collections::BTreeSet<(TableId, crate::conflict::KeyRefSpace, Key)>,
+    txn_id: TxnId,
+    generation: u64,
+    depth: usize,
 }
 
 impl<'e> Txn<'e> {
-    /// Captures the transaction's uncommitted write state so a failing multi-row statement can
-    /// roll back its partial writes without aborting earlier statements in the same transaction.
-    pub fn savepoint(&self) -> TxnSavepoint {
-        if self.writes.is_empty() && self.key_refs.is_empty() {
-            TxnSavepoint { state: None }
-        } else {
-            TxnSavepoint {
-                state: Some(TxnSavepointState {
-                    writes: self.writes.clone(),
-                    writes_bytes: self.writes_bytes,
-                    own_keys: self.own_keys.clone(),
-                    indexes: self.indexes.clone(),
-                    key_refs: self.key_refs.clone(),
-                }),
+    /// Captures an $O(1)$ savepoint mark in the transaction's incremental undo log so a failing
+    /// statement or `ROLLBACK TO SAVEPOINT` can unwind only the mutations performed since the
+    /// savepoint.
+    pub fn savepoint(&mut self) -> TxnSavepoint {
+        let depth = self.savepoints.len();
+        let generation = self.next_savepoint_gen;
+        self.next_savepoint_gen += 1;
+        self.savepoints.push(SavepointMark {
+            generation,
+            undo_len: self.undo.len(),
+            undo_bytes: self.undo_bytes,
+            index_undo_len: self.indexes.undo_len(),
+            writes_bytes: self.writes_bytes,
+        });
+        TxnSavepoint {
+            txn_id: self.txn_id,
+            generation,
+            depth,
+        }
+    }
+
+    /// Releases `sp` and any inner savepoints established after it, keeping their writes in the
+    /// active transaction and discarding undo history once no savepoints remain open.
+    pub fn release_savepoint(&mut self, sp: TxnSavepoint) {
+        if sp.txn_id == self.txn_id
+            && self
+                .savepoints
+                .get(sp.depth)
+                .is_some_and(|m| m.generation == sp.generation)
+        {
+            self.savepoints.truncate(sp.depth);
+            if self.savepoints.is_empty() {
+                self.clear_undo();
+            } else if self.undo_bytes > rizzdb_log::wal::MAX_RECORD {
+                self.compact_top_undo();
             }
         }
     }
 
-    /// Restores the transaction's uncommitted write state to a previously captured [`TxnSavepoint`].
+    /// Restores the transaction's uncommitted write state to a previously captured [`TxnSavepoint`]
+    /// in $O(\Delta)$ time proportional only to mutations since the savepoint.
     pub fn rollback_to(&mut self, sp: TxnSavepoint) {
-        match sp.state {
-            None => {
-                self.writes.clear();
-                self.writes_bytes = 31;
-                self.own_keys.clear();
-                self.indexes = rizzdb_index::ordered::TxnIndexes::default();
-                self.key_refs.clear();
-            }
-            Some(state) => {
-                self.writes = state.writes;
-                self.writes_bytes = state.writes_bytes;
-                self.own_keys = state.own_keys;
-                self.indexes = state.indexes;
-                self.key_refs = state.key_refs;
+        assert!(
+            sp.txn_id == self.txn_id
+                && self
+                    .savepoints
+                    .get(sp.depth)
+                    .is_some_and(|m| m.generation == sp.generation),
+            "engine bug: rollback_to called with an invalid, foreign, or already-released savepoint"
+        );
+        let mark = self.savepoints[sp.depth];
+        self.savepoints.truncate(sp.depth);
+        while self.undo.len() > mark.undo_len {
+            match self.undo.pop().expect("len > undo_len") {
+                UndoEntry::Write { table, id, prev } => match prev {
+                    Some(op) => {
+                        self.writes.insert((table, id), op);
+                    }
+                    None => {
+                        self.writes.remove(&(table, id));
+                    }
+                },
+                UndoEntry::OwnKey { table, key, prev } => match prev {
+                    Some(val) => {
+                        self.own_keys.entry(table).or_default().insert(key, val);
+                    }
+                    None => {
+                        if let Some(keys) = self.own_keys.get_mut(&table) {
+                            keys.remove(&key);
+                            if keys.is_empty() {
+                                self.own_keys.remove(&table);
+                            }
+                        }
+                    }
+                },
+                UndoEntry::KeyRefAdded(entry) => {
+                    self.key_refs.remove(&entry);
+                }
             }
         }
+        self.undo_bytes = mark.undo_bytes;
+        self.writes_bytes = mark.writes_bytes;
+        self.indexes.rollback_to(mark.index_undo_len);
+        if self.savepoints.is_empty() {
+            self.clear_undo();
+        }
+    }
+
+    fn clear_undo(&mut self) {
+        self.undo.clear();
+        self.undo_bytes = 0;
+        self.indexes.clear_undo();
+        if self.undo.capacity() > 4096 {
+            self.undo.shrink_to(4096);
+        }
+    }
+
+    /// Compacts the topmost savepoint's undo tail (`self.undo[top.undo_len..]`), keeping only the
+    /// earliest pre-image per `(table, id)` and `(table, key)` so repeated overwrites under a
+    /// long-lived savepoint stay bounded in memory.
+    pub(crate) fn compact_top_undo(&mut self) {
+        let Some(&top) = self.savepoints.last() else {
+            return;
+        };
+        let tail = self.undo.split_off(top.undo_len);
+        let mut seen_writes: std::collections::HashSet<(TableId, RowId)> =
+            std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<(TableId, Key)> =
+            std::collections::HashSet::new();
+        let mut tail_bytes = 0usize;
+        for entry in tail {
+            match entry {
+                UndoEntry::Write { table, id, prev } => {
+                    if seen_writes.insert((table, id)) {
+                        if prev.is_none() && !self.writes.contains_key(&(table, id)) {
+                            continue;
+                        }
+                        if let Some(op) = &prev {
+                            tail_bytes =
+                                tail_bytes.saturating_add(write::estimate_write_op_bytes(op));
+                        }
+                        self.undo.push(UndoEntry::Write { table, id, prev });
+                    }
+                }
+                UndoEntry::OwnKey { table, key, prev } => {
+                    if seen_keys.insert((table, key.clone())) {
+                        if prev.is_none()
+                            && !self
+                                .own_keys
+                                .get(&table)
+                                .is_some_and(|keys| keys.contains_key(&key))
+                        {
+                            continue;
+                        }
+                        self.undo.push(UndoEntry::OwnKey { table, key, prev });
+                    }
+                }
+                UndoEntry::KeyRefAdded(key_ref) => {
+                    self.undo.push(UndoEntry::KeyRefAdded(key_ref));
+                }
+            }
+        }
+        self.undo_bytes = top.undo_bytes.saturating_add(tail_bytes);
+        self.indexes.compact_undo_from(top.index_undo_len);
     }
 }
 

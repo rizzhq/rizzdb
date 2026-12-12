@@ -679,7 +679,10 @@ pub(crate) fn handle_copy_from_stdin(
     let result: Result<usize> = if let Some(tx) = txn.as_mut() {
         let sp = tx.savepoint();
         match insert_with_fks(tx, &mut wire_iter) {
-            Ok(count) => Ok(count),
+            Ok(count) => {
+                tx.release_savepoint(sp);
+                Ok(count)
+            }
             Err(err) => {
                 tx.rollback_to(sp);
                 Err(err)

@@ -1200,3 +1200,183 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
         tx3.abort();
     }
 }
+
+#[test]
+fn savepoint_undo_log_nested_indexes_key_refs_and_linear_scaling() {
+    let e = Engine::create(Arc::new(SimVfs::new(0x5A7E)), config(RowStorage::Reference)).unwrap();
+    let (t, _) = e
+        .create_table_with_unique_indexes(
+            TableDefInput {
+                name: "sp_items".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "u".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: true,
+                    },
+                    ColumnDef {
+                        name: "v".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            },
+            None,
+            Default::default(),
+            vec![("sp_items_u".to_owned(), vec![ColumnId::new(1)])],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let u_idx = e.begin_read_only().index("sp_items_u").unwrap();
+
+    // Seed two committed rows.
+    let (id1, id2) = {
+        let mut tx = e.begin();
+        let id1 = tx
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(1), Value::text("a"), Value::Int64(10)]),
+            )
+            .unwrap();
+        let id2 = tx
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(2), Value::text("b"), Value::Int64(20)]),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+        (id1, id2)
+    };
+
+    // Part 1: Nested savepoints with insert, update, patch, delete (committed + own-insert),
+    // unique-index key swap, and repeated overwrites.
+    {
+        let mut tx = e.begin();
+        let id3 = tx
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(3), Value::text("c"), Value::Int64(30)]),
+            )
+            .unwrap();
+
+        let sp1 = tx.savepoint();
+        // Swap unique keys between committed id1 ("a") and own-inserted id3 ("c") via "tmp".
+        tx.update_columns(t, id1, &[(ColumnId::new(1), Value::text("tmp"))])
+            .unwrap();
+        tx.update_columns(t, id3, &[(ColumnId::new(1), Value::text("a"))])
+            .unwrap();
+        tx.update_columns(t, id1, &[(ColumnId::new(1), Value::text("c"))])
+            .unwrap();
+
+        let sp2 = tx.savepoint();
+        // Delete both a committed row (id2) and an own-inserted row (id3), plus insert id4.
+        tx.delete(t, id2).unwrap();
+        tx.delete(t, id3).unwrap();
+        let id4 = tx
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(4), Value::text("b"), Value::Int64(40)]),
+            )
+            .unwrap();
+        tx.update_columns(t, id4, &[(ColumnId::new(2), Value::Int64(41))])
+            .unwrap();
+
+        // Roll back sp2: id2 and id3 return, id4 disappears, unique key "b" belongs to id2 again.
+        tx.rollback_to(sp2);
+        assert_eq!(
+            tx.get_by_pk(t, &[Value::Int64(2)]).unwrap().unwrap().1,
+            Row::new(vec![Value::Int64(2), Value::text("b"), Value::Int64(20)])
+        );
+        assert_eq!(
+            tx.get_by_pk(t, &[Value::Int64(3)]).unwrap().unwrap().1,
+            Row::new(vec![Value::Int64(3), Value::text("a"), Value::Int64(30)])
+        );
+        assert!(tx.get_by_pk(t, &[Value::Int64(4)]).unwrap().is_none());
+
+        // Roll back sp1: id1 returns to "a", id3 returns to "c".
+        tx.rollback_to(sp1);
+        assert_eq!(
+            tx.get_by_pk(t, &[Value::Int64(1)]).unwrap().unwrap().1,
+            Row::new(vec![Value::Int64(1), Value::text("a"), Value::Int64(10)])
+        );
+        assert_eq!(
+            tx.get_by_pk(t, &[Value::Int64(3)]).unwrap().unwrap().1,
+            Row::new(vec![Value::Int64(3), Value::text("c"), Value::Int64(30)])
+        );
+        // Unique index still enforces "a" and "c" after rollback.
+        assert!(matches!(
+            tx.insert(
+                t,
+                Row::new(vec![Value::Int64(5), Value::text("c"), Value::Int64(50)]),
+            ),
+            Err(Error::UniqueViolation { .. })
+        ));
+        tx.commit().unwrap();
+    }
+
+    // Part 2: key_refs rollback — rolling back assert_pk_exists / assert_unique_index_exists
+    // must not spuriously conflict against a concurrent delete of that parent key.
+    {
+        let mut t_ref = e.begin();
+        let mut t_del = e.begin();
+        let sp = t_ref.savepoint();
+        assert!(t_ref.assert_pk_exists(t, &[Value::Int64(1)]).unwrap());
+        assert!(
+            t_ref
+                .assert_unique_index_exists(
+                    t,
+                    u_idx,
+                    &Row::new(vec![Value::Int64(99), Value::text("a"), Value::Int64(0)]),
+                )
+                .unwrap()
+        );
+        t_ref.rollback_to(sp);
+        t_del.delete(t, id1).unwrap();
+        t_del.commit().unwrap();
+        // t_ref still touches another row so it runs full commit validation; must NOT conflict.
+        t_ref
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(6), Value::text("f"), Value::Int64(60)]),
+            )
+            .unwrap();
+        t_ref.commit().unwrap();
+    }
+
+    // Part 3: Linear scaling — 3,000 per-statement savepoint+release updates in one transaction
+    // must stay O(N) (previously O(N^2) deep clones of the entire write set).
+    {
+        let mut seed_tx = e.begin();
+        let mut row_ids = Vec::with_capacity(3_000);
+        for i in 100..3_100i64 {
+            let rid = seed_tx
+                .insert(
+                    t,
+                    Row::new(vec![Value::Int64(i), Value::Null, Value::Int64(0)]),
+                )
+                .unwrap();
+            row_ids.push(rid);
+        }
+        seed_tx.commit().unwrap();
+
+        let mut tx = e.begin();
+        for (idx, &rid) in row_ids.iter().enumerate() {
+            let sp = tx.savepoint();
+            tx.update_columns(t, rid, &[(ColumnId::new(2), Value::Int64(idx as i64 + 1))])
+                .unwrap();
+            tx.release_savepoint(sp);
+        }
+        tx.commit().unwrap();
+
+        let ro = e.begin_read_only();
+        let (_, last) = ro.get_by_pk(t, &[Value::Int64(3_099)]).unwrap().unwrap();
+        assert_eq!(last.values()[2], Value::Int64(3_000));
+    }
+}

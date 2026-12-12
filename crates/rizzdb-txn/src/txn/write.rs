@@ -7,7 +7,10 @@ use std::sync::Arc;
 use rizzdb_core::{ColumnId, Error, Key, Result, Row, RowId, TableId, Timestamp, Value};
 use rizzdb_index::ordered::{IndexWrite, OrderedIx};
 
-use super::{Conformer, Overlaid, Txn, WriteOp, encoded_len, sorted_ids, unsupported};
+use super::{
+    Conformer, MAX_UNDO_BYTES, Overlaid, Txn, UndoEntry, WriteOp, encoded_len, sorted_ids,
+    unsupported,
+};
 use crate::ordered::ordered_of_table;
 use crate::table::Table;
 
@@ -25,7 +28,7 @@ struct BatchUpdatePlan<'a> {
 
 /// Conservative lower bound on the WAL commit-record bytes contributed by a single buffered
 /// [`WriteOp`] (uses [`rizzdb_core::Value::physical`] per ADR-0026).
-fn estimate_write_op_bytes(op: &WriteOp) -> usize {
+pub(super) fn estimate_write_op_bytes(op: &WriteOp) -> usize {
     use rizzdb_core::Physical;
     let value_bytes = |v: &Value| -> usize {
         match v.physical() {
@@ -59,7 +62,8 @@ fn estimate_write_op_bytes(op: &WriteOp) -> usize {
 impl<'e> Txn<'e> {
     /// Checks that inserting/replacing `(t, id) -> op` stays within the 16 MiB WAL record limit
     /// (`ADR-0002`), then stores `op` in `self.writes` and updates `self.writes_bytes`.
-    fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<Option<WriteOp>> {
+    /// Returns `true` if `(t, id)` already had an uncommitted write.
+    fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<bool> {
         let new_op = estimate_write_op_bytes(&op);
         let old_op = self.writes.get(&(t, id)).map_or(0, estimate_write_op_bytes);
         let next_bytes = self
@@ -69,17 +73,72 @@ impl<'e> Txn<'e> {
         if next_bytes > rizzdb_log::wal::MAX_RECORD {
             return Err(Error::TransactionTooLarge { size: next_bytes });
         }
+        if !self.savepoints.is_empty()
+            && old_op > 0
+            && self.undo_bytes.saturating_add(old_op) > MAX_UNDO_BYTES
+        {
+            self.compact_top_undo();
+            let next_undo = self.undo_bytes.saturating_add(old_op);
+            if next_undo > MAX_UNDO_BYTES {
+                return Err(Error::TransactionTooLarge { size: next_undo });
+            }
+        }
         self.writes_bytes = next_bytes;
-        Ok(self.writes.insert((t, id), op))
+        let prev = self.writes.insert((t, id), op);
+        let had_prev = prev.is_some();
+        if !self.savepoints.is_empty() {
+            self.undo_bytes = self.undo_bytes.saturating_add(old_op);
+            self.undo.push(UndoEntry::Write { table: t, id, prev });
+        }
+        Ok(had_prev)
     }
 
     /// Removes `(t, id)` from `self.writes` and refunds its estimated bytes from `self.writes_bytes`.
-    fn remove_write(&mut self, t: TableId, id: RowId) -> Option<WriteOp> {
-        let removed = self.writes.remove(&(t, id))?;
-        self.writes_bytes = self
-            .writes_bytes
-            .saturating_sub(estimate_write_op_bytes(&removed));
-        Some(removed)
+    /// Returns `Ok(true)` if `(t, id)` was present.
+    fn remove_write(&mut self, t: TableId, id: RowId) -> Result<bool> {
+        let Some(existing) = self.writes.get(&(t, id)) else {
+            return Ok(false);
+        };
+        let removed_bytes = estimate_write_op_bytes(existing);
+        if !self.savepoints.is_empty()
+            && self.undo_bytes.saturating_add(removed_bytes) > MAX_UNDO_BYTES
+        {
+            self.compact_top_undo();
+            let next_undo = self.undo_bytes.saturating_add(removed_bytes);
+            if next_undo > MAX_UNDO_BYTES {
+                return Err(Error::TransactionTooLarge { size: next_undo });
+            }
+        }
+        let removed = self
+            .writes
+            .remove(&(t, id))
+            .expect("key verified present above");
+        self.writes_bytes = self.writes_bytes.saturating_sub(removed_bytes);
+        if !self.savepoints.is_empty() {
+            self.undo_bytes = self.undo_bytes.saturating_add(removed_bytes);
+            self.undo.push(UndoEntry::Write {
+                table: t,
+                id,
+                prev: Some(removed),
+            });
+            if self.undo_bytes > rizzdb_log::wal::MAX_RECORD {
+                self.compact_top_undo();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Buffers a freshly allocated `Insert` write (which never has a prior entry in `self.writes`).
+    fn record_fresh_insert_write(&mut self, t: TableId, id: RowId, op: WriteOp, next_bytes: usize) {
+        self.writes_bytes = next_bytes;
+        self.writes.insert((t, id), op);
+        if !self.savepoints.is_empty() {
+            self.undo.push(UndoEntry::Write {
+                table: t,
+                id,
+                prev: None,
+            });
+        }
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.
@@ -97,12 +156,12 @@ impl<'e> Txn<'e> {
             return Err(Error::TransactionTooLarge { size: next_bytes });
         }
         let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
-        self.writes_bytes = next_bytes;
-        self.writes.insert((t, id), op);
+        self.record_fresh_insert_write(t, id, op, next_bytes);
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
-        self.indexes.record(t, id, indexed);
+        self.indexes
+            .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
         Ok(id)
     }
 
@@ -167,14 +226,13 @@ impl<'e> Txn<'e> {
                     return Err(Error::TransactionTooLarge { size: next_bytes });
                 }
                 let id = RowId::new(authority.sink.allocate_sequence());
-                self.writes_bytes = next_bytes;
-                self.writes.insert((t, id), op);
+                self.record_fresh_insert_write(t, id, op, next_bytes);
                 if let Some(key) = key {
                     self.add_own_key(t, key, id);
                 }
-                self.indexes.record(t, id, indexed);
+                self.indexes
+                    .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             } else {
-                use std::collections::hash_map::Entry;
                 let op = WriteOp::Insert(row);
                 let next_bytes = self
                     .writes_bytes
@@ -184,21 +242,25 @@ impl<'e> Txn<'e> {
                 }
                 if let Some(key) = key {
                     let own_table = self.own_keys.entry(t).or_default();
-                    let entry = own_table.entry(key);
-                    if matches!(entry, Entry::Occupied(_)) {
+                    if own_table.contains_key(&key) {
                         self.pin.check_live()?;
                         return Err(Error::DuplicateKey { table: t });
                     }
                     self.pin.check_live()?;
                     let id = RowId::new(authority.sink.allocate_sequence());
-                    entry.or_insert((1, id));
-                    self.writes_bytes = next_bytes;
-                    self.writes.insert((t, id), op);
+                    if !self.savepoints.is_empty() {
+                        self.undo.push(UndoEntry::OwnKey {
+                            table: t,
+                            key: key.clone(),
+                            prev: None,
+                        });
+                    }
+                    own_table.insert(key, (1, id));
+                    self.record_fresh_insert_write(t, id, op, next_bytes);
                 } else {
                     self.pin.check_live()?;
                     let id = RowId::new(authority.sink.allocate_sequence());
-                    self.writes_bytes = next_bytes;
-                    self.writes.insert((t, id), op);
+                    self.record_fresh_insert_write(t, id, op, next_bytes);
                 }
             }
             count += 1;
@@ -209,12 +271,17 @@ impl<'e> Txn<'e> {
     /// Counts a row that entered the write set with `key` (an `Insert`, or the first `Update`
     /// or `Patch` of a committed row).
     fn add_own_key(&mut self, t: TableId, key: Key, id: RowId) {
-        let (n, lowest) = self
-            .own_keys
-            .entry(t)
-            .or_default()
-            .entry(key)
-            .or_insert((0, id));
+        let record_undo = !self.savepoints.is_empty();
+        let keys = self.own_keys.entry(t).or_default();
+        if record_undo {
+            let prev = keys.get(&key).copied();
+            self.undo.push(UndoEntry::OwnKey {
+                table: t,
+                key: key.clone(),
+                prev,
+            });
+        }
+        let (n, lowest) = keys.entry(key).or_insert((0, id));
         *n += 1;
         *lowest = (*lowest).min(id);
     }
@@ -223,6 +290,18 @@ impl<'e> Txn<'e> {
     ///
     /// Called after `writes` changed: row `id` is no longer among the rows counted.
     fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
+        let prev = *self
+            .own_keys
+            .get(&t)
+            .and_then(|keys| keys.get(key))
+            .expect("engine bug: a write without its key");
+        if !self.savepoints.is_empty() {
+            self.undo.push(UndoEntry::OwnKey {
+                table: t,
+                key: key.clone(),
+                prev: Some(prev),
+            });
+        }
         let keys = self
             .own_keys
             .get_mut(&t)
@@ -300,12 +379,13 @@ impl<'e> Txn<'e> {
             Some(len) => WriteOp::Update(row, len),
         };
         // A visible row's write is no `Delete`: a row without one enters the key count.
-        if self.insert_write(t, id, op)?.is_none()
+        if !self.insert_write(t, id, op)?
             && let Some(key) = key
         {
             self.add_own_key(t, key, id);
         }
-        self.indexes.record(t, id, indexed);
+        self.indexes
+            .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
         Ok(())
     }
 
@@ -352,7 +432,8 @@ impl<'e> Txn<'e> {
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
-        self.indexes.record(t, id, indexed);
+        self.indexes
+            .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
         Ok(())
     }
 
@@ -572,7 +653,8 @@ impl<'e> Txn<'e> {
             self.add_own_key(plan.t, key, id);
         }
         if !plan.skip_index || prev_len.is_none() {
-            self.indexes.record(plan.t, id, indexed);
+            self.indexes
+                .record_with_undo(plan.t, id, indexed, !self.savepoints.is_empty());
         }
         Ok(())
     }
@@ -591,12 +673,13 @@ impl<'e> Txn<'e> {
         let key = def.key_of(current);
         match prev_len {
             None => {
-                if self.remove_write(t, id).is_some()
+                if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes.forget(t, id);
+                self.indexes
+                    .forget_with_undo(t, id, !self.savepoints.is_empty());
             }
             Some(len) => {
                 let indexed = if !ixs.is_empty() && !self.indexes.has_old(t, id) {
@@ -607,14 +690,13 @@ impl<'e> Txn<'e> {
                 } else {
                     IndexWrite::default()
                 };
-                if self
-                    .insert_write(t, id, WriteOp::Delete(key.clone(), len))?
-                    .is_some()
+                if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes.record(t, id, indexed);
+                self.indexes
+                    .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             }
         }
         Ok(())
@@ -1000,23 +1082,23 @@ impl<'e> Txn<'e> {
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
             (key, None, _) => {
-                if self.remove_write(t, id).is_some()
+                if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes.forget(t, id);
+                self.indexes
+                    .forget_with_undo(t, id, !self.savepoints.is_empty());
             }
             (key, Some(len), indexed) => {
                 // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
-                if self
-                    .insert_write(t, id, WriteOp::Delete(key.clone(), len))?
-                    .is_some()
+                if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes.record(t, id, indexed);
+                self.indexes
+                    .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             }
         }
         Ok(())

@@ -139,6 +139,18 @@ pub struct Taken {
     pub prefix: Key,
 }
 
+/// Reversible per-row ordered-index mutation for transaction savepoint rollback.
+#[derive(Clone, Debug)]
+struct IndexUndo {
+    table: TableId,
+    id: RowId,
+    /// `Some(prev)` when `self.old` was modified for `(table, id)` (`None` means `self.old` was
+    /// untouched by this mutation).
+    old: Option<Option<Vec<OldEntry>>>,
+    prev_tuples: Option<Vec<(IndexId, Key)>>,
+    prev_probes: Option<Vec<(IndexId, bool)>>,
+}
+
 /// A transaction's ordered-index bookkeeping (empty for transactions that write no table with
 /// ordered indexes).
 #[derive(Clone, Debug, Default)]
@@ -147,6 +159,7 @@ pub struct TxnIndexes {
     own: HashMap<(TableId, IndexId, Key), RowId>,
     tuples_of: HashMap<(TableId, RowId), Vec<(IndexId, Key)>>,
     probes: HashMap<(TableId, RowId), Vec<(IndexId, bool)>>,
+    undo: Vec<IndexUndo>,
 }
 
 impl TxnIndexes {
@@ -164,14 +177,59 @@ impl TxnIndexes {
             .filter(|r| Some(*r) != except)
     }
 
+    /// Current length of the index undo log, used as a savepoint mark.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Discards all accumulated undo entries once no savepoint remains active.
+    pub fn clear_undo(&mut self) {
+        self.undo.clear();
+        if self.undo.capacity() > 4096 {
+            self.undo.shrink_to(4096);
+        }
+    }
+
     /// Applies a buffered write's check: old entries at first touch (never overwritten), the
     /// row's own tuples replaced, its probes replaced.
     pub fn record(&mut self, table: TableId, id: RowId, w: IndexWrite) {
-        if let Some(old) = w.old {
-            self.old.entry((table, id)).or_insert(old);
+        self.record_with_undo(table, id, w, false);
+    }
+
+    /// Like [`TxnIndexes::record`], appending a reversible undo entry when `record_undo` is true.
+    pub fn record_with_undo(
+        &mut self,
+        table: TableId,
+        id: RowId,
+        w: IndexWrite,
+        record_undo: bool,
+    ) {
+        // Fast path for tables with no ordered indexes: nothing incoming and nothing stored.
+        if w.old.is_none()
+            && w.tuples.is_empty()
+            && w.probes.is_empty()
+            && !self.tuples_of.contains_key(&(table, id))
+            && !self.probes.contains_key(&(table, id))
+        {
+            return;
         }
-        for (index, key) in self.tuples_of.remove(&(table, id)).unwrap_or_default() {
-            self.own.remove(&(table, index, key));
+        let old_changed = if let Some(old) = w.old {
+            use std::collections::btree_map::Entry;
+            match self.old.entry((table, id)) {
+                Entry::Vacant(e) => {
+                    e.insert(old);
+                    Some(None)
+                }
+                Entry::Occupied(_) => None,
+            }
+        } else {
+            None
+        };
+        let prev_tuples = self.tuples_of.remove(&(table, id));
+        if let Some(prev) = &prev_tuples {
+            for (index, key) in prev {
+                self.own.remove(&(table, *index, key.clone()));
+            }
         }
         for (index, key) in &w.tuples {
             self.own.insert((table, *index, key.clone()), id);
@@ -179,10 +237,19 @@ impl TxnIndexes {
         if !w.tuples.is_empty() {
             self.tuples_of.insert((table, id), w.tuples);
         }
-        if w.probes.is_empty() {
-            self.probes.remove(&(table, id));
+        let prev_probes = if w.probes.is_empty() {
+            self.probes.remove(&(table, id))
         } else {
-            self.probes.insert((table, id), w.probes);
+            self.probes.insert((table, id), w.probes)
+        };
+        if record_undo {
+            self.undo.push(IndexUndo {
+                table,
+                id,
+                old: old_changed,
+                prev_tuples,
+                prev_probes,
+            });
         }
     }
 
@@ -194,8 +261,108 @@ impl TxnIndexes {
     /// Forgets a write dropped from the write set (the delete of an own insert): its tuples
     /// and probes. An own insert has no old entries.
     pub fn forget(&mut self, table: TableId, id: RowId) {
-        self.record(table, id, IndexWrite::default());
-        self.old.remove(&(table, id));
+        self.forget_with_undo(table, id, false);
+    }
+
+    /// Like [`TxnIndexes::forget`], appending a reversible undo entry when `record_undo` is true.
+    pub fn forget_with_undo(&mut self, table: TableId, id: RowId, record_undo: bool) {
+        let prev_old = self.old.remove(&(table, id));
+        let prev_tuples = self.tuples_of.remove(&(table, id));
+        if let Some(prev) = &prev_tuples {
+            for (index, key) in prev {
+                self.own.remove(&(table, *index, key.clone()));
+            }
+        }
+        let prev_probes = self.probes.remove(&(table, id));
+        if record_undo && (prev_old.is_some() || prev_tuples.is_some() || prev_probes.is_some()) {
+            self.undo.push(IndexUndo {
+                table,
+                id,
+                old: prev_old.map(Some),
+                prev_tuples,
+                prev_probes,
+            });
+        }
+    }
+
+    /// Replays and discards undo entries back to `mark` in reverse order.
+    pub fn rollback_to(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let entry = self.undo.pop().expect("len > mark");
+            if let Some(prev_old) = entry.old {
+                match prev_old {
+                    Some(old) => {
+                        self.old.insert((entry.table, entry.id), old);
+                    }
+                    None => {
+                        self.old.remove(&(entry.table, entry.id));
+                    }
+                }
+            }
+            if let Some(cur_tuples) = self.tuples_of.remove(&(entry.table, entry.id)) {
+                for (index, key) in cur_tuples {
+                    if self.own.get(&(entry.table, index, key.clone())) == Some(&entry.id) {
+                        self.own.remove(&(entry.table, index, key));
+                    }
+                }
+            }
+            if let Some(prev_tuples) = entry.prev_tuples {
+                for (index, key) in &prev_tuples {
+                    self.own
+                        .insert((entry.table, *index, key.clone()), entry.id);
+                }
+                self.tuples_of.insert((entry.table, entry.id), prev_tuples);
+            }
+            match entry.prev_probes {
+                Some(probes) => {
+                    self.probes.insert((entry.table, entry.id), probes);
+                }
+                None => {
+                    self.probes.remove(&(entry.table, entry.id));
+                }
+            }
+        }
+    }
+
+    /// Deduplicates repeated undo entries for the same `(table, id)` in `self.undo[start..]`,
+    /// keeping the earliest pre-image per row (preserving any first `old` transition) and pruning
+    /// no-op entries whose pre-image and current state are both empty (e.g., deleted own-inserts).
+    pub fn compact_undo_from(&mut self, start: usize) {
+        if start >= self.undo.len() {
+            return;
+        }
+        let tail = self.undo.split_off(start);
+        let mut seen: HashMap<(TableId, RowId), usize> = HashMap::new();
+        for entry in tail {
+            let key = (entry.table, entry.id);
+            if let Some(&pos) = seen.get(&key) {
+                if self.undo[pos].old.is_none() && entry.old.is_some() {
+                    self.undo[pos].old = entry.old;
+                }
+            } else {
+                seen.insert(key, self.undo.len());
+                self.undo.push(entry);
+            }
+        }
+        let mut write = start;
+        for read in start..self.undo.len() {
+            let e = &self.undo[read];
+            let key = (e.table, e.id);
+            let old_empty = matches!(e.old, None | Some(None));
+            let is_noop = old_empty
+                && e.prev_tuples.is_none()
+                && e.prev_probes.is_none()
+                && !self.old.contains_key(&key)
+                && !self.tuples_of.contains_key(&key)
+                && !self.probes.contains_key(&key);
+            if !is_noop {
+                if write != read {
+                    self.undo.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        self.undo.truncate(write);
     }
 
     /// Whether the probe of `(table, row)`'s write on `index` ran with the index complete

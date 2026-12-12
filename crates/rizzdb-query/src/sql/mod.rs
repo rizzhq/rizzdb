@@ -421,6 +421,23 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
     exec_stmt_on_engine(engine, &stmt, &[])
 }
 
+fn with_stmt_savepoint<T>(
+    txn: &mut Txn<'_>,
+    f: impl FnOnce(&mut Txn<'_>) -> Result<T>,
+) -> Result<T> {
+    let sp = txn.savepoint();
+    match f(txn) {
+        Ok(res) => {
+            txn.release_savepoint(sp);
+            Ok(res)
+        }
+        Err(e) => {
+            txn.rollback_to(sp);
+            Err(e)
+        }
+    }
+}
+
 fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Result<SqlResult> {
     match stmt {
         Statement::Select(select) => {
@@ -443,46 +460,17 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             source,
             on_conflict,
             returning,
-        } => {
-            let has_fks = txn
-                .table(table)
-                .and_then(|id| txn.table_def(id))
-                .is_ok_and(|d| !d.constraints.foreign_keys.is_empty());
-            let needs_savepoint = has_fks
-                || on_conflict.is_some()
-                || match source {
-                    InsertSource::Values(rows) => rows.len() > 1,
-                    InsertSource::Select(_) => true,
-                };
-            if !needs_savepoint {
-                exec_insert(
-                    txn,
-                    table,
-                    columns.as_deref(),
-                    source,
-                    on_conflict.as_ref(),
-                    returning.as_deref(),
-                    params,
-                )
-            } else {
-                let sp = txn.savepoint();
-                match exec_insert(
-                    txn,
-                    table,
-                    columns.as_deref(),
-                    source,
-                    on_conflict.as_ref(),
-                    returning.as_deref(),
-                    params,
-                ) {
-                    Ok(res) => Ok(res),
-                    Err(e) => {
-                        txn.rollback_to(sp);
-                        Err(e)
-                    }
-                }
-            }
-        }
+        } => with_stmt_savepoint(txn, |txn| {
+            exec_insert(
+                txn,
+                table,
+                columns.as_deref(),
+                source,
+                on_conflict.as_ref(),
+                returning.as_deref(),
+                params,
+            )
+        }),
         Statement::Update {
             table,
             assignments,
@@ -490,21 +478,16 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             returning,
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            let sp = txn.savepoint();
-            match exec_update(
-                txn,
-                table,
-                assignments,
-                bound_filter.as_ref(),
-                returning.as_deref(),
-                params,
-            ) {
-                Ok(res) => Ok(res),
-                Err(e) => {
-                    txn.rollback_to(sp);
-                    Err(e)
-                }
-            }
+            with_stmt_savepoint(txn, |txn| {
+                exec_update(
+                    txn,
+                    table,
+                    assignments,
+                    bound_filter.as_ref(),
+                    returning.as_deref(),
+                    params,
+                )
+            })
         }
         Statement::Delete {
             table,
@@ -512,32 +495,20 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             returning,
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            let sp = txn.savepoint();
-            match exec_delete(
-                txn,
-                table,
-                bound_filter.as_ref(),
-                returning.as_deref(),
-                params,
-            ) {
-                Ok(res) => Ok(res),
-                Err(e) => {
-                    txn.rollback_to(sp);
-                    Err(e)
-                }
-            }
+            with_stmt_savepoint(txn, |txn| {
+                exec_delete(
+                    txn,
+                    table,
+                    bound_filter.as_ref(),
+                    returning.as_deref(),
+                    params,
+                )
+            })
         }
         Statement::Truncate { table } => {
             let table_id = txn.table(table)?;
             fk::check_no_external_fk_dependents(txn, table_id)?;
-            let sp = txn.savepoint();
-            match exec_delete(txn, table, None, None, &[]) {
-                Ok(res) => Ok(res),
-                Err(e) => {
-                    txn.rollback_to(sp);
-                    Err(e)
-                }
-            }
+            with_stmt_savepoint(txn, |txn| exec_delete(txn, table, None, None, &[]))
         }
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
