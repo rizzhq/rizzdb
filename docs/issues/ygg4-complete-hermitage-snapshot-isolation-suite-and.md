@@ -1,11 +1,12 @@
 ---
 id: ISS-ygg4
 title: "Complete Hermitage Snapshot Isolation suite and add Elle-style black-box SI cycle checker over pgwire"
-status: planned
+status: done
 priority: P1
 milestone: MS-0027
 depends: [ISS-f3ny, ISS-rqyp, ISS-xeye]
 created: 2026-12-12
+closed: 2026-12-12
 ---
 
 # ISS-ygg4 — Complete Hermitage Snapshot Isolation suite and add Elle-style black-box SI cycle checker over pgwire
@@ -52,3 +53,33 @@ Build comprehensive end-to-end Snapshot Isolation verification over live `pgwire
   pass broken histories) while accepting valid SI histories (including `G2-item`).
 - Live `scripts/verify-pg-compat.py --suite isolation` passing with 0 failures on `row` and
   `column` tables (both locally and in hosted `nightly.yml`).
+
+## Outcome
+
+- Implemented the complete Martin Kleppmann Hermitage Snapshot Isolation suite and an Elle-style
+  black-box Snapshot Isolation cycle checker over live `pgwire` in `scripts/hermitage_elle.py`
+  and wired both into `scripts/verify-pg-compat.py` (`--suite isolation`, run in both local and
+  hosted `nightly.yml` `pg-compat`):
+  1. **Complete Hermitage suite (`run_hermitage_suite`, across `row` and `column`):** asserts
+     prevention of `G0` (Dirty Write), `G1a` (Aborted Read), `G1b` (Intermediate Read), `G1c`
+     (Circular Information Flow), `OTV` (Observed Transaction Vanishes), `PMP`
+     (Predicate-Many-Preceders over full scans, `ORDERED`, and `BITMAP` indexes), `P4` (Lost
+     Update with `SQLSTATE 40001`), `G-single` (Read Skew), `G-SIa` (Interference), and `G-SIb`
+     (Missed Update), plus explicit documented Snapshot Isolation boundary verification for
+     `G2-item` (Write Skew) and `G2` (Phantom Write Skew) until post-v1 SSI (`ISS-0023`).
+  2. **Elle-style black-box SI cycle checker (`verify_elle_si_history` &
+     `run_elle_pgwire_workload`):** executes `--seed`-reproducible multi-threaded `list-append`
+     workloads over live `pgwire` on `row` and `column` tables with secondary `UNIQUE` and
+     `ORDERED` indexes, `FOREIGN KEY` references, `ON CONFLICT`, `SAVEPOINT`/`ROLLBACK TO`,
+     explicit `ROLLBACK`s, and a dedicated mid-workload `SIGKILL` + restart recovery wave. Checks
+     `G1a`, `G1b`, list-prefix forks (`G0`/`P4`), lost committed writes across crash-restart, and
+     Adya `{ww, wr, rw}` dependency cycles forbidden by Snapshot Isolation (0 `rw` edges or 1 `rw`
+     edge) while allowing `G2-item`/`G2` (`>= 2` `rw` edges).
+- Added mutation unit tests in `scripts/tests/verify_pg_compat_test.py` (`ElleCycleDetectorTest`)
+  verifying the checker rejects synthetic `G0`, `G1a` (aborted & savepoint-reverted), `G1b`,
+  `G1c`, `G-SIa`, `G-SIb`, and `P4` histories while accepting valid SI histories including
+  `G2-item`.
+- Verified with `scripts/check-scripts.py` (53 Python files + 20 test suites + shellcheck) and
+  live `scripts/verify-pg-compat.py --suite isolation --expect-pg-major 16` (**119 passed, 0
+  failed** across `row`, `column`, and `SIGKILL`+restart).
+
