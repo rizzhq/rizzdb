@@ -404,5 +404,41 @@ class CloseoutPlanTest(unittest.TestCase):
         self.assertIn("scripts/check-closeout.py --check-junit", ci)
 
 
+    def test_fast_plan_adds_loom_and_shuttle_compile_checks_when_storage_crates_change(self) -> None:
+        # Unrelated crates add neither loom nor shuttle checks.
+        sql_only = [label for label, _, _ in mod.steps(fast=True, fast_affected=["rizzdb-sql"])]
+        self.assertNotIn("cargo check (loom)", sql_only)
+        self.assertNotIn("cargo check (shuttle)", sql_only)
+
+        # Changing a loom-only crate (e.g. rizzdb-log) adds loom check only, before nextest.
+        log_plan = mod.steps(fast=True, fast_affected=["rizzdb-log"])
+        log_labels = [label for label, _, _ in log_plan]
+        self.assertIn("cargo check (loom)", log_labels)
+        self.assertNotIn("cargo check (shuttle)", log_labels)
+        self.assertLess(log_labels.index("cargo check (loom)"), log_labels.index("nextest (ci)"))
+        loom_cmd, loom_env = next((cmd, env) for lbl, cmd, env in log_plan if lbl == "cargo check (loom)")
+        self.assertEqual(loom_cmd[:2], ["cargo", "check"])
+        self.assertIn("--lib", loom_cmd)
+        self.assertIn("--profile", loom_cmd)
+        self.assertIn("test", loom_cmd)
+        self.assertEqual(loom_env["CARGO_TARGET_DIR"], "target/loom")
+        self.assertIn("--cfg loom", loom_env["RUSTFLAGS"])
+
+        # Changing rizzdb-txn or a workspace-wide trigger (None) adds both loom and shuttle checks.
+        for affected in (["rizzdb-txn"], None):
+            plan = mod.steps(fast=True, fast_affected=affected)
+            labels = [label for label, _, _ in plan]
+            self.assertIn("cargo check (loom)", labels)
+            self.assertIn("cargo check (shuttle)", labels)
+            self.assertLess(labels.index("cargo check (shuttle)"), labels.index("nextest (ci)"))
+            shuttle_cmd, shuttle_env = next(
+                (cmd, env) for lbl, cmd, env in plan if lbl == "cargo check (shuttle)"
+            )
+            self.assertEqual(shuttle_cmd[:2], ["cargo", "check"])
+            self.assertIn("rizzdb-txn", shuttle_cmd)
+            self.assertEqual(shuttle_env["CARGO_TARGET_DIR"], "target/shuttle")
+            self.assertIn("--cfg shuttle", shuttle_env["RUSTFLAGS"])
+
+
 if __name__ == "__main__":
     unittest.main()

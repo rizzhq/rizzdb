@@ -22,7 +22,8 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 | PostgreSQL v3.0 wire (`Simple` & `Extended` Query, `Parse`/`Bind`/`Describe`/`Execute`/`Sync`, binary & text formats, `CancelRequest`) | **Supported** | Default protocol in `rizzdb-server` |
 | Streaming `DataRow` framing (bounded memory) | **Supported** | Streams large result sets without full-result RAM buffering |
 | `SCRAM-SHA-256` auth (default) + TLS (`rustls`, optional `require_tls`) | **Supported** | [ADR-0055](adr/0055-server-scram-sha-256-auth-and-safe-default.md) |
-| Connection pooler commands (`SET`, `SHOW`, `RESET ALL`, `DISCARD ALL`, `DEALLOCATE`, `LISTEN`/`UNLISTEN`/`NOTIFY`) | **Supported** | Verified with `sqlx::PgPool`, `psycopg_pool`, SQLAlchemy `QueuePool`, `pg.Pool`; unsupported `SET` GUCs are session-level no-ops where required by poolers |
+| Connection pooler commands (`SET`, `SHOW`, `RESET ALL`, `DISCARD ALL`, `DEALLOCATE`) | **Supported** | Verified with `sqlx::PgPool`, `psycopg_pool`, SQLAlchemy `QueuePool`, `pg.Pool`; unsupported `SET` GUCs are session-level no-ops where required by poolers |
+| Async pub/sub (`LISTEN`, `UNLISTEN`, `NOTIFY`) | **Non-goal** | Rejected with `0A000` (`Unsupported`); not implemented in `rizzdb-server` |
 | `COPY ... FROM STDIN` (`text` & `csv`) | **Supported** | Verified with `psycopg` v3 `copy()` and `psql \copy` (`6.3–6.4×` faster than 500-row `INSERT` batches) |
 | `COPY ... TO STDOUT` / `COPY BINARY` | **Planned** | Not yet implemented |
 | Logical / physical PG replication protocol | **Non-goal** | RizzDB uses an internal binary WAL replication protocol (`MS-0025`, `ISS-0021`) |

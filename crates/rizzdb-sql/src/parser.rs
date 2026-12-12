@@ -2811,6 +2811,7 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    #[inline(never)]
     fn parse_case(&mut self) -> Result<SqlExpr> {
         self.enter_depth()?;
         let res = (|| {
@@ -2845,127 +2846,231 @@ impl<'a> Parser<'a> {
         res
     }
 
+    #[inline(never)]
+    fn parse_paren_subquery(&mut self) -> Result<SqlExpr> {
+        let sub = self.parse_select()?;
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::ScalarSubquery(Box::new(sub)))
+    }
+
+    #[inline(never)]
+    fn parse_exists_expr(&mut self) -> Result<SqlExpr> {
+        self.expect(&Token::LParen)?;
+        let sub = self.parse_select()?;
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::Exists {
+            subquery: Box::new(sub),
+            negated: false,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_array_literal_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume ARRAY and '['
+        let mut args = Vec::new();
+        if self.peek() != Some(&Token::RBracket) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RBracket)?;
+        Ok(SqlExpr::Func {
+            name: "PG_ARRAY".to_owned(),
+            args,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_array_subquery_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume ARRAY and '('
+        let sub = self.parse_select()?;
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::Func {
+            name: "PG_ARRAY_SUBQUERY".to_owned(),
+            args: vec![SqlExpr::ScalarSubquery(Box::new(sub))],
+        })
+    }
+
+    #[inline(never)]
+    fn parse_match_against_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume MATCH and '('
+        let mut args = Vec::new();
+        loop {
+            args.push(SqlExpr::Column(self.parse_col_ref()?));
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        self.expect_kw("AGAINST")?;
+        self.expect(&Token::LParen)?;
+        let query_expr = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        args.push(query_expr);
+        Ok(SqlExpr::Func {
+            name: "FTS_MATCH_COLS".to_owned(),
+            args,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_cast_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2;
+        let save = self.pos;
+        if let Some(dec) = self.try_take_decimal_text()
+            && self.eat_kw("AS")
+        {
+            let data_type = self.parse_data_type()?;
+            self.expect(&Token::RParen)?;
+            if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                return Ok(SqlExpr::Literal(val));
+            }
+            if data_type == DataType::Float64 {
+                return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
+            }
+            return Ok(SqlExpr::Cast {
+                expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
+                data_type,
+            });
+        }
+        self.pos = save;
+        let expr = self.parse_expr()?;
+        self.expect_kw("AS")?;
+        let is_regclass = self.is_kw("REGCLASS")
+            || (self.is_kw("PG_CATALOG")
+                && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                && matches!(
+                    self.tokens.get(self.pos + 2),
+                    Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
+                ));
+        let data_type = self.parse_data_type()?;
+        self.expect(&Token::RParen)?;
+        if is_regclass {
+            return Ok(SqlExpr::Func {
+                name: "PG_REGCLASS".to_owned(),
+                args: vec![expr],
+            });
+        }
+        Ok(SqlExpr::Cast {
+            expr: Box::new(expr),
+            data_type,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_extract_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2;
+        let field = self.parse_ident()?;
+        self.expect_kw("FROM")?;
+        let source = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::Func {
+            name: "EXTRACT".to_owned(),
+            args: vec![SqlExpr::Literal(Value::text(&field)), source],
+        })
+    }
+
+    #[inline(never)]
+    fn parse_call_expr(&mut self, name: String) -> Result<SqlExpr> {
+        if let Some(func) = parse_agg_func_name(&name) {
+            self.pos += 2; // consume func name and '('
+            let func = if self.eat_kw("DISTINCT") {
+                func.distinct()
+            } else {
+                func
+            };
+            let arg = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            };
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Agg { func, arg });
+        }
+        self.pos += 2; // consume func name and '('
+        let mut args = Vec::new();
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::Func {
+            name: name.to_ascii_uppercase(),
+            args,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_column_primary(&mut self) -> Result<SqlExpr> {
+        let mut col_ref = self.parse_col_ref()?;
+        if self.peek() == Some(&Token::Dot)
+            && col_ref.table.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("pg_catalog")
+                    || s.eq_ignore_ascii_case("public")
+                    || s.eq_ignore_ascii_case("information_schema")
+            })
+        {
+            self.pos += 1;
+            let col_name = self.parse_ident()?;
+            col_ref = ColRef {
+                table: Some(col_ref.column),
+                column: col_name,
+            };
+        }
+        if self.consume_if(&Token::Dot) {
+            // 3+ part dot path: `alias.json_col.key1[.key2...]` (ADR-0049).
+            let mut segs = vec![self.parse_ident()?];
+            while self.consume_if(&Token::Dot) {
+                segs.push(self.parse_ident()?);
+            }
+            let path = segs.join(".");
+            return Ok(SqlExpr::Func {
+                name: "JSON_TEXT".to_owned(),
+                args: vec![
+                    SqlExpr::Column(col_ref),
+                    SqlExpr::Literal(Value::text(&path)),
+                ],
+            });
+        }
+        Ok(SqlExpr::Column(col_ref))
+    }
+
     fn parse_primary(&mut self) -> Result<SqlExpr> {
         if self.consume_if(&Token::LParen) {
             if self.is_kw("SELECT") || self.is_kw("WITH") {
-                let sub = self.parse_select()?;
-                self.expect(&Token::RParen)?;
-                return Ok(SqlExpr::ScalarSubquery(Box::new(sub)));
+                return self.parse_paren_subquery();
             }
             let inner = self.parse_expr()?;
             self.expect(&Token::RParen)?;
             return Ok(inner);
         }
         if self.eat_kw("EXISTS") {
-            self.expect(&Token::LParen)?;
-            let sub = self.parse_select()?;
-            self.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Exists {
-                subquery: Box::new(sub),
-                negated: false,
-            });
+            return self.parse_exists_expr();
         }
         if self.eat_kw("CASE") {
             return self.parse_case();
         }
         if self.is_kw("ARRAY") && self.peek_next() == Some(&Token::LBracket) {
-            self.pos += 2; // consume ARRAY and '['
-            let mut args = Vec::new();
-            if self.peek() != Some(&Token::RBracket) {
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
-            }
-            self.expect(&Token::RBracket)?;
-            return Ok(SqlExpr::Func {
-                name: "PG_ARRAY".to_owned(),
-                args,
-            });
+            return self.parse_array_literal_expr();
         }
         if self.is_kw("ARRAY") && self.peek_next() == Some(&Token::LParen) {
-            self.pos += 2; // consume ARRAY and '('
-            let sub = self.parse_select()?;
-            self.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Func {
-                name: "PG_ARRAY_SUBQUERY".to_owned(),
-                args: vec![SqlExpr::ScalarSubquery(Box::new(sub))],
-            });
+            return self.parse_array_subquery_expr();
         }
         if self.is_kw("MATCH") && self.peek_next() == Some(&Token::LParen) {
-            self.pos += 2; // consume MATCH and '('
-            let mut args = Vec::new();
-            loop {
-                args.push(SqlExpr::Column(self.parse_col_ref()?));
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
-            }
-            self.expect(&Token::RParen)?;
-            self.expect_kw("AGAINST")?;
-            self.expect(&Token::LParen)?;
-            let query_expr = self.parse_expr()?;
-            self.expect(&Token::RParen)?;
-            args.push(query_expr);
-            return Ok(SqlExpr::Func {
-                name: "FTS_MATCH_COLS".to_owned(),
-                args,
-            });
+            return self.parse_match_against_expr();
         }
         if self.is_kw("CAST") && self.peek_next() == Some(&Token::LParen) {
-            self.pos += 2;
-            let save = self.pos;
-            if let Some(dec) = self.try_take_decimal_text()
-                && self.eat_kw("AS")
-            {
-                let data_type = self.parse_data_type()?;
-                self.expect(&Token::RParen)?;
-                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
-                    return Ok(SqlExpr::Literal(val));
-                }
-                if data_type == DataType::Float64 {
-                    return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
-                }
-                return Ok(SqlExpr::Cast {
-                    expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
-                    data_type,
-                });
-            }
-            self.pos = save;
-            let expr = self.parse_expr()?;
-            self.expect_kw("AS")?;
-            let is_regclass = self.is_kw("REGCLASS")
-                || (self.is_kw("PG_CATALOG")
-                    && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
-                    && matches!(
-                        self.tokens.get(self.pos + 2),
-                        Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
-                    ));
-            let data_type = self.parse_data_type()?;
-            self.expect(&Token::RParen)?;
-            if is_regclass {
-                return Ok(SqlExpr::Func {
-                    name: "PG_REGCLASS".to_owned(),
-                    args: vec![expr],
-                });
-            }
-            return Ok(SqlExpr::Cast {
-                expr: Box::new(expr),
-                data_type,
-            });
+            return self.parse_cast_expr();
         }
         if self.is_kw("EXTRACT") && self.peek_next() == Some(&Token::LParen) {
-            self.pos += 2;
-            let field = self.parse_ident()?;
-            self.expect_kw("FROM")?;
-            let source = self.parse_expr()?;
-            self.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Func {
-                name: "EXTRACT".to_owned(),
-                args: vec![SqlExpr::Literal(Value::text(&field)), source],
-            });
+            return self.parse_extract_expr();
         }
         if self.is_kw("POSITION") && self.peek_next() == Some(&Token::LParen) {
             return self.parse_position();
@@ -3004,68 +3109,9 @@ impl<'a> Parser<'a> {
             && self.peek_next() == Some(&Token::LParen)
         {
             let name = name.clone();
-            if let Some(func) = parse_agg_func_name(&name) {
-                self.pos += 2; // consume func name and '('
-                let func = if self.eat_kw("DISTINCT") {
-                    func.distinct()
-                } else {
-                    func
-                };
-                let arg = if func == AggFunc::Count && self.consume_if(&Token::Star) {
-                    None
-                } else {
-                    Some(Box::new(self.parse_expr()?))
-                };
-                self.expect(&Token::RParen)?;
-                return Ok(SqlExpr::Agg { func, arg });
-            }
-            self.pos += 2; // consume func name and '('
-            let mut args = Vec::new();
-            if self.peek() != Some(&Token::RParen) {
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
-            }
-            self.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Func {
-                name: name.to_ascii_uppercase(),
-                args,
-            });
+            return self.parse_call_expr(name);
         }
-        let mut col_ref = self.parse_col_ref()?;
-        if self.peek() == Some(&Token::Dot)
-            && col_ref.table.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("pg_catalog")
-                    || s.eq_ignore_ascii_case("public")
-                    || s.eq_ignore_ascii_case("information_schema")
-            })
-        {
-            self.pos += 1;
-            let col_name = self.parse_ident()?;
-            col_ref = ColRef {
-                table: Some(col_ref.column),
-                column: col_name,
-            };
-        }
-        if self.consume_if(&Token::Dot) {
-            // 3+ part dot path: `alias.json_col.key1[.key2...]` (ADR-0049).
-            let mut segs = vec![self.parse_ident()?];
-            while self.consume_if(&Token::Dot) {
-                segs.push(self.parse_ident()?);
-            }
-            let path = segs.join(".");
-            return Ok(SqlExpr::Func {
-                name: "JSON_TEXT".to_owned(),
-                args: vec![
-                    SqlExpr::Column(col_ref),
-                    SqlExpr::Literal(Value::text(&path)),
-                ],
-            });
-        }
-        Ok(SqlExpr::Column(col_ref))
+        self.parse_column_primary()
     }
 
     fn try_take_decimal_text(&mut self) -> Option<String> {
@@ -3358,5 +3404,39 @@ mod tests {
             parse_sql("CREATE UNIQUE INDEX idx_bad ON products USING FULLTEXT (name)").is_err()
         );
         assert!(parse_sql("CREATE UNIQUE FULLTEXT INDEX idx_bad ON products (name)").is_err());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // explicit 1 MiB thread stack guards debug frame size
+    fn max_expr_depth_fits_in_small_debug_stack() {
+        let handle = std::thread::Builder::new()
+            .name("parser-stack-guard".to_owned())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let nested_expr = format!(
+                    "{}1{}",
+                    "(".repeat(super::MAX_EXPR_DEPTH - 1),
+                    ")".repeat(super::MAX_EXPR_DEPTH - 1),
+                );
+                assert!(super::parse_sql_expr(&nested_expr).is_ok());
+
+                let nested_select = format!(
+                    "SELECT {}1{}",
+                    "(".repeat(super::MAX_EXPR_DEPTH - 2),
+                    ")".repeat(super::MAX_EXPR_DEPTH - 2),
+                );
+                assert!(parse_sql(&nested_select).is_ok());
+
+                let too_deep = format!(
+                    "SELECT {}1{}",
+                    "(".repeat(super::MAX_EXPR_DEPTH),
+                    ")".repeat(super::MAX_EXPR_DEPTH),
+                );
+                assert!(parse_sql(&too_deep).is_err());
+            })
+            .expect("spawn bounded-stack parser thread");
+        handle
+            .join()
+            .expect("parser thread must not overflow 1 MiB stack");
     }
 }
