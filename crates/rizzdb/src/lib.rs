@@ -982,7 +982,7 @@ impl Connection {
     /// Names are matched exactly (SQL `SAVEPOINT` folds unquoted identifiers to ASCII lowercase
     /// at parse time while preserving the case of double-quoted identifiers).
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
-        let Some(tx) = self.txn.as_ref() else {
+        let Some(tx) = self.txn.as_mut() else {
             return Err(Error::NoActiveTransaction);
         };
         let sp = tx.savepoint();
@@ -993,15 +993,16 @@ impl Connection {
     /// Releases the most recent savepoint named `name` (exact-case match) and any savepoints
     /// established after it while keeping their writes in the active transaction.
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
-        if self.txn.is_none() {
+        let Some(tx) = self.txn.as_mut() else {
             return Err(Error::NoActiveTransaction);
-        }
+        };
         let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
             return Err(Error::InvalidSavepoint {
                 name: name.to_owned(),
             });
         };
-        self.savepoints.truncate(idx);
+        let (_, sp) = self.savepoints.drain(idx..).next().expect("idx < len");
+        tx.release_savepoint(sp);
         Ok(())
     }
 

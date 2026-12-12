@@ -273,8 +273,14 @@ impl<'e> Txn<'e> {
             Ok(exists.then_some(encoded))
         })?;
         if let Some(key) = encoded {
-            self.key_refs
-                .insert((t, crate::conflict::KeyRefSpace::Primary, key));
+            let entry = (t, crate::conflict::KeyRefSpace::Primary, key);
+            if !self.savepoints.is_empty() {
+                if self.key_refs.insert(entry.clone()) {
+                    self.undo.push(super::UndoEntry::KeyRefAdded(entry));
+                }
+            } else {
+                self.key_refs.insert(entry);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -348,8 +354,14 @@ impl<'e> Txn<'e> {
             Ok(None)
         })?;
         if let Some(prefix) = matched_prefix {
-            self.key_refs
-                .insert((t, crate::conflict::KeyRefSpace::Index(index_id), prefix));
+            let entry = (t, crate::conflict::KeyRefSpace::Index(index_id), prefix);
+            if !self.savepoints.is_empty() {
+                if self.key_refs.insert(entry.clone()) {
+                    self.undo.push(super::UndoEntry::KeyRefAdded(entry));
+                }
+            } else {
+                self.key_refs.insert(entry);
+            }
             Ok(true)
         } else {
             Ok(false)
