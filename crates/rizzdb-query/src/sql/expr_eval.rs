@@ -451,30 +451,39 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
             Value::Bool(b) => Ok(Value::Int64(i64::from(b))),
             Value::Float64(f) => {
                 let x = f.get();
-                if !x.is_finite() || x < (i64::MIN as f64) || x >= (i64::MAX as f64) {
-                    return Err(invalid(format!("CAST({x} AS INT) out of range")));
+                let r = x.round_ties_even();
+                if !r.is_finite() || r < (i64::MIN as f64) || r >= 9_223_372_036_854_775_808.0 {
+                    return Err(Error::NumericOverflow);
                 }
-                Ok(Value::Int64(x as i64))
+                Ok(Value::Int64(r as i64))
             }
-            Value::Text(s) => {
-                s.trim()
-                    .parse::<i64>()
-                    .map(Value::Int64)
-                    .map_err(|_| Error::InvalidValue {
+            Value::Text(s) => s.trim().parse::<i64>().map(Value::Int64).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                ) {
+                    Error::NumericOverflow
+                } else {
+                    Error::InvalidValue {
                         message: format!("invalid integer in CAST: {:?}", s.as_ref()),
-                    })
-            }
+                    }
+                }
+            }),
             Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Int64(n)) => Ok(Value::Int64(n)),
-                Some(Value::Text(s)) => {
-                    s.trim()
-                        .parse::<i64>()
-                        .map(Value::Int64)
-                        .map_err(|_| Error::InvalidValue {
+                Some(Value::Text(s)) => s.trim().parse::<i64>().map(Value::Int64).map_err(|e| {
+                    if matches!(
+                        e.kind(),
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                    ) {
+                        Error::NumericOverflow
+                    } else {
+                        Error::InvalidValue {
                             message: format!("invalid integer in CAST: {:?}", s.as_ref()),
-                        })
-                }
+                        }
+                    }
+                }),
                 _ => Err(invalid(format!("cannot CAST JSON {} to INT", j.as_str()))),
             },
             other => Err(invalid(format!(
@@ -518,16 +527,8 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
         },
         DataType::Bool => match v {
             Value::Bool(b) => Ok(Value::Bool(b)),
-            Value::Int64(0) => Ok(Value::Bool(false)),
-            Value::Int64(1) => Ok(Value::Bool(true)),
-            Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "1" => Ok(Value::Bool(true)),
-                "false" | "f" | "0" => Ok(Value::Bool(false)),
-                _ => Err(invalid(format!(
-                    "invalid boolean in CAST: {:?}",
-                    s.as_ref()
-                ))),
-            },
+            Value::Int64(n) => Ok(Value::Bool(n != 0)),
+            Value::Text(s) => DataType::parse_pg_bool(&s).map(Value::Bool),
             Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Bool(b)) => Ok(Value::Bool(b)),
@@ -719,18 +720,194 @@ fn eval_scalar_func(
                 distinct
             }))
         }
-        "LENGTH" | "CHAR_LENGTH" => {
+        "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
             if args.len() != 1 {
                 return Err(invalid(format!("{name} requires exactly 1 argument")));
             }
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
+                Value::Bytes(b) if name == "LENGTH" => Ok(Value::Int64(b.len() as i64)),
                 other => Err(invalid(format!(
                     "{name} requires Text argument, found {:?}",
                     value_data_type(&other)
                 ))),
             }
+        }
+        "OCTET_LENGTH" => {
+            if args.len() != 1 {
+                return Err(invalid("OCTET_LENGTH requires exactly 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => Ok(Value::Int64(s.len() as i64)),
+                Value::Bytes(b) => Ok(Value::Int64(b.len() as i64)),
+                other => Err(invalid(format!(
+                    "OCTET_LENGTH requires Text or Bytes argument, found {:?}",
+                    value_data_type(&other)
+                ))),
+            }
+        }
+        "STRPOS" => {
+            if args.len() != 2 {
+                return Err(invalid("STRPOS requires 2 arguments"));
+            }
+            let hay = eval(&args[0])?;
+            let sub = eval(&args[1])?;
+            if hay == Value::Null || sub == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(haystack), Value::Text(needle)) = (hay, sub) else {
+                return Err(invalid("STRPOS requires Text arguments"));
+            };
+            let pos = if needle.is_empty() {
+                1
+            } else {
+                match haystack.find(needle.as_ref()) {
+                    Some(byte_idx) => haystack[..byte_idx].chars().count() as i64 + 1,
+                    None => 0,
+                }
+            };
+            Ok(Value::Int64(pos))
+        }
+        "REPEAT" => {
+            if args.len() != 2 {
+                return Err(invalid("REPEAT requires 2 arguments"));
+            }
+            let s = eval(&args[0])?;
+            let n = eval(&args[1])?;
+            if s == Value::Null || n == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(s), Value::Int64(n)) = (s, n) else {
+                return Err(invalid("REPEAT requires (Text, Int) arguments"));
+            };
+            if n <= 0 || s.is_empty() {
+                return Ok(Value::text(""));
+            }
+            let count = usize::try_from(n).unwrap_or(usize::MAX);
+            const MAX_REPEAT_BYTES: usize = 1024 * 1024;
+            if count.saturating_mul(s.len()) > MAX_REPEAT_BYTES {
+                return Err(invalid("REPEAT result exceeds maximum allowed length"));
+            }
+            Ok(Value::text(&s.repeat(count)))
+        }
+        "LEFT" | "RIGHT" => {
+            if args.len() != 2 {
+                return Err(invalid(format!("{name} requires 2 arguments")));
+            }
+            let s = eval(&args[0])?;
+            let n = eval(&args[1])?;
+            if s == Value::Null || n == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(s), Value::Int64(n)) = (s, n) else {
+                return Err(invalid(format!("{name} requires (Text, Int) arguments")));
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let total = chars.len();
+            let slice: &[char] = if name == "LEFT" {
+                if n >= 0 {
+                    let take = usize::try_from(n).unwrap_or(total).min(total);
+                    &chars[..take]
+                } else {
+                    let drop = usize::try_from(n.unsigned_abs())
+                        .unwrap_or(total)
+                        .min(total);
+                    &chars[..total - drop]
+                }
+            } else if n >= 0 {
+                let take = usize::try_from(n).unwrap_or(total).min(total);
+                &chars[total - take..]
+            } else {
+                let drop = usize::try_from(n.unsigned_abs())
+                    .unwrap_or(total)
+                    .min(total);
+                &chars[drop..]
+            };
+            let out: String = slice.iter().collect();
+            Ok(Value::text(&out))
+        }
+        "REVERSE" => {
+            if args.len() != 1 {
+                return Err(invalid("REVERSE requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => {
+                    let rev: String = s.chars().rev().collect();
+                    Ok(Value::text(&rev))
+                }
+                other => Err(invalid(format!(
+                    "REVERSE requires Text argument, found {:?}",
+                    value_data_type(&other)
+                ))),
+            }
+        }
+        "REPLACE" => {
+            if args.len() != 3 {
+                return Err(invalid("REPLACE requires 3 arguments"));
+            }
+            let s = eval(&args[0])?;
+            let from = eval(&args[1])?;
+            let to = eval(&args[2])?;
+            if s == Value::Null || from == Value::Null || to == Value::Null {
+                return Ok(Value::Null);
+            }
+            let (Value::Text(s), Value::Text(from), Value::Text(to)) = (s, from, to) else {
+                return Err(invalid("REPLACE requires Text arguments"));
+            };
+            if from.is_empty() {
+                return Ok(Value::Text(s));
+            }
+            Ok(Value::text(&s.replace(from.as_ref(), to.as_ref())))
+        }
+        "CONCAT_WS" => {
+            if args.is_empty() {
+                return Err(invalid("CONCAT_WS requires at least 1 argument"));
+            }
+            let sep = eval(&args[0])?;
+            if sep == Value::Null {
+                return Ok(Value::Null);
+            }
+            let sep_str = format_pg_concat_arg(&sep)?;
+            let mut parts = Vec::with_capacity(args.len().saturating_sub(1));
+            for arg in &args[1..] {
+                let v = eval(arg)?;
+                if v != Value::Null {
+                    parts.push(format_pg_concat_arg(&v)?);
+                }
+            }
+            Ok(Value::text(&parts.join(&sep_str)))
+        }
+        "GREATEST" | "LEAST" => {
+            if args.is_empty() {
+                return Err(invalid(format!("{name} requires at least 1 argument")));
+            }
+            let want = if name == "GREATEST" {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+            let mut best: Option<Value> = None;
+            for arg in args {
+                let v = eval(arg)?;
+                if v == Value::Null {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v),
+                    Some(cur) => {
+                        let ord = safe_sql_cmp(&v, cur)?.ok_or_else(|| {
+                            invalid(format!("{name} arguments are not comparable"))
+                        })?;
+                        if ord == want {
+                            best = Some(v);
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(Value::Null))
         }
         "SUBSTR" | "SUBSTRING" => {
             if args.len() != 2 && args.len() != 3 {
@@ -877,13 +1054,7 @@ fn eval_scalar_func(
                 if v == Value::Null {
                     continue;
                 }
-                let s = v.format_text().ok_or_else(|| {
-                    invalid(format!(
-                        "CONCAT cannot convert {:?} to Text",
-                        value_data_type(&v)
-                    ))
-                })?;
-                out.push_str(&s);
+                out.push_str(&format_pg_concat_arg(&v)?);
             }
             Ok(Value::text(&out))
         }
@@ -927,6 +1098,75 @@ fn eval_scalar_func(
                 return Err(invalid(format!("{name} requires exactly 1 argument")));
             }
             eval(&args[0])?.eval_ceil()
+        }
+        "SQRT" => {
+            if args.len() != 1 {
+                return Err(invalid("SQRT requires exactly 1 argument"));
+            }
+            let Some(x) = eval_math_f64(eval(&args[0])?)? else {
+                return Ok(Value::Null);
+            };
+            if x < 0.0 {
+                return Err(Error::InvalidArgumentForPower {
+                    message: "cannot take square root of a negative number".to_owned(),
+                });
+            }
+            Ok(Value::float(x.sqrt()))
+        }
+        "POWER" | "POW" => {
+            if args.len() != 2 {
+                return Err(invalid(format!("{name} requires exactly 2 arguments")));
+            }
+            let Some(base) = eval_math_f64(eval(&args[0])?)? else {
+                return Ok(Value::Null);
+            };
+            let Some(exp) = eval_math_f64(eval(&args[1])?)? else {
+                return Ok(Value::Null);
+            };
+            if base == 0.0 && exp < 0.0 {
+                return Err(Error::InvalidArgumentForPower {
+                    message: "zero raised to a negative power is undefined".to_owned(),
+                });
+            }
+            if base < 0.0 && exp.fract() != 0.0 {
+                return Err(Error::InvalidArgumentForPower {
+                    message:
+                        "a negative number raised to a non-integer power yields a complex result"
+                            .to_owned(),
+                });
+            }
+            let out = base.powf(exp);
+            if !out.is_finite() {
+                return Err(Error::NumericOverflow);
+            }
+            Ok(Value::float(out))
+        }
+        "EXP" => {
+            if args.len() != 1 {
+                return Err(invalid("EXP requires exactly 1 argument"));
+            }
+            let Some(x) = eval_math_f64(eval(&args[0])?)? else {
+                return Ok(Value::Null);
+            };
+            let out = x.exp();
+            if !out.is_finite() {
+                return Err(Error::NumericOverflow);
+            }
+            Ok(Value::float(out))
+        }
+        "LN" => {
+            if args.len() != 1 {
+                return Err(invalid("LN requires exactly 1 argument"));
+            }
+            let Some(x) = eval_math_f64(eval(&args[0])?)? else {
+                return Ok(Value::Null);
+            };
+            if x <= 0.0 {
+                return Err(Error::InvalidArgumentForLogarithm {
+                    message: "cannot take logarithm of zero or a negative number".to_owned(),
+                });
+            }
+            Ok(Value::float(x.ln()))
         }
         "CURRENT_TIMESTAMP" => {
             if args.len() > 1 {
@@ -1664,6 +1904,28 @@ fn split_pg_array(raw: &str) -> Vec<&str> {
     }
 }
 
+fn format_pg_concat_arg(v: &Value) -> Result<String> {
+    match v {
+        Value::Bool(b) => Ok(if *b { "t" } else { "f" }.to_owned()),
+        other => other.format_text().ok_or_else(|| {
+            invalid(format!(
+                "CONCAT cannot convert {:?} to Text",
+                value_data_type(other)
+            ))
+        }),
+    }
+}
+
+fn eval_math_f64(v: Value) -> Result<Option<f64>> {
+    if v == Value::Null {
+        return Ok(None);
+    }
+    match eval_cast(v, DataType::Float64)? {
+        Value::Float64(f) => Ok(Some(f.get())),
+        _ => unreachable!("eval_cast(Float64) returns Float64"),
+    }
+}
+
 fn regex_err(message: &str) -> Error {
     Error::InvalidRegularExpression {
         message: message.to_owned(),
@@ -1802,6 +2064,10 @@ fn parse_regex_seq(pat: &[char], pos: &mut usize) -> Result<RxNode> {
             }
             let q = pat[*pos];
             *pos += 1;
+            // Accept optional non-greedy modifier (`*?`, `+?`, `??`).
+            if *pos < pat.len() && pat[*pos] == '?' {
+                *pos += 1;
+            }
             match q {
                 '*' => RxNode::Repeat {
                     inner: Box::new(atom),
@@ -3008,8 +3274,11 @@ fn infer_agg_expr_dt(
                 ),
         ),
         SqlExpr::Func { name, args } => match name.as_str() {
-            "LENGTH" | "CHAR_LENGTH" | "POSITION" | "JSON_INT" => Some(DataType::Int64),
-            "JSON_FLOAT" | "BM25" => Some(DataType::Float64),
+            "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "POSITION"
+            | "STRPOS" | "JSON_INT" => Some(DataType::Int64),
+            "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
+                Some(DataType::Float64)
+            }
             "JSON_BOOL"
             | "IS_DISTINCT_FROM"
             | "IS_NOT_DISTINCT_FROM"
@@ -3019,8 +3288,9 @@ fn infer_agg_expr_dt(
             | "FTS_MATCH_COLS" => Some(DataType::Bool),
             "JSON_EXTRACT" => Some(DataType::Json),
             "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "SUBSTR" | "SUBSTRING"
+            | "REPEAT" | "LEFT" | "RIGHT" | "REVERSE" | "REPLACE" | "CONCAT_WS" | "CONCAT"
             | "JSON_TEXT" => Some(DataType::Text),
-            "COALESCE" => fold_common_dt(
+            "COALESCE" | "GREATEST" | "LEAST" => fold_common_dt(
                 args.iter()
                     .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
             ),

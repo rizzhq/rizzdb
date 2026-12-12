@@ -1,0 +1,412 @@
+"""Live-differential PostgreSQL `pg_regress` SQL file parser, skip-tag validator, and runner.
+
+Parses adapted upstream PostgreSQL regression files (`tests/pg_regress/*.sql`) and executes them
+statement-by-statement against both a live PostgreSQL 16 instance and `rizzdb-server` across `row`
+and `column` storage layouts, enforcing zero failures and machine-checked `@skip[...]` accounting.
+
+Supported comment directives inside `.sql` files:
+  - `-- @skip[non-goal:<reason>]: <description>`
+  - `-- @skip[planned:ISS-XXXX]: <description>`
+  - `-- @unordered`      (next SELECT compares rows as an unordered multiset)
+  - `-- @sqlstate`       (next statement enforces exact SQLSTATE match on error)
+  - `-- @row_only`       (file-level: pure scalar tests without CREATE TABLE; run once)
+  - `-- @tx` / `-- @end_tx` (execute statements inside block on one session connection)
+  - `-- @copy_stdin` / `-- |<line>` / `-- @end_copy` (inline COPY FROM STDIN payload)
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+SKIP_TAG_RE = re.compile(
+    r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:ISS-[a-z0-9]{4})\]:\s+(\S.*)$"
+)
+CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
+HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class SkipTag:
+    file: str
+    line: int
+    category: str  # e.g. "non-goal:plpgsql" or "planned:ISS-bkqg"
+    detail: str
+
+
+@dataclass
+class RegressStep:
+    sql: str
+    line: int
+    unordered: bool = False
+    check_sqlstate: bool = False
+    in_tx: bool = False
+    copy_lines: list[str] | None = None
+
+
+@dataclass
+class RegressFile:
+    path: Path
+    steps: list[RegressStep]
+    skip_tags: list[SkipTag]
+    row_only: bool
+    has_create_table: bool
+
+
+@dataclass
+class FileOutcome:
+    file: str
+    layouts: list[str]
+    passed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    skip_tags: list[dict[str, Any]] = field(default_factory=list)
+
+
+def validate_skip_tags(tags: list[SkipTag], repo_root: Path) -> None:
+    """Validate that every `planned:ISS-XXXX` skip tag points to an existing issue file."""
+    issues_dir = repo_root / "docs" / "issues"
+    known_ids: set[str] = set()
+    if issues_dir.is_dir():
+        for p in issues_dir.glob("*.md"):
+            prefix = p.name.split("-", 1)[0]
+            if len(prefix) == 4:
+                known_ids.add(f"ISS-{prefix}")
+    for tag in tags:
+        if tag.category.startswith("planned:"):
+            issue_id = tag.category.split(":", 1)[1]
+            if issue_id not in known_ids:
+                raise ValueError(
+                    f"{tag.file}:{tag.line}: unknown planned issue {issue_id!r} in @skip tag"
+                )
+
+
+def rewrite_create_table_column(sql: str) -> str:
+    """Inject `WITH (storage = 'column')` into a `CREATE TABLE` statement if not already set."""
+    if not CREATE_TABLE_RE.match(sql) or HAS_WITH_STORAGE_RE.search(sql):
+        return sql
+    stripped = sql.rstrip()
+    semi = ";" if stripped.endswith(";") else ""
+    body = stripped[:-1].rstrip() if semi else stripped
+    return f"{body} WITH (storage = 'column'){semi}"
+
+
+def _split_top_level_statements(lines: list[str]) -> list[tuple[int, str]]:
+    """Split raw SQL text (already stripped of directive lines) into `(start_line, sql)` tuples."""
+    out: list[tuple[int, str]] = []
+    buf: list[str] = []
+    start_line = 1
+    in_single = False
+    in_double = False
+    in_block = False
+    in_dollar = False
+
+    for lineno, raw_line in enumerate(lines, start=1):
+        i = 0
+        n = len(raw_line)
+        while i < n:
+            ch = raw_line[i]
+            nxt = raw_line[i + 1] if i + 1 < n else ""
+            if in_block:
+                buf.append(ch)
+                if ch == "*" and nxt == "/":
+                    buf.append(nxt)
+                    i += 2
+                    in_block = False
+                    continue
+                i += 1
+                continue
+            if in_single:
+                buf.append(ch)
+                if ch == "'":
+                    if nxt == "'":
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                buf.append(ch)
+                if ch == '"':
+                    if nxt == '"':
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                    in_double = False
+                i += 1
+                continue
+            if in_dollar:
+                if ch == "$" and nxt == "$":
+                    buf.append("$$")
+                    i += 2
+                    in_dollar = False
+                    continue
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch == "-" and nxt == "-":
+                break
+            if ch == "/" and nxt == "*":
+                buf.append("/*")
+                i += 2
+                in_block = True
+                continue
+            if ch == "'":
+                if not buf:
+                    start_line = lineno
+                buf.append(ch)
+                in_single = True
+                i += 1
+                continue
+            if ch == '"':
+                if not buf:
+                    start_line = lineno
+                buf.append(ch)
+                in_double = True
+                i += 1
+                continue
+            if ch == "$" and nxt == "$":
+                if not buf:
+                    start_line = lineno
+                buf.append("$$")
+                in_dollar = True
+                i += 2
+                continue
+            if ch == ";":
+                stmt = "".join(buf).strip()
+                if stmt:
+                    out.append((start_line, stmt))
+                buf = []
+                i += 1
+                continue
+            if not buf and not ch.isspace():
+                start_line = lineno
+            if buf or not ch.isspace():
+                buf.append(ch)
+            i += 1
+        if buf:
+            buf.append("\n")
+
+    trailing = "".join(buf).strip()
+    if trailing:
+        out.append((start_line, trailing))
+    return out
+
+
+def parse_pg_regress_text(text: str, filename: str = "<memory>") -> RegressFile:
+    """Parse an adapted `pg_regress` `.sql` file with machine-checked directives."""
+    steps: list[RegressStep] = []
+    skip_tags: list[SkipTag] = []
+    row_only = False
+
+    pending_unordered = False
+    pending_sqlstate = False
+    in_tx = False
+    in_copy = False
+    copy_lines: list[str] = []
+    sql_chunk_lines: list[tuple[int, str]] = []
+
+    def flush_chunk() -> None:
+        nonlocal pending_unordered, pending_sqlstate, sql_chunk_lines
+        if not sql_chunk_lines:
+            return
+        min_line = sql_chunk_lines[0][0]
+        raw_lines = [line for _, line in sql_chunk_lines]
+        parsed = _split_top_level_statements(raw_lines)
+        for idx, (rel_line, stmt) in enumerate(parsed):
+            abs_line = min_line + rel_line - 1
+            use_unordered = pending_unordered if idx == 0 else False
+            use_sqlstate = pending_sqlstate if idx == 0 else False
+            steps.append(
+                RegressStep(
+                    sql=stmt,
+                    line=abs_line,
+                    unordered=use_unordered,
+                    check_sqlstate=use_sqlstate,
+                    in_tx=in_tx,
+                )
+            )
+            if idx == 0:
+                pending_unordered = False
+                pending_sqlstate = False
+        sql_chunk_lines = []
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if in_copy:
+            if stripped == "-- @end_copy":
+                if not steps:
+                    raise ValueError(f"{filename}:{lineno}: @copy_stdin without preceding COPY")
+                steps[-1].copy_lines = list(copy_lines)
+                copy_lines = []
+                in_copy = False
+                continue
+            if stripped.startswith("-- |"):
+                copy_lines.append(stripped[4:])
+                continue
+            raise ValueError(
+                f"{filename}:{lineno}: expected `-- |<data>` or `-- @end_copy` inside @copy_stdin"
+            )
+
+        if re.match(r"^--\s*@skip\b", stripped):
+            m = SKIP_TAG_RE.match(stripped)
+            if not m:
+                raise ValueError(
+                    f"{filename}:{lineno}: malformed @skip tag (must be "
+                    "`-- @skip[non-goal:<reason>]: <desc>` or `-- @skip[planned:ISS-XXXX]: <desc>`): "
+                    f"{stripped}"
+                )
+            skip_tags.append(
+                SkipTag(
+                    file=filename,
+                    line=lineno,
+                    category=m.group(1),
+                    detail=m.group(2).strip(),
+                )
+            )
+            continue
+
+        if stripped == "-- @row_only":
+            row_only = True
+            continue
+        if stripped == "-- @unordered":
+            flush_chunk()
+            pending_unordered = True
+            continue
+        if stripped == "-- @sqlstate":
+            flush_chunk()
+            pending_sqlstate = True
+            continue
+        if stripped == "-- @tx":
+            flush_chunk()
+            if in_tx:
+                raise ValueError(f"{filename}:{lineno}: nested @tx block")
+            in_tx = True
+            continue
+        if stripped == "-- @end_tx":
+            flush_chunk()
+            if not in_tx:
+                raise ValueError(f"{filename}:{lineno}: @end_tx without matching @tx")
+            in_tx = False
+            continue
+        if stripped == "-- @copy_stdin":
+            flush_chunk()
+            if not steps or not steps[-1].sql.lstrip().upper().startswith("COPY "):
+                raise ValueError(f"{filename}:{lineno}: @copy_stdin must follow a COPY statement")
+            in_copy = True
+            copy_lines = []
+            continue
+
+        sql_chunk_lines.append((lineno, line))
+
+    if in_copy:
+        raise ValueError(f"{filename}: unclosed @copy_stdin block")
+    if in_tx:
+        raise ValueError(f"{filename}: unclosed @tx block")
+    flush_chunk()
+
+    has_create_table = any(CREATE_TABLE_RE.match(s.sql) for s in steps)
+    return RegressFile(
+        path=Path(filename),
+        steps=steps,
+        skip_tags=skip_tags,
+        row_only=row_only,
+        has_create_table=has_create_table,
+    )
+
+
+def parse_pg_regress_file(path: Path) -> RegressFile:
+    return parse_pg_regress_text(path.read_text(encoding="utf-8"), filename=path.name)
+
+
+def _exec_step_on_conn(
+    conn: Any,
+    psycopg_mod: Any,
+    sql: str,
+    copy_lines: list[str] | None,
+) -> tuple[str, Any]:
+    try:
+        if copy_lines is not None:
+            with conn.cursor().copy(sql) as cp:
+                for line in copy_lines:
+                    cp.write(line + "\n")
+            return ("OK", None)
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            if cur.description is not None:
+                return ("OK", cur.fetchall())
+            return ("OK", None)
+    except psycopg_mod.Error as exc:
+        return ("ERR", (exc.sqlstate or "", str(exc).splitlines()[0]))
+
+
+def run_pg_regress_suite(
+    regress_dir: Path,
+    psycopg_mod: Any,
+    tuple_row: Any,
+    pg_dsn: str,
+    rizz_dsn: str,
+    compare_fn: Callable[..., str | None],
+    suite_result: Any,
+    repo_root: Path,
+    file_filter: list[str] | None = None,
+) -> list[FileOutcome]:
+    """Run all adapted `tests/pg_regress/*.sql` files against PG 16 and RizzDB (`row` + `column`)."""
+    sql_files = sorted(regress_dir.glob("*.sql"))
+    if file_filter:
+        wanted = set(file_filter)
+        sql_files = [p for p in sql_files if p.name in wanted or p.stem in wanted]
+    parsed_files = [parse_pg_regress_file(p) for p in sql_files]
+    all_tags = [tag for rf in parsed_files for tag in rf.skip_tags]
+    validate_skip_tags(all_tags, repo_root)
+
+    outcomes: list[FileOutcome] = []
+    for rf in parsed_files:
+        layouts = ["row", "column"] if (rf.has_create_table and not rf.row_only) else ["row"]
+        fo = FileOutcome(
+            file=rf.path.name,
+            layouts=layouts,
+            skipped=len(rf.skip_tags),
+            skip_tags=[
+                {"line": t.line, "category": t.category, "detail": t.detail}
+                for t in rf.skip_tags
+            ],
+        )
+        for layout in layouts:
+            with (
+                psycopg_mod.connect(
+                    pg_dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+                ) as pg_conn,
+                psycopg_mod.connect(
+                    rizz_dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+                ) as rz_conn,
+            ):
+                for step in rf.steps:
+                    pg_sql = step.sql
+                    rz_sql = (
+                        rewrite_create_table_column(step.sql)
+                        if layout == "column"
+                        else step.sql
+                    )
+                    pg_out = _exec_step_on_conn(pg_conn, psycopg_mod, pg_sql, step.copy_lines)
+                    rz_out = _exec_step_on_conn(rz_conn, psycopg_mod, rz_sql, step.copy_lines)
+                    diff = compare_fn(
+                        pg_out,
+                        rz_out,
+                        ordered=not step.unordered,
+                        check_sqlstate=step.check_sqlstate,
+                    )
+                    if diff is None:
+                        suite_result.ok()
+                        fo.passed += 1
+                    else:
+                        label = f"pg_regress/{rf.path.name}:{step.line}/{layout}"
+                        suite_result.fail(label, diff, step.sql)
+                        fo.failed += 1
+        outcomes.append(fo)
+    return outcomes

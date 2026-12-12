@@ -1,0 +1,73 @@
+-- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/expressions.sql
+-- Covers operator precedence, BETWEEN/NOT BETWEEN, IN/NOT IN with NULLs, IS [NOT] DISTINCT FROM,
+-- nested expressions, and cast chains.
+
+-- @skip[non-goal:pg-internal-funcs]: CURRENT_CATALOG/CURRENT_ROLE/SESSION_USER/CURRENT_USER, pg_typeof, regclass
+-- @skip[planned:ISS-bkqg]: ARRAY[...] constructors, ANY(ARRAY[...]), row constructors (a, b) = (c, d)
+-- @skip[non-goal:pg-escape-string-syntax]: E'...' escape sequences and bytea hex literals \x...
+
+-- Operator precedence & parenthesization
+SELECT 1 + 2 * 3, (1 + 2) * 3, -2 * 3 + 4, 10 - 3 - 2;
+SELECT 20 / 3, 20 % 3, -20 / 3, -20 % 3;
+SELECT NOT true AND false, NOT (true AND false);
+SELECT true OR false AND false, (true OR false) AND false;
+
+-- BETWEEN and NOT BETWEEN (including NULLs)
+SELECT 5 BETWEEN 1 AND 10, 5 BETWEEN 5 AND 5, 5 BETWEEN 6 AND 10;
+SELECT 5 NOT BETWEEN 1 AND 10, 5 NOT BETWEEN 6 AND 10;
+SELECT 5 BETWEEN NULL AND 10, 5 BETWEEN 10 AND NULL;
+SELECT 5 BETWEEN 6 AND NULL, 5 BETWEEN NULL AND 4;
+SELECT NULL BETWEEN 1 AND 10;
+
+-- IN and NOT IN with NULLs (exact SQL 3VL)
+SELECT 1 IN (1, 2, 3), 4 IN (1, 2, 3);
+SELECT 1 IN (1, NULL), 4 IN (1, NULL), NULL IN (1, 2);
+SELECT 1 NOT IN (2, 3), 1 NOT IN (1, NULL), 4 NOT IN (2, NULL), NULL NOT IN (1, 2);
+
+-- IS [NOT] DISTINCT FROM
+SELECT 1 IS DISTINCT FROM 1, 1 IS DISTINCT FROM 2;
+SELECT 1 IS DISTINCT FROM NULL, NULL IS DISTINCT FROM 1, NULL IS DISTINCT FROM NULL;
+SELECT 1 IS NOT DISTINCT FROM 1, 1 IS NOT DISTINCT FROM 2;
+SELECT 1 IS NOT DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM 1, NULL IS NOT DISTINCT FROM NULL;
+
+-- Nested arithmetic, string, and conditional expressions over table rows
+DROP TABLE IF EXISTS pg_expr_tbl;
+CREATE TABLE pg_expr_tbl (
+    id BIGINT PRIMARY KEY,
+    a BIGINT,
+    b BIGINT,
+    n NUMERIC(10, 2),
+    s TEXT,
+    flag BOOLEAN
+);
+
+INSERT INTO pg_expr_tbl VALUES (1, 10, 3, 12.50, 'alpha', true);
+INSERT INTO pg_expr_tbl VALUES (2, -5, 2, 0.00, 'beta', false);
+INSERT INTO pg_expr_tbl VALUES (3, 0, NULL, -4.25, '', NULL);
+INSERT INTO pg_expr_tbl VALUES (4, NULL, 7, NULL, NULL, true);
+
+SELECT id,
+       COALESCE(a, 0) + COALESCE(b, 0) AS ab_sum,
+       CASE WHEN b IS NOT NULL AND b <> 0 THEN a / b ELSE NULL END AS safe_div,
+       a IS DISTINCT FROM b AS diff_ab,
+       (a BETWEEN -5 AND 10) AS in_range,
+       UPPER(COALESCE(s, 'missing')) AS up_s
+  FROM pg_expr_tbl
+  ORDER BY id;
+
+SELECT id
+  FROM pg_expr_tbl
+  WHERE (a IS NOT NULL AND a >= 0) OR (flag IS TRUE AND s IS NULL)
+  ORDER BY id;
+
+SELECT id
+  FROM pg_expr_tbl
+  WHERE a NOT IN (0, -5)
+  ORDER BY id;
+
+SELECT id
+  FROM pg_expr_tbl
+  WHERE a IS DISTINCT FROM 0 AND flag IS NOT FALSE
+  ORDER BY id;
+
+DROP TABLE pg_expr_tbl;

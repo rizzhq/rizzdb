@@ -336,6 +336,26 @@ pub enum Error {
     },
     /// Division or modulo by zero (SQLSTATE `22012`).
     DivisionByZero,
+    /// Invalid date or timestamp syntax (SQLSTATE `22007`).
+    InvalidDatetimeFormat {
+        /// What input failed syntax validation.
+        message: String,
+    },
+    /// Calendar or clock field out of valid range (SQLSTATE `22008`).
+    DatetimeFieldOverflow {
+        /// What datetime field was out of range.
+        message: String,
+    },
+    /// Non-positive argument to a logarithm function (SQLSTATE `2201E`).
+    InvalidArgumentForLogarithm {
+        /// What argument was invalid.
+        message: String,
+    },
+    /// Invalid argument to `SQRT` or `POWER` (SQLSTATE `2201F`).
+    InvalidArgumentForPower {
+        /// What argument was invalid.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -492,6 +512,18 @@ impl std::fmt::Display for Error {
                 write!(f, "invalid regular expression: {message}")
             }
             Self::DivisionByZero => f.write_str("division by zero"),
+            Self::InvalidDatetimeFormat { message } => {
+                write!(f, "invalid datetime format: {message}")
+            }
+            Self::DatetimeFieldOverflow { message } => {
+                write!(f, "datetime field overflow: {message}")
+            }
+            Self::InvalidArgumentForLogarithm { message } => {
+                write!(f, "invalid argument for logarithm: {message}")
+            }
+            Self::InvalidArgumentForPower { message } => {
+                write!(f, "invalid argument for power function: {message}")
+            }
         }
     }
 }

@@ -3046,3 +3046,136 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
         assert_eq!(grp_avg[2][1], Value::Null);
     }
 }
+
+#[test]
+fn pg_regress_scalar_string_math_and_composite_pk_compat() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(0)), EngineConfig::default()).unwrap();
+
+        // Typed BOOL/TEXT literals, IS [NOT] UNKNOWN, and PG bool casts.
+        let r = query_rows(
+            &engine,
+            "SELECT bool 'y', bool 'of', text 'ok', 'TrUe'::text::boolean, 2::boolean, \
+             NULL IS UNKNOWN, true IS NOT UNKNOWN",
+        );
+        assert_eq!(
+            r[0],
+            vec![
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::text("ok"),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+            ]
+        );
+        assert!(matches!(
+            execute_sql(&engine, "SELECT bool 'yeah'"),
+            Err(Error::InvalidValue { .. })
+        ));
+
+        // Float64 -> Int64 rounds half-to-even; Text -> Int64 overflow returns NumericOverflow.
+        let rounded = query_rows(
+            &engine,
+            "SELECT CAST(1.4 AS DOUBLE PRECISION)::BIGINT, \
+                    CAST(1.6 AS DOUBLE PRECISION)::BIGINT, \
+                    CAST(-1.6 AS DOUBLE PRECISION)::BIGINT, \
+                    CAST(2.5 AS DOUBLE PRECISION)::BIGINT",
+        );
+        assert_eq!(
+            rounded[0],
+            vec![
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::Int64(-2),
+                Value::Int64(2),
+            ]
+        );
+        assert!(matches!(
+            execute_sql(&engine, "SELECT CAST('9223372036854775808' AS BIGINT)"),
+            Err(Error::NumericOverflow)
+        ));
+
+        // Standard SQL TRIM(... FROM ...), SUBSTRING(... FROM ... FOR ...), string & math helpers.
+        let funcs = query_rows(
+            &engine,
+            "SELECT TRIM(LEADING 'x' FROM 'xxabxx'), \
+                    TRIM(TRAILING 'x' FROM 'xxabxx'), \
+                    SUBSTRING('abcdef' FROM 2 FOR 3), \
+                    CHARACTER_LENGTH('žluť'), OCTET_LENGTH('žluť'), \
+                    STRPOS('high', 'ig'), REPEAT('ab', 3), \
+                    LEFT('ahoj', -1), RIGHT('ahoj', 2), REVERSE('abc'), \
+                    REPLACE('aabb', 'a', 'x'), \
+                    CONCAT(1, true, false), CONCAT_WS('#', 1, NULL, true, false), \
+                    GREATEST(1, NULL, 5), LEAST(1, NULL, 5), \
+                    SQRT(CAST(64.0 AS DOUBLE PRECISION)), \
+                    POWER(CAST(2.0 AS DOUBLE PRECISION), CAST(10.0 AS DOUBLE PRECISION)), \
+                    EXP(CAST(0.0 AS DOUBLE PRECISION)), LN(CAST(1.0 AS DOUBLE PRECISION))",
+        );
+        assert_eq!(funcs[0][0], Value::text("abxx"));
+        assert_eq!(funcs[0][1], Value::text("xxab"));
+        assert_eq!(funcs[0][2], Value::text("bcd"));
+        assert_eq!(funcs[0][3], Value::Int64(4));
+        assert_eq!(funcs[0][4], Value::Int64(6));
+        assert_eq!(funcs[0][5], Value::Int64(2));
+        assert_eq!(funcs[0][6], Value::text("ababab"));
+        assert_eq!(funcs[0][7], Value::text("aho"));
+        assert_eq!(funcs[0][8], Value::text("oj"));
+        assert_eq!(funcs[0][9], Value::text("cba"));
+        assert_eq!(funcs[0][10], Value::text("xxbb"));
+        assert_eq!(funcs[0][11], Value::text("1tf"));
+        assert_eq!(funcs[0][12], Value::text("1#t#f"));
+        assert_eq!(funcs[0][13], Value::Int64(5));
+        assert_eq!(funcs[0][14], Value::Int64(1));
+        assert_eq!(funcs[0][15], Value::float(8.0));
+        assert_eq!(funcs[0][16], Value::float(1024.0));
+        assert_eq!(funcs[0][17], Value::float(1.0));
+        assert_eq!(funcs[0][18], Value::float(0.0));
+
+        assert!(matches!(
+            execute_sql(&engine, "SELECT SQRT(CAST(-1.0 AS DOUBLE PRECISION))"),
+            Err(Error::InvalidArgumentForPower { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "SELECT LN(CAST(0.0 AS DOUBLE PRECISION))"),
+            Err(Error::InvalidArgumentForLogarithm { .. })
+        ));
+
+        // Non-greedy regex quantifiers and default LIKE backslash escape + composite PK NOT NULL.
+        let rx = query_rows(
+            &engine,
+            "SELECT 'foo/bar/baz' ~ '^([^/]+?)(?:/([^/]+?))(?:/([^/]+?))?$'",
+        );
+        assert_eq!(rx[0][0], Value::Bool(true));
+
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE comp_pk (a BIGINT, b BIGINT, s TEXT, PRIMARY KEY (a, b)) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO comp_pk VALUES (1, 1, 'h%wkeye'), (1, 2, 'h_wkeye'), (1, 3, 'hawkeye')",
+        )
+        .unwrap();
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO comp_pk VALUES (NULL, 1, 'x')"),
+            Err(Error::NullViolation { .. })
+        ));
+        let esc = query_rows(
+            &engine,
+            r"SELECT b, s FROM comp_pk WHERE s LIKE 'h\%wkeye' OR s LIKE 'h\_wkeye' ORDER BY b",
+        );
+        assert_eq!(
+            esc,
+            vec![
+                vec![Value::Int64(1), Value::text("h%wkeye")],
+                vec![Value::Int64(2), Value::text("h_wkeye")],
+            ]
+        );
+    }
+}

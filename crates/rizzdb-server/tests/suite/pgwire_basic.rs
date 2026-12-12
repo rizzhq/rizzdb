@@ -2529,7 +2529,11 @@ fn pgwire_binary_numeric_and_sqlstate_parity() {
         ("SELECT 'abc' ~ '[unclosed'", "2201B"),
         ("SELECT (SELECT id FROM t)", "21000"),
         ("SELECT 1::numeric(39, 0)", "22023"),
-        ("SELECT 'not-a-date'::date", "22P02"),
+        ("SELECT 'not-a-date'::date", "22007"),
+        ("SELECT '2023-02-29'::date", "22008"),
+        ("SELECT 'not-a-bool'::boolean", "22P02"),
+        ("SELECT SQRT(CAST(-1.0 AS DOUBLE PRECISION))", "2201F"),
+        ("SELECT LN(CAST(0.0 AS DOUBLE PRECISION))", "2201E"),
     ] {
         let r = c.query(sql);
         assert_eq!(r.errors.len(), 1, "{sql}: {r:?}");

@@ -1740,6 +1740,14 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&Token::RParen)?;
+            for pk_col in &primary_key {
+                if let Some(col) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(pk_col))
+                {
+                    col.nullable = false;
+                }
+            }
             let mut storage = None;
             if self.eat_kw("WITH") {
                 self.expect(&Token::LParen)?;
@@ -2297,6 +2305,14 @@ impl<'a> Parser<'a> {
                     )
                 });
             }
+            if self.eat_kw("UNKNOWN") {
+                let is_null = SqlExpr::IsNull(Box::new(lhs));
+                return Ok(if negated {
+                    SqlExpr::Not(Box::new(is_null))
+                } else {
+                    is_null
+                });
+            }
             if self.eat_kw("DISTINCT") {
                 self.expect_kw("FROM")?;
                 let rhs = self.parse_concat()?;
@@ -2311,7 +2327,7 @@ impl<'a> Parser<'a> {
                 });
             }
             return Err(self.err(format!(
-                "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS, found {:?}",
+                "expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT FROM after IS, found {:?}",
                 self.peek()
             )));
         }
@@ -2421,6 +2437,26 @@ impl<'a> Parser<'a> {
                 }
                 .to_owned(),
                 args: vec![lhs, pattern, esc],
+            };
+            return Ok(if negated {
+                SqlExpr::Not(Box::new(func))
+            } else {
+                func
+            });
+        }
+        let plain_literal = matches!(
+            &pattern,
+            SqlExpr::Literal(Value::Text(s)) if !s.contains('\\')
+        );
+        if !plain_literal {
+            let func = SqlExpr::Func {
+                name: if case_insensitive {
+                    "PG_ILIKE_ESCAPE"
+                } else {
+                    "PG_LIKE_ESCAPE"
+                }
+                .to_owned(),
+                args: vec![lhs, pattern, SqlExpr::Literal(Value::text("\\"))],
             };
             return Ok(if negated {
                 SqlExpr::Not(Box::new(func))
@@ -3058,6 +3094,81 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Column(col_ref))
     }
 
+    #[inline(never)]
+    fn parse_trim_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume TRIM and '('
+        let func_name = if self.eat_kw("LEADING") {
+            "LTRIM"
+        } else if self.eat_kw("TRAILING") {
+            "RTRIM"
+        } else if self.eat_kw("BOTH") {
+            "BTRIM"
+        } else {
+            let first = self.parse_expr()?;
+            if self.eat_kw("FROM") {
+                let target = self.parse_expr()?;
+                self.expect(&Token::RParen)?;
+                return Ok(SqlExpr::Func {
+                    name: "BTRIM".to_owned(),
+                    args: vec![target, first],
+                });
+            }
+            let mut args = vec![first];
+            if self.consume_if(&Token::Comma) {
+                args.push(self.parse_expr()?);
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Func {
+                name: "TRIM".to_owned(),
+                args,
+            });
+        };
+        let chars = if self.eat_kw("FROM") {
+            None
+        } else {
+            let ch = self.parse_expr()?;
+            self.expect_kw("FROM")?;
+            Some(ch)
+        };
+        let target = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        let args = match chars {
+            Some(ch) => vec![target, ch],
+            None => vec![target],
+        };
+        Ok(SqlExpr::Func {
+            name: func_name.to_owned(),
+            args,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_substring_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume SUBSTRING and '('
+        let source = self.parse_expr()?;
+        if self.eat_kw("FROM") {
+            let start = self.parse_expr()?;
+            let mut args = vec![source, start];
+            if self.eat_kw("FOR") {
+                args.push(self.parse_expr()?);
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Func {
+                name: "SUBSTRING".to_owned(),
+                args,
+            });
+        }
+        let mut args = vec![source];
+        while self.consume_if(&Token::Comma) {
+            args.push(self.parse_expr()?);
+        }
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::Func {
+            name: "SUBSTRING".to_owned(),
+            args,
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<SqlExpr> {
         if self.consume_if(&Token::LParen) {
             if self.is_kw("SELECT") || self.is_kw("WITH") {
@@ -3090,6 +3201,12 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("POSITION") && self.peek_next() == Some(&Token::LParen) {
             return self.parse_position();
+        }
+        if self.is_kw("TRIM") && self.peek_next() == Some(&Token::LParen) {
+            return self.parse_trim_expr();
+        }
+        if self.is_kw("SUBSTRING") && self.peek_next() == Some(&Token::LParen) {
+            return self.parse_substring_expr();
         }
         for kw in [
             "CURRENT_TIMESTAMP",
@@ -3171,8 +3288,12 @@ impl<'a> Parser<'a> {
                     || s.eq_ignore_ascii_case("TRUE")
                     || s.eq_ignore_ascii_case("FALSE")
                     || ((s.eq_ignore_ascii_case("DECIMAL")
+                        || s.eq_ignore_ascii_case("NUMERIC")
                         || s.eq_ignore_ascii_case("DATE")
                         || s.eq_ignore_ascii_case("TIMESTAMP")
+                        || s.eq_ignore_ascii_case("BOOL")
+                        || s.eq_ignore_ascii_case("BOOLEAN")
+                        || s.eq_ignore_ascii_case("TEXT")
                         || s.eq_ignore_ascii_case("JSON"))
                         && matches!(self.peek_next(), Some(Token::Str(_))))
             }
@@ -3208,7 +3329,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("FALSE") {
             return Ok(Value::Bool(false));
         }
-        if self.is_kw("DECIMAL") && matches!(self.peek_next(), Some(Token::Str(_))) {
+        if (self.is_kw("DECIMAL") || self.is_kw("NUMERIC"))
+            && matches!(self.peek_next(), Some(Token::Str(_)))
+        {
             self.pos += 1;
             let Some(Token::Str(s)) = self.bump() else {
                 unreachable!()
@@ -3226,6 +3349,22 @@ impl<'a> Parser<'a> {
             };
             let dt = DataType::from_sql_name(&kw).expect("DATE or TIMESTAMP");
             return dt.parse_value(&s);
+        }
+        if (self.is_kw("BOOL") || self.is_kw("BOOLEAN"))
+            && matches!(self.peek_next(), Some(Token::Str(_)))
+        {
+            self.pos += 1;
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            return DataType::parse_pg_bool(&s).map(Value::Bool);
+        }
+        if self.is_kw("TEXT") && matches!(self.peek_next(), Some(Token::Str(_))) {
+            self.pos += 1;
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            return Ok(Value::text(&s));
         }
         if self.is_kw("JSON") && matches!(self.peek_next(), Some(Token::Str(_))) {
             self.pos += 1;

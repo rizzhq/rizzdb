@@ -253,5 +253,81 @@ class VerifyPgCompatTest(unittest.TestCase):
             self.assertEqual(data["total_failed"], 0)
 
 
+class PgRegressRunnerTest(unittest.TestCase):
+    def test_statement_splitter_handles_quotes_comments_and_directives(self) -> None:
+        runner = _MOD.pg_regress_runner
+        sql = """
+        -- @skip[non-goal:plpgsql]: PL/pgSQL blocks
+        -- @skip[planned:ISS-bkqg]: generate_series SRF
+        SELECT 'semi;inside''quote' AS a, /* block ; comment */ 1 + 1;
+        -- @unordered
+        -- @sqlstate
+        SELECT "col;name" FROM t; -- trailing comment; ignored
+        COPY t FROM STDIN;
+        -- @copy_stdin
+        -- |1,alpha
+        -- |2,beta
+        -- @end_copy
+        """
+        rf = runner.parse_pg_regress_text(sql, filename="sample.sql")
+        self.assertEqual(len(rf.skip_tags), 2)
+        self.assertEqual(rf.skip_tags[0].category, "non-goal:plpgsql")
+        self.assertEqual(rf.skip_tags[1].category, "planned:ISS-bkqg")
+        self.assertEqual(len(rf.steps), 3)
+        self.assertIn("'semi;inside''quote'", rf.steps[0].sql)
+        self.assertFalse(rf.steps[0].unordered)
+        self.assertTrue(rf.steps[1].unordered)
+        self.assertTrue(rf.steps[1].check_sqlstate)
+        self.assertEqual(rf.steps[2].copy_lines, ["1,alpha", "2,beta"])
+
+    def test_skip_tag_validation_rejects_malformed_and_unknown_issues(self) -> None:
+        runner = _MOD.pg_regress_runner
+        with self.assertRaises(ValueError):
+            runner.parse_pg_regress_text("-- @skip[bad-prefix:foo]: nope\nSELECT 1;", "bad.sql")
+        with self.assertRaises(ValueError):
+            runner.parse_pg_regress_text("-- @skip[non-goal:foo]\nSELECT 1;", "bad.sql")
+        with self.assertRaises(ValueError):
+            runner.parse_pg_regress_text("-- @skip: untagged\nSELECT 1;", "bad.sql")
+
+        rf_unknown = runner.parse_pg_regress_text(
+            "-- @skip[planned:ISS-zzzz]: nonexistent issue\nSELECT 1;", "unknown.sql"
+        )
+        with self.assertRaises(ValueError):
+            runner.validate_skip_tags(rf_unknown.skip_tags, REPO_ROOT)
+
+        rf_valid = runner.parse_pg_regress_text(
+            "-- @skip[planned:ISS-bkqg]: real issue\nSELECT 1;", "valid.sql"
+        )
+        runner.validate_skip_tags(rf_valid.skip_tags, REPO_ROOT)
+
+    def test_rewrite_create_table_column_and_repo_files(self) -> None:
+        runner = _MOD.pg_regress_runner
+        self.assertEqual(
+            runner.rewrite_create_table_column("CREATE TABLE foo (id BIGINT PRIMARY KEY);"),
+            "CREATE TABLE foo (id BIGINT PRIMARY KEY) WITH (storage = 'column');",
+        )
+        self.assertEqual(
+            runner.rewrite_create_table_column(
+                "CREATE TABLE foo (id BIGINT PRIMARY KEY) WITH (storage = 'row')"
+            ),
+            "CREATE TABLE foo (id BIGINT PRIMARY KEY) WITH (storage = 'row')",
+        )
+        self.assertEqual(
+            runner.rewrite_create_table_column("SELECT 1"),
+            "SELECT 1",
+        )
+
+        # Every checked-in tests/pg_regress/*.sql file must parse cleanly and pass skip validation.
+        regress_dir = REPO_ROOT / "tests" / "pg_regress"
+        files = sorted(regress_dir.glob("*.sql"))
+        self.assertGreaterEqual(len(files), 22)
+        all_tags = []
+        for f in files:
+            rf = runner.parse_pg_regress_file(f)
+            self.assertGreater(len(rf.steps), 0, f"{f.name} has no SQL statements")
+            all_tags.extend(rf.skip_tags)
+        runner.validate_skip_tags(all_tags, REPO_ROOT)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -153,7 +153,10 @@ fn infer_expr_type(
         SqlExpr::Func { name, args } => match name.as_str() {
             "LENGTH"
             | "CHAR_LENGTH"
+            | "CHARACTER_LENGTH"
+            | "OCTET_LENGTH"
             | "POSITION"
+            | "STRPOS"
             | "JSON_INT"
             | "PG_BACKEND_PID"
             | "ARRAY_UPPER"
@@ -161,7 +164,8 @@ fn infer_expr_type(
             | "TO_REGTYPE"
             | "TO_REGCLASS"
             | "TO_REGNAMESPACE" => Some(DataType::Int64),
-            "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" => Some(DataType::Float64),
+            "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" | "SQRT" | "POWER" | "POW" | "EXP"
+            | "LN" => Some(DataType::Float64),
             "JSON_BOOL"
             | "IS_DISTINCT_FROM"
             | "IS_NOT_DISTINCT_FROM"
@@ -194,6 +198,12 @@ fn infer_expr_type(
             | "BTRIM"
             | "SUBSTR"
             | "SUBSTRING"
+            | "REPEAT"
+            | "LEFT"
+            | "RIGHT"
+            | "REVERSE"
+            | "REPLACE"
+            | "CONCAT_WS"
             | "JSON_TEXT"
             | "CONCAT_OP"
             | "CONCAT"
@@ -223,7 +233,7 @@ fn infer_expr_type(
             | "STRING_AGG" => Some(DataType::Text),
             "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => DataType::from_sql_name("TIMESTAMP"),
             "CURRENT_DATE" => DataType::from_sql_name("DATE"),
-            "COALESCE" | "MOD" => {
+            "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {
                 fold_common_types(args.iter().map(|a| infer_expr_type(a, scope, params)))
             }
             "ROUND" => {

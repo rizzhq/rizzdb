@@ -732,7 +732,11 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidQuery { .. } => "42601",
         Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
         Error::NumericOverflow => "22003",
+        Error::InvalidDatetimeFormat { .. } => "22007",
+        Error::DatetimeFieldOverflow { .. } => "22008",
         Error::DivisionByZero => "22012",
+        Error::InvalidArgumentForLogarithm { .. } => "2201E",
+        Error::InvalidArgumentForPower { .. } => "2201F",
         Error::InvalidParameterValue { .. } => "22023",
         Error::InvalidRegularExpression { .. } => "2201B",
         Error::NullViolation { .. } => "23502",
@@ -776,6 +780,30 @@ mod tests {
                 message: "duplicate target".to_owned()
             }),
             "21000"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidDatetimeFormat {
+                message: "bad date".to_owned()
+            }),
+            "22007"
+        );
+        assert_eq!(
+            sqlstate(&Error::DatetimeFieldOverflow {
+                message: "month 13".to_owned()
+            }),
+            "22008"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidArgumentForLogarithm {
+                message: "ln(0)".to_owned()
+            }),
+            "2201E"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidArgumentForPower {
+                message: "sqrt(-1)".to_owned()
+            }),
+            "2201F"
         );
     }
 }
