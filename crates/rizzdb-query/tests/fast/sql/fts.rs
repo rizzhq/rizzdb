@@ -577,3 +577,201 @@ fn sql_fts_true_tf_bm25_and_exact_phrase_search() {
     let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
     check(&reopened, "reopened-v5");
 }
+
+#[test]
+fn sql_fts_top_k_bm25_pushdown_with_tie_breakers_parity() {
+    use rizzdb_query::{execute_sql_in_txn, execute_sql_query};
+
+    let vfs = Arc::new(SimVfs::new(4211));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (
+            id INT PRIMARY KEY,
+            name TEXT NOT NULL,
+            price_cents INT NOT NULL,
+            tag TEXT
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_fts ON items USING FULLTEXT (name)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_price_id ON items (price_cents, id)",
+    )
+    .unwrap();
+
+    // Insert 260 rows with out-of-order and negative primary keys so RowId order != id order,
+    // plus a 154-row exact BM25 tie group (exercising WAND blocks, PK walk, ordered-index walk,
+    // and minimal-column fetch).
+    let mut tx = engine.begin();
+    for i in 0..260i64 {
+        let id = if i % 3 == 0 {
+            -500 + i
+        } else if i % 3 == 1 {
+            5000 - i
+        } else {
+            100 + i
+        };
+        let name = if i < 6 {
+            "pro pro ultrabook"
+        } else if i < 160 {
+            "pro ultrabook"
+        } else if i < 230 {
+            "pro laptop sleek"
+        } else {
+            "budget keyboard"
+        };
+        let price = ((i * 37) % 90) * 100 + 99;
+        let tag_sql = if i % 5 == 0 {
+            "NULL".to_owned()
+        } else {
+            format!("'t{}'", i % 7)
+        };
+        execute_sql_in_txn(
+            &mut tx,
+            &format!("INSERT INTO items VALUES ({id}, '{name}', {price}, {tag_sql})"),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let assert_explain_top_k = |eng: &Engine, sql: &str, expected_ties: usize| {
+        let plan = match execute_sql(eng, &format!("EXPLAIN {sql}")).unwrap() {
+            SqlResult::Explain(p) => p,
+            other => panic!("expected Explain, got {other:?}"),
+        };
+        assert!(
+            plan.contains("FtsIndexScan") && plan.contains(&format!("ties={expected_ties}")),
+            "expected FtsIndexScan top_k with ties={expected_ties}, got:\n{plan}"
+        );
+    };
+
+    let assert_parity = |eng: &Engine, stage: &str, select_list: &str, order_limit: &str| {
+        let fast_sql =
+            format!("SELECT {select_list} FROM items WHERE fts_match('pro') {order_limit}");
+        // Adding a trivial non-FTS predicate disables Top-K pushdown and forces full-scan sort.
+        let ref_sql = format!(
+            "SELECT {select_list} FROM items WHERE fts_match('pro') AND id >= -1000000 {order_limit}"
+        );
+        let fast = query_rows(eng, &fast_sql);
+        let reference = query_rows(eng, &ref_sql);
+        assert_eq!(fast, reference, "{stage}: parity mismatch for {fast_sql}");
+    };
+
+    let run_checks = |eng: &Engine, stage: &str| {
+        assert_explain_top_k(
+            eng,
+            "SELECT id, name, bm25() AS score FROM items WHERE fts_match('pro') ORDER BY bm25() DESC, id ASC LIMIT 20",
+            1,
+        );
+        assert_explain_top_k(
+            eng,
+            "SELECT id, name, bm25() AS score FROM items WHERE fts_match('pro') ORDER BY bm25() DESC, price_cents ASC, id ASC LIMIT 20",
+            2,
+        );
+
+        let cases = [
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id ASC LIMIT 20",
+            ),
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id ASC LIMIT 20 OFFSET 10",
+            ),
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id DESC LIMIT 20",
+            ),
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY score DESC, 1 ASC LIMIT 15 OFFSET 4",
+            ),
+            (
+                "id, price_cents, bm25() AS score",
+                "ORDER BY bm25() DESC, price_cents ASC, id ASC LIMIT 25",
+            ),
+            (
+                "id, price_cents, bm25() AS score",
+                "ORDER BY bm25() DESC, price_cents ASC, id DESC LIMIT 25",
+            ),
+            (
+                "id, tag, bm25() AS score",
+                "ORDER BY bm25() DESC, tag ASC NULLS FIRST, id ASC LIMIT 20",
+            ),
+            (
+                "id, tag, bm25() AS score",
+                "ORDER BY bm25() DESC, tag DESC NULLS LAST, id ASC LIMIT 20",
+            ),
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, LENGTH(name) DESC, id ASC LIMIT 20",
+            ),
+            // Large tie-only window (offset past all 6 high-TF docs into the 234-doc tied block).
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id ASC LIMIT 30 OFFSET 15",
+            ),
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id DESC LIMIT 30 OFFSET 15",
+            ),
+            // Small limit strictly inside the 6-doc high-TF tie group.
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id ASC LIMIT 4",
+            ),
+            // Ask exceeding total matches.
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id ASC LIMIT 1000",
+            ),
+            // Zero limit.
+            (
+                "id, name, bm25() AS score",
+                "ORDER BY bm25() DESC, id ASC LIMIT 0",
+            ),
+        ];
+        for (cols, tail) in cases {
+            assert_parity(eng, stage, cols, tail);
+        }
+    };
+
+    run_checks(&engine, "in-memory");
+
+    // Uncommitted writes inside a live transaction (exercises MVCC overlay + non-walk fallback).
+    let mut tx = engine.begin();
+    execute_sql_in_txn(
+        &mut tx,
+        "INSERT INTO items VALUES (-9999, 'pro pro ultrabook', 50, 'aa')",
+    )
+    .unwrap();
+    execute_sql_in_txn(&mut tx, "DELETE FROM items WHERE id = -500").unwrap();
+    let fast_tx = execute_sql_query(
+        &tx,
+        "SELECT id, bm25() AS score FROM items WHERE fts_match('pro') ORDER BY bm25() DESC, id ASC LIMIT 15",
+    )
+    .unwrap()
+    .to_rows();
+    let ref_tx = execute_sql_query(
+        &tx,
+        "SELECT id, bm25() AS score FROM items WHERE fts_match('pro') AND id >= -1000000 ORDER BY bm25() DESC, id ASC LIMIT 15",
+    )
+    .unwrap()
+    .to_rows();
+    assert_eq!(fast_tx, ref_tx, "uncommitted tx parity mismatch");
+    assert_eq!(fast_tx[0][0], Value::Int64(-9999));
+    tx.commit().unwrap();
+
+    engine.checkpoint().unwrap();
+    run_checks(&engine, "post-checkpoint");
+    drop(engine);
+
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    run_checks(&reopened, "reopened-v5");
+}

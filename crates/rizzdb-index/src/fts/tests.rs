@@ -1282,3 +1282,95 @@ fn high_tf_bm25_is_ieee754_monotonic_and_field_transitions_preserve_gap() {
     assert_eq!(merged.tf_of(1), 1);
     assert_eq!(merged.tf_of(2), 3);
 }
+
+#[test]
+fn wand_top_k_with_ties_matches_brute_force_cutoff() {
+    let mut idx = FtsIndex::new();
+    // Create 1,200 docs across 10 WAND blocks with deliberate massive tie groups + rare high-TF
+    // winners so both strict-above and boundary-tie collection are heavily exercised.
+    for d in 1u32..=1_200 {
+        let (title, body) = match d % 40 {
+            0 => ("pro pro laptop", "pro oled laptop"),
+            1 => ("pro laptop", "oled display"),
+            2..=19 => ("pro ultrabook", "fast sleek aluminum"),
+            20..=29 => ("ultrabook", "pro oled portable device"),
+            _ => ("pro gadget", "wireless mouse keyboard"),
+        };
+        idx.insert_doc(d, title, body);
+    }
+
+    let bytes = idx.encode_with_ts(1);
+    let (_, disk_idx) = FtsIndex::decode_with_ts("ties.fts", &bytes).unwrap();
+
+    for (label, index) in [("mem", &idx), ("disk", &disk_idx)] {
+        for q in [
+            "pro",
+            "pro oled",
+            "ultrabook*",
+            "ultrabok",
+            "\"pro ultrabook\"",
+        ] {
+            let full = index.search(q, None, usize::MAX).unwrap().top_docs;
+            for k in [1usize, 5, 20, 50, 200, 1_500] {
+                let (_, got, _) = index.search_top_k_with_ties(q, None, k).unwrap();
+                let expected: Vec<(u32, f32)> = if full.len() <= k {
+                    full.clone()
+                } else {
+                    let cutoff_bits = full[k - 1].1.to_bits();
+                    let cutoff = full[k - 1].1;
+                    full.iter()
+                        .copied()
+                        .filter(|&(_, s)| s > cutoff || s.to_bits() == cutoff_bits)
+                        .collect()
+                };
+                assert_eq!(
+                    got.len(),
+                    expected.len(),
+                    "{label} q={q:?} k={k}: len mismatch"
+                );
+                for (a, b) in got.iter().zip(expected.iter()) {
+                    assert_eq!(a.0, b.0, "{label} q={q:?} k={k}: doc_id mismatch");
+                    assert_eq!(
+                        a.1.to_bits(),
+                        b.1.to_bits(),
+                        "{label} q={q:?} k={k}: score bits mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    // Also verify MVCC overlay tie-inclusive search.
+    let mut affected = RoaringBitmap::new();
+    let mut overlay = FtsIndex::new();
+    for d in [1u32, 40, 80, 120] {
+        affected.insert(d);
+    }
+    overlay.insert_doc(40, "pro ultrabook", "fast sleek aluminum");
+    overlay.insert_doc(9_999, "pro pro pro", "pro");
+    let full_ov = disk_idx
+        .search_with_overlay("pro", None, usize::MAX, &affected, &overlay)
+        .unwrap()
+        .top_docs;
+    for k in [1usize, 5, 35, 100] {
+        let (_, got, _) = disk_idx
+            .search_top_k_with_ties_overlay("pro", None, k, &affected, &overlay)
+            .unwrap();
+        let expected: Vec<(u32, f32)> = if full_ov.len() <= k {
+            full_ov.clone()
+        } else {
+            let cutoff = full_ov[k - 1].1;
+            let cutoff_bits = cutoff.to_bits();
+            full_ov
+                .iter()
+                .copied()
+                .filter(|&(_, s)| s > cutoff || s.to_bits() == cutoff_bits)
+                .collect()
+        };
+        assert_eq!(got.len(), expected.len(), "overlay k={k}: len mismatch");
+        for (a, b) in got.iter().zip(expected.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+    }
+}

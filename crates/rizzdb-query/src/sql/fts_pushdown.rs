@@ -6,18 +6,22 @@
 //! [`Reader::fetch_rows_columns`], avoiding full table scans whenever `WHERE` contains an FTS
 //! conjunct and using Block-Max WAND top-K directly for `ORDER BY bm25(...) DESC LIMIT k`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
-use rizzdb_core::{ColumnId, DataType, Error, IndexDef, Result, RowId, TableDef, TableId, Value};
-use rizzdb_txn::RoaringBitmap;
+use rizzdb_core::{
+    ColumnId, DataType, Error, IndexDef, KeyRange, Result, RowId, TableDef, TableId, Value,
+};
+use rizzdb_txn::{Candidates, RoaringBitmap};
 
 use crate::reader::Reader;
-use crate::{AggFunc, ResultSet};
+use crate::{AggFunc, Order, ResultSet};
 
 use super::expr_eval::{
-    ExprAggState, apply_post_ops_with_keys, build_agg_base_cols, build_scan_schema, collect_aggs,
-    eval_row_order_keys, eval_sql_expr_with, expand_group_by_aliases, expr_contains_agg,
-    finish_agg_rows, infer_empty_meta, resolve_col_in_meta, rows_to_result_set, select_item_name,
+    ExprAggState, apply_post_ops_with_keys, build_agg_base_cols, build_scan_schema, cmp_order_val,
+    collect_aggs, eval_row_order_keys, eval_sql_expr_with, expand_group_by_aliases,
+    expr_contains_agg, finish_agg_rows, infer_empty_meta, reconcile_sort_keys, resolve_col_in_meta,
+    rows_to_result_set, select_item_name,
 };
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
@@ -441,6 +445,28 @@ fn collect_non_fts_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
     }
 }
 
+/// Resolved non-FTS trailing tie-breaker expression for `ORDER BY bm25(...) DESC, ... LIMIT k`.
+#[derive(Clone)]
+enum TieKeyExpr {
+    /// Direct live column of the base table (enables zero-alloc column extraction and PK /
+    /// ordered-index tie-group walks).
+    Col(ColumnId),
+    /// General non-FTS SQL expression evaluated over `tie_cols`.
+    Expr(SqlExpr),
+}
+
+/// Planned Block-Max WAND Top-K pushdown for `WHERE fts_match(...) ORDER BY bm25(...) DESC [, ...]
+/// LIMIT limit [OFFSET offset]`.
+struct TopKBm25Plan {
+    spec: FtsSpec,
+    limit: usize,
+    offset: usize,
+    tie_keys: Vec<(TieKeyExpr, Order)>,
+    tie_cols: Vec<ColumnId>,
+    tie_meta: Vec<(String, DataType)>,
+    tie_quals: Vec<String>,
+}
+
 /// Planned single-table SQL FTS query.
 struct FtsSelectPlan {
     table_id: TableId,
@@ -457,17 +483,27 @@ struct FtsSelectPlan {
     needed_meta: Vec<(String, DataType)>,
     needed_quals: Vec<String>,
     is_agg: bool,
-    /// When `Some((spec, limit, offset))`, `ORDER BY bm25(...) DESC LIMIT limit [OFFSET offset]`
-    /// can be answered directly by `Reader::fts_rank_scored` (Block-Max WAND).
-    top_k_bm25: Option<(FtsSpec, usize, usize)>,
+    /// When `Some`, `ORDER BY bm25(...) DESC [, tie_breakers...] LIMIT limit [OFFSET offset]`
+    /// is answered by Block-Max WAND (`fts_rank_scored` / `fts_rank_scored_with_ties`).
+    top_k_bm25: Option<TopKBm25Plan>,
 }
 
 impl FtsSelectPlan {
     fn plan_line(&self) -> String {
-        if let Some((ref spec, lim, off)) = self.top_k_bm25 {
+        if let Some(ref tk) = self.top_k_bm25 {
+            if tk.tie_keys.is_empty() {
+                return format!(
+                    "FtsIndexScan {} query={:?} top_k={} offset={}",
+                    tk.spec.index_name, tk.spec.query, tk.limit, tk.offset
+                );
+            }
             return format!(
-                "FtsIndexScan {} query={:?} top_k={} offset={}",
-                spec.index_name, spec.query, lim, off
+                "FtsIndexScan {} query={:?} top_k={} offset={} ties={}",
+                tk.spec.index_name,
+                tk.spec.query,
+                tk.limit,
+                tk.offset,
+                tk.tie_keys.len()
             );
         }
         if !self.where_fts.is_empty() {
@@ -480,6 +516,158 @@ impl FtsSelectPlan {
         }
         format!("TableScan {} (with FTS expressions)", self.def.name)
     }
+}
+
+fn resolve_table_col(col: &ColRef, def: &TableDef, qualifier: &str) -> Option<ColumnId> {
+    if let Some(t) = &col.table
+        && !t.eq_ignore_ascii_case(qualifier)
+        && !t.eq_ignore_ascii_case(&def.name)
+    {
+        return None;
+    }
+    def.live_column_named(&col.column)
+}
+
+struct ResolvedTieKeys {
+    tie_keys: Vec<(TieKeyExpr, Order)>,
+    tie_cols: Vec<ColumnId>,
+    tie_meta: Vec<(String, DataType)>,
+    tie_quals: Vec<String>,
+}
+
+/// Resolves trailing `ORDER BY` items (`select.order_by[1..]`) into concrete non-FTS tie-breaker
+/// keys and the minimal set of table columns needed to evaluate them. Returns `None` if any
+/// trailing item references an FTS function, an aggregate, `Json`, an invalid ordinal, or an
+/// ambiguous alias (deferring cleanly to the general path).
+fn resolve_tie_keys(
+    order_tail: &[OrderItem],
+    select: &SelectStmt,
+    def: &TableDef,
+    qualifier: &str,
+) -> Option<ResolvedTieKeys> {
+    if order_tail.is_empty() {
+        return Some(ResolvedTieKeys {
+            tie_keys: Vec::new(),
+            tie_cols: Vec::new(),
+            tie_meta: Vec::new(),
+            tie_quals: Vec::new(),
+        });
+    }
+
+    enum SelectTarget {
+        Col(ColumnId),
+        Expr(SqlExpr),
+        Fts,
+    }
+
+    let mut expanded: Vec<(String, SelectTarget)> = Vec::new();
+    for (i, item) in select.items.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard => {
+                for (cid, col) in def.live_columns() {
+                    expanded.push((col.name.clone(), SelectTarget::Col(cid)));
+                }
+            }
+            SelectItem::Column { col, alias } => {
+                let cid = resolve_table_col(col, def, qualifier)?;
+                let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                expanded.push((name, SelectTarget::Col(cid)));
+            }
+            SelectItem::Expr { expr, .. } => {
+                let name = select_item_name(item, i);
+                if expr_has_fts(expr) {
+                    expanded.push((name, SelectTarget::Fts));
+                } else if let SqlExpr::Column(c) = expr {
+                    let cid = resolve_table_col(c, def, qualifier)?;
+                    expanded.push((name, SelectTarget::Col(cid)));
+                } else {
+                    expanded.push((name, SelectTarget::Expr(expr.clone())));
+                }
+            }
+            SelectItem::Agg { .. } => return None,
+        }
+    }
+
+    let mut tie_keys = Vec::with_capacity(order_tail.len());
+    let mut tie_col_set: BTreeSet<ColumnId> = BTreeSet::new();
+    for item in order_tail {
+        let key_expr = match &item.target {
+            OrderTarget::Col(col) => {
+                if col.table.is_some() {
+                    let cid = resolve_table_col(col, def, qualifier)?;
+                    TieKeyExpr::Col(cid)
+                } else {
+                    let matches: Vec<usize> = expanded
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (n, _))| n.eq_ignore_ascii_case(&col.column))
+                        .map(|(i, _)| i)
+                        .collect();
+                    match matches.as_slice() {
+                        [one] => match &expanded[*one].1 {
+                            SelectTarget::Col(cid) => TieKeyExpr::Col(*cid),
+                            SelectTarget::Expr(e) => TieKeyExpr::Expr(e.clone()),
+                            SelectTarget::Fts => return None,
+                        },
+                        [] => TieKeyExpr::Col(resolve_table_col(col, def, qualifier)?),
+                        _ => return None,
+                    }
+                }
+            }
+            OrderTarget::Ordinal(n) => {
+                let idx = n.checked_sub(1)?;
+                match &expanded.get(idx)?.1 {
+                    SelectTarget::Col(cid) => TieKeyExpr::Col(*cid),
+                    SelectTarget::Expr(e) => TieKeyExpr::Expr(e.clone()),
+                    SelectTarget::Fts => return None,
+                }
+            }
+            OrderTarget::Expr(e) => {
+                if expr_has_fts(e) {
+                    return None;
+                }
+                if let SqlExpr::Column(c) = e {
+                    TieKeyExpr::Col(resolve_table_col(c, def, qualifier)?)
+                } else {
+                    TieKeyExpr::Expr(e.clone())
+                }
+            }
+            OrderTarget::Agg { .. } => return None,
+        };
+        match &key_expr {
+            TieKeyExpr::Col(cid) => {
+                if def.columns[cid.index()].data_type == DataType::Json {
+                    return None;
+                }
+                tie_col_set.insert(*cid);
+            }
+            TieKeyExpr::Expr(e) => {
+                let mut refs = Vec::new();
+                collect_non_fts_cols(e, &mut refs);
+                for c in refs {
+                    let cid = resolve_table_col(&c, def, qualifier)?;
+                    tie_col_set.insert(cid);
+                }
+            }
+        }
+        tie_keys.push((key_expr, item.order));
+    }
+
+    let tie_cols: Vec<ColumnId> = tie_col_set.into_iter().collect();
+    let tie_meta: Vec<(String, DataType)> = tie_cols
+        .iter()
+        .map(|cid| {
+            let col = &def.columns[cid.index()];
+            (col.name.clone(), col.data_type)
+        })
+        .collect();
+    let tie_quals = vec![qualifier.to_owned(); tie_cols.len()];
+    Some(ResolvedTieKeys {
+        tie_keys,
+        tie_cols,
+        tie_meta,
+        tie_quals,
+    })
 }
 
 /// Checks if `order` orders descending by a `BM25` expression matching `spec` (either directly,
@@ -716,21 +904,30 @@ fn plan_fts_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<F
             (col.name.clone(), col.data_type)
         })
         .collect();
-    let needed_quals = vec![qualifier; needed_cols.len()];
-
     let top_k_bm25 = if !null_where_fts
         && where_fts.len() == 1
         && post_filter.is_none()
         && !is_agg
         && !select.distinct
-        && select.order_by.len() == 1
+        && !select.order_by.is_empty()
         && let Some(lim) = select.limit
         && order_matches_bm25_desc(&select.order_by[0], select, &def, &indexes, &where_fts[0])
+        && let Some(resolved) = resolve_tie_keys(&select.order_by[1..], select, &def, &qualifier)
     {
-        Some((where_fts[0].clone(), lim, select.offset.unwrap_or(0)))
+        Some(TopKBm25Plan {
+            spec: where_fts[0].clone(),
+            limit: lim,
+            offset: select.offset.unwrap_or(0),
+            tie_keys: resolved.tie_keys,
+            tie_cols: resolved.tie_cols,
+            tie_meta: resolved.tie_meta,
+            tie_quals: resolved.tie_quals,
+        })
     } else {
         None
     };
+
+    let needed_quals = vec![qualifier; needed_cols.len()];
 
     Ok(Some(FtsSelectPlan {
         table_id,
@@ -798,6 +995,340 @@ fn eval_fts_override(
     None
 }
 
+/// Tries to select the first `need` rows from `tied` (all sharing the same BM25 `cutoff`) in exact
+/// `tk.tie_keys` order by walking either the table's primary key (`key_entries_within`) or a
+/// readable ordered secondary index (`index_entries_within_range`) without fetching rejected rows.
+fn try_walk_tied_via_index(
+    reader: &impl Reader,
+    plan: &FtsSelectPlan,
+    tk: &TopKBm25Plan,
+    tied: &[(RowId, f32)],
+    cutoff: f32,
+    need: usize,
+) -> Result<Option<Vec<(RowId, f32)>>> {
+    // Small tie groups are cheaper to hydrate via one projected multi_get than an index walk.
+    if tied.len() <= need.saturating_mul(2).max(64) || tk.tie_keys.is_empty() {
+        return Ok(None);
+    }
+    let Some(table_rows) = reader.table_rows_estimate(plan.table_id) else {
+        return Ok(None);
+    };
+    if table_rows == 0 {
+        return Ok(None);
+    }
+    let kept = tied.len() as u64;
+    let expected = (need as u64).saturating_mul(table_rows) / kept.max(1);
+    if expected > kept.saturating_mul(4) {
+        return Ok(None);
+    }
+    let bound = usize::try_from(
+        expected
+            .saturating_mul(4)
+            .max(4_096)
+            .min(kept.saturating_mul(4).max(4_096)),
+    )
+    .unwrap_or(usize::MAX);
+
+    let is_plain_col = |cid: ColumnId| {
+        let col = &plan.def.columns[cid.index()];
+        !col.nullable && col.data_type != DataType::Float64
+    };
+
+    let build_allowed = || -> Candidates {
+        if tied.windows(2).all(|w| w[0].0.sequence < w[1].0.sequence) {
+            Candidates::from_sorted(tied.iter().map(|&(id, _)| id.sequence))
+        } else {
+            let mut seqs: Vec<u64> = tied.iter().map(|&(id, _)| id.sequence).collect();
+            seqs.sort_unstable();
+            seqs.dedup();
+            Candidates::from_sorted(seqs)
+        }
+    };
+
+    // 1. Primary key walk (`id ASC` / `id DESC`, or uniform-direction composite PK).
+    let pk = &plan.def.primary_key;
+    if !pk.is_empty() && pk.iter().copied().all(is_plain_col) {
+        let mut matched_pk = 0usize;
+        let mut pk_desc: Option<bool> = None;
+        for (idx, (expr, order)) in tk.tie_keys.iter().enumerate() {
+            if idx >= pk.len() {
+                break;
+            }
+            let TieKeyExpr::Col(cid) = *expr else {
+                break;
+            };
+            if cid != pk[idx] {
+                break;
+            }
+            let d = order.is_desc();
+            if pk_desc.is_some_and(|prev| prev != d) {
+                matched_pk = 0;
+                break;
+            }
+            pk_desc = Some(d);
+            matched_pk += 1;
+        }
+        // Valid when the full PK is matched (unique -> trailing keys cannot fire) or every tie key
+        // is covered by the PK prefix.
+        if matched_pk > 0 && (matched_pk == pk.len() || matched_pk == tk.tie_keys.len()) {
+            let desc = pk_desc.unwrap_or(false);
+            let allowed = build_allowed();
+            if let Some(ids) =
+                reader.key_entries_within(plan.table_id, desc, need, &allowed, bound)?
+            {
+                return Ok(Some(ids.into_iter().map(|id| (id, cutoff)).collect()));
+            }
+        }
+    }
+
+    // 2. Ordered secondary index covering all trailing tie-breaker columns.
+    let mut col_orders: Vec<(ColumnId, Order)> = Vec::with_capacity(tk.tie_keys.len());
+    for (expr, order) in &tk.tie_keys {
+        let TieKeyExpr::Col(cid) = *expr else {
+            return Ok(None);
+        };
+        if !is_plain_col(cid) {
+            return Ok(None);
+        }
+        col_orders.push((cid, *order));
+    }
+    let mut allowed: Option<Candidates> = None;
+    for idx in &plan.indexes {
+        if !idx.is_ordered() || !reader.index_readable(idx.id) {
+            continue;
+        }
+        let Some(reverse) = crate::plan::match_ordered_direction(&plan.def, idx, 0, &col_orders)
+        else {
+            continue;
+        };
+        let set = allowed.get_or_insert_with(build_allowed);
+        if let Some(mut entries) = reader.index_entries_within_range(
+            idx.id,
+            &KeyRange::all(),
+            reverse,
+            need,
+            col_orders.len(),
+            set,
+            bound,
+        )? {
+            entries.truncate(need);
+            return Ok(Some(
+                entries.into_iter().map(|(_, id)| (id, cutoff)).collect(),
+            ));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Fetches only `tk.tie_cols` for `rows`, evaluates `tk.tie_keys`, and returns the best `take`
+/// `(RowId, score)` pairs ordered by `(score DESC [if compare_score], tie_keys..., RowId ASC)`.
+fn select_by_tie_keys(
+    reader: &impl Reader,
+    plan: &FtsSelectPlan,
+    tk: &TopKBm25Plan,
+    rows: &[(RowId, f32)],
+    compare_score: bool,
+    take: usize,
+) -> Result<Vec<(RowId, f32)>> {
+    if rows.is_empty() || take == 0 {
+        return Ok(Vec::new());
+    }
+    let take = take.min(rows.len());
+    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
+        Err(invalid("aggregate functions are not allowed here"))
+    };
+    let no_fts = |_: &SqlExpr| -> Option<Value> { None };
+
+    // Constant-only tie-breakers require no table fetch; evaluate once for validation.
+    if tk.tie_cols.is_empty() {
+        let no_col = |c: &ColRef| -> Result<Value> {
+            Err(Error::UnknownColumnName {
+                name: c.column.clone(),
+            })
+        };
+        for (expr, _) in &tk.tie_keys {
+            if let TieKeyExpr::Expr(e) = expr {
+                let v = eval_sql_expr_with(e, &no_col, &no_agg, &no_fts)?;
+                if matches!(v, Value::Json(_)) {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+            }
+        }
+        return Ok(rows[..take].to_vec());
+    }
+
+    let col_pos: Vec<Option<usize>> = tk
+        .tie_keys
+        .iter()
+        .map(|(expr, _)| match expr {
+            TieKeyExpr::Col(cid) => tk.tie_cols.iter().position(|c| c == cid),
+            TieKeyExpr::Expr(_) => None,
+        })
+        .collect();
+
+    let mut score_by_id: HashMap<RowId, f32> = HashMap::with_capacity(rows.len());
+    let mut sorted_ids: Vec<RowId> = Vec::with_capacity(rows.len());
+    for &(id, score) in rows {
+        score_by_id.insert(id, score);
+        sorted_ids.push(id);
+    }
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+
+    let mut out_items: Vec<(RowId, f32)> = Vec::with_capacity(sorted_ids.len());
+    let mut all_keys: Vec<Vec<Value>> = Vec::with_capacity(sorted_ids.len());
+    let metered = crate::budget::metered();
+    let mut key_guard = crate::budget::BudgetGuard::new();
+    let mut pending_bytes = 0usize;
+
+    for chunk in sorted_ids.chunks(4096) {
+        crate::budget::check_cancel()?;
+        let batch = reader.fetch_rows_columns(plan.table_id, chunk, &tk.tie_cols)?;
+        for ri in 0..batch.len() {
+            if ri & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
+            let row_id = batch.row_ids[ri];
+            let Some(&score) = score_by_id.get(&row_id) else {
+                continue;
+            };
+            let resolve_col = |c: &ColRef| -> Result<Value> {
+                let idx = resolve_col_in_meta(c, &tk.tie_meta, &tk.tie_quals)?;
+                Ok(batch.columns[idx].get(ri))
+            };
+            let mut keys = Vec::with_capacity(tk.tie_keys.len());
+            for (ki, (expr, _)) in tk.tie_keys.iter().enumerate() {
+                let v = match (expr, col_pos[ki]) {
+                    (TieKeyExpr::Col(_), Some(pos)) => batch.columns[pos].get(ri),
+                    (TieKeyExpr::Expr(e), _) => {
+                        eval_sql_expr_with(e, &resolve_col, &no_agg, &no_fts)?
+                    }
+                    _ => unreachable!("Col always present in tie_cols"),
+                };
+                if matches!(v, Value::Json(_)) {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+                keys.push(v);
+            }
+            if metered {
+                pending_bytes += std::mem::size_of::<Vec<Value>>()
+                    + keys.iter().map(crate::budget::value_bytes).sum::<usize>()
+                    + 16;
+                if pending_bytes >= 64 * 1024 {
+                    key_guard.reserve(pending_bytes)?;
+                    pending_bytes = 0;
+                }
+            }
+            out_items.push((row_id, score));
+            all_keys.push(keys);
+        }
+    }
+    if metered && pending_bytes > 0 {
+        key_guard.reserve(pending_bytes)?;
+    }
+
+    if out_items.is_empty() {
+        return Ok(Vec::new());
+    }
+    reconcile_sort_keys(&mut all_keys, tk.tie_keys.len())?;
+
+    let cmp = |&ai: &usize, &bi: &usize| -> Ordering {
+        if compare_score {
+            let s_ord = out_items[bi].1.total_cmp(&out_items[ai].1);
+            if s_ord != Ordering::Equal {
+                return s_ord;
+            }
+        }
+        for (ki, (_, order)) in tk.tie_keys.iter().enumerate() {
+            let ord = cmp_order_val(&all_keys[ai][ki], &all_keys[bi][ki], *order);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        out_items[ai].0.cmp(&out_items[bi].0)
+    };
+
+    let mut order_idx: Vec<usize> = (0..out_items.len()).collect();
+    let keep = take.min(order_idx.len());
+    if keep < order_idx.len() {
+        order_idx.select_nth_unstable_by(keep - 1, cmp);
+        order_idx.truncate(keep);
+    }
+    order_idx.sort_by(cmp);
+
+    Ok(order_idx.into_iter().map(|i| out_items[i]).collect())
+}
+
+/// Resolves the exact `[offset..offset+limit]` page of `(RowId, score)` pairs for a Top-K BM25
+/// query with trailing `ORDER BY` tie-breakers.
+fn resolve_top_k_page_with_ties(
+    reader: &impl Reader,
+    plan: &FtsSelectPlan,
+    tk: &TopKBm25Plan,
+) -> Result<Vec<(RowId, f32)>> {
+    let ask = tk.offset.saturating_add(tk.limit);
+    let scored =
+        reader.fts_rank_scored_with_ties(&tk.spec.index_name, &tk.spec.query, None, ask)?;
+    if scored.is_empty() || tk.offset >= scored.len() {
+        return Ok(Vec::new());
+    }
+
+    if scored.len() <= ask {
+        // Every matching document in the table is already in `scored` (<= ask rows).
+        let has_score_tie = scored
+            .windows(2)
+            .any(|w| w[0].1.to_bits() == w[1].1.to_bits());
+        let ordered = if has_score_tie {
+            select_by_tie_keys(reader, plan, tk, &scored, true, scored.len())?
+        } else {
+            scored
+        };
+        let end = ordered.len().min(ask);
+        return Ok(if tk.offset >= end {
+            Vec::new()
+        } else {
+            ordered[tk.offset..end].to_vec()
+        });
+    }
+
+    let cutoff = scored[ask - 1].1;
+    let cutoff_bits = cutoff.to_bits();
+    let split = scored
+        .iter()
+        .position(|&(_, s)| s.to_bits() == cutoff_bits)
+        .unwrap_or(ask - 1);
+    let above_slice = &scored[..split];
+    let tied_slice = &scored[split..];
+    let need_from_ties = ask - above_slice.len();
+
+    let mut page_all = if above_slice.len() >= 2
+        && above_slice
+            .windows(2)
+            .any(|w| w[0].1.to_bits() == w[1].1.to_bits())
+    {
+        select_by_tie_keys(reader, plan, tk, above_slice, true, above_slice.len())?
+    } else {
+        above_slice.to_vec()
+    };
+
+    let winning_ties = if let Some(walked) =
+        try_walk_tied_via_index(reader, plan, tk, tied_slice, cutoff, need_from_ties)?
+    {
+        walked
+    } else {
+        select_by_tie_keys(reader, plan, tk, tied_slice, false, need_from_ties)?
+    };
+    page_all.extend(winning_ties);
+
+    let end = page_all.len().min(ask);
+    Ok(if tk.offset >= end {
+        Vec::new()
+    } else {
+        page_all[tk.offset..end].to_vec()
+    })
+}
+
 /// Executes a single-table SQL query containing `fts_match`, `MATCH ... AGAINST`, or `bm25`,
 /// returning `Ok(None)` if `select` does not contain any FTS expressions.
 #[allow(clippy::too_many_lines)]
@@ -831,25 +1362,30 @@ pub(super) fn try_exec_fts_select(
         return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
 
-    // Fast path 1: `WHERE fts_match(...) ORDER BY bm25(...) DESC LIMIT L [OFFSET O]`
-    // Uses Block-Max WAND `fts_rank_scored` directly and fetches only the L output rows!
-    if let Some((ref spec, lim, offset)) = plan.top_k_bm25 {
-        if lim == 0 {
+    // Fast path 1: `WHERE fts_match(...) ORDER BY bm25(...) DESC [, tie_breakers...] LIMIT L [OFFSET O]`
+    // Uses Block-Max WAND directly and fetches full projected columns only for the L output rows.
+    if let Some(ref tk) = plan.top_k_bm25 {
+        if tk.limit == 0 {
             let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
             return Ok(Some(ResultSet::new(meta, Vec::new())));
         }
-        let ask = offset.saturating_add(lim);
-        let scored = reader.fts_rank_scored(&spec.index_name, &spec.query, None, ask)?;
-        let page = if offset >= scored.len() {
-            &[][..]
+        let page: Vec<(RowId, f32)> = if tk.tie_keys.is_empty() {
+            let ask = tk.offset.saturating_add(tk.limit);
+            let scored = reader.fts_rank_scored(&tk.spec.index_name, &tk.spec.query, None, ask)?;
+            if tk.offset >= scored.len() {
+                Vec::new()
+            } else {
+                scored[tk.offset..scored.len().min(ask)].to_vec()
+            }
         } else {
-            &scored[offset..scored.len().min(ask)]
+            resolve_top_k_page_with_ties(reader, &plan, tk)?
         };
         if page.is_empty() {
             let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
             return Ok(Some(ResultSet::new(meta, Vec::new())));
         }
 
+        let spec = &tk.spec;
         let mut sorted_ids: Vec<RowId> = page.iter().map(|(id, _)| *id).collect();
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
@@ -864,7 +1400,7 @@ pub(super) fn try_exec_fts_select(
         let mut match_sets = HashMap::new();
         let mut page_bm = RoaringBitmap::new();
         let mut score_map = HashMap::with_capacity(page.len());
-        for &(id, score) in page {
+        for &(id, score) in &page {
             if let Ok(d) = u32::try_from(id.sequence) {
                 page_bm.insert(d);
             }
@@ -891,7 +1427,7 @@ pub(super) fn try_exec_fts_select(
 
         let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
         let mut out_rows = Vec::with_capacity(page.len());
-        for &(row_id, _) in page {
+        for &(row_id, _) in &page {
             let Some(&ri) = id_to_row.get(&row_id) else {
                 continue;
             };

@@ -100,7 +100,8 @@ use disk::{
 use tokenize::{FIELD_POS_GAP, TokenizeScratch, parse_query};
 use wand::{
     ResolvedToken, TokenBitmap, WAND_BLOCK_SHIFT, rebuild_block_min_dl, recompute_global_min,
-    recompute_single_block_min, score_top_k, score_top_k_with_dl_fn,
+    recompute_single_block_min, score_top_k, score_top_k_with_dl_fn, score_top_k_with_ties,
+    score_top_k_with_ties_dl_fn,
 };
 
 /// Result of [`FtsIndex::search`].
@@ -1992,6 +1993,32 @@ impl FtsIndex {
         filter: Option<&RoaringBitmap>,
         limit: usize,
     ) -> Result<FtsTopKResult> {
+        self.search_top_k_inner(query, filter, limit, false)
+    }
+
+    /// Like [`Self::search_top_k`], retaining every document whose BM25 score equals the `limit`-th
+    /// highest score so callers can resolve secondary `ORDER BY` tie-breakers without scanning
+    /// lower-scoring matches.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Error::StorageCorrupted`] or VFS I/O errors from lazy disk reads.
+    pub fn search_top_k_with_ties(
+        &self,
+        query: &str,
+        filter: Option<&RoaringBitmap>,
+        limit: usize,
+    ) -> Result<FtsTopKResult> {
+        self.search_top_k_inner(query, filter, limit, true)
+    }
+
+    fn search_top_k_inner(
+        &self,
+        query: &str,
+        filter: Option<&RoaringBitmap>,
+        limit: usize,
+        include_ties: bool,
+    ) -> Result<FtsTopKResult> {
         if filter.is_some_and(RoaringBitmap::is_empty) {
             return Ok((0, Vec::new(), false));
         }
@@ -2029,14 +2056,36 @@ impl FtsIndex {
         }
 
         let top_docs = if self.sparse_doc_lengths.is_empty() {
-            score_top_k(
+            if include_ties {
+                score_top_k_with_ties(
+                    matched,
+                    &resolved,
+                    self.doc_count,
+                    self.total_doc_len,
+                    &self.doc_lengths,
+                    &self.block_min_dl,
+                    self.global_min_dl,
+                    limit,
+                )
+            } else {
+                score_top_k(
+                    matched,
+                    &resolved,
+                    self.doc_count,
+                    self.total_doc_len,
+                    &self.doc_lengths,
+                    &self.block_min_dl,
+                    self.global_min_dl,
+                    limit,
+                )
+            }
+        } else if include_ties {
+            score_top_k_with_ties_dl_fn(
                 matched,
                 &resolved,
                 self.doc_count,
                 self.total_doc_len,
-                &self.doc_lengths,
-                &self.block_min_dl,
-                self.global_min_dl,
+                |d| self.doc_len(d),
                 limit,
             )
         } else {
@@ -2172,8 +2221,37 @@ impl FtsIndex {
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
     ) -> Result<FtsTopKResult> {
+        self.search_top_k_with_overlay_inner(query, filter, limit, affected, overlay, false)
+    }
+
+    /// Like [`Self::search_top_k_with_overlay`], retaining every document whose BM25 score equals
+    /// the `limit`-th highest score.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Error::StorageCorrupted`] or VFS I/O errors from lazy disk reads.
+    pub fn search_top_k_with_ties_overlay(
+        &self,
+        query: &str,
+        filter: Option<&RoaringBitmap>,
+        limit: usize,
+        affected: &RoaringBitmap,
+        overlay: &FtsIndex,
+    ) -> Result<FtsTopKResult> {
+        self.search_top_k_with_overlay_inner(query, filter, limit, affected, overlay, true)
+    }
+
+    fn search_top_k_with_overlay_inner(
+        &self,
+        query: &str,
+        filter: Option<&RoaringBitmap>,
+        limit: usize,
+        affected: &RoaringBitmap,
+        overlay: &FtsIndex,
+        include_ties: bool,
+    ) -> Result<FtsTopKResult> {
         if affected.is_empty() && overlay.doc_count == 0 {
-            return self.search_top_k(query, filter, limit);
+            return self.search_top_k_inner(query, filter, limit, include_ties);
         }
         if filter.is_some_and(RoaringBitmap::is_empty) {
             return Ok((0, Vec::new(), false));
@@ -2218,23 +2296,35 @@ impl FtsIndex {
             return Ok((total_hits, Vec::new(), used_typo_fallback));
         }
 
-        let top_docs = score_top_k_with_dl_fn(
-            matched,
-            &resolved,
-            eff_doc_count,
-            eff_total_doc_len,
-            |d| {
-                let ov_dl = overlay.doc_len(d);
-                if ov_dl > 0 {
-                    ov_dl
-                } else if affected.contains(d) {
-                    0
-                } else {
-                    self.doc_len(d)
-                }
-            },
-            limit,
-        );
+        let dl_fn = |d| {
+            let ov_dl = overlay.doc_len(d);
+            if ov_dl > 0 {
+                ov_dl
+            } else if affected.contains(d) {
+                0
+            } else {
+                self.doc_len(d)
+            }
+        };
+        let top_docs = if include_ties {
+            score_top_k_with_ties_dl_fn(
+                matched,
+                &resolved,
+                eff_doc_count,
+                eff_total_doc_len,
+                dl_fn,
+                limit,
+            )
+        } else {
+            score_top_k_with_dl_fn(
+                matched,
+                &resolved,
+                eff_doc_count,
+                eff_total_doc_len,
+                dl_fn,
+                limit,
+            )
+        };
 
         Ok((total_hits, top_docs, used_typo_fallback))
     }

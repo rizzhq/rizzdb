@@ -603,6 +603,35 @@ pub trait Reader {
             .zip(hits.rows.into_iter().map(|(score, _)| score))
             .collect())
     }
+    /// Like [`Reader::fts_rank_scored`], retaining every row whose BM25 score equals the
+    /// `limit`-th highest score so SQL Top-K pushdown can resolve trailing `ORDER BY` tie-breakers
+    /// without scanning lower-scoring matches (`Txn::fts_rank_scored_with_ties`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::fts_search`].
+    fn fts_rank_scored_with_ties(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        self.fts_rank_scored(index, query, within, usize::MAX)
+            .map(|mut scored| {
+                if scored.len() > limit && limit > 0 {
+                    let cutoff = scored[limit - 1].1.to_bits();
+                    let keep = scored
+                        .iter()
+                        .take_while(|&&(_, s)| s.to_bits() == cutoff || s > scored[limit - 1].1)
+                        .count();
+                    scored.truncate(keep);
+                } else if limit == 0 {
+                    scored.clear();
+                }
+                scored
+            })
+    }
     /// Returns up to `limit` BM25-ranked [`RowId`]s from fulltext index `index` restricted to
     /// `within`, without decoding full row payloads when supported (`Txn::fts_rank`).
     ///
@@ -1266,6 +1295,17 @@ impl Reader for Txn<'_> {
     ) -> Result<Vec<(RowId, f32)>> {
         profile::timed(Phase::FtsMatch, || {
             Txn::fts_rank_scored(self, index, query, within, limit)
+        })
+    }
+    fn fts_rank_scored_with_ties(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        profile::timed(Phase::FtsMatch, || {
+            Txn::fts_rank_scored_with_ties(self, index, query, within, limit)
         })
     }
     fn fts_rank(

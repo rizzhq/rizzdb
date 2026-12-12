@@ -4395,7 +4395,7 @@ pub(super) fn eval_row_order_keys(
     Ok(keys)
 }
 
-fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
+pub(super) fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => {
@@ -4484,7 +4484,7 @@ pub(super) fn reconcile_result_columns(
 
 /// Reconciles pre-evaluated `ORDER BY` sort keys so mixed-scale `Decimal`s compare at a common
 /// scale and incompatible types fail with `InvalidQuery` instead of panicking in `sql_cmp`.
-fn reconcile_sort_keys(keys: &mut [Vec<Value>], key_count: usize) -> Result<()> {
+pub(super) fn reconcile_sort_keys(keys: &mut [Vec<Value>], key_count: usize) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
