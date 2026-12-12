@@ -1508,3 +1508,131 @@ fn pgwire_exact_decimal_literals_wire_oids_and_params() {
     c.terminate();
     handle.shutdown().expect("ok");
 }
+
+#[test]
+fn pgwire_decimal_avg_and_copy_rounding() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizzdb", None).expect("connect");
+
+    let (_, status) = c.simple_query(
+        "CREATE TABLE ledger (id INT PRIMARY KEY, amt NUMERIC(38, 2)); \
+         INSERT INTO ledger VALUES (1, 9007199254740993.01), (2, 1.005);",
+    );
+    assert_eq!(status, b'I');
+
+    // Verify INSERT rounded 1.005 -> 1.01 and lossless text parameter 1.005 does not match 1.01.
+    let (msgs, status) = c.simple_query("SELECT amt FROM ledger WHERE id = 2");
+    assert_eq!(status, b'I');
+    let rows: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(rows, vec![vec![Some(b"1.01".to_vec())]]);
+
+    c.send_parse("find_amt", "SELECT id FROM ledger WHERE amt = $1", &[1700]);
+    c.send_bind("", "find_amt", &[0], &[Some(b"1.005")], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert_eq!(msgs.iter().filter(|m| m.tag == b'D').count(), 0);
+
+    // AVG(numeric) above 2^53 reports NUMERICOID (1700) and round-trips losslessly in text & binary.
+    c.send_parse("avg_wide", "SELECT AVG(amt) FROM ledger WHERE id = 1", &[]);
+    c.send_describe(b'S', "avg_wide");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let desc = msgs.iter().find(|m| m.tag == b'T').expect("RowDescription");
+    let cols = parse_row_desc(&desc.body);
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].1, 1700, "AVG(numeric) must report NUMERICOID 1700");
+
+    // Text format result.
+    c.send_bind("", "avg_wide", &[], &[], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let text_rows: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(
+        text_rows,
+        vec![vec![Some(b"9007199254740993.0100".to_vec())]]
+    );
+
+    // Binary format result: decode PG NUMERIC wire bytes back via DataType::decode_pg_binary_oid.
+    c.send_bind("", "avg_wide", &[], &[], &[1]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let bin_row = msgs
+        .iter()
+        .find(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .expect("binary DataRow");
+    let bin_bytes = bin_row[0].as_deref().expect("non-null NUMERIC bytes");
+    let decoded = rizzdb_core::DataType::decode_pg_binary_oid(1700, bin_bytes)
+        .expect("oid 1700")
+        .expect("valid binary NUMERIC");
+    assert_eq!(
+        decoded.format_text().as_deref(),
+        Some("9007199254740993.0100")
+    );
+
+    // COPY FROM STDIN rounds excess fractional digits half away from zero and rejects 22003 overflow.
+    let (_, status) =
+        c.simple_query("CREATE TABLE small_dec (id INT PRIMARY KEY, v NUMERIC(3, 2))");
+    assert_eq!(status, b'I');
+    c.send_msg(b'Q', b"COPY small_dec FROM STDIN\0");
+    let copy_in = c.read_msg().expect("CopyInResponse");
+    assert_eq!(copy_in.tag, b'G', "expected CopyInResponse");
+    c.send_msg(b'd', b"1\t1.005\n2\t-0.005\n");
+    c.send_msg(b'c', b"");
+    let (_, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let (msgs, status) = c.simple_query("SELECT id, v FROM small_dec ORDER BY id");
+    assert_eq!(status, b'I');
+    let copy_rows: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(
+        copy_rows,
+        vec![
+            vec![Some(b"1".to_vec()), Some(b"1.01".to_vec())],
+            vec![Some(b"2".to_vec()), Some(b"-0.01".to_vec())],
+        ]
+    );
+
+    c.send_msg(b'Q', b"COPY small_dec FROM STDIN\0");
+    let copy_in = c.read_msg().expect("CopyInResponse");
+    assert_eq!(copy_in.tag, b'G');
+    c.send_msg(b'd', b"3\t9.995\n");
+    c.send_msg(b'c', b"");
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let err = msgs.iter().find(|m| m.tag == b'E').expect("22003 error");
+    assert!(
+        parse_error_code_and_msg(&err.body).starts_with("22003:"),
+        "expected 22003, got {}",
+        parse_error_code_and_msg(&err.body)
+    );
+
+    c.terminate();
+    handle.shutdown().expect("ok");
+}

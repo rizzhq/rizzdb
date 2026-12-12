@@ -3924,13 +3924,10 @@ fn wide_decimal_128bit_precision_across_storage_indexes_aggregates_and_reopen() 
                 fmt_dec(&aggs[0][2]),
                 "250000000000000000000000000.0000000000"
             );
-            let Value::Float64(avg) = aggs[0][3] else {
-                panic!("expected Float64 AVG");
-            };
-            assert!(
-                (avg.get() - 7.5e25).abs() / 7.5e25 < 1e-12,
-                "[{storage:?} {stage}] avg={}",
-                avg.get()
+            assert_eq!(
+                fmt_dec(&aggs[0][3]),
+                "75000000000000000000000000.0250000000",
+                "[{storage:?} {stage}]"
             );
         };
 

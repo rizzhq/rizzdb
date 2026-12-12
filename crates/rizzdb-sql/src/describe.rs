@@ -280,7 +280,9 @@ pub fn infer_expr_type_in_meta(
 pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     match func {
         AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
-        AggFunc::Avg | AggFunc::AvgDistinct => DataType::Float64,
+        AggFunc::Avg | AggFunc::AvgDistinct => input
+            .and_then(DataType::avg_type)
+            .unwrap_or(DataType::Float64),
         AggFunc::Sum | AggFunc::SumDistinct => input
             .and_then(DataType::sum_type)
             .unwrap_or(DataType::Int64),

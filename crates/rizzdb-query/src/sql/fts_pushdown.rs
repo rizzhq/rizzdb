@@ -1270,7 +1270,7 @@ fn exec_fts_agg_from_batches(
     let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (mut key, states) in groups {
         for state in states {
-            key.push(state.finish());
+            key.push(state.finish()?);
         }
         agg_rows.push(key);
     }

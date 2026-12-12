@@ -558,7 +558,7 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
             ))),
         },
         other_ty => match v {
-            Value::Text(s) => other_ty.parse_value(s.trim()),
+            Value::Text(s) => other_ty.parse_assignment_value(s.trim()),
             other if other_ty.admits(&other) => Ok(other),
             other => Err(invalid(format!(
                 "cannot CAST {:?} to {other_ty:?}",
@@ -2315,9 +2315,7 @@ pub(super) enum ExprAggState {
     },
     Avg {
         distinct: Option<HashSet<Value>>,
-        int_sum: i128,
-        float_sum: f64,
-        count: u64,
+        acc: rizzdb_core::AvgAcc,
     },
     Extreme {
         is_min: bool,
@@ -2340,15 +2338,11 @@ impl ExprAggState {
             },
             AggFunc::Avg => Self::Avg {
                 distinct: None,
-                int_sum: 0,
-                float_sum: 0.0,
-                count: 0,
+                acc: rizzdb_core::AvgAcc::default(),
             },
             AggFunc::AvgDistinct => Self::Avg {
                 distinct: Some(HashSet::new()),
-                int_sum: 0,
-                float_sum: 0.0,
-                count: 0,
+                acc: rizzdb_core::AvgAcc::default(),
             },
             AggFunc::Min => Self::Extreme {
                 is_min: true,
@@ -2401,12 +2395,7 @@ impl ExprAggState {
                 }
                 *acc = Some(Value::sum_accum(acc.take(), &val)?);
             }
-            Self::Avg {
-                distinct,
-                int_sum,
-                float_sum,
-                count,
-            } => {
+            Self::Avg { distinct, acc } => {
                 if let Some(set) = distinct {
                     let bytes = if crate::budget::metered() {
                         crate::budget::value_bytes(&val) + 16
@@ -2420,22 +2409,7 @@ impl ExprAggState {
                         crate::budget::charge_checked(bytes)?;
                     }
                 }
-                match val {
-                    Value::Int64(x) => {
-                        *int_sum += i128::from(x);
-                        *count += 1;
-                    }
-                    other => {
-                        let Some(f) = other.as_numeric_f64() else {
-                            return Err(invalid(format!(
-                                "AVG requires numeric expression, found {:?}",
-                                value_data_type(&other)
-                            )));
-                        };
-                        *float_sum += f;
-                        *count += 1;
-                    }
-                }
+                acc.push(&val)?;
             }
             Self::Extreme { is_min, best } => match best {
                 None => *best = Some(val),
@@ -2457,24 +2431,15 @@ impl ExprAggState {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Value {
+    pub(super) fn finish(self) -> Result<Value> {
         match self {
-            Self::Count(n) => Value::Int64(n),
-            Self::CountDistinct(set) => Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)),
-            Self::Sum { acc, .. } => acc.unwrap_or(Value::Null),
-            Self::Avg {
-                int_sum,
-                float_sum,
-                count,
-                ..
-            } => {
-                if count == 0 {
-                    Value::Null
-                } else {
-                    Value::float((int_sum as f64 + float_sum) / count as f64)
-                }
+            Self::Count(n) => Ok(Value::Int64(n)),
+            Self::CountDistinct(set) => {
+                Ok(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
             }
-            Self::Extreme { best, .. } => best.unwrap_or(Value::Null),
+            Self::Sum { acc, .. } => Ok(acc.unwrap_or(Value::Null)),
+            Self::Avg { acc, .. } => acc.finish(),
+            Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
         }
     }
 }
@@ -2911,7 +2876,7 @@ fn exec_agg_from_rows(
     let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (mut key, states) in groups {
         for state in states {
-            key.push(state.finish());
+            key.push(state.finish()?);
         }
         agg_rows.push(key);
     }
@@ -3231,7 +3196,7 @@ fn exec_agg_with_json_pushdown(
     let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
     for (mut key, states) in groups {
         for state in states {
-            key.push(state.finish());
+            key.push(state.finish()?);
         }
         agg_rows.push(key);
     }

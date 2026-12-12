@@ -42,6 +42,6 @@ pub use schema::{
     TableConstraints, TableDef, TableDefInput, TableStorage,
 };
 pub use types::{
-    DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,
+    AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,
 };
 pub use value::{F64, Json, Value};

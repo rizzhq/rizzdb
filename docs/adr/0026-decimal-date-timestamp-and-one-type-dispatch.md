@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029, ADR-0033, ADR-0035]
 note: "(Phase 22)"
-issues: [ISS-ts8q, ISS-0n52]
+issues: [ISS-ts8q, ISS-0n52, ISS-4zqk]
 ---
 
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
@@ -150,3 +150,23 @@ type-dispatch point of decision 3 and zero overhead for narrow decimals:
   `SUM` over a narrow decimal column (`p ≤ 18`) keeps `Decimal(18, s)`; `SUM` over a wide decimal
   column (`p > 18`) returns `Decimal(38, s)`.
 
+### 2026-12-12, ISS-4zqk
+
+Aligns `Decimal` division scale, SQL assignment rounding, and `AVG(Decimal)` with PostgreSQL 16
+while keeping all type-specific dispatch inside `types.rs` (decision 3) and preserving the 38-digit
+128-bit representation:
+
+- **PostgreSQL `select_div_scale` division:** `Decimal::checked_div_mixed` and `AVG(Decimal)`
+  select the quotient scale via PostgreSQL's base-10000 weight rule
+  (`NUMERIC_MIN_SIG_DIGITS = 16`, `rscale = max(16 - 4 * qweight, s1, s2, 0)`), clamped to
+  `38 - int_digits`, with exact 256-bit intermediate division and single-step half-away-from-zero
+  rounding (e.g. `1.00 / 3` keeps 20 fractional digits instead of 6).
+- **Half-away-from-zero assignment rounding:** SQL `INSERT`, `UPDATE`, `COPY FROM STDIN`,
+  `DEFAULT`, and `CAST(... AS NUMERIC(p, s))` round excess fractional digits half-away-from-zero
+  (`1.005` → `1.01`, `-1.005` → `-1.01`) and fail with `Error::NumericOverflow` (`SQLSTATE 22003`)
+  when the rounded integer part exceeds `precision - scale` digits. Predicate comparisons
+  (`try_coerce_cmp_literal`, `parse_pg_text_param`) and `DataType::admits` remain strictly
+  lossless and never round.
+- **Exact `AVG(Decimal)`:** Decision 5's `Float64` conversion for `AVG(Decimal)` is replaced by
+  exact `Decimal(38, s)` computed from the exact 128-bit/192-bit sum divided by `count` using
+  `select_div_scale` (`AVG(Int64)` and `AVG(Float64)` continue returning `Float64`).

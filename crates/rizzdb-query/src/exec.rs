@@ -750,11 +750,13 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
         let mut op = SortOp::new(input, plan);
         drain_operator(&mut op)?
     };
-    Ok((
-        ResultSet::new(q.output.clone(), out_batches),
-        moves,
-        batches,
-    ))
+    let mut out_cols = q.output.clone();
+    if let Some(first) = out_batches.first() {
+        for ((_, dt), col) in out_cols.iter_mut().zip(first.columns()) {
+            *dt = col.data_type();
+        }
+    }
+    Ok((ResultSet::new(out_cols, out_batches), moves, batches))
 }
 
 /// Runs a plain plan (no aggregate, no order) one output batch at a time

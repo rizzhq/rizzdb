@@ -2140,13 +2140,12 @@ impl<'q> Aggregator<'q> {
                             }
                             col
                         }
-                        AggFunc::Avg => float_column(
-                            slots.iter().map(|s| agg.input.avg_finish(s.sum, s.rows)),
-                            vec![true; n],
-                        ),
+                        AggFunc::Avg => agg
+                            .input
+                            .avg_finish_column_i128(slots.iter().map(|s| (s.sum, s.rows)))?,
                         _ => unreachable!("only COUNT/SUM/AVG run on the sparse path"),
                     };
-                    debug_assert_eq!(col.data_type(), out_type);
+                    debug_assert_eq!(col.data_type().kind(), out_type.kind());
                     columns.push(col);
                 }
                 Ok((columns, n))
@@ -2216,16 +2215,13 @@ impl<'q> Aggregator<'q> {
                         AggFunc::Avg => {
                             let si = summed;
                             summed += 1;
-                            float_column(
-                                slots
-                                    .iter()
-                                    .map(|s| agg.input.avg_finish(s.sums[si], s.rows)),
-                                vec![true; n],
-                            )
+                            agg.input.avg_finish_column_i128(
+                                slots.iter().map(|s| (s.sums[si], s.rows)),
+                            )?
                         }
                         _ => unreachable!("only COUNT/SUM/AVG run on the sparse path"),
                     };
-                    debug_assert_eq!(col.data_type(), out_type);
+                    debug_assert_eq!(col.data_type().kind(), out_type.kind());
                     columns.push(col);
                 }
                 Ok((columns, n))
@@ -2309,17 +2305,13 @@ impl<'q> Aggregator<'q> {
                         AggFunc::Avg => {
                             let si = summed;
                             summed += 1;
-                            float_column(
-                                sums[si]
-                                    .iter()
-                                    .zip(&rows)
-                                    .map(|(&v, &r)| agg.input.avg_finish(v, r)),
-                                vec![true; n],
-                            )
+                            agg.input.avg_finish_column_i128(
+                                sums[si].iter().zip(&rows).map(|(&v, &r)| (v, r)),
+                            )?
                         }
                         _ => unreachable!("only COUNT/SUM/AVG run on the sparse path"),
                     };
-                    debug_assert_eq!(col.data_type(), out_type);
+                    debug_assert_eq!(col.data_type().kind(), out_type.kind());
                     columns.push(col);
                 }
                 Ok((columns, n))
@@ -2403,21 +2395,19 @@ impl<'q> Aggregator<'q> {
                                 col
                             }
                             AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
-                            // ADR-0010: one rounding of the exact sum (and, for a decimal, the
-                            // scale's power of ten).
+                            // ADR-0026: exact 192-bit sum divided once via `select_div_scale`
+                            // for `Decimal` and single rounding to `f64` for `Int64`.
                             AggFunc::Avg
                                 if matches!(
                                     agg.input.physical(),
                                     PhysicalType::I64 | PhysicalType::I128
                                 ) =>
                             {
-                                float_column(
-                                    sums.iter().map(|s| {
-                                        let count = s.non_null.max(1).unsigned_abs();
-                                        agg.input.avg_finish_i192(s.int_lo, s.int_hi, count)
-                                    }),
-                                    some,
-                                )
+                                agg.input.avg_finish_column_i192(sums.iter().map(|s| {
+                                    let valid = s.non_null > 0;
+                                    let count = s.non_null.max(1).unsigned_abs();
+                                    (s.int_lo, s.int_hi, count, valid)
+                                }))?
                             }
                             #[allow(clippy::cast_precision_loss)]
                             AggFunc::Avg => float_column(
@@ -2431,7 +2421,7 @@ impl<'q> Aggregator<'q> {
                     }
                     (_, None) => unreachable!("only COUNT(*) has no column"),
                 };
-                debug_assert_eq!(col.data_type(), out_type);
+                debug_assert_eq!(col.data_type().kind(), out_type.kind());
                 columns.push(col);
             }
             (columns, n)

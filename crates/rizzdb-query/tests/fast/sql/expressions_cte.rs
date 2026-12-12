@@ -2202,7 +2202,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
             Value::decimal(105_825, 4).unwrap(),
             Value::decimal(1_000, 2).unwrap(),
             Value::decimal(2_100, 2).unwrap(),
-            Value::decimal(3_500_000, 6).unwrap(),
+            Value::decimal(35_000_000_000_000_000, 16).unwrap(),
             Value::decimal(250, 2).unwrap(),
         ]]
     );
@@ -2463,7 +2463,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
     let desc = prep.describe(&engine.begin_read_only()).unwrap();
     let cols = desc.columns.expect("SELECT columns");
     assert_eq!(cols[0].1, rizzdb_core::DataType::Text);
-    assert_eq!(cols[1].1, rizzdb_core::DataType::decimal(18, 6).unwrap());
+    assert_eq!(cols[1].1, rizzdb_core::DataType::decimal(38, 2).unwrap());
     assert_eq!(cols[2].1, rizzdb_core::DataType::Timestamp);
     assert_eq!(cols[3].1, rizzdb_core::DataType::Date);
     assert_eq!(cols[4].1, rizzdb_core::DataType::Float64);
@@ -2879,5 +2879,170 @@ fn pg_regex_validation_distinct_json_array_and_string_scalars() {
                 vec![Value::Int64(3), Value::Int64(2)],
             ]
         );
+    }
+}
+
+#[test]
+fn decimal_pg_division_scale_rounding_and_avg_exact() {
+    use rizzdb_core::Error;
+    use rizzdb_log::Vfs;
+    use rizzdb_txn::RowStorage;
+
+    let fmt = |v: &Value| v.format_text().unwrap_or_else(|| "NULL".to_owned());
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0x4200_0001));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).unwrap();
+
+        // 1. Division scale (PG select_div_scale) + Astra UPDATE sales SET total = (unit / 3) * 30000.
+        execute_sql(
+            &engine,
+            "CREATE TABLE sales (id INT PRIMARY KEY, unit NUMERIC(12, 2), total NUMERIC(14, 2))",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO sales VALUES \
+                (1, 1.00, 0.00), \
+                (2, 2.00, 0.00), \
+                (3, 10.00, 0.00), \
+                (4, 0.01, 0.00), \
+                (5, 100.00, 0.00), \
+                (6, 999.99, 0.00)",
+        )
+        .unwrap();
+        execute_sql(&engine, "UPDATE sales SET total = (unit / 3) * 30000").unwrap();
+        let totals = query_rows(&engine, "SELECT id, total FROM sales ORDER BY id");
+        let got_totals: Vec<(i64, String)> = totals
+            .iter()
+            .map(|r| {
+                let Value::Int64(id) = r[0] else {
+                    panic!("expected id");
+                };
+                (id, fmt(&r[1]))
+            })
+            .collect();
+        assert_eq!(
+            got_totals,
+            vec![
+                (1, "10000.00".to_owned()),
+                (2, "20000.00".to_owned()),
+                (3, "100000.00".to_owned()),
+                (4, "100.00".to_owned()),
+                (5, "1000000.00".to_owned()),
+                (6, "9999900.00".to_owned()),
+            ],
+            "storage={storage:?}"
+        );
+
+        let divs = query_rows(
+            &engine,
+            "SELECT 1.00 / 3, 10.00 / 3, 100000.00 / 3, 0.00 / 3",
+        );
+        assert_eq!(fmt(&divs[0][0]), "0.33333333333333333333");
+        assert_eq!(fmt(&divs[0][1]), "3.3333333333333333");
+        assert_eq!(fmt(&divs[0][2]), "33333.333333333333");
+        assert_eq!(fmt(&divs[0][3]), "0.00000000000000000000");
+
+        // 2. Half-away-from-zero scale rounding on INSERT, UPDATE, DEFAULT, and CAST;
+        //    integer-digit overflow still returns NumericOverflow (SQLSTATE 22003).
+        execute_sql(
+            &engine,
+            "CREATE TABLE rounded (id INT PRIMARY KEY, amt NUMERIC(3, 2) DEFAULT 1.005)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO rounded (id) VALUES (1)").unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO rounded VALUES (2, 1.005), (3, -1.005), (4, 0.005), (5, -0.005), (6, 1.0049999)",
+        )
+        .unwrap();
+        execute_sql(&engine, "UPDATE rounded SET amt = 2.345 WHERE id = 6").unwrap();
+        let rounded_rows = query_rows(&engine, "SELECT id, amt FROM rounded ORDER BY id");
+        let got_rounded: Vec<String> = rounded_rows.iter().map(|r| fmt(&r[1])).collect();
+        assert_eq!(
+            got_rounded,
+            vec!["1.01", "1.01", "-1.01", "0.01", "-0.01", "2.35"],
+            "storage={storage:?}"
+        );
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO rounded VALUES (7, 9.995)"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "UPDATE rounded SET amt = -9.995 WHERE id = 1"),
+            Err(Error::NumericOverflow)
+        ));
+        let casts = query_rows(
+            &engine,
+            "SELECT CAST('1.005' AS NUMERIC(6, 2)), CAST('-1.005' AS NUMERIC(6, 2)), \
+                    CAST(1.005e0 AS NUMERIC(6, 2)), CAST(1.005 AS NUMERIC(6, 2))",
+        );
+        assert_eq!(fmt(&casts[0][0]), "1.01");
+        assert_eq!(fmt(&casts[0][1]), "-1.01");
+        assert_eq!(fmt(&casts[0][2]), "1.01");
+        assert_eq!(fmt(&casts[0][3]), "1.01");
+
+        // Predicates stay strictly lossless (never round 1.005 to 1.01).
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM rounded WHERE amt = 1.005"),
+            Vec::<Vec<Value>>::new()
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM rounded WHERE amt = 1.01 ORDER BY id"
+            ),
+            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+        );
+
+        // 3. Exact AVG(numeric) above 2^53, across plain, grouped, expression, DISTINCT, and empty paths.
+        execute_sql(
+            &engine,
+            "CREATE TABLE big_avg (id INT PRIMARY KEY, grp INT, v NUMERIC(38, 2))",
+        )
+        .unwrap();
+        let empty_rs = rizzdb_query::execute_sql_query(
+            &engine.begin_read_only(),
+            "SELECT AVG(v) FROM big_avg",
+        )
+        .unwrap();
+        assert_eq!(
+            empty_rs.columns()[0].1,
+            rizzdb_core::DataType::decimal(38, 2).unwrap()
+        );
+        assert_eq!(empty_rs.to_rows(), vec![vec![Value::Null]]);
+
+        execute_sql(
+            &engine,
+            "INSERT INTO big_avg VALUES \
+                (1, 1, 9007199254740993.01), \
+                (2, 1, 9007199254740993.01), \
+                (3, 2, 0.01), \
+                (4, 2, 0.02), \
+                (5, 3, NULL)",
+        )
+        .unwrap();
+        let plain_avg = query_rows(
+            &engine,
+            "SELECT AVG(v), AVG(v + 0), AVG(DISTINCT v) FROM big_avg WHERE grp = 1",
+        );
+        assert_eq!(fmt(&plain_avg[0][0]), "9007199254740993.0100");
+        assert_eq!(fmt(&plain_avg[0][1]), "9007199254740993.0100");
+        assert_eq!(fmt(&plain_avg[0][2]), "9007199254740993.0100");
+
+        // Grouped AVG across groups with different select_div_scale outputs + all-NULL group.
+        let grp_avg = query_rows(
+            &engine,
+            "SELECT grp, AVG(v) FROM big_avg GROUP BY grp ORDER BY grp",
+        );
+        assert_eq!(grp_avg.len(), 3);
+        assert_eq!(fmt(&grp_avg[0][1]), "9007199254740993.01000000000000000000");
+        assert_eq!(fmt(&grp_avg[1][1]), "0.01500000000000000000");
+        assert_eq!(grp_avg[2][1], Value::Null);
     }
 }
