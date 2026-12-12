@@ -510,12 +510,155 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             fk::check_no_external_fk_dependents(txn, table_id)?;
             with_stmt_savepoint(txn, |txn| exec_delete(txn, table, None, None, &[]))
         }
-        Statement::CreateTable { .. }
-        | Statement::CreateIndex { .. }
-        | Statement::DropIndex { .. }
-        | Statement::DropTable { .. }
-        | Statement::AlterTable { .. } => Err(Error::InvalidQuery {
-            message: "DDL statements must be executed via execute_sql(&engine, sql)".to_owned(),
+        Statement::CreateTable {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+            storage,
+            default_exprs,
+            checks,
+            unique_constraints,
+            foreign_keys,
+        } => with_stmt_savepoint(txn, |txn| {
+            let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
+                txn,
+                name,
+                columns,
+                primary_key,
+                default_exprs,
+                checks,
+                unique_constraints,
+                foreign_keys,
+            )?;
+            let _ = txn.create_table_with_unique_indexes(
+                input,
+                *storage,
+                constraints,
+                resolved_uniques,
+                *if_not_exists,
+            )?;
+            Ok(SqlResult::Ddl)
+        }),
+        Statement::CreateIndex {
+            name,
+            if_not_exists,
+            table,
+            columns,
+            desc,
+            bands,
+            unique,
+            bitmap,
+            fulltext,
+        } => with_stmt_savepoint(txn, |txn| {
+            let table_id = txn.table(table)?;
+            let def = txn.table_def(table_id)?;
+            let mut col_ids = Vec::with_capacity(columns.len());
+            for col_name in columns {
+                let id = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
+                col_ids.push(id);
+            }
+            let kind = if *fulltext {
+                rizzdb_core::IndexKind::Fulltext { columns: col_ids }
+            } else if *bitmap {
+                if col_ids.len() == 1 && bands[0].is_none() {
+                    if def.columns[col_ids[0].index()].data_type == rizzdb_core::DataType::Json {
+                        rizzdb_core::IndexKind::JsonBitmap { column: col_ids[0] }
+                    } else {
+                        rizzdb_core::IndexKind::Bitmap {
+                            columns: vec![rizzdb_core::BitmapColumn {
+                                column: col_ids[0],
+                                bands: None,
+                            }],
+                        }
+                    }
+                } else {
+                    let cols = col_ids
+                        .into_iter()
+                        .zip(bands)
+                        .map(|(column, bounds)| {
+                            let bands = bounds
+                                .as_ref()
+                                .map(|b| {
+                                    let ty = def.columns[column.index()].data_type;
+                                    rizzdb_core::Bands::new(ty, b.clone())
+                                })
+                                .transpose()?;
+                            Ok(rizzdb_core::BitmapColumn { column, bands })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    rizzdb_core::IndexKind::Bitmap { columns: cols }
+                }
+            } else {
+                rizzdb_core::IndexKind::Ordered {
+                    columns: col_ids,
+                    desc: desc.clone(),
+                    unique: *unique,
+                }
+            };
+            let _ = txn.create_index_def(name, table_id, kind, *if_not_exists)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Statement::DropIndex { name } => with_stmt_savepoint(txn, |txn| {
+            let Some(idx_id) = txn.index(name) else {
+                return Err(Error::InvalidQuery {
+                    message: format!("unknown index {name:?}"),
+                });
+            };
+            fk::check_drop_index_fks(txn, idx_id)?;
+            txn.drop_index(idx_id)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Statement::DropTable { name, if_exists } => with_stmt_savepoint(txn, |txn| {
+            let found = txn.table(name);
+            match found {
+                Ok(table_id) => {
+                    fk::check_no_external_fk_dependents(txn, table_id)?;
+                    txn.drop_table(table_id)?;
+                    Ok(SqlResult::Ddl)
+                }
+                Err(Error::UnknownTableName { .. }) if *if_exists => Ok(SqlResult::Ddl),
+                Err(e) => Err(e),
+            }
+        }),
+        Statement::AlterTable { table, op } => with_stmt_savepoint(txn, |txn| {
+            let table_id = txn.table(table)?;
+            let def = txn.table_def(table_id)?;
+            match op {
+                AlterTableOp::AddColumn { column, default } => {
+                    let coerced_default =
+                        default.clone().coerce_numeric_literal(column.data_type)?;
+                    let _ = txn.add_column(table_id, column.clone(), coerced_default)?;
+                }
+                AlterTableOp::DropColumn { name } => {
+                    let cid = live_col_ci(&def, name)
+                        .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                    let col_name = &def.columns[cid.index()].name;
+                    for chk in &def.constraints.checks {
+                        if let Ok(expr) = parse_sql_expr(&chk.expr)
+                            && expr_references_col(&expr, col_name)
+                        {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "cannot drop column {col_name:?} because a CHECK constraint depends on it"
+                                ),
+                            });
+                        }
+                    }
+                    fk::check_drop_column_fks(txn, table_id, &def, cid)?;
+                    txn.drop_column(table_id, cid)?;
+                }
+                AlterTableOp::RenameColumn { old_name, new_name } => {
+                    let cid =
+                        live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
+                            name: old_name.clone(),
+                        })?;
+                    txn.rename_column(table_id, cid, new_name)?;
+                }
+            }
+            Ok(SqlResult::Ddl)
         }),
         Statement::Checkpoint | Statement::CompactTable { .. } => Err(Error::InvalidQuery {
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
@@ -529,6 +672,90 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
         }),
     }
+}
+
+type PreparedCreateTable = (
+    TableDefInput,
+    rizzdb_core::TableConstraints,
+    Vec<(String, Vec<ColumnId>)>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_create_table_ddl(
+    ro: &Txn<'_>,
+    name: &str,
+    columns: &[rizzdb_core::ColumnDef],
+    primary_key: &[String],
+    default_exprs: &[(String, String)],
+    checks: &[CheckConstraint],
+    unique_constraints: &[(Option<String>, Vec<String>)],
+    foreign_keys: &[rizzdb_sql::ParsedForeignKey],
+) -> Result<PreparedCreateTable> {
+    let mut pk_ids = Vec::with_capacity(primary_key.len());
+    for pk_name in primary_key {
+        let pos = columns
+            .iter()
+            .position(|c| c.name == *pk_name)
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: pk_name.clone(),
+            })?;
+        pk_ids.push(ColumnId::new(
+            u16::try_from(pos).expect("columns fit in u16"),
+        ));
+    }
+    // Validate UNIQUE constraints before creating the table so invalid column lists never
+    // leave a partial table behind.
+    let mut resolved_uniques: Vec<(String, Vec<ColumnId>)> =
+        Vec::with_capacity(unique_constraints.len());
+    for (opt_name, cols) in unique_constraints {
+        if cols.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "UNIQUE constraint must specify at least one column".to_owned(),
+            });
+        }
+        let mut col_ids = Vec::with_capacity(cols.len());
+        let mut canonical_names = Vec::with_capacity(cols.len());
+        for col_name in cols {
+            let pos = columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                .ok_or_else(|| Error::UnknownColumnName {
+                    name: col_name.clone(),
+                })?;
+            let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+            if col_ids.contains(&cid) {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "column {col_name:?} specified more than once in UNIQUE constraint"
+                    ),
+                });
+            }
+            col_ids.push(cid);
+            canonical_names.push(columns[pos].name.as_str());
+        }
+        let idx_name = if let Some(explicit) = opt_name {
+            explicit.clone()
+        } else {
+            let base_name = format!("{name}_{}_key", canonical_names.join("_"));
+            let mut candidate = base_name.clone();
+            let mut suffix = 1usize;
+            while resolved_uniques.iter().any(|(prev, _)| prev == &candidate) {
+                candidate = format!("{base_name}_{suffix}");
+                suffix += 1;
+            }
+            candidate
+        };
+        resolved_uniques.push((idx_name, col_ids));
+    }
+    let resolved_fks =
+        fk::resolve_create_table_fks(ro, name, columns, &pk_ids, &resolved_uniques, foreign_keys)?;
+    let constraints = build_table_constraints(name, columns, default_exprs, checks, resolved_fks)?;
+    let input = TableDefInput {
+        name: name.to_owned(),
+        columns: columns.to_vec(),
+        primary_key: pk_ids,
+    };
+    Ok((input, constraints, resolved_uniques))
 }
 
 fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> Result<SqlResult> {
@@ -616,78 +843,20 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             unique_constraints,
             foreign_keys,
         } => {
-            let mut pk_ids = Vec::with_capacity(primary_key.len());
-            for pk_name in primary_key {
-                let pos = columns
-                    .iter()
-                    .position(|c| c.name == *pk_name)
-                    .ok_or_else(|| Error::UnknownColumnName {
-                        name: pk_name.clone(),
-                    })?;
-                pk_ids.push(ColumnId::new(
-                    u16::try_from(pos).expect("columns fit in u16"),
-                ));
-            }
-            // Validate UNIQUE constraints before creating the table so invalid column lists never
-            // leave a partial table behind.
-            let mut resolved_uniques: Vec<(String, Vec<ColumnId>)> =
-                Vec::with_capacity(unique_constraints.len());
-            for (opt_name, cols) in unique_constraints {
-                if cols.is_empty() {
-                    return Err(Error::InvalidQuery {
-                        message: "UNIQUE constraint must specify at least one column".to_owned(),
-                    });
-                }
-                let mut col_ids = Vec::with_capacity(cols.len());
-                let mut canonical_names = Vec::with_capacity(cols.len());
-                for col_name in cols {
-                    let pos = columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                        .ok_or_else(|| Error::UnknownColumnName {
-                            name: col_name.clone(),
-                        })?;
-                    let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
-                    if col_ids.contains(&cid) {
-                        return Err(Error::InvalidQuery {
-                            message: format!(
-                                "column {col_name:?} specified more than once in UNIQUE constraint"
-                            ),
-                        });
-                    }
-                    col_ids.push(cid);
-                    canonical_names.push(columns[pos].name.as_str());
-                }
-                let idx_name = if let Some(explicit) = opt_name {
-                    explicit.clone()
-                } else {
-                    let base_name = format!("{name}_{}_key", canonical_names.join("_"));
-                    let mut candidate = base_name.clone();
-                    let mut suffix = 1usize;
-                    while resolved_uniques.iter().any(|(prev, _)| prev == &candidate) {
-                        candidate = format!("{base_name}_{suffix}");
-                        suffix += 1;
-                    }
-                    candidate
-                };
-                resolved_uniques.push((idx_name, col_ids));
-            }
-            let resolved_fks = fk::resolve_create_table_fks(
-                engine,
+            let ro = engine.begin_read_only();
+            let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
+                &ro,
                 name,
                 columns,
-                &pk_ids,
-                &resolved_uniques,
+                primary_key,
+                default_exprs,
+                checks,
+                unique_constraints,
                 foreign_keys,
             )?;
-            let constraints =
-                build_table_constraints(name, columns, default_exprs, checks, resolved_fks)?;
+            drop(ro);
             let _ = engine.create_table_with_unique_indexes(
-                TableDefInput {
-                    name: name.clone(),
-                    columns: columns.clone(),
-                    primary_key: pk_ids,
-                },
+                input,
                 *storage,
                 constraints,
                 resolved_uniques,

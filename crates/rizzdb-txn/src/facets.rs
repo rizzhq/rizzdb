@@ -77,10 +77,10 @@ impl Txn<'_> {
     /// The table's definition and the plan of `r` (`FacetPlan::new` with the snapshot's
     /// catalog): the table is looked up first, as before any index.
     fn facet_plan(&self, r: &FacetRequest) -> Result<(TableDef, FacetPlan)> {
-        let version = self.snapshot.catalog_version;
+        let version = self.effective_catalog_version();
         let table = self.table_def_unguarded(r.table)?;
         let plan = FacetPlan::new(&table, r, &|i| {
-            self.catalog.catalog.index_def(version, i).cloned()
+            self.catalog_view().catalog.index_def(version, i).cloned()
         })?;
         Ok((table, plan))
     }

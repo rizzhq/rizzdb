@@ -1255,12 +1255,26 @@ impl EngineInner {
         drop(previous);
 
         // Bulk-build over existing rows at `commit_ts` outside `CommitSection`.
-        let built = self.build_and_persist_fts_from_table(def.id, table, &columns, commit_ts);
+        let res = self.finish_staged_fts_build(def.id, table, &columns, commit_ts, &live);
         drop(pin);
+        res.map(|()| (def.id, commit_ts))
+    }
+
+    /// Runs the post-section FTS backfill, buffered-commit catch-up, and persistence for a newly
+    /// registered `Building` FTS index (`ADR-0060`).
+    pub(crate) fn finish_staged_fts_build(
+        &self,
+        index_id: IndexId,
+        table: TableId,
+        columns: &[ColumnId],
+        commit_ts: Timestamp,
+        live: &Arc<LiveFts>,
+    ) -> Result<()> {
+        let built = self.build_and_persist_fts_from_table(index_id, table, columns, commit_ts);
         let (disk_fts, saw_u64) = match built {
             Ok(v) => v,
             Err(e) => {
-                self.fts.remove_index(def.id, self.vfs.as_ref());
+                self.fts.remove_index(index_id, self.vfs.as_ref());
                 self.reconcile_memory_budget();
                 return Err(e);
             }
@@ -1271,10 +1285,10 @@ impl EngineInner {
             let mut state = write(&live.inner);
             if live.dropped.load(Ordering::Acquire) {
                 drop(state);
-                let name = fts_filename(def.id);
+                let name = fts_filename(index_id);
                 let _ = self.vfs.remove(&name);
                 let _ = self.vfs.sync_dir();
-                return Ok((def.id, commit_ts));
+                return Ok(());
             }
             state.index = disk_fts;
             state.has_u64_row_ids |= saw_u64;
@@ -1318,12 +1332,12 @@ impl EngineInner {
         };
 
         if replayed > 0 && !live.dropped.load(Ordering::Acquire) {
-            FtsStore::persist_one(&live, self.vfs.as_ref(), self.visible_ts(), |t| {
+            FtsStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
                 self.lsm_env.make_durable(t)
             })?;
         }
         self.reconcile_memory_budget();
-        Ok((def.id, commit_ts))
+        Ok(())
     }
 }
 
@@ -1851,10 +1865,11 @@ impl crate::Txn<'_> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
             message: format!("unknown fulltext index {index_name:?}"),
         })?;
+        let version = self.effective_catalog_version();
         let def = self
+            .catalog_view()
             .catalog
-            .catalog
-            .index_def(self.snapshot().catalog_version, idx_id)?
+            .index_def(version, idx_id)?
             .clone();
         if !def.is_fulltext() {
             return Err(Error::Unsupported {
@@ -1865,7 +1880,11 @@ impl crate::Txn<'_> {
         let columns = def.fulltext_columns().to_vec();
         self.guarded(Some(table), || {
             let table_def = self.table_def_unguarded(table)?;
-            let live = self.engine.fts.get(idx_id);
+            let live = if self.is_staged_index(idx_id) {
+                None
+            } else {
+                self.engine.fts.get(idx_id)
+            };
             let (total_hits, matched, top_docs, used_typo_fallback) = self.fts_exec_snapshot(
                 live.as_ref(),
                 table,
@@ -1977,10 +1996,11 @@ impl crate::Txn<'_> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
             message: format!("unknown fulltext index {index_name:?}"),
         })?;
+        let version = self.effective_catalog_version();
         let def = self
+            .catalog_view()
             .catalog
-            .catalog
-            .index_def(self.snapshot().catalog_version, idx_id)?
+            .index_def(version, idx_id)?
             .clone();
         if !def.is_fulltext() {
             return Err(Error::Unsupported {
@@ -1991,7 +2011,11 @@ impl crate::Txn<'_> {
         let columns = def.fulltext_columns().to_vec();
         self.guarded(Some(table), || {
             let table_def = self.table_def_unguarded(table)?;
-            let live = self.engine.fts.get(idx_id);
+            let live = if self.is_staged_index(idx_id) {
+                None
+            } else {
+                self.engine.fts.get(idx_id)
+            };
             let (_, _, top_docs, _) = self.fts_exec_snapshot(
                 live.as_ref(),
                 table,

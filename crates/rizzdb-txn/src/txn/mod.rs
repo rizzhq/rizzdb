@@ -1,13 +1,15 @@
 //! Transactions: net-effect write sets, overlaid reads, writes and commit.
 
 mod commit;
+mod ddl;
 mod read;
 mod write;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rizzdb_core::{
-    ColumnId, Error, IndexDef, Key, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnId, Error, IndexDef, Key, Result, Row, RowId, Snapshot, TableId,
+    Timestamp, TxnId, Value,
 };
 
 use crate::EngineInner;
@@ -120,6 +122,8 @@ pub(crate) enum UndoEntry {
     },
     /// Removes a newly inserted key-existence dependency from `key_refs`.
     KeyRefAdded((TableId, crate::conflict::KeyRefSpace, Key)),
+    /// Rolls back one staged transactional DDL mutation (`ADR-0060`).
+    Ddl(ddl::DdlUndoMark),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,6 +166,8 @@ pub struct Txn<'e> {
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
     /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
     pub(crate) key_refs: std::collections::BTreeSet<(TableId, crate::conflict::KeyRefSpace, Key)>,
+    /// Transaction-private staged DDL overlay (`None` for DML-only transactions; `ADR-0060`).
+    staged_ddl: Option<Box<ddl::StagedCatalog>>,
     /// Nested savepoint stack; empty whenever no savepoint is active.
     savepoints: Vec<SavepointMark>,
     /// Monotonic savepoint handle generator for stale-handle validation.
@@ -286,10 +292,30 @@ impl<'e> Txn<'e> {
             catalog,
             indexes: rizzdb_index::ordered::TxnIndexes::default(),
             key_refs: std::collections::BTreeSet::new(),
+            staged_ddl: None,
             savepoints: Vec::new(),
             next_savepoint_gen: 0,
             undo: Vec::new(),
             undo_bytes: 0,
+        }
+    }
+
+    /// The catalog snapshot visible to this transaction: its staged DDL overlay when present,
+    /// else the committed catalog snapshot from `begin` (`ADR-0060`).
+    #[inline]
+    pub(crate) fn catalog_view(&self) -> &CatalogSnapshot {
+        match &self.staged_ddl {
+            Some(s) => &s.overlay,
+            None => &self.catalog,
+        }
+    }
+
+    /// The effective catalog version visible to this transaction (`ADR-0060`).
+    #[inline]
+    pub(crate) fn effective_catalog_version(&self) -> CatalogVersion {
+        match &self.staged_ddl {
+            Some(s) => s.version,
+            None => self.snapshot.catalog_version,
         }
     }
 
@@ -416,6 +442,9 @@ impl<'e> Txn<'e> {
                 UndoEntry::KeyRefAdded(entry) => {
                     self.key_refs.remove(&entry);
                 }
+                UndoEntry::Ddl(ddl_mark) => {
+                    self.rollback_ddl_to(ddl_mark);
+                }
             }
         }
         self.undo_bytes = mark.undo_bytes;
@@ -478,6 +507,9 @@ impl<'e> Txn<'e> {
                 UndoEntry::KeyRefAdded(key_ref) => {
                     self.undo.push(UndoEntry::KeyRefAdded(key_ref));
                 }
+                UndoEntry::Ddl(ddl_mark) => {
+                    self.undo.push(UndoEntry::Ddl(ddl_mark));
+                }
             }
         }
         self.undo_bytes = top.undo_bytes.saturating_add(tail_bytes);
@@ -491,40 +523,41 @@ impl<'e> Txn<'e> {
         !self.writes.is_empty()
     }
 
-    /// Resolves an index name in the snapshot's catalog.
+    /// Resolves an index name in the transaction's effective catalog.
     pub fn index(&self, name: &str) -> Option<rizzdb_core::IndexId> {
-        self.catalog
+        self.catalog_view()
             .catalog
-            .index_by_name(self.snapshot.catalog_version, name)
+            .index_by_name(self.effective_catalog_version(), name)
     }
 
-    /// The table's definition in the snapshot's catalog.
+    /// The table's definition in the transaction's effective catalog.
     pub(crate) fn table_def_unguarded(&self, t: TableId) -> Result<rizzdb_core::TableDef> {
-        self.catalog
+        self.catalog_view()
             .catalog
-            .table_def(self.snapshot.catalog_version, t)
+            .table_def(self.effective_catalog_version(), t)
             .cloned()
     }
 
-    /// The table's indexes in the snapshot's catalog (not dropped there), in id order.
+    /// The table's indexes in the transaction's effective catalog (not dropped there), in id order.
     pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        let version = self.snapshot.catalog_version;
-        self.catalog
+        let store = self.catalog_view();
+        let version = self.effective_catalog_version();
+        store
             .catalog
             .indexes
             .iter()
             .filter(|e| e.version <= version && e.def.table == t)
-            .filter(|e| !self.catalog.catalog.index_dropped(version, e.def.id))
+            .filter(|e| !store.catalog.index_dropped(version, e.def.id))
             .map(|e| e.def.clone())
             .collect()
     }
 
-    /// The table's unique ordered indexes in the snapshot's catalog that are neither dropped nor
-    /// durably failed (`IndexFailed`), in id order.
+    /// The table's unique ordered indexes in the transaction's effective catalog that are neither
+    /// dropped nor durably failed (`IndexFailed`), in id order.
     pub fn active_unique_indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        self.catalog
+        self.catalog_view()
             .catalog
-            .ordered_indexes_of(self.snapshot.catalog_version, t)
+            .ordered_indexes_of(self.effective_catalog_version(), t)
             .into_iter()
             .filter(|ix| ix.is_unique())
             .cloned()
@@ -535,28 +568,34 @@ impl<'e> Txn<'e> {
     /// completed (`index_complete`), so foreign-key DDL cannot bind to an unready unique index
     /// that may fail and auto-drop.
     pub fn ready_unique_indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        let authority = self.catalog.table(t);
+        let authority = self.catalog_view().table(t);
         self.active_unique_indexes_of(t)
             .into_iter()
-            .filter(|ix| authority.sink.index_complete(ix.id))
+            .filter(|ix| {
+                authority.sink.index_complete(ix.id)
+                    || self
+                        .staged_ddl
+                        .as_ref()
+                        .is_some_and(|s| s.is_staged_unique_index(ix.id))
+            })
             .collect()
     }
 
-    /// All live (not dropped) tables in the snapshot's catalog, in `TableId` order.
+    /// All live (not dropped) tables in the transaction's effective catalog, in `TableId` order.
     pub fn live_tables(&self) -> Vec<rizzdb_core::TableDef> {
-        self.catalog
+        self.catalog_view()
             .catalog
-            .live_tables(self.snapshot.catalog_version)
+            .live_tables(self.effective_catalog_version())
             .into_iter()
             .cloned()
             .collect()
     }
 
-    /// Resolves a table name in the snapshot's catalog.
+    /// Resolves a table name in the transaction's effective catalog.
     fn table_unguarded(&self, name: &str) -> Result<TableId> {
-        self.catalog
+        self.catalog_view()
             .catalog
-            .table_by_name(self.snapshot.catalog_version, name)
+            .table_by_name(self.effective_catalog_version(), name)
     }
 
     /// `SnapshotTooOld` if the pin is excluded, or (read-write) older than the age limit, in

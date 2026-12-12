@@ -2261,20 +2261,10 @@ fn execute_prepared_sql(
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
         });
     }
-    if prepared.is_catalog_ddl() && state.in_implicit_transaction() {
-        return Err(Error::InvalidQuery {
-            message: "DDL cannot run inside an implicit transaction block".to_owned(),
-        });
-    }
-    if prepared.is_catalog_ddl()
-        && state.in_explicit_transaction()
-        && (!state.savepoints.is_empty() || state.txn.as_ref().is_some_and(OwnedTxn::has_writes))
+    if implicit_eligible
+        && state.txn_mode == TxnMode::None
+        && (prepared.is_dml() || prepared.is_catalog_ddl())
     {
-        return Err(Error::InvalidQuery {
-            message: "DDL cannot run inside a transaction block with uncommitted writes or active savepoints".to_owned(),
-        });
-    }
-    if implicit_eligible && state.txn_mode == TxnMode::None && prepared.is_dml() {
         state.begin_implicit_txn()?;
     }
     let pool = state.query_pool.clone();
@@ -2283,17 +2273,7 @@ fn execute_prepared_sql(
     let disconnect_hook = build_disconnect_hook(state);
     let run = || {
         let mut exec = || {
-            if prepared.is_catalog_ddl() && state.in_explicit_transaction() {
-                // No uncommitted writes and no active savepoints (verified above, ADR-0058):
-                // drop the read-only snapshot without committing anything before running
-                // auto-commit catalog DDL, and only refresh the snapshot if the DDL succeeds.
-                drop(state.txn.take());
-                let res = prepared.execute(&state.engine, params);
-                if res.is_ok() {
-                    state.txn = Some(state.session.begin()?);
-                }
-                res
-            } else if let Some(tx) = state.txn.as_mut() {
+            if let Some(tx) = state.txn.as_mut() {
                 prepared.execute_in_txn(tx, params)
             } else {
                 prepared.execute(&state.engine, params)
@@ -2450,43 +2430,60 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
 }
 
 fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Result<StatementDesc> {
+    Ok(describe_statement_with_params(state, stmt_name)?.0)
+}
+
+fn describe_statement_with_params(
+    state: &mut SessionState,
+    stmt_name: &str,
+) -> Result<(StatementDesc, Vec<Option<DataType>>)> {
+    let staged_ddl = state.txn.as_ref().is_some_and(|tx| tx.has_staged_ddl());
     let cat_ver = state.current_catalog_version();
     if let Some(stmt) = state.statements.get(stmt_name) {
         match &stmt.kind {
-            StatementKind::Empty => return Ok((Vec::new(), None)),
+            StatementKind::Empty => return Ok(((Vec::new(), None), Vec::new())),
             StatementKind::Control(ControlCommand::Show(what)) => {
                 return Ok((
+                    (
+                        Vec::new(),
+                        Some(vec![(what.to_ascii_lowercase(), DataType::Text)]),
+                    ),
                     Vec::new(),
-                    Some(vec![(what.to_ascii_lowercase(), DataType::Text)]),
                 ));
             }
             StatementKind::Control(ControlCommand::ShowAll) => {
                 return Ok((
+                    (
+                        Vec::new(),
+                        Some(vec![
+                            ("name".to_owned(), DataType::Text),
+                            ("setting".to_owned(), DataType::Text),
+                            ("description".to_owned(), DataType::Text),
+                        ]),
+                    ),
                     Vec::new(),
-                    Some(vec![
-                        ("name".to_owned(), DataType::Text),
-                        ("setting".to_owned(), DataType::Text),
-                        ("description".to_owned(), DataType::Text),
-                    ]),
                 ));
             }
             StatementKind::Control(ControlCommand::Backup(_)) => {
                 return Ok((
+                    (
+                        Vec::new(),
+                        Some(vec![
+                            ("backup_ts".to_owned(), DataType::Int64),
+                            ("files".to_owned(), DataType::Int64),
+                            ("wal_segments".to_owned(), DataType::Int64),
+                            ("copied_bytes".to_owned(), DataType::Int64),
+                        ]),
+                    ),
                     Vec::new(),
-                    Some(vec![
-                        ("backup_ts".to_owned(), DataType::Int64),
-                        ("files".to_owned(), DataType::Int64),
-                        ("wal_segments".to_owned(), DataType::Int64),
-                        ("copied_bytes".to_owned(), DataType::Int64),
-                    ]),
                 ));
             }
-            StatementKind::Control(_) => return Ok((Vec::new(), None)),
+            StatementKind::Control(_) => return Ok(((Vec::new(), None), Vec::new())),
             StatementKind::Sql {
-                cached_desc: Some((v, _, desc)),
+                cached_desc: Some((v, param_types, desc)),
                 ..
-            } if *v == cat_ver => {
-                return Ok(desc.clone());
+            } if !staged_ddl && *v == cat_ver => {
+                return Ok((desc.clone(), param_types.clone()));
             }
             StatementKind::Sql { .. } => {}
         }
@@ -2537,14 +2534,15 @@ fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Resul
         oids.push(oid);
     }
     let result: StatementDesc = (oids, desc.columns);
-    if let Some(StoredStatement {
-        kind: StatementKind::Sql { cached_desc, .. },
-        ..
-    }) = state.statements.get_mut(stmt_name)
+    if !staged_ddl
+        && let Some(StoredStatement {
+            kind: StatementKind::Sql { cached_desc, .. },
+            ..
+        }) = state.statements.get_mut(stmt_name)
     {
-        *cached_desc = Some((cat_ver, desc.param_types, result.clone()));
+        *cached_desc = Some((cat_ver, desc.param_types.clone(), result.clone()));
     }
-    Ok(result)
+    Ok((result, desc.param_types))
 }
 
 fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
@@ -2616,28 +2614,39 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
 
     let mut params = Vec::with_capacity(raw_params.len());
     if !raw_params.is_empty() {
+        let staged_ddl = state.txn.as_ref().is_some_and(|tx| tx.has_staged_ddl());
         let cat_ver = state.current_catalog_version();
-        let need_describe = matches!(
-            state.statements.get(&stmt_name),
-            Some(StoredStatement {
-                kind: StatementKind::Sql { cached_desc, .. },
-                ..
-            }) if !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
-        );
-        if need_describe {
-            let _ = describe_statement_cached(state, &stmt_name);
-        }
+        let need_describe = staged_ddl
+            || matches!(
+                state.statements.get(&stmt_name),
+                Some(StoredStatement {
+                    kind: StatementKind::Sql { cached_desc, .. },
+                    ..
+                }) if !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
+            );
+        let fresh_inferred: Option<Vec<Option<DataType>>> = if need_describe {
+            describe_statement_with_params(state, &stmt_name)
+                .ok()
+                .map(|(_, p)| p)
+        } else {
+            None
+        };
         let (declared_oids, inferred_types): (&[i32], &[Option<DataType>]) =
             match &state.statements[&stmt_name].kind {
                 StatementKind::Sql {
                     declared_param_oids,
                     cached_desc: Some((v, param_types, _)),
                     ..
-                } if *v == cat_ver => (declared_param_oids.as_slice(), param_types.as_slice()),
+                } if !staged_ddl && *v == cat_ver => {
+                    (declared_param_oids.as_slice(), param_types.as_slice())
+                }
                 StatementKind::Sql {
                     declared_param_oids,
                     ..
-                } => (declared_param_oids.as_slice(), &[]),
+                } => (
+                    declared_param_oids.as_slice(),
+                    fresh_inferred.as_deref().unwrap_or(&[]),
+                ),
                 _ => (&[], &[]),
             };
         for (idx, raw) in raw_params.iter().enumerate() {

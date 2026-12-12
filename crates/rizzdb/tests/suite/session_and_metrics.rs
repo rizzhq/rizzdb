@@ -396,3 +396,75 @@ fn embedded_insert_returning_error_rolls_back_in_open_transaction() -> rizzdb::R
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn embedded_connection_transactional_ddl_rollback_savepoint_and_commit() -> rizzdb::Result<()> {
+    use rizzdb::Value;
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create(dir.path())?;
+        let mut conn = db.connect();
+
+        for (layout, with_clause) in [("row", ""), ("column", " WITH (storage = 'column')")] {
+            let t = format!("emb_t_{layout}");
+            conn.execute(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, v INT){with_clause}"
+            ))?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (1, 10)"))?;
+
+            // BEGIN; DROP TABLE; ROLLBACK -> table and data remain intact.
+            conn.execute("BEGIN")?;
+            conn.execute(&format!("DROP TABLE {t}"))?;
+            assert!(conn.query(&format!("SELECT * FROM {t}")).is_err());
+            conn.execute("ROLLBACK")?;
+            assert_eq!(
+                conn.query(&format!("SELECT id, v FROM {t}"))?.into_raw(),
+                vec![vec![Value::Int64(1), Value::Int64(10)]]
+            );
+
+            // BEGIN; CREATE TABLE + INSERT + SAVEPOINT + ALTER/DROP + ROLLBACK TO + COMMIT.
+            let t2 = format!("emb_t2_{layout}");
+            let t3 = format!("emb_t3_{layout}");
+            conn.execute("BEGIN")?;
+            conn.execute(&format!(
+                "CREATE TABLE {t2} (id INT PRIMARY KEY, v INT){with_clause}"
+            ))?;
+            conn.execute(&format!("INSERT INTO {t2} VALUES (10, 100)"))?;
+            conn.execute("SAVEPOINT s1")?;
+            conn.execute(&format!(
+                "CREATE TABLE {t3} (id INT PRIMARY KEY){with_clause}"
+            ))?;
+            conn.execute(&format!("ALTER TABLE {t2} ADD COLUMN extra INT DEFAULT 5"))?;
+            conn.execute(&format!("DROP TABLE {t}"))?;
+            conn.execute("ROLLBACK TO SAVEPOINT s1")?;
+            conn.execute("COMMIT")?;
+
+            assert_eq!(
+                conn.query(&format!("SELECT id, v FROM {t}"))?.into_raw(),
+                vec![vec![Value::Int64(1), Value::Int64(10)]]
+            );
+            assert_eq!(
+                conn.query(&format!("SELECT id, v FROM {t2}"))?.into_raw(),
+                vec![vec![Value::Int64(10), Value::Int64(100)]]
+            );
+            assert!(conn.query(&format!("SELECT extra FROM {t2}")).is_err());
+            assert!(conn.query(&format!("SELECT * FROM {t3}")).is_err());
+        }
+
+        drop(conn);
+        db.close()?;
+    }
+
+    // Reopen and confirm committed mixed DDL+DML survived recovery.
+    let db = Database::open(dir.path())?;
+    for layout in ["row", "column"] {
+        assert_eq!(
+            db.query(&format!("SELECT id, v FROM emb_t2_{layout}"))?
+                .into_raw(),
+            vec![vec![Value::Int64(10), Value::Int64(100)]]
+        );
+        assert!(db.query(&format!("SELECT * FROM emb_t3_{layout}")).is_err());
+    }
+    db.close()?;
+    Ok(())
+}

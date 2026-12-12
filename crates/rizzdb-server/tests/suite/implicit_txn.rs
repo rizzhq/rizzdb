@@ -339,14 +339,18 @@ fn simple_query_implicit_txn_atomicity_row_and_column() {
             assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
             assert_eq!(obs.query_ids(&t), vec![1, 2]);
 
-            // 6. Statements that cannot join an implicit group fail with 25001/25P01 before
-            // committing prior writes.
+            // 6. Mixed DML+DDL in an implicit multi-statement batch is atomic: a later error
+            // rolls back both the prior write and the staged table; non-transactional control
+            // statements still fail with 25001/25P01 before committing prior writes.
             let bad_ddl_tbl = format!("never_created_{layout}");
             let (msgs, status) = w.simple_query(&format!(
-                "INSERT INTO {t} VALUES (15, 1); CREATE TABLE {bad_ddl_tbl} (id INT PRIMARY KEY);"
+                "INSERT INTO {t} VALUES (15, 1); \
+                 CREATE TABLE {bad_ddl_tbl} (id INT PRIMARY KEY); \
+                 INSERT INTO {bad_ddl_tbl} VALUES (1); \
+                 INSERT INTO {t} VALUES (1, 1);"
             ));
             assert_eq!(status, b'I');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
             assert_eq!(obs.query_ids(&t), vec![1, 2]);
             let (probe_msgs, _) = obs.simple_query(&format!("SELECT * FROM {bad_ddl_tbl}"));
             assert_eq!(error_sqlstate(&probe_msgs).as_deref(), Some("42P01"));
@@ -533,14 +537,16 @@ fn extended_query_pipeline_atomicity_flush_sync_and_controls() {
             assert_eq!(error_sqlstate(&msgs).as_deref(), Some("22P02"));
             assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
 
-            // 5. Non-transactional DDL mid-pipeline fails with 25001 and rolls back prior insert.
+            // 5. Mixed DML+DDL mid-pipeline with a trailing error rolls back both prior insert
+            //    and staged DDL atomically; non-transactional CHECKPOINT still fails with 25001.
             let bad_tbl = format!("pipe_never_{layout}");
             w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (4, 1)"));
             w.send_exec_unnamed(&format!("CREATE TABLE {bad_tbl} (id INT PRIMARY KEY)"));
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (4, 1)"));
             w.send_sync();
             let (msgs, status) = w.read_until_ready();
             assert_eq!(status, b'I');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23505"));
             assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
             let (probe_msgs, _) = obs.simple_query(&format!("SELECT * FROM {bad_tbl}"));
             assert_eq!(error_sqlstate(&probe_msgs).as_deref(), Some("42P01"));
@@ -1166,14 +1172,14 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             ));
             assert_eq!(status, b'I');
 
-            // 1. BEGIN; INSERT; CREATE TABLE <duplicate>; ROLLBACK -> 25001, 0 rows committed.
+            // 1. BEGIN; INSERT; CREATE TABLE <duplicate>; ROLLBACK -> 42P07, 0 rows committed.
             let (_, status) = w.simple_query("BEGIN");
             assert_eq!(status, b'T');
             let (_, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (1, 10)"));
             assert_eq!(status, b'T');
             let (msgs, status) = w.simple_query(&format!("CREATE TABLE {t} (id INT PRIMARY KEY)"));
             assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P07"));
             assert_eq!(rw_pins(), 0, "aborted txn without savepoints must drop pin");
             let (msgs, status) = w.simple_query("SELECT 1");
             assert_eq!(status, b'E');
@@ -1182,18 +1188,29 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(status, b'I');
             assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
 
-            // 2. BEGIN; INSERT; CREATE TABLE <fresh>; ROLLBACK -> 25001, neither row nor table exists.
+            // 2. BEGIN; INSERT; CREATE TABLE <fresh>; INSERT INTO <fresh>; ROLLBACK ->
+            //    visible inside txn before ROLLBACK, neither row nor table exists after ROLLBACK
+            //    or after COMMIT on an aborted txn.
             let fresh = format!("ddl_never_created_{layout}");
             let (_, status) = w.simple_query("BEGIN");
             assert_eq!(status, b'T');
             let (_, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (2, 20)"));
             assert_eq!(status, b'T');
-            let (msgs, status) =
-                w.simple_query(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
-            // COMMIT on aborted txn also rolls back cleanly with 0 rows committed.
-            let (_, status) = w.simple_query("COMMIT");
+            let (msgs, status) = w.simple_query(&format!(
+                "CREATE TABLE {fresh} (id INT PRIMARY KEY){with_clause}"
+            ));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query(&format!("INSERT INTO {fresh} VALUES (77)"));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (q_msgs, status) = w.simple_query(&format!("SELECT id FROM {fresh}"));
+            assert_eq!(status, b'T');
+            assert_eq!(data_rows(&q_msgs), vec![vec![Some(b"77".to_vec())]]);
+            // Invisible to concurrent observer before COMMIT.
+            let (obs_msgs, _) = obs.simple_query(&format!("SELECT * FROM {fresh}"));
+            assert_eq!(error_sqlstate(&obs_msgs).as_deref(), Some("42P01"));
+            let (_, status) = w.simple_query("ROLLBACK");
             assert_eq!(status, b'I');
             assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
             let (msgs, status) = obs.simple_query(&format!("SELECT * FROM {fresh}"));
@@ -1201,14 +1218,14 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
 
             // 3. All 5 catalog DDL statements (ALTER, CREATE INDEX, DROP INDEX, DROP TABLE)
-            //    + Extended Query + single-message Simple Query + COPY FROM STDIN + UPDATE/DELETE/
-            //    TRUNCATE + implicit-to-explicit BEGIN promotion + DDL->DML->DDL all reject with 25001.
+            //    interleaved with INSERT/UPDATE/DELETE/TRUNCATE/COPY inside BEGIN ... ROLLBACK
+            //    leave the database completely untouched on ROLLBACK.
             let keep_idx = format!("idx_keep_{layout}");
             let (_, status) = w.simple_query(&format!("CREATE INDEX {keep_idx} ON {t} (qty)"));
             assert_eq!(status, b'I');
 
             for ddl in [
-                format!("ALTER TABLE {t} ADD COLUMN extra INT"),
+                format!("ALTER TABLE {t} ADD COLUMN extra INT DEFAULT 5"),
                 format!("CREATE INDEX idx_never_{layout} ON {t} (qty)"),
                 format!("DROP INDEX {keep_idx}"),
                 format!("DROP TABLE {t}"),
@@ -1218,13 +1235,13 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
                 let (_, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (3, 30)"));
                 assert_eq!(status, b'T');
                 let (msgs, status) = w.simple_query(&ddl);
-                assert_eq!(status, b'E', "ddl={ddl}");
-                assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"), "ddl={ddl}");
+                assert_eq!(status, b'T', "ddl={ddl}");
+                assert!(error_sqlstate(&msgs).is_none(), "ddl={ddl}");
                 let (_, status) = w.simple_query("ROLLBACK");
                 assert_eq!(status, b'I');
                 assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
             }
-            // Verify ALTER/CREATE INDEX/DROP INDEX were never applied.
+            // Verify ALTER/CREATE INDEX/DROP INDEX/DROP TABLE were completely rolled back.
             let (msgs, _) = obs.simple_query(&format!("SELECT extra FROM {t}"));
             assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42703"));
             let (msgs, _) = obs.simple_query(&format!(
@@ -1237,7 +1254,7 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(status, b'I');
             assert!(error_sqlstate(&msgs).is_none());
 
-            // Non-INSERT preceding DML (UPDATE, DELETE, TRUNCATE) also trips 25001 and rolls back.
+            // Non-INSERT preceding DML (UPDATE, DELETE, TRUNCATE) + DDL + ROLLBACK restores state.
             let seed_t = format!("ddl_dml_seed_{layout}");
             let (_, status) = w.simple_query(&format!(
                 "CREATE TABLE {seed_t} (id INT PRIMARY KEY, qty INT){with_clause}; \
@@ -1255,52 +1272,21 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
                 assert_eq!(status, b'T', "dml={dml}");
                 let (msgs, status) =
                     w.simple_query(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-                assert_eq!(status, b'E', "dml={dml}");
-                assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"), "dml={dml}");
+                assert_eq!(status, b'T', "dml={dml}");
+                assert!(error_sqlstate(&msgs).is_none(), "dml={dml}");
                 let (_, status) = w.simple_query("ROLLBACK");
                 assert_eq!(status, b'I');
                 let (q_msgs, _) = obs.simple_query(&format!("SELECT id, qty FROM {seed_t}"));
                 assert_eq!(
                     data_rows(&q_msgs),
                     vec![vec![Some(b"1".to_vec()), Some(b"100".to_vec())]],
-                    "dml={dml} must not silently commit"
+                    "dml={dml} must roll back cleanly"
                 );
+                let (probe, _) = obs.simple_query(&format!("SELECT * FROM {fresh}"));
+                assert_eq!(error_sqlstate(&probe).as_deref(), Some("42P01"));
             }
 
-            // Extended Query DDL after DML in explicit txn.
-            let (_, status) = w.simple_query("BEGIN");
-            assert_eq!(status, b'T');
-            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (4, 40)"));
-            w.send_exec_unnamed(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-            w.send_sync();
-            let (msgs, status) = w.read_until_ready();
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
-            let (_, status) = w.simple_query("ROLLBACK");
-            assert_eq!(status, b'I');
-            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
-
-            // Multi-statement Simple Query BEGIN; INSERT; CREATE TABLE.
-            let (msgs, status) = w.simple_query(&format!(
-                "BEGIN; INSERT INTO {t} VALUES (5, 50); CREATE TABLE {fresh} (id INT PRIMARY KEY);"
-            ));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
-            let (_, status) = w.simple_query("ROLLBACK");
-            assert_eq!(status, b'I');
-            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
-
-            // Implicit-to-explicit BEGIN promotion with prior writes followed by DDL rejects with 25001.
-            let (msgs, status) = w.simple_query(&format!(
-                "INSERT INTO {t} VALUES (7, 70); BEGIN; CREATE TABLE {fresh} (id INT PRIMARY KEY);"
-            ));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
-            let (_, status) = w.simple_query("ROLLBACK");
-            assert_eq!(status, b'I');
-            assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
-
-            // COPY FROM STDIN followed by DDL inside explicit txn.
+            // COPY FROM STDIN followed by DDL inside explicit txn rolls back atomically.
             let (_, status) = w.simple_query("BEGIN");
             assert_eq!(status, b'T');
             w.send_msg(b'Q', format!("COPY {t} FROM STDIN\0").as_bytes());
@@ -1311,27 +1297,16 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(status, b'T');
             let (msgs, status) =
                 w.simple_query(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
             let (_, status) = w.simple_query("ROLLBACK");
             assert_eq!(status, b'I');
             assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
+            let (probe, _) = obs.simple_query(&format!("SELECT * FROM {fresh}"));
+            assert_eq!(error_sqlstate(&probe).as_deref(), Some("42P01"));
 
-            // 4. Active savepoint with no prior DML also rejects DDL with 25001; savepoint with
-            //    prior DML retains pin while in 'E' and recovers via ROLLBACK TO SAVEPOINT or ROLLBACK.
-            let (_, status) = w.simple_query("BEGIN");
-            assert_eq!(status, b'T');
-            let (_, status) = w.simple_query("SAVEPOINT sp_empty");
-            assert_eq!(status, b'T');
-            let (msgs, status) =
-                w.simple_query(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
-            assert_eq!(rw_pins(), 1, "savepoint keeps txn pinned until ROLLBACK");
-            let (_, status) = w.simple_query("ROLLBACK");
-            assert_eq!(status, b'I');
-            assert_eq!(rw_pins(), 0);
-
+            // 4. SAVEPOINT + DDL + ROLLBACK TO SAVEPOINT: rolls back staged CREATE TABLE / DROP TABLE
+            //    and inner INSERT while preserving outer INSERT on COMMIT.
             let (_, status) = w.simple_query("BEGIN");
             assert_eq!(status, b'T');
             let (_, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (10, 100)"));
@@ -1342,8 +1317,11 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(status, b'T');
             let (msgs, status) =
                 w.simple_query(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query(&format!("DROP TABLE {t}"));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
             assert_eq!(rw_pins(), 1);
             let (_, status) = w.simple_query("ROLLBACK TO SAVEPOINT sp1");
             assert_eq!(status, b'T');
@@ -1354,8 +1332,9 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             let (msgs, _) = obs.simple_query(&format!("SELECT * FROM {fresh}"));
             assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
 
-            // 5. Clean ORM migration pattern (no prior writes or savepoints): SELECT + multiple
-            //    DDLs + trailing DML inside BEGIN ... COMMIT succeeds cleanly.
+            // 5. Full ORM migration pattern in one atomic txn: CREATE parent + CREATE child
+            //    referencing parent + CREATE UNIQUE INDEX + INSERT + ALTER TABLE ADD COLUMN +
+            //    SELECT + COMMIT (and concurrent DDL FCW 40001).
             let mig_a = format!("orm_a_{layout}");
             let mig_b = format!("orm_b_{layout}");
             let (_, status) = w.simple_query("BEGIN");
@@ -1374,39 +1353,104 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(status, b'T');
             assert!(error_sqlstate(&msgs).is_none());
             let (msgs, status) =
-                w.simple_query(&format!("CREATE INDEX idx_{mig_a}_v ON {mig_a} (v)"));
+                w.simple_query(&format!("CREATE UNIQUE INDEX idx_{mig_a}_v ON {mig_a} (v)"));
             assert_eq!(status, b'T');
             assert!(error_sqlstate(&msgs).is_none());
             let (_, status) = w.simple_query(&format!("INSERT INTO {mig_a} VALUES (1, 42)"));
             assert_eq!(status, b'T');
-            let (_, status) = w.simple_query("COMMIT");
-            assert_eq!(status, b'I');
-            assert_eq!(obs.query_ids(&mig_a), vec![1]);
-
-            // Clean DDL -> DML -> second DDL inside one BEGIN rejects second DDL with 25001
-            // without silently committing the intervening DML.
-            let mig_c = format!("orm_c_{layout}");
-            let (_, status) = w.simple_query("BEGIN");
+            let (_, status) = w.simple_query(&format!("INSERT INTO {mig_b} VALUES (10, 1)"));
             assert_eq!(status, b'T');
             let (msgs, status) = w.simple_query(&format!(
-                "CREATE TABLE {mig_c} (id INT PRIMARY KEY){with_clause}"
+                "ALTER TABLE {mig_a} ADD COLUMN tag TEXT DEFAULT 'v1'"
             ));
             assert_eq!(status, b'T');
             assert!(error_sqlstate(&msgs).is_none());
-            let (_, status) = w.simple_query(&format!("INSERT INTO {mig_c} VALUES (99)"));
+            let (q_msgs, status) = w.simple_query(&format!("SELECT id, v, tag FROM {mig_a}"));
             assert_eq!(status, b'T');
-            let (msgs, status) =
-                w.simple_query(&format!("CREATE TABLE {fresh} (id INT PRIMARY KEY)"));
-            assert_eq!(status, b'E');
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("25001"));
+            assert_eq!(
+                data_rows(&q_msgs),
+                vec![vec![
+                    Some(b"1".to_vec()),
+                    Some(b"42".to_vec()),
+                    Some(b"v1".to_vec()),
+                ]]
+            );
+            let (_, status) = w.simple_query("COMMIT");
+            assert_eq!(status, b'I');
+            assert_eq!(obs.query_ids(&mig_a), vec![1]);
+            assert_eq!(obs.query_ids(&mig_b), vec![10]);
+
+            // Prepared statement Describe/Bind is neither stale across staged ALTER TABLE nor
+            // poisoned after ROLLBACK.
+            let prep_name = format!("prep_{layout}");
+            w.send_parse(&prep_name, &format!("SELECT * FROM {mig_a}"), &[]);
+            w.send_describe(b'S', &prep_name);
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (_, status) = w.simple_query("BEGIN");
+            assert_eq!(status, b'T');
+            let (_, status) = w.simple_query(&format!(
+                "ALTER TABLE {mig_a} ADD COLUMN ephemeral INT DEFAULT 0"
+            ));
+            assert_eq!(status, b'T');
+            w.send_describe(b'S', &prep_name);
+            w.send_sync();
+            let (msgs_in_tx, status) = w.read_until_ready();
+            assert_eq!(status, b'T');
+            let row_desc_in_tx = msgs_in_tx
+                .iter()
+                .find(|m| m.tag == b'T')
+                .expect("RowDescription inside txn");
+            assert_eq!(
+                i16::from_be_bytes([row_desc_in_tx.body[0], row_desc_in_tx.body[1]]),
+                4,
+                "Describe inside txn must see staged ADD COLUMN"
+            );
             let (_, status) = w.simple_query("ROLLBACK");
             assert_eq!(status, b'I');
-            assert_eq!(obs.query_ids(&mig_c), Vec::<i64>::new());
-            let (msgs, _) = obs.simple_query(&format!("SELECT * FROM {fresh}"));
-            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
+            w.send_describe(b'S', &prep_name);
+            w.send_sync();
+            let (msgs_after_rb, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            let row_desc_after_rb = msgs_after_rb
+                .iter()
+                .find(|m| m.tag == b'T')
+                .expect("RowDescription after rollback");
+            assert_eq!(
+                i16::from_be_bytes([row_desc_after_rb.body[0], row_desc_after_rb.body[1]]),
+                3,
+                "Describe after ROLLBACK must not serve rolled-back column"
+            );
 
-            // 6. Failing DDL inside a clean explicit transaction (no prior DML) returns 42P07,
-            //    transitions to 'E', and holds zero MVCC pins (both Simple and Extended Query).
+            // Concurrent DDL FCW: two transactions both stage DDL -> first commits, second gets 40001.
+            let mig_c = format!("orm_c_{layout}");
+            let mig_d = format!("orm_d_{layout}");
+            let (_, status) = w.simple_query("BEGIN");
+            assert_eq!(status, b'T');
+            let (_, status) = obs.simple_query("BEGIN");
+            assert_eq!(status, b'T');
+            let (_, status) = w.simple_query(&format!(
+                "CREATE TABLE {mig_c} (id INT PRIMARY KEY){with_clause}"
+            ));
+            assert_eq!(status, b'T');
+            let (_, status) = obs.simple_query(&format!(
+                "CREATE TABLE {mig_d} (id INT PRIMARY KEY){with_clause}"
+            ));
+            assert_eq!(status, b'T');
+            let (msgs_ok, status) = obs.simple_query("COMMIT");
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs_ok).is_none());
+            let (msgs_conflict, status) = w.simple_query("COMMIT");
+            assert_eq!(status, b'I');
+            assert_eq!(error_sqlstate(&msgs_conflict).as_deref(), Some("40001"));
+            let (probe_c, _) = obs.simple_query(&format!("SELECT * FROM {mig_c}"));
+            assert_eq!(error_sqlstate(&probe_c).as_deref(), Some("42P01"));
+            assert_eq!(obs.query_ids(&mig_d), Vec::<i64>::new());
+
+            // 6. Failing DDL inside an explicit transaction returns 42P07, transitions to 'E',
+            //    and holds zero MVCC pins (both Simple and Extended Query).
             let (_, status) = w.simple_query("BEGIN");
             assert_eq!(status, b'T');
             let (msgs, status) =
@@ -1420,7 +1464,7 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             let (_, status) = w.simple_query("BEGIN");
             assert_eq!(status, b'T');
             w.send_exec_unnamed(&format!("CREATE TABLE {mig_a} (id INT PRIMARY KEY)"));
-            w.send_exec_unnamed(&format!("INSERT INTO {mig_a} VALUES (2, 99)"));
+            w.send_exec_unnamed(&format!("INSERT INTO {mig_a} VALUES (2, 99, 'x')"));
             w.send_sync();
             let (msgs, status) = w.read_until_ready();
             assert_eq!(status, b'E');
@@ -1436,7 +1480,8 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
         handle.shutdown().expect("shutdown");
     }
 
-    // Reopen on disk and verify committed rows and absence of rejected tables on both layouts.
+    // Reopen on disk and verify committed rows, staged DDL+DML durability, and absence of
+    // rolled-back/conflicted tables on both layouts.
     let db = Database::open(dir.path()).expect("reopen");
     let handle = Server::start(
         db,
@@ -1450,7 +1495,10 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
     for layout in ["row", "column"] {
         assert_eq!(obs.query_ids(&format!("ddl_mix_{layout}")), vec![10]);
         assert_eq!(obs.query_ids(&format!("orm_a_{layout}")), vec![1]);
-        assert_eq!(obs.query_ids(&format!("orm_c_{layout}")), Vec::<i64>::new());
+        assert_eq!(obs.query_ids(&format!("orm_b_{layout}")), vec![10]);
+        assert_eq!(obs.query_ids(&format!("orm_d_{layout}")), Vec::<i64>::new());
+        let (msgs, _) = obs.simple_query(&format!("SELECT * FROM orm_c_{layout}"));
+        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
         let (msgs, _) = obs.simple_query(&format!("SELECT * FROM ddl_never_created_{layout}"));
         assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
     }

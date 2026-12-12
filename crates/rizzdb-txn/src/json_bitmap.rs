@@ -860,12 +860,26 @@ impl EngineInner {
         drop(section);
         drop(previous);
 
-        let built = self.build_json_bitmap_from_table(def.id, table, column, commit_ts);
+        let res = self.finish_staged_jbm_build(def.id, table, column, commit_ts, &live);
         drop(pin);
+        res.map(|()| (def.id, commit_ts))
+    }
+
+    /// Runs the post-section JSON-bitmap backfill, buffered-commit catch-up, and persistence for a
+    /// newly registered `Building` JSON-bitmap index (`ADR-0060`).
+    pub(crate) fn finish_staged_jbm_build(
+        &self,
+        index_id: IndexId,
+        table: TableId,
+        column: ColumnId,
+        commit_ts: Timestamp,
+        live: &Arc<LiveJsonBitmap>,
+    ) -> Result<()> {
+        let built = self.build_json_bitmap_from_table(index_id, table, column, commit_ts);
         let (idx, saw_u64) = match built {
             Ok(v) => v,
             Err(e) => {
-                self.json_bitmaps.remove_index(def.id, self.vfs.as_ref());
+                self.json_bitmaps.remove_index(index_id, self.vfs.as_ref());
                 self.reconcile_memory_budget();
                 return Err(e);
             }
@@ -874,7 +888,7 @@ impl EngineInner {
         {
             let mut state = write(&live.inner);
             if live.dropped.load(Ordering::Acquire) {
-                return Ok((def.id, commit_ts));
+                return Ok(());
             }
             state.index = idx;
             state.has_u64_row_ids |= saw_u64;
@@ -905,12 +919,12 @@ impl EngineInner {
         }
 
         if !live.dropped.load(Ordering::Acquire) {
-            JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), self.visible_ts(), |t| {
+            JsonBitmapStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
                 self.lsm_env.make_durable(t)
             })?;
         }
         self.reconcile_memory_budget();
-        Ok((def.id, commit_ts))
+        Ok(())
     }
 }
 
@@ -1060,11 +1074,9 @@ impl crate::Txn<'_> {
         index: IndexId,
         preds: &[JsonBitmapPred<'_>],
     ) -> Result<Candidates> {
-        let def = self
-            .catalog
-            .catalog
-            .index_def(self.snapshot.catalog_version, index)?
-            .clone();
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        let def = cat.index_def(version, index)?.clone();
         let Some(col) = def.json_bitmap_column() else {
             return Err(Error::InvalidQuery {
                 message: format!("index {:?} is not a JSON bitmap index", def.name),
@@ -1072,7 +1084,15 @@ impl crate::Txn<'_> {
         };
         let table = def.table;
         let read_ts = self.snapshot.read_ts;
+        let staged_dropped = cat.index_dropped(version, index);
         self.guarded(Some(table), || {
+            if staged_dropped || self.is_staged_index(index) {
+                return Err(Error::NotCovered {
+                    table,
+                    requested: read_ts,
+                    coverage: None,
+                });
+            }
             let live = self
                 .engine
                 .json_bitmaps
@@ -1212,11 +1232,9 @@ impl crate::Txn<'_> {
         selections: &[(String, Vec<Value>)],
         counts: &[String],
     ) -> Result<JsonFacetResult> {
-        let def = self
-            .catalog
-            .catalog
-            .index_def(self.snapshot.catalog_version, index)?
-            .clone();
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        let def = cat.index_def(version, index)?.clone();
         let Some(col) = def.json_bitmap_column() else {
             return Err(Error::InvalidQuery {
                 message: format!("index {:?} is not a JSON bitmap index", def.name),
@@ -1224,7 +1242,15 @@ impl crate::Txn<'_> {
         };
         let table = def.table;
         let read_ts = self.snapshot.read_ts;
+        let staged_dropped = cat.index_dropped(version, index);
         self.guarded(Some(table), || {
+            if staged_dropped || self.is_staged_index(index) {
+                return Err(Error::NotCovered {
+                    table,
+                    requested: read_ts,
+                    coverage: None,
+                });
+            }
             let live = self
                 .engine
                 .json_bitmaps

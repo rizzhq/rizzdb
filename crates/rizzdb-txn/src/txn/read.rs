@@ -85,8 +85,10 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || {
             let ids = sorted_ids(ids);
             if self.writes.is_empty() {
-                let store = &*self.catalog;
-                let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+                let store = self.catalog_view();
+                let def = store
+                    .catalog
+                    .table_def(self.effective_catalog_version(), t)?;
                 return Ok(store
                     .table(t)
                     .reader
@@ -171,8 +173,10 @@ impl<'e> Txn<'e> {
     /// As [`Txn::get_by_pk`].
     pub fn row_id_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<RowId>> {
         self.guarded(Some(t), || {
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
             let reader = &*store.table(t).reader;
             if self.writes.is_empty() {
@@ -207,8 +211,10 @@ impl<'e> Txn<'e> {
         row: &Row,
     ) -> Result<Option<RowId>> {
         self.guarded(Some(t), || {
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             let ixs = self.ordered_of(t)?;
             let ix = ixs
                 .iter()
@@ -253,8 +259,10 @@ impl<'e> Txn<'e> {
     /// (`ADR-0017`).
     pub fn assert_pk_exists(&mut self, t: TableId, key: &[Value]) -> Result<bool> {
         let encoded = self.guarded(Some(t), || {
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
             let reader = &*store.table(t).reader;
             let exists = if self.writes.is_empty() {
@@ -298,8 +306,10 @@ impl<'e> Txn<'e> {
         row: &Row,
     ) -> Result<bool> {
         let matched_prefix = self.guarded(Some(t), || {
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             let ixs = self.ordered_of(t)?;
             let ix = ixs
                 .iter()
@@ -382,9 +392,11 @@ impl<'e> Txn<'e> {
     ) -> Result<Option<(RowId, Vec<Value>)>> {
         self.guarded(Some(t), || {
             // Borrow `&TableDef` and `&dyn TableReader` directly from the transaction's
-            // immutable catalog snapshot (zero `TableDef::clone`, zero `Arc::clone`).
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            // active catalog view (zero `TableDef::clone`, zero `Arc::clone`).
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
             for c in columns {
                 if c.index() >= def.columns.len() {
@@ -469,8 +481,10 @@ impl<'e> Txn<'e> {
                 .collect();
         }
         let (ids, batch) = self.guarded(Some(t), || {
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             let reader = &*store.table(t).reader;
             let encoded: Vec<Key> = keys
                 .iter()
@@ -516,8 +530,10 @@ impl<'e> Txn<'e> {
     ) -> Result<Batch> {
         if self.writes.is_empty() && keys.len() >= 2 {
             return self.guarded(Some(t), || {
-                let store = &*self.catalog;
-                let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+                let store = self.catalog_view();
+                let def = store
+                    .catalog
+                    .table_def(self.effective_catalog_version(), t)?;
                 crate::chunked::column_positions(def, columns, &[])?;
                 let reader = &*store.table(t).reader;
                 let encoded: Vec<Key> = keys
@@ -546,8 +562,10 @@ impl<'e> Txn<'e> {
             });
         }
         let col_types: Vec<rizzdb_core::DataType> = self.guarded(Some(t), || {
-            let store = &*self.catalog;
-            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
             crate::chunked::column_positions(def, columns, &[])?;
             Ok(columns
                 .iter()
@@ -1378,9 +1396,9 @@ impl<'e> Txn<'e> {
             return Ok(None);
         }
         let def = self
+            .catalog_view()
             .catalog
-            .catalog
-            .table_def(self.snapshot.catalog_version, t)?;
+            .table_def(self.effective_catalog_version(), t)?;
         if def.storage == rizzdb_core::TableStorage::Reference {
             return Ok(None);
         }
@@ -1627,15 +1645,17 @@ impl<'e> Txn<'e> {
         t: TableId,
         f: impl FnOnce(&rizzdb_core::TableDef) -> Result<R>,
     ) -> Result<(R, Arc<Table>)> {
-        let store = &*self.catalog;
-        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let store = self.catalog_view();
+        let def = store
+            .catalog
+            .table_def(self.effective_catalog_version(), t)?;
         let r = f(def)?;
         Ok((r, store.table(t).clone()))
     }
 
     /// A table already resolved in the snapshot's catalog (tables are never dropped).
     pub(crate) fn authority_of(&self, t: TableId) -> Arc<Table> {
-        self.catalog.table(t).clone()
+        self.catalog_view().table(t).clone()
     }
 
     /// The reads of a table already resolved in the snapshot's catalog.
@@ -1647,8 +1667,10 @@ impl<'e> Txn<'e> {
     /// the snapshot's definition; a no-op for a table without schema changes at the snapshot
     /// (rows of such a table are stored with its creation's slot count).
     pub(crate) fn conformer(&self, t: TableId) -> Result<Conformer> {
-        let store = &*self.catalog;
-        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let store = self.catalog_view();
+        let def = store
+            .catalog
+            .table_def(self.effective_catalog_version(), t)?;
         Ok(Conformer::of(def))
     }
 
@@ -1703,9 +1725,9 @@ impl<'e> Txn<'e> {
 
     /// The snapshot's definition of `t`, a table already resolved in it.
     pub(crate) fn def_of(&self, t: TableId) -> Result<&rizzdb_core::TableDef> {
-        self.catalog
+        self.catalog_view()
             .catalog
-            .table_def(self.snapshot.catalog_version, t)
+            .table_def(self.effective_catalog_version(), t)
     }
 
     /// The overlaid row holding the encoded `key`: the committed row holding it at `read_ts`
@@ -1760,8 +1782,10 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        let store = &*self.catalog;
-        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let store = self.catalog_view();
+        let def = store
+            .catalog
+            .table_def(self.effective_catalog_version(), t)?;
         let encoded = Key::encode(def, key)?;
         let reader = &*store.table(t).reader;
         if self.writes.is_empty() {
@@ -1783,8 +1807,10 @@ impl<'e> Txn<'e> {
     /// The overlaid rows with key in `range`, in key order: catalog check, bound types,
     /// then an empty range returns no rows.
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let store = &*self.catalog;
-        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let store = self.catalog_view();
+        let def = store
+            .catalog
+            .table_def(self.effective_catalog_version(), t)?;
         require_pk(def)?;
         if range.is_empty() {
             return Ok(Vec::new());

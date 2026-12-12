@@ -166,10 +166,43 @@ impl Durable {
         self.append_validated(record)
     }
 
-    /// Appends a record that passed validation (unsynced) and applies it to the meta state.
+    /// Validates a record that passed validation (unsynced) and applies it to the meta state.
     pub(crate) fn append_validated(&mut self, record: &Record) -> Result<()> {
         self.wal.append_unsynced(record)?;
         self.meta.apply(record);
+        Ok(())
+    }
+
+    /// Validates a `(CatalogRecord, CommitRecord)` pair sequentially against the meta state,
+    /// appends BOTH inside a single CRC32C-protected WAL frame (`KIND_CATALOG_AND_COMMIT`,
+    /// `ADR-0060`), syncs the frame durably, and applies both to the meta state.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier I/O failure, `InvalidRecord` naming the violated meta rule
+    /// (nothing written), `TransactionTooLarge` (nothing written), or `CommitOutcomeUnknown` if
+    /// the write or sync failed.
+    pub fn commit_pair(
+        &mut self,
+        cat: &record::CatalogRecord,
+        commit: &record::CommitRecord,
+    ) -> Result<()> {
+        if self.wal.poisoned() {
+            return Err(Error::Poisoned);
+        }
+        let cat_rec = Record::Catalog(cat.clone());
+        let commit_rec = Record::Commit(commit.clone());
+        let mut scratch = self.meta.clone();
+        scratch
+            .validate(&cat_rec)
+            .map_err(|reason| Error::InvalidRecord { reason })?;
+        scratch.apply(&cat_rec);
+        scratch
+            .validate(&commit_rec)
+            .map_err(|reason| Error::InvalidRecord { reason })?;
+        self.wal.append_pair(cat, commit)?;
+        self.meta.apply(&cat_rec);
+        self.meta.apply(&commit_rec);
         Ok(())
     }
 

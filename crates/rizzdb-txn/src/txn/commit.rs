@@ -68,7 +68,7 @@ impl<'e> Txn<'e> {
     /// The first conflict of the write set against the recent-change table: row conflicts of
     /// updates and deletes in write-set order, then key conflicts of inserts in key order (as
     /// in P0). `keys[i]` is the key of the `i`-th write (`None` for a keyless table).
-    fn find_conflict(
+    pub(super) fn find_conflict(
         &self,
         conflicts: &crate::conflict::ConflictTable,
         keys: &[Option<Key>],
@@ -193,6 +193,9 @@ impl<'e> Txn<'e> {
         if self.kind == TxnKind::ReadOnly {
             debug_assert!(self.writes.is_empty());
             return (Ok(None), None);
+        }
+        if self.has_staged_ddl() {
+            return self.commit_with_ddl();
         }
         if self.writes.is_empty() {
             // ADR-0017: "at commit past it" — the age limit applies to every read-write commit.
@@ -652,6 +655,13 @@ impl<'e> Txn<'e> {
                                 .index_version(self.snapshot.catalog_version, *t)
                     {
                         return Err(Error::SchemaChanged { table: *t });
+                    }
+                }
+            }
+            if !section.staged_unique_building.is_empty() {
+                for &(t, _) in self.writes.keys() {
+                    if section.staged_unique_building.contains_key(&t) {
+                        return Err(Error::SchemaChanged { table: t });
                     }
                 }
             }

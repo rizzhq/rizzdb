@@ -57,12 +57,18 @@ impl crate::Txn<'_> {
     /// Whether ordered index `i` is readable at this snapshot (ready at it and not dropped
     /// since; the planner's choice, which `NotCovered` would otherwise undo).
     pub fn index_readable(&self, i: IndexId) -> bool {
-        let version = self.snapshot.catalog_version;
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        if cat.index_ready(version, i).is_none() || cat.index_dropped(version, i) {
+            return false;
+        }
+        if self.is_staged_index(i) {
+            return true;
+        }
         let latest = self.engine.catalog_snapshot();
-        self.catalog.catalog.index_ready(version, i).is_some()
-            && !latest
-                .catalog
-                .index_dropped(latest.catalog.latest_catalog_version(), i)
+        !latest
+            .catalog
+            .index_dropped(latest.catalog.latest_catalog_version(), i)
     }
 
     /// The rows of ordered index `i` in `range` that `keep` selects, in index
@@ -147,18 +153,22 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<u64> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
-            let version = self.snapshot.catalog_version;
-            let def = self.catalog.catalog.index_def(version, i)?;
-            let latest = self.engine.catalog_snapshot();
-            let dropped = latest
-                .catalog
-                .index_dropped(latest.catalog.latest_catalog_version(), i);
+            let version = self.effective_catalog_version();
+            let cat = &self.catalog_view().catalog;
+            let def = cat.index_def(version, i)?;
+            let dropped = cat.index_dropped(version, i)
+                || (!self.is_staged_index(i) && {
+                    let latest = self.engine.catalog_snapshot();
+                    latest
+                        .catalog
+                        .index_dropped(latest.catalog.latest_catalog_version(), i)
+                });
             let not_covered = || rizzdb_core::Error::NotCovered {
                 table,
                 requested: self.snapshot.read_ts,
                 coverage: None,
             };
-            if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
+            if cat.index_ready(version, i).is_none() || dropped {
                 return Err(not_covered());
             }
             if range.is_empty() {
@@ -940,9 +950,9 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<Option<(RowId, Row)>> {
         let table = self.ordered_index_table(i)?;
         let def = self
+            .catalog_view()
             .catalog
-            .catalog
-            .index_def(self.snapshot.catalog_version, i)?;
+            .index_def(self.effective_catalog_version(), i)?;
         if !def.is_unique() {
             return Err(rizzdb_core::Error::Unsupported {
                 message: format!("get_by_unique on index {:?}, which is not unique", def.name),
@@ -961,9 +971,9 @@ impl crate::Txn<'_> {
     /// The table of ordered index `i` at the snapshot.
     fn ordered_index_table(&self, i: IndexId) -> rizzdb_core::Result<TableId> {
         let def = self
+            .catalog_view()
             .catalog
-            .catalog
-            .index_def(self.snapshot.catalog_version, i)?;
+            .index_def(self.effective_catalog_version(), i)?;
         if !def.is_ordered() {
             return Err(rizzdb_core::Error::Unsupported {
                 message: format!(
@@ -985,21 +995,25 @@ impl crate::Txn<'_> {
         range: &rizzdb_core::KeyRange,
         limit: Option<usize>,
     ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
-        let version = self.snapshot.catalog_version;
-        let def = self.catalog.catalog.index_def(version, i)?;
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        let def = cat.index_def(version, i)?;
         let table = def.table;
         // ADR-0030 decision 7: ready at the snapshot and not dropped in the latest catalog
         // (an older snapshot still lists a dropped index).
-        let latest = self.engine.catalog_snapshot();
-        let dropped = latest
-            .catalog
-            .index_dropped(latest.catalog.latest_catalog_version(), i);
+        let dropped = cat.index_dropped(version, i)
+            || (!self.is_staged_index(i) && {
+                let latest = self.engine.catalog_snapshot();
+                latest
+                    .catalog
+                    .index_dropped(latest.catalog.latest_catalog_version(), i)
+            });
         let not_covered = || rizzdb_core::Error::NotCovered {
             table,
             requested: self.snapshot.read_ts,
             coverage: None,
         };
-        if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
+        if cat.index_ready(version, i).is_none() || dropped {
             return Err(not_covered());
         }
         let table_def = self.def_of(table)?;
@@ -1087,19 +1101,23 @@ impl crate::Txn<'_> {
         range: &rizzdb_core::KeyRange,
         limit: Option<usize>,
     ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
-        let version = self.snapshot.catalog_version;
-        let def = self.catalog.catalog.index_def(version, i)?;
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        let def = cat.index_def(version, i)?;
         let table = def.table;
-        let latest = self.engine.catalog_snapshot();
-        let dropped = latest
-            .catalog
-            .index_dropped(latest.catalog.latest_catalog_version(), i);
+        let dropped = cat.index_dropped(version, i)
+            || (!self.is_staged_index(i) && {
+                let latest = self.engine.catalog_snapshot();
+                latest
+                    .catalog
+                    .index_dropped(latest.catalog.latest_catalog_version(), i)
+            });
         let not_covered = || rizzdb_core::Error::NotCovered {
             table,
             requested: self.snapshot.read_ts,
             coverage: None,
         };
-        if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
+        if cat.index_ready(version, i).is_none() || dropped {
             return Err(not_covered());
         }
         let table_def = self.def_of(table)?;
@@ -1203,9 +1221,9 @@ impl crate::Txn<'_> {
             .collect();
         if cfg!(debug_assertions) {
             let def = self
+                .catalog_view()
                 .catalog
-                .catalog
-                .index_def(self.snapshot.catalog_version, i)?;
+                .index_def(self.effective_catalog_version(), i)?;
             let table_def = self.def_of(table)?;
             let ix = OrderedIx::new(def, table_def);
             for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {

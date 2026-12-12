@@ -142,8 +142,10 @@ impl<'t> BatchStream<'t> {
         json_filters: &'t [rizzdb_core::JsonPathFilter],
         json_projs: &'t [rizzdb_core::JsonPathProj],
     ) -> Result<Self> {
-        let store = &*txn.catalog;
-        let def = store.catalog.table_def(txn.snapshot.catalog_version, t)?;
+        let store = txn.catalog_view();
+        let def = store
+            .catalog
+            .table_def(txn.effective_catalog_version(), t)?;
         let reader = &*store.table(t).reader;
         let ts = txn.snapshot.read_ts;
         let (cursor, columns) = match (columns, row_path) {
@@ -282,9 +284,9 @@ impl<'t> BatchStream<'t> {
         chunks: Vec<(Batch, Option<RowId>)>,
     ) -> Result<Self> {
         let def = txn
+            .catalog_view()
             .catalog
-            .catalog
-            .table_def(txn.snapshot.catalog_version, t)?;
+            .table_def(txn.effective_catalog_version(), t)?;
         crate::chunked::column_positions(def, columns, &[])?;
         Ok(Self::over(
             txn,

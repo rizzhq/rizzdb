@@ -110,11 +110,9 @@ impl Txn<'_> {
     /// Resolves and validates an index query: index in the snapshot's catalog, then the value
     /// type (`Null` is a mismatch). The scan references perform the same checks.
     fn index_query(&self, i: IndexId, value: Option<&Value>) -> Result<IndexDef> {
-        let store = &*self.catalog;
-        let def = store
-            .catalog
-            .index_def(self.snapshot.catalog_version, i)?
-            .clone();
+        let store = self.catalog_view();
+        let ver = self.effective_catalog_version();
+        let def = store.catalog.index_def(ver, i)?.clone();
         // The bitmap reads refuse an ordered index (its reads are `index_range`).
         if def.is_ordered() || def.is_fulltext() || def.is_json_bitmap() {
             return Err(Error::Unsupported {
@@ -122,9 +120,7 @@ impl Txn<'_> {
             });
         }
         if let Some(value) = value {
-            let table = store
-                .catalog
-                .table_def(self.snapshot.catalog_version, def.table)?;
+            let table = store.catalog.table_def(ver, def.table)?;
             // A banded position is read by band number (`Int64`, 0..=len).
             let admitted = match &def.bitmap_positions().first().expect(BITMAP).bands {
                 Some(b) => matches!(value, Value::Int64(n)
