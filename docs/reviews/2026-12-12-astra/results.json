@@ -1,0 +1,629 @@
+{
+  "catalog_mismatches": {
+    "column": {
+      "after_commit": [],
+      "backup": [],
+      "baseline": [],
+      "deleted": [],
+      "old_snapshot": [],
+      "restart": [],
+      "rolled_back": [],
+      "uncommitted_other": [],
+      "writer": []
+    },
+    "row": {
+      "after_commit": [],
+      "backup": [],
+      "baseline": [],
+      "deleted": [],
+      "old_snapshot": [],
+      "restart": [],
+      "rolled_back": [],
+      "uncommitted_other": [],
+      "writer": []
+    }
+  },
+  "client_differences": {
+    "column": [
+      "simple",
+      "pipeline",
+      "savepoint",
+      "ddl",
+      "ddl_error",
+      "error_cents_histogram",
+      "units_1_and_2",
+      "extra_scale",
+      "extra_scale_value",
+      "avg",
+      "avg_type"
+    ],
+    "row": [
+      "simple",
+      "pipeline",
+      "savepoint",
+      "ddl",
+      "ddl_error",
+      "error_cents_histogram",
+      "units_1_and_2",
+      "extra_scale",
+      "extra_scale_value",
+      "avg",
+      "avg_type"
+    ]
+  },
+  "fk": {
+    "column_cascade_child_first": [
+      "40001",
+      20,
+      [
+        20
+      ]
+    ],
+    "column_cascade_parent_first": [
+      "40001",
+      12,
+      []
+    ],
+    "column_cascade_reverted": [
+      "OK",
+      32,
+      [
+        31
+      ]
+    ],
+    "column_cascade_unrelated": [
+      "OK",
+      42,
+      [
+        41
+      ]
+    ],
+    "column_restrict_child_first": [
+      "40001",
+      20,
+      [
+        20
+      ]
+    ],
+    "column_restrict_parent_first": [
+      "40001",
+      12,
+      []
+    ],
+    "column_restrict_reverted": [
+      "OK",
+      32,
+      [
+        31
+      ]
+    ],
+    "column_restrict_unrelated": [
+      "OK",
+      42,
+      [
+        41
+      ]
+    ],
+    "column_set_null_child_first": [
+      "40001",
+      20,
+      [
+        20
+      ]
+    ],
+    "column_set_null_parent_first": [
+      "40001",
+      12,
+      []
+    ],
+    "column_set_null_reverted": [
+      "OK",
+      32,
+      [
+        31
+      ]
+    ],
+    "column_set_null_unrelated": [
+      "OK",
+      42,
+      [
+        41
+      ]
+    ],
+    "row_cascade_child_first": [
+      "40001",
+      20,
+      [
+        20
+      ]
+    ],
+    "row_cascade_parent_first": [
+      "40001",
+      12,
+      []
+    ],
+    "row_cascade_reverted": [
+      "OK",
+      32,
+      [
+        31
+      ]
+    ],
+    "row_cascade_unrelated": [
+      "OK",
+      42,
+      [
+        41
+      ]
+    ],
+    "row_restrict_child_first": [
+      "40001",
+      20,
+      [
+        20
+      ]
+    ],
+    "row_restrict_parent_first": [
+      "40001",
+      12,
+      []
+    ],
+    "row_restrict_reverted": [
+      "OK",
+      32,
+      [
+        31
+      ]
+    ],
+    "row_restrict_unrelated": [
+      "OK",
+      42,
+      [
+        41
+      ]
+    ],
+    "row_set_null_child_first": [
+      "40001",
+      20,
+      [
+        20
+      ]
+    ],
+    "row_set_null_parent_first": [
+      "40001",
+      12,
+      []
+    ],
+    "row_set_null_reverted": [
+      "OK",
+      32,
+      [
+        31
+      ]
+    ],
+    "row_set_null_unrelated": [
+      "OK",
+      42,
+      [
+        41
+      ]
+    ]
+  },
+  "fk_mismatches": [],
+  "pg": {
+    "column": {
+      "amounts": {
+        "%b": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "%t": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "avg": "9007199254740993.0100",
+        "avg_type": "Decimal",
+        "error_cents_histogram": {
+          "0": 300
+        },
+        "extra_scale": "OK",
+        "extra_scale_value": [
+          "1.01"
+        ],
+        "sum": "4515000.00",
+        "sum_wide": "9007199254740993.01",
+        "units_1_and_2": [
+          "10000.00",
+          "20000.00"
+        ]
+      },
+      "transactions": {
+        "copy": [
+          "23514",
+          [
+            1
+          ]
+        ],
+        "ddl": [
+          "OK",
+          []
+        ],
+        "ddl_error": [
+          "42P07",
+          []
+        ],
+        "explicit": [
+          "23505",
+          []
+        ],
+        "pipeline": [
+          "23505",
+          []
+        ],
+        "pipeline_sync": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "pipeline_tx": [
+          "23505",
+          []
+        ],
+        "savepoint": [
+          "OK",
+          [
+            1
+          ]
+        ],
+        "simple": [
+          "23505",
+          []
+        ],
+        "unquoted": [
+          "OK",
+          [
+            1,
+            2
+          ]
+        ]
+      }
+    },
+    "row": {
+      "amounts": {
+        "%b": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "%t": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "avg": "9007199254740993.0100",
+        "avg_type": "Decimal",
+        "error_cents_histogram": {
+          "0": 300
+        },
+        "extra_scale": "OK",
+        "extra_scale_value": [
+          "1.01"
+        ],
+        "sum": "4515000.00",
+        "sum_wide": "9007199254740993.01",
+        "units_1_and_2": [
+          "10000.00",
+          "20000.00"
+        ]
+      },
+      "transactions": {
+        "copy": [
+          "23514",
+          [
+            1
+          ]
+        ],
+        "ddl": [
+          "OK",
+          []
+        ],
+        "ddl_error": [
+          "42P07",
+          []
+        ],
+        "explicit": [
+          "23505",
+          []
+        ],
+        "pipeline": [
+          "23505",
+          []
+        ],
+        "pipeline_sync": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "pipeline_tx": [
+          "23505",
+          []
+        ],
+        "savepoint": [
+          "OK",
+          [
+            1
+          ]
+        ],
+        "simple": [
+          "23505",
+          []
+        ],
+        "unquoted": [
+          "OK",
+          [
+            1,
+            2
+          ]
+        ]
+      }
+    }
+  },
+  "postgres_version": 160002,
+  "psycopg": "3.3.10",
+  "rizzdb": {
+    "column": {
+      "amounts": {
+        "%b": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "%t": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "avg": "9007199254740994.0",
+        "avg_type": "float",
+        "error_cents_histogram": {
+          "-1": 100,
+          "0": 100,
+          "1": 100
+        },
+        "extra_scale": "22P02",
+        "extra_scale_value": [],
+        "sum": "4515000.00",
+        "sum_wide": "9007199254740993.01",
+        "units_1_and_2": [
+          "9999.99",
+          "20000.01"
+        ]
+      },
+      "transactions": {
+        "copy": [
+          "23514",
+          [
+            1
+          ]
+        ],
+        "ddl": [
+          "OK",
+          [
+            1
+          ]
+        ],
+        "ddl_error": [
+          "42P07",
+          [
+            1
+          ]
+        ],
+        "explicit": [
+          "23505",
+          []
+        ],
+        "pipeline": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "pipeline_sync": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "pipeline_tx": [
+          "23505",
+          []
+        ],
+        "savepoint": [
+          "OK",
+          [
+            1,
+            2
+          ]
+        ],
+        "simple": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "unquoted": [
+          "OK",
+          [
+            1,
+            2
+          ]
+        ]
+      }
+    },
+    "row": {
+      "amounts": {
+        "%b": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "%t": [
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [],
+          [],
+          [],
+          [
+            3
+          ]
+        ],
+        "avg": "9007199254740994.0",
+        "avg_type": "float",
+        "error_cents_histogram": {
+          "-1": 100,
+          "0": 100,
+          "1": 100
+        },
+        "extra_scale": "22P02",
+        "extra_scale_value": [],
+        "sum": "4515000.00",
+        "sum_wide": "9007199254740993.01",
+        "units_1_and_2": [
+          "9999.99",
+          "20000.01"
+        ]
+      },
+      "transactions": {
+        "copy": [
+          "23514",
+          [
+            1
+          ]
+        ],
+        "ddl": [
+          "OK",
+          [
+            1
+          ]
+        ],
+        "ddl_error": [
+          "42P07",
+          [
+            1
+          ]
+        ],
+        "explicit": [
+          "23505",
+          []
+        ],
+        "pipeline": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "pipeline_sync": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "pipeline_tx": [
+          "23505",
+          []
+        ],
+        "savepoint": [
+          "OK",
+          [
+            1,
+            2
+          ]
+        ],
+        "simple": [
+          "23505",
+          [
+            1
+          ]
+        ],
+        "unquoted": [
+          "OK",
+          [
+            1,
+            2
+          ]
+        ]
+      }
+    }
+  }
+}

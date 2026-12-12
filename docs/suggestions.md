@@ -29,3 +29,5 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-12 (MS-0026 independent assessment): The pg-compat log for Nightly 48927548369 shows PostgreSQL 18.7 despite the PostgreSQL 16 exit criterion. Auto-discovery picked an installed major, so local verification required an explicit --pg-bin. Pin 16 in CI and check server_version_num before running the suite.
+- 2026-12-12 (independent assessment): On this 2-vCPU cloud workspace the Rust tools in /workspace/.nexdb-tools were off PATH and the default uv cache was read-only. Running uncapped CI tests alongside recovery tests also hit the 5 s timeout for full_equality_is_the_tuple, which passed in 1.65 s on a separate run. Document the tool paths, writable cache and push repetition limits in the cloud setup.

@@ -1,0 +1,36 @@
+{
+  "seed": 20261212,
+  "elapsed_s": 15.969,
+  "total_passed": 1981,
+  "total_failed": 0,
+  "suites": [
+    {
+      "name": "pg-regress",
+      "passed": 144,
+      "failed": 0,
+      "duration_s": 3.692363690000093,
+      "failures": []
+    },
+    {
+      "name": "tlp-4way",
+      "passed": 1800,
+      "failed": 0,
+      "duration_s": 10.398543458999939,
+      "failures": []
+    },
+    {
+      "name": "isolation",
+      "passed": 20,
+      "failed": 0,
+      "duration_s": 0.7630463319999308,
+      "failures": []
+    },
+    {
+      "name": "pgwire",
+      "passed": 17,
+      "failed": 0,
+      "duration_s": 0.28347621800003253,
+      "failures": []
+    }
+  ]
+}
