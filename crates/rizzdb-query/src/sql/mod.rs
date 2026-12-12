@@ -772,13 +772,39 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                     engine.create_bitmap_index(name, table_id, &cols)
                 }
             } else {
-                engine.create_ordered_index_with_desc(
+                let created = engine.create_ordered_index_with_desc(
                     name,
                     table_id,
                     col_ids,
                     desc.clone(),
                     *unique,
-                )
+                );
+                match created {
+                    Ok((idx_id, ts)) => {
+                        // Wait synchronously for backfill, uniqueness validation, and `IndexReady`
+                        // before returning success to SQL callers (PostgreSQL `CREATE [UNIQUE]
+                        // INDEX` semantics; ADR-0030 online engine API remains available below SQL).
+                        loop {
+                            if let Err(cancel_err) = crate::budget::check_cancel_now() {
+                                let _ = engine.drop_index(idx_id);
+                                return Err(cancel_err);
+                            }
+                            match engine
+                                .wait_index_ready(idx_id, std::time::Duration::from_millis(50))
+                            {
+                                Ok(_) => break Ok((idx_id, ts)),
+                                Err(Error::NotCovered { .. }) => continue,
+                                Err(e) => {
+                                    // Clean up any non-dropped failed index (for `UniqueViolation`
+                                    // the builder already dropped it, so `drop_index` is a no-op).
+                                    let _ = engine.drop_index(idx_id);
+                                    break Err(e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             };
             match res {
                 Ok(_) => Ok(SqlResult::Ddl),

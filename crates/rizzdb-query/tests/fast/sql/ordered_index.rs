@@ -1355,3 +1355,151 @@ fn order_by_nulls_first_last_and_index_pushdown() {
         );
     }
 }
+
+/// SQL `CREATE UNIQUE INDEX` validates and publishes synchronously before returning `Ok` across
+/// both `row` and `column` storage, with background or manual maintenance:
+/// 1. Pre-existing rows are backfilled and enforced on the very next `INSERT`/`UPDATE` (0 ms).
+/// 2. Pre-existing duplicates fail `CREATE UNIQUE INDEX` with `Error::UniqueViolation` and drop
+///    the failed index so a retry succeeds once duplicates are removed.
+/// 3. A concurrent writer racing a duplicate either fails itself or fails `CREATE UNIQUE INDEX`,
+///    never leaving duplicates under a live unique index.
+#[test]
+#[allow(clippy::disallowed_methods)] // spawns a concurrent SQL writer thread to test CREATE UNIQUE INDEX race
+fn create_unique_index_is_synchronous_validates_duplicates_and_enforces_immediately() {
+    for storage in ["row", "column"] {
+        for bg in [false, true] {
+            let vfs = std::sync::Arc::new(rizzdb_log::SimVfs::new(if bg { 901 } else { 902 }));
+            let cfg = EngineConfig {
+                row_storage: if storage == "column" {
+                    rizzdb_txn::RowStorage::Column
+                } else {
+                    rizzdb_txn::RowStorage::Lsm
+                },
+                maintenance: if bg {
+                    rizzdb_txn::Maintenance::Background { workers: 2 }
+                } else {
+                    rizzdb_txn::Maintenance::Manual
+                },
+                ..EngineConfig::default()
+            };
+            let engine = Engine::create(vfs, cfg).unwrap();
+
+            // 1. Populated table (1, 3, and 200 rows) enforces immediately with 0 ms delay.
+            for (tag, prefill, using) in [
+                ("p1", 1i64, ""),
+                ("p3", 3i64, "USING ORDERED"),
+                ("p200", 200i64, ""),
+            ] {
+                let tbl = format!("t_{storage}_{tag}");
+                execute_sql(
+                    &engine,
+                    &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"),
+                )
+                .unwrap();
+                let vals: Vec<String> = (1..=prefill).map(|i| format!("({i}, {i})")).collect();
+                execute_sql(
+                    &engine,
+                    &format!("INSERT INTO {tbl} VALUES {}", vals.join(",")),
+                )
+                .unwrap();
+
+                // No explicit `wait_index_ready`: SQL statement itself must wait & enforce.
+                execute_sql(
+                    &engine,
+                    &format!("CREATE UNIQUE INDEX {tbl}_u ON {tbl} {using} (u)"),
+                )
+                .unwrap();
+
+                let dup_ins = execute_sql(&engine, &format!("INSERT INTO {tbl} VALUES (1001, 1)"));
+                assert!(
+                    matches!(dup_ins, Err(rizzdb_core::Error::UniqueViolation { .. })),
+                    "{storage}/{tag}/bg={bg}: duplicate INSERT after CREATE UNIQUE INDEX must fail immediately, got {dup_ins:?}"
+                );
+                if prefill > 1 {
+                    let dup_upd = execute_sql(
+                        &engine,
+                        &format!("UPDATE {tbl} SET u = 1 WHERE id = {prefill}"),
+                    );
+                    assert!(
+                        matches!(dup_upd, Err(rizzdb_core::Error::UniqueViolation { .. })),
+                        "{storage}/{tag}/bg={bg}: duplicate UPDATE after CREATE UNIQUE INDEX must fail immediately, got {dup_upd:?}"
+                    );
+                }
+            }
+
+            // 2. Pre-existing duplicates fail `CREATE UNIQUE INDEX` with `UniqueViolation`,
+            //    drop the index cleanly, and allow retry after deduplication.
+            execute_sql(
+                &engine,
+                &format!(
+                    "CREATE TABLE dups (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"
+                ),
+            )
+            .unwrap();
+            execute_sql(&engine, "INSERT INTO dups VALUES (1, 42), (2, 42)").unwrap();
+            let err = execute_sql(&engine, "CREATE UNIQUE INDEX dups_u ON dups (u)").unwrap_err();
+            assert!(
+                matches!(err, rizzdb_core::Error::UniqueViolation { .. }),
+                "{storage}/bg={bg}: expected UniqueViolation on pre-existing duplicates, got {err:?}"
+            );
+            // Index was cleanly dropped so retrying after removing the duplicate succeeds.
+            let ro = engine.begin_read_only();
+            assert!(
+                ro.index("dups_u").is_none(),
+                "{storage}/bg={bg}: failed unique index must not remain in catalog"
+            );
+            drop(ro);
+            execute_sql(&engine, "DELETE FROM dups WHERE id = 2").unwrap();
+            execute_sql(&engine, "CREATE UNIQUE INDEX dups_u ON dups (u)").unwrap();
+            let dup_after = execute_sql(&engine, "INSERT INTO dups VALUES (3, 42)");
+            assert!(
+                matches!(dup_after, Err(rizzdb_core::Error::UniqueViolation { .. })),
+                "{storage}/bg={bg}: retried unique index must enforce immediately, got {dup_after:?}"
+            );
+
+            // 3. Concurrent writer racing a duplicate during `CREATE UNIQUE INDEX`: either the
+            //    writer fails or `CREATE UNIQUE INDEX` fails with `UniqueViolation` — never both
+            //    succeeding with duplicate rows under a live unique index.
+            if bg {
+                let engine = std::sync::Arc::new(engine);
+                execute_sql(
+                    &engine,
+                    &format!(
+                        "CREATE TABLE race (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"
+                    ),
+                )
+                .unwrap();
+                let vals: Vec<String> = (1..=300i64).map(|i| format!("({i}, {i})")).collect();
+                execute_sql(
+                    &engine,
+                    &format!("INSERT INTO race VALUES {}", vals.join(",")),
+                )
+                .unwrap();
+
+                let eng_w = std::sync::Arc::clone(&engine);
+                let writer = std::thread::spawn(move || {
+                    execute_sql(&eng_w, "INSERT INTO race VALUES (9999, 1)")
+                });
+                let ddl_res = execute_sql(&engine, "CREATE UNIQUE INDEX race_u ON race (u)");
+                let write_res = writer.join().unwrap();
+
+                if ddl_res.is_ok() {
+                    assert!(
+                        write_res.is_err(),
+                        "{storage}: both CREATE UNIQUE INDEX and duplicate INSERT succeeded!"
+                    );
+                    let dup = execute_sql(&engine, "INSERT INTO race VALUES (10000, 1)");
+                    assert!(matches!(
+                        dup,
+                        Err(rizzdb_core::Error::UniqueViolation { .. })
+                    ));
+                } else {
+                    assert!(
+                        matches!(ddl_res, Err(rizzdb_core::Error::UniqueViolation { .. })),
+                        "{storage}: unexpected DDL error: {ddl_res:?}"
+                    );
+                }
+            }
+        }
+    }
+}
