@@ -3,6 +3,7 @@ id: ISS-j1x4
 title: "Silent wrong results: PK-range fast path ignores ORDER BY alias, correlated subquery captures inner column, UNION dedups before type unification"
 status: planned
 priority: P1
+milestone: MS-0028
 depends: []
 created: 2026-12-12
 ---

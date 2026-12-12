@@ -3,6 +3,7 @@ id: ISS-acg9
 title: "CREATE UNIQUE INDEX returns success before validation: duplicates committed, failed index silently dropped"
 status: planned
 priority: P0
+milestone: MS-0028
 depends: []
 created: 2026-12-12
 ---

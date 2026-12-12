@@ -3,6 +3,7 @@ id: ISS-x22a
 title: "Short statements bypass the query memory limit: exponential parser AST and uncapped replace()"
 status: planned
 priority: P0
+milestone: MS-0028
 depends: []
 created: 2026-12-12
 ---

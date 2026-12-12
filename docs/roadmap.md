@@ -13,7 +13,16 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-*(No active milestone; pick the next one from `## Next`.)*
+- [MS-0028 — Architectural hardening, resource bounds, and zero-P0 audit](milestones/0028-architectural-hardening-resource-bounds-and-zero.md):
+  eliminate recurring P0/P1 defect classes structurally — atomic multi-step DDL WAL batching
+  (`ISS-ef80`), synchronous `CREATE UNIQUE INDEX` (`ISS-acg9`), explicit transactional DDL contract
+  (`ISS-vaqg`), linear-time iterative Thompson NFA regex (`ISS-htvw`), non-cloning parser AST +
+  scalar/string memory-pool & per-row cancellation (`ISS-x22a`), atomic bounded `COPY` + unified
+  constraint enforcement (`ISS-xzwx`), resilient accept loops & safe server defaults (`ISS-1mns`),
+  incremental undo-log savepoints (`ISS-3y66`), L1 compaction overlap fix (`ISS-fb58`), SQL
+  binding/fast-path invariants (`ISS-j1x4`), PostgreSQL type bounds / identifier case-folding /
+  `SQLSTATE` (`ISS-6v2t`), structured `ARRAY` & PG semantic parity (`ISS-gann`), and iterative
+  fresh-agent Red-Team audit rounds (`ISS-ppnd`).
 
 ## Next
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):

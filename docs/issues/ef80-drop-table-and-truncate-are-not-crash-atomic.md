@@ -3,6 +3,7 @@ id: ISS-ef80
 title: "DROP TABLE and TRUNCATE are not crash-atomic: SIGKILL leaves the table without some UNIQUE indexes"
 status: planned
 priority: P0
+milestone: MS-0028
 depends: []
 created: 2026-12-12
 ---

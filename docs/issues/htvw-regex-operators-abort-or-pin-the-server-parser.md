@@ -3,6 +3,7 @@ id: ISS-htvw
 title: "Regex operators abort or pin the server: parser stack overflow and uncancellable backtracking"
 status: planned
 priority: P0
+milestone: MS-0028
 depends: []
 created: 2026-12-12
 ---
