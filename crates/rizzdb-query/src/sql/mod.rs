@@ -7,6 +7,7 @@ mod fk;
 mod fts_pushdown;
 mod json_pushdown;
 mod pg_catalog;
+mod regex;
 mod subquery;
 mod vec_expr;
 
