@@ -1308,9 +1308,12 @@ impl CompiledTableConstraints {
             let val = check_finite_float(eval_no_row_expr(expr)?)?;
             if let Value::Text(s) = &val
                 && dt != rizzdb_core::DataType::Text
-                && let Ok(parsed_val) = dt.parse_value(s)
             {
-                return Ok(parsed_val);
+                match dt.parse_assignment_value(s) {
+                    Ok(parsed_val) => return Ok(parsed_val),
+                    Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
+                    Err(_) => {}
+                }
             }
             return val.coerce_numeric_literal(dt);
         }
@@ -1625,9 +1628,12 @@ fn build_table_constraints(
             let v = check_finite_float(eval_no_row_expr(&parsed)?)?;
             if let Value::Text(s) = &v
                 && col.data_type != rizzdb_core::DataType::Text
-                && let Ok(parsed_val) = col.data_type.parse_value(s)
             {
-                parsed_val
+                match col.data_type.parse_assignment_value(s) {
+                    Ok(parsed_val) => parsed_val,
+                    Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
+                    Err(_) => v.coerce_numeric_literal(col.data_type)?,
+                }
             } else {
                 v.coerce_numeric_literal(col.data_type)?
             }

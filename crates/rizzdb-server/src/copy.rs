@@ -1314,7 +1314,7 @@ fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Result<Value> 
             }
             Ok(Value::float(f))
         }
-        other => other.parse_value(text).map_err(|e| match e {
+        other => other.parse_assignment_value(text).map_err(|e| match e {
             Error::InvalidValue { message } => Error::InvalidValue {
                 message: format!("COPY line {line_num}: {message}"),
             },

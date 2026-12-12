@@ -603,7 +603,13 @@ fn eval_aggregate(
         }
     }
     let (out, _) = agg.finish()?;
-    Ok(ResultSet::new(schema.clone(), out.into_iter().collect()))
+    let mut out_schema = schema.clone();
+    if let Some(first) = out.as_ref() {
+        for ((_, dt), col) in out_schema.iter_mut().zip(first.columns()) {
+            *dt = col.data_type();
+        }
+    }
+    Ok(ResultSet::new(out_schema, out.into_iter().collect()))
 }
 
 /// Consolidates batches of `rs`, sorts by `keys`, optionally truncates to `limit`.
