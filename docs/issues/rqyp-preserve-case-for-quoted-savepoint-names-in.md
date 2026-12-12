@@ -3,6 +3,7 @@ id: ISS-rqyp
 title: "Preserve case for quoted savepoint names in rollback and release"
 status: planned
 priority: P0
+milestone: MS-0027
 depends: []
 created: 2026-12-12
 ---

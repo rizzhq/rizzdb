@@ -16,6 +16,14 @@ scripts/records.py issue next                       # what to work on
 _(No active milestone — choose the next milestone from `## Next` below.)_
 
 ## Next
+- [MS-0027 — Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness](milestones/0027-deep-postgresql-compatibility-upstream.md):
+  fix Astra's 2026-12-12 P0 transactional/savepoint defects (`ISS-f3ny`, `ISS-rqyp`), align
+  `DECIMAL` division/rounding/`AVG` (`ISS-4zqk`) and mixed/failed DDL safety (`ISS-fdw8`), pin
+  PG 16 + independent-reader checks + nightly expanded ORM compat (`ISS-xeye`), adopt & adapt
+  upstream PostgreSQL `pg_regress` & `pg_isolation` suites with explicit skip accounting
+  (`ISS-2e9h`, `ISS-4erv`), expand SQLancer NoREC/DQE/JOIN-TLP + `pgwire` SQLsmith fuzzer
+  (`ISS-5ada`), complete Hermitage + Elle-style SI cycle checker (`ISS-ygg4`), and integrate
+  curated official `sqllogictest`/DataFusion/DuckDB corpora + PCI scorecard (`ISS-pajv`).
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
   true per-doc TF BM25 & phrase search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown
   (`ISS-t53m`), and ordered-index + JSON-filter Top-N pushdown & multi-index concurrent checkout

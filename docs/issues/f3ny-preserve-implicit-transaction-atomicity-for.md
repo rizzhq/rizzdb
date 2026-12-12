@@ -3,6 +3,7 @@ id: ISS-f3ny
 title: "Preserve implicit transaction atomicity for pgwire Simple Query batches and Extended Query pipelines"
 status: planned
 priority: P0
+milestone: MS-0027
 depends: []
 created: 2026-12-12
 ---
