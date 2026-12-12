@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm]
+issues: [ISS-b5rm, ISS-fdw8]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -76,3 +76,17 @@ Decision 2 no longer lists tables without `PRIMARY KEY` as a non-goal: RizzDB no
 tables natively via optional `Tree::Keys` (`ADR-0059`), leaving `Tree::Keys` empty and preserving
 `RowId`-based MVCC Snapshot Isolation and multiset SQL semantics without introducing PostgreSQL
 `ctid` or hidden columns.
+
+### 2026-12-12, ISS-fdw8
+
+Decision 2's Layer-2 ORM compatibility for non-transactional catalog DDL inside explicit
+`BEGIN ... COMMIT` blocks is tightened so catalog DDL never silently commits prior DML:
+- When the active explicit transaction has uncommitted DML writes (`Txn::has_writes()`) or active
+  savepoints, catalog DDL (`CREATE`/`DROP`/`ALTER`) is rejected **before** committing anything with
+  `SQLSTATE 25001` (`active_sql_transaction`), transitioning the transaction to aborted (`25P02`) so
+  `ROLLBACK` (or `COMMIT` on an aborted transaction) leaves zero prior DML committed and
+  `ROLLBACK TO SAVEPOINT` recovers cleanly to the savepoint without executing the DDL.
+- When no uncommitted writes and no active savepoints exist (e.g. ORM migration blocks such as
+  `BEGIN; CREATE TABLE ...; CREATE INDEX ...; COMMIT;` or `BEGIN; SELECT ...; CREATE TABLE ...;`),
+  the read-only snapshot is dropped without committing, the auto-commit catalog DDL executes, and a
+  fresh snapshot is opened only if the DDL succeeds.
