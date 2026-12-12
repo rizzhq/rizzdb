@@ -14,7 +14,9 @@ use rizzdb_core::{
 use crate::reader::Reader;
 use crate::{AggFunc, Order, ResultSet};
 
-use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
+use super::parser::{
+    ColRef, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr,
+};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -112,6 +114,9 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
             .any(|g| !matches!(g, SqlExpr::Column(_)))
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
         || select.having.as_ref().is_some_and(expr_needs_row_eval)
+        || select.joins.iter().any(|j| {
+            j.kind == crate::JoinKind::Inner && j.on.as_ref().is_some_and(expr_needs_row_eval)
+        })
         || select
             .order_by
             .iter()
@@ -2434,8 +2439,10 @@ fn exec_scan_with_exprs(
     }
 
     let scan_schema = build_scan_schema(reader, select)?;
-    let (pushable_filter, post_filter) =
+    let (pushable_filter, where_post) =
         split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
+    let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
+    let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
     let mut extra_cols = Vec::new();
     collect_order_by_cols(select, &mut extra_cols);
@@ -2450,7 +2457,7 @@ fn exec_scan_with_exprs(
         distinct: false,
         items: base_items,
         from: select.from.clone(),
-        joins: select.joins.clone(),
+        joins: base_joins,
         filter: pushable_filter,
         group_by: Vec::new(),
         having: None,
@@ -2771,6 +2778,9 @@ fn exec_agg_with_exprs(
     if !all_plain_aggs
         || !all_plain_group_by
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
+        || select.joins.iter().any(|j| {
+            j.kind == crate::JoinKind::Inner && j.on.as_ref().is_some_and(expr_needs_row_eval)
+        })
         || select_has_non_coercible_mixed_cmp(reader, select)
     {
         return exec_agg_from_rows(reader, select, &aggs, exec_plain);
@@ -3018,8 +3028,10 @@ fn exec_agg_from_rows(
     }
 
     let scan_schema = build_scan_schema(reader, select)?;
-    let (pushable_filter, post_filter) =
+    let (pushable_filter, where_post) =
         split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
+    let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
+    let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
     let mut extra_cols: Vec<ColRef> = Vec::new();
     for expr in &select.group_by {
@@ -3038,7 +3050,7 @@ fn exec_agg_from_rows(
         distinct: false,
         items: base_items,
         from: select.from.clone(),
-        joins: select.joins.clone(),
+        joins: base_joins,
         filter: pushable_filter,
         group_by: Vec::new(),
         having: None,
@@ -3922,6 +3934,33 @@ pub(super) fn split_pushable_filter_with_schema(
         }
     }
     (combine_sql_and(plain), combine_sql_and(post))
+}
+
+fn split_complex_inner_join_on(
+    joins: &[JoinClause],
+    schema: &[(String, String, DataType)],
+) -> (Vec<JoinClause>, Option<SqlExpr>) {
+    let mut out_joins = Vec::with_capacity(joins.len());
+    let mut post_parts = Vec::new();
+    for jc in joins {
+        if jc.kind == crate::JoinKind::Inner
+            && let Some(on_expr) = jc.on.as_ref()
+        {
+            let (plain_on, post_on) = split_pushable_filter_with_schema(Some(on_expr), schema);
+            if let Some(p) = post_on {
+                post_parts.push(p);
+                out_joins.push(JoinClause {
+                    kind: jc.kind,
+                    table: jc.table.clone(),
+                    on: plain_on,
+                    natural: jc.natural,
+                });
+                continue;
+            }
+        }
+        out_joins.push(jc.clone());
+    }
+    (out_joins, combine_sql_and(post_parts))
 }
 
 fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {

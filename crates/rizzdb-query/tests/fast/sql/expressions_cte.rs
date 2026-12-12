@@ -3179,3 +3179,56 @@ fn pg_regress_scalar_string_math_and_composite_pk_compat() {
         );
     }
 }
+
+#[test]
+fn inner_join_complex_on_expression_compat() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(0)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE seq_t (id BIGINT PRIMARY KEY, grp BIGINT, tag TEXT) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO seq_t VALUES \
+             (0, 0, 'a'), (1, 1, 'b'), (2, 0, 'c'), (3, 1, 'd'), (4, 0, 'e'), (5, 1, 'f')",
+        )
+        .unwrap();
+
+        // Plain scan with arithmetic residual predicate in INNER JOIN ON.
+        let joined = query_rows(
+            &engine,
+            "SELECT a.id, b.id, a.grp \
+             FROM seq_t a INNER JOIN seq_t b ON a.grp = b.grp AND b.id = a.id + 2 \
+             ORDER BY a.id",
+        );
+        assert_eq!(
+            joined,
+            vec![
+                vec![Value::Int64(0), Value::Int64(2), Value::Int64(0)],
+                vec![Value::Int64(1), Value::Int64(3), Value::Int64(1)],
+                vec![Value::Int64(2), Value::Int64(4), Value::Int64(0)],
+                vec![Value::Int64(3), Value::Int64(5), Value::Int64(1)],
+            ]
+        );
+
+        // Grouped aggregate over INNER JOIN with arithmetic ON predicate.
+        let agg = query_rows(
+            &engine,
+            "SELECT a.grp, COUNT(*), SUM(b.id) \
+             FROM seq_t a INNER JOIN seq_t b ON a.grp = b.grp AND b.id = a.id + 2 \
+             GROUP BY a.grp ORDER BY a.grp",
+        );
+        assert_eq!(
+            agg,
+            vec![
+                vec![Value::Int64(0), Value::Int64(2), Value::Int64(6)],
+                vec![Value::Int64(1), Value::Int64(2), Value::Int64(8)],
+            ]
+        );
+    }
+}

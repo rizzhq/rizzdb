@@ -319,14 +319,83 @@ class PgRegressRunnerTest(unittest.TestCase):
 
         # Every checked-in tests/pg_regress/*.sql file must parse cleanly and pass skip validation.
         regress_dir = REPO_ROOT / "tests" / "pg_regress"
-        files = sorted(regress_dir.glob("*.sql"))
-        self.assertGreaterEqual(len(files), 22)
+        files = sorted(p for p in regress_dir.glob("*.sql") if not p.name.startswith("_"))
+        self.assertGreaterEqual(len(files), 31)
         all_tags = []
         for f in files:
             rf = runner.parse_pg_regress_file(f)
             self.assertGreater(len(rf.steps), 0, f"{f.name} has no SQL statements")
             all_tags.extend(rf.skip_tags)
         runner.validate_skip_tags(all_tags, REPO_ROOT)
+
+
+class PgIsolationRunnerTest(unittest.TestCase):
+    def test_parse_isolation_spec_and_directives(self) -> None:
+        iso = _MOD.pg_isolation_runner
+        spec_text = """
+        # @skip[non-goal:read-committed-row-locks]: pessimistic row locks
+        setup
+        {
+          CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT);
+          INSERT INTO t VALUES (1, 10);
+        }
+        teardown { DROP TABLE IF EXISTS t; }
+        session s1
+        step s1b { BEGIN; }
+        step s1u { UPDATE t SET v = 20 WHERE id = 1; }
+        step s1c { COMMIT; }
+        session s2
+        step s2b { BEGIN; }
+        step s2u { UPDATE t SET v = 30 WHERE id = 1; }
+        step s2c { COMMIT; }
+        # @pg_compare
+        # @expect s2c=ERR:40001
+        # @verify SELECT id, v FROM t ORDER BY id == [[1, 20]]
+        permutation s1b s2b s1u s2u s1c s2c
+        """
+        sp = iso.parse_isolation_spec_text(spec_text, filename="sample.spec")
+        self.assertEqual(len(sp.setup), 2)
+        self.assertEqual(len(sp.teardown), 1)
+        self.assertEqual(set(sp.sessions.keys()), {"s1", "s2"})
+        self.assertEqual(len(sp.permutations), 1)
+        perm = sp.permutations[0]
+        self.assertTrue(perm.pg_compare)
+        self.assertEqual(perm.expects, {"s2c": ["ERR:40001"]})
+        self.assertEqual(perm.verifies, [("SELECT id, v FROM t ORDER BY id", [[1, 20]])])
+        self.assertEqual(len(sp.skip_tags), 1)
+
+    def test_parse_isolation_spec_validation_errors(self) -> None:
+        iso = _MOD.pg_isolation_runner
+        with self.assertRaises(ValueError):
+            iso.parse_isolation_spec_text("# @skip[bad:x]: nope\n", "bad.spec")
+        with self.assertRaises(ValueError):
+            iso.parse_isolation_spec_text(
+                "session s1\nstep a { SELECT 1; }\npermutation a missing\n",
+                "bad.spec",
+            )
+        with self.assertRaises(ValueError):
+            iso.parse_isolation_spec_text(
+                "session s1\nstep a { SELECT 1; }\n# @expect b=OK\npermutation a\n",
+                "bad.spec",
+            )
+
+    def test_match_expect_token_and_repo_specs(self) -> None:
+        iso = _MOD.pg_isolation_runner
+        self.assertTrue(iso.match_expect_token(("OK", None), "OK"))
+        self.assertFalse(iso.match_expect_token(("ERR", ("40001", "conflict")), "OK"))
+        self.assertTrue(iso.match_expect_token(("ERR", ("40001", "conflict")), "ERR:40001"))
+        self.assertFalse(iso.match_expect_token(("ERR", ("23503", "fk")), "ERR:40001"))
+        self.assertTrue(iso.match_expect_token(("OK", [(1, "a")]), 'OK:[[1, "a"]]'))
+
+        iso_dir = REPO_ROOT / "tests" / "pg_isolation"
+        specs = sorted(iso_dir.glob("*.spec"))
+        self.assertGreaterEqual(len(specs), 7)
+        all_tags = []
+        for s in specs:
+            sp = iso.parse_isolation_spec_file(s)
+            self.assertGreater(len(sp.permutations), 0, f"{s.name} has no permutations")
+            all_tags.extend(sp.skip_tags)
+        _MOD.pg_regress_runner.validate_skip_tags(all_tags, REPO_ROOT)
 
 
 if __name__ == "__main__":

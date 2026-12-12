@@ -46,6 +46,7 @@ ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire")
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pg_isolation_runner
 import pg_regress_runner
 
 
@@ -786,7 +787,14 @@ def run_tlp_4way(
     return res
 
 
-def run_isolation(psycopg_mod: Any, rizz_dsn: str) -> SuiteResult:
+def run_isolation(
+    psycopg_mod: Any,
+    rizz_dsn: str,
+    *,
+    tuple_row: Any = None,
+    pg_dsn: str | None = None,
+    iso_dir: Path | None = None,
+) -> SuiteResult:
     res = SuiteResult(name="isolation")
     t0 = time.monotonic()
 
@@ -1037,6 +1045,22 @@ def run_isolation(psycopg_mod: Any, rizz_dsn: str) -> SuiteResult:
                         f"state={second_state!r} (expected {expected_state!r}), "
                         f"dangling={dangling}, parents={parents}, children={children}",
                     )
+
+    iso_root = iso_dir if iso_dir is not None else (ROOT / "tests" / "pg_isolation")
+    if iso_root.is_dir() and pg_dsn is not None and tuple_row is not None:
+        spec_outcomes = pg_isolation_runner.run_pg_isolation_suite(
+            iso_root,
+            psycopg_mod,
+            tuple_row,
+            pg_dsn,
+            rizz_dsn,
+            compare_query_outcome,
+            norm_rows,
+            res,
+            ROOT,
+        )
+        res.details["pg_isolation_specs"] = [asdict(so) for so in spec_outcomes]
+        res.details["pg_isolation_skipped_tags"] = sum(so.skipped for so in spec_outcomes)
 
     res.duration_s = time.monotonic() - t0
     return res
@@ -1495,7 +1519,12 @@ def main(argv: list[str] | None = None) -> int:
                     num_queries=args.tlp_queries,
                 )
             elif name == "isolation":
-                r = run_isolation(psycopg, rizz.dsn())
+                r = run_isolation(
+                    psycopg,
+                    rizz.dsn(),
+                    tuple_row=tuple_row,
+                    pg_dsn=pg.dsn(),
+                )
             elif name == "pgwire":
                 r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
             else:
@@ -1509,6 +1538,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"    pg_regress/{fo['file']:20s}  "
                     f"passed={fo['passed']:3d}  skipped={fo['skipped']:2d}  "
                     f"failed={fo['failed']:2d}  layouts={layouts_s}"
+                )
+            for so in r.details.get("pg_isolation_specs", []):
+                layouts_s = ",".join(so["layouts"])
+                print(
+                    f"    pg_isolation/{so['file']:28s}  "
+                    f"passed={so['passed']:3d}  skipped={so['skipped']:2d}  "
+                    f"failed={so['failed']:2d}  layouts={layouts_s}"
                 )
             for msg in r.failures[:10]:
                 print(f"    FAIL: {msg}")
