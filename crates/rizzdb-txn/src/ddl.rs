@@ -137,12 +137,6 @@ impl EngineInner {
         let (def, index_defs, version) = {
             let store = section.catalog.clone();
             let latest = store.catalog.latest_catalog_version();
-            if store.catalog.table_by_name(latest, &input.name).is_ok() {
-                if if_not_exists {
-                    return Ok(None);
-                }
-                return Err(Error::TableExists { name: input.name });
-            }
             let id = TableId::new(u32::try_from(store.catalog.table_count()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
@@ -175,6 +169,12 @@ impl EngineInner {
                 constraints,
             };
             def.validate()?;
+            if store.catalog.table_by_name(latest, &def.name).is_ok() {
+                if if_not_exists {
+                    return Ok(None);
+                }
+                return Err(Error::TableExists { name: def.name });
+            }
             // A column-primary name under a reference engine, checked after schema and name
             // validation.
             if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
