@@ -445,5 +445,111 @@ class SqlancerOraclesTest(unittest.TestCase):
         self.assertEqual(args.sqlsmith_queries, 30)
 
 
+class ElleCycleDetectorTest(unittest.TestCase):
+    def test_accepts_valid_si_and_g2_item_write_skew(self) -> None:
+        he = _MOD.hermitage_elle
+        # Valid sequential + concurrent SI history including G2-item (2 rw edges: T2 -rw-> T3 -rw-> T2).
+        txns = [
+            he.TxnRecord(1, True, [he.TxnOp("append", 1, 10), he.TxnOp("append", 2, 20)]),
+            he.TxnRecord(
+                2,
+                True,
+                [he.TxnOp("r", 1, [10]), he.TxnOp("r", 2, [20]), he.TxnOp("append", 1, 11)],
+            ),
+            he.TxnRecord(
+                3,
+                True,
+                [he.TxnOp("r", 1, [10]), he.TxnOp("r", 2, [20]), he.TxnOp("append", 2, 21)],
+            ),
+            # Aborted txn whose writes do NOT appear anywhere.
+            he.TxnRecord(4, False, [he.TxnOp("append", 1, 99)]),
+        ]
+        rep = he.verify_elle_si_history(txns, {1: [10, 11], 2: [20, 21]})
+        self.assertTrue(rep.ok, rep.violations)
+        self.assertEqual(rep.committed_txns, 3)
+        self.assertEqual(rep.aborted_txns, 1)
+        self.assertGreaterEqual(rep.edges["rw"], 2)
+
+    def test_catches_g0_dirty_write_cycle(self) -> None:
+        he = _MOD.hermitage_elle
+        # T1 writes before T2 on key 1 (T1 -ww-> T2), T2 writes before T1 on key 2 (T2 -ww-> T1).
+        txns = [
+            he.TxnRecord(1, True, [he.TxnOp("append", 1, 11), he.TxnOp("append", 2, 12)]),
+            he.TxnRecord(2, True, [he.TxnOp("append", 1, 21), he.TxnOp("append", 2, 22)]),
+        ]
+        rep = he.verify_elle_si_history(txns, {1: [11, 21], 2: [22, 12]})
+        self.assertFalse(rep.ok)
+        self.assertTrue(any("G0/G1c cycle" in v for v in rep.violations), rep.violations)
+
+    def test_catches_g1a_aborted_and_savepoint_read(self) -> None:
+        he = _MOD.hermitage_elle
+        txns = [
+            he.TxnRecord(1, False, [he.TxnOp("append", 1, 999)]),
+            he.TxnRecord(2, True, [he.TxnOp("r", 1, [999])]),
+        ]
+        rep = he.verify_elle_si_history(txns, {1: []})
+        self.assertFalse(rep.ok)
+        self.assertTrue(any("G1a" in v for v in rep.violations), rep.violations)
+
+        # Savepoint rolled-back append leaked into another txn's read.
+        txns_sp = [
+            he.TxnRecord(1, True, [he.TxnOp("append", 1, 10)], rolled_back_appends=[(1, 555)]),
+            he.TxnRecord(2, True, [he.TxnOp("r", 1, [555])]),
+        ]
+        rep_sp = he.verify_elle_si_history(txns_sp, {1: [10]})
+        self.assertFalse(rep_sp.ok)
+        self.assertTrue(any("G1a" in v for v in rep_sp.violations), rep_sp.violations)
+
+    def test_catches_g1b_intermediate_read(self) -> None:
+        he = _MOD.hermitage_elle
+        txns = [
+            he.TxnRecord(1, True, [he.TxnOp("append", 1, 10), he.TxnOp("append", 1, 11)]),
+            he.TxnRecord(2, True, [he.TxnOp("r", 1, [10])]),
+        ]
+        rep = he.verify_elle_si_history(txns, {1: [10, 11]})
+        self.assertFalse(rep.ok)
+        self.assertTrue(any("G1b" in v for v in rep.violations), rep.violations)
+
+    def test_catches_g1c_circular_information_flow(self) -> None:
+        he = _MOD.hermitage_elle
+        # T1 reads T2's write on k=2 (T2 -wr-> T1), T2 reads T1's write on k=1 (T1 -wr-> T2).
+        txns = [
+            he.TxnRecord(1, True, [he.TxnOp("append", 1, 10), he.TxnOp("r", 2, [20])]),
+            he.TxnRecord(2, True, [he.TxnOp("append", 2, 20), he.TxnOp("r", 1, [10])]),
+        ]
+        rep = he.verify_elle_si_history(txns, {1: [10], 2: [20]})
+        self.assertFalse(rep.ok)
+        self.assertTrue(any("G0/G1c cycle" in v for v in rep.violations), rep.violations)
+
+    def test_catches_g_sia_and_g_sib_and_p4(self) -> None:
+        he = _MOD.hermitage_elle
+        # G-SIa (read skew): T1 reads [] on k=1 (T1 -rw-> T2), T2 writes k=1 and k=2, T1 reads [20] on k=2 (T2 -wr-> T1).
+        txns_sia = [
+            he.TxnRecord(1, True, [he.TxnOp("r", 1, []), he.TxnOp("r", 2, [20])]),
+            he.TxnRecord(2, True, [he.TxnOp("append", 1, 10), he.TxnOp("append", 2, 20)]),
+        ]
+        rep_sia = he.verify_elle_si_history(txns_sia, {1: [10], 2: [20]})
+        self.assertFalse(rep_sia.ok)
+        self.assertTrue(any("G-SIa/G-SIb" in v for v in rep_sia.violations), rep_sia.violations)
+
+        # G-SIb (missed update): T1 reads [] on k=1 (T1 -rw-> T2), T2 writes 10 then T1 writes 11 (T2 -ww-> T1).
+        txns_sib = [
+            he.TxnRecord(1, True, [he.TxnOp("r", 1, []), he.TxnOp("append", 1, 11)]),
+            he.TxnRecord(2, True, [he.TxnOp("append", 1, 10)]),
+        ]
+        rep_sib = he.verify_elle_si_history(txns_sib, {1: [10, 11]})
+        self.assertFalse(rep_sib.ok)
+        self.assertTrue(any("G-SIa/G-SIb" in v for v in rep_sib.violations), rep_sib.violations)
+
+        # P4 (lost committed write): T1 committed 10, missing from final state.
+        txns_p4 = [
+            he.TxnRecord(1, True, [he.TxnOp("append", 1, 10)]),
+            he.TxnRecord(2, True, [he.TxnOp("append", 1, 20)]),
+        ]
+        rep_p4 = he.verify_elle_si_history(txns_p4, {1: [20]})
+        self.assertFalse(rep_p4.ok)
+        self.assertTrue(any("P4/LostWrite" in v for v in rep_p4.violations), rep_p4.violations)
+
+
 if __name__ == "__main__":
     unittest.main()

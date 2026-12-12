@@ -46,6 +46,7 @@ ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire", "sqlsmith")
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hermitage_elle
 import pg_isolation_runner
 import pg_regress_runner
 import sqlancer_oracles
@@ -825,6 +826,8 @@ def run_isolation(
     tuple_row: Any = None,
     pg_dsn: str | None = None,
     iso_dir: Path | None = None,
+    server_bin: Path | None = None,
+    seed: int = 20261211,
 ) -> SuiteResult:
     res = SuiteResult(name="isolation")
     t0 = time.monotonic()
@@ -1076,6 +1079,17 @@ def run_isolation(
                         f"state={second_state!r} (expected {expected_state!r}), "
                         f"dangling={dangling}, parents={parents}, children={children}",
                     )
+
+    hermitage_elle.run_hermitage_suite(psycopg_mod, rizz_dsn, res)
+    hermitage_elle.run_elle_pgwire_workload(
+        psycopg_mod,
+        rizz_dsn,
+        server_bin,
+        free_port,
+        wait_port,
+        res,
+        seed=seed,
+    )
 
     iso_root = iso_dir if iso_dir is not None else (ROOT / "tests" / "pg_isolation")
     if iso_root.is_dir() and pg_dsn is not None and tuple_row is not None:
@@ -1561,6 +1575,8 @@ def main(argv: list[str] | None = None) -> int:
                     rizz.dsn(),
                     tuple_row=tuple_row,
                     pg_dsn=pg.dsn(),
+                    server_bin=args.server_bin,
+                    seed=args.seed,
                 )
             elif name == "pgwire":
                 r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
