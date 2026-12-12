@@ -91,6 +91,40 @@ impl EngineInner {
         storage_override: Option<rizzdb_core::TableStorage>,
         constraints: rizzdb_core::TableConstraints,
     ) -> Result<(TableId, Timestamp)> {
+        self.create_table_with_unique_indexes(
+            input,
+            storage_override,
+            constraints,
+            Vec::new(),
+            false,
+        )
+        .map(|opt| opt.expect("if_not_exists == false always creates or errors"))
+    }
+
+    /// Creates a table together with zero or more initially-ready unique ordered indexes in a
+    /// single drained `CommitSection`, single WAL record (`CatalogChange::CreateTable` when
+    /// `unique_indexes` is empty, `CatalogChange::CreateTableWithIndexes` otherwise, ADR-0056
+    /// amendment), single fsync, and single `catalog.swap`.
+    ///
+    /// When `if_not_exists` is `true` and a live table with `input.name` already exists, returns
+    /// `Ok(None)` without modifying the catalog. Index-name collisions on a newly created table
+    /// always return `Err(Error::TableExists { .. })` (even when `if_not_exists` is `true`),
+    /// leaving neither a visible table nor any stray indexes.
+    ///
+    /// # Errors
+    ///
+    /// `TableExists` (table name taken when `!if_not_exists`, or any unique index name collides
+    /// with a live index or another constraint in the same statement), `InvalidSchema`,
+    /// `UnknownTable` (missing external FK parent), `Unsupported`, `Poisoned`,
+    /// `CommitOutcomeUnknown`.
+    pub fn create_table_with_unique_indexes(
+        &self,
+        input: TableDefInput,
+        storage_override: Option<rizzdb_core::TableStorage>,
+        constraints: rizzdb_core::TableConstraints,
+        unique_indexes: Vec<(String, Vec<ColumnId>)>,
+        if_not_exists: bool,
+    ) -> Result<Option<(TableId, Timestamp)>> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -99,9 +133,16 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let mut constraints = constraints;
-        // The section's snapshot for the id, version and name check (stable: DDL drains).
-        let (def, version) = {
+        // The section's snapshot for the id, version and name checks (stable: DDL drains).
+        let (def, index_defs, version) = {
             let store = section.catalog.clone();
+            let latest = store.catalog.latest_catalog_version();
+            if store.catalog.table_by_name(latest, &input.name).is_ok() {
+                if if_not_exists {
+                    return Ok(None);
+                }
+                return Err(Error::TableExists { name: input.name });
+            }
             let id = TableId::new(u32::try_from(store.catalog.table_count()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
@@ -134,20 +175,71 @@ impl EngineInner {
                 constraints,
             };
             def.validate()?;
-            let latest = store.catalog.latest_catalog_version();
-            if store.catalog.table_by_name(latest, &def.name).is_ok() {
-                return Err(Error::TableExists { name: def.name });
+            // A column-primary name under a reference engine, checked after schema and name
+            // validation.
+            if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
+                return Err(lsm_unsupported(&def.name));
             }
-            // Re-validate external foreign keys atomically inside `committer_section` against
-            // `latest` so concurrent `DROP TABLE` / `TRUNCATE` / `DROP INDEX` cannot leave a
-            // newly created table pointing at a dropped parent or unindexed column (ADR-0017).
+            // Validate all inline unique indexes and reserve their IDs/names atomically before
+            // touching the WAL so any collision or schema error leaves nothing behind.
+            let base_idx = store.catalog.indexes.len();
+            let mut index_defs: Vec<IndexDef> = Vec::with_capacity(unique_indexes.len());
+            let mut seen_names = std::collections::BTreeSet::new();
+            for (offset, (idx_name, cols)) in unique_indexes.into_iter().enumerate() {
+                let idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
+                    Error::InvalidSchema {
+                        message: "too many indexes".to_owned(),
+                    }
+                })?);
+                let desc = vec![false; cols.len()];
+                let idx_def = IndexDef {
+                    id: idx_id,
+                    name: idx_name,
+                    table: id,
+                    kind: rizzdb_core::IndexKind::Ordered {
+                        columns: cols,
+                        desc,
+                        unique: true,
+                    },
+                };
+                idx_def.validate(&def)?;
+                if !seen_names.insert(idx_def.name.clone())
+                    || store.catalog.indexes.iter().any(|e| {
+                        e.def.name == idx_def.name && !store.catalog.index_dropped(latest, e.def.id)
+                    })
+                {
+                    return Err(Error::TableExists { name: idx_def.name });
+                }
+                index_defs.push(idx_def);
+            }
+            // Re-validate foreign keys atomically inside `committer_section` against `latest`
+            // (and against `index_defs` for self-references) so concurrent `DROP TABLE` /
+            // `TRUNCATE` / `DROP INDEX` cannot leave a newly created table pointing at a dropped
+            // parent or unindexed column (ADR-0017).
             for fk in &def.constraints.foreign_keys {
+                let mut target_sorted = fk.parent_columns.clone();
+                target_sorted.sort();
                 if fk.parent_table == id {
+                    let mut pk_sorted = def.primary_key.clone();
+                    pk_sorted.sort();
+                    let matches_pk = def.has_primary_key() && pk_sorted == target_sorted;
+                    let matches_unique = !matches_pk
+                        && index_defs.iter().any(|ix| {
+                            let mut cols = ix.columns().to_vec();
+                            cols.sort();
+                            cols == target_sorted
+                        });
+                    if !matches_pk && !matches_unique {
+                        return Err(Error::InvalidSchema {
+                            message: format!(
+                                "foreign key on {:?} requires a primary key or unique index on referenced columns",
+                                def.name
+                            ),
+                        });
+                    }
                     continue;
                 }
                 let parent_def = store.catalog.table_def(latest, fk.parent_table)?;
-                let mut target_sorted = fk.parent_columns.clone();
-                target_sorted.sort();
                 let mut pk_sorted = parent_def.primary_key.clone();
                 pk_sorted.sort();
                 let matches_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
@@ -174,27 +266,26 @@ impl EngineInner {
                     });
                 }
             }
-            // A column-primary name under a reference engine, checked after schema and name
-            // validation.
-            if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
-                return Err(lsm_unsupported(&def.name));
-            }
-            (def, store.catalog.latest_catalog_version().next())
+            (def, index_defs, latest.next())
         };
         let id = def.id;
         let commit_ts = section.durable.meta().visible_ts.next();
-        let record = CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change: CatalogChange::CreateTable(def.clone()),
+        let change = if index_defs.is_empty() {
+            CatalogChange::CreateTable(def.clone())
+        } else {
+            CatalogChange::CreateTableWithIndexes {
+                table: def.clone(),
+                indexes: index_defs.clone(),
+            }
         };
-        self.ddl_append(&mut section, &Record::Catalog(record), "create_table")?;
-        let published = Record::Catalog(CatalogRecord {
+        let record = Record::Catalog(CatalogRecord {
             commit_ts,
             catalog_version: version,
-            change: CatalogChange::CreateTable(def.clone()),
+            change,
         });
-        section.push_history(&published);
+        self.ddl_append(&mut section, &record, "create_table")?;
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        section.push_history(&record);
         let table = Self::new_authority(
             &self.config,
             &self.locks,
@@ -209,7 +300,14 @@ impl EngineInner {
         if let Some(storage) = table.storage() {
             storage.start_storage();
         }
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        for idx in &index_defs {
+            if let Err(e) = table.sink.index_added(idx, &def, commit_ts) {
+                self.poison();
+                return Err(e);
+            }
+            table.sink.index_backfilled(idx.id);
+            table.sink.set_index_complete(idx.id);
+        }
         let previous = self.publish_ddl(
             &mut section,
             commit_ts,
@@ -222,9 +320,22 @@ impl EngineInner {
                     },
                     table,
                 );
+                for idx in index_defs {
+                    let idx_id = idx.id;
+                    next.catalog.add_index(IndexEntry {
+                        commit_ts,
+                        version,
+                        def: idx,
+                    });
+                    next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                        commit_ts,
+                        version,
+                        change: crate::catalog::Lifecycle::IndexReady(idx_id),
+                    });
+                }
             },
             |section| {
-                section.publish(&published, &[]);
+                section.publish(&record, &[]);
             },
         );
         drop(section);
@@ -232,7 +343,7 @@ impl EngineInner {
         if is_lsm {
             self.spawn_storage_task(id);
         }
-        Ok((id, commit_ts))
+        Ok(Some((id, commit_ts)))
     }
 
     /// Adds a column with a default (auto-commit DDL, ADR-0020): rows stored before read

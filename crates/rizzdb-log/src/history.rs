@@ -134,7 +134,8 @@ impl CatalogHistory {
         validate_meta(&view, &wrapped)?;
         self.current.apply(&wrapped);
         let changed = match &record.change {
-            CatalogChange::CreateTable(def) => Some(def.id),
+            CatalogChange::CreateTable(def)
+            | CatalogChange::CreateTableWithIndexes { table: def, .. } => Some(def.id),
             CatalogChange::AlterTable { table, .. } => Some(*table),
             _ => None,
         };

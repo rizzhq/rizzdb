@@ -245,6 +245,16 @@ impl DurableState {
                     CatalogChange::CreateTable(def) => {
                         self.tables.insert(def.id, TableState::new(def.clone(), ts));
                     }
+                    CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                        self.tables
+                            .insert(table.id, TableState::new(table.clone(), ts));
+                        for idx in indexes {
+                            self.indexes.insert(idx.id, (idx.clone(), ts));
+                            if idx.is_ordered() {
+                                self.lifecycle.index_ready.insert(idx.id, ts);
+                            }
+                        }
+                    }
                     CatalogChange::CreateIndex(def) => {
                         self.indexes.insert(def.id, (def.clone(), ts));
                     }

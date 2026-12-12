@@ -921,6 +921,16 @@ fn replay_record(
                 CatalogChange::CreateTable(def) => {
                     target.create_table(def, ts).map_err(RecordFailure::Fatal)?;
                 }
+                CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                    target
+                        .create_table(table, ts)
+                        .map_err(RecordFailure::Fatal)?;
+                    for idx in indexes {
+                        if idx.is_ordered() {
+                            target.create_index(idx, ts).map_err(RecordFailure::Fatal)?;
+                        }
+                    }
+                }
                 CatalogChange::AlterTable { table, .. } => {
                     let (def, _) = history
                         .table_at(*table, ts)
