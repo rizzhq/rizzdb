@@ -2185,6 +2185,14 @@ fn execute_prepared_sql(
             message: "DDL cannot run inside an implicit transaction block".to_owned(),
         });
     }
+    if prepared.is_catalog_ddl()
+        && state.in_explicit_transaction()
+        && (!state.savepoints.is_empty() || state.txn.as_ref().is_some_and(OwnedTxn::has_writes))
+    {
+        return Err(Error::InvalidQuery {
+            message: "DDL cannot run inside a transaction block with uncommitted writes or active savepoints".to_owned(),
+        });
+    }
     if implicit_eligible && state.txn_mode == TxnMode::None && prepared.is_dml() {
         state.begin_implicit_txn()?;
     }
@@ -2195,12 +2203,14 @@ fn execute_prepared_sql(
     let run = || {
         let mut exec = || {
             if prepared.is_catalog_ddl() && state.in_explicit_transaction() {
-                state.savepoints.clear();
-                if let Some(tx) = state.txn.take() {
-                    tx.commit()?;
-                }
+                // No uncommitted writes and no active savepoints (verified above, ADR-0058):
+                // drop the read-only snapshot without committing anything before running
+                // auto-commit catalog DDL, and only refresh the snapshot if the DDL succeeds.
+                drop(state.txn.take());
                 let res = prepared.execute(&state.engine, params);
-                state.txn = Some(state.session.begin()?);
+                if res.is_ok() {
+                    state.txn = Some(state.session.begin()?);
+                }
                 res
             } else if let Some(tx) = state.txn.as_mut() {
                 prepared.execute_in_txn(tx, params)
