@@ -78,9 +78,15 @@ PostgreSQL ORMs on the same database:
 | Full-text search | `CREATE INDEX ... USING FULLTEXT (text_col, json_col)`, `fts_match('...')`, `MATCH (...) AGAINST (...)`, `bm25()` | Disk-backed Block-Max WAND search + BM25 ranking ([ADR-0052](adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md)) |
 | Online maintenance & backup | `CHECKPOINT`, `COMPACT`, `BACKUP TO '...'` | Explicit durability/compaction/online backup (gated on pgwire by `--allow-maintenance`, [ADR-0054](adr/0054-sql-checkpoint-and-compact-maintenance.md)) |
 
-## 6. Verified ORM & Client Compatibility
+## 6. Verified ORM, Client & Live PostgreSQL 16 Compatibility
 
-Repeatable live-server harness: `scripts/verify-orm-compat.py` (last verified in `ISS-gfb5` against
-release `rizzdb-server`: **149 passed, 43 skipped, 0 failed** across unmodified upstream
-`sqlalchemy.testing.suite`, SQLAlchemy 2.x ORM + `inspect()`, Drizzle ORM 0.45, Rust `sqlx::PgPool`,
-`psql 16`, and `psycopg 3.3` + `psycopg_pool`).
+- **ORM & client harness:** `scripts/verify-orm-compat.py` (verified against release
+  `rizzdb-server`: **149 passed, 43 skipped, 0 failed** across unmodified upstream
+  `sqlalchemy.testing.suite`, SQLAlchemy 2.x ORM + `inspect()`, Drizzle ORM 0.45, Rust
+  `sqlx::PgPool`, `psql 16`, and `psycopg 3.3` + `psycopg_pool`).
+- **Live PostgreSQL 16 differential & isolation harness:** `scripts/verify-pg-compat.py` (run in
+  `.github/workflows/nightly.yml` job `pg-compat`) launches an isolated temporary PostgreSQL 16
+  instance alongside `rizzdb-server` and enforces 0 failures across curated `pg_regress`
+  differential (`row` & `column`), `--seed`-reproducible SQLancer TLP + 4-way differential,
+  Hermitage + concurrent FK/UNIQUE/`ON CONFLICT`/`SAVEPOINT` isolation, and `pgwire` binary /
+  `25P02` / `SQLSTATE` parity.

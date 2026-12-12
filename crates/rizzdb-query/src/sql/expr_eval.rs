@@ -456,19 +456,25 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
                 }
                 Ok(Value::Int64(x as i64))
             }
-            Value::Text(s) => s
-                .trim()
-                .parse::<i64>()
-                .map(Value::Int64)
-                .map_err(|_| invalid(format!("invalid integer in CAST: {:?}", s.as_ref()))),
+            Value::Text(s) => {
+                s.trim()
+                    .parse::<i64>()
+                    .map(Value::Int64)
+                    .map_err(|_| Error::InvalidValue {
+                        message: format!("invalid integer in CAST: {:?}", s.as_ref()),
+                    })
+            }
             Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Int64(n)) => Ok(Value::Int64(n)),
-                Some(Value::Text(s)) => s
-                    .trim()
-                    .parse::<i64>()
-                    .map(Value::Int64)
-                    .map_err(|_| invalid(format!("invalid integer in CAST: {:?}", s.as_ref()))),
+                Some(Value::Text(s)) => {
+                    s.trim()
+                        .parse::<i64>()
+                        .map(Value::Int64)
+                        .map_err(|_| Error::InvalidValue {
+                            message: format!("invalid integer in CAST: {:?}", s.as_ref()),
+                        })
+                }
                 _ => Err(invalid(format!("cannot CAST JSON {} to INT", j.as_str()))),
             },
             other => Err(invalid(format!(
@@ -480,12 +486,13 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
             Value::Float64(f) => Ok(Value::Float64(f)),
             Value::Int64(n) => Ok(Value::float(n as f64)),
             Value::Text(s) => {
-                let f = s
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| invalid(format!("invalid float in CAST: {:?}", s.as_ref())))?;
+                let f = s.trim().parse::<f64>().map_err(|_| Error::InvalidValue {
+                    message: format!("invalid float in CAST: {:?}", s.as_ref()),
+                })?;
                 if !f.is_finite() {
-                    return Err(invalid("CAST to FLOAT produced non-finite value"));
+                    return Err(Error::InvalidValue {
+                        message: "CAST to FLOAT produced non-finite value".to_owned(),
+                    });
                 }
                 Ok(Value::float(f))
             }
@@ -499,7 +506,9 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
                     .ok()
                     .filter(|f| f.is_finite())
                     .map(Value::float)
-                    .ok_or_else(|| invalid(format!("invalid float in CAST: {:?}", s.as_ref()))),
+                    .ok_or_else(|| Error::InvalidValue {
+                        message: format!("invalid float in CAST: {:?}", s.as_ref()),
+                    }),
                 _ => Err(invalid(format!("cannot CAST JSON {} to FLOAT", j.as_str()))),
             },
             other => Err(invalid(format!(
