@@ -1,7 +1,7 @@
 ---
 id: MS-0027
 title: "Deep PostgreSQL compatibility, upstream regression suites, and transactional correctness"
-status: active
+status: in-review
 created: 2026-12-12
 ---
 
@@ -120,3 +120,120 @@ own upstream test suites and the broader database correctness ecosystem:
   type/DDL feature requests uncovered by `pg_regress` or PCI (such as auto-incrementing `SERIAL`/
   `SEQUENCE`, `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`, or `CREATE SCHEMA`) are filed as clean
   follow-up issues rather than silently expanding `MS-0027` unless explicitly promoted by the user.
+
+## Outcome
+
+All 10 `MS-0027` issues (`ISS-f3ny`, `ISS-rqyp`, `ISS-4zqk`, `ISS-fdw8`, `ISS-xeye`, `ISS-2e9h`,
+`ISS-4erv`, `ISS-5ada`, `ISS-ygg4`, `ISS-pajv`) are **`done`** and verified across both `row` and
+`column` storage layouts, with all four exit criteria (`E1`–`E4`) met:
+
+### Delivered issues & commits
+
+- **`ISS-f3ny` (`99ea611`):** Atomic implicit transaction wrapping across multi-statement `pgwire`
+  Simple Query batches and Extended Query pipelines up to end-of-query / `Sync` (closing Astra's
+  P0 partial-write durability finding).
+- **`ISS-rqyp` (`3c8da88`):** Preserved case-sensitive identity for double-quoted savepoint names
+  (`"S"` vs `"s"`) while folding unquoted names once at parse time across `SAVEPOINT`, `RELEASE`,
+  and `ROLLBACK TO`.
+- **`ISS-4zqk` (`f33fe32`, `45250d0`, `01fcfd4`):** Exact PostgreSQL `select_div_scale` `DECIMAL`
+  division precision, half-away-from-zero assignment scale rounding, exact `NUMERIC` return from
+  `AVG(numeric)` across engine, `rizzdb-model` reference oracle, and diff tests; documented in
+  `docs/postgresql-compatibility.md` and `ADR-0026` amendment.
+- **`ISS-fdw8` (`852e3c1`):** Reject mixed DML + DDL or DDL with active savepoints inside explicit
+  `BEGIN` blocks with `25001` before committing anything, while keeping clean DDL-only ORM
+  migration transactions working (`ADR-0058` amendment).
+- **`ISS-xeye` (`1a4934f`, `45250d0`):** Pinned PostgreSQL 16 in `scripts/verify-pg-compat.py`
+  (`--expect-pg-major 16`, live `server_version_num` check + JSON version metadata) and
+  `.github/workflows/nightly.yml` (`ubuntu-24.04`), added Astra's independent-reader post-error and
+  concurrent `UNIQUE`-`UPDATE` vs. child-`COPY` FK checks, expanded `scripts/verify-orm-compat.py`
+  to 32 upstream `sqlalchemy.testing.suite` classes, and wired `orm-compat` into `nightly.yml`.
+- **`ISS-2e9h` (`f7b95e4`):** Built live PG 16 differential `pg_regress` runner with machine-checked
+  `@skip[non-goal:* | planned:ISS-XXXX]` manifest and adopted 22 adapted upstream PG scalar,
+  expression, DML, and constraint suites across `row` & `column`, fixing every uncovered in-scope
+  bug (full PG boolean input parsing, typed literals, `TRIM(... FROM ...)`, `SUBSTRING(... FROM ...
+  FOR ...)`, `LIKE` default backslash escape, `Float64 -> Int64` round-to-even, `22003`/`22007`/
+  `22008`/`2201E`/`2201F` SQLSTATEs, lazy regex quantifiers, math/string functions, table-level PK
+  `NOT NULL`).
+- **`ISS-4erv` (`1aaa80a`):** Added `-- @include` shared fixtures + 9 adapted `pg_regress` query
+  suites (`select`, `select_distinct`, `select_having`, `limit`, `aggregates`, `join`, `subselect`,
+  `union`, `with`), fixed complex `INNER JOIN ... ON` arithmetic/function residuals, and built
+  `scripts/pg_isolation_runner.py` with 7 adapted `tests/pg_isolation/*.spec` concurrent specs.
+- **`ISS-5ada` (`e8a6b02`):** Added SQLancer NoREC, DQE (`UPDATE`/`DELETE` with independent-reader
+  verification), 3-table `JOIN`/`HAVING`/`DISTINCT` TLP, and a schema-aware `pgwire` SQLsmith AST
+  fuzzer; immediately caught and fixed two real engine bugs (false `ambiguous ORDER BY` on
+  duplicate projected columns and a real server panic in `exec::emit` on `SELECT a, a` over
+  identity-ordered scans).
+- **`ISS-ygg4` (`5f952b8`):** Completed Kleppmann's Hermitage SI suite (`G0`, `G1a`, `G1b`, `G1c`,
+  `OTV`, `PMP`, `P4`, `G-single`, `G-SIa`, `G-SIb`, plus documented `G2-item`/`G2` SI boundary)
+  and added an Elle-style black-box `list-append` Adya `{ww, wr, rw}` SI cycle checker over
+  concurrent `pgwire` sessions with secondary indexes, FKs, `ON CONFLICT`, `SAVEPOINT`s, rollbacks,
+  and a mid-workload `SIGKILL` + restart recovery wave.
+- **`ISS-pajv` (`78e96c2`):** Extended `sqllogictest` runner (`onlyif`/`skipif postgresql`, `halt`,
+  `hash-threshold` MD5, `valuesort`, `statement error`), integrated 3 curated external corpora
+  (official SQLite `sqllogictest` PG dialect, Apache DataFusion `pg_compat`, DuckDB Rigger
+  regressions) + diff-tier randomized `slt_corpus` (which caught and fixed a real `ResultSet::new`
+  panic on `GROUP BY ... HAVING` with harmonized `AVG(numeric)` in `join.rs` and `vec_expr.rs`),
+  added Tiny TPC-H differential suite (`80/80` vs. PG 16), shipped repeatable
+  `scripts/pg_pci_scorecard.py`, synced `docs/postgresql-compatibility.md`, and filed prioritized
+  follow-ups `ISS-6bgk` (`SERIAL`/sequences, `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`,
+  `CREATE SCHEMA`) and `ISS-hdcn` (PG 18 reference target + `server_version`/`pg_catalog` bump).
+
+### Verification evidence (E2, E3, E4)
+
+- **Hosted `nightly.yml` matrix on final code commit `01fcfd4` ([run 49005508579](https://github.com/rizzhq/rizzdb/actions/runs/49005508579)):**
+  **9 / 9 jobs green** — `full` (13m54s, incl. `release-checked` workspace nextest, doctests,
+  `clippy --release`, `loom`, `shuttle`, rustdoc, `--no-default-features`, bench-plain),
+  `differentials` (4m16s), `storage-column` (8m4s), `lsm-tiny` (10m24s), `fuzz-smoke` (5m55s),
+  `pg-drivers` (52s), `macos-smoke` (1m7s), **`pg-compat`** (1m0s), and **`orm-compat`** (1m4s).
+- **Live PostgreSQL 16.16 differential gate (`pg-compat`, `major=16, server_version_num=160016`):**
+  **3,248 passed, 0 failed** (hosted: 20.9 s; local: 51.3 s) across `pg-regress` (2,684 across 32
+  files in `row` & `column`, incl. Tiny TPC-H 80/80), `tlp-4way` (330), `isolation` (119 across
+  Hermitage + Elle + 7 `pg_isolation/*.spec` files), `pgwire` (35), and `sqlsmith` (80).
+- **Live ORM compatibility gate (`orm-compat`, `--require-all`):** **322 passed, 51 categorized
+  skips, 0 failed** (SQLAlchemy upstream 284 across 32 classes, SQLAlchemy ORM 9, Drizzle 9,
+  `sqlx` 6, `psql` 9, `psycopg` 5).
+- **Machine-checked skip manifest:** **32** `tests/pg_regress/*.sql` files + **7**
+  `tests/pg_isolation/*.spec` files, **107** structured `@skip[...]` annotations (`76`
+  `non-goal:*`, `31` `planned:ISS-XXXX`, 0 untagged), synced with
+  [docs/postgresql-compatibility.md](../postgresql-compatibility.md).
+
+### PostgreSQL Compatibility Index (PCI) Scorecard — **81.5%**
+
+Generated by `scripts/pg_pci_scorecard.py --markdown` (62 evaluated items: **49** full, **3**
+partial, **10** unsupported / non-goal / planned):
+
+| Cat | Category | Score | Full | Partial | Unsupported |
+| --- | --- | ---: | ---: | ---: | ---: |
+| C1 | Data Types & Domains | 83.3% | 5 | 0 | 1 |
+| C2 | Expressions, Operators & Functions | 91.7% | 5 | 1 | 0 |
+| C3 | DDL & Schema Management | 70.0% | 3 | 1 | 1 |
+| C4 | Constraints & Integrity | 80.0% | 4 | 0 | 1 |
+| C5 | DML, Upsert & Bulk Load | 85.7% | 6 | 0 | 1 |
+| C6 | Queries, Joins, CTEs & Subqueries | 80.0% | 4 | 0 | 1 |
+| C7 | Aggregation, Grouping & Set Operations | 80.0% | 4 | 0 | 1 |
+| C8 | Transactions, MVCC & Savepoints | 80.0% | 4 | 0 | 1 |
+| C9 | Wire Protocol (pgwire), Poolers & Auth | 80.0% | 4 | 0 | 1 |
+| C10 | System Catalogs & Introspection | 90.0% | 4 | 1 | 0 |
+| C11 | Indexes & Storage Capabilities | 75.0% | 3 | 0 | 1 |
+| C12 | Ecosystem ORMs, Drivers & Procedural | 75.0% | 3 | 0 | 1 |
+
+## Retrospective
+
+- **What went well:**
+  - Adopting upstream PostgreSQL `pg_regress` + `pg_isolation`, schema-aware `SQLsmith` AST
+    fuzzing, Elle black-box SI cycle checking, and randomized `sqllogictest` sweeps immediately
+    paid for themselves by catching real engine panics (`exec::emit` on duplicate projected columns
+    and `LogicalPlan::Project`/`vec_expr` `AVG(numeric)` decimal scale harmonization) as well as
+    dozens of subtle PG compatibility mismatches.
+  - Enforcing a full `nightly.yml` run before moving `MS-0027` to `in-review` caught two real
+    hosted-CI gaps that local `--fast` runs did not execute: `rizzdb-model`'s stale `Float64`
+    oracle for `AVG(Decimal)` (plus one stale assertion in `tests/diff/query.rs`) and `ubuntu-latest`
+    (Ubuntu 26.04) no longer shipping `postgresql-16`.
+- **What to improve next:**
+  - Whenever an issue changes a query return type (`ISS-4zqk`), run `cargo nextest run -p rizzdb-model`
+    and `cargo nextest run -p rizzdb-query --test diff` before closing so model-oracle drift is
+    caught in the originating issue rather than at milestone closeout.
+  - Move the pinned live differential reference forward to PostgreSQL 18 alongside bumping
+    advertised `server_version` / `pg_catalog` (`ISS-hdcn`) so `pg-compat` runs natively on
+    `ubuntu-latest` without needing `ubuntu-24.04`.
+
