@@ -1443,7 +1443,7 @@ fn new_type_queries_on_every_path() {
         [
             DataType::Date,
             DataType::decimal(18, 2).unwrap(),
-            DataType::Float64,
+            DataType::decimal(38, 16).unwrap(),
             DataType::Timestamp,
             DataType::decimal(12, 2).unwrap(),
             DataType::Int64,
@@ -1481,10 +1481,17 @@ fn new_type_queries_on_every_path() {
         .map(|id| id * 1_234 - 9_999)
         .sum();
     assert_eq!(r.to_rows()[0][0], Value::decimal(sum, 2).unwrap());
-    let n = (0..30).filter(|id| id % 7 != 3).count();
-    #[allow(clippy::cast_precision_loss)]
-    let avg = sum as f64 / (n * 100) as f64;
-    assert_eq!(r.to_rows()[0][1], Value::float(avg));
+    let n = (0..30).filter(|id| id % 7 != 3).count() as i128;
+    // PostgreSQL `select_div_scale`: input scale 2 -> result scale 16, half-away-from-zero.
+    let scaled_num = sum * 10_i128.pow(14);
+    let q = scaled_num / n;
+    let rem = (scaled_num % n).abs();
+    let avg_units = if rem * 2 >= n {
+        q + scaled_num.signum()
+    } else {
+        q
+    };
+    assert_eq!(r.to_rows()[0][1], Value::decimal(avg_units, 16).unwrap());
 }
 
 /// A decimal literal beyond its column's precision binds (precision does not matter to
