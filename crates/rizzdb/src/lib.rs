@@ -473,13 +473,14 @@ impl Database {
     }
 
     /// Bulk-loads rows into `table` under `mode`, returning both the loaded row count and the
-    /// execution path ([`BulkLoadPath::DirectAtomic`] vs [`BulkLoadPath::BatchedNonAtomic`]).
+    /// execution path ([`BulkLoadPath::DirectAtomic`], [`BulkLoadPath::SingleTxnAtomic`], or
+    /// [`BulkLoadPath::BatchedNonAtomic`]).
     ///
     /// # Errors
     ///
     /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`,
-    /// `Unsupported` / `WriteConflict` under [`BulkLoadMode::DirectOnly`], or a
-    /// storage/transaction error.
+    /// `UniqueViolation`, `CheckViolation`, `ForeignKeyViolation`, `Unsupported` /
+    /// `WriteConflict` under [`BulkLoadMode::DirectOnly`], or a storage/transaction error.
     pub fn bulk_load_with_mode<I>(
         &self,
         table: &str,
@@ -495,32 +496,110 @@ impl Database {
             let def = tx.table_def(id)?;
             (id, def)
         };
+        if !def.constraints.foreign_keys.is_empty() {
+            if mode == BulkLoadMode::DirectOnly {
+                return Err(Error::Unsupported {
+                    message:
+                        "direct atomic bulk_load is not supported on tables with FOREIGN KEY constraints"
+                            .to_owned(),
+                });
+            }
+            // Re-read the table definition inside the write transaction to avoid any schema
+            // TOCTOU race across concurrent ALTER TABLE commits.
+            let mut tx = self.engine.begin();
+            let def = tx.table_def(table_id)?;
+            let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+            let has_checks = !def.constraints.checks.is_empty();
+            let has_fks = !def.constraints.foreign_keys.is_empty();
+            let has_self_ref_fk = def
+                .constraints
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.parent_table == table_id);
+            let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
+            let total_slots = def.columns.len();
+            let all_live = live_slots.len() == total_slots
+                && live_slots.iter().enumerate().all(|(i, &s)| i == s);
+            let mut count = 0usize;
+            let mut deferred_rows: Vec<rizzdb_core::Row> = Vec::new();
+            for vals in rows {
+                let row = if all_live {
+                    rizzdb_core::Row::new(vals)
+                } else {
+                    if vals.len() != live_slots.len() {
+                        return Err(Error::ArityMismatch {
+                            expected: live_slots.len(),
+                            actual: vals.len(),
+                        });
+                    }
+                    let mut full = vec![Value::Null; total_slots];
+                    for (&slot, v) in live_slots.iter().zip(vals) {
+                        full[slot] = v;
+                    }
+                    rizzdb_core::Row::new(full)
+                };
+                def.check_row(&row)?;
+                if has_checks {
+                    compiled.check_row(&def, &row)?;
+                }
+                if has_fks && !has_self_ref_fk {
+                    rizzdb_query::check_row_foreign_keys(&mut tx, &def, &row)?;
+                } else if has_self_ref_fk {
+                    deferred_rows.push(row.clone());
+                }
+                tx.insert(table_id, row)?;
+                count += 1;
+            }
+            for row in &deferred_rows {
+                rizzdb_query::check_row_foreign_keys(&mut tx, &def, row)?;
+            }
+            if count > 0 {
+                tx.commit()?;
+            }
+            return Ok(BulkLoadReport {
+                rows: count,
+                path: BulkLoadPath::SingleTxnAtomic,
+            });
+        }
+
+        let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+        let has_checks = !def.constraints.checks.is_empty();
         let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
         let total_slots = def.columns.len();
         let all_live =
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
-        if all_live {
+
+        if all_live && !has_checks {
             self.engine.bulk_load_with_mode(
                 table_id,
                 rows.into_iter().map(rizzdb_core::Row::new),
                 mode,
             )
         } else {
-            let mut mapped = Vec::new();
-            for vals in rows {
-                if vals.len() != live_slots.len() {
-                    return Err(Error::ArityMismatch {
-                        expected: live_slots.len(),
-                        actual: vals.len(),
-                    });
+            let map_row = |vals: Vec<Value>| -> Result<rizzdb_core::Row> {
+                let row = if all_live {
+                    rizzdb_core::Row::new(vals)
+                } else {
+                    if vals.len() != live_slots.len() {
+                        return Err(Error::ArityMismatch {
+                            expected: live_slots.len(),
+                            actual: vals.len(),
+                        });
+                    }
+                    let mut full = vec![Value::Null; total_slots];
+                    for (&slot, v) in live_slots.iter().zip(vals) {
+                        full[slot] = v;
+                    }
+                    rizzdb_core::Row::new(full)
+                };
+                def.check_row(&row)?;
+                if has_checks {
+                    compiled.check_row(&def, &row)?;
                 }
-                let mut full = vec![Value::Null; total_slots];
-                for (&slot, v) in live_slots.iter().zip(vals) {
-                    full[slot] = v;
-                }
-                mapped.push(rizzdb_core::Row::new(full));
-            }
-            self.engine.bulk_load_with_mode(table_id, mapped, mode)
+                Ok(row)
+            };
+            self.engine
+                .bulk_load_try_with_mode(table_id, rows.into_iter().map(map_row), mode)
         }
     }
 
@@ -531,7 +610,7 @@ impl Database {
     /// # Errors
     ///
     /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`,
-    /// `UniqueViolation`, or a storage/transaction error.
+    /// `UniqueViolation`, `CheckViolation`, `ForeignKeyViolation`, or a storage/transaction error.
     pub fn insert_rows<I>(&self, table: &str, rows: I) -> Result<usize>
     where
         I: IntoIterator<Item = Vec<Value>>,
@@ -546,7 +625,7 @@ impl Database {
     /// # Errors
     ///
     /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`,
-    /// `UniqueViolation`, or a storage/transaction error.
+    /// `UniqueViolation`, `CheckViolation`, `ForeignKeyViolation`, or a storage/transaction error.
     pub fn insert_rows_with_durability<I>(
         &self,
         table: &str,
@@ -560,28 +639,73 @@ impl Database {
         tx.set_durability(durability);
         let table_id = tx.table(table)?;
         let def = tx.table_def(table_id)?;
+        let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+        let has_checks = !def.constraints.checks.is_empty();
+        let has_fks = !def.constraints.foreign_keys.is_empty();
         let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
         let total_slots = def.columns.len();
         let all_live =
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
-        let count = if all_live {
-            tx.insert_batch(table_id, rows.into_iter().map(rizzdb_core::Row::new))?
-        } else {
-            let mut mapped = Vec::new();
-            for vals in rows {
-                if vals.len() != live_slots.len() {
-                    return Err(Error::ArityMismatch {
-                        expected: live_slots.len(),
-                        actual: vals.len(),
-                    });
+        let count = if !has_checks && !has_fks {
+            if all_live {
+                tx.insert_batch(table_id, rows.into_iter().map(rizzdb_core::Row::new))?
+            } else {
+                let mut mapped = Vec::new();
+                for vals in rows {
+                    if vals.len() != live_slots.len() {
+                        return Err(Error::ArityMismatch {
+                            expected: live_slots.len(),
+                            actual: vals.len(),
+                        });
+                    }
+                    let mut full = vec![Value::Null; total_slots];
+                    for (&slot, v) in live_slots.iter().zip(vals) {
+                        full[slot] = v;
+                    }
+                    mapped.push(rizzdb_core::Row::new(full));
                 }
-                let mut full = vec![Value::Null; total_slots];
-                for (&slot, v) in live_slots.iter().zip(vals) {
-                    full[slot] = v;
-                }
-                mapped.push(rizzdb_core::Row::new(full));
+                tx.insert_batch(table_id, mapped)?
             }
-            tx.insert_batch(table_id, mapped)?
+        } else {
+            let has_self_ref_fk = def
+                .constraints
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.parent_table == table_id);
+            let mut count = 0usize;
+            let mut deferred_rows: Vec<rizzdb_core::Row> = Vec::new();
+            for vals in rows {
+                let row = if all_live {
+                    rizzdb_core::Row::new(vals)
+                } else {
+                    if vals.len() != live_slots.len() {
+                        return Err(Error::ArityMismatch {
+                            expected: live_slots.len(),
+                            actual: vals.len(),
+                        });
+                    }
+                    let mut full = vec![Value::Null; total_slots];
+                    for (&slot, v) in live_slots.iter().zip(vals) {
+                        full[slot] = v;
+                    }
+                    rizzdb_core::Row::new(full)
+                };
+                def.check_row(&row)?;
+                if has_checks {
+                    compiled.check_row(&def, &row)?;
+                }
+                if has_fks && !has_self_ref_fk {
+                    rizzdb_query::check_row_foreign_keys(&mut tx, &def, &row)?;
+                } else if has_self_ref_fk {
+                    deferred_rows.push(row.clone());
+                }
+                tx.insert(table_id, row)?;
+                count += 1;
+            }
+            for row in &deferred_rows {
+                rizzdb_query::check_row_foreign_keys(&mut tx, &def, row)?;
+            }
+            count
         };
         if count > 0 {
             tx.commit()?;

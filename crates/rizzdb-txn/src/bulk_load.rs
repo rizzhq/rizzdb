@@ -32,6 +32,11 @@ pub enum BulkLoadMode {
     /// The fallback commits in multiple transactions and is therefore not all-or-nothing atomic.
     #[default]
     BestEffort,
+    /// Require all-or-nothing atomicity: attempt the single-atomic-manifest direct-run path
+    /// (`ADR-0051`), and if the table is ineligible or a concurrent write/backup hold races,
+    /// fall back to a **single** WAL-logged transaction ([`BulkLoadPath::SingleTxnAtomic`]).
+    /// A failing or aborted load always commits zero rows.
+    Atomic,
     /// Require the single-atomic-manifest direct-run path. Returns `Error::Unsupported` if the
     /// table/engine is ineligible (non-empty, indexed, `Reference`, or in-memory),
     /// `Error::UnknownTable` if concurrently dropped, or `Error::WriteConflict` if a concurrent
@@ -45,6 +50,8 @@ pub enum BulkLoadMode {
 pub enum BulkLoadPath {
     /// All rows were installed atomically at one timestamp via a single manifest edit.
     DirectAtomic,
+    /// All rows were committed atomically in one WAL-logged MVCC transaction.
+    SingleTxnAtomic,
     /// Rows were replayed through WAL-logged 5,000-row transactions (non-atomic across batches).
     BatchedNonAtomic,
 }
@@ -54,7 +61,7 @@ pub enum BulkLoadPath {
 pub struct BulkLoadReport {
     /// Number of rows loaded.
     pub rows: usize,
-    /// Whether the load ran on the atomic direct path or the non-atomic batched fallback.
+    /// Whether the load ran on the atomic direct path, single-txn atomic fallback, or batched fallback.
     pub path: BulkLoadPath,
 }
 
@@ -160,18 +167,26 @@ impl EngineInner {
         };
         let Some((def, lsm)) = eligible_lsm else {
             drop(gate);
-            if mode == BulkLoadMode::DirectOnly {
-                return Err(Error::Unsupported {
+            return match mode {
+                BulkLoadMode::DirectOnly => Err(Error::Unsupported {
                     message: "direct atomic bulk_load requires an empty unindexed LSM table"
                         .to_owned(),
-                });
-            }
-            return self
-                .bulk_load_batched(table, rows)
-                .map(|rows| BulkLoadReport {
-                    rows,
-                    path: BulkLoadPath::BatchedNonAtomic,
-                });
+                }),
+                BulkLoadMode::Atomic => {
+                    self.bulk_load_single_txn(table, rows)
+                        .map(|rows| BulkLoadReport {
+                            rows,
+                            path: BulkLoadPath::SingleTxnAtomic,
+                        })
+                }
+                BulkLoadMode::BestEffort => {
+                    self.bulk_load_batched(table, rows)
+                        .map(|rows| BulkLoadReport {
+                            rows,
+                            path: BulkLoadPath::BatchedNonAtomic,
+                        })
+                }
+            };
         };
         // Avoid an unnecessary flushing checkpoint when a backup hold is already active.
         if lock_manifest(&self.checkpoint.manifest)
@@ -179,18 +194,26 @@ impl EngineInner {
             .has_active_holds()
         {
             drop(gate);
-            if mode == BulkLoadMode::DirectOnly {
-                return Err(Error::WriteConflict {
+            return match mode {
+                BulkLoadMode::DirectOnly => Err(Error::WriteConflict {
                     table,
                     target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
-                });
-            }
-            return self
-                .bulk_load_batched(table, rows)
-                .map(|rows| BulkLoadReport {
-                    rows,
-                    path: BulkLoadPath::BatchedNonAtomic,
-                });
+                }),
+                BulkLoadMode::Atomic => {
+                    self.bulk_load_single_txn(table, rows)
+                        .map(|rows| BulkLoadReport {
+                            rows,
+                            path: BulkLoadPath::SingleTxnAtomic,
+                        })
+                }
+                BulkLoadMode::BestEffort => {
+                    self.bulk_load_batched(table, rows)
+                        .map(|rows| BulkLoadReport {
+                            rows,
+                            path: BulkLoadPath::BatchedNonAtomic,
+                        })
+                }
+            };
         }
 
         // Bring all existing tables and manifest entries up to a clean checkpoint before
@@ -293,6 +316,14 @@ impl EngineInner {
                     table,
                     target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
                 });
+            }
+            if mode == BulkLoadMode::Atomic {
+                return self
+                    .bulk_load_single_txn(table, rows)
+                    .map(|rows| BulkLoadReport {
+                        rows,
+                        path: BulkLoadPath::SingleTxnAtomic,
+                    });
             }
             return self
                 .bulk_load_batched(table, rows)
@@ -583,14 +614,60 @@ impl EngineInner {
                 target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
             });
         }
-        let loaded = self.bulk_load_batched_from_version(table, &installed_entry, load_ts);
+        let (loaded, path) = if mode == BulkLoadMode::Atomic {
+            (
+                self.bulk_load_single_txn_from_version(table, &installed_entry, load_ts),
+                BulkLoadPath::SingleTxnAtomic,
+            )
+        } else {
+            (
+                self.bulk_load_batched_from_version(table, &installed_entry, load_ts),
+                BulkLoadPath::BatchedNonAtomic,
+            )
+        };
         drop(installed_entry);
         drop(guard);
         drop(gate);
-        loaded.map(|rows| BulkLoadReport {
-            rows,
-            path: BulkLoadPath::BatchedNonAtomic,
-        })
+        loaded.map(|rows| BulkLoadReport { rows, path })
+    }
+
+    fn bulk_load_single_txn_from_version(
+        &self,
+        table: TableId,
+        version: &rizzdb_lsm::Version,
+        load_ts: Timestamp,
+    ) -> Result<usize> {
+        const CHUNK: usize = 5_000;
+        let mut tx = self.begin();
+        let mut total = 0usize;
+        crate::lsm::LsmAuthority::read_bulk_rows(version, load_ts, CHUNK, |batch| {
+            for row in batch {
+                tx.insert(table, row)?;
+                total += 1;
+            }
+            Ok(())
+        })?;
+        if total > 0 {
+            tx.commit()?;
+        }
+        Ok(total)
+    }
+
+    fn bulk_load_single_txn(
+        &self,
+        table: TableId,
+        rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
+    ) -> Result<usize> {
+        let mut tx = self.begin();
+        let mut total = 0usize;
+        for row in rows {
+            tx.insert(table, row?)?;
+            total += 1;
+        }
+        if total > 0 {
+            tx.commit()?;
+        }
+        Ok(total)
     }
 
     fn bulk_load_batched_from_version(

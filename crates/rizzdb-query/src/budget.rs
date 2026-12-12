@@ -208,6 +208,55 @@ pub struct MemoryReservation {
     bytes: usize,
 }
 
+impl MemoryReservation {
+    /// Atomically shrinks this reservation in place to `new_bytes` (no-op if `new_bytes >= self.bytes`).
+    /// Never releases and re-acquires, so concurrent queries cannot steal the retained bytes.
+    pub fn shrink_to(&mut self, new_bytes: usize) {
+        if new_bytes < self.bytes {
+            let delta = self.bytes - new_bytes;
+            self.pool.used.fetch_sub(delta, Ordering::Relaxed);
+            self.bytes = new_bytes;
+        }
+    }
+
+    /// Resizes this reservation in place: shrinks atomically via `fetch_sub`, or reserves only
+    /// the incremental growth `new_bytes - self.bytes` against the shared pool.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded` if growing to `new_bytes` would exceed the pool limit (leaving the
+    /// existing reservation intact).
+    pub fn resize(&mut self, new_bytes: usize) -> Result<()> {
+        if new_bytes <= self.bytes {
+            self.shrink_to(new_bytes);
+            return Ok(());
+        }
+        let delta = new_bytes - self.bytes;
+        let mut cur = self.pool.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(delta);
+            if next > self.pool.limit {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.pool.limit,
+                });
+            }
+            match self.pool.used.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.bytes = new_bytes;
+                    return Ok(());
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
