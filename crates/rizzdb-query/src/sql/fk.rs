@@ -340,6 +340,21 @@ pub(super) fn has_referencing_fks(txn: &Txn<'_>, parent_table: TableId) -> bool 
     })
 }
 
+/// Checks whether any live table in `txn`'s snapshot has a foreign key referencing any column in
+/// `updated_cols` of `parent_table`.
+pub(super) fn has_referencing_fks_on_cols(
+    txn: &Txn<'_>,
+    parent_table: TableId,
+    updated_cols: &[ColumnId],
+) -> bool {
+    txn.live_tables().iter().any(|t| {
+        t.constraints.foreign_keys.iter().any(|fk| {
+            fk.parent_table == parent_table
+                && fk.parent_columns.iter().any(|c| updated_cols.contains(c))
+        })
+    })
+}
+
 fn referencing_fks(txn: &Txn<'_>, parent_table: TableId) -> Vec<(TableDef, ForeignKeyConstraint)> {
     let mut out = Vec::new();
     for t in txn.live_tables() {

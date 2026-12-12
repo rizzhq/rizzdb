@@ -1754,3 +1754,327 @@ fn json_shredded_and_bitmap_parity_u64_nested_float_text_and_overflow() {
         "pure-nested JsonBitmap built from shredded runs must reconstruct $.gpu"
     );
 }
+
+#[test]
+fn sql_ordered_index_plus_json_bitmap_top_n_parity() {
+    use rizzdb_query::{execute_sql_in_txn, execute_sql_query_with_stats};
+
+    for with_scalar_bitmap in [true, false] {
+        let vfs = Arc::new(SimVfs::new(9810 + u64::from(with_scalar_bitmap)));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE products (
+                id INT PRIMARY KEY,
+                category_id INT NOT NULL,
+                name TEXT NOT NULL,
+                price_cents INT NOT NULL,
+                specs JSON NOT NULL
+            ) WITH (storage = 'column')",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_prod_cat_price ON products (category_id, price_cents, id)",
+        )
+        .unwrap();
+        if with_scalar_bitmap {
+            execute_sql(
+                &engine,
+                "CREATE INDEX idx_prod_cat_bm ON products USING BITMAP (category_id)",
+            )
+            .unwrap();
+        }
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_prod_specs ON products USING BITMAP (specs)",
+        )
+        .unwrap();
+
+        let displays = ["oled", "ips", "mini-led", "oled"]; // 50% broad selectivity on 'oled'!
+        let mut vals = Vec::with_capacity(400);
+        for i in 1..=400i64 {
+            let id = if i % 2 == 0 { 1000 - i } else { i };
+            let cat = i % 4;
+            let price = ((i * 73) % 120) * 100 + 99;
+            let disp = displays[((i / 4) as usize) % displays.len()];
+            vals.push(format!(
+                r#"({id}, {cat}, 'Item {id}', {price}, JSON '{{"display":"{disp}","gen":{}}}')"#,
+                i % 5
+            ));
+        }
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO products VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+
+        let run_parity = |eng: &Engine, stage: &str| {
+            let ro = eng.begin_read_only();
+            let cases = [
+                (
+                    "SELECT id, name, price_cents FROM products \
+                     WHERE category_id = 1 AND specs->>'display' = 'oled' \
+                     ORDER BY price_cents ASC, id ASC LIMIT 20",
+                    "idx_prod_cat_price",
+                ),
+                (
+                    "SELECT id, name, price_cents FROM products \
+                     WHERE category_id = 1 AND specs->>'display' = 'oled' \
+                     ORDER BY price_cents ASC, id ASC LIMIT 12 OFFSET 5",
+                    "idx_prod_cat_price",
+                ),
+                (
+                    "SELECT id, name, price_cents, specs->>'display' FROM products \
+                     WHERE category_id = 1 AND specs->>'display' = 'oled' \
+                     ORDER BY price_cents DESC, id DESC LIMIT 15",
+                    "idx_prod_cat_price",
+                ),
+                (
+                    "SELECT id, price_cents FROM products \
+                     WHERE specs->>'display' = 'mini-led' \
+                     ORDER BY id ASC LIMIT 15 OFFSET 3",
+                    "PRIMARY",
+                ),
+                (
+                    "SELECT id, price_cents FROM products \
+                     WHERE category_id = 1 AND specs->>'display' = 'crt' \
+                     ORDER BY price_cents ASC, id ASC LIMIT 10",
+                    "empty",
+                ),
+                (
+                    "SELECT id, price_cents FROM products \
+                     WHERE category_id = 1 AND specs->>'display' = 'oled' \
+                     ORDER BY price_cents ASC, id ASC LIMIT 20",
+                    "idx_prod_cat_price",
+                ),
+                (
+                    "SELECT id, price_cents FROM products \
+                     WHERE category_id = 1 AND specs->>'display' = 'oled' \
+                     ORDER BY price_cents ASC, id ASC LIMIT 0",
+                    "empty",
+                ),
+            ];
+            for (sql, expected_idx) in cases {
+                let (fast_rs, stats) = execute_sql_query_with_stats(&ro, sql).unwrap();
+                assert!(
+                    stats
+                        .plan
+                        .contains(&format!("JsonOrderedTopNScan {expected_idx}")),
+                    "[{stage}, bm={with_scalar_bitmap}] expected JsonOrderedTopNScan {expected_idx}, got: {}",
+                    stats.plan
+                );
+                // Force full scan by adding a non-pushable residual predicate `id + 0 = id`.
+                let ref_sql = sql.replacen("WHERE ", "WHERE id + 0 = id AND ", 1);
+                let (ref_rs, _) = execute_sql_query_with_stats(&ro, &ref_sql).unwrap();
+                assert_eq!(
+                    fast_rs.to_rows(),
+                    ref_rs.to_rows(),
+                    "[{stage}, bm={with_scalar_bitmap}] parity mismatch for {sql}"
+                );
+            }
+            // Non-key ORDER BY column (Json) must still fail validation even with LIMIT 0.
+            let non_key_err = execute_sql_query_with_stats(
+                &ro,
+                "SELECT id FROM products WHERE specs->>'display' = 'oled' ORDER BY specs ASC LIMIT 0",
+            );
+            assert!(
+                non_key_err.is_err(),
+                "[{stage}, bm={with_scalar_bitmap}] ORDER BY Json LIMIT 0 must return an error"
+            );
+        };
+
+        run_parity(&engine, "in-memory");
+
+        // Uncommitted write inside an open transaction must stay MVCC-exact (fallback cleanly).
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            r#"INSERT INTO products VALUES (-10, 1, 'Cheapest OLED', 1, JSON '{"display":"oled","gen":9}')"#,
+        )
+        .unwrap();
+        let (tx_rs, _) = execute_sql_query_with_stats(
+            &tx,
+            "SELECT id, price_cents FROM products \
+             WHERE category_id = 1 AND specs->>'display' = 'oled' \
+             ORDER BY price_cents ASC, id ASC LIMIT 5",
+        )
+        .unwrap();
+        let tx_rows = tx_rs.to_rows();
+        assert_eq!(tx_rows[0], vec![Value::Int64(-10), Value::Int64(1)]);
+        tx.commit().unwrap();
+
+        engine.checkpoint_flushing().unwrap();
+        run_parity(&engine, "post-checkpoint");
+        drop(engine);
+
+        let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+        run_parity(&reopened, "reopened");
+    }
+}
+
+#[test]
+fn sql_parent_fk_non_fk_column_update_patch_and_indexes() {
+    let vfs = Arc::new(SimVfs::new(9820));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            sku TEXT NOT NULL UNIQUE,
+            category_id INT NOT NULL,
+            brand TEXT NOT NULL,
+            name TEXT NOT NULL,
+            price_cents INT NOT NULL,
+            stock INT NOT NULL,
+            specs JSON NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (
+            id INT PRIMARY KEY,
+            total_cents INT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE order_items (
+            id INT PRIMARY KEY,
+            order_id INT NOT NULL REFERENCES orders(id),
+            product_id INT NOT NULL REFERENCES products(id),
+            product_sku TEXT NOT NULL REFERENCES products(sku),
+            qty INT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_p_cat_price ON products (category_id, price_cents, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_p_bm ON products USING BITMAP (category_id, brand)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_p_specs ON products USING BITMAP (specs)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_p_fts ON products USING FULLTEXT (name, brand, specs)",
+    )
+    .unwrap();
+
+    execute_sql(
+        &engine,
+        r#"INSERT INTO products VALUES
+            (1, 'SKU-1', 1, 'NordTech', 'Pro Ultrabook', 1000, 10, JSON '{"display":"oled"}'),
+            (2, 'SKU-2', 1, 'Aether', 'Studio Laptop', 1500, 10, JSON '{"display":"ips"}')"#,
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO orders VALUES (100, 1000)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO order_items VALUES (1, 100, 1, 'SKU-1', 1)",
+    )
+    .unwrap();
+
+    // Updating non-FK columns (`stock`, `price_cents`) on a parent table referenced by child FK
+    // uses `WriteOp::Patch` (skipping FTS + JsonBitmap) and preserves all secondary indexes.
+    execute_sql(
+        &engine,
+        "UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE products SET price_cents = 2000 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT stock, price_cents FROM products WHERE id = 1"
+        ),
+        vec![vec![Value::Int64(9), Value::Int64(2000)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE category_id = 1 AND specs->>'display' = 'oled' ORDER BY price_cents ASC, id ASC LIMIT 5"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE fts_match('pro') ORDER BY bm25() DESC, id ASC LIMIT 5"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    // Ordered index reflects updated `price_cents = 2000` (product 2 at 1500 now precedes product 1).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE category_id = 1 ORDER BY price_cents ASC, id ASC"
+        ),
+        vec![vec![Value::Int64(2)], vec![Value::Int64(1)]]
+    );
+
+    // Patching the JSON `specs` column itself MUST still update both JsonBitmap and FTS!
+    execute_sql(
+        &engine,
+        r#"UPDATE products SET specs = JSON '{"display":"mini-led"}' WHERE id = 1"#,
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE specs->>'display' = 'oled'"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE specs->>'display' = 'mini-led'"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+
+    // Updating the referenced UNIQUE parent column `sku` MUST still enforce the FK constraint!
+    let err = execute_sql(&engine, "UPDATE products SET sku = 'SKU-99' WHERE id = 1").unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        "expected ForeignKeyViolation when modifying referenced parent UNIQUE column, got: {err:?}"
+    );
+    // Updating the PK column `id` MUST still be rejected!
+    let pk_err = execute_sql(&engine, "UPDATE products SET id = 99 WHERE id = 1").unwrap_err();
+    assert!(
+        matches!(pk_err, rizzdb_core::Error::PrimaryKeyChanged { .. }),
+        "expected PrimaryKeyChanged when modifying PK, got: {pk_err:?}"
+    );
+
+    // Updating a child FK column (`order_items.product_id`) to a non-existent product MUST fail!
+    let child_err = execute_sql(
+        &engine,
+        "UPDATE order_items SET product_id = 999 WHERE id = 1",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(child_err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        "expected ForeignKeyViolation when modifying child FK column, got: {child_err:?}"
+    );
+    // Updating a non-FK column on child (`qty`) succeeds via Patch.
+    execute_sql(&engine, "UPDATE order_items SET qty = 3 WHERE id = 1").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT qty FROM order_items WHERE id = 1"),
+        vec![vec![Value::Int64(3)]]
+    );
+}

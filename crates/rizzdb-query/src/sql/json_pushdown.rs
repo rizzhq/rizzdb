@@ -5,21 +5,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use rizzdb_core::{
-    Batch, Column, ColumnId, DataType, JsonPathFilter, JsonPathProj, Result, RowId, TableDef,
-    TableId, TextFilter, Value, ValueRange, json_extract_typed,
+    Batch, Column, ColumnId, DataType, IndexDef, JsonPathFilter, JsonPathProj, KeyRange, Result,
+    RowId, TableDef, TableId, TextFilter, Value, ValueRange, json_extract_typed,
 };
-use rizzdb_txn::JsonBitmapPred;
+use rizzdb_txn::{Candidates, JsonBitmapPred};
 
 use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::reader::Reader;
-use crate::{AggFunc, CmpOp, Scan, optimize, plan_logical};
+use crate::{AggFunc, CmpOp, Order, Scan, optimize, plan_logical};
 
 use super::binder;
-use super::expr_eval::split_pushable_filter;
-use super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
+use super::expr_eval::{select_item_name, split_pushable_filter};
+use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
-/// Plan for executing a single-table query via `Reader::table_columns_json` (shredded subcolumns)
-/// or `JsonBitmapScan` (selective dynamic JSON path bitmap candidates).
+/// Pre-ordered Top-N selection produced by walking a readable ordered index (or PK) intersected
+/// with a live `JsonBitmap` index.
+pub(super) struct OrderedTopNPlan {
+    pub(super) ordered_name: String,
+    pub(super) json_name: String,
+    pub(super) page_ids: Vec<RowId>,
+    /// Columns already present in `covered_tuples` (empty for PK walks or empty results).
+    pub(super) covered_cols: Vec<ColumnId>,
+    /// Decoded index tuples aligned 1-to-1 with `page_ids` and `covered_cols`.
+    pub(super) covered_tuples: Vec<Vec<Value>>,
+    pub(super) limit: usize,
+    pub(super) offset: usize,
+}
+
+/// Plan for executing a single-table query via `Reader::table_columns_json` (shredded subcolumns),
+/// `JsonBitmapScan` (selective dynamic JSON path bitmap candidates), or `JsonOrderedTopNScan`
+/// (ordered-index walk intersected with a `JsonBitmap` under `ORDER BY ... LIMIT`).
 pub(super) struct JsonSubcolPlan {
     pub(super) table_id: TableId,
     pub(super) def: TableDef,
@@ -36,6 +51,9 @@ pub(super) struct JsonSubcolPlan {
     pub(super) json_bitmap: Option<(String, Vec<RowId>)>,
     /// JSON columns whose `json_filters` were answered exactly by `json_bitmap_eval`.
     pub(super) json_bitmap_covered_cols: BTreeSet<ColumnId>,
+    /// When `Some`, an ordered index (or PK) walk intersected with `JsonBitmap` candidates already
+    /// produced the exact ordered `[offset..offset+limit]` rows (plus any index-covered columns).
+    pub(super) ordered_top_n: Option<OrderedTopNPlan>,
 }
 
 impl JsonSubcolPlan {
@@ -52,6 +70,12 @@ impl JsonSubcolPlan {
 
     /// Formats a concise plan summary for `EXPLAIN ANALYZE`.
     pub(super) fn plan_line(&self) -> String {
+        if let Some(top_n) = &self.ordered_top_n {
+            return format!(
+                "JsonOrderedTopNScan {} + {} (limit={}, offset={})",
+                top_n.ordered_name, top_n.json_name, top_n.limit, top_n.offset
+            );
+        }
         if let Some((idx_name, cands)) = &self.json_bitmap {
             return format!("JsonBitmapScan {} (candidates={})", idx_name, cands.len());
         }
@@ -553,46 +577,6 @@ pub(super) fn try_plan_json_subcol_scan(
 
     let is_non_agg = aggs.is_empty() && effective_group_by.is_empty();
 
-    // Respect index plans when plain pushable WHERE conjuncts can use an index. When the plain
-    // filter selects a scalar `BitmapScan`, retain it so we can intersect it with any live
-    // `JsonBitmap` index rather than discarding the JSON index.
-    let (pushable_filter, _) = split_pushable_filter(select.filter.as_ref());
-    let mut scalar_bitmap_scan: Option<rizzdb_txn::BitmapScan> = None;
-    let mut scalar_bitmap_est: Option<u64> = None;
-    if pushable_filter.is_some() {
-        let probe = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items: vec![SelectItem::Wildcard],
-            from: select.from.clone(),
-            joins: Vec::new(),
-            filter: pushable_filter,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-        if let Ok(logical) = binder::bind_select(&crate::reader::ReaderCatalog(reader), &probe) {
-            let opt = optimize(logical);
-            if let Ok(physical) = plan_logical(reader, &opt) {
-                match &physical.scan {
-                    Scan::TableColumns { .. } => {}
-                    Scan::Bitmap { estimate, .. } => {
-                        scalar_bitmap_scan = physical.scan.bitmap_scan(tid);
-                        scalar_bitmap_est = *estimate;
-                    }
-                    _ if is_non_agg => return None,
-                    Scan::RowPoint { .. } | Scan::RowPoints { .. } => return None,
-                    _ => {}
-                }
-            }
-        }
-    }
-
     let mut range_filters = Vec::new();
     let mut text_filters = Vec::new();
     let mut json_filters = Vec::new();
@@ -685,60 +669,213 @@ pub(super) fn try_plan_json_subcol_scan(
         return None;
     }
 
-    // Check whether a live `IndexKind::JsonBitmap` index can answer `json_filters` selectively,
-    // intersecting with any scalar `BitmapScan` matched rows when available.
+    let eval_jbm =
+        |indexes: &[IndexDef], covered: &mut BTreeSet<ColumnId>| -> Option<(String, Candidates)> {
+            let mut by_col: BTreeMap<ColumnId, Vec<&JsonPathFilter>> = BTreeMap::new();
+            for jf in &json_filters {
+                by_col.entry(jf.column).or_default().push(jf);
+            }
+            let mut chosen_name: Option<String> = None;
+            let mut combined: Option<Candidates> = None;
+            for (col, jfs) in &by_col {
+                let Some(idx) = indexes
+                    .iter()
+                    .filter(|i| i.json_bitmap_column() == Some(*col))
+                    .min_by_key(|i| i.id)
+                else {
+                    continue;
+                };
+                let preds: Vec<JsonBitmapPred<'_>> = jfs
+                    .iter()
+                    .map(|jf| JsonBitmapPred::Range {
+                        path: &jf.path,
+                        target_type: jf.target_type,
+                        range: &jf.range,
+                    })
+                    .collect();
+                if let Ok(set) = reader.json_bitmap_eval(idx.id, &preds) {
+                    if chosen_name.is_none() {
+                        chosen_name = Some(idx.name.clone());
+                    }
+                    covered.insert(*col);
+                    combined = Some(match combined {
+                        Some(prev) => prev.and(&set),
+                        None => set,
+                    });
+                }
+            }
+            match (chosen_name, combined) {
+                (Some(idx_name), Some(cands)) => Some((idx_name, cands)),
+                _ => None,
+            }
+        };
+
+    let ordered_top_n_shape = is_non_agg
+        && !select.distinct
+        && !select.order_by.is_empty()
+        && select.limit.is_some()
+        && post_filter.is_none()
+        && text_filters.is_empty()
+        && !json_filters.is_empty();
+    let has_pk_range = range_filters.iter().any(|rf| def.is_key_column(rf.column));
+
     let mut json_bitmap_covered_cols = BTreeSet::new();
-    let json_bitmap = if !json_filters.is_empty() {
-        let indexes = reader.indexes_of(tid);
-        let mut by_col: BTreeMap<ColumnId, Vec<&JsonPathFilter>> = BTreeMap::new();
-        for jf in &json_filters {
-            by_col.entry(jf.column).or_default().push(jf);
-        }
-        let mut chosen_name: Option<String> = None;
-        let mut combined: Option<rizzdb_txn::Candidates> = None;
-        for (col, jfs) in &by_col {
-            let Some(idx) = indexes
+    let mut indexes: Option<Vec<IndexDef>> = None;
+    let mut jbm_eval: Option<(String, Candidates)> = None;
+
+    // Fast path: when the query has `ORDER BY ... LIMIT` with JSON filters and no PK point lookup,
+    // evaluate `JsonBitmap` and try walking an ordered index covering `range_filters + order_by`
+    // up front, skipping the scalar planner probe & bitmap intersection completely.
+    if ordered_top_n_shape && !has_pk_range {
+        let idxs = reader.indexes_of(tid);
+        jbm_eval = eval_jbm(&idxs, &mut json_bitmap_covered_cols);
+        if let Some((ref idx_name, ref cands)) = jbm_eval
+            && json_filters
                 .iter()
-                .filter(|i| i.json_bitmap_column() == Some(*col))
-                .min_by_key(|i| i.id)
-            else {
-                continue;
-            };
-            let preds: Vec<JsonBitmapPred<'_>> = jfs
+                .all(|jf| json_bitmap_covered_cols.contains(&jf.column))
+            && let Some(lim) = select.limit
+            && let Some(top_n) = try_plan_ordered_json_top_n(
+                reader,
+                select,
+                tid,
+                &def,
+                &qualifier,
+                &idxs,
+                &range_filters,
+                false,
+                cands,
+                idx_name,
+                lim,
+                select.offset.unwrap_or(0),
+            )
+        {
+            let needed_meta: Vec<(String, DataType)> = needed_cols
                 .iter()
-                .map(|jf| JsonBitmapPred::Range {
-                    path: &jf.path,
-                    target_type: jf.target_type,
-                    range: &jf.range,
+                .map(|cid| {
+                    let col = &def.columns[cid.index()];
+                    (col.name.clone(), col.data_type)
                 })
                 .collect();
-            if let Ok(set) = reader.json_bitmap_eval(idx.id, &preds) {
-                if chosen_name.is_none() {
-                    chosen_name = Some(idx.name.clone());
+            let needed_quals = vec![qualifier.clone(); needed_cols.len()];
+            return Some(JsonSubcolPlan {
+                table_id: tid,
+                def,
+                qualifier,
+                needed_cols,
+                needed_meta,
+                needed_quals,
+                range_filters,
+                text_filters,
+                json_filters,
+                json_projs,
+                post_filter,
+                json_bitmap: None,
+                json_bitmap_covered_cols,
+                ordered_top_n: Some(top_n),
+            });
+        }
+        indexes = Some(idxs);
+    }
+
+    // Respect index plans when plain pushable WHERE conjuncts can use an index. When the plain
+    // filter selects a scalar `BitmapScan`, retain it so we can intersect it with any live
+    // `JsonBitmap` index rather than discarding the JSON index.
+    let (pushable_filter, _) = split_pushable_filter(select.filter.as_ref());
+    let mut scalar_bitmap_scan: Option<rizzdb_txn::BitmapScan> = None;
+    let mut scalar_bitmap_est: Option<u64> = None;
+    let mut scalar_bitmap_exact = false;
+    let mut plain_used_ordered_index = false;
+    if pushable_filter.is_some() {
+        let probe = SelectStmt {
+            ctes: Vec::new(),
+            distinct: false,
+            items: vec![SelectItem::Wildcard],
+            from: select.from.clone(),
+            joins: Vec::new(),
+            filter: pushable_filter,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_expr: None,
+            offset_expr: None,
+            unions: Vec::new(),
+        };
+        if let Ok(logical) = binder::bind_select(&crate::reader::ReaderCatalog(reader), &probe) {
+            let opt = optimize(logical);
+            if let Ok(physical) = plan_logical(reader, &opt) {
+                match &physical.scan {
+                    Scan::TableColumns { .. } => {}
+                    Scan::Bitmap { estimate, .. } => {
+                        scalar_bitmap_scan = physical.scan.bitmap_scan(tid);
+                        scalar_bitmap_est = *estimate;
+                        scalar_bitmap_exact = physical.residual.is_none();
+                    }
+                    Scan::OrderedIndex { .. } if is_non_agg => {
+                        plain_used_ordered_index = true;
+                    }
+                    _ if is_non_agg => return None,
+                    Scan::RowPoint { .. } | Scan::RowPoints { .. } => return None,
+                    _ => {}
                 }
-                json_bitmap_covered_cols.insert(*col);
-                combined = Some(match combined {
-                    Some(prev) => prev.and(&set),
-                    None => set,
-                });
             }
         }
-        if let (Some(idx_name), Some(mut cands)) = (chosen_name, combined) {
-            let mut scalar_intersected = false;
-            if let Some(sbs) = scalar_bitmap_scan.as_ref() {
-                let req = rizzdb_txn::FacetRequest {
-                    rows: None,
-                    rows_not: None,
-                    table: sbs.table,
-                    filters: sbs.conds.clone(),
-                    selections: Vec::new(),
-                    counts: Vec::new(),
-                };
-                if let Ok(Some(scalar_cands)) = reader.try_facet_matched_rows(&req) {
-                    cands = cands.and(&scalar_cands);
-                    scalar_intersected = true;
-                }
+    }
+
+    if !json_filters.is_empty() && indexes.is_none() {
+        let idxs = reader.indexes_of(tid);
+        jbm_eval = eval_jbm(&idxs, &mut json_bitmap_covered_cols);
+        indexes = Some(idxs);
+    }
+
+    let mut ordered_top_n: Option<OrderedTopNPlan> = None;
+    let json_bitmap = if let Some((idx_name, mut cands)) = jbm_eval {
+        let mut scalar_intersected = false;
+        if let Some(sbs) = scalar_bitmap_scan.as_ref() {
+            let req = rizzdb_txn::FacetRequest {
+                rows: None,
+                rows_not: None,
+                table: sbs.table,
+                filters: sbs.conds.clone(),
+                selections: Vec::new(),
+                counts: Vec::new(),
+            };
+            if let Ok(Some(scalar_cands)) = reader.try_facet_matched_rows(&req) {
+                cands = cands.and(&scalar_cands);
+                scalar_intersected = true;
             }
+        }
+
+        if ordered_top_n_shape
+            && scalar_intersected
+            && scalar_bitmap_exact
+            && json_filters
+                .iter()
+                .all(|jf| json_bitmap_covered_cols.contains(&jf.column))
+            && let Some(lim) = select.limit
+        {
+            ordered_top_n = try_plan_ordered_json_top_n(
+                reader,
+                select,
+                tid,
+                &def,
+                &qualifier,
+                indexes.as_deref().unwrap_or(&[]),
+                &range_filters,
+                true,
+                &cands,
+                &idx_name,
+                lim,
+                select.offset.unwrap_or(0),
+            );
+        }
+
+        if ordered_top_n.is_some() {
+            None
+        } else if plain_used_ordered_index {
+            return None;
+        } else {
             if is_non_agg
                 && scalar_bitmap_scan.is_some()
                 && !scalar_intersected
@@ -788,17 +925,22 @@ pub(super) fn try_plan_json_subcol_scan(
                 json_bitmap_covered_cols.clear();
                 None
             }
-        } else {
-            json_bitmap_covered_cols.clear();
-            None
         }
     } else {
+        if plain_used_ordered_index {
+            return None;
+        }
+        json_bitmap_covered_cols.clear();
         None
     };
 
     // For non-aggregate queries whose plain filter selected a scalar `BitmapScan`, defer to that
-    // scalar bitmap scan if no `JsonBitmap` plan was chosen.
-    if is_non_agg && scalar_bitmap_scan.is_some() && json_bitmap.is_none() {
+    // scalar bitmap scan if neither `ordered_top_n` nor `json_bitmap` was chosen.
+    if is_non_agg
+        && scalar_bitmap_scan.is_some()
+        && ordered_top_n.is_none()
+        && json_bitmap.is_none()
+    {
         return None;
     }
 
@@ -825,5 +967,341 @@ pub(super) fn try_plan_json_subcol_scan(
         post_filter,
         json_bitmap,
         json_bitmap_covered_cols,
+        ordered_top_n,
     })
+}
+
+/// Resolves `order_by` to plain non-nullable key-typed table columns for ordered-index walks.
+fn resolve_plain_order_cols(
+    order_by: &[OrderItem],
+    select: &SelectStmt,
+    def: &TableDef,
+    qualifier: &str,
+) -> Option<Vec<(ColumnId, Order)>> {
+    let mut expanded: Vec<(String, Option<ColumnId>)> = Vec::new();
+    for (i, item) in select.items.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard => {
+                for (cid, col) in def.live_columns() {
+                    expanded.push((col.name.clone(), Some(cid)));
+                }
+            }
+            SelectItem::Column { col, alias } => {
+                let cid = resolve_table_col(col, def, qualifier)?;
+                let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                expanded.push((name, Some(cid)));
+            }
+            SelectItem::Expr { expr, .. } => {
+                let name = select_item_name(item, i);
+                let cid = match expr {
+                    SqlExpr::Column(c) => resolve_table_col(c, def, qualifier),
+                    _ => None,
+                };
+                expanded.push((name, cid));
+            }
+            SelectItem::Agg { .. } => return None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        let cid = match &item.target {
+            OrderTarget::Col(col) => {
+                if let Some(t) = &col.table {
+                    if !t.eq_ignore_ascii_case(qualifier) {
+                        return None;
+                    }
+                    def.live_column_named(&col.column)?
+                } else {
+                    let matches: Vec<usize> = expanded
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (n, _))| n.eq_ignore_ascii_case(&col.column))
+                        .map(|(i, _)| i)
+                        .collect();
+                    match matches.as_slice() {
+                        [one] => expanded[*one].1?,
+                        [] => def.live_column_named(&col.column)?,
+                        _ => return None,
+                    }
+                }
+            }
+            OrderTarget::Ordinal(n) => expanded.get(n.checked_sub(1)?)?.1?,
+            OrderTarget::Expr(SqlExpr::Column(c)) => {
+                if let Some(t) = &c.table
+                    && !t.eq_ignore_ascii_case(qualifier)
+                {
+                    return None;
+                }
+                def.live_column_named(&c.column)?
+            }
+            _ => return None,
+        };
+        let col_def = &def.columns[cid.index()];
+        if col_def.nullable
+            || !col_def.data_type.is_key_type()
+            || col_def.data_type == DataType::Float64
+        {
+            return None;
+        }
+        out.push((cid, item.order));
+    }
+    Some(out)
+}
+
+/// Walks a readable ordered index (or primary key) intersected with `cands` (exact `JsonBitmap`
+/// matches) to collect the exact `[offset..offset+limit]` rows without touching rejected rows.
+#[allow(clippy::too_many_arguments)]
+fn try_plan_ordered_json_top_n(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    tid: TableId,
+    def: &TableDef,
+    qualifier: &str,
+    indexes: &[IndexDef],
+    range_filters: &[ValueRange],
+    scalar_exact_in_cands: bool,
+    cands: &Candidates,
+    json_idx_name: &str,
+    limit: usize,
+    offset: usize,
+) -> Option<OrderedTopNPlan> {
+    const WALK_PAGE_MAX: usize = 4_096;
+
+    let take_n = offset.saturating_add(limit);
+    if take_n > WALK_PAGE_MAX {
+        return None;
+    }
+    let order_cols = resolve_plain_order_cols(&select.order_by, select, def, qualifier)?;
+    if limit == 0 || cands.is_empty() {
+        return Some(OrderedTopNPlan {
+            ordered_name: "empty".to_owned(),
+            json_name: json_idx_name.to_owned(),
+            page_ids: Vec::new(),
+            covered_cols: Vec::new(),
+            covered_tuples: Vec::new(),
+            limit,
+            offset,
+        });
+    }
+
+    // Extract single-value equality filters from `range_filters`.
+    let mut pinned_eq: BTreeMap<ColumnId, Value> = BTreeMap::new();
+    let mut non_eq_cols: BTreeSet<ColumnId> = BTreeSet::new();
+    for rf in range_filters {
+        match (&rf.lower, &rf.upper) {
+            (Bound::Included(lo), Bound::Included(hi))
+                if lo == hi
+                    && *lo != Value::Null
+                    && def.columns[rf.column.index()].data_type != DataType::Float64 =>
+            {
+                if let Some(prev) = pinned_eq.get(&rf.column) {
+                    if prev != lo {
+                        // Contradictory equality conjuncts -> defer to normal path (returns 0 rows).
+                        return None;
+                    }
+                } else {
+                    pinned_eq.insert(rf.column, lo.clone());
+                }
+            }
+            _ => {
+                non_eq_cols.insert(rf.column);
+            }
+        }
+    }
+
+    let range_filters_covered_by = |prefix_cols: &[ColumnId]| -> bool {
+        if scalar_exact_in_cands {
+            return true;
+        }
+        range_filters.iter().all(|rf| {
+            !non_eq_cols.contains(&rf.column)
+                && pinned_eq.contains_key(&rf.column)
+                && prefix_cols.contains(&rf.column)
+        })
+    };
+
+    let table_rows = reader
+        .table_rows_estimate(tid)
+        .unwrap_or_else(|| cands.len().saturating_mul(4))
+        .max(1);
+
+    // 1. Search readable ordered secondary indexes matching `(eq_prefix, order_cols)`.
+    let mut matches: Vec<(&IndexDef, bool, KeyRange, usize)> = Vec::new();
+    for idx in indexes {
+        if !idx.is_ordered() || !reader.index_readable(idx.id) {
+            continue;
+        }
+        let cols = idx.ordered_columns();
+        let mut eq = Vec::new();
+        for &c in cols {
+            if non_eq_cols.contains(&c) {
+                break;
+            }
+            match pinned_eq.get(&c) {
+                Some(v) => eq.push(v.clone()),
+                None => break,
+            }
+        }
+        let candidates_m = if eq.is_empty() {
+            [0usize, 0usize]
+        } else {
+            [eq.len(), 0usize]
+        };
+        for &m in &candidates_m {
+            if !range_filters_covered_by(&cols[..m]) {
+                if m == 0 {
+                    break;
+                }
+                continue;
+            }
+            let Some(reverse) = crate::plan::match_ordered_direction(def, idx, m, &order_cols)
+            else {
+                if m == 0 {
+                    break;
+                }
+                continue;
+            };
+            let range = if m > 0 {
+                let index_cols = idx.ordered_index_columns(def);
+                match KeyRange::index_prefix(&index_cols, &eq[..m]) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                }
+            } else {
+                KeyRange::all()
+            };
+            if range.is_empty() {
+                return Some(OrderedTopNPlan {
+                    ordered_name: idx.name.clone(),
+                    json_name: json_idx_name.to_owned(),
+                    page_ids: Vec::new(),
+                    covered_cols: Vec::new(),
+                    covered_tuples: Vec::new(),
+                    limit,
+                    offset,
+                });
+            }
+            matches.push((idx, reverse, range, m));
+            break;
+        }
+    }
+
+    let best: Option<(u64, &IndexDef, bool, KeyRange, usize)> = match matches.len() {
+        0 => None,
+        1 => {
+            let (idx, reverse, range, m) = matches.pop().expect("len == 1");
+            Some((table_rows, idx, reverse, range, m))
+        }
+        _ => {
+            let mut chosen: Option<(u64, &IndexDef, bool, KeyRange, usize)> = None;
+            for (idx, reverse, range, m) in matches {
+                let est_rows = if m > 0 {
+                    reader
+                        .ordered_range_estimate(idx.id, &range)
+                        .map_or(table_rows, |e| e.min(table_rows))
+                } else {
+                    table_rows
+                };
+                if chosen.as_ref().is_none_or(|(b, _, _, _, _)| est_rows < *b) {
+                    chosen = Some((est_rows, idx, reverse, range, m));
+                }
+            }
+            chosen
+        }
+    };
+
+    if let Some((range_rows, idx, reverse, range, eq_m)) = best {
+        let kept = cands.len().max(1);
+        let denom_rows = if scalar_exact_in_cands || eq_m == 0 {
+            range_rows
+        } else {
+            table_rows
+        };
+        let expected = ((take_n as u64).saturating_mul(denom_rows) / kept).min(range_rows);
+        if expected <= kept.saturating_mul(4).max(4_096) {
+            let bound = usize::try_from(
+                expected
+                    .saturating_mul(4)
+                    .max(4_096)
+                    .min(range_rows.max(4_096)),
+            )
+            .unwrap_or(usize::MAX);
+            if let Ok(Some(mut entries)) = reader.index_entries_within_range(
+                idx.id,
+                &range,
+                reverse,
+                take_n,
+                eq_m + order_cols.len(),
+                cands,
+                bound,
+            ) {
+                entries.truncate(take_n);
+                let mut page_ids = Vec::with_capacity(entries.len().saturating_sub(offset));
+                let mut covered_tuples = Vec::with_capacity(entries.len().saturating_sub(offset));
+                for (tuple, id) in entries.into_iter().skip(offset) {
+                    page_ids.push(id);
+                    covered_tuples.push(tuple);
+                }
+                return Some(OrderedTopNPlan {
+                    ordered_name: idx.name.clone(),
+                    json_name: json_idx_name.to_owned(),
+                    page_ids,
+                    covered_cols: idx.ordered_columns().to_vec(),
+                    covered_tuples,
+                    limit,
+                    offset,
+                });
+            }
+        }
+    }
+
+    // 2. Fallback: Primary Key walk when all `range_filters` are already covered in `cands` and
+    // `order_cols` matches the table's PK in uniform direction.
+    if range_filters_covered_by(&[]) && !def.primary_key.is_empty() {
+        let pk = &def.primary_key;
+        let mut matched_pk = 0usize;
+        let mut pk_desc: Option<bool> = None;
+        for (i, &(cid, order)) in order_cols.iter().enumerate() {
+            if i >= pk.len() || cid != pk[i] {
+                break;
+            }
+            let d = order.is_desc();
+            if pk_desc.is_some_and(|prev| prev != d) {
+                matched_pk = 0;
+                break;
+            }
+            pk_desc = Some(d);
+            matched_pk += 1;
+        }
+        if matched_pk > 0 && (matched_pk == pk.len() || matched_pk == order_cols.len()) {
+            let kept = cands.len().max(1);
+            let expected = (take_n as u64).saturating_mul(table_rows) / kept;
+            if expected <= kept.saturating_mul(4).max(4_096) {
+                let bound = usize::try_from(
+                    expected
+                        .saturating_mul(4)
+                        .max(4_096)
+                        .min(table_rows.max(4_096)),
+                )
+                .unwrap_or(usize::MAX);
+                if let Ok(Some(ids)) =
+                    reader.key_entries_within(tid, pk_desc.unwrap_or(false), take_n, cands, bound)
+                {
+                    let page_ids: Vec<RowId> = ids.into_iter().skip(offset).collect();
+                    return Some(OrderedTopNPlan {
+                        ordered_name: "PRIMARY".to_owned(),
+                        json_name: json_idx_name.to_owned(),
+                        page_ids,
+                        covered_cols: Vec::new(),
+                        covered_tuples: Vec::new(),
+                        limit,
+                        offset,
+                    });
+                }
+            }
+        }
+    }
+
+    None
 }

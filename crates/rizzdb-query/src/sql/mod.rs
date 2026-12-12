@@ -2701,9 +2701,14 @@ fn exec_update(
         let target_ty = def.columns[id.index()].data_type;
         updates.push((id, bind_update_expr(expr, &def, target_ty, params)?));
     }
-    let any_pk = updates.iter().any(|(id, _)| def.is_key_column(*id));
-    let has_child_fks = !def.constraints.foreign_keys.is_empty();
-    let has_parent_refs = fk::has_referencing_fks(txn, table_id);
+    let updated_cols: Vec<ColumnId> = updates.iter().map(|(id, _)| *id).collect();
+    let any_pk = updated_cols.iter().any(|id| def.is_key_column(*id));
+    let has_child_fks = def
+        .constraints
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.columns.iter().any(|c| updated_cols.contains(c)));
+    let has_parent_refs = fk::has_referencing_fks_on_cols(txn, table_id, &updated_cols);
     let needs_row_level = any_pk || has_child_fks || has_parent_refs;
     let target = plan_dml_target(txn, table_id, table, &def, filter, !needs_row_level)?;
     if matches!(target, DmlTarget::Empty) {

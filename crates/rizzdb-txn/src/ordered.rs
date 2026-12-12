@@ -815,7 +815,7 @@ impl crate::Txn<'_> {
         }
         self.guarded(Some(table), || {
             let mut range = initial_range.clone();
-            let mut chunk = limit.saturating_mul(8).clamp(256, 8192);
+            let mut chunk = limit.saturating_mul(6).clamp(64, 8192);
             let mut out: Vec<(Vec<Value>, RowId)> = Vec::with_capacity(limit.min(1024));
             let mut cut: Option<Vec<Value>> = None;
             let mut walked = 0usize;
