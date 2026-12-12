@@ -317,6 +317,12 @@ pub enum Error {
         /// Constraint name.
         constraint: String,
     },
+    /// A SQL command violated a cardinality rule (e.g. `ON CONFLICT DO UPDATE` affecting the same
+    /// target row twice in one statement; SQLSTATE `21000`).
+    CardinalityViolation {
+        /// What was violated.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -465,6 +471,7 @@ impl std::fmt::Display for Error {
                     "update or delete on or insert into \"{table}\" violates foreign key constraint \"{constraint}\""
                 )
             }
+            Self::CardinalityViolation { message } => f.write_str(message),
         }
     }
 }
