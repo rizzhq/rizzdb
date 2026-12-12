@@ -42,12 +42,13 @@ from pathlib import Path
 from typing import Any, Self
 
 ROOT = Path(__file__).resolve().parents[1]
-ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire")
+ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire", "sqlsmith")
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pg_isolation_runner
 import pg_regress_runner
+import sqlancer_oracles
 
 
 @dataclass
@@ -783,6 +784,36 @@ def run_tlp_4way(
             except psycopg_mod.Error as exc:
                 res.fail(f"4way-err/{i}", f"seed={seed} {exc}", q_tpl.format(tbl="t"))
 
+    sqlancer_oracles.run_norec_oracle(
+        psycopg_mod,
+        tuple_row,
+        pg_dsn,
+        rizz_dsn,
+        res,
+        seed=seed,
+        num_queries=max(20, num_queries // 2),
+    )
+    sqlancer_oracles.run_dqe_oracle(
+        psycopg_mod,
+        tuple_row,
+        pg_dsn,
+        rizz_dsn,
+        norm_rows,
+        res,
+        seed=seed,
+        num_cases=max(10, num_queries // 3),
+    )
+    sqlancer_oracles.run_join_having_distinct_tlp(
+        psycopg_mod,
+        tuple_row,
+        pg_dsn,
+        rizz_dsn,
+        norm_rows,
+        res,
+        seed=seed,
+        num_queries=max(16, num_queries // 3),
+    )
+
     res.duration_s = time.monotonic() - t0
     return res
 
@@ -1436,6 +1467,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of randomized predicates for tlp-4way (default: 60)",
     )
     ap.add_argument(
+        "--sqlsmith-queries",
+        type=int,
+        default=80,
+        help="Number of generated AST queries for sqlsmith fuzzer (default: 80)",
+    )
+    ap.add_argument(
         "--pg-regress-file",
         action="append",
         default=None,
@@ -1527,6 +1564,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif name == "pgwire":
                 r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
+            elif name == "sqlsmith":
+                passed, failed, failures, dur = sqlancer_oracles.run_sqlsmith_fuzzer(
+                    psycopg,
+                    tuple_row,
+                    pg.dsn(),
+                    rizz.dsn(),
+                    compare_query_outcome,
+                    rizz.is_alive,
+                    seed=args.seed,
+                    num_queries=args.sqlsmith_queries,
+                )
+                r = SuiteResult(
+                    name="sqlsmith",
+                    passed=passed,
+                    failed=failed,
+                    duration_s=dur,
+                    failures=failures,
+                )
             else:
                 raise ValueError(f"unknown suite: {name}")
             results.append(r)

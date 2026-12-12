@@ -500,18 +500,29 @@ pub(crate) fn emit(
     let n = u32::try_from(positions.len()).expect("output columns fit in u32");
     let identity = order.len() == len && order.iter().enumerate().all(|(i, &r)| i == r);
     if identity {
-        // `positions` has no duplicates (`bind` rejects duplicate output columns).
+        // SQL queries may project the same input column more than once (`SELECT a, a`).
+        // Move each column on its last use and clone on earlier uses so `ResultBatch::new`
+        // never receives a drained placeholder column.
+        let mut remaining = vec![0usize; columns.len()];
+        for &p in positions {
+            remaining[p] += 1;
+        }
+        let mut moved = 0u32;
+        let mut gathered = 0u32;
         let out = positions
             .iter()
-            .map(|&p| std::mem::replace(&mut columns[p], Column::empty(DataType::Bool)))
+            .map(|&p| {
+                remaining[p] -= 1;
+                if remaining[p] == 0 {
+                    moved += 1;
+                    std::mem::replace(&mut columns[p], Column::empty(DataType::Bool))
+                } else {
+                    gathered += 1;
+                    columns[p].clone()
+                }
+            })
             .collect();
-        (
-            Some(ResultBatch::new(out)),
-            Moves {
-                moved: n,
-                gathered: 0,
-            },
-        )
+        (Some(ResultBatch::new(out)), Moves { moved, gathered })
     } else {
         let out = positions
             .iter()
