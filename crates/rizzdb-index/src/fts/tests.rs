@@ -22,6 +22,10 @@ impl CountingReadFile {
     fn bytes_read(&self) -> u64 {
         self.0.bytes_read.load(AtomicOrdering::Relaxed)
     }
+
+    fn reads(&self) -> u64 {
+        self.0.reads.load(AtomicOrdering::Relaxed)
+    }
 }
 
 impl VfsReadFile for CountingReadFile {
@@ -141,10 +145,10 @@ fn fts_binary_roundtrip_and_corruption_detection() {
     idx.insert_doc(1, "Asus RT-BE96U Router", "Quad-band Wi-Fi 7 10GbE");
     idx.insert_doc(2, "NordTech Ultrabook", "OLED 64GB USB-C");
     let bytes = idx.encode_with_ts(42);
-    assert_eq!(&bytes[..8], b"RZFTS\0\0\x04");
+    assert_eq!(&bytes[..8], b"RZFTS\0\0\x05");
     assert_eq!(
         &bytes[bytes.len() - FOOTER_LEN + 56..bytes.len() - FOOTER_LEN + 64],
-        b"RZFTS\0\0\x04"
+        b"RZFTS\0\0\x05"
     );
     let (ts, decoded) = FtsIndex::decode_with_ts("test.fts", &bytes).unwrap();
     assert_eq!(ts, 42);
@@ -152,9 +156,9 @@ fn fts_binary_roundtrip_and_corruption_detection() {
     assert_eq!(decoded.search("wifi", None, 10).unwrap().total_hits, 1);
     assert_eq!(decoded.search("usbc", None, 10).unwrap().total_hits, 1);
 
-    // Pre-unification magic (`RZFTS004`) is rejected so open rebuilds the derived index.
+    // Older v4 magic is rejected so Engine::open rebuilds the derived index cleanly.
     let mut legacy = bytes.clone();
-    legacy[..8].copy_from_slice(b"RZFTS004");
+    legacy[..8].copy_from_slice(b"RZFTS\0\0\x04");
     assert!(matches!(
         FtsIndex::decode_with_ts("test.fts", &legacy),
         Err(Error::StorageCorrupted { .. })
@@ -302,7 +306,7 @@ fn bulk_builder_produces_byte_identical_v3_and_search_results() {
     // Add 1,500 sequential SKUs sharing an 8-byte prefix (`sku00000...`) to exercise
     // BulkTermTable::grow(), prefix_key8 tie-breaking, and multi-block v3 streaming, plus
     // dictionary term interning via `intern_text_into` + `add_interned_terms`.
-    let mut dict_cache: Vec<Option<Vec<u32>>> = vec![None; 31];
+    let mut dict_cache: Vec<Option<Vec<(u32, u32)>>> = vec![None; 31];
     for i in 100u32..1_600 {
         let title = format!("SKU00000-{i:06} Brand{}", i % 17);
         let series = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
@@ -547,7 +551,7 @@ fn slow_block_max_wand_matches_brute_force_exactly_beyond_40k_docs() {
             "search_top_k typo for {q:?}"
         );
 
-        let (resolved, _) = idx
+        let (resolved, _, _) = idx
             .resolve_query_tokens(q, true)
             .unwrap()
             .expect("resolved");
@@ -721,6 +725,43 @@ fn lazy_disk_corruption_returns_storage_corrupted_instead_of_empty() {
     ));
     assert!(matches!(
         broken.search("laptp", None, 10),
+        Err(Error::StorageCorrupted { .. })
+    ));
+
+    // Also verify CRC corruption inside posting+TF and lazy position blobs returns StorageCorrupted.
+    let mut tf_idx = FtsIndex::new();
+    tf_idx.insert_doc(1, "Laptop OLED OLED", "");
+    tf_idx.insert_doc(2, "Laptop OLED", "");
+    let raw_tf = tf_idx.encode_with_ts(11);
+    let (_, clean_tf) = FtsIndex::decode_with_ts("tf_corrupt.fts", &raw_tf).unwrap();
+    let seg_tf = clean_tf.base.as_deref().unwrap();
+    let entry = seg_tf.lookup_entry("oled").unwrap().expect("oled entry");
+    assert!(
+        matches!(entry.title, Some(disk::DiskTitleRef::SameAsAll)),
+        "single-column title postings must deduplicate via SameAsAll"
+    );
+    let disk::DiskAllRef::Range {
+        offset, pos_offset, ..
+    } = entry.all
+    else {
+        panic!("expected multi-doc Range entry for oled");
+    };
+
+    let mut bad_post = raw_tf.clone();
+    bad_post[offset as usize] ^= 0xff;
+    let (_, broken_post) = FtsIndex::decode_with_ts("tf_corrupt.fts", &bad_post).unwrap();
+    assert!(matches!(
+        broken_post.search("oled", None, 10),
+        Err(Error::StorageCorrupted { .. })
+    ));
+
+    let mut bad_pos = raw_tf;
+    bad_pos[pos_offset as usize] ^= 0xff;
+    let (_, broken_pos) = FtsIndex::decode_with_ts("tf_corrupt.fts", &bad_pos).unwrap();
+    // Non-phrase query still succeeds because position blob is lazy; phrase query detects CRC error!
+    assert_eq!(broken_pos.search("oled", None, 10).unwrap().total_hits, 2);
+    assert!(matches!(
+        broken_pos.search("\"laptop oled\"", None, 10),
         Err(Error::StorageCorrupted { .. })
     ));
 }
@@ -954,4 +995,290 @@ fn turkish_dotted_i_nfd_diacritics_and_non_latin_unicode_roundtrip() {
             assert_eq!(r.top_docs[0].0, expected_doc, "{name}: query {query:?}");
         }
     }
+}
+
+#[test]
+fn true_per_doc_tf_bm25_ranks_higher_tf_above_lower_tf() {
+    // Equal-length documents differing ONLY in term frequency of "oled":
+    // doc 1: tf=1, doc 2: tf=2, doc 3: tf=4 (all in title, same dl=6).
+    let docs: &[(u32, &str, &str)] = &[
+        (1, "NordTech Laptop OLED HDR WiFi7 Black", ""),
+        (2, "NordTech Laptop OLED OLED WiFi7 Black", ""),
+        (3, "NordTech OLED OLED OLED OLED Black", ""),
+        // Body-only high TF (tf_body=5 -> weight 5.0) beats single title hit (tf_title=1 -> weight 2.0)
+        // at equal document length (dl=6).
+        (4, "NordTech Laptop", "oled oled oled oled oled"),
+        (5, "NordTech OLED", "alpha beta gamma delta"),
+        // Filler docs so IDF is well-defined and positive.
+        (6, "Aether Gaming Keyboard Mechanical RGB Silver", ""),
+        (7, "Solis Compact Router Mesh WiFi7 White", ""),
+        (8, "Vektor Studio Headphones ANC Bluetooth Navy", ""),
+    ];
+
+    let mut mem = FtsIndex::new();
+    let mut bulk = FtsBulkBuilder::new();
+    for &(id, title, body) in docs {
+        mem.insert_doc(id, title, body);
+        bulk.add_doc(id, title, body);
+    }
+    let bytes = mem.encode_with_ts(7);
+    assert_eq!(bytes, bulk.encode_with_ts(7));
+    let (_, disk) = FtsIndex::decode_with_ts("tf.fts", &bytes).unwrap();
+
+    for (label, idx) in [("mem", &mem), ("disk", &disk)] {
+        let res = idx.search("oled", None, 10).unwrap();
+        assert_eq!(res.total_hits, 5, "{label}");
+        let ids: Vec<u32> = res.top_docs.iter().map(|&(id, _)| id).collect();
+        // Order by weighted TF at equal dl=6:
+        // doc 3 (tf_title=4 -> w=8) > doc 4 (tf_body=5 -> w=5) > doc 2 (tf_title=2 -> w=4)
+        // > doc 1 (tf_title=1 -> w=2) == doc 5 (tf_title=1, dl=6 -> w=2, tie-break id 1 < 5).
+        assert_eq!(
+            ids,
+            vec![3, 4, 2, 1, 5],
+            "{label}: top_docs={:?}",
+            res.top_docs
+        );
+        assert!(res.top_docs[0].1 > res.top_docs[1].1, "{label}");
+        assert!(res.top_docs[1].1 > res.top_docs[2].1, "{label}");
+        assert!(res.top_docs[2].1 > res.top_docs[3].1, "{label}");
+    }
+}
+
+#[test]
+fn block_max_wand_matches_brute_force_with_varied_tf_and_phrases() {
+    let mut bulk = FtsBulkBuilder::new();
+    for id in 1u32..=2_500 {
+        let title = match id % 25 {
+            0 => "NordTech Pro Ultrabook OLED OLED OLED".to_owned(),
+            1 => "Aether Pro Ultrabook OLED OLED".to_owned(),
+            2 => "Solis Ultrabook Pro OLED HDR".to_owned(),
+            3 => "Kinetix Pro Pro Pro Pro Laptop".to_owned(),
+            4 => "Vektor Air Laptop Wi-Fi 7 OLED".to_owned(),
+            _ => format!("Brand{} Compact Monitor IPS USB-C Pro #{id}", id % 11),
+        };
+        let body = if id % 17 == 0 {
+            "oled oled pro ultrabook wireless headphones wireless headphones"
+        } else if id % 7 == 0 {
+            "wireless studio headphones bluetooth anc"
+        } else {
+            "standard catalog description item"
+        };
+        bulk.add_doc(id, &title, body);
+    }
+    let bytes = bulk.encode_with_ts(100);
+    let (_, mut idx) = FtsIndex::decode_with_ts("wand_tf.fts", &bytes).unwrap();
+    // Add live delta updates and deletes to verify base+delta+tombstone parity too.
+    idx.remove_doc(25);
+    idx.insert_doc(
+        2_501,
+        "Pro Ultrabook OLED OLED OLED OLED",
+        "wireless headphones",
+    );
+    idx.insert_doc(100, "Pro Pro Ultrabook", "oled oled oled");
+
+    let mut filt = RoaringBitmap::new();
+    for id in (1u32..=2_501).step_by(3) {
+        filt.insert(id);
+    }
+
+    for (q, f, limit) in [
+        ("oled", None, 15),
+        ("pro", None, 20),
+        ("oled ultrabook", None, 15),
+        ("pro wireless headphones", None, 10),
+        ("\"pro ultrabook\"", None, 15),
+        ("\"oled oled\"", None, 15),
+        ("nordtech \"pro ultrabook\"", None, 10),
+        ("\"wireless headphones\"", Some(&filt), 10),
+        ("pro*", None, 15),
+        ("ultrabok", None, 10),
+    ] {
+        let got = idx.search(q, f, limit).unwrap();
+        let (tk_hits, tk_docs, tk_typo) = idx.search_top_k(q, f, limit).unwrap();
+        assert_eq!(tk_hits, got.total_hits, "search_top_k hits for {q:?}");
+        assert_eq!(tk_docs, got.top_docs, "search_top_k docs for {q:?}");
+        assert_eq!(
+            tk_typo, got.used_typo_fallback,
+            "search_top_k typo for {q:?}"
+        );
+
+        let (resolved, _, _) = idx
+            .resolve_query_tokens(q, true)
+            .unwrap()
+            .expect("resolved");
+        let brute = wand::score_top_k_brute_force(
+            &got.matched,
+            &resolved,
+            idx.doc_count,
+            idx.total_doc_len,
+            &idx.doc_lengths,
+            limit,
+        );
+        assert_eq!(
+            got.top_docs, brute,
+            "Block-Max WAND must be bit-identical to brute-force Okapi BM25 for {q:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_phrase_search_positions_field_gap_compounds_lazy_io_and_overlay() {
+    let docs: &[(u32, &str, &str)] = &[
+        (1, "NordTech Pro Ultrabook OLED", "Fast SSD storage"),
+        (2, "NordTech Ultrabook Pro OLED", "Reversed order in title"),
+        (3, "NordTech Pro Gaming Ultrabook", "Non-adjacent in title"),
+        // Boundary test: "pro" ends title, "ultrabook" starts body -> MUST NOT match `"pro ultrabook"`!
+        (4, "NordTech Pro", "Ultrabook OLED display"),
+        // Exact phrase inside body + repeated word phrase `"oled oled"`.
+        (
+            5,
+            "Aether Laptop",
+            "Featuring Pro Ultrabook OLED OLED panel",
+        ),
+        // Hyphenated compound phrase: `"wi-fi 7"` and `"wifi 7"` both match `"Wi-Fi 7"`.
+        (6, "Stratos Mesh Router Wi-Fi 7", "Tri-band 10GbE"),
+        // Single-token exact quote `"pro"` must not expand to `"projector"`.
+        (7, "PrismLab Projector 4K", "Cinema screen"),
+    ];
+
+    let mut mem = FtsIndex::new();
+    let mut bulk = FtsBulkBuilder::new();
+    for &(id, title, body) in docs {
+        mem.insert_doc(id, title, body);
+        bulk.add_doc(id, title, body);
+    }
+    let bytes = mem.encode_with_ts(55);
+    assert_eq!(bytes, bulk.encode_with_ts(55));
+    let counter = CountingReadFile::new(bytes.clone());
+    let (_, disk) = FtsIndex::open_reader("phrase.fts", Box::new(counter.clone())).unwrap();
+
+    for (label, idx) in [("mem", &mem), ("disk", &disk)] {
+        // 1. `"pro ultrabook"` matches ONLY docs 1 (title) and 5 (body); rejects reversed (2),
+        //    non-adjacent (3), and cross-field title->body boundary (4).
+        let r_phrase = idx.search("\"pro ultrabook\"", None, 10).unwrap();
+        let mut got_ids: Vec<u32> = r_phrase.matched.iter().collect();
+        got_ids.sort_unstable();
+        assert_eq!(got_ids, vec![1, 5], "{label}: phrase \"pro ultrabook\"");
+        // Doc 1 has title boost (2x) + shorter dl -> ranks above doc 5 (body).
+        assert_eq!(r_phrase.top_docs[0].0, 1, "{label}");
+
+        // 2. Repeated-word contiguous phrase `"oled oled"` matches ONLY doc 5.
+        let r_dup = idx.search("\"oled oled\"", None, 10).unwrap();
+        assert_eq!(r_dup.matched.iter().collect::<Vec<_>>(), vec![5], "{label}");
+
+        // 3. Mixed free term + phrase: `nordtech "pro ultrabook"` matches ONLY doc 1.
+        let r_mix = idx.search("nordtech \"pro ultrabook\"", None, 10).unwrap();
+        assert_eq!(r_mix.matched.iter().collect::<Vec<_>>(), vec![1], "{label}");
+
+        // 4. Hyphenated compound phrase: both `"wi-fi 7"` and `"wifi 7"` match doc 6.
+        let r_wifi1 = idx.search("\"wi-fi 7\"", None, 10).unwrap();
+        let r_wifi2 = idx.search("\"wifi 7\"", None, 10).unwrap();
+        assert_eq!(
+            r_wifi1.matched.iter().collect::<Vec<_>>(),
+            vec![6],
+            "{label}"
+        );
+        assert_eq!(
+            r_wifi2.matched.iter().collect::<Vec<_>>(),
+            vec![6],
+            "{label}"
+        );
+
+        // 5. Single-token quoted exact-only `"proj"` does NOT prefix-expand to `"projector"`.
+        let r_exact_only = idx.search("\"proj\"", None, 10).unwrap();
+        assert_eq!(r_exact_only.total_hits, 0, "{label}");
+        let r_unquoted = idx.search("proj", None, 10).unwrap();
+        assert_eq!(r_unquoted.total_hits, 1, "{label}");
+    }
+
+    // 6. Verify non-phrase query never reads position blobs from disk.
+    let c2 = CountingReadFile::new(bytes);
+    let (_, fresh_disk) = FtsIndex::open_reader("lazy_pos.fts", Box::new(c2.clone())).unwrap();
+    let reads_before = c2.reads();
+    let _ = fresh_disk.search("pro", None, 10).unwrap();
+    let reads_after_non_phrase = c2.reads();
+    // Position cache must still be empty after a non-phrase query!
+    let seg = fresh_disk.base.as_ref().expect("disk segment");
+    assert_eq!(
+        rizzdb_base::sync::lock(&seg.position_cache).total_bytes(),
+        0,
+        "non-phrase query must not populate position_cache"
+    );
+    let _ = fresh_disk.search("\"pro ultrabook\"", None, 10).unwrap();
+    assert!(
+        c2.reads() > reads_after_non_phrase && reads_after_non_phrase > reads_before,
+        "phrase query loads positions lazily on demand"
+    );
+
+    // 7. MVCC overlay parity for phrases and TF updates.
+    let mut affected = RoaringBitmap::new();
+    affected.insert(1); // Remove doc 1's phrase match
+    affected.insert(2); // Replace doc 2 to now match `"pro ultrabook"` with high TF
+    let mut overlay = FtsIndex::new();
+    overlay.insert_doc(2, "Pro Ultrabook Pro Ultrabook", "");
+    overlay.insert_doc(99, "BrandNew Pro Ultrabook", "");
+
+    let ov_res = disk
+        .search_with_overlay("\"pro ultrabook\"", None, 10, &affected, &overlay)
+        .unwrap();
+    let mut ov_ids: Vec<u32> = ov_res.matched.iter().collect();
+    ov_ids.sort_unstable();
+    assert_eq!(ov_ids, vec![2, 5, 99]);
+    // Doc 2 repeats both terms in title -> must rank #1!
+    assert_eq!(ov_res.top_docs[0].0, 2);
+}
+
+#[test]
+fn high_tf_bm25_is_ieee754_monotonic_and_field_transitions_preserve_gap() {
+    // Verify IEEE-754 monotonicity across high TF values (including the 1871 vs 1872 case).
+    let idf = ((1000.0_f32 - 10.0 + 0.5) / (10.0 + 0.5) + 1.0).ln();
+    for (dl, avgdl) in [
+        (1u16, 100.0_f32),
+        (1872u16, 20_000.0_f32),
+        (50u16, 50.0_f32),
+    ] {
+        let mut prev = 0.0_f32;
+        for tf in 1u32..=2_500 {
+            let cur = wand::bm25_term(idf, tf as f32, dl, avgdl);
+            assert!(
+                cur >= prev,
+                "BM25 must be non-decreasing in tf (dl={dl}, avgdl={avgdl}, tf={tf}: {cur} < {prev})"
+            );
+            prev = cur;
+        }
+    }
+
+    // Body fed before title in FtsBulkBuilder must still insert FIELD_POS_GAP.
+    let mut builder = FtsBulkBuilder::new();
+    builder.begin_doc();
+    builder.add_text_field("alpha pro", false);
+    builder.add_text_field("ultrabook omega", true);
+    builder.finish_doc(1);
+    let bytes = builder.encode_with_ts(1);
+    let (_, idx) = FtsIndex::decode_with_ts("gap.fts", &bytes).unwrap();
+    assert_eq!(
+        idx.search("\"pro ultrabook\"", None, 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    assert_eq!(idx.search("\"alpha pro\"", None, 10).unwrap().total_hits, 1);
+    assert_eq!(
+        idx.search("\"ultrabook omega\"", None, 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+
+    // PostingList::merge_disjoint must drop stale extra_tf when right-hand replaces with tf == 1.
+    let mut bm_a = RoaringBitmap::new();
+    bm_a.insert(1);
+    bm_a.insert(2);
+    let a = disk::PostingList::from_parts(bm_a, vec![(1, 5), (2, 3)]);
+    let mut bm_b = RoaringBitmap::new();
+    bm_b.insert(1);
+    let b = disk::PostingList::from_parts(bm_b, Vec::new());
+    let merged = a.merge_disjoint(&b);
+    assert_eq!(merged.tf_of(1), 1);
+    assert_eq!(merged.tf_of(2), 3);
 }

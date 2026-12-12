@@ -486,3 +486,94 @@ fn sql_fts_topk_projected_boolean_and_mvcc_own_writes() {
         Err(Error::SnapshotTooOld { .. })
     ));
 }
+
+#[test]
+fn sql_fts_true_tf_bm25_and_exact_phrase_search() {
+    let vfs = Arc::new(SimVfs::new(4209));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE catalog (
+            id BIGINT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX idx_catalog_fts ON catalog (title, body)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO catalog VALUES
+            (1, 'NordTech Pro Ultrabook OLED HDR', 'fast ssd storage'),
+            (2, 'NordTech Pro Ultrabook OLED OLED', 'fast ssd storage'),
+            (3, 'NordTech Ultrabook Pro OLED HDR', 'reversed phrase in title'),
+            (4, 'NordTech Pro', 'Ultrabook OLED display'),
+            (5, 'Aether Gaming Laptop', 'includes Pro Ultrabook OLED OLED panel')",
+    )
+    .unwrap();
+
+    // Check before checkpoint, after checkpoint, and after reopen from VFS (.fts v5 persisted).
+    let check = |eng: &Engine, stage: &str| {
+        // True TF BM25: equal-length docs 2 (tf=2) and 1 (tf=1) -> doc 2 ranks strictly above doc 1.
+        let tf_rows = query_rows(
+            eng,
+            "SELECT id, bm25() AS score FROM catalog WHERE fts_match('oled') ORDER BY bm25() DESC LIMIT 5",
+        );
+        assert_eq!(
+            tf_rows[0][0],
+            Value::Int64(2),
+            "{stage}: tf=2 title must rank #1"
+        );
+        let s0 = match tf_rows[0][1] {
+            Value::Float64(v) => v,
+            _ => panic!("expected Float64"),
+        };
+        let s1 = match tf_rows[1][1] {
+            Value::Float64(v) => v,
+            _ => panic!("expected Float64"),
+        };
+        assert!(
+            s0 > s1,
+            "{stage}: tf=2 score {s0:?} must exceed lower-tf score {s1:?}"
+        );
+
+        // Exact phrase `"pro ultrabook"` matches ONLY docs 1, 2 (title), and 5 (body);
+        // rejects reversed order (3) and cross-field title->body boundary (4).
+        let phrase_rows = query_rows(
+            eng,
+            "SELECT id FROM catalog WHERE fts_match('\"pro ultrabook\"') ORDER BY id ASC",
+        );
+        assert_eq!(
+            phrase_rows,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(5)],
+            ],
+            "{stage}: exact phrase match"
+        );
+
+        // MATCH (...) AGAINST ('"oled oled"') matches ONLY docs 2 and 5.
+        let dup_phrase = query_rows(
+            eng,
+            "SELECT id FROM catalog WHERE MATCH (title, body) AGAINST ('\"oled oled\"') ORDER BY id ASC",
+        );
+        assert_eq!(
+            dup_phrase,
+            vec![vec![Value::Int64(2)], vec![Value::Int64(5)]],
+            "{stage}: repeated-word phrase match"
+        );
+    };
+
+    check(&engine, "in-memory");
+    engine.checkpoint().unwrap();
+    check(&engine, "post-checkpoint");
+    drop(engine);
+
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    check(&reopened, "reopened-v5");
+}

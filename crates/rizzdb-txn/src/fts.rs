@@ -727,7 +727,7 @@ impl FtsStore {
 struct DictTerms {
     /// `(start, len)` into `pool`, or `(u32::MAX, 0)` until first observed on a valid row.
     ranges: Vec<(u32, u32)>,
-    pool: Vec<u32>,
+    pool: Vec<(u32, u32)>,
 }
 
 impl DictTerms {

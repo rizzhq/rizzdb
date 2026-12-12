@@ -3,7 +3,7 @@ id: ADR-0046
 title: "Persistent full-text indexes and lazy disk format v3"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142, ISS-ky3t]
+issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142, ISS-ky3t, ISS-c0mf]
 ---
 
 # ADR-0046 — Persistent full-text indexes and lazy disk format v3
@@ -117,3 +117,26 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
   bytes (`u16`-safe), and caps dense `doc_lengths` at `MAX_DENSE_DOC_LENGTHS = 4_194_304` (8 MiB)
   with an optional CRC32C-checked sparse `(doc_id, dl)` overflow section (count in footer
   bytes `[68..72]`, zero overhead when absent).
+
+### 2026-12-12, ISS-c0mf
+
+- **`.fts` disk format v5 (`RZFTS\0\0\x05`) with compact per-doc TF and lazy positions:**
+  - Singletons (`df == 1, tf == 1`) inline `(doc_id: u32, pos: u32)` directly inside the dictionary
+    entry with zero posting/position blob I/O.
+  - Multi-doc (or `tf >= 2`) entries record `max_tf: u16`; when `max_tf == 1`, the posting blob
+    remains a raw roaring bitmap (zero TF overhead); when `max_tf >= 2`, compact delta-varint
+    `(doc_id, tf - 2)` entries are appended inside the same CRC32C-checked posting blob.
+  - Token positions are persisted in a separate CRC32C-checked delta-varint blob per `all` posting
+    range and loaded lazily into a bounded `position_cache` (`128` entries / `4 MiB`) **only** on
+    phrase queries (`"exact phrase"`). Non-phrase queries never read position blobs.
+  - Dictionary flag `TITLE_SAME_AS_ALL` (`0x08`) eliminates duplicating title postings on disk
+    whenever `title == all` (all terms on single-column `FULLTEXT` indexes). Older v1–v4 `.fts`
+    files rebuild automatically to v5 on `Engine::open()`.
+- **True per-doc Okapi BM25 & exact phrase search:** Indexing counts true per-document occurrences
+  (`tf_all`, `tf_title`) and word-slot document lengths (`dl`), inserting `FIELD_POS_GAP = 100`
+  between `title` and `body` so phrases never falsely span fields. Block-Max WAND (`wand.rs`)
+  uses exact per-128-doc-block max TF bounds and weighted BM25F frequency `tf_body + 2 * tf_title
+  = tf_all + tf_title` (`k1 = 1.2`, `b = 0.75`), remaining bit-identical to full-corpus brute-force
+  Okapi BM25. Double-quoted phrases (`"term1 term2 ..."`) and single-term exact quotes (`"term"`)
+  work across embedded SQL, `pgwire`, `Database::fts_search`, and MVCC overlays.
+
