@@ -1294,13 +1294,13 @@ fn hex_digit(b: u8) -> Option<u8> {
 
 fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Result<Value> {
     match dt {
-        DataType::Bool => match text.to_ascii_lowercase().as_str() {
-            "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
-            "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
-            _ => Err(Error::InvalidValue {
-                message: format!("COPY line {line_num}: {text:?} is not a valid Bool"),
-            }),
-        },
+        DataType::Bool => {
+            DataType::parse_pg_bool(text)
+                .map(Value::Bool)
+                .map_err(|_| Error::InvalidValue {
+                    message: format!("COPY line {line_num}: {text:?} is not a valid Bool"),
+                })
+        }
         DataType::Float64 => {
             let f: f64 = text.parse().map_err(|_| Error::InvalidValue {
                 message: format!("COPY line {line_num}: {text:?} is not a valid Float64"),

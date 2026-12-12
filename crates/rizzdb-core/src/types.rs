@@ -1449,7 +1449,9 @@ impl Date {
         let y64 = i64::from(y);
         if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y64, m)
         {
-            return Err(invalid_value(format!("{y:04}-{m:02}-{d:02} is not a date")));
+            return Err(Error::DatetimeFieldOverflow {
+                message: format!("{y:04}-{m:02}-{d:02} is not a date"),
+            });
         }
         let days = days_from_civil(y64, i64::from(m), i64::from(d));
         Date::from_days(i32::try_from(days).expect("in range"))
@@ -1470,9 +1472,11 @@ impl Date {
     ///
     /// # Errors
     ///
-    /// `InvalidValue` for any other text or a date that does not exist.
+    /// `InvalidDatetimeFormat` for syntax mismatch or `DatetimeFieldOverflow` for an out-of-range date.
     pub fn parse(text: &str) -> Result<Date> {
-        let bad = || invalid_value(format!("{text:?} is not a date (YYYY-MM-DD)"));
+        let bad = || Error::InvalidDatetimeFormat {
+            message: format!("{text:?} is not a date (YYYY-MM-DD)"),
+        };
         let b = text.as_bytes();
         if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
             return Err(bad());
@@ -1506,12 +1510,14 @@ impl TimestampMicros {
     ///
     /// # Errors
     ///
-    /// `InvalidValue` outside [`TimestampMicros::MIN`]..=[`TimestampMicros::MAX`].
+    /// `DatetimeFieldOverflow` outside [`TimestampMicros::MIN`]..=[`TimestampMicros::MAX`].
     pub fn from_micros(micros: i64) -> Result<TimestampMicros> {
         if (Self::MIN.0..=Self::MAX.0).contains(&micros) {
             Ok(TimestampMicros(micros))
         } else {
-            Err(invalid_value(format!("timestamp {micros} µs out of range")))
+            Err(Error::DatetimeFieldOverflow {
+                message: format!("timestamp {micros} µs out of range"),
+            })
         }
     }
 
@@ -1525,19 +1531,20 @@ impl TimestampMicros {
     ///
     /// # Errors
     ///
-    /// `InvalidValue` for any other text or a time that does not exist.
+    /// `InvalidDatetimeFormat` for syntax mismatch or `DatetimeFieldOverflow` for an out-of-range
+    /// calendar date or clock field.
     pub fn parse(text: &str) -> Result<TimestampMicros> {
-        let bad = || {
-            invalid_value(format!(
+        let bad = || Error::InvalidDatetimeFormat {
+            message: format!(
                 "{text:?} is not a timestamp (YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z|+00:00])"
-            ))
+            ),
         };
         let (date, raw_time) = text
             .split_once('T')
             .or_else(|| text.split_once('t'))
             .or_else(|| text.split_once(' '))
             .ok_or_else(bad)?;
-        let date = Date::parse(date).map_err(|_| bad())?;
+        let date = Date::parse(date)?;
         let time = raw_time
             .strip_suffix('Z')
             .or_else(|| raw_time.strip_suffix('z'))
@@ -1561,8 +1568,13 @@ impl TimestampMicros {
             }
         };
         let (h, mi, s) = (num(&hms[..2])?, num(&hms[3..5])?, num(&hms[6..8])?);
-        if h > 23 || mi > 59 || s > 59 || time.contains('.') && !(1..=6).contains(&frac.len()) {
+        if time.contains('.') && !(1..=6).contains(&frac.len()) {
             return Err(bad());
+        }
+        if h > 23 || mi > 59 || s > 59 {
+            return Err(Error::DatetimeFieldOverflow {
+                message: format!("{text:?}: time field value out of range"),
+            });
         }
         let us = if frac.is_empty() {
             0
@@ -2213,15 +2225,50 @@ impl DataType {
         })
     }
 
+    /// Parses a PostgreSQL boolean text literal (`parse_bool_with_len`: trimmed, case-insensitive
+    /// prefix of `true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0`, with `o` rejected as ambiguous).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] (`SQLSTATE 22P02`) on invalid boolean text.
+    pub fn parse_pg_bool(text: &str) -> Result<bool> {
+        let s = text.trim();
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            return Err(invalid_value(format!(
+                "invalid input syntax for type boolean: {text:?}"
+            )));
+        }
+        let prefix_eq =
+            |target: &str| len <= target.len() && s.eq_ignore_ascii_case(&target[..len]);
+        let parsed = match bytes[0] {
+            b't' | b'T' if prefix_eq("true") => Some(true),
+            b'f' | b'F' if prefix_eq("false") => Some(false),
+            b'y' | b'Y' if prefix_eq("yes") => Some(true),
+            b'n' | b'N' if prefix_eq("no") => Some(false),
+            b'o' | b'O' if len >= 2 && s.eq_ignore_ascii_case("on") => Some(true),
+            b'o' | b'O' if len >= 2 && prefix_eq("off") => Some(false),
+            b'1' if len == 1 => Some(true),
+            b'0' if len == 1 => Some(false),
+            _ => None,
+        };
+        parsed.ok_or_else(|| {
+            invalid_value(format!("invalid input syntax for type boolean: {text:?}"))
+        })
+    }
+
     /// Parses `text` for SQL assignment, `COPY`, `DEFAULT`, or explicit `CAST` (`ADR-0026`).
     /// For `Decimal(precision, scale)`, rounds excess fractional digits half away from zero and
-    /// rejects integer overflow with [`Error::NumericOverflow`]; delegates to
-    /// [`Self::parse_value`] for all other types.
+    /// rejects integer overflow with [`Error::NumericOverflow`]; for `Bool`, accepts PostgreSQL
+    /// boolean text literals via [`Self::parse_pg_bool`]; delegates to [`Self::parse_value`] for
+    /// all other types.
     pub fn parse_assignment_value(self, text: &str) -> Result<Value> {
         match self {
             DataType::Decimal { precision, scale } => {
                 Decimal::parse_rounded(text, precision, scale).map(Value::Decimal)
             }
+            DataType::Bool => Self::parse_pg_bool(text).map(Value::Bool),
             _ => self.parse_value(text),
         }
     }
@@ -4971,5 +5018,65 @@ mod tests {
             Decimal::decode_pg_binary(&[0, 1, 0, 0, 0, 0, 0, 39, 0, 1]),
             Err(Error::NumericOverflow)
         )); // dscale > 38
+    }
+
+    #[test]
+    fn parse_pg_bool_and_datetime_error_classification() {
+        for ok_true in [
+            "t", "tr", "tru", "true", "TRUE", " y ", "ye", "yes", "on", "1",
+        ] {
+            assert!(DataType::parse_pg_bool(ok_true).unwrap(), "{ok_true}");
+        }
+        for ok_false in [
+            "f",
+            "fa",
+            "fal",
+            "fals",
+            "false",
+            "  FALSE  ",
+            "n",
+            "no",
+            "of",
+            "off",
+            "0",
+        ] {
+            assert!(!DataType::parse_pg_bool(ok_false).unwrap(), "{ok_false}");
+        }
+        for bad in ["", "o", "on_", "off_", "11", "000", "yeah", "nay", "tru e"] {
+            assert!(
+                matches!(
+                    DataType::parse_pg_bool(bad),
+                    Err(Error::InvalidValue { .. })
+                ),
+                "expected InvalidValue for {bad:?}"
+            );
+        }
+
+        // Calendar/clock range errors return DatetimeFieldOverflow (22008);
+        // syntactic mismatches return InvalidDatetimeFormat (22007).
+        assert!(matches!(
+            Date::parse("1995-02-29"),
+            Err(Error::DatetimeFieldOverflow { .. })
+        ));
+        assert!(matches!(
+            Date::parse("2023-13-01"),
+            Err(Error::DatetimeFieldOverflow { .. })
+        ));
+        assert!(matches!(
+            Date::parse("not-a-date"),
+            Err(Error::InvalidDatetimeFormat { .. })
+        ));
+        assert!(matches!(
+            TimestampMicros::parse("2023-01-01 25:00:00"),
+            Err(Error::DatetimeFieldOverflow { .. })
+        ));
+        assert!(matches!(
+            TimestampMicros::parse("2023-02-29 12:00:00"),
+            Err(Error::DatetimeFieldOverflow { .. })
+        ));
+        assert!(matches!(
+            TimestampMicros::parse("garbage"),
+            Err(Error::InvalidDatetimeFormat { .. })
+        ));
     }
 }

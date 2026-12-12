@@ -1,11 +1,12 @@
 ---
 id: ISS-2e9h
 title: "Adopt and adapt PostgreSQL pg_regress scalar, expression, DML, and constraint suites as a live differential gate"
-status: planned
+status: done
 priority: P1
 milestone: MS-0027
 depends: [ISS-4zqk, ISS-xeye]
 created: 2026-12-12
+closed: 2026-12-12
 ---
 
 # ISS-2e9h — Adopt and adapt PostgreSQL pg_regress scalar, expression, DML, and constraint suites as a live differential gate
@@ -51,3 +52,38 @@ Rules for adaptation, skip accounting, and compatibility tuning:
   files to 0 failures.
 - Live `scripts/verify-pg-compat.py --expect-pg-major 16` (and hosted `nightly.yml` `pg-compat`)
   passing with 0 failures across all adopted files.
+
+## Outcome
+
+- Built the live-differential PostgreSQL `pg_regress` runner in `scripts/pg_regress_runner.py`
+  and wired it into `scripts/verify-pg-compat.py` (`--pg-regress-file` filter, per-file
+  passed/skipped/failed console summary, JSON `pg_regress_files` manifest, automatic `row` +
+  `column` layout execution, and strict machine-checked `-- @skip[non-goal:<reason>|planned:ISS-XXXX]`
+  validation against `docs/issues/`).
+- Adopted and adapted all 22 wave-1 upstream PostgreSQL regression files under
+  `tests/pg_regress/` (`boolean.sql`, `int8.sql`, `float8.sql`, `numeric.sql`, `text.sql`,
+  `strings.sql`, `regex.sql`, `date.sql`, `timestamp.sql`, `json.sql`, `case.sql`,
+  `expressions.sql`, `constraints.sql`, `foreign_key.sql`, `insert.sql`, `insert_conflict.sql`,
+  `update.sql`, `delete.sql`, `returning.sql`, `truncate.sql`, `transactions.sql`, `copy2.sql`),
+  running across both `row` and `column` layouts with 0 failures against PostgreSQL 16.16.
+- Fixed every in-scope PostgreSQL compatibility discrepancy uncovered by the live differential run:
+  - PostgreSQL `bool` input parsing (`t/tr/tru/true`, `y/ye/yes`, `on`, `1`, `f/fa/fal/fals/false`,
+    `n/no`, `of/off`, `0`) in `DataType::parse_pg_bool`, wired into `BOOL '...'` / `BOOLEAN '...'`
+    typed literals, `CAST(... AS BOOLEAN)`, `parse_assignment_value`, and `COPY FROM STDIN`.
+  - Typed literals (`BOOL`, `BOOLEAN`, `NUMERIC`, `TEXT`), `IS [NOT] UNKNOWN`, SQL-standard
+    `TRIM([LEADING|TRAILING|BOTH] [chars] FROM expr)` and `SUBSTRING(expr FROM start [FOR len])`,
+    table-level `PRIMARY KEY (...)` automatically marking PK columns `NOT NULL`, and PostgreSQL's
+    default backslash escape on `LIKE`/`ILIKE`.
+  - `Float64 -> Int64` round-to-even (`round_ties_even`) with `22003` overflow checks,
+    `Text -> Int64` overflow returning `22003`, `CONCAT`/`CONCAT_WS` boolean formatting (`t`/`f`),
+    non-greedy regex quantifiers (`*?`, `+?`, `??`), and standard scalar functions
+    (`CHARACTER_LENGTH`, `OCTET_LENGTH`, `STRPOS`, `REPEAT`, `LEFT`, `RIGHT`, `REVERSE`,
+    `REPLACE`, `CONCAT_WS`, `GREATEST`, `LEAST`, `SQRT`, `POWER`/`POW`, `EXP`, `LN`).
+  - Exact PostgreSQL Class 22 SQLSTATE parity for `22007` (`InvalidDatetimeFormat`), `22008`
+    (`DatetimeFieldOverflow`), `2201E` (`InvalidArgumentForLogarithm`), and `2201F`
+    (`InvalidArgumentForPower`).
+- Verified with `scripts/check-closeout.py --fast` (1463/1463 passed), `scripts/check-scripts.py`
+  (50 Python files + 20 test suites including `PgRegressRunnerTest` + shellcheck), and live
+  `scripts/verify-pg-compat.py --expect-pg-major 16` (**1,997 passed, 0 failed**, including 1,738
+  `pg-regress` checks across all 22 adapted files in `row` and `column`).
+

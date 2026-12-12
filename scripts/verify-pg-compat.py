@@ -44,6 +44,10 @@ from typing import Any, Self
 ROOT = Path(__file__).resolve().parents[1]
 ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire")
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pg_regress_runner
+
 
 @dataclass
 class SuiteResult:
@@ -52,6 +56,7 @@ class SuiteResult:
     failed: int = 0
     duration_s: float = 0.0
     failures: list[str] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
 
     def ok(self) -> None:
         self.passed += 1
@@ -320,7 +325,15 @@ def exec_one(psycopg_mod: Any, tuple_row: Any, dsn: str, sql: str) -> tuple[str,
         return ("ERR", (exc.sqlstate, first))
 
 
-def run_pg_regress(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> SuiteResult:
+def run_pg_regress(
+    psycopg_mod: Any,
+    tuple_row: Any,
+    pg_dsn: str,
+    rizz_dsn: str,
+    *,
+    regress_dir: Path | None = None,
+    file_filter: list[str] | None = None,
+) -> SuiteResult:
     res = SuiteResult(name="pg-regress")
     t0 = time.monotonic()
 
@@ -603,6 +616,22 @@ def run_pg_regress(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str)
             )
         else:
             res.ok()
+
+    regress_root = regress_dir if regress_dir is not None else (ROOT / "tests" / "pg_regress")
+    if regress_root.is_dir():
+        file_outcomes = pg_regress_runner.run_pg_regress_suite(
+            regress_root,
+            psycopg_mod,
+            tuple_row,
+            pg_dsn,
+            rizz_dsn,
+            compare_query_outcome,
+            res,
+            ROOT,
+            file_filter=file_filter,
+        )
+        res.details["pg_regress_files"] = [asdict(fo) for fo in file_outcomes]
+        res.details["pg_regress_skipped_tags"] = sum(fo.skipped for fo in file_outcomes)
 
     res.duration_s = time.monotonic() - t0
     return res
@@ -1383,6 +1412,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of randomized predicates for tlp-4way (default: 60)",
     )
     ap.add_argument(
+        "--pg-regress-file",
+        action="append",
+        default=None,
+        help="Optional filter for tests/pg_regress/*.sql filenames or stems (repeatable)",
+    )
+    ap.add_argument(
         "--json",
         type=Path,
         default=None,
@@ -1443,7 +1478,13 @@ def main(argv: list[str] | None = None) -> int:
 
         for name in suites:
             if name == "pg-regress":
-                r = run_pg_regress(psycopg, tuple_row, pg.dsn(), rizz.dsn())
+                r = run_pg_regress(
+                    psycopg,
+                    tuple_row,
+                    pg.dsn(),
+                    rizz.dsn(),
+                    file_filter=args.pg_regress_file,
+                )
             elif name == "tlp-4way":
                 r = run_tlp_4way(
                     psycopg,
@@ -1462,6 +1503,13 @@ def main(argv: list[str] | None = None) -> int:
             results.append(r)
             status = "PASS" if r.failed == 0 else "FAIL"
             print(f"  {r.name:12s}  {status}  passed={r.passed} failed={r.failed} ({r.duration_s:.1f}s)")
+            for fo in r.details.get("pg_regress_files", []):
+                layouts_s = ",".join(fo["layouts"])
+                print(
+                    f"    pg_regress/{fo['file']:20s}  "
+                    f"passed={fo['passed']:3d}  skipped={fo['skipped']:2d}  "
+                    f"failed={fo['failed']:2d}  layouts={layouts_s}"
+                )
             for msg in r.failures[:10]:
                 print(f"    FAIL: {msg}")
             if len(r.failures) > 10:
