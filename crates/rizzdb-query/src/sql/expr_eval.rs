@@ -4039,12 +4039,25 @@ pub(super) fn reconcile_result_columns(
             .iter()
             .all(|r| r[ci] == Value::Null || col_dt.admits(&r[ci]));
         if !keep_declared {
-            let target = col_dt.common_type(target).unwrap_or(target);
-            *col_dt = target;
-            for row in rows.iter_mut() {
-                if row[ci] != Value::Null && !target.admits(&row[ci]) {
-                    let val = std::mem::replace(&mut row[ci], Value::Null);
-                    row[ci] = val.coerce_to_type(target)?;
+            let can_coerce_to_declared = col_dt.decimal_scale_ge(target)
+                && rows
+                    .iter()
+                    .all(|r| r[ci] == Value::Null || r[ci].clone().coerce_to_type(*col_dt).is_ok());
+            if can_coerce_to_declared {
+                for row in rows.iter_mut() {
+                    if row[ci] != Value::Null && !col_dt.admits(&row[ci]) {
+                        let val = std::mem::replace(&mut row[ci], Value::Null);
+                        row[ci] = val.coerce_to_type(*col_dt)?;
+                    }
+                }
+            } else {
+                let target = col_dt.common_type(target).unwrap_or(target);
+                *col_dt = target;
+                for row in rows.iter_mut() {
+                    if row[ci] != Value::Null && !target.admits(&row[ci]) {
+                        let val = std::mem::replace(&mut row[ci], Value::Null);
+                        row[ci] = val.coerce_to_type(target)?;
+                    }
                 }
             }
         }

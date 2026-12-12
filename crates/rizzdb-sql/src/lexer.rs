@@ -325,10 +325,10 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                 } else if has_dot {
                     Token::Decimal(text.to_owned())
                 } else {
-                    let n: u64 = text
-                        .parse()
-                        .map_err(|_| lex_err(format!("invalid integer literal {text:?}")))?;
-                    Token::Int(n)
+                    match text.parse::<u64>() {
+                        Ok(n) => Token::Int(n),
+                        Err(_) => Token::Decimal(text.to_owned()),
+                    }
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {

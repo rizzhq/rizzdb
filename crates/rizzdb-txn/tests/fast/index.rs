@@ -660,7 +660,7 @@ fn indexes_on_date_and_decimal_columns() {
         primary_key: vec![ColumnId::ZERO],
     };
     let day = |d: i32| Value::date_days(d).unwrap();
-    let cents = |c: i64| Value::decimal(c, 2).unwrap();
+    let cents = |c: i64| Value::decimal(i128::from(c), 2).unwrap();
     let row =
         |id: i64, d: i32, c: i64| Row::new(vec![Value::Int64(id), day(d), cents(c), Value::Null]);
     let vfs = SimVfs::new(9);

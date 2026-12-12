@@ -1717,6 +1717,14 @@ fn passing(range: &ValueRange, bounds: Option<(i64, i64)>, col: &Column) -> Vec<
             .zip(valid)
             .map(|(x, ok)| *ok && lo <= *x && *x <= hi)
             .collect(),
+        (_, ColumnVec::Int128(v)) => match range.i128_bounds(col.data_type()) {
+            Some((lo, hi)) => v
+                .iter()
+                .zip(valid)
+                .map(|(x, ok)| *ok && lo <= *x && *x <= hi)
+                .collect(),
+            None => (0..col.len()).map(|i| range.matches(&col.get(i))).collect(),
+        },
         (_, ColumnVec::Dict(d)) if d.extra().is_empty() => {
             let by_code: Vec<bool> = d
                 .dict

@@ -314,7 +314,7 @@ fn phase44_update_arithmetic_expressions() {
         "UPDATE accounts SET balance = balance + 1 WHERE id = 1",
     )
     .unwrap_err();
-    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+    assert!(matches!(err, Error::NumericOverflow), "{err:?}");
 }
 
 /// A scan of a row-primary table over several runs equals the rows kept by hand: rows
@@ -1144,7 +1144,7 @@ fn exact_decimal_literals_preserve_18_digits_without_f64_rounding() {
     )
     .unwrap();
 
-    let dec = |unscaled: i64| Value::Decimal(rizzdb_core::Decimal::new(unscaled, 4).unwrap());
+    let dec = |unscaled: i128| Value::Decimal(rizzdb_core::Decimal::new(unscaled, 4).unwrap());
     let SqlResult::Query(rs) =
         execute_sql(&engine, "SELECT id, amount, fee FROM ledger ORDER BY id").unwrap()
     else {
@@ -3778,4 +3778,212 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
         assert!(execute_sql(&reopened_ckpt, "ALTER TABLE ledger DROP COLUMN total").is_err());
         execute_sql(&reopened_ckpt, "ALTER TABLE ledger DROP COLUMN amount").unwrap();
     }
+}
+
+#[test]
+fn wide_decimal_128bit_precision_across_storage_indexes_aggregates_and_reopen() {
+    use rizzdb_core::Error;
+    use rizzdb_log::{SimVfs, Vfs};
+    use rizzdb_txn::{EngineConfig, Maintenance, RowStorage};
+    use std::sync::Arc;
+
+    let fmt_dec = |v: &Value| match v {
+        Value::Decimal(d) => d.to_string(),
+        other => panic!("expected Decimal, got {other:?}"),
+    };
+
+    // Invalid DECIMAL / NUMERIC precision & scale return InvalidParameterValue (SQLSTATE 22023).
+    let tmp = Engine::create(Arc::new(SimVfs::new(40)), EngineConfig::default()).unwrap();
+    for bad_ddl in [
+        "CREATE TABLE b1 (x DECIMAL(0, 0))",
+        "CREATE TABLE b2 (x DECIMAL(39, 0))",
+        "CREATE TABLE b3 (x NUMERIC(5, 6))",
+        "CREATE TABLE b4 (x DECIMAL(-1, 0))",
+        "CREATE TABLE b5 (x NUMERIC(10, -2))",
+        "SELECT 1::numeric(39, 0)",
+        "SELECT 1::decimal(0, 0)",
+    ] {
+        let err = execute_sql(&tmp, bad_ddl).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidParameterValue { .. }),
+            "{bad_ddl}: expected InvalidParameterValue, got {err:?}"
+        );
+    }
+
+    // Exact 25-digit and 38-digit arithmetic & overflow checks.
+    let rows = query_rows(
+        &tmp,
+        "SELECT 12345678901234567890.12345::numeric(25, 5) + 0.87655::numeric(25, 5)",
+    );
+    assert_eq!(fmt_dec(&rows[0][0]), "12345678901234567891.00000");
+
+    let rows38 = query_rows(
+        &tmp,
+        "SELECT 9999999999999999999999999999.9999999999::numeric(38, 10) - 0.0000000001::numeric(38, 10)",
+    );
+    assert_eq!(
+        fmt_dec(&rows38[0][0]),
+        "9999999999999999999999999999.9999999998"
+    );
+
+    let ov = execute_sql(
+        &tmp,
+        "SELECT 99999999999999999999999999999999999999::numeric(38, 0) + 1::numeric(38, 0)",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(ov, Error::NumericOverflow),
+        "expected NumericOverflow, got {ov:?}"
+    );
+
+    // End-to-end across LSM (row) and Column storage: PK, ordered index, unique index,
+    // predicates, ORDER BY, SUM/AVG/MIN/MAX, WAL reopen, and checkpoint reopen.
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(41));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE big_ledger ( \
+                id DECIMAL(25, 5) PRIMARY KEY, \
+                amount DECIMAL(38, 10) NOT NULL, \
+                tag DECIMAL(22, 2) UNIQUE \
+            )",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX big_ledger_amount_idx ON big_ledger (amount DESC)",
+        )
+        .unwrap();
+
+        execute_sql(
+            &engine,
+            "INSERT INTO big_ledger VALUES \
+                (12345678901234567890.12345,  100000000000000000000000000.1234567890,  10000000000000000000.01), \
+                (-12345678901234567890.12345, -50000000000000000000000000.0234567890, -10000000000000000000.01), \
+                (0.00001,                     250000000000000000000000000.0000000000,  0.50), \
+                (12345678901234567891.00000,  0.0000000001,                            NULL)",
+        )
+        .unwrap();
+
+        // Unique constraint on wide decimal rejects duplicates.
+        assert!(
+            execute_sql(
+                &engine,
+                "INSERT INTO big_ledger VALUES (1.00000, 1.0000000000, 10000000000000000000.01)"
+            )
+            .is_err()
+        );
+
+        let verify = |eng: &Engine, stage: &str| {
+            // PK lookup + ORDER BY ASC on wide DECIMAL PK.
+            let ordered = query_rows(eng, "SELECT id, amount FROM big_ledger ORDER BY id ASC");
+            assert_eq!(ordered.len(), 4, "[{storage:?} {stage}]");
+            assert_eq!(fmt_dec(&ordered[0][0]), "-12345678901234567890.12345");
+            assert_eq!(fmt_dec(&ordered[1][0]), "0.00001");
+            assert_eq!(fmt_dec(&ordered[2][0]), "12345678901234567890.12345");
+            assert_eq!(fmt_dec(&ordered[3][0]), "12345678901234567891.00000");
+
+            // Exact predicate pushdown / index lookup on wide DECIMAL.
+            let eq = query_rows(
+                eng,
+                "SELECT id FROM big_ledger WHERE id = 12345678901234567890.12345",
+            );
+            assert_eq!(eq.len(), 1, "[{storage:?} {stage}]");
+            assert_eq!(fmt_dec(&eq[0][0]), "12345678901234567890.12345");
+
+            let gt = query_rows(
+                eng,
+                "SELECT id FROM big_ledger WHERE amount > 100000000000000000000000000.0000000000 ORDER BY id",
+            );
+            assert_eq!(gt.len(), 2, "[{storage:?} {stage}]");
+            assert_eq!(fmt_dec(&gt[0][0]), "0.00001");
+            assert_eq!(fmt_dec(&gt[1][0]), "12345678901234567890.12345");
+
+            // Aggregates (SUM, MIN, MAX, AVG) on wide DECIMAL.
+            let aggs = query_rows(
+                eng,
+                "SELECT SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM big_ledger",
+            );
+            assert_eq!(
+                fmt_dec(&aggs[0][0]),
+                "300000000000000000000000000.1000000001",
+                "[{storage:?} {stage}]"
+            );
+            assert_eq!(
+                fmt_dec(&aggs[0][1]),
+                "-50000000000000000000000000.0234567890"
+            );
+            assert_eq!(
+                fmt_dec(&aggs[0][2]),
+                "250000000000000000000000000.0000000000"
+            );
+            let Value::Float64(avg) = aggs[0][3] else {
+                panic!("expected Float64 AVG");
+            };
+            assert!(
+                (avg.get() - 7.5e25).abs() / 7.5e25 < 1e-12,
+                "[{storage:?} {stage}] avg={}",
+                avg.get()
+            );
+        };
+
+        verify(&engine, "live");
+        engine.maintain_storage();
+        verify(&engine, "flushed");
+
+        // WAL reopen (without checkpoint).
+        drop(engine);
+        let reopened_wal = Engine::open(Arc::clone(&vfs), cfg.clone()).unwrap();
+        verify(&reopened_wal, "wal-reopen");
+
+        // Checkpoint + reopen.
+        reopened_wal.checkpoint_flushing().unwrap();
+        drop(reopened_wal);
+        let reopened_ckpt = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        verify(&reopened_ckpt, "ckpt-reopen");
+    }
+
+    // GROUP BY on wide DECIMAL containing both small i64-fitting and large 128-bit values,
+    // plus order-independent SUM/AVG on DECIMAL(38, 0) where intermediate partial sums exceed
+    // i128::MAX before cancelling back within 38 digits.
+    let agg_eng = Engine::create(Arc::new(SimVfs::new(42)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &agg_eng,
+        "CREATE TABLE wide_grp (id INT PRIMARY KEY, k DECIMAL(25, 5), v DECIMAL(38, 0))",
+    )
+    .unwrap();
+    execute_sql(
+        &agg_eng,
+        "INSERT INTO wide_grp VALUES \
+            (1, 0.00001, 90000000000000000000000000000000000000), \
+            (2, 0.00001, 90000000000000000000000000000000000000), \
+            (3, 0.00001, -90000000000000000000000000000000000000), \
+            (4, 12345678901234567890.12345, 50000000000000000000000000000000000000), \
+            (5, 12345678901234567890.12345, -10000000000000000000000000000000000000)",
+    )
+    .unwrap();
+    let grouped = query_rows(
+        &agg_eng,
+        "SELECT k, COUNT(*), SUM(v) FROM wide_grp GROUP BY k ORDER BY k ASC",
+    );
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(fmt_dec(&grouped[0][0]), "0.00001");
+    assert_eq!(grouped[0][1], Value::Int64(3));
+    assert_eq!(
+        fmt_dec(&grouped[0][2]),
+        "90000000000000000000000000000000000000"
+    );
+    assert_eq!(fmt_dec(&grouped[1][0]), "12345678901234567890.12345");
+    assert_eq!(grouped[1][1], Value::Int64(2));
+    assert_eq!(
+        fmt_dec(&grouped[1][2]),
+        "40000000000000000000000000000000000000"
+    );
 }

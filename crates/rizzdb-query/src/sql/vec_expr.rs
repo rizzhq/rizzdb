@@ -726,6 +726,7 @@ fn lit_column(val: &Value, dt: DataType, n: usize) -> Column {
 fn null_column(dt: DataType, n: usize) -> Column {
     let data = match dt.physical() {
         PhysicalType::I64 => ColumnVec::Int64(vec![0; n]),
+        PhysicalType::I128 => ColumnVec::Int128(vec![0; n]),
         PhysicalType::F64 => ColumnVec::Float64(vec![F64::new(0.0); n]),
         PhysicalType::Bool => ColumnVec::Bool(vec![false; n]),
         PhysicalType::Text => ColumnVec::Text(vec![Arc::from(""); n]),

@@ -731,6 +731,8 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::TableExists { .. } => "42P07",
         Error::InvalidQuery { .. } => "42601",
         Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
+        Error::NumericOverflow => "22003",
+        Error::InvalidParameterValue { .. } => "22023",
         Error::NullViolation { .. } => "23502",
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
         Error::CheckViolation { .. } => "23514",

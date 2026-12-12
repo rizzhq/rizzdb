@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029, ADR-0033, ADR-0035]
 note: "(Phase 22)"
-issues: [ISS-ts8q]
+issues: [ISS-ts8q, ISS-0n52]
 ---
 
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
@@ -128,3 +128,25 @@ The body above is unchanged. What it says that is no longer true:
 `18 - int_digits` and half-away-from-zero rounding), `ROUND`/`FLOOR`/`CEIL`, mixed numeric
 coercion and comparison, `TimestampMicros::parse` with space separator and UTC `Z`/`+00:00`
 suffixes, and `DATE_TRUNC` / `EXTRACT` / `DATE_PART` over `Date` and `Timestamp`.
+
+### 2026-12-12, ISS-0n52
+
+`DataType::Decimal { precision, scale }` now supports full 128-bit precision (`1 ≤ precision ≤ 38`,
+`0 ≤ scale ≤ precision`), widening `Decimal::units` from `i64` to `i128` while preserving the single
+type-dispatch point of decision 3 and zero overhead for narrow decimals:
+
+- **Dual physical width:** `PhysicalType` and `Physical` gain `I128`, and `ColumnVec` gains
+  `Int128(Vec<i128>)`. `DataType::Decimal { precision, .. }.physical()` stays `PhysicalType::I64`
+  for `precision ≤ 18` (`MAX_NARROW_DECIMAL_PRECISION`) so narrow decimals keep byte-identical WAL,
+  FOR column blocks, and 8-byte keys, and maps `19 ≤ precision ≤ 38` to `PhysicalType::I128`
+  (`Value::physical_for(t)` widens narrow-magnitude decimals to `Physical::I128` when writing into
+  a wide column).
+- **Additive encodings:** WAL/row codec keeps value tag `6` (`scale: u8` + `i64`) whenever `units`
+  fits in `i64` and adds tag `10` (`scale: u8` + 16-byte LE `i128`) otherwise; LSM column blocks
+  add `Encoding::Int128 = 12` (16-byte LE fixed-width) and `ZoneValue::Int128(i128)`; key encoding
+  adds 16-byte big-endian `(units as u128) ^ (1 << 127)` (bitwise-inverted for `DESC`).
+- **Errors & aggregates:** Invalid `(p, s)` specifications return `Error::InvalidParameterValue`
+  (`SQLSTATE 22023`), and decimal overflow returns `Error::NumericOverflow` (`SQLSTATE 22003`).
+  `SUM` over a narrow decimal column (`p ≤ 18`) keeps `Decimal(18, s)`; `SUM` over a wide decimal
+  column (`p > 18`) returns `Decimal(38, s)`.
+

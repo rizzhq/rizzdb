@@ -101,6 +101,7 @@ fn value_heap_bytes(value: &RunValue) -> usize {
                         Physical::Null
                         | Physical::Bool(_)
                         | Physical::I64(_)
+                        | Physical::I128(_)
                         | Physical::F64(_) => 0,
                     })
                     .sum::<usize>()

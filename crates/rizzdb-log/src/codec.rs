@@ -112,6 +112,10 @@ impl Writer {
     pub fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    /// Writes an `i128`.
+    pub fn i128(&mut self, v: i128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
     /// Writes a length or count. A length above `u32::MAX` is written as `u32::MAX`; such a
     /// buffer is far above the 16 MiB record limit and is rejected before it is written.
     pub fn len(&mut self, n: usize) {
@@ -198,6 +202,11 @@ impl<'a> Reader<'a> {
     pub fn i64(&mut self) -> DecodeResult<i64> {
         Ok(i64::from_le_bytes(self.array()?))
     }
+    /// Reads an `i128`.
+    #[inline]
+    pub fn i128(&mut self) -> DecodeResult<i128> {
+        Ok(i128::from_le_bytes(self.array()?))
+    }
     /// Reads a count of items that each occupy at least `min_size` bytes, rejecting counts the
     /// remaining input cannot hold.
     #[inline]
@@ -248,11 +257,18 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.u8(5);
             w.str(j.as_str());
         }
-        Value::Decimal(d) => {
-            w.u8(6);
-            w.u8(d.scale());
-            w.i64(d.units());
-        }
+        Value::Decimal(d) => match i64::try_from(d.units()) {
+            Ok(units) => {
+                w.u8(6);
+                w.u8(d.scale());
+                w.i64(units);
+            }
+            Err(_) => {
+                w.u8(10);
+                w.u8(d.scale());
+                w.i128(d.units());
+            }
+        },
         Value::Date(d) => {
             w.u8(7);
             w.u32(u32::from_le_bytes(d.days().to_le_bytes()));
@@ -299,13 +315,21 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
         }
         6 => {
             let scale = r.u8()?;
-            Value::decimal(r.i64()?, scale).map_err(|e| e.to_string())?
+            Value::decimal(i128::from(r.i64()?), scale).map_err(|e| e.to_string())?
         }
         7 => Value::date_days(get_days(r)?).map_err(|e| e.to_string())?,
         8 => Value::timestamp_micros(r.i64()?).map_err(|e| e.to_string())?,
         9 => {
             let n = r.u32()? as usize;
             Value::bytes(r.bytes(n)?)
+        }
+        10 => {
+            let scale = r.u8()?;
+            let units = r.i128()?;
+            if i64::try_from(units).is_ok() {
+                return Err("non-canonical decimal128".to_owned());
+            }
+            Value::decimal(units, scale).map_err(|e| e.to_string())?
         }
         t => return Err(format!("invalid value tag {t}")),
     })
@@ -327,7 +351,13 @@ pub fn value_len(v: &Value) -> usize {
         Value::Int64(_) | Value::Float64(_) => 8,
         Value::Text(s) => 4 + s.len(),
         Value::Json(j) => 4 + j.as_str().len(),
-        Value::Decimal(_) => 9,
+        Value::Decimal(d) => {
+            if i64::try_from(d.units()).is_ok() {
+                9
+            } else {
+                17
+            }
+        }
         Value::Date(_) => 4,
         Value::Timestamp(_) => 8,
         Value::Bytes(b) => 4 + b.len(),
@@ -390,7 +420,7 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         }
         6 => {
             let scale = r.u8()?;
-            Decimal::new(r.i64()?, scale).map_err(|e| e.to_string())?;
+            Decimal::new(i128::from(r.i64()?), scale).map_err(|e| e.to_string())?;
             0
         }
         7 => {
@@ -399,6 +429,15 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         }
         8 => {
             TimestampMicros::from_micros(r.i64()?).map_err(|e| e.to_string())?;
+            0
+        }
+        10 => {
+            let scale = r.u8()?;
+            let units = r.i128()?;
+            if i64::try_from(units).is_ok() {
+                return Err("non-canonical decimal128".to_owned());
+            }
+            Decimal::new(units, scale).map_err(|e| e.to_string())?;
             0
         }
         t => return Err(format!("invalid value tag {t}")),
@@ -536,6 +575,10 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 5;
             return Ok(());
         }
+        Some(10) if rest >= 18 => {
+            r.pos = p + 18;
+            return Ok(());
+        }
         _ => {}
     }
     let n = match r.u8()? {
@@ -545,6 +588,7 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         4 | 5 | 9 => r.count(1)?,
         6 => 9,
         7 => 4,
+        10 => 17,
         t => return Err(format!("invalid value tag {t}")),
     };
     r.bytes(n)?;
@@ -918,7 +962,7 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
 ///
 /// # Errors
 ///
-/// An unknown tag, or a decimal outside `1 ≤ precision ≤ 18`, `scale ≤ precision`.
+/// An unknown tag, or a decimal outside `1 ≤ precision ≤ 38`, `scale ≤ precision`.
 pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
     Ok(match r.u8()? {
         0 => DataType::Int64,
@@ -1607,8 +1651,14 @@ pub(crate) mod strategies {
             prop_oneof![Just("{\"b\":[1,2],\"a\":null}"), Just("\"x\""), Just("3.5")]
                 .prop_map(|t| Value::Json(Json::parse(t).unwrap())),
             (
-                -999_999_999_999_999_999i64..=999_999_999_999_999_999,
+                -999_999_999_999_999_999i128..=999_999_999_999_999_999i128,
                 0u8..=18
+            )
+                .prop_map(|(u, s)| Value::decimal(u, s).unwrap()),
+            (
+                -99_999_999_999_999_999_999_999_999_999_999_999_999i128
+                    ..=99_999_999_999_999_999_999_999_999_999_999_999_999i128,
+                0u8..=38
             )
                 .prop_map(|(u, s)| Value::decimal(u, s).unwrap()),
             (Date::MIN.days()..=Date::MAX.days()).prop_map(|d| Value::date_days(d).unwrap()),
@@ -1625,7 +1675,7 @@ pub(crate) mod strategies {
             Just(DataType::Bool),
             Just(DataType::Text),
             Just(DataType::Json),
-            (1u8..=18, 0u8..=18).prop_map(|(p, s)| DataType::decimal(p, s.min(p)).unwrap()),
+            (1u8..=38, 0u8..=38).prop_map(|(p, s)| DataType::decimal(p, s.min(p)).unwrap()),
             Just(DataType::Date),
             Just(DataType::Timestamp),
         ]
@@ -2128,12 +2178,15 @@ mod tests {
             let mut r = Reader::new(bytes);
             assert!(skip_value(&mut r).is_err(), "{bytes:?}");
         };
-        let mut above = vec![6, 0];
-        above.extend_from_slice(&1_000_000_000_000_000_000i64.to_le_bytes());
+        let mut above = vec![10, 0];
+        above.extend_from_slice(&10i128.pow(38).to_le_bytes());
         reject(&above);
-        let mut scale = vec![6, 19];
+        let mut scale = vec![6, 39];
         scale.extend_from_slice(&1i64.to_le_bytes());
         reject(&scale);
+        let mut scale128 = vec![10, 39];
+        scale128.extend_from_slice(&10i128.pow(20).to_le_bytes());
+        reject(&scale128);
         let mut date = vec![7];
         date.extend_from_slice(&(Date::MAX.days() + 1).to_le_bytes());
         reject(&date);
@@ -2141,7 +2194,8 @@ mod tests {
         ts.extend_from_slice(&(TimestampMicros::MIN.micros() - 1).to_le_bytes());
         reject(&ts);
         reject(&[10]);
-        for bad in [[5, 0, 0], [5, 19, 2], [5, 4, 5]] {
+        reject(&[11]);
+        for bad in [[5, 0, 0], [5, 39, 2], [5, 4, 5]] {
             assert!(get_data_type(&mut Reader::new(&bad)).is_err(), "{bad:?}");
         }
         assert!(get_data_type(&mut Reader::new(&[9])).is_err());
@@ -2468,7 +2522,7 @@ mod tests {
         expected.extend_from_slice(&1i64.to_le_bytes());
         round_trip(&rec(seven), &expected);
         // Banded Decimal(14, 2) at [10.00, 20.00], Date at [day 3], Timestamp at [-1 µs].
-        let money = |units: i64| Value::decimal(units, 2).unwrap();
+        let money = |units: i64| Value::decimal(i128::from(units), 2).unwrap();
         let banded = rec(vec![
             BitmapColumn {
                 column: ColumnId::new(6),
@@ -3056,6 +3110,51 @@ mod tests {
         let mut truncated = bytes;
         truncated.pop();
         assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn decimal_value_tag_6_and_10_canonical_codec() {
+        let narrow = Value::decimal(123_456_789_012_345_678, 4).unwrap();
+        let wide = Value::decimal(1_234_567_890_123_456_789_012_345, 5).unwrap();
+        let max_units = 10i128.pow(38) - 1;
+        let wide_max = Value::decimal(max_units, 10).unwrap();
+        let wide_min = Value::decimal(-max_units, 10).unwrap();
+
+        let mut w = Writer::new();
+        put_value(&mut w, &narrow);
+        let narrow_bytes = w.into_bytes();
+        assert_eq!(narrow_bytes[0], 6);
+        assert_eq!(narrow_bytes.len(), value_len(&narrow));
+        let mut r = Reader::new(&narrow_bytes);
+        assert_eq!(get_value(&mut r).unwrap(), narrow);
+        let mut r_skip = Reader::new(&narrow_bytes);
+        skip_value(&mut r_skip).unwrap();
+        assert!(r_skip.finish().is_ok());
+
+        for v in [&wide, &wide_max, &wide_min] {
+            let mut w = Writer::new();
+            put_value(&mut w, v);
+            let bytes = w.into_bytes();
+            assert_eq!(bytes[0], 10);
+            assert_eq!(bytes.len(), 18);
+            assert_eq!(bytes.len(), value_len(v));
+            let mut r = Reader::new(&bytes);
+            assert_eq!(get_value(&mut r).unwrap(), *v);
+            assert!(r.finish().is_ok());
+            let mut r_skip = Reader::new(&bytes);
+            skip_value(&mut r_skip).unwrap();
+            assert!(r_skip.finish().is_ok());
+        }
+
+        // Non-canonical tag 10 carrying i64-fitting units must be rejected by both get_value
+        // and skip_value to preserve the canonical 1-to-1 bijection.
+        let mut bad = Writer::new();
+        bad.u8(10);
+        bad.u8(2);
+        bad.i128(12_345);
+        let bad_bytes = bad.into_bytes();
+        assert!(get_value(&mut Reader::new(&bad_bytes)).is_err());
+        assert!(skip_value(&mut Reader::new(&bad_bytes)).is_err());
     }
 
     proptest! {

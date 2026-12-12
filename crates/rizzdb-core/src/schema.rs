@@ -365,7 +365,7 @@ impl TableDef {
             return invalid("too many columns");
         }
         if !self.columns.iter().all(|c| c.data_type.is_valid()) {
-            return invalid("invalid column type (a decimal needs 1 ≤ p ≤ 18 and s ≤ p)");
+            return invalid("invalid column type (a decimal needs 1 ≤ p ≤ 38 and s ≤ p)");
         }
         let mut names = BTreeSet::new();
         for (_, column) in self.live_columns() {

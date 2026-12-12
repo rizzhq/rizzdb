@@ -80,7 +80,7 @@ fn table() -> TableDefInput {
 fn row(k: i64, plain: [i64; 5], cents: i64, stock: i64) -> Row {
     let mut values = vec![Value::Int64(k)];
     values.extend(plain.iter().map(|v| Value::Int64(*v)));
-    values.push(Value::decimal(cents, 2).unwrap());
+    values.push(Value::decimal(i128::from(cents), 2).unwrap());
     values.push(Value::Int64(stock));
     values.push(Value::Int64(band(&PRICE_BOUNDS, cents)));
     values.push(Value::Int64(band(&STOCK_BOUNDS, stock)));
@@ -108,12 +108,12 @@ fn write(tx: &mut Txn<'_>, t: TableId, rng: &mut ChaCha8Rng, k: i64) {
         0 => tx.delete(t, id).unwrap(),
         1 => tx.update(t, id, random_row(rng, k)).unwrap(),
         2..=4 => {
-            let cents = rng.random_range(0..60_000);
+            let cents: i64 = rng.random_range(0..60_000);
             tx.update_columns(
                 t,
                 id,
                 &[
-                    (slot(PRICE), Value::decimal(cents, 2).unwrap()),
+                    (slot(PRICE), Value::decimal(i128::from(cents), 2).unwrap()),
                     (slot(PRICE_BAND), Value::Int64(band(&PRICE_BOUNDS, cents))),
                 ],
             )
@@ -159,7 +159,7 @@ fn engine(storage: RowStorage, seed: u64) -> (Engine, TableId, IndexId, [IndexId
             b.iter()
                 .map(|v| {
                     if money {
-                        Value::decimal(*v, 2).unwrap()
+                        Value::decimal(i128::from(*v), 2).unwrap()
                     } else {
                         Value::Int64(*v)
                     }

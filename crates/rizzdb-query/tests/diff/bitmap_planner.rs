@@ -47,7 +47,7 @@ fn value(c: usize, v: i64) -> Value {
     match c {
         2 => Value::text(&format!("x{v}")),
         3 => Value::date_days(i32::try_from(v).unwrap()).unwrap(),
-        4 => Value::decimal(v * 25, 2).unwrap(),
+        4 => Value::decimal(i128::from(v) * 25, 2).unwrap(),
         _ => Value::Int64(v),
     }
 }

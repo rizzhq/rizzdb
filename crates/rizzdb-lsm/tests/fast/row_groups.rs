@@ -288,8 +288,8 @@ fn bench_schemas() -> [Schema; 2] {
             Value::Int64(i64::try_from(mix(i ^ 2, 200_000)).unwrap()),
             Value::Int64(i64::try_from(mix(i ^ 3, 500)).unwrap()),
             Value::Int64(i64::try_from(qty).unwrap()),
-            Value::decimal(i64::try_from(price).unwrap(), 2).unwrap(),
-            Value::decimal(i64::try_from(qty * price).unwrap(), 2).unwrap(),
+            Value::decimal(i128::from(price), 2).unwrap(),
+            Value::decimal(i128::from(qty * price), 2).unwrap(),
             Value::date_days(i32::try_from(20_000 - mix(i ^ 4, 365)).unwrap()).unwrap(),
         ])
     };

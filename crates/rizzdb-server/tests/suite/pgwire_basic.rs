@@ -836,7 +836,7 @@ fn pgwire_empty_result_oids_match_non_empty_and_decimal_oid_1700_works() {
     assert_eq!(
         rizzdb::DataType::from_pg_oid(1700),
         Some(rizzdb::DataType::Decimal {
-            precision: 18,
+            precision: 38,
             scale: 6
         })
     );
@@ -2282,6 +2282,76 @@ fn pgwire_check_constraint_across_rename_copy_and_introspection() {
             .is_some_and(|s| s.contains("total > 0")),
         "unexpected constraintdef: {:?}",
         def.rows
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_wide_decimal_and_sqlstates() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // Invalid precision / scale produce SQLSTATE 22023.
+    for q in [
+        "CREATE TABLE bad1 (x DECIMAL(0, 0))",
+        "CREATE TABLE bad2 (x NUMERIC(39, 0))",
+        "CREATE TABLE bad3 (x DECIMAL(5, 6))",
+    ] {
+        let r = c.query(q);
+        assert_eq!(r.errors.len(), 1, "{q}: {r:?}");
+        assert_eq!(r.errors[0].0, "22023", "{q}: {r:?}");
+    }
+
+    // Overflow produces SQLSTATE 22003.
+    let ov = c
+        .query("SELECT 99999999999999999999999999999999999999::numeric(38, 0) + 1::numeric(38, 0)");
+    assert_eq!(ov.errors.len(), 1, "{ov:?}");
+    assert_eq!(ov.errors[0].0, "22003");
+
+    // 25-digit and 38-digit exact results round-trip over pgwire text format.
+    let res =
+        c.query("SELECT 12345678901234567890.12345::numeric(25, 5) + 0.87655::numeric(25, 5)");
+    assert!(res.errors.is_empty(), "{res:?}");
+    assert_eq!(
+        res.rows,
+        vec![vec![Some("12345678901234567891.00000".to_owned())]]
+    );
+
+    assert!(
+        c.query("CREATE TABLE wide_t (k DECIMAL(25, 5) PRIMARY KEY, v NUMERIC(38, 10))")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query(
+            "INSERT INTO wide_t VALUES \
+                (12345678901234567890.12345, 9876543210987654321098765432.1234567890)"
+        )
+        .errors
+        .is_empty()
+    );
+    let sel = c.query("SELECT k, v FROM wide_t");
+    assert!(sel.errors.is_empty(), "{sel:?}");
+    assert_eq!(
+        sel.rows,
+        vec![vec![
+            Some("12345678901234567890.12345".to_owned()),
+            Some("9876543210987654321098765432.1234567890".to_owned()),
+        ]]
     );
 
     c.terminate();

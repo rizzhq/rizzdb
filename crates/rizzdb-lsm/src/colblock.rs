@@ -115,9 +115,11 @@ pub fn unpack_one(bytes: &[u8], width: u8, i: usize) -> u64 {
 /// A zone bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneValue {
-    /// The integer of an `I64` type (`Int64`, decimal units, days, microseconds; ADR-0026:
+    /// The integer of an `I64` type (`Int64`, narrow decimal units, days, microseconds; ADR-0026:
     /// physical order is logical order).
     Int(i64),
+    /// The integer of an `I128` type (wide decimal units; ADR-0026).
+    Int128(i128),
     /// Float64 (canonical, `F64` order).
     Float(F64),
     /// Bool.
@@ -156,10 +158,42 @@ impl Zone {
             };
         };
         let max = values.iter().max().expect("non-empty");
-        let (min, max, rounded) = match (min.physical(), max.physical()) {
+        Self::from_physical_bounds(min.physical(), max.physical(), nulls)
+    }
+
+    /// Like [`Zone::of`], using `t`'s physical type so small-magnitude values in wide `I128`
+    /// columns always emit [`ZoneValue::Int128`].
+    pub fn of_typed(t: DataType, values: &[&Value], nulls: u32) -> Self {
+        let Some(min) = values.iter().min() else {
+            return Zone {
+                nulls,
+                min: None,
+                max: None,
+                rounded: false,
+            };
+        };
+        let max = values.iter().max().expect("non-empty");
+        Self::from_physical_bounds(min.physical_for(t), max.physical_for(t), nulls)
+    }
+
+    fn from_physical_bounds(min_p: Physical<'_>, max_p: Physical<'_>, nulls: u32) -> Self {
+        let (min, max, rounded) = match (min_p, max_p) {
             (Physical::I64(a), Physical::I64(b)) => {
                 (ZoneValue::Int(a), Some(ZoneValue::Int(b)), false)
             }
+            (Physical::I128(a), Physical::I128(b)) => {
+                (ZoneValue::Int128(a), Some(ZoneValue::Int128(b)), false)
+            }
+            (Physical::I64(a), Physical::I128(b)) => (
+                ZoneValue::Int128(i128::from(a)),
+                Some(ZoneValue::Int128(b)),
+                false,
+            ),
+            (Physical::I128(a), Physical::I64(b)) => (
+                ZoneValue::Int128(a),
+                Some(ZoneValue::Int128(i128::from(b))),
+                false,
+            ),
             (Physical::F64(a), Physical::F64(b)) => {
                 (ZoneValue::Float(a), Some(ZoneValue::Float(b)), false)
             }
@@ -212,6 +246,33 @@ impl Zone {
                         nulls,
                         min: Some(ZoneValue::Int(lo)),
                         max: Some(ZoneValue::Int(hi)),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Int128(v) => {
+                let mut bounds: Option<(i128, i128)> = None;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Int128(lo)),
+                        max: Some(ZoneValue::Int128(hi)),
                         rounded: false,
                     },
                     None => Zone {
@@ -396,6 +457,8 @@ impl Zone {
         let cmp = |z: &ZoneValue, v: &Value| -> Option<Ordering> {
             match (z, v.physical()) {
                 (ZoneValue::Int(a), Physical::I64(b)) => Some(a.cmp(&b)),
+                (ZoneValue::Int128(a), Physical::I128(b)) => Some(a.cmp(&b)),
+                (ZoneValue::Int128(a), Physical::I64(b)) => Some(a.cmp(&i128::from(b))),
                 (ZoneValue::Float(a), Physical::F64(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Bool(a), Physical::Bool(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Bytes(a), Physical::Text(b)) => Some((**a).cmp(b.as_bytes())),
@@ -494,6 +557,7 @@ impl Zone {
         for v in [&self.min, &self.max].into_iter().flatten() {
             match v {
                 ZoneValue::Int(i) => out.extend_from_slice(&i.to_le_bytes()),
+                ZoneValue::Int128(i) => out.extend_from_slice(&i.to_le_bytes()),
                 ZoneValue::Float(f) => out.extend_from_slice(&f.get().to_bits().to_le_bytes()),
                 ZoneValue::Bool(b) => out.push(u8::from(*b)),
                 ZoneValue::Bytes(b) => {
@@ -541,6 +605,13 @@ impl Zone {
                         return Err(format!("C11: zone value {i} is not a {t:?}"));
                     }
                     ZoneValue::Int(i)
+                }
+                PhysicalType::I128 => {
+                    let i = i128::from_le_bytes(take(at, 16)?.try_into().expect("16"));
+                    if Value::try_from_physical(t, Physical::I128(i)).is_none() {
+                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                    }
+                    ZoneValue::Int128(i)
                 }
                 PhysicalType::F64 => {
                     let bits = u64::from_le_bytes(take(at, 8)?.try_into().expect("8"));

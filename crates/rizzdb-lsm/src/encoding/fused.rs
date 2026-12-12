@@ -31,6 +31,8 @@ pub struct FusedCheck {
     pub(super) max: u64,
     pub(super) fmin: Option<F64>,
     pub(super) fmax: Option<F64>,
+    pub(super) i128_min: Option<i128>,
+    pub(super) i128_max: Option<i128>,
     pub(super) any_false: bool,
     pub(super) any_true: bool,
     /// DICT: the codes used.
@@ -54,6 +56,8 @@ impl FusedCheck {
             max: 0,
             fmin: None,
             fmax: None,
+            i128_min: None,
+            i128_max: None,
             any_false: false,
             any_true: false,
             used: vec![0; k.div_ceil(64)],
@@ -130,6 +134,12 @@ impl FusedCheck {
                     (Some(i64_value(t, lo)?), Some(i64_value(t, hi)?))
                 }
             }
+            Data::Int128(_) => (
+                self.i128_min
+                    .map(|x| Value::from_physical(t, Physical::I128(x))),
+                self.i128_max
+                    .map(|x| Value::from_physical(t, Physical::I128(x))),
+            ),
             Data::Float(_) => (
                 self.fmin.map(|f| Value::from_physical(t, Physical::F64(f))),
                 self.fmax.map(|f| Value::from_physical(t, Physical::F64(f))),
@@ -180,7 +190,7 @@ impl FusedCheck {
         };
         if let Some(z) = zone {
             let values: Vec<&Value> = min.iter().chain(max.iter()).collect();
-            let want = Zone::of(&values, self.nulls);
+            let want = Zone::of_typed(t, &values, self.nulls);
             if &want != z {
                 return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
             }

@@ -32,6 +32,7 @@ fn estimate_write_op_bytes(op: &WriteOp) -> usize {
             Physical::Null => 1,
             Physical::Bool(_) => 2,
             Physical::I64(_) | Physical::F64(_) => 9,
+            Physical::I128(_) => 18,
             Physical::Text(s) => 5 + s.len(),
             Physical::Json(j) => 5 + j.as_str().len(),
             Physical::Bytes(b) => 5 + b.len(),

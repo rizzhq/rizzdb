@@ -84,6 +84,36 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return Ok(());
                 }
+                (Data::Int128(at), ColumnVec::Int128(v)) => {
+                    let t = self.spec.data_type;
+                    let (t_lo, t_hi) = t
+                        .i128_range()
+                        .ok_or_else(|| format!("G12: INT128 slot has non-I128 type {t:?}"))?;
+                    let before = v.len();
+                    let bytes = &b[at + 16 * r.start..at + 16 * r.end];
+                    let mut extremes: Option<(i128, i128)> = None;
+                    let mut result = Ok(());
+                    v.reserve(r.len());
+                    for word in bytes.as_chunks::<16>().0 {
+                        let x = i128::from_le_bytes(*word);
+                        if x < t_lo || x > t_hi {
+                            result = Err(format!("G12: {x} is not a value of {t:?}"));
+                            break;
+                        }
+                        extremes = Some(extremes.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                        v.push(x);
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        if let Some((lo, hi)) = extremes {
+                            f.i128_min = Some(f.i128_min.map_or(lo, |m| m.min(lo)));
+                            f.i128_max = Some(f.i128_max.map_or(hi, |m| m.max(hi)));
+                        }
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
                 (Data::Float(at), ColumnVec::Float64(v)) => {
                     let before = v.len();
                     let bytes = &b[at + 8 * r.start..at + 8 * r.end];
