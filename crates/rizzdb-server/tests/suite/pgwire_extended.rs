@@ -1405,6 +1405,18 @@ fn cancel_keys_are_random_and_wrong_key_is_ignored() {
 fn server_config_defaults_enforce_safe_resource_bounds() {
     let cfg = ServerConfig::default();
     assert_eq!(cfg.max_connections, Some(DEFAULT_MAX_CONNECTIONS));
+    assert_eq!(
+        cfg.max_pre_auth_connections,
+        Some(rizzdb_server::DEFAULT_MAX_PRE_AUTH_CONNECTIONS)
+    );
+    assert_eq!(
+        cfg.connection_timeout,
+        Some(rizzdb_server::DEFAULT_CONNECTION_TIMEOUT)
+    );
+    assert_eq!(
+        cfg.idle_in_transaction_timeout,
+        Some(rizzdb_server::DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT)
+    );
     assert_eq!(cfg.statement_timeout, Some(DEFAULT_STATEMENT_TIMEOUT));
     assert_eq!(cfg.query_memory_limit, Some(DEFAULT_QUERY_MEMORY_LIMIT));
 
@@ -1691,5 +1703,103 @@ fn pgwire_decimal_avg_and_copy_rounding() {
     );
 
     c.terminate();
+    handle.shutdown().expect("ok");
+}
+
+#[test]
+fn pgwire_pre_auth_isolation_and_prepared_statement_memory_bound() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            max_connections: Some(4),
+            max_pre_auth_connections: Some(2),
+            connection_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let addr = handle.local_addr();
+
+    // 1. Two authenticated clients connect and hold authenticated slots (not pre-auth slots).
+    let mut authed1 = ExtClient::connect_plain(addr, "postgres", None).expect("authed1");
+    let mut authed2 = ExtClient::connect_plain(addr, "postgres", None).expect("authed2");
+
+    // Two silent unauthenticated TCP connections saturate max_pre_auth_connections = 2.
+    let slow1 = TcpStream::connect(addr).expect("slow1");
+    let slow2 = TcpStream::connect(addr).expect("slow2");
+    std::thread::sleep(Duration::from_millis(60));
+
+    // A 3rd concurrent pre-auth handshake is rejected with SQLSTATE 53300 while authenticated
+    // sessions keep serving queries cleanly.
+    {
+        let mut s3 = TcpStream::connect(addr).expect("s3");
+        s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0postgres\0\0");
+        let len = i32::try_from(body.len() + 4).unwrap();
+        s3.write_all(&len.to_be_bytes()).unwrap();
+        s3.write_all(&body).unwrap();
+        s3.flush().unwrap();
+        let mut hdr = [0u8; 5];
+        s3.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], b'E');
+        let msg_len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut err_body = vec![0u8; msg_len - 4];
+        s3.read_exact(&mut err_body).unwrap();
+        let text = String::from_utf8_lossy(&err_body);
+        assert!(text.contains("53300"), "expected 53300, got {text:?}");
+    }
+
+    // Authenticated client 1 still works while pre-auth pool is saturated.
+    let (msgs, status) = authed1.simple_query("SELECT 1");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+
+    // Closing one silent pre-auth socket frees a slot so a new client can connect cleanly.
+    drop(slow1);
+    std::thread::sleep(Duration::from_millis(150));
+    let mut authed3 = ExtClient::connect_plain(addr, "postgres", None).expect("authed3");
+    let (msgs, status) = authed3.simple_query("SELECT 2");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+    drop(slow2);
+
+    // 2. Per-connection prepared-statement byte limit (4 MiB -> SQLSTATE 53200).
+    let big_lit = "a".repeat(64 * 1024);
+    let big_sql = format!("SELECT '{big_lit}'");
+    let mut hit_53200 = false;
+    for i in 0..20 {
+        authed2.send_parse(&format!("big_{i}"), &big_sql, &[]);
+        authed2.send_sync();
+        let (msgs, status) = authed2.read_until_ready();
+        assert_eq!(status, b'I');
+        if let Some(err) = msgs.iter().find(|m| m.tag == b'E') {
+            let text = String::from_utf8_lossy(&err.body);
+            assert!(text.contains("53200"), "expected 53200, got {text:?}");
+            hit_53200 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_53200,
+        "expected per-connection prepared statement memory bound (53200)"
+    );
+
+    // DEALLOCATE ALL releases prepared-statement byte accounting so Parse succeeds again.
+    let (msgs, status) = authed2.simple_query("DEALLOCATE ALL");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    authed2.send_parse("small_ok", "SELECT 42", &[]);
+    authed2.send_sync();
+    let (msgs, status) = authed2.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    authed1.terminate();
+    authed2.terminate();
+    authed3.terminate();
     handle.shutdown().expect("ok");
 }

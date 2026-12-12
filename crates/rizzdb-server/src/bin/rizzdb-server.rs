@@ -98,19 +98,24 @@ fn main() {
             "--metrics-listen" => server_cfg.metrics_addr = args.next(),
             "--connection-timeout-secs" => {
                 let n = parse_u64_flag("--connection-timeout-secs", args.next());
-                server_cfg.connection_timeout = Some(Duration::from_secs(n));
+                server_cfg.connection_timeout = (n > 0).then(|| Duration::from_secs(n));
             }
             "--idle-in-txn-timeout-secs" => {
                 let n = parse_u64_flag("--idle-in-txn-timeout-secs", args.next());
-                server_cfg.idle_in_transaction_timeout = Some(Duration::from_secs(n));
+                server_cfg.idle_in_transaction_timeout = (n > 0).then(|| Duration::from_secs(n));
             }
             "--statement-timeout-secs" => {
                 let n = parse_u64_flag("--statement-timeout-secs", args.next());
-                server_cfg.statement_timeout = Some(Duration::from_secs(n));
+                server_cfg.statement_timeout = (n > 0).then(|| Duration::from_secs(n));
             }
             "--max-connections" => {
                 let n = parse_u64_flag("--max-connections", args.next());
                 server_cfg.max_connections = Some(usize::try_from(n).unwrap_or(usize::MAX));
+            }
+            "--max-pre-auth-connections" => {
+                let n = parse_u64_flag("--max-pre-auth-connections", args.next());
+                server_cfg.max_pre_auth_connections =
+                    Some(usize::try_from(n).unwrap_or(usize::MAX));
             }
             "--query-memory-limit-mb" => {
                 let n = parse_u64_flag("--query-memory-limit-mb", args.next());
@@ -128,7 +133,7 @@ fn main() {
                      [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>] \
                      [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
-                     [--query-memory-limit-mb <n>]\n\
+                     [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
                 return;

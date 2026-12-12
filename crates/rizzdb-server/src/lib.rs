@@ -33,8 +33,16 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 /// (so `SSLRequest` is answered cleanly without allowing unbounded thread creation).
 const MAX_CONCURRENT_REJECTORS: usize = 16;
 
-/// Default cap on concurrent client connections for [`ServerConfig::default`].
+/// Default cap on concurrent authenticated client connections for [`ServerConfig::default`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+/// Default cap on concurrent pre-authentication / handshake connections for [`ServerConfig::default`].
+pub const DEFAULT_MAX_PRE_AUTH_CONNECTIONS: usize = 32;
+/// Maximum duration allowed for startup, TLS upgrade, and authentication before disconnecting.
+pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default idle connection timeout for [`ServerConfig::default`] (1 hour).
+pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Default idle-in-transaction timeout for [`ServerConfig::default`] (5 minutes).
+pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default cooperative statement timeout for [`ServerConfig::default`].
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default shared query memory limit for [`ServerConfig::default`] (256 MiB).
@@ -151,15 +159,21 @@ pub struct ServerConfig {
     pub auth: Option<AuthConfig>,
     /// Optional TLS configuration (`SSLRequest` -> `'S'`).
     pub tls: Option<TlsConfig>,
-    /// Optional idle connection timeout (disconnects inactive clients).
+    /// Optional idle connection timeout (disconnects inactive clients; defaults to
+    /// [`DEFAULT_CONNECTION_TIMEOUT`]; `None` = unlimited).
     pub connection_timeout: Option<Duration>,
-    /// Optional idle-in-transaction timeout (rolls back stalled transactions to free GC pins).
+    /// Optional idle-in-transaction timeout (rolls back stalled transactions to free GC pins;
+    /// defaults to [`DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT`]; `None` = unlimited).
     pub idle_in_transaction_timeout: Option<Duration>,
     /// Optional HTTP metrics endpoint address (serves `/metrics`, `/metrics.json`, `/healthz`).
     pub metrics_addr: Option<String>,
-    /// Optional cap on concurrent client connections (defaults to [`DEFAULT_MAX_CONNECTIONS`];
-    /// `None` = unlimited).
+    /// Optional cap on concurrent authenticated client connections (defaults to
+    /// [`DEFAULT_MAX_CONNECTIONS`]; `None` = unlimited).
     pub max_connections: Option<usize>,
+    /// Optional cap on concurrent pre-authentication / handshake connections (defaults to
+    /// [`DEFAULT_MAX_PRE_AUTH_CONNECTIONS`]; `None` = unlimited). Keeps unauthenticated slow
+    /// handshakes from consuming authenticated session slots.
+    pub max_pre_auth_connections: Option<usize>,
     /// Optional cooperative statement timeout for wire queries (defaults to
     /// [`DEFAULT_STATEMENT_TIMEOUT`]; combined with `DatabaseConfig::statement_timeout` via min).
     pub statement_timeout: Option<Duration>,
@@ -185,10 +199,11 @@ impl Default for ServerConfig {
             listen_addr: "127.0.0.1:5432".to_owned(),
             auth: None,
             tls: None,
-            connection_timeout: None,
-            idle_in_transaction_timeout: None,
+            connection_timeout: Some(DEFAULT_CONNECTION_TIMEOUT),
+            idle_in_transaction_timeout: Some(DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT),
             metrics_addr: None,
             max_connections: Some(DEFAULT_MAX_CONNECTIONS),
+            max_pre_auth_connections: Some(DEFAULT_MAX_PRE_AUTH_CONNECTIONS),
             statement_timeout: Some(DEFAULT_STATEMENT_TIMEOUT),
             query_memory_limit: Some(DEFAULT_QUERY_MEMORY_LIMIT),
             backup_root: None,
@@ -200,13 +215,15 @@ impl Default for ServerConfig {
 /// Server-level live counters exposed alongside [`DatabaseMetrics`] on the metrics endpoint.
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
-    /// Currently open client connections.
+    /// Currently open authenticated client connections.
     pub connections_active: AtomicUsize,
+    /// Currently open pre-authentication / handshake connections.
+    pub pre_auth_active: AtomicUsize,
     /// Total client connections accepted since server start.
     pub connections_total: AtomicU64,
     /// Connections rejected due to authentication or TLS policy failure.
     pub auth_failures: AtomicU64,
-    /// Connections rejected due to `max_connections`.
+    /// Connections rejected due to `max_connections` or `max_pre_auth_connections`.
     pub connections_rejected: AtomicU64,
     /// Connections terminated due to `connection_timeout`.
     pub connection_timeouts: AtomicU64,
@@ -214,18 +231,20 @@ pub struct ServerMetrics {
     pub idle_txn_timeouts: AtomicU64,
     /// Total SQL statements executed over the wire.
     pub queries_total: AtomicU64,
+    /// Transient `accept()` errors retried without terminating the listener.
+    pub accept_errors: AtomicU64,
 }
 
 /// Snapshot of [`ServerMetrics`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ServerMetricsSnapshot {
-    /// Currently open client connections.
+    /// Currently open authenticated client connections.
     pub connections_active: u64,
     /// Total client connections accepted since server start.
     pub connections_total: u64,
     /// Connections rejected due to authentication or TLS policy failure.
     pub auth_failures: u64,
-    /// Connections rejected due to `max_connections`.
+    /// Connections rejected due to `max_connections` or `max_pre_auth_connections`.
     pub connections_rejected: u64,
     /// Connections terminated due to `connection_timeout`.
     pub connection_timeouts: u64,
@@ -233,6 +252,8 @@ pub struct ServerMetricsSnapshot {
     pub idle_txn_timeouts: u64,
     /// Total SQL statements executed over the wire.
     pub queries_total: u64,
+    /// Transient `accept()` errors retried without terminating the listener.
+    pub accept_errors: u64,
 }
 
 impl ServerMetrics {
@@ -246,7 +267,32 @@ impl ServerMetrics {
             connection_timeouts: self.connection_timeouts.load(Ordering::Relaxed),
             idle_txn_timeouts: self.idle_txn_timeouts.load(Ordering::Relaxed),
             queries_total: self.queries_total.load(Ordering::Relaxed),
+            accept_errors: self.accept_errors.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// RAII guard holding one pre-authentication handshake slot.
+pub(crate) struct PreAuthGuard(Arc<ServerRuntime>);
+
+impl Drop for PreAuthGuard {
+    fn drop(&mut self) {
+        self.0
+            .metrics
+            .pre_auth_active
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII guard holding one authenticated client connection slot.
+pub(crate) struct ActiveConnGuard(Arc<ServerRuntime>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0
+            .metrics
+            .connections_active
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -261,6 +307,8 @@ pub(crate) struct ServerRuntime {
     pub(crate) connection_timeout: Option<Duration>,
     pub(crate) idle_in_transaction_timeout: Option<Duration>,
     pub(crate) statement_timeout: Option<Duration>,
+    pub(crate) max_connections: Option<usize>,
+    pub(crate) max_pre_auth_connections: Option<usize>,
     pub(crate) backup_root: Option<PathBuf>,
     pub(crate) allow_maintenance: bool,
     pub(crate) active_cancels:
@@ -269,6 +317,46 @@ pub(crate) struct ServerRuntime {
 }
 
 impl ServerRuntime {
+    pub(crate) fn try_acquire_pre_auth(self: &Arc<Self>) -> Option<PreAuthGuard> {
+        let mut cur = self.metrics.pre_auth_active.load(Ordering::Acquire);
+        loop {
+            if let Some(cap) = self.max_pre_auth_connections
+                && cur >= cap
+            {
+                return None;
+            }
+            match self.metrics.pre_auth_active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(PreAuthGuard(Arc::clone(self))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn try_acquire_active(self: &Arc<Self>) -> Option<ActiveConnGuard> {
+        let mut cur = self.metrics.connections_active.load(Ordering::Acquire);
+        loop {
+            if let Some(cap) = self.max_connections
+                && cur >= cap
+            {
+                return None;
+            }
+            match self.metrics.connections_active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ActiveConnGuard(Arc::clone(self))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn db_metrics(&self) -> DatabaseMetrics {
         DatabaseMetrics {
             engine: self.engine.metrics(),
@@ -306,7 +394,7 @@ impl ServerRuntime {
         add(
             "rizzdb_server_connections_rejected_total",
             "counter",
-            "Client connections rejected due to max_connections.",
+            "Client connections rejected due to max_connections or max_pre_auth_connections.",
             s.connections_rejected,
         );
         add(
@@ -327,6 +415,12 @@ impl ServerRuntime {
             "Total SQL statements executed over the PostgreSQL wire protocol.",
             s.queries_total,
         );
+        add(
+            "rizzdb_server_accept_errors_total",
+            "counter",
+            "Transient accept() errors retried without stopping the listener.",
+            s.accept_errors,
+        );
         out
     }
 
@@ -336,7 +430,7 @@ impl ServerRuntime {
         // Inject `"server":{...}` before the final closing `}`.
         let prefix = db_json.strip_suffix('}').unwrap_or(&db_json);
         format!(
-            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{}}}}}",
+            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{}}}}}",
             s.connections_active,
             s.connections_total,
             s.auth_failures,
@@ -344,6 +438,7 @@ impl ServerRuntime {
             s.connection_timeouts,
             s.idle_txn_timeouts,
             s.queries_total,
+            s.accept_errors,
         )
     }
 }
@@ -408,6 +503,8 @@ impl Server {
             connection_timeout: config.connection_timeout,
             idle_in_transaction_timeout: config.idle_in_transaction_timeout,
             statement_timeout,
+            max_connections: config.max_connections,
+            max_pre_auth_connections: config.max_pre_auth_connections,
             backup_root: config.backup_root,
             allow_maintenance: config.allow_maintenance,
             active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -432,20 +529,10 @@ impl Server {
             (None, None)
         };
 
-        let max_connections = config.max_connections;
         let accept_runtime = Arc::clone(&runtime);
         let accept_thread = thread::Builder::new()
             .name("rizzdb-accept".to_owned())
             .spawn(move || {
-                struct ActiveConnGuard(Arc<ServerRuntime>);
-                impl Drop for ActiveConnGuard {
-                    fn drop(&mut self) {
-                        self.0
-                            .metrics
-                            .connections_active
-                            .fetch_sub(1, Ordering::Relaxed);
-                    }
-                }
                 struct RejectGuard(Arc<AtomicUsize>);
                 impl Drop for RejectGuard {
                     fn drop(&mut self) {
@@ -454,81 +541,82 @@ impl Server {
                 }
                 let rejecting = Arc::new(AtomicUsize::new(0));
                 let mut clients: Vec<JoinHandle<()>> = Vec::new();
-                while !accept_runtime.shutdown.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            if let Some(cap) = max_connections
-                                && accept_runtime
-                                    .metrics
-                                    .connections_active
-                                    .load(Ordering::Relaxed)
-                                    >= cap
+                run_resilient_accept_loop(
+                    &accept_runtime.shutdown,
+                    &accept_runtime.metrics.accept_errors,
+                    "pgwire",
+                    || listener.accept(),
+                    |event| {
+                        let Some((stream, _peer)) = event else {
+                            clients.retain(|h| !h.is_finished());
+                            return;
+                        };
+                        if clients.len() > 256 {
+                            clients.retain(|h| !h.is_finished());
+                        }
+                        // Reject immediately if authenticated connection cap is already full
+                        // or if the pre-auth handshake pool is saturated.
+                        let active_full = accept_runtime.max_connections.is_some_and(|cap| {
+                            accept_runtime
+                                .metrics
+                                .connections_active
+                                .load(Ordering::Acquire)
+                                >= cap
+                        });
+                        let pre_auth_guard = if active_full {
+                            None
+                        } else {
+                            accept_runtime.try_acquire_pre_auth()
+                        };
+                        let Some(pre_auth_guard) = pre_auth_guard else {
+                            accept_runtime
+                                .metrics
+                                .connections_rejected
+                                .fetch_add(1, Ordering::Relaxed);
+                            if rejecting.fetch_add(1, Ordering::Relaxed) < MAX_CONCURRENT_REJECTORS
                             {
-                                accept_runtime
-                                    .metrics
-                                    .connections_rejected
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if rejecting.fetch_add(1, Ordering::Relaxed)
-                                    < MAX_CONCURRENT_REJECTORS
+                                let rej_count = Arc::clone(&rejecting);
+                                let rej_shutdown = Arc::clone(&accept_runtime.shutdown);
+                                if let Ok(h) = thread::Builder::new()
+                                    .name("rizzdb-reject".to_owned())
+                                    .spawn(move || {
+                                        let _guard = RejectGuard(rej_count);
+                                        reject_too_many_connections(stream, &rej_shutdown);
+                                    })
                                 {
-                                    let rej_count = Arc::clone(&rejecting);
-                                    let rej_shutdown = Arc::clone(&accept_runtime.shutdown);
-                                    if let Ok(h) = thread::Builder::new()
-                                        .name("rizzdb-reject".to_owned())
-                                        .spawn(move || {
-                                            let _guard = RejectGuard(rej_count);
-                                            reject_too_many_connections(stream, &rej_shutdown);
-                                        })
-                                    {
-                                        clients.push(h);
-                                    } else {
-                                        rejecting.fetch_sub(1, Ordering::Relaxed);
-                                    }
+                                    clients.push(h);
                                 } else {
                                     rejecting.fetch_sub(1, Ordering::Relaxed);
                                 }
-                                continue;
-                            }
-                            let pid = next_pid.fetch_add(1, Ordering::Relaxed);
-                            let client_rt = Arc::clone(&accept_runtime);
-                            client_rt
-                                .metrics
-                                .connections_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            client_rt
-                                .metrics
-                                .connections_active
-                                .fetch_add(1, Ordering::Relaxed);
-                            if let Ok(h) = thread::Builder::new()
-                                .name(format!("rizzdb-conn-{pid}"))
-                                .spawn(move || {
-                                    let _active_guard = ActiveConnGuard(Arc::clone(&client_rt));
-                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        || {
-                                            let _ = protocol::handle_client(
-                                                stream,
-                                                Arc::clone(&client_rt),
-                                                pid,
-                                            );
-                                        },
-                                    ));
-                                })
-                            {
-                                clients.push(h);
                             } else {
-                                accept_runtime
-                                    .metrics
-                                    .connections_active
-                                    .fetch_sub(1, Ordering::Relaxed);
+                                rejecting.fetch_sub(1, Ordering::Relaxed);
                             }
+                            return;
+                        };
+                        let pid = next_pid.fetch_add(1, Ordering::Relaxed);
+                        let client_rt = Arc::clone(&accept_runtime);
+                        client_rt
+                            .metrics
+                            .connections_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Ok(h) = thread::Builder::new()
+                            .name(format!("rizzdb-conn-{pid}"))
+                            .spawn(move || {
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let _ = protocol::handle_client(
+                                            stream,
+                                            Arc::clone(&client_rt),
+                                            pid,
+                                            Some(pre_auth_guard),
+                                        );
+                                    }));
+                            })
+                        {
+                            clients.push(h);
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            clients.retain(|h| !h.is_finished());
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
+                    },
+                );
                 for h in clients {
                     let _ = h.join();
                 }
@@ -645,20 +733,68 @@ impl Drop for ServerHandle {
     }
 }
 
+/// Drives a non-blocking accept loop that retries transient errors (`EMFILE`, `ENFILE`,
+/// `ECONNABORTED`, `ECONNRESET`, `Interrupted`, etc.) with bounded exponential backoff
+/// (`5 ms` -> `100 ms`) and throttled error logging. Only setting `shutdown` terminates the loop.
+#[allow(clippy::disallowed_methods)]
+fn run_resilient_accept_loop<T>(
+    shutdown: &AtomicBool,
+    accept_errors: &AtomicU64,
+    label: &str,
+    mut accept_fn: impl FnMut() -> io::Result<T>,
+    mut on_event: impl FnMut(Option<T>),
+) {
+    const MIN_BACKOFF: Duration = Duration::from_millis(5);
+    const MAX_BACKOFF: Duration = Duration::from_millis(100);
+    let mut backoff = MIN_BACKOFF;
+    let mut last_log: Option<Instant> = None;
+
+    while !shutdown.load(Ordering::Acquire) {
+        match accept_fn() {
+            Ok(item) => {
+                backoff = MIN_BACKOFF;
+                on_event(Some(item));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                backoff = MIN_BACKOFF;
+                on_event(None);
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(e) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                accept_errors.fetch_add(1, Ordering::Relaxed);
+                on_event(None);
+                let now = Instant::now();
+                if last_log.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(1)) {
+                    eprintln!("rizzdb-server ({label}): accept error (retrying): {e}");
+                    last_log = Some(now);
+                }
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+}
+
 #[allow(clippy::disallowed_methods)]
 fn serve_metrics_loop(listener: TcpListener, runtime: Arc<ServerRuntime>) {
-    while !runtime.shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((mut stream, _peer)) => {
+    run_resilient_accept_loop(
+        &runtime.shutdown,
+        &runtime.metrics.accept_errors,
+        "metrics",
+        || listener.accept(),
+        |event| {
+            if let Some((mut stream, _peer)) = event {
                 let _ = stream.set_nonblocking(false);
                 let _ = handle_metrics_http(&mut stream, &runtime);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
+        },
+    );
 }
 
 fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::Result<()> {
@@ -738,6 +874,8 @@ pub fn fuzz_pgwire_bytes(
         connection_timeout: Some(Duration::from_secs(1)),
         idle_in_transaction_timeout: Some(Duration::from_secs(1)),
         statement_timeout: Some(Duration::from_millis(50)),
+        max_connections: None,
+        max_pre_auth_connections: None,
         backup_root: None,
         allow_maintenance,
         active_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -940,4 +1078,48 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
         ("pgwire_scram_sha256", scram),
         ("pgwire_cancel_request", cancel),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resilient_accept_loop_survives_emfile_enfile_and_recovers() {
+        let shutdown = AtomicBool::new(false);
+        let accept_errors = AtomicU64::new(0);
+        let mut step = 0usize;
+        let mut accepted = Vec::new();
+        let mut idle_calls = 0usize;
+
+        run_resilient_accept_loop(
+            &shutdown,
+            &accept_errors,
+            "test",
+            || {
+                step += 1;
+                match step {
+                    1 => Err(io::Error::from_raw_os_error(24)), // EMFILE
+                    2 => Err(io::Error::from_raw_os_error(23)), // ENFILE
+                    3 => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
+                    4 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    5 => Ok(101u32),
+                    6 => Err(io::Error::new(io::ErrorKind::WouldBlock, "wouldblock")),
+                    7 => Ok(202u32),
+                    _ => {
+                        shutdown.store(true, Ordering::Release);
+                        Err(io::Error::new(io::ErrorKind::WouldBlock, "done"))
+                    }
+                }
+            },
+            |event| match event {
+                Some(conn_id) => accepted.push(conn_id),
+                None => idle_calls += 1,
+            },
+        );
+
+        assert_eq!(accepted, vec![101, 202]);
+        assert_eq!(accept_errors.load(Ordering::Relaxed), 3);
+        assert!(idle_calls >= 4);
+    }
 }

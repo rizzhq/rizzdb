@@ -29,9 +29,11 @@ use crate::wire::{
     write_no_data, write_notice, write_param_description, write_param_status, write_parse_complete,
     write_portal_suspended, write_ready, write_row_description, write_row_view,
 };
-use crate::{AuthConfig, AuthMethod, ServerRuntime};
+use crate::{AuthConfig, AuthMethod, DEFAULT_AUTH_TIMEOUT, PreAuthGuard, ServerRuntime};
 
 const MAX_STATEMENTS_PER_CONN: usize = 256;
+/// Maximum estimated memory retained by cached prepared statements per connection (4 MiB).
+const MAX_PREPARED_BYTES_PER_CONN: usize = 4 * 1024 * 1024;
 const MAX_PORTALS_PER_CONN: usize = 64;
 const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -446,6 +448,7 @@ impl StatementKind {
 
 struct StoredStatement {
     kind: StatementKind,
+    approx_bytes: usize,
 }
 
 type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
@@ -509,6 +512,7 @@ struct SessionState {
     savepoints: Vec<(String, TxnSavepoint)>,
     gucs: SessionGucs,
     statements: HashMap<String, StoredStatement>,
+    statements_bytes: usize,
     portals: HashMap<String, StoredPortal>,
     /// Reusable per-row wire encoding buffer.
     row_scratch: Vec<u8>,
@@ -532,6 +536,25 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn insert_statement(&mut self, name: String, stmt: StoredStatement) {
+        let added = stmt.approx_bytes;
+        if let Some(prev) = self.statements.insert(name, stmt) {
+            self.statements_bytes = self.statements_bytes.saturating_sub(prev.approx_bytes);
+        }
+        self.statements_bytes = self.statements_bytes.saturating_add(added);
+    }
+
+    fn remove_statement(&mut self, name: &str) {
+        if let Some(prev) = self.statements.remove(name) {
+            self.statements_bytes = self.statements_bytes.saturating_sub(prev.approx_bytes);
+        }
+    }
+
+    fn clear_statements(&mut self) {
+        self.statements.clear();
+        self.statements_bytes = 0;
+    }
+
     fn in_explicit_transaction(&self) -> bool {
         self.txn_mode == TxnMode::Explicit
     }
@@ -639,6 +662,7 @@ pub(crate) fn handle_client(
     tcp: TcpStream,
     runtime: Arc<ServerRuntime>,
     pid: u32,
+    pre_auth_guard: Option<PreAuthGuard>,
 ) -> io::Result<()> {
     // Clear O_NONBLOCK inherited from the non-blocking listener on macOS/*BSD so SO_RCVTIMEO works
     // instead of busy-spinning at 100% CPU.
@@ -647,11 +671,13 @@ pub(crate) fn handle_client(
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
     let frame_timeout = runtime
         .connection_timeout
-        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
+        .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
     let _ = tcp.set_write_timeout(Some(frame_timeout));
 
     let mut stream = ClientStream::plain(tcp);
-    let startup_deadline = Some(Instant::now() + frame_timeout);
+    let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
+    let startup_deadline = Some(Instant::now() + auth_timeout);
 
     // 1. Startup & optional TLS upgrade.
     let startup_params = loop {
@@ -661,7 +687,7 @@ pub(crate) fn handle_client(
                 if let Some(tls_cfg) = &runtime.tls_config {
                     stream.write_all(b"S")?;
                     stream.flush()?;
-                    stream = stream.upgrade_tls(Arc::clone(tls_cfg), frame_timeout)?;
+                    stream = stream.upgrade_tls(Arc::clone(tls_cfg), auth_timeout)?;
                 } else {
                     stream.write_all(b"N")?;
                     stream.flush()?;
@@ -699,6 +725,7 @@ pub(crate) fn handle_client(
         runtime,
         pid,
         false,
+        pre_auth_guard,
     )
 }
 
@@ -710,8 +737,10 @@ pub(crate) fn handle_client_stream(
 ) -> io::Result<()> {
     let frame_timeout = runtime
         .connection_timeout
-        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
-    let startup_deadline = Some(Instant::now() + frame_timeout);
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
+        .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+    let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
+    let startup_deadline = Some(Instant::now() + auth_timeout);
 
     let startup_params = loop {
         match read_startup_packet(stream, &runtime.shutdown, startup_deadline) {
@@ -739,7 +768,15 @@ pub(crate) fn handle_client_stream(
         }
     };
 
-    handle_post_startup(stream, startup_params, startup_deadline, runtime, pid, true)
+    handle_post_startup(
+        stream,
+        startup_params,
+        startup_deadline,
+        runtime,
+        pid,
+        true,
+        None,
+    )
 }
 
 fn handle_cancel_request(
@@ -775,10 +812,12 @@ fn handle_post_startup(
     runtime: Arc<ServerRuntime>,
     pid: u32,
     propagate_panics: bool,
+    pre_auth_guard: Option<PreAuthGuard>,
 ) -> io::Result<()> {
     let frame_timeout = runtime
         .connection_timeout
-        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
+        .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
+        .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
 
     // Enforce require_tls if configured.
     if runtime.require_tls && !stream.is_tls() {
@@ -807,6 +846,18 @@ fn handle_post_startup(
             .fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
+
+    // Release the pre-auth handshake slot and atomically acquire an authenticated session slot.
+    drop(pre_auth_guard);
+    let Some(_active_guard) = runtime.try_acquire_active() else {
+        runtime
+            .metrics
+            .connections_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = write_fatal(stream, "53300", "too many connections");
+        let _ = stream.flush();
+        return Ok(());
+    };
 
     // 3. Startup completion.
     let secret_key = random_cancel_key();
@@ -855,6 +906,7 @@ fn handle_post_startup(
         savepoints: Vec::new(),
         gucs,
         statements: HashMap::new(),
+        statements_bytes: 0,
         portals: HashMap::new(),
         row_scratch: Vec::with_capacity(256),
         skip_until_sync: false,
@@ -1956,11 +2008,11 @@ fn execute_control(
         }
         ControlCommand::Deallocate(name) => match name {
             None => {
-                state.statements.clear();
+                state.clear_statements();
                 Ok(PortalResult::command("DEALLOCATE ALL"))
             }
             Some(n) => {
-                state.statements.remove(n);
+                state.remove_statement(n);
                 Ok(PortalResult::command("DEALLOCATE"))
             }
         },
@@ -1971,7 +2023,7 @@ fn execute_control(
                         message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
                     });
                 }
-                state.statements.clear();
+                state.clear_statements();
                 state.portals.clear();
                 let param_statuses = state.gucs.reset_all();
                 Ok(PortalResult::Command {
@@ -1980,7 +2032,7 @@ fn execute_control(
                 })
             }
             DiscardKind::Plans => {
-                state.statements.clear();
+                state.clear_statements();
                 Ok(PortalResult::command("DISCARD PLANS"))
             }
             DiscardKind::Sequences => Ok(PortalResult::command("DISCARD SEQUENCES")),
@@ -2357,6 +2409,26 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         });
     }
 
+    let approx_bytes = stmt_name
+        .len()
+        .saturating_add(trimmed.len().saturating_mul(8))
+        .saturating_add(declared_param_oids.len().saturating_mul(4))
+        .saturating_add(256);
+    let old_bytes = state
+        .statements
+        .get(&stmt_name)
+        .map_or(0, |s| s.approx_bytes);
+    let next_bytes = state
+        .statements_bytes
+        .saturating_sub(old_bytes)
+        .saturating_add(approx_bytes);
+    if next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+        return Err(Error::MemoryBudgetExceeded {
+            used: next_bytes,
+            budget: MAX_PREPARED_BYTES_PER_CONN,
+        });
+    }
+
     let kind = if trimmed.is_empty() {
         StatementKind::Empty
     } else if let Some(cmd) = parse_control_command(trimmed)? {
@@ -2370,7 +2442,7 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     };
 
-    state.statements.insert(stmt_name, StoredStatement { kind });
+    state.insert_statement(stmt_name, StoredStatement { kind, approx_bytes });
     Ok(())
 }
 
@@ -2464,6 +2536,7 @@ fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Resul
     let result: StatementDesc = (oids, desc.columns);
     if let Some(StoredStatement {
         kind: StatementKind::Sql { cached_desc, .. },
+        ..
     }) = state.statements.get_mut(stmt_name)
     {
         *cached_desc = Some((cat_ver, desc.param_types, result.clone()));
@@ -2545,6 +2618,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
             state.statements.get(&stmt_name),
             Some(StoredStatement {
                 kind: StatementKind::Sql { cached_desc, .. },
+                ..
             }) if !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
         );
         if need_describe {
@@ -2703,6 +2777,7 @@ fn handle_execute(
         if max_rows == usize::MAX
             && let Some(StoredStatement {
                 kind: StatementKind::Sql { prepared, .. },
+                ..
             }) = state.statements.get(&portal.stmt_name)
             && prepared.is_select()
         {
@@ -2718,6 +2793,7 @@ fn handle_execute(
         }
         if let Some(StoredStatement {
             kind: StatementKind::Control(ControlCommand::Copy(spec)),
+            ..
         }) = state.statements.get(&portal.stmt_name)
         {
             let spec = spec.clone();
@@ -2744,15 +2820,18 @@ fn handle_execute(
             }),
             Some(StoredStatement {
                 kind: StatementKind::Empty,
+                ..
             }) => Ok(PortalResult::Empty),
             Some(StoredStatement {
                 kind: StatementKind::Control(cmd),
+                ..
             }) => {
                 let cmd = cmd.clone();
                 execute_control(state, runtime, &cmd, &portal.result_formats, false)
             }
             Some(StoredStatement {
                 kind: StatementKind::Sql { prepared, .. },
+                ..
             }) => {
                 let prepared = Arc::clone(prepared);
                 execute_prepared_sql(
@@ -2841,7 +2920,7 @@ fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
     let name = read_cstr(body, &mut off)?;
     match kind {
         b'S' => {
-            state.statements.remove(&name);
+            state.remove_statement(&name);
             Ok(())
         }
         b'P' => {
