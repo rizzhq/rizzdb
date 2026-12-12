@@ -2047,3 +2047,87 @@ fn sql_checkpoint_and_compact_table_flush_and_reject_active_transactions() {
         assert_eq!(conn.execute("CHECKPOINT").unwrap(), SqlResult::Ddl);
     }
 }
+
+#[test]
+fn sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest() {
+    use rizzdb::Value;
+    for storage in [StorageKind::Row, StorageKind::Column] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::create_with(
+                dir.path(),
+                DatabaseConfig {
+                    storage,
+                    workers: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.execute("CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL)")
+                .unwrap();
+
+            // Create 5 separate flushed runs across disjoint key bands so L1 holds multiple
+            // disjoint runs after draining L0.
+            for band in 0..5i64 {
+                let b = band * 100;
+                db.execute(&format!(
+                    "INSERT INTO items VALUES ({b}, {b}), ({}, {}), ({}, {}), ({}, {})",
+                    b + 1,
+                    b + 1,
+                    b + 2,
+                    b + 2,
+                    b + 3,
+                    b + 3,
+                ))
+                .unwrap();
+                db.execute("CHECKPOINT").unwrap();
+            }
+            // Move disjoint L0 runs into L1 via an initial compact, then add 2 more disjoint
+            // checkpoints + a middle-band update + CHECKPOINT before COMPACT.
+            db.execute("COMPACT TABLE items").unwrap();
+            db.execute("INSERT INTO items VALUES (500, 500)").unwrap();
+            db.execute("CHECKPOINT").unwrap();
+            db.execute("INSERT INTO items VALUES (600, 600)").unwrap();
+            db.execute("CHECKPOINT").unwrap();
+            db.execute("UPDATE items SET v = 999 WHERE id = 201")
+                .unwrap();
+            db.execute("CHECKPOINT").unwrap();
+
+            // Previously failed with manifest L1 overlap when compact_all rewrote non-contiguous
+            // pending runs around the newly merged middle L1 run.
+            db.execute("COMPACT TABLE items").unwrap();
+
+            // Also test repeating interleaved updates + checkpoints + compact.
+            db.execute("UPDATE items SET v = 888 WHERE id = 100")
+                .unwrap();
+            db.execute("CHECKPOINT").unwrap();
+            db.execute("UPDATE items SET v = 777 WHERE id = 302")
+                .unwrap();
+            db.execute("CHECKPOINT").unwrap();
+            db.execute("COMPACT TABLE items").unwrap();
+            db.close().unwrap();
+        }
+
+        // Reopen from disk to validate the persisted MANIFEST shape and row contents.
+        let reopened = Database::open_with(
+            dir.path(),
+            DatabaseConfig {
+                storage,
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = reopened
+            .query("SELECT id, v FROM items ORDER BY id ASC")
+            .unwrap()
+            .into_raw();
+        assert_eq!(rows.len(), 22, "{storage:?}");
+        assert!(rows.contains(&vec![Value::Int64(100), Value::Int64(888)]));
+        assert!(rows.contains(&vec![Value::Int64(201), Value::Int64(999)]));
+        assert!(rows.contains(&vec![Value::Int64(302), Value::Int64(777)]));
+        assert!(rows.contains(&vec![Value::Int64(500), Value::Int64(500)]));
+        assert!(rows.contains(&vec![Value::Int64(600), Value::Int64(600)]));
+        reopened.close().unwrap();
+    }
+}

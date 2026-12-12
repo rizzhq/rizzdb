@@ -70,6 +70,7 @@ fn apply_edit(levels: &Levels, edit: &LevelEdit, added: Vec<Arc<RunHandle>>) -> 
         }
     } else {
         vecs[edit.level].extend(added);
+        vecs[edit.level].sort_by(|a, b| a.props().min_key.cmp(&b.props().min_key));
     }
     Levels::new(Tree::Keys, TABLE, vecs).unwrap()
 }
@@ -374,5 +375,103 @@ fn older_l0_run_prevents_tombstone_drop_in_intra_l0_compaction() {
     assert_eq!(
         point_read_value(&[], &levels, &k(20), Timestamp::new(10)).unwrap(),
         Some(None)
+    );
+}
+
+#[test]
+fn picker_rewrite_non_contiguous_l1_and_l0_preserves_shape_and_tombstones() {
+    let vfs = SimVfs::new(0xFB58);
+    let mut next_id = 100u64;
+
+    // Part 1: 5 disjoint L1 runs; every non-empty subset mask (including non-contiguous spans
+    // such as {0, 2, 4}) must select a contiguous span, pass LevelEdit::apply shape validation,
+    // and preserve all 50 keys identically.
+    let mut base_levels = Levels::empty(Tree::Keys, TABLE);
+    let mut run_ids = Vec::new();
+    for band in 0..5u32 {
+        let entries: Vec<(Vec<u8>, u64, Option<u64>)> = (0..10u32)
+            .map(|off| {
+                let id = band * 10 + off;
+                (k(id), 2, Some(u64::from(id)))
+            })
+            .collect();
+        let run = write_key_run(&vfs, u64::from(band) + 1, &entries);
+        run_ids.push(run.id());
+        base_levels = add_run(&base_levels, 1, run);
+    }
+    let config = CompactionConfig {
+        run_target_bytes: 1 << 20,
+        ..CompactionConfig::default()
+    };
+    let to_lsm_tree = |levels: &Levels| rizzdb_log::manifest::LsmTree {
+        levels: (0..LEVELS)
+            .map(|l| levels.level(l).iter().map(|r| r.run().clone()).collect())
+            .collect(),
+    };
+    let base_tree = to_lsm_tree(&base_levels);
+    for mask in 1u8..32u8 {
+        let selected: Vec<FileId> = run_ids
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (mask & (1 << i)) != 0)
+            .map(|(_, id)| *id)
+            .collect();
+        let plan = Picker::rewrite(&base_levels, 1, Timestamp::new(10), |r| {
+            selected.contains(&r.id())
+        })
+        .expect("non-empty subset produces a plan");
+        let first = (0..5usize).find(|i| (mask & (1 << i)) != 0).unwrap();
+        let last = (0..5usize).rfind(|i| (mask & (1 << i)) != 0).unwrap();
+        assert_eq!(plan.inputs.len(), last - first + 1, "mask={mask:#07b}");
+        let (after, out, _added) =
+            run_compaction_to_completion(&vfs, &base_levels, plan, &config, &mut next_id);
+        out.edit
+            .apply(&base_tree)
+            .unwrap_or_else(|e| panic!("mask={mask:#07b}: LevelEdit::apply failed: {e}"));
+        for id in 0..50u32 {
+            assert_eq!(
+                point_read_value(&[], &after, &k(id), Timestamp::new(10)).unwrap(),
+                Some(Some(RunValue::Owner(u64::from(id)))),
+                "mask={mask:#07b} key={id}"
+            );
+        }
+    }
+
+    // Part 2: Level-0 rewrite of a prefix must include older L0 runs in older_l0 so a tombstone
+    // shadowing an older live key in L0 is NOT dropped (preventing resurrection).
+    let older = write_key_run(&vfs, 50, &[(k(10), 1, Some(10)), (k(11), 1, Some(11))]);
+    let middle = write_key_run(&vfs, 51, &[(k(20), 2, Some(20))]);
+    let newest = write_key_run(&vfs, 52, &[(k(10), 3, None), (k(30), 3, Some(30))]);
+    let mut l0 = Levels::empty(Tree::Keys, TABLE);
+    l0 = add_run(&l0, 0, older);
+    l0 = add_run(&l0, 0, middle);
+    l0 = add_run(&l0, 0, newest);
+    let newest_id = FileId(52);
+    let plan = Picker::rewrite(&l0, 0, Timestamp::new(10), |r| r.id() == newest_id)
+        .expect("L0 prefix rewrite plan");
+    assert!(
+        !plan.at_base(&k(10)),
+        "tombstone in newest L0 must see older L0 run holding k(10)"
+    );
+    let l0_tree = to_lsm_tree(&l0);
+    let (after_l0, out_l0, _added) =
+        run_compaction_to_completion(&vfs, &l0, plan, &config, &mut next_id);
+    out_l0.edit.apply(&l0_tree).unwrap();
+    assert_eq!(
+        point_read_value(&[], &after_l0, &k(10), Timestamp::new(10)).unwrap(),
+        Some(None),
+        "k(10) must stay deleted after L0 rewrite"
+    );
+    assert_eq!(
+        point_read_value(&[], &after_l0, &k(11), Timestamp::new(10)).unwrap(),
+        Some(Some(RunValue::Owner(11)))
+    );
+    assert_eq!(
+        point_read_value(&[], &after_l0, &k(20), Timestamp::new(10)).unwrap(),
+        Some(Some(RunValue::Owner(20)))
+    );
+    assert_eq!(
+        point_read_value(&[], &after_l0, &k(30), Timestamp::new(10)).unwrap(),
+        Some(Some(RunValue::Owner(30)))
     );
 }
