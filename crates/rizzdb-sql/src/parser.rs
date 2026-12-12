@@ -2281,8 +2281,21 @@ impl<'a> Parser<'a> {
                     )
                 });
             }
+            if self.eat_kw("DISTINCT") {
+                self.expect_kw("FROM")?;
+                let rhs = self.parse_concat()?;
+                return Ok(SqlExpr::Func {
+                    name: if negated {
+                        "IS_NOT_DISTINCT_FROM"
+                    } else {
+                        "IS_DISTINCT_FROM"
+                    }
+                    .to_owned(),
+                    args: vec![lhs, rhs],
+                });
+            }
             return Err(self.err(format!(
-                "expected NULL, TRUE, or FALSE after IS, found {:?}",
+                "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS, found {:?}",
                 self.peek()
             )));
         }
@@ -2708,18 +2721,41 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
+    fn parse_json_key(&mut self) -> Result<SqlExpr> {
+        if self.consume_if(&Token::Minus) {
+            let expr = self.parse_primary()?;
+            return Ok(SqlExpr::Neg(Box::new(expr)));
+        }
+        let _ = self.consume_if(&Token::Plus);
+        self.parse_primary()
+    }
+
+    #[inline(never)]
+    fn parse_position(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume POSITION and '('
+        let sub = self.parse_concat()?;
+        self.expect_kw("IN")?;
+        let haystack = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        Ok(SqlExpr::Func {
+            name: "POSITION".to_owned(),
+            args: vec![sub, haystack],
+        })
+    }
+
+    #[inline(never)]
     fn parse_postfix_tail(&mut self, mut lhs: SqlExpr) -> Result<SqlExpr> {
         let mut chain = 0usize;
         loop {
             if self.consume_if(&Token::Arrow) {
                 chain += 1;
                 self.check_chain(chain)?;
-                let key = self.parse_primary()?;
+                let key = self.parse_json_key()?;
                 lhs = fuse_json_step(lhs, key, "JSON_EXTRACT");
             } else if self.consume_if(&Token::ArrowText) {
                 chain += 1;
                 self.check_chain(chain)?;
-                let key = self.parse_primary()?;
+                let key = self.parse_json_key()?;
                 lhs = fuse_json_step(lhs, key, "JSON_TEXT");
             } else if self.consume_if(&Token::DoubleColon) {
                 chain += 1;
@@ -2930,6 +2966,9 @@ impl<'a> Parser<'a> {
                 name: "EXTRACT".to_owned(),
                 args: vec![SqlExpr::Literal(Value::text(&field)), source],
             });
+        }
+        if self.is_kw("POSITION") && self.peek_next() == Some(&Token::LParen) {
+            return self.parse_position();
         }
         for kw in [
             "CURRENT_TIMESTAMP",

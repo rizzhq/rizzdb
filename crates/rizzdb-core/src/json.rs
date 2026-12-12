@@ -95,6 +95,73 @@ pub fn json_extract_bool(json: &Json, path: &str) -> Result<Value> {
     })
 }
 
+fn json_array_elem(doc: &serde_json::Value, idx: i64) -> Option<&serde_json::Value> {
+    let arr = doc.as_array()?;
+    let len = i64::try_from(arr.len()).ok()?;
+    let pos = if idx < 0 { len.checked_add(idx)? } else { idx };
+    if pos < 0 || pos >= len {
+        return None;
+    }
+    arr.get(usize::try_from(pos).ok()?)
+}
+
+/// Extracts array element `idx` (0-based; negative counts from the end, matching PostgreSQL) as
+/// raw `Value::Json` (preserving JSON `null` as `Json("null")`), or SQL `Value::Null` when
+/// out-of-bounds or when `json` is not a JSON array.
+pub fn json_extract_index_raw(json: &Json, idx: i64) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(match json_array_elem(&doc, idx) {
+        Some(v) => Value::Json(Json::from_value(v)),
+        None => Value::Null,
+    })
+}
+
+/// Extracts array element `idx` as `Value::Text`, or SQL `Value::Null` when out-of-bounds,
+/// non-array, or JSON `null`.
+pub fn json_extract_index_text(json: &Json, idx: i64) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(match json_array_elem(&doc, idx) {
+        None | Some(serde_json::Value::Null) => Value::Null,
+        Some(serde_json::Value::String(s)) => Value::text(s),
+        Some(serde_json::Value::Bool(b)) => Value::text(if *b { "true" } else { "false" }),
+        Some(serde_json::Value::Number(n)) => Value::text(&n.to_string()),
+        Some(other) => Value::text(&other.to_string()),
+    })
+}
+
+/// Extracts array element `idx` as `Value::Int64`, or SQL `Value::Null` when out-of-bounds,
+/// non-array, JSON `null`, or not an exact 64-bit integer.
+pub fn json_extract_index_i64(json: &Json, idx: i64) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(match json_array_elem(&doc, idx) {
+        Some(serde_json::Value::Number(n)) => n.as_i64().map_or(Value::Null, Value::Int64),
+        _ => Value::Null,
+    })
+}
+
+/// Extracts array element `idx` as `Value::Float64`, or SQL `Value::Null` when out-of-bounds,
+/// non-array, JSON `null`, or not a finite JSON number.
+pub fn json_extract_index_f64(json: &Json, idx: i64) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(match json_array_elem(&doc, idx) {
+        Some(serde_json::Value::Number(n)) => n
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map_or(Value::Null, Value::float),
+        _ => Value::Null,
+    })
+}
+
+/// Extracts array element `idx` as `Value::Bool`, or SQL `Value::Null` when out-of-bounds,
+/// non-array, JSON `null`, or not a JSON boolean.
+pub fn json_extract_index_bool(json: &Json, idx: i64) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(match json_array_elem(&doc, idx) {
+        Some(serde_json::Value::Bool(b)) => Value::Bool(*b),
+        _ => Value::Null,
+    })
+}
+
 /// Converts a canonical [`Json`] root value into a scalar [`Value`] (`Null`, `Bool`, `Int64`,
 /// `Float64`, or `Text`). Returns `None` for JSON arrays, objects, or non-finite/out-of-range
 /// numbers.
@@ -1616,5 +1683,39 @@ mod tests {
         // Non-finite floats are rejected.
         assert!(Json::from_flat_object(&[("x", JsonScalarRef::Float64(f64::NAN))]).is_err());
         assert!(Json::from_flat_object(&[("x", JsonScalarRef::Float64(f64::INFINITY))]).is_err());
+    }
+
+    #[test]
+    fn json_extract_index_semantics() {
+        let arr = Json::parse(r#"[10, "hi", true, null, {"k": 7}]"#).unwrap();
+        assert_eq!(
+            json_extract_index_raw(&arr, 0).unwrap(),
+            Value::Json(Json::parse("10").unwrap())
+        );
+        assert_eq!(json_extract_index_text(&arr, 0).unwrap(), Value::text("10"));
+        assert_eq!(json_extract_index_i64(&arr, 0).unwrap(), Value::Int64(10));
+        assert_eq!(json_extract_index_text(&arr, 1).unwrap(), Value::text("hi"));
+        assert_eq!(json_extract_index_bool(&arr, 2).unwrap(), Value::Bool(true));
+        // JSON `null` element: raw preserves Json("null"), text yields SQL NULL.
+        assert_eq!(
+            json_extract_index_raw(&arr, 3).unwrap(),
+            Value::Json(Json::parse("null").unwrap())
+        );
+        assert_eq!(json_extract_index_text(&arr, 3).unwrap(), Value::Null);
+        // Negative indexing from end.
+        assert_eq!(
+            json_extract_index_raw(&arr, -1).unwrap(),
+            Value::Json(Json::parse(r#"{"k":7}"#).unwrap())
+        );
+        assert_eq!(
+            json_extract_index_text(&arr, -5).unwrap(),
+            Value::text("10")
+        );
+        // Out of bounds and non-arrays yield SQL NULL.
+        assert_eq!(json_extract_index_raw(&arr, 5).unwrap(), Value::Null);
+        assert_eq!(json_extract_index_raw(&arr, -6).unwrap(), Value::Null);
+        assert_eq!(json_extract_index_raw(&arr, i64::MIN).unwrap(), Value::Null);
+        let obj = Json::parse(r#"{"0": "not-an-array"}"#).unwrap();
+        assert_eq!(json_extract_index_text(&obj, 0).unwrap(), Value::Null);
     }
 }
