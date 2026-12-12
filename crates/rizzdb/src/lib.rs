@@ -854,23 +854,25 @@ impl Connection {
     }
 
     /// Establishes a named savepoint inside the active explicit transaction.
+    ///
+    /// Names are matched exactly (SQL `SAVEPOINT` folds unquoted identifiers to ASCII lowercase
+    /// at parse time while preserving the case of double-quoted identifiers).
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
         let Some(tx) = self.txn.as_ref() else {
             return Err(Error::NoActiveTransaction);
         };
         let sp = tx.savepoint();
-        self.savepoints.push((name.to_ascii_lowercase(), sp));
+        self.savepoints.push((name.to_owned(), sp));
         Ok(())
     }
 
-    /// Releases the most recent savepoint named `name` (and any savepoints established after it)
-    /// while keeping their writes in the active transaction.
+    /// Releases the most recent savepoint named `name` (exact-case match) and any savepoints
+    /// established after it while keeping their writes in the active transaction.
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
         if self.txn.is_none() {
             return Err(Error::NoActiveTransaction);
         }
-        let key = name.to_ascii_lowercase();
-        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == &key) else {
+        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
             return Err(Error::InvalidSavepoint {
                 name: name.to_owned(),
             });
@@ -879,14 +881,13 @@ impl Connection {
         Ok(())
     }
 
-    /// Rolls back writes made after the most recent savepoint named `name`, keeping the savepoint
-    /// itself active for subsequent rollbacks (matching PostgreSQL semantics).
+    /// Rolls back writes made after the most recent savepoint named `name` (exact-case match),
+    /// keeping the savepoint itself active for subsequent rollbacks (matching PostgreSQL semantics).
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
         let Some(tx) = self.txn.as_mut() else {
             return Err(Error::NoActiveTransaction);
         };
-        let key = name.to_ascii_lowercase();
-        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == &key) else {
+        let Some(idx) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
             return Err(Error::InvalidSavepoint {
                 name: name.to_owned(),
             });

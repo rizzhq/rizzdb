@@ -877,20 +877,36 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("WORK") || self.eat_kw("TRANSACTION");
             if self.eat_kw("TO") {
                 let _ = self.eat_kw("SAVEPOINT");
-                let name = self.parse_ident()?;
+                let name = self.parse_savepoint_name()?;
                 Ok(Statement::RollbackToSavepoint { name })
             } else {
                 Ok(Statement::Rollback)
             }
         } else if self.eat_kw("SAVEPOINT") {
-            let name = self.parse_ident()?;
+            let name = self.parse_savepoint_name()?;
             Ok(Statement::Savepoint { name })
         } else if self.eat_kw("RELEASE") {
             let _ = self.eat_kw("SAVEPOINT");
-            let name = self.parse_ident()?;
+            let name = self.parse_savepoint_name()?;
             Ok(Statement::ReleaseSavepoint { name })
         } else {
             Err(self.err(format!("unexpected start of statement: {:?}", self.peek())))
+        }
+    }
+
+    /// Parses a savepoint identifier, folding unquoted names to ASCII lowercase while preserving
+    /// the exact decoded case of double-quoted names (matching PostgreSQL identifier semantics).
+    fn parse_savepoint_name(&mut self) -> Result<String> {
+        match self.bump() {
+            Some(Token::Ident(s)) => Ok(s.to_ascii_lowercase()),
+            Some(Token::QuotedIdent(s)) => {
+                if s.is_empty() {
+                    Err(self.err("savepoint name cannot be empty"))
+                } else {
+                    Ok(s)
+                }
+            }
+            other => Err(self.err(format!("expected savepoint name, found {other:?}"))),
         }
     }
 

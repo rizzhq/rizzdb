@@ -251,3 +251,79 @@ fn embedded_connection_sql_transactions_and_savepoints() -> rizzdb::Result<()> {
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn embedded_quoted_savepoint_case_identity_row_and_column() -> rizzdb::Result<()> {
+    use rizzdb::Value;
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create(dir.path())?;
+        let mut conn = db.connect();
+        let mut obs = db.connect();
+        for layout in ["row", "column"] {
+            let t = format!("emb_sp_{layout}");
+            db.execute(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY) WITH (storage = '{layout}')"
+            ))?;
+
+            // Distinct quoted names "A" and "a", plus escaped quote.
+            conn.execute("BEGIN")?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (1)"))?;
+            conn.execute(r#"SAVEPOINT "A""#)?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (2)"))?;
+            conn.execute(r#"SAVEPOINT "a""#)?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (3)"))?;
+            conn.execute(r#"ROLLBACK TO "A""#)?;
+            conn.execute(r#"SAVEPOINT "q""X""#)?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (4)"))?;
+            conn.execute(r#"ROLLBACK TO "q""X""#)?;
+            conn.execute(r#"RELEASE "q""X""#)?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (5)"))?;
+            conn.execute("COMMIT")?;
+            assert_eq!(
+                obs.query(&format!("SELECT id FROM {t} ORDER BY id"))?
+                    .into_raw(),
+                vec![vec![Value::Int64(1)], vec![Value::Int64(5)]]
+            );
+
+            // Unquoted A and a shadow one another; mixed SAVEPOINT A / ROLLBACK TO "a" matches.
+            conn.execute("BEGIN")?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (6)"))?;
+            conn.execute("SAVEPOINT A")?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (7)"))?;
+            conn.execute("SAVEPOINT a")?;
+            conn.execute(&format!("INSERT INTO {t} VALUES (8)"))?;
+            conn.execute(r#"ROLLBACK TO "a""#)?;
+            conn.execute("COMMIT")?;
+            assert_eq!(
+                obs.query(&format!("SELECT id FROM {t} ORDER BY id"))?
+                    .into_raw(),
+                vec![
+                    vec![Value::Int64(1)],
+                    vec![Value::Int64(5)],
+                    vec![Value::Int64(6)],
+                    vec![Value::Int64(7)],
+                ]
+            );
+        }
+        drop(conn);
+        drop(obs);
+        db.close()?;
+    }
+
+    let db = Database::open(dir.path())?;
+    for layout in ["row", "column"] {
+        assert_eq!(
+            db.query(&format!("SELECT id FROM emb_sp_{layout} ORDER BY id"))?
+                .into_raw(),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(5)],
+                vec![Value::Int64(6)],
+                vec![Value::Int64(7)],
+            ]
+        );
+    }
+    db.close()?;
+    Ok(())
+}
