@@ -1,7 +1,7 @@
 ---
 id: MS-0022
 title: "Search and HTAP parity vs. PostgreSQL + extensions"
-status: active
+status: in-review
 created: 2026-12-11
 ---
 
@@ -107,4 +107,81 @@ tracked separately in `MS-0024`.
 - **Out of scope:** Kubernetes probes, graceful `SIGTERM`, GCS backup/restore, `demo-shop`
   decoupling, and GCP production deployment (`MS-0024`); intra-query parallel morsel execution
   (`MS-0010`); streaming replication and PITR (`MS-0025`).
+
+## Outcome
+
+All five exit criteria (`E1`–`E5`) were met and verified head-to-head in identically constrained
+Docker containers (`--memory 2g --memory-swap 2g --cpus 2`, 400k-row dataset) against PostgreSQL
+16, ParadeDB (`pg_search 0.28.0`), `pg_duckdb 1.2.2`, and `pg_mooncake 0.3.0`:
+
+- **E1 — Hardened benchmark methodology (`ISS-4v9c`, commit `cfd70fc`) — PASS:**
+  - Hardened `scripts/bench/pg_extensions_bench.py` to count confirmed commits only, run post-run
+    inventory/order/line business reconciliation on every engine, containerize all five engines
+    (including RizzDB) under identical Docker limits with 250 ms phase memory sampling (incl.
+    compaction and online backup), enforce mandatory fingerprints across all engines, and score a
+    10-query judged top-10 search relevance suite. Covered by `scripts/tests/pg_extensions_bench_test.py`
+    and green `scripts/check-scripts.py`.
+- **E2 — True per-document TF BM25 and phrase search (`ISS-c0mf`, commit `820f55e`, `ADR-0046` amended) — PASS:**
+  - Upgraded persistent `.fts` sidecar to v5 (`RZFTS\0\0\x05`) with compact per-doc `tf`,
+    lazy CRC32C-checked positions for exact phrase search (`"exact phrase"`), and exact
+    IEEE-754-monotonic Okapi BM25 ($k_1 = 1.2, b = 0.75$) under Block-Max WAND.
+  - Differential tests verify bit-identical top-K vs. brute-force Okapi BM25 across single-term,
+    multi-term, repeated-term (`tf > 1`), phrase, update/delete, compaction, and crash/reopen
+    paths.
+  - On the judged 10-query relevance suite, RizzDB scored **`mean_ndcg@10 = 1.0000`, `mean_p@10 =
+    1.0000`, `zero_hit_all_clean = True`** — 100% parity with ParadeDB (`1.0000 / 1.0000 / True`)
+    and ahead of PG 16 / `pg_duckdb` / `pg_mooncake` (`0.9331`), with lazy open preserved and
+    incremental updates well under `< 0.5 ms/doc`.
+- **E3 — FTS Top-K BM25 pushdown with deterministic tie-breaker (`ISS-t53m`, commit `e09d00d`) — PASS:**
+  - Added `TopKCollector`, `score_top_k_with_ties` / `search_top_k_with_ties`, and SQL Top-K
+    tie-breaker pushdown (`ORDER BY bm25() DESC, id ASC LIMIT K`) with full-scan parity tests.
+  - `fts_broad_bm25` (`'pro'`, top 20) dropped **11.9x** from `9.469 ms` to **`0.794 ms` p50**
+    (target `< 1.5 ms`; beats ParadeDB `1.407 ms` and PG 16 `34.551 ms`), while `fts_2term_bm25`
+    (`0.739 ms`) and `fts_plus_facets` (`0.438 ms`) also finished #1 of all five engines.
+- **E4 — Ordered-index + JSON-filter Top-N and multi-index concurrent checkout (`ISS-egeb`, commit `14b1ade`) — PASS:**
+  - Implemented `JsonOrderedTopNScan` (ordered-index / PK walk intersected with live `JsonBitmap`
+    plus covering-tuple reuse), column-aware FK `WriteOp::Patch` updates in `exec_update`,
+    pre-lock `Patch` column skipping in `JsonBitmapStore` and `FtsStore`, and throttled
+    `maybe_refresh_cached_bytes` accounting (16 -> 256 commits).
+  - `json_attr_filter` dropped **7.7x** from `3.431 ms` to **`0.447 ms` p50** (target `< 0.6 ms`;
+    PG 16 `0.364 ms`).
+  - `oltp_checkout_8c` improved **+78%** from `311.0 tx/s` (`p99 86.6 ms`) to **`553.0 tx/s`
+    confirmed commits (`800/800`, `0` retries, `0` errors) and `p99 = 24.036 ms`** — **#1 of all
+    five engines** (target `>= 480 tx/s`, `p99 < 40 ms`; PG 16 `514.1 tx/s`, ParadeDB `452.6 tx/s`).
+  - `oltp_product_update_1c` p99 dropped **5.4x** from `21.937 ms` to **`4.035 ms`** (target
+    `< 10 ms`), with `0` post-run reconciliation mismatches.
+- **E5 — Full 5-way re-verification and green closeout — PASS:**
+  - Re-ran hardened `scripts/bench/pg_extensions_bench.py` across all 5 containerized engines
+    (`all_agreed = True` on all 6 fingerprints, `all_ok = True` post-run reconciliation, RizzDB
+    overall container memory peak **`52.4 MiB`** vs. PG 16 `109.7 MiB` and ParadeDB `226.3 MiB`)
+    and updated [pg-extensions-eval.md](../experiments/pg-extensions-eval.md).
+  - All 4 issues (`ISS-4v9c`, `ISS-c0mf`, `ISS-t53m`, `ISS-egeb`) are `done`; push CI passed on
+    every commit (`cfd70fc`, `820f55e`, `e09d00d`, `14b1ade`); full `nightly.yml` run
+    `49024112238` passed **9/9 jobs** (`full`, `differentials`, `lsm-tiny`, `storage-column`,
+    `pg-drivers`, `orm-compat`, `pg-compat`, `macos-smoke`, `fuzz-smoke`) on `14b1ade`.
+
+## Retrospective
+
+- **What worked well:**
+  - Hardening the benchmark harness first (`ISS-4v9c`) caught real measurement traps (host vs.
+    container memory boundaries, confirmed-commit accounting, and relevance quality) before any
+    engine code changed, making the final 5-way comparison directly apples-to-apples.
+  - Profiling with `EXPLAIN ANALYZE` inside the real server immediately exposed the true bottlenecks
+    (e.g., `exec_update` taking full-row `Put` on non-FK columns, `JsonBitmapStore`/`FtsStore`
+    acquiring write locks inside `CommitSection` for untouched patched columns, and throwing away
+    index-covered tuples in `JsonOrderedTopNScan`), yielding clean, general wins with zero
+    special-casing.
+  - Fresh-subagent adversarial reviews on `ISS-c0mf` (5 findings) and `ISS-egeb` (5 findings)
+    caught real edge cases (budget accounting, non-key `ORDER BY` validation, truncated-file
+    checks) before merge.
+- **What to carry forward:**
+  - `EXPLAIN ANALYZE` showed `json_attr_filter` server execution at `0.17 ms` while Docker
+    loopback adds `~0.25–0.30 ms` per query across all engines; microsecond jitter on shared
+    2-vCPU cloud devboxes is noticeable right after heavy `cargo build` runs, so final benchmark
+    runs should always run cleanly on an idle host (and GCE NVMe remains the reference for
+    decision-grade latency/throughput claims).
+  - Keeping `MS-0010` (parallel intra-query execution) and `MS-0024` / `MS-0025` (ops + HA) as the
+    next milestones directly addresses the only two remaining areas where PostgreSQL extensions or
+    ecosystem tooling still lead (`pg_mooncake` multi-threaded columnar scans and HA/replication).
+
 
