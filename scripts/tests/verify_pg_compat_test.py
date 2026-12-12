@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Self
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +117,140 @@ class VerifyPgCompatTest(unittest.TestCase):
         with mock.patch("sys.stderr"):
             rc = mod.main(["--server-bin", "/nonexistent/path/rizzdb-server"])
         self.assertEqual(rc, 2)
+
+    def test_expect_pg_major_parsing_validation_and_json(self) -> None:
+        import json
+
+        mod = _MOD
+        args = mod.parse_args(["--expect-pg-major", "16"])
+        self.assertEqual(args.expect_pg_major, 16)
+        self.assertIsNone(mod.parse_args([]).expect_pg_major)
+        self.assertEqual(mod.parse_pg_major(160016), 16)
+        self.assertEqual(mod.parse_pg_major(180007), 18)
+        self.assertEqual(mod.check_expected_pg_major(160016, None), 16)
+        self.assertEqual(mod.check_expected_pg_major(160016, 16), 16)
+        with self.assertRaises(ValueError):
+            mod.check_expected_pg_major(180007, 16)
+
+        class FakeCursor:
+            def __init__(self, val: object) -> None:
+                self._val = val
+
+            def fetchone(self) -> tuple[object]:
+                return (self._val,)
+
+        class FakeConn:
+            def __init__(self, version_str: str, version_num: str) -> None:
+                self._ver = version_str
+                self._num = version_num
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def execute(self, sql: str) -> FakeCursor:
+                if "version()" in sql:
+                    return FakeCursor(self._ver)
+                if "server_version_num" in sql:
+                    return FakeCursor(self._num)
+                raise AssertionError(f"unexpected SQL: {sql}")
+
+        class FakeCtx:
+            def __init__(self, dsn: str = "fake", port: int = 54321) -> None:
+                self._dsn = dsn
+                self.port = port
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def dsn(self) -> str:
+                return self._dsn
+
+            def is_alive(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv_bin = root / "rizzdb-server"
+            srv_bin.write_text("", encoding="utf-8")
+            pg_dir = root / "pg"
+            pg_dir.mkdir()
+            (pg_dir / "postgres").write_text("", encoding="utf-8")
+            (pg_dir / "initdb").write_text("", encoding="utf-8")
+            json_out = root / "report.json"
+
+            fake_psycopg = mock.MagicMock()
+            fake_psycopg.connect.return_value = FakeConn("PostgreSQL 18.7", "180007")
+            fake_rows_mod = mock.MagicMock()
+            fake_rows_mod.tuple_row = object()
+            suite_spy = mock.MagicMock(
+                return_value=mod.SuiteResult(name="pgwire", passed=1, failed=0)
+            )
+            with (
+                mock.patch.dict(
+                    sys.modules, {"psycopg": fake_psycopg, "psycopg.rows": fake_rows_mod}
+                ),
+                mock.patch.object(mod, "LivePostgres", return_value=FakeCtx()),
+                mock.patch.object(mod, "LiveRizzDB", return_value=FakeCtx()),
+                mock.patch.object(mod, "run_pgwire", suite_spy),
+                mock.patch("sys.stderr"),
+                mock.patch("sys.stdout"),
+            ):
+                rc = mod.main(
+                    [
+                        "--server-bin",
+                        str(srv_bin),
+                        "--pg-bin",
+                        str(pg_dir),
+                        "--expect-pg-major",
+                        "16",
+                        "--suite",
+                        "pgwire",
+                        "--json",
+                        str(json_out),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            suite_spy.assert_not_called()
+            self.assertFalse(json_out.exists())
+
+            fake_psycopg.connect.return_value = FakeConn("PostgreSQL 16.16", "160016")
+            with (
+                mock.patch.dict(
+                    sys.modules, {"psycopg": fake_psycopg, "psycopg.rows": fake_rows_mod}
+                ),
+                mock.patch.object(mod, "LivePostgres", return_value=FakeCtx()),
+                mock.patch.object(mod, "LiveRizzDB", return_value=FakeCtx()),
+                mock.patch.object(mod, "run_pgwire", suite_spy),
+                mock.patch("sys.stdout"),
+            ):
+                rc = mod.main(
+                    [
+                        "--server-bin",
+                        str(srv_bin),
+                        "--pg-bin",
+                        str(pg_dir),
+                        "--expect-pg-major",
+                        "16",
+                        "--suite",
+                        "pgwire",
+                        "--json",
+                        str(json_out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            suite_spy.assert_called_once()
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["pg_version"], "PostgreSQL 16.16")
+            self.assertEqual(data["pg_version_num"], 160016)
+            self.assertEqual(data["pg_major"], 16)
+            self.assertEqual(data["total_passed"], 1)
+            self.assertEqual(data["total_failed"], 0)
 
 
 if __name__ == "__main__":

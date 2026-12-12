@@ -137,39 +137,60 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             ")\n",
             encoding="utf-8",
         )
-        # Compatible subset of unmodified upstream `sqlalchemy.testing.suite` classes:
-        # tables with PRIMARY KEY and standard non-parenthesized UNION / CTE / DML / types.
+        # Unmodified upstream `sqlalchemy.testing.suite` classes verified against RizzDB
+        # (including keyless tables per ADR-0059 and exact NUMERIC per ADR-0026).
+        # Excluded upstream classes have documented causes:
+        # - HasTableTest, QuotedNameArgumentTest: temporary tables / SQL views / quoted reflection (`planned:ISS-bkqg`)
+        # - HasIndexTest, ComponentReflectionTest, CompositeKeyReflectionTest: `array_agg(... ORDER BY ...)` + `unnest` (`planned:ISS-bkqg`)
+        # - InsertBehaviorTest, ReturningTest, Identity*, Sequence*, LastrowidTest: `SERIAL`/sequences/auto-increment (`planned:ISS-bkqg`)
+        # - TableDDLTest, *Schema*: multi-schema `CREATE SCHEMA` (`non-goal:multi-schema`)
+        # - IntervalTest, EnumTest, ArrayTest, Time*Test, UuidTest, WindowFunctionTest: types/windows (`planned:ISS-bkqg`)
         (test_root / "test_upstream.py").write_text(
-            "from sqlalchemy.testing.suite.test_cte import CTETest  # noqa: F401\n"
-            "from sqlalchemy.testing.suite.test_results import RowFetchTest  # noqa: F401\n"
-            "from sqlalchemy.testing.suite.test_select import (  # noqa: F401\n"
+            "from sqlalchemy.testing.suite import (  # noqa: F401\n"
+            "    BinaryTest,\n"
+            "    BooleanTest,\n"
+            "    CTETest,\n"
             "    CompoundSelectTest,\n"
+            "    DateTest,\n"
+            "    DateTimeMicrosecondsTest,\n"
+            "    DateTimeTest,\n"
+            "    DifficultParametersTest,\n"
+            "    EscapingTest,\n"
+            "    ExceptionTest,\n"
             "    ExistsTest,\n"
             "    ExpandingBoundInTest,\n"
             "    FetchLimitOffsetTest,\n"
-            "    LikeFunctionsTest,\n"
-            "    OrderByLabelTest,\n"
-            ")\n"
-            "from sqlalchemy.testing.suite.test_types import (  # noqa: F401\n"
-            "    BooleanTest,\n"
-            "    DateTest,\n"
-            "    DateTimeTest,\n"
             "    IntegerTest,\n"
-            ")\n"
-            "from sqlalchemy.testing.suite.test_update_delete import (  # noqa: F401\n"
+            "    IsOrIsNotDistinctFromTest,\n"
+            "    JSONTest,\n"
+            "    JoinTest,\n"
+            "    LikeFunctionsTest,\n"
+            "    NormalizedNameTest,\n"
+            "    NumericTest,\n"
+            "    OrderByLabelTest,\n"
+            "    PingTest,\n"
+            "    PostCompileParamsTest,\n"
+            "    RowCountTest,\n"
+            "    RowFetchTest,\n"
             "    SimpleUpdateDeleteTest,\n"
+            "    StringTest,\n"
+            "    TextTest,\n"
+            "    TrueDivTest,\n"
+            "    UnicodeTextTest,\n"
+            "    UnicodeVarcharTest,\n"
+            "    ValuesExpressionTest,\n"
             ")\n",
             encoding="utf-8",
         )
-        # Deselect only the 5 upstream tests that intentionally create PK-less tables or use
-        # parenthesized `(SELECT ... LIMIT 1) UNION (SELECT ... LIMIT 1)` branches.
-        deselect_expr = (
-            "not test_render_literal_bool "
-            "and not test_literal "
-            "and not test_limit_offset_in_unions_from_alias "
-            "and not test_limit_offset_selectable_in_unions "
-            "and not test_order_by_selectable_in_unions"
-        )
+        # Machine-readable skip manifest for deselected upstream tests (`non-goal:*` / `planned:ISS-XXXX`).
+        deselect_reasons: dict[str, str] = {
+            "test_limit_offset_in_unions_from_alias": "planned:ISS-2e9h (parenthesized UNION branch LIMIT/OFFSET)",
+            "test_limit_offset_selectable_in_unions": "planned:ISS-2e9h (parenthesized UNION branch LIMIT/OFFSET)",
+            "test_order_by_selectable_in_unions": "planned:ISS-2e9h (parenthesized UNION branch ORDER BY)",
+            "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 6, ADR-0026)",
+            "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 6, ADR-0026)",
+        }
+        deselect_expr = " and ".join(f"not {expr}" for expr in deselect_reasons)
         dburi = f"postgresql+psycopg://rizzdb@127.0.0.1:{srv.port}/rizzdb"
         proc = subprocess.run(
             [
@@ -210,7 +231,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             res.notes.append(f"pytest failed:\n{tail}")
         else:
             res.notes.append(
-                "unmodified upstream sqlalchemy.testing.suite (deselected 5 PK-less/paren-union cases)"
+                f"unmodified upstream sqlalchemy.testing.suite (32 classes; {len(deselect_reasons)} explicitly categorized deselects)"
             )
     res.duration_s = time.monotonic() - t0
     return res
@@ -1231,6 +1252,11 @@ def main() -> int:
         action="store_true",
         help="Emit machine-readable JSON summary to stdout",
     )
+    parser.add_argument(
+        "--require-all",
+        action="store_true",
+        help="Fail if any selected suite is skipped due to missing dependencies (passed == 0)",
+    )
     args = parser.parse_args()
 
     if not args.server_bin.exists():
@@ -1265,6 +1291,12 @@ def main() -> int:
             results.append(run_psql(args.server_bin))
         elif suite == "psycopg":
             results.append(run_psycopg(args.server_bin))
+
+    if args.require_all:
+        for r in results:
+            if r.passed == 0 and r.skipped > 0 and r.failed == 0:
+                r.failed += 1
+                r.notes.append("failed: --require-all forbids dependency-skipped suites")
 
     total_pass = sum(r.passed for r in results)
     total_skip = sum(r.skipped for r in results)

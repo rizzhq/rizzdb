@@ -1633,6 +1633,63 @@ fn pgwire_decimal_avg_and_copy_rounding() {
         parse_error_code_and_msg(&err.body)
     );
 
+    // SELECT $1 inherits client-declared Parse OIDs (NUMERICOID 1700, FLOAT8OID 701) in Describe
+    // and accepts scientific-notation NUMERIC text parameters (e.g. 1E-7, 4E+8).
+    c.send_parse("echo_num", "SELECT $1", &[1700]);
+    c.send_describe(b'S', "echo_num");
+    c.send_bind("", "echo_num", &[0], &[Some(b"15.7563")], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let desc = msgs.iter().find(|m| m.tag == b'T').expect("RowDescription");
+    assert_eq!(parse_row_desc(&desc.body)[0].1, 1700);
+    let echoed: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(echoed, vec![vec![Some(b"15.7563".to_vec())]]);
+
+    c.send_parse("echo_f8", "SELECT $1", &[701]);
+    c.send_describe(b'S', "echo_f8");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let desc = msgs.iter().find(|m| m.tag == b'T').expect("RowDescription");
+    assert_eq!(parse_row_desc(&desc.body)[0].1, 701);
+
+    let (_, status) =
+        c.simple_query("CREATE TABLE sci_num (id INT PRIMARY KEY, v NUMERIC(20, 10))");
+    assert_eq!(status, b'I');
+    c.send_parse(
+        "ins_sci",
+        "INSERT INTO sci_num VALUES ($1, $2)",
+        &[20, 1700],
+    );
+    c.send_bind("", "ins_sci", &[0, 0], &[Some(b"1"), Some(b"1E-7")], &[0]);
+    c.send_execute("", 0);
+    c.send_bind("", "ins_sci", &[0, 0], &[Some(b"2"), Some(b"4E+8")], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    let (msgs, status) = c.simple_query("SELECT id, v FROM sci_num ORDER BY id");
+    assert_eq!(status, b'I');
+    let sci_rows: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(
+        sci_rows,
+        vec![
+            vec![Some(b"1".to_vec()), Some(b"0.0000001000".to_vec())],
+            vec![Some(b"2".to_vec()), Some(b"400000000.0000000000".to_vec())],
+        ]
+    );
+
     c.terminate();
     handle.shutdown().expect("ok");
 }
