@@ -631,15 +631,13 @@ impl Decimal {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`] on division by zero, or [`Error::NumericOverflow`] if the
+    /// Returns [`Error::DivisionByZero`] on division by zero, or [`Error::NumericOverflow`] if the
     /// integer part exceeds 38 decimal digits.
     pub fn checked_div_mixed(self, other: Decimal) -> Result<Decimal> {
         let a_u = self.units();
         let b_u = other.units();
         if b_u == 0 {
-            return Err(Error::InvalidQuery {
-                message: "division by zero".to_owned(),
-            });
+            return Err(Error::DivisionByZero);
         }
         let min_scale = self.scale.max(other.scale).clamp(6, MAX_DECIMAL_PRECISION);
         if a_u == 0 {
@@ -716,14 +714,12 @@ impl Decimal {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`] on division by zero.
+    /// Returns [`Error::DivisionByZero`] on division by zero.
     pub fn checked_rem_mixed(self, other: Decimal) -> Result<Decimal> {
         let a_u = self.units();
         let b_u = other.units();
         if b_u == 0 {
-            return Err(Error::InvalidQuery {
-                message: "division by zero".to_owned(),
-            });
+            return Err(Error::DivisionByZero);
         }
         let s = self.scale.max(other.scale);
         let neg = a_u < 0;
@@ -807,6 +803,211 @@ impl Decimal {
         }
         let factor = POW10[usize::from(self.scale)];
         Decimal::new(-((-self.units()).div_euclid(factor)), 0)
+    }
+
+    /// Encodes `self` into PostgreSQL v3 binary `NUMERIC` wire format (`ndigits`, `weight`,
+    /// `sign`, `dscale`, base-10000 big-endian `i16` digits).
+    pub fn write_pg_binary(&self, out: &mut Vec<u8>) {
+        const NUMERIC_POS: u16 = 0x0000;
+        const NUMERIC_NEG: u16 = 0x4000;
+
+        let u = self.units();
+        let dscale = u16::from(self.scale);
+        if u == 0 {
+            out.extend_from_slice(&0_i16.to_be_bytes());
+            out.extend_from_slice(&0_i16.to_be_bytes());
+            out.extend_from_slice(&NUMERIC_POS.to_be_bytes());
+            out.extend_from_slice(&dscale.to_be_bytes());
+            return;
+        }
+
+        let sign = if u < 0 { NUMERIC_NEG } else { NUMERIC_POS };
+        let abs = u.unsigned_abs();
+        let s = usize::from(self.scale);
+        let p = POW10[s] as u128;
+        let mut int_part = abs / p;
+        let mut frac_part = abs % p;
+
+        let mut int_groups = Vec::with_capacity(10);
+        while int_part > 0 {
+            int_groups.push((int_part % 10_000) as i16);
+            int_part /= 10_000;
+        }
+        int_groups.reverse();
+
+        let mut frac_groups = Vec::with_capacity(s.div_ceil(4));
+        let rem_digits = s % 4;
+        if rem_digits != 0 {
+            let low_mod = POW10[rem_digits] as u128;
+            let last_group = ((frac_part % low_mod) * (POW10[4 - rem_digits] as u128)) as i16;
+            frac_part /= low_mod;
+            frac_groups.push(last_group);
+        }
+        for _ in 0..(s / 4) {
+            frac_groups.push((frac_part % 10_000) as i16);
+            frac_part /= 10_000;
+        }
+        frac_groups.reverse();
+
+        let mut weight = i16::try_from(int_groups.len()).expect("<= 10 groups") - 1;
+        let mut all = int_groups;
+        all.extend(frac_groups);
+
+        let mut start = 0usize;
+        while start < all.len() && all[start] == 0 {
+            start += 1;
+            weight -= 1;
+        }
+        let mut end = all.len();
+        while end > start && all[end - 1] == 0 {
+            end -= 1;
+        }
+        let digits = &all[start..end];
+        let ndigits = i16::try_from(digits.len()).expect("<= 20 groups");
+
+        out.reserve(8 + digits.len() * 2);
+        out.extend_from_slice(&ndigits.to_be_bytes());
+        out.extend_from_slice(&weight.to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&dscale.to_be_bytes());
+        for &d in digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+    }
+
+    /// Decodes a PostgreSQL v3 binary `NUMERIC` wire cell (`ndigits`, `weight`, `sign`,
+    /// `dscale`, base-10000 `i16` digits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] for malformed/non-finite cells (`NaN`, `±Infinity`,
+    /// truncated payload, out-of-range digits) or [`Error::NumericOverflow`] if the value exceeds
+    /// 38 decimal digits.
+    pub fn decode_pg_binary(bytes: &[u8]) -> Result<Decimal> {
+        use std::fmt::Write as _;
+
+        const NUMERIC_POS: u16 = 0x0000;
+        const NUMERIC_NEG: u16 = 0x4000;
+        const NUMERIC_NAN: u16 = 0xC000;
+        const NUMERIC_PINF: u16 = 0xD000;
+        const NUMERIC_NINF: u16 = 0xF000;
+
+        if bytes.len() < 8 {
+            return Err(invalid_value("binary NUMERIC expects at least 8 bytes"));
+        }
+        let ndigits = i16::from_be_bytes([bytes[0], bytes[1]]);
+        let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
+        let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let dscale = u16::from_be_bytes([bytes[6], bytes[7]]);
+        if ndigits < 0 {
+            return Err(invalid_value("binary NUMERIC negative ndigits"));
+        }
+        let nd = usize::try_from(ndigits).expect("non-negative");
+        let expected_len = 8usize
+            .checked_add(nd.checked_mul(2).ok_or(Error::NumericOverflow)?)
+            .ok_or(Error::NumericOverflow)?;
+        if bytes.len() != expected_len {
+            return Err(invalid_value(format!(
+                "binary NUMERIC length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            )));
+        }
+        let negative = match sign {
+            NUMERIC_POS => false,
+            NUMERIC_NEG => true,
+            NUMERIC_NAN => return Err(invalid_value("NUMERIC NaN is not supported")),
+            NUMERIC_PINF | NUMERIC_NINF => {
+                return Err(invalid_value("NUMERIC Infinity is not supported"));
+            }
+            other => {
+                return Err(invalid_value(format!(
+                    "invalid binary NUMERIC sign: 0x{other:04x}"
+                )));
+            }
+        };
+        if dscale > u16::from(MAX_DECIMAL_PRECISION) {
+            return Err(Error::NumericOverflow);
+        }
+        let scale = dscale as u8;
+
+        let mut digits = Vec::with_capacity(nd);
+        for &chunk in bytes[8..].as_chunks::<2>().0 {
+            let d = i16::from_be_bytes(chunk);
+            if !(0..10_000).contains(&d) {
+                return Err(invalid_value(format!(
+                    "binary NUMERIC digit out of range: {d}"
+                )));
+            }
+            digits.push(d);
+        }
+
+        let mut start = 0usize;
+        let mut eff_weight = i32::from(weight);
+        while start < digits.len() && digits[start] == 0 {
+            start += 1;
+            eff_weight = eff_weight.checked_sub(1).ok_or(Error::NumericOverflow)?;
+        }
+        let digits = &digits[start..];
+        if digits.is_empty() {
+            return Decimal::new(0, scale);
+        }
+        if !(-10..=9).contains(&eff_weight) {
+            return Err(Error::NumericOverflow);
+        }
+
+        let frac_groups = usize::from(scale).div_ceil(4);
+        let last_used_g = eff_weight + i32::try_from(frac_groups).expect("<= 10");
+        let after_idx = if last_used_g < -1 {
+            0
+        } else {
+            usize::try_from(last_used_g + 1).expect("non-negative")
+        };
+        if digits
+            .get(after_idx..)
+            .is_some_and(|rest| rest.iter().any(|&d| d != 0))
+        {
+            return Err(Error::NumericOverflow);
+        }
+
+        let mut text = String::with_capacity(48);
+        if negative {
+            text.push('-');
+        }
+        if eff_weight < 0 {
+            text.push('0');
+        } else {
+            let int_end = usize::try_from(eff_weight).expect("non-negative");
+            for g in 0..=int_end {
+                let d = digits.get(g).copied().unwrap_or(0);
+                if g == 0 {
+                    let _ = write!(text, "{d}");
+                } else {
+                    let _ = write!(text, "{d:04}");
+                }
+            }
+        }
+        if scale > 0 {
+            text.push('.');
+            let mut frac = String::with_capacity(frac_groups * 4);
+            for k in 1..=i32::try_from(frac_groups).expect("<= 10") {
+                let g = eff_weight + k;
+                let d = if g >= 0 {
+                    digits
+                        .get(usize::try_from(g).expect("non-negative"))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let _ = write!(frac, "{d:04}");
+            }
+            if frac[usize::from(scale)..].bytes().any(|b| b != b'0') {
+                return Err(Error::NumericOverflow);
+            }
+            text.push_str(&frac[..usize::from(scale)]);
+        }
+
+        Decimal::parse(&text, scale).map_err(|_| Error::NumericOverflow)
     }
 
     /// Rescales this decimal to `target_scale` without loss of precision (widening with trailing
@@ -1837,7 +2038,7 @@ impl DataType {
 
     /// Whether this type supports PostgreSQL v3 binary wire format in `RowDescription` / `DataRow`.
     pub fn pg_supports_binary(self) -> bool {
-        !matches!(self, Self::Decimal { .. })
+        true
     }
 
     /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly.
@@ -1874,6 +2075,7 @@ impl DataType {
                 .try_into()
                 .map(|arr: [u8; 8]| Value::float(f64::from_be_bytes(arr)))
                 .map_err(|_| invalid_value("binary FLOAT8 expects 8 bytes")),
+            1700 => Decimal::decode_pg_binary(bytes).map(Value::Decimal),
             17 => Ok(Value::bytes(bytes.to_vec())),
             19 | 25 | 705 | 1042 | 1043 => std::str::from_utf8(bytes)
                 .map(Value::text)
@@ -1932,6 +2134,7 @@ impl DataType {
                 let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
                 Ok(Value::float(f64::from(f32::from_be_bytes(arr))))
             }
+            Self::Decimal { .. } => Decimal::decode_pg_binary(bytes).map(Value::Decimal),
             Self::Bytes => Ok(Value::bytes(bytes.to_vec())),
             Self::Date if bytes.len() == 4 => {
                 let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
@@ -2054,7 +2257,11 @@ impl Value {
                     .to_be_bytes()
                     .to_vec(),
             ),
-            Value::Decimal(d) => Some(d.to_string().into_bytes()),
+            Value::Decimal(d) => {
+                let mut buf = Vec::with_capacity(28);
+                d.write_pg_binary(&mut buf);
+                Some(buf)
+            }
         }
     }
 
@@ -2097,7 +2304,6 @@ impl Value {
 
     /// Appends `self` in PostgreSQL v3 binary wire format to `out`, returning `false` for SQL `NULL`.
     pub fn write_pg_binary(&self, out: &mut Vec<u8>) -> bool {
-        use std::io::Write as _;
         const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
         const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
 
@@ -2117,9 +2323,7 @@ impl Value {
                     .saturating_sub(PG_EPOCH_MICROS_OFFSET)
                     .to_be_bytes(),
             ),
-            Value::Decimal(d) => {
-                let _ = write!(out, "{d}");
-            }
+            Value::Decimal(d) => d.write_pg_binary(out),
         }
         true
     }
@@ -2455,8 +2659,9 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`] on division by zero or non-numeric operands,
-    /// [`Error::NumericOverflow`] on overflow, or [`Error::InvalidValue`] for non-finite floats.
+    /// Returns [`Error::DivisionByZero`] on division by zero, [`Error::InvalidQuery`] on
+    /// non-numeric operands, [`Error::NumericOverflow`] on overflow, or [`Error::InvalidValue`]
+    /// for non-finite floats.
     #[allow(clippy::cast_precision_loss)]
     pub fn eval_numeric_arith(op: NumericOp, lhs: Value, rhs: Value) -> Result<Value> {
         if lhs == Value::Null || rhs == Value::Null {
@@ -2471,13 +2676,13 @@ impl Value {
                     NumericOp::Mul => a.checked_mul(b),
                     NumericOp::Div => {
                         if b == 0 {
-                            return Err(inv("division by zero".to_owned()));
+                            return Err(Error::DivisionByZero);
                         }
                         a.checked_div(b)
                     }
                     NumericOp::Rem => {
                         if b == 0 {
-                            return Err(inv("division by zero".to_owned()));
+                            return Err(Error::DivisionByZero);
                         }
                         if a == i64::MIN && b == -1 {
                             Some(0)
@@ -2507,13 +2712,13 @@ impl Value {
                     NumericOp::Mul => a * b,
                     NumericOp::Div => {
                         if b == 0.0 {
-                            return Err(inv("division by zero".to_owned()));
+                            return Err(Error::DivisionByZero);
                         }
                         a / b
                     }
                     NumericOp::Rem => {
                         if b == 0.0 {
-                            return Err(inv("division by zero".to_owned()));
+                            return Err(Error::DivisionByZero);
                         }
                         a % b
                     }
@@ -3830,5 +4035,104 @@ mod tests {
             "'2026-12-11T01:02:03'"
         );
         assert_eq!(Value::bytes([0x0a, 0xff]).to_sql_literal(), "'\\x0aff'");
+    }
+
+    #[test]
+    fn decimal_pg_binary_wire_roundtrip_and_golden_bytes() {
+        // Golden PostgreSQL v3 binary NUMERIC encodings verified against PG 16:
+        // 12345.67 -> ndigits=3, weight=1, sign=0x0000, dscale=2, digits=[1, 2345, 6700]
+        let d = Decimal::parse("12345.67", 2).unwrap();
+        let mut wire = Vec::new();
+        d.write_pg_binary(&mut wire);
+        assert_eq!(
+            wire,
+            [
+                0, 3, // ndigits = 3
+                0, 1, // weight = 1
+                0, 0, // sign = POS
+                0, 2, // dscale = 2
+                0, 1, // 1 * 10000^1
+                9, 41, // 2345 * 10000^0
+                26, 44, // 6700 * 10000^-1
+            ]
+        );
+        assert_eq!(Decimal::decode_pg_binary(&wire).unwrap(), d);
+
+        // 0.00 -> ndigits=0, weight=0, sign=0, dscale=2
+        let z = Decimal::parse("0.00", 2).unwrap();
+        let mut zw = Vec::new();
+        z.write_pg_binary(&mut zw);
+        assert_eq!(zw, [0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(Decimal::decode_pg_binary(&zw).unwrap(), z);
+
+        // -10000.00 -> ndigits=1, weight=1, sign=0x4000, dscale=2, digits=[1]
+        let neg_t = Decimal::parse("-10000.00", 2).unwrap();
+        let mut nw = Vec::new();
+        neg_t.write_pg_binary(&mut nw);
+        assert_eq!(nw, [0, 1, 0, 1, 0x40, 0, 0, 2, 0, 1]);
+        assert_eq!(Decimal::decode_pg_binary(&nw).unwrap(), neg_t);
+
+        // 0.00005 -> ndigits=1, weight=-2, sign=0, dscale=5, digits=[5000]
+        let tiny = Decimal::parse("0.00005", 5).unwrap();
+        let mut tw = Vec::new();
+        tiny.write_pg_binary(&mut tw);
+        assert_eq!(tw, [0, 1, 0xFF, 0xFE, 0, 0, 0, 5, 0x13, 0x88]);
+        assert_eq!(Decimal::decode_pg_binary(&tw).unwrap(), tiny);
+
+        // Full round-trip across narrow, negative, fractional, and 38-digit extrema.
+        for s in [
+            "0",
+            "0.0000",
+            "1",
+            "-1",
+            "0.1",
+            "-0.00000001",
+            "12345.67",
+            "-90071992547409.92",
+            "12345678901234567890.12345",
+            "-9876543210987654321098765432.1234567890",
+            "99999999999999999999999999999999999999",
+            "-99999999999999999999999999999999999999",
+            "0.99999999999999999999999999999999999999",
+            "-0.00000000000000000000000000000000000001",
+        ] {
+            let scale = s.split_once('.').map_or(0, |(_, f)| f.len() as u8);
+            let dec = Decimal::parse(s, scale).unwrap();
+            let v = Value::Decimal(dec);
+            let bytes = v.pg_binary().unwrap();
+            let mut streamed = Vec::new();
+            assert!(v.write_pg_binary(&mut streamed));
+            assert_eq!(bytes, streamed);
+            assert_eq!(
+                DataType::decode_pg_binary_oid(1700, &bytes)
+                    .unwrap()
+                    .unwrap(),
+                v,
+                "OID 1700 roundtrip failed for {s}"
+            );
+            assert_eq!(
+                DataType::decimal(38, dec.scale())
+                    .unwrap()
+                    .decode_pg_binary(&bytes)
+                    .unwrap(),
+                v,
+                "DataType::Decimal roundtrip failed for {s}"
+            );
+        }
+
+        // Malformed / non-finite / overflow binary payloads fail cleanly.
+        assert!(Decimal::decode_pg_binary(&[0, 0, 0]).is_err()); // truncated
+        assert!(Decimal::decode_pg_binary(&[0, 0, 0, 0, 0xC0, 0, 0, 0]).is_err()); // NaN
+        assert!(Decimal::decode_pg_binary(&[0, 0, 0, 0, 0xD0, 0, 0, 0]).is_err()); // +Inf
+        assert!(Decimal::decode_pg_binary(&[0, 0, 0, 0, 0xF0, 0, 0, 0]).is_err()); // -Inf
+        assert!(Decimal::decode_pg_binary(&[0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10]).is_err()); // digit 10000
+        assert!(matches!(
+            Decimal::decode_pg_binary(&[0, 1, 0, 10, 0, 0, 0, 0, 0, 1]),
+            Err(Error::NumericOverflow)
+        )); // 10^40 > 38 digits
+        assert!(matches!(
+            Decimal::decode_pg_binary(&[0, 1, 0, 0, 0, 0, 0, 39, 0, 1]),
+            Err(Error::NumericOverflow)
+        )); // dscale > 38
     }
 }

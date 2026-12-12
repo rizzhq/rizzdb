@@ -285,7 +285,7 @@ pub(super) fn eval_sql_expr_with(
             Value::Int64(x) => x
                 .checked_neg()
                 .map(Value::Int64)
-                .ok_or_else(|| invalid("integer negation overflow")),
+                .ok_or(Error::NumericOverflow),
             Value::Float64(f) => Ok(Value::float(-f.get())),
             other => {
                 if let Some(res) = other.try_neg_decimal() {

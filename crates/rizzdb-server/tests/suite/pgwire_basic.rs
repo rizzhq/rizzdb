@@ -2357,3 +2357,185 @@ fn pgwire_wide_decimal_and_sqlstates() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_binary_numeric_and_sqlstate_parity() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    assert!(
+        c.query(
+            "CREATE TABLE t (
+                id BIGINT PRIMARY KEY,
+                d NUMERIC(18, 2),
+                wide NUMERIC(38, 10)
+            )"
+        )
+        .errors
+        .is_empty()
+    );
+    assert!(
+        c.query(
+            "INSERT INTO t VALUES
+                (1, 12345.67, 9876543210987654321098765432.1234567890),
+                (2, -10000.00, 0.0000500000),
+                (3, NULL, 0.0000000000)"
+        )
+        .errors
+        .is_empty()
+    );
+
+    // 1. Multi-column binary=1 query with binary NUMERIC parameter (OID 1700) and binary result.
+    let mut parse = Vec::new();
+    parse.extend_from_slice(
+        b"bin_num\0SELECT id, d, wide FROM t WHERE d = $1 OR id = 3 ORDER BY id\0",
+    );
+    parse.extend_from_slice(&1_i16.to_be_bytes()); // 1 param type OID
+    parse.extend_from_slice(&1700_i32.to_be_bytes()); // NUMERIC OID 1700
+    c.send_msg(b'P', &parse);
+
+    let mut param_bytes = Vec::new();
+    rizzdb_core::Decimal::parse("12345.67", 2)
+        .unwrap()
+        .write_pg_binary(&mut param_bytes);
+    let mut bind = Vec::new();
+    bind.extend_from_slice(b"\0bin_num\0");
+    bind.extend_from_slice(&1_i16.to_be_bytes()); // 1 param format code
+    bind.extend_from_slice(&1_i16.to_be_bytes()); // binary format
+    bind.extend_from_slice(&1_i16.to_be_bytes()); // 1 param value
+    bind.extend_from_slice(&(param_bytes.len() as i32).to_be_bytes());
+    bind.extend_from_slice(&param_bytes);
+    bind.extend_from_slice(&1_i16.to_be_bytes()); // 1 result format code (applies to all cols)
+    bind.extend_from_slice(&1_i16.to_be_bytes()); // binary
+    c.send_msg(b'B', &bind);
+    c.send_msg(b'D', b"P\0");
+    let mut exec = Vec::new();
+    exec.push(0);
+    exec.extend_from_slice(&0_i32.to_be_bytes());
+    c.send_msg(b'E', &exec);
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+
+    let mut row_formats = Vec::new();
+    let mut raw_rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+    loop {
+        let (tag, body) = c.read_msg();
+        match tag {
+            b'T' => {
+                let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut pos = 2;
+                for _ in 0..count {
+                    let end = body[pos..].iter().position(|&b| b == 0).unwrap() + pos;
+                    pos = end + 1;
+                    let fmt = i16::from_be_bytes([body[pos + 16], body[pos + 17]]);
+                    row_formats.push(fmt);
+                    pos += 18;
+                }
+            }
+            b'D' => {
+                let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut pos = 2;
+                let mut row = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = i32::from_be_bytes([
+                        body[pos],
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                    ]);
+                    pos += 4;
+                    if len < 0 {
+                        row.push(None);
+                    } else {
+                        let n = len as usize;
+                        row.push(Some(body[pos..pos + n].to_vec()));
+                        pos += n;
+                    }
+                }
+                raw_rows.push(row);
+            }
+            b'E' => panic!(
+                "unexpected ErrorResponse: {:?}",
+                String::from_utf8_lossy(&body)
+            ),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        row_formats,
+        vec![1, 1, 1],
+        "all columns must use binary format 1"
+    );
+    assert_eq!(raw_rows.len(), 2);
+    // Row 0: (1, 12345.67, 9876543210987654321098765432.1234567890)
+    assert_eq!(
+        i64::from_be_bytes(
+            raw_rows[0][0]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(
+        rizzdb_core::Decimal::decode_pg_binary(raw_rows[0][1].as_ref().unwrap()).unwrap(),
+        rizzdb_core::Decimal::parse("12345.67", 2).unwrap()
+    );
+    assert_eq!(
+        rizzdb_core::Decimal::decode_pg_binary(raw_rows[0][2].as_ref().unwrap()).unwrap(),
+        rizzdb_core::Decimal::parse("9876543210987654321098765432.1234567890", 10).unwrap()
+    );
+    // Row 1: (3, NULL, 0.0000000000)
+    assert_eq!(
+        i64::from_be_bytes(
+            raw_rows[1][0]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap()
+        ),
+        3
+    );
+    assert!(raw_rows[1][1].is_none());
+    assert_eq!(
+        rizzdb_core::Decimal::decode_pg_binary(raw_rows[1][2].as_ref().unwrap()).unwrap(),
+        rizzdb_core::Decimal::parse("0.0000000000", 10).unwrap()
+    );
+
+    // 2. PostgreSQL SQLSTATE parity across arithmetic, regex, cardinality, and parameter errors.
+    for (sql, want_state) in [
+        ("SELECT 1 / 0", "22012"),
+        ("SELECT 1 % 0", "22012"),
+        ("SELECT 1.0 / 0.0", "22012"),
+        ("SELECT 1.50 / 0.00", "22012"),
+        ("SELECT 9223372036854775807 + 1", "22003"),
+        ("SELECT -(-9223372036854775807 - 1)", "22003"),
+        ("SELECT 'abc' ~ '[unclosed'", "2201B"),
+        ("SELECT (SELECT id FROM t)", "21000"),
+        ("SELECT 1::numeric(39, 0)", "22023"),
+        ("SELECT 'not-a-date'::date", "22P02"),
+    ] {
+        let r = c.query(sql);
+        assert_eq!(r.errors.len(), 1, "{sql}: {r:?}");
+        assert_eq!(r.errors[0].0, want_state, "{sql}: {r:?}");
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

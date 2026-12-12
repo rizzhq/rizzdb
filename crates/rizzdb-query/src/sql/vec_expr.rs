@@ -32,12 +32,6 @@ use super::expr_eval::{
 };
 use super::parser::{OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
 
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::InvalidQuery {
-        message: msg.into(),
-    }
-}
-
 /// A compiled expression bound to positional column indices of an incoming [`ResultBatch`].
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CompiledExpr {
@@ -747,13 +741,13 @@ fn arith_i64(op: SqlArithOp, a: i64, b: i64) -> Result<i64> {
         SqlArithOp::Mul => a.checked_mul(b),
         SqlArithOp::Div => {
             if b == 0 {
-                return Err(invalid("division by zero"));
+                return Err(Error::DivisionByZero);
             }
             a.checked_div(b)
         }
         SqlArithOp::Mod => {
             if b == 0 {
-                return Err(invalid("division by zero"));
+                return Err(Error::DivisionByZero);
             }
             if a == i64::MIN && b == -1 {
                 Some(0)
@@ -762,7 +756,7 @@ fn arith_i64(op: SqlArithOp, a: i64, b: i64) -> Result<i64> {
             }
         }
     };
-    res.ok_or_else(|| invalid("integer arithmetic overflow"))
+    res.ok_or(Error::NumericOverflow)
 }
 
 #[inline]
@@ -773,13 +767,13 @@ fn arith_f64(op: SqlArithOp, a: f64, b: f64) -> Result<F64> {
         SqlArithOp::Mul => a * b,
         SqlArithOp::Div => {
             if b == 0.0 {
-                return Err(invalid("division by zero"));
+                return Err(Error::DivisionByZero);
             }
             a / b
         }
         SqlArithOp::Mod => {
             if b == 0.0 {
-                return Err(invalid("division by zero"));
+                return Err(Error::DivisionByZero);
             }
             a % b
         }
@@ -813,7 +807,7 @@ fn eval_binop(
                 let mut out = Vec::with_capacity(n);
                 if crate::kernels::all_valid(lval) {
                     if matches!(op, SqlArithOp::Div | SqlArithOp::Mod) && rv == 0 && n > 0 {
-                        return Err(invalid("division by zero"));
+                        return Err(Error::DivisionByZero);
                     }
                     for &a in lv {
                         out.push(arith_i64(op, a, rv)?);
@@ -888,10 +882,7 @@ fn eval_neg(inner: &CompiledExpr, dt: DataType, batch: &ResultBatch) -> Result<C
             let mut out = Vec::with_capacity(n);
             for (&x, &ok) in v.iter().zip(val) {
                 if ok {
-                    out.push(
-                        x.checked_neg()
-                            .ok_or_else(|| invalid("integer negation overflow"))?,
-                    );
+                    out.push(x.checked_neg().ok_or(Error::NumericOverflow)?);
                 } else {
                     out.push(0);
                 }

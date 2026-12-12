@@ -490,7 +490,7 @@ fn phase47_ctes_and_subqueries() {
             &engine,
             "SELECT id FROM orders WHERE amount = (SELECT amount FROM orders)"
         ),
-        Err(Error::InvalidQuery { .. })
+        Err(Error::CardinalityViolation { .. })
     ));
 
     // Parameterized CTE via PreparedSql.
@@ -1543,7 +1543,7 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
 
     // 5. Checked division-by-zero and integer overflow in vectorized scan expressions fail cleanly.
     let div_err = execute_sql(&engine, "SELECT amt / denom FROM ev WHERE id = 3").unwrap_err();
-    assert!(matches!(div_err, Error::InvalidQuery { .. }), "{div_err:?}");
+    assert!(matches!(div_err, Error::DivisionByZero), "{div_err:?}");
 
     // 6. Single-use CTE flattening under GROUP BY + HAVING + ORDER BY + LIMIT.
     let cte_q = "WITH base AS (SELECT (ts - 1000) / 100 AS bkt, amt FROM ev WHERE amt IS NOT NULL) \

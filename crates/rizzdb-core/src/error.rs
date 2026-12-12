@@ -334,6 +334,8 @@ pub enum Error {
         /// What is invalid about the pattern.
         message: String,
     },
+    /// Division or modulo by zero (SQLSTATE `22012`).
+    DivisionByZero,
 }
 
 impl std::fmt::Display for Error {
@@ -489,6 +491,7 @@ impl std::fmt::Display for Error {
             Self::InvalidRegularExpression { message } => {
                 write!(f, "invalid regular expression: {message}")
             }
+            Self::DivisionByZero => f.write_str("division by zero"),
         }
     }
 }

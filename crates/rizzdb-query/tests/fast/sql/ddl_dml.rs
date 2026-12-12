@@ -296,13 +296,13 @@ fn phase44_update_arithmetic_expressions() {
         ]
     );
 
-    // Division by zero and integer overflow fail cleanly with Error::InvalidQuery.
+    // Division by zero and integer overflow fail cleanly with typed SQLSTATE errors.
     let err = execute_sql(
         &engine,
         "UPDATE accounts SET balance = balance / 0 WHERE id = 1",
     )
     .unwrap_err();
-    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+    assert!(matches!(err, Error::DivisionByZero), "{err:?}");
 
     execute_sql(
         &engine,
