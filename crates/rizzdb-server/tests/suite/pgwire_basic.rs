@@ -1178,10 +1178,14 @@ fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
         assert_eq!(sh.rows, vec![vec![Some(expected.to_owned())]], "{show_sql}");
     }
 
-    // SHOW server_version_num, SHOW ALL, and unrecognized SHOW parameter -> 42704.
+    // SHOW server_version / server_version_num, SHOW ALL, and unrecognized SHOW parameter -> 42704.
+    assert_eq!(
+        c.query("SHOW server_version").rows,
+        vec![vec![Some("19.0 (RizzDB)".to_owned())]]
+    );
     assert_eq!(
         c.query("SHOW server_version_num").rows,
-        vec![vec![Some("150000".to_owned())]]
+        vec![vec![Some("190000".to_owned())]]
     );
     let all = c.query("SHOW ALL");
     assert!(all.errors.is_empty(), "{all:?}");
@@ -1808,7 +1812,7 @@ fn pgwire_foreign_keys_sqlstate_and_copy() {
     assert_eq!(bad_ins.errors.len(), 1, "{bad_ins:?}");
     assert_eq!(bad_ins.errors[0].0, "23503");
 
-    // 2. Valid child rows + parent DELETE RESTRICT returns SQLSTATE 23503.
+    // 2. Valid child rows + parent DELETE RESTRICT returns SQLSTATE 23001 (PostgreSQL 19).
     assert!(
         c.query("INSERT INTO children_restrict VALUES (10, 1)")
             .errors
@@ -1816,7 +1820,7 @@ fn pgwire_foreign_keys_sqlstate_and_copy() {
     );
     let bad_del = c.query("DELETE FROM parents WHERE id = 1");
     assert_eq!(bad_del.errors.len(), 1, "{bad_del:?}");
-    assert_eq!(bad_del.errors[0].0, "23503");
+    assert_eq!(bad_del.errors[0].0, "23001");
 
     // 3. CASCADE delete removes child rows.
     assert!(

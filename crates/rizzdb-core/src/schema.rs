@@ -39,8 +39,8 @@ pub struct CheckConstraint {
 /// (ADR-0056).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ForeignKeyAction {
-    /// Reject parent delete/update while any child row references the parent key (`NO ACTION` /
-    /// `RESTRICT`).
+    /// Reject parent delete/update while any child row references the parent key (`RESTRICT`;
+    /// SQLSTATE `23001` in PostgreSQL 19).
     #[default]
     Restrict,
     /// Propagate parent delete (delete matching child rows) or parent key update (update child FK
@@ -48,6 +48,9 @@ pub enum ForeignKeyAction {
     Cascade,
     /// Set referencing child FK columns to `NULL` on parent delete or parent key update.
     SetNull,
+    /// SQL default `NO ACTION`: reject parent delete/update while any child row references the
+    /// parent key (SQLSTATE `23503`).
+    NoAction,
 }
 
 impl ForeignKeyAction {
@@ -57,6 +60,7 @@ impl ForeignKeyAction {
             Self::Restrict => 0,
             Self::Cascade => 1,
             Self::SetNull => 2,
+            Self::NoAction => 3,
         }
     }
 
@@ -66,6 +70,7 @@ impl ForeignKeyAction {
             0 => Some(Self::Restrict),
             1 => Some(Self::Cascade),
             2 => Some(Self::SetNull),
+            3 => Some(Self::NoAction),
             _ => None,
         }
     }

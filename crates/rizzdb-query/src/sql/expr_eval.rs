@@ -1244,7 +1244,7 @@ fn eval_scalar_func(
             if !args.is_empty() {
                 return Err(invalid("VERSION takes no arguments"));
             }
-            Ok(Value::text("PostgreSQL 15.0 (RizzDB)"))
+            Ok(Value::text("PostgreSQL 19.0 (RizzDB)"))
         }
         "CURRENT_DATABASE" => {
             if !args.is_empty() {
@@ -1438,8 +1438,8 @@ fn eval_scalar_func(
                 None => false,
             };
             let val = match key.as_str() {
-                "server_version" => Some("15.0 (RizzDB)"),
-                "server_version_num" => Some("150000"),
+                "server_version" => Some("19.0 (RizzDB)"),
+                "server_version_num" => Some("190000"),
                 "server_encoding" | "client_encoding" => Some("UTF8"),
                 "standard_conforming_strings" => Some("on"),
                 "timezone" => Some("UTC"),

@@ -21,7 +21,7 @@ oracle belongs in `diff`/`slow`.
 | **Loom** | `loom_*` unit tests (`--cfg loom --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Atomic publication, lock-free handoff, and reader-exclusion state-space models (`rizzdb-log`, `rizzdb-txn`, `rizzdb-lsm`, `rizzdb-index`) |
 | **Shuttle** | `shuttle_*` unit tests (`--cfg shuttle --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Deterministic PCT scheduling directly over production `EngineInner` + `SimVfs` (MVCC FCW/GC, direct `bulk_load`, online `backup`, `DROP INDEX` vs. compaction, `Engine::close`) |
 | **Crash campaign** | `scripts/crash-campaign.py` | At issue close when touching durability/recovery, `crash-campaign.yml` | Minutes | Randomized multi-seed crash/restart/fault-injection campaigns |
-| **Live PG 16 compat** | `scripts/verify-pg-compat.py` | On demand & `nightly.yml` (`pg-compat`) | `< 1 min` | Curated `pg_regress` differential, seed-reproducible TLP + 4-way (`PG16`/`row`/`row+idx`/`column+idx`), Hermitage + concurrent FK/UNIQUE/`ON CONFLICT`/`SAVEPOINT` isolation, and `pgwire` binary/`25P02`/`SQLSTATE` parity against live PostgreSQL 16 |
+| **Live PG 19 compat** | `scripts/verify-pg-compat.py` | On demand & `nightly.yml` (`pg-compat`) | `< 1 min` | Curated `pg_regress` (32 files incl. Tiny TPC-H) differential, seed-reproducible TLP/NoREC/DQE + 4-way (`PG19`/`row`/`row+idx`/`column+idx`), `SQLsmith`, Hermitage + Elle + `pg_isolation` (7 specs), and `pgwire` binary/`25P02`/`SQLSTATE` parity against live PostgreSQL 19 |
 
 ### Multi-storage oracle rule
 When a test checks the same randomized oracle across `reference`, `lsm`, and `column`:

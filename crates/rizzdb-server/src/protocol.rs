@@ -278,8 +278,8 @@ impl SessionGucs {
     fn show_param(&self, what: &str, statement_timeout: Option<Duration>) -> Result<String> {
         let key = what.to_ascii_lowercase();
         let val = match key.as_str() {
-            "server_version" => "15.0 (RizzDB)".to_owned(),
-            "server_version_num" => "150000".to_owned(),
+            "server_version" => "19.0 (RizzDB)".to_owned(),
+            "server_version_num" => "190000".to_owned(),
             "transaction_isolation" | "default_transaction_isolation" => {
                 "repeatable read".to_owned()
             }
@@ -390,12 +390,12 @@ impl SessionGucs {
             ),
             (
                 "server_version",
-                "15.0 (RizzDB)".to_owned(),
+                "19.0 (RizzDB)".to_owned(),
                 "Shows the server version.",
             ),
             (
                 "server_version_num",
-                "150000".to_owned(),
+                "190000".to_owned(),
                 "Shows the server version as an integer.",
             ),
             (
@@ -832,7 +832,7 @@ fn handle_post_startup(
 
     let gucs = SessionGucs::from_startup(&startup_params);
     write_auth_ok(stream)?;
-    write_param_status(stream, "server_version", "15.0 (RizzDB)")?;
+    write_param_status(stream, "server_version", "19.0 (RizzDB)")?;
     write_param_status(stream, "server_encoding", "UTF8")?;
     write_param_status(stream, "client_encoding", &gucs.cur.client_encoding)?;
     write_param_status(stream, "application_name", &gucs.cur.application_name)?;

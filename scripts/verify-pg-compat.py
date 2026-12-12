@@ -80,7 +80,11 @@ def find_pg_bin(explicit: Path | None = None) -> Path:
         raise RuntimeError(f"--pg-bin {explicit} does not contain initdb and postgres")
     pg_root = Path("/usr/lib/postgresql")
     if pg_root.is_dir():
-        for candidate in sorted(pg_root.glob("*/bin"), reverse=True):
+        def _major_key(p: Path) -> tuple[int, str]:
+            name = p.parent.name
+            return (int(name) if name.isdigit() else -1, name)
+
+        for candidate in sorted(pg_root.glob("*/bin"), key=_major_key, reverse=True):
             if (candidate / "postgres").is_file() and (candidate / "initdb").is_file():
                 return candidate
     for bin_name in ("postgres", "initdb"):

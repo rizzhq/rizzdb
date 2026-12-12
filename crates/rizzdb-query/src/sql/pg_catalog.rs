@@ -67,6 +67,7 @@ fn fk_action_code(action: ForeignKeyAction) -> &'static str {
         ForeignKeyAction::Restrict => "r",
         ForeignKeyAction::Cascade => "c",
         ForeignKeyAction::SetNull => "n",
+        ForeignKeyAction::NoAction => "a",
     }
 }
 
@@ -75,6 +76,7 @@ fn fk_action_rule(action: ForeignKeyAction) -> &'static str {
         ForeignKeyAction::Restrict => "RESTRICT",
         ForeignKeyAction::Cascade => "CASCADE",
         ForeignKeyAction::SetNull => "SET NULL",
+        ForeignKeyAction::NoAction => "NO ACTION",
     }
 }
 
@@ -397,6 +399,8 @@ impl CatalogView {
                 ("conislocal", Bool),
                 ("coninhcount", Int64),
                 ("connoinherit", Bool),
+                ("conenforced", Bool),
+                ("conperiod", Bool),
                 ("conkey", Text),
                 ("confkey", Text),
                 ("conbin", Text),
@@ -601,6 +605,7 @@ impl CatalogView {
                 ("pubname", Text),
                 ("pubowner", Int64),
                 ("puballtables", Bool),
+                ("puballsequences", Bool),
             ],
             Self::PgPublicationRel => &[
                 ("oid", Int64),
@@ -608,6 +613,7 @@ impl CatalogView {
                 ("prrelid", Int64),
                 ("prqual", Text),
                 ("prattrs", Text),
+                ("prexcept", Bool),
             ],
             Self::PgPublicationNamespace => {
                 &[("oid", Int64), ("pnpubid", Int64), ("pnnspid", Int64)]
@@ -752,10 +758,10 @@ fn format_fk_constraintdef(
         None => ("unknown", String::new()),
     };
     let mut s = format!("FOREIGN KEY ({ccols}) REFERENCES {pname}({pcols})");
-    if fk.on_update != ForeignKeyAction::Restrict {
+    if fk.on_update != ForeignKeyAction::NoAction {
         s.push_str(&format!(" ON UPDATE {}", fk_action_rule(fk.on_update)));
     }
-    if fk.on_delete != ForeignKeyAction::Restrict {
+    if fk.on_delete != ForeignKeyAction::NoAction {
         s.push_str(&format!(" ON DELETE {}", fk_action_rule(fk.on_delete)));
     }
     s
@@ -1204,6 +1210,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Int64(0),
                             Value::Bool(true),
+                            Value::Bool(true),
+                            Value::Bool(false),
                             Value::text(&format_int2_array(&pk_attnums)),
                             Value::Null,
                             Value::Null,
@@ -1235,6 +1243,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Int64(0),
                             Value::Bool(true),
+                            Value::Bool(true),
+                            Value::Bool(false),
                             Value::text(&format_int2_array(&attnums)),
                             Value::Null,
                             Value::Null,
@@ -1264,6 +1274,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::text(" "),
                             Value::Bool(true),
                             Value::Int64(0),
+                            Value::Bool(false),
+                            Value::Bool(true),
                             Value::Bool(false),
                             Value::Null,
                             Value::Null,
@@ -1334,6 +1346,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Int64(0),
                             Value::Bool(true),
+                            Value::Bool(true),
+                            Value::Bool(false),
                             Value::text(&format_int2_array(&c_attnums)),
                             Value::text(&format_int2_array(&p_attnums)),
                             Value::Null,
@@ -1407,14 +1421,14 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgSettings => vec![
                 vec![
                     Value::text("server_version"),
-                    Value::text("15.0 (RizzDB)"),
+                    Value::text("19.0 (RizzDB)"),
                     Value::Null,
                     Value::text("Preset Options"),
                     Value::text("Shows the server version."),
                 ],
                 vec![
                     Value::text("server_version_num"),
-                    Value::text("150000"),
+                    Value::text("190000"),
                     Value::Null,
                     Value::text("Preset Options"),
                     Value::text("Shows the server version as an integer."),

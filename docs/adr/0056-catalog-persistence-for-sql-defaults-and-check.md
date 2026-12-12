@@ -3,7 +3,7 @@ id: ADR-0056
 title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
 status: accepted
 created: 2026-12-11
-issues: [ISS-fwmy, ISS-47m6, ISS-xymt]
+issues: [ISS-fwmy, ISS-47m6, ISS-xymt, ISS-hdcn]
 ---
 
 # ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
@@ -78,3 +78,14 @@ unique ordered indexes in one drained `committer_section` and one `catalog.swap`
 inline unique indexes continue emitting `CatalogChange::CreateTable` (`v1`–`v5`) byte-identically.
 On recovery and checkpoint reopen, either the table and all its ready unique indexes appear together
 or neither appears.
+
+### 2026-12-12, ISS-hdcn
+
+Added `ForeignKeyAction::NoAction` (additive catalog tag byte `3`, preserving existing tags
+`0 = Restrict`, `1 = Cascade`, `2 = SetNull`) and `Error::RestrictViolation` (PostgreSQL 19
+SQL-standard SQLSTATE `23001`). The SQL parser now maps omitted `ON DELETE` / `ON UPDATE` clauses
+and explicit `NO ACTION` to `ForeignKeyAction::NoAction` (reporting `Error::ForeignKeyViolation` /
+`23503`, `pg_constraint` code `'a'`), while explicit `RESTRICT` maps to
+`ForeignKeyAction::Restrict` (reporting `Error::RestrictViolation` / `23001`, `pg_constraint` code
+`'r'`). Existing v4–v6 catalog records remain readable without migration.
+

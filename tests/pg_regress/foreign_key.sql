@@ -29,10 +29,10 @@ INSERT INTO pg_fk_child_restrict VALUES (11, NULL);
 -- Missing parent must fail with 23503
 -- @sqlstate
 INSERT INTO pg_fk_child_restrict VALUES (12, 'missing');
--- Deleting referenced parent fails with 23503
+-- Deleting referenced parent with RESTRICT fails with 23001 (PG 19 restrict_violation)
 -- @sqlstate
 DELETE FROM pg_fk_parent WHERE id = 1;
--- Updating referenced parent UNIQUE key fails with 23503
+-- Updating referenced parent UNIQUE key with RESTRICT fails with 23001
 -- @sqlstate
 UPDATE pg_fk_parent SET code = 'p1_new' WHERE id = 1;
 -- Updating child to non-existent parent fails with 23503
@@ -43,6 +43,18 @@ UPDATE pg_fk_child_restrict SET pcode = NULL WHERE id = 10;
 -- Now parent 1 can be deleted
 DELETE FROM pg_fk_parent WHERE id = 1;
 SELECT id, code FROM pg_fk_parent ORDER BY id;
+
+-- Default / explicit NO ACTION fails with 23503 (distinct from RESTRICT 23001 in PG 19)
+CREATE TABLE pg_fk_child_noaction (
+    id BIGINT PRIMARY KEY,
+    pcode TEXT REFERENCES pg_fk_parent(code) ON DELETE NO ACTION ON UPDATE NO ACTION
+);
+INSERT INTO pg_fk_child_noaction VALUES (10, 'p2');
+-- @sqlstate
+DELETE FROM pg_fk_parent WHERE id = 2;
+-- @sqlstate
+UPDATE pg_fk_parent SET code = 'p2_new' WHERE id = 2;
+DROP TABLE pg_fk_child_noaction;
 
 -- ON DELETE CASCADE and ON UPDATE CASCADE
 CREATE TABLE pg_fk_child_cascade (
