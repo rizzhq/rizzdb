@@ -3232,3 +3232,53 @@ fn inner_join_complex_on_expression_compat() {
         );
     }
 }
+
+#[test]
+fn order_by_duplicate_projected_column_not_ambiguous() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(0)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_items_grp_id ON items USING ORDERED (grp ASC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO items VALUES (1, 1), (2, 1), (3, 1), (4, 2)",
+        )
+        .unwrap();
+
+        // Duplicate projection on an already-sorted (identity-order) filtered scan.
+        let plain = query_rows(
+            &engine,
+            "SELECT t0.id, t0.id FROM items t0 WHERE t0.grp = 1 ORDER BY t0.id ASC LIMIT 12",
+        );
+        assert_eq!(
+            plain,
+            vec![
+                vec![Value::Int64(1), Value::Int64(1)],
+                vec![Value::Int64(2), Value::Int64(2)],
+                vec![Value::Int64(3), Value::Int64(3)],
+            ]
+        );
+
+        let grouped = query_rows(
+            &engine,
+            "SELECT t0.grp, t0.grp, COUNT(*) FROM items t0 GROUP BY t0.grp ORDER BY t0.grp ASC",
+        );
+        assert_eq!(
+            grouped,
+            vec![
+                vec![Value::Int64(1), Value::Int64(1), Value::Int64(3)],
+                vec![Value::Int64(2), Value::Int64(2), Value::Int64(1)],
+            ]
+        );
+    }
+}

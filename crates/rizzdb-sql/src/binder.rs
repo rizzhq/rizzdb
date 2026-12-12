@@ -596,6 +596,13 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                                 }
                             }
                         }
+                        [first, rest @ ..]
+                            if rest
+                                .iter()
+                                .all(|&m| proj_positions[m] == proj_positions[*first]) =>
+                        {
+                            (proj_positions[*first], Some(*first), output_meta[*first].2)
+                        }
                         _ => {
                             return Err(invalid(format!(
                                 "ambiguous ORDER BY column {:?}",
@@ -806,6 +813,13 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                             pre_sort_schema.push((sc.name.clone(), sc.data_type));
                             (idx, sc.data_type)
                         }
+                    }
+                    [first, rest @ ..]
+                        if rest
+                            .iter()
+                            .all(|&m| pre_sort_cols[m] == pre_sort_cols[*first]) =>
+                    {
+                        (*first, output_meta[*first].2)
                     }
                     _ => {
                         return Err(invalid(format!(

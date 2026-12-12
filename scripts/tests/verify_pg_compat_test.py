@@ -398,5 +398,52 @@ class PgIsolationRunnerTest(unittest.TestCase):
         _MOD.pg_regress_runner.validate_skip_tags(all_tags, REPO_ROOT)
 
 
+class SqlancerOraclesTest(unittest.TestCase):
+    def test_generators_are_seed_deterministic(self) -> None:
+        so = _MOD.sqlancer_oracles
+        self.assertEqual(so.build_norec_predicates(42, 15), so.build_norec_predicates(42, 15))
+        self.assertNotEqual(so.build_norec_predicates(42, 15), so.build_norec_predicates(43, 15))
+
+        self.assertEqual(so.build_dqe_predicates(42, 12), so.build_dqe_predicates(42, 12))
+        self.assertNotEqual(so.build_dqe_predicates(42, 12), so.build_dqe_predicates(99, 12))
+
+        self.assertEqual(so.build_join_having_cases(42, 10), so.build_join_having_cases(42, 10))
+        self.assertNotEqual(so.build_join_having_cases(42, 10), so.build_join_having_cases(43, 10))
+
+        tables = [
+            so.TableInfo(
+                name="u",
+                columns=(
+                    so.ColumnInfo("id", "bigint"),
+                    so.ColumnInfo("age", "bigint"),
+                    so.ColumnInfo("tag", "text"),
+                    so.ColumnInfo("bal", "numeric"),
+                    so.ColumnInfo("active", "boolean"),
+                ),
+            ),
+            so.TableInfo(
+                name="it",
+                columns=(
+                    so.ColumnInfo("id", "bigint"),
+                    so.ColumnInfo("uid", "bigint"),
+                    so.ColumnInfo("kind", "text"),
+                ),
+            ),
+        ]
+        q1 = so.generate_sqlsmith_queries(tables, seed=1234, count=25)
+        q2 = so.generate_sqlsmith_queries(tables, seed=1234, count=25)
+        q3 = so.generate_sqlsmith_queries(tables, seed=5678, count=25)
+        self.assertEqual(len(q1), 25)
+        self.assertEqual(q1, q2)
+        self.assertNotEqual(q1, q3)
+        self.assertTrue(any("JOIN" in q for q in q1))
+        self.assertTrue(any("GROUP BY" in q for q in q1))
+        self.assertTrue(any("WITH " in q for q in q1))
+
+        args = _MOD.parse_args(["--suite", "sqlsmith", "--sqlsmith-queries", "30"])
+        self.assertEqual(args.suite, ["sqlsmith"])
+        self.assertEqual(args.sqlsmith_queries, 30)
+
+
 if __name__ == "__main__":
     unittest.main()
