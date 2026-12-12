@@ -1,0 +1,117 @@
+# 06_datafusion_pg_compat.slt
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from Apache DataFusion pg_compat suite:
+# refs/datafusion/datafusion/sqllogictest/test_files/pg_compat/
+# Covers PostgreSQL NULL ordering, IS [NOT] DISTINCT FROM, type coercion, COALESCE, and UNION.
+
+onlyif postgresql
+statement ok
+CREATE TABLE df_pg_t (
+    id BIGINT PRIMARY KEY,
+    c1 TEXT NOT NULL,
+    c2 BIGINT,
+    c3 NUMERIC(10, 2),
+    c4 BOOLEAN
+)
+
+statement ok
+INSERT INTO df_pg_t VALUES
+  (1, 'a', 10, 1.50, true),
+  (2, 'b', 20, 2.50, false),
+  (3, 'a', NULL, 3.00, NULL),
+  (4, 'c', 10, NULL, true),
+  (5, 'b', NULL, NULL, false)
+
+# PostgreSQL default NULL ordering: ASC -> NULLS LAST, DESC -> NULLS FIRST
+query II nosort
+SELECT id, c2 FROM df_pg_t ORDER BY c2 ASC, id ASC
+----
+1	10
+4	10
+2	20
+3	NULL
+5	NULL
+
+query II nosort
+SELECT id, c2 FROM df_pg_t ORDER BY c2 DESC, id ASC
+----
+3	NULL
+5	NULL
+2	20
+1	10
+4	10
+
+# Explicit NULLS FIRST / NULLS LAST overrides
+query II nosort
+SELECT id, c2 FROM df_pg_t ORDER BY c2 ASC NULLS FIRST, id ASC
+----
+3	NULL
+5	NULL
+1	10
+4	10
+2	20
+
+query II nosort
+SELECT id, c2 FROM df_pg_t ORDER BY c2 DESC NULLS LAST, id ASC
+----
+2	20
+1	10
+4	10
+3	NULL
+5	NULL
+
+# NULL-safe equality: IS DISTINCT FROM / IS NOT DISTINCT FROM
+query I nosort
+SELECT id FROM df_pg_t WHERE c2 IS DISTINCT FROM 10 ORDER BY id
+----
+2
+3
+5
+
+query I nosort
+SELECT id FROM df_pg_t WHERE c2 IS NOT DISTINCT FROM NULL ORDER BY id
+----
+3
+5
+
+# UNION deduplication (including NULL) vs UNION ALL bag preservation
+query I nosort
+SELECT c2 FROM df_pg_t WHERE id <= 3
+UNION
+SELECT c2 FROM df_pg_t WHERE id >= 3
+ORDER BY 1 ASC NULLS LAST
+----
+10
+20
+NULL
+
+query I nosort
+SELECT c2 FROM df_pg_t WHERE id <= 3
+UNION ALL
+SELECT c2 FROM df_pg_t WHERE id >= 4
+ORDER BY 1 ASC NULLS LAST
+----
+10
+10
+20
+NULL
+NULL
+
+# Numeric / boolean / text type coercion and COALESCE
+query IBB nosort
+SELECT id, c4 IS TRUE, c4 IS UNKNOWN FROM df_pg_t ORDER BY id
+----
+1	true	false
+2	false	false
+3	false	true
+4	true	false
+5	false	false
+
+query IT nosort
+SELECT id, COALESCE(CAST(c2 AS TEXT), c1) FROM df_pg_t ORDER BY id
+----
+1	10
+2	20
+3	a
+4	10
+5	b

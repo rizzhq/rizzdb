@@ -6,4 +6,5 @@ mod differential;
 mod facet_bands;
 mod facet_paths;
 mod query;
+mod slt_corpus;
 mod sql_oracle;

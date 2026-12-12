@@ -299,11 +299,19 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                     &needed_pos,
                     config,
                 )?;
-                return charged(ResultSet::new(schema.clone(), child.into_batches()));
+                let mut out_schema = schema.clone();
+                for ((_, dt), (_, child_dt)) in out_schema.iter_mut().zip(child.columns()) {
+                    *dt = *child_dt;
+                }
+                return charged(ResultSet::new(out_schema, child.into_batches()));
             }
             // If input is a TableScan, map table ColumnIds to its output positions.
             let pos_map = resolve_column_positions(input, columns);
             let child = eval_node(reader, input, config)?;
+            let mut out_schema = schema.clone();
+            for ((_, dt), &p) in out_schema.iter_mut().zip(&pos_map) {
+                *dt = child.columns()[p].1;
+            }
             let mut out_batches = Vec::new();
             for rb in child.batches() {
                 if rb.is_empty() {
@@ -312,7 +320,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                 let cols: Vec<Column> = pos_map.iter().map(|&p| rb.columns()[p].clone()).collect();
                 out_batches.push(ResultBatch::new(cols));
             }
-            Ok(ResultSet::new(schema.clone(), out_batches))
+            Ok(ResultSet::new(out_schema, out_batches))
         }
         LogicalPlan::Aggregate { .. } => eval_aggregate(reader, node, config, &[], None),
         LogicalPlan::Sort { keys, input } => {
@@ -776,6 +784,10 @@ fn eval_join_projected(
         }
         let cols: Vec<Column> = pos_map.iter().map(|&p| rb.columns()[p].clone()).collect();
         out_batches.push(ResultBatch::new(cols));
+    }
+    let mut out_schema = out_schema;
+    for ((_, dt), &p) in out_schema.iter_mut().zip(&pos_map) {
+        *dt = joined.columns()[p].1;
     }
     Ok(ResultSet::new(out_schema, out_batches))
 }
