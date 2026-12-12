@@ -1,0 +1,1867 @@
+//! Transactional DDL staging overlay and atomic commit (`ADR-0060`).
+//!
+//! Catalog DDL executed inside an explicit [`Txn`] mutates only a transaction-private
+//! [`StagedCatalog`] overlay using deterministic virtual IDs and ephemeral in-memory `Reference`
+//! authorities for tables created within the transaction. No WAL record, disk file, or published
+//! catalog change happens until [`Txn::commit`], so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` unwind
+//! interleaved DDL and DML cleanly.
+//!
+//! At commit inside one drained `CommitSection`, First-Committer-Wins (FCW) verifies that no
+//! concurrent DDL committed since `BEGIN` (`latest_catalog_version == base_version`), guaranteeing
+//! that every virtual `TableId`/`IndexId` equals its committed ID. Pure-DDL transactions commit in
+//! one `CatalogChange::Batch` WAL v7 frame; mixed DDL+DML transactions commit in one
+//! `KIND_CATALOG_AND_COMMIT` WAL frame and raise `visible_ts` atomically past both records.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rizzdb_core::{
+    CatalogVersion, ColumnDef, ColumnId, ConflictTarget, Error, IndexDef, IndexId, IndexKind, Key,
+    Result, Row, RowId, SchemaChange, TableConstraints, TableDef, TableDefInput, TableId,
+    TableStorage, Timestamp, Value,
+};
+use rizzdb_index::ordered::OrderedIx;
+use rizzdb_log::recovery::OwnedPrev;
+use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
+
+use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
+use crate::open::lsm_unsupported;
+use crate::ordered::ordered_of_table;
+use crate::table::Table;
+use crate::{EngineInner, RepId, RowStorage, anatomy, index};
+use rizzdb_base::sync::{Ordering, write};
+
+use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
+
+/// Transaction-private catalog overlay populated lazily on the first DDL statement inside a
+/// [`Txn`] (`ADR-0060`).
+#[derive(Debug)]
+pub(crate) struct StagedCatalog {
+    /// Working catalog snapshot reflecting the transaction's snapshot plus staged DDL ops.
+    pub(crate) overlay: CatalogSnapshot,
+    /// Virtual catalog version inside this transaction (increments on each staged DDL op).
+    pub(crate) version: CatalogVersion,
+    /// Committed catalog version observed at `Txn::begin` (checked by FCW at commit).
+    pub(crate) base_version: CatalogVersion,
+    /// Number of committed tables at `base_version` (IDs `>= base_table_count` were created in
+    /// this transaction).
+    pub(crate) base_table_count: u32,
+    /// Number of committed indexes at `base_version` (IDs `>= base_index_count` were created in
+    /// this transaction).
+    pub(crate) base_index_count: u32,
+    /// Next virtual `TableId` to allocate.
+    pub(crate) next_table_id: u32,
+    /// Next virtual `IndexId` to allocate.
+    pub(crate) next_index_id: u32,
+    /// Ordered sequence of staged atomic `CatalogChange` ops to commit in one WAL record.
+    pub(crate) ops: Vec<CatalogChange>,
+    /// Tables created inside this transaction (initially empty at `cat_ts`).
+    pub(crate) created_tables: BTreeSet<TableId>,
+    /// Existing committed tables receiving a staged `CREATE UNIQUE INDEX` (FCW rejects commits if
+    /// any concurrent write mutated one of these tables after `read_ts`).
+    pub(crate) unique_index_tables: BTreeSet<TableId>,
+    /// Committed non-NULL unique-index tuples scanned when staging `CREATE UNIQUE INDEX` on an
+    /// existing table, keyed by `(index_id, encoded_prefix) -> committed owner RowId`.
+    pub(crate) staged_unique_existing: HashMap<(IndexId, Key), RowId>,
+}
+
+impl StagedCatalog {
+    /// Whether `index` is a unique ordered index staged in this transaction (already validated
+    /// over visible rows and guaranteed to publish atomically as ready on commit).
+    pub(crate) fn is_staged_unique_index(&self, index: IndexId) -> bool {
+        self.ops.iter().any(|op| match op {
+            CatalogChange::CreateIndex(d) => d.id == index && d.is_unique(),
+            _ => false,
+        })
+    }
+}
+
+/// Reversible truncation mark for one staged DDL mutation in `Txn::undo`.
+#[derive(Debug)]
+pub(crate) struct DdlUndoMark {
+    tables_len: usize,
+    indexes_len: usize,
+    lifecycle_len: usize,
+    ops_len: usize,
+    version: CatalogVersion,
+    next_table_id: u32,
+    next_index_id: u32,
+    added_created_table: Option<TableId>,
+    added_unique_table: Option<TableId>,
+    added_unique_index: Option<IndexId>,
+    /// Ephemeral indexes attached to a newly created table's ephemeral authority (detached on undo).
+    attached_ephemeral_index: Option<(TableId, IndexId)>,
+}
+
+impl<'e> Txn<'e> {
+    /// Whether this transaction has any staged uncommitted DDL operations.
+    pub fn has_staged_ddl(&self) -> bool {
+        self.staged_ddl.as_ref().is_some_and(|s| !s.ops.is_empty())
+    }
+
+    /// Whether this transaction has any buffered DML writes or staged DDL operations.
+    pub fn has_changes(&self) -> bool {
+        !self.writes.is_empty() || self.has_staged_ddl()
+    }
+
+    /// Whether `index` was staged inside this transaction (virtual `IndexId` not yet published to
+    /// the engine's live index registries).
+    pub(crate) fn is_staged_index(&self, index: IndexId) -> bool {
+        self.staged_ddl
+            .as_ref()
+            .is_some_and(|s| index.get() >= s.base_index_count)
+    }
+
+    /// Looks up a committed owner row recorded when staging `CREATE UNIQUE INDEX` on an existing
+    /// table inside this transaction.
+    pub(crate) fn staged_unique_owner(&self, index: IndexId, prefix: &Key) -> Option<RowId> {
+        self.staged_ddl
+            .as_ref()?
+            .staged_unique_existing
+            .get(&(index, prefix.clone()))
+            .copied()
+    }
+
+    fn ensure_staged_ddl(&mut self) -> &mut StagedCatalog {
+        if self.staged_ddl.is_none() {
+            let base_version = self.snapshot.catalog_version;
+            let mut overlay = (*self.catalog).clone();
+            // `self.catalog` may contain concurrent DDL entries newer than `base_version`
+            // (loaded after `pin.ts()`). Truncate to `<= base_version` so staged entries preserve
+            // snapshot isolation, ascending catalog versions, and deterministic virtual IDs.
+            let t_end = overlay
+                .catalog
+                .tables
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.tables.truncate(t_end);
+            let i_end = overlay
+                .catalog
+                .indexes
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.indexes.truncate(i_end);
+            let l_end = overlay
+                .catalog
+                .lifecycle
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.lifecycle.truncate(l_end);
+            let base_table_count = overlay
+                .catalog
+                .tables
+                .iter()
+                .map(|e| e.def.id.get().saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            let base_index_count = overlay
+                .catalog
+                .indexes
+                .iter()
+                .map(|e| e.def.id.get().saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            overlay.tables.retain(|id, _| id.get() < base_table_count);
+            self.staged_ddl = Some(Box::new(StagedCatalog {
+                overlay,
+                version: base_version,
+                base_version,
+                base_table_count,
+                base_index_count,
+                next_table_id: base_table_count,
+                next_index_id: base_index_count,
+                ops: Vec::new(),
+                created_tables: BTreeSet::new(),
+                unique_index_tables: BTreeSet::new(),
+                staged_unique_existing: HashMap::new(),
+            }));
+        }
+        self.staged_ddl.as_deref_mut().expect("initialized above")
+    }
+
+    fn capture_ddl_mark(&self) -> DdlUndoMark {
+        let s = self
+            .staged_ddl
+            .as_deref()
+            .expect("capture_ddl_mark requires initialized staged_ddl");
+        DdlUndoMark {
+            tables_len: s.overlay.catalog.tables.len(),
+            indexes_len: s.overlay.catalog.indexes.len(),
+            lifecycle_len: s.overlay.catalog.lifecycle.len(),
+            ops_len: s.ops.len(),
+            version: s.version,
+            next_table_id: s.next_table_id,
+            next_index_id: s.next_index_id,
+            added_created_table: None,
+            added_unique_table: None,
+            added_unique_index: None,
+            attached_ephemeral_index: None,
+        }
+    }
+
+    pub(super) fn rollback_ddl_to(&mut self, mark: DdlUndoMark) {
+        let Some(s) = self.staged_ddl.as_deref_mut() else {
+            return;
+        };
+        if let Some((t, idx)) = mark.attached_ephemeral_index
+            && let Some(tbl) = s.overlay.tables.get(&t)
+        {
+            tbl.sink.index_dropped(idx, self.snapshot.read_ts);
+        }
+        s.overlay.catalog.tables.truncate(mark.tables_len);
+        s.overlay.catalog.indexes.truncate(mark.indexes_len);
+        s.overlay.catalog.lifecycle.truncate(mark.lifecycle_len);
+        s.ops.truncate(mark.ops_len);
+        s.version = mark.version;
+        let prev_next_table = mark.next_table_id;
+        s.next_table_id = prev_next_table;
+        s.next_index_id = mark.next_index_id;
+        s.overlay.tables.retain(|id, _| id.get() < prev_next_table);
+        if let Some(t) = mark.added_created_table {
+            s.created_tables.remove(&t);
+        }
+        if let Some(t) = mark.added_unique_table {
+            s.unique_index_tables.remove(&t);
+        }
+        if let Some(idx) = mark.added_unique_index {
+            s.staged_unique_existing.retain(|(i, _), _| *i != idx);
+        }
+        if s.ops.is_empty() {
+            self.staged_ddl = None;
+        }
+    }
+
+    /// Stages `CREATE TABLE` (with optional inline `UNIQUE` ordered indexes) inside this
+    /// transaction (`ADR-0060`). Visible immediately to subsequent statements in this transaction
+    /// and rolled back completely on `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+    pub fn create_table_with_unique_indexes(
+        &mut self,
+        input: TableDefInput,
+        storage_override: Option<TableStorage>,
+        mut constraints: TableConstraints,
+        unique_indexes: Vec<(String, Vec<ColumnId>)>,
+        if_not_exists: bool,
+    ) -> Result<Option<TableId>> {
+        self.writable()?;
+        self.enter()?;
+        let storage = if let Some(explicit) = storage_override {
+            explicit
+        } else if self.engine.config.row_storage == RowStorage::Column
+            || self
+                .engine
+                .config
+                .column_primary_tables
+                .contains(&input.name)
+        {
+            TableStorage::Column
+        } else if self.engine.config.row_storage == RowStorage::Lsm {
+            TableStorage::Lsm
+        } else {
+            TableStorage::Reference
+        };
+        let (def, index_defs) = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            let next_tid = self.staged_ddl.as_ref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .tables
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0)
+                },
+                |s| s.next_table_id,
+            );
+            let id = TableId::new(next_tid);
+            for fk in &mut constraints.foreign_keys {
+                if fk.parent_table == rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL {
+                    fk.parent_table = id;
+                }
+            }
+            let def = TableDef {
+                id,
+                name: input.name,
+                columns: input.columns,
+                primary_key: input.primary_key,
+                storage,
+                evolution: Default::default(),
+                constraints,
+            };
+            def.validate()?;
+            if store.catalog.table_by_name(ver, &def.name).is_ok() {
+                if if_not_exists {
+                    return Ok(None);
+                }
+                return Err(Error::TableExists { name: def.name });
+            }
+            if def.storage.is_lsm() && self.engine.config.row_storage == RowStorage::Reference {
+                return Err(lsm_unsupported(&def.name));
+            }
+            let base_idx = self.staged_ddl.as_ref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .indexes
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0) as usize
+                },
+                |s| s.next_index_id as usize,
+            );
+            let mut index_defs: Vec<IndexDef> = Vec::with_capacity(unique_indexes.len());
+            let mut seen_names = BTreeSet::new();
+            for (offset, (idx_name, cols)) in unique_indexes.into_iter().enumerate() {
+                let idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
+                    Error::InvalidSchema {
+                        message: "too many indexes".to_owned(),
+                    }
+                })?);
+                let desc = vec![false; cols.len()];
+                let idx_def = IndexDef {
+                    id: idx_id,
+                    name: idx_name,
+                    table: id,
+                    kind: IndexKind::Ordered {
+                        columns: cols,
+                        desc,
+                        unique: true,
+                    },
+                };
+                idx_def.validate(&def)?;
+                if !seen_names.insert(idx_def.name.clone())
+                    || store.catalog.indexes.iter().any(|e| {
+                        e.version <= ver
+                            && e.def.name == idx_def.name
+                            && !store.catalog.index_dropped(ver, e.def.id)
+                    })
+                {
+                    return Err(Error::TableExists { name: idx_def.name });
+                }
+                index_defs.push(idx_def);
+            }
+            // Validate foreign keys against the transaction's effective catalog (so tables
+            // created earlier in the same transaction can be referenced).
+            for fk in &def.constraints.foreign_keys {
+                let mut target_sorted = fk.parent_columns.clone();
+                target_sorted.sort();
+                if fk.parent_table == id {
+                    let mut pk_sorted = def.primary_key.clone();
+                    pk_sorted.sort();
+                    let matches_pk = def.has_primary_key() && pk_sorted == target_sorted;
+                    let matches_unique = !matches_pk
+                        && index_defs.iter().any(|ix| {
+                            let mut cols = ix.columns().to_vec();
+                            cols.sort();
+                            cols == target_sorted
+                        });
+                    if !matches_pk && !matches_unique {
+                        return Err(Error::InvalidSchema {
+                            message: format!(
+                                "foreign key on {:?} requires a primary key or unique index on referenced columns",
+                                def.name
+                            ),
+                        });
+                    }
+                    continue;
+                }
+                let parent_def = store.catalog.table_def(ver, fk.parent_table)?;
+                let mut pk_sorted = parent_def.primary_key.clone();
+                pk_sorted.sort();
+                let matches_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
+                let matches_ready_unique = !matches_pk
+                    && store
+                        .catalog
+                        .ordered_indexes_of(ver, fk.parent_table)
+                        .into_iter()
+                        .any(|ix| {
+                            let is_staged_unique = self
+                                .staged_ddl
+                                .as_ref()
+                                .is_some_and(|s| s.is_staged_unique_index(ix.id));
+                            if !ix.is_unique()
+                                || (store.catalog.index_ready(ver, ix.id).is_none()
+                                    && !is_staged_unique)
+                            {
+                                return false;
+                            }
+                            let mut cols = ix.columns().to_vec();
+                            cols.sort();
+                            cols == target_sorted
+                        });
+                if !matches_pk && !matches_ready_unique {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "foreign key on {:?} requires a primary key or ready unique index on referenced table {:?}",
+                            def.name, parent_def.name
+                        ),
+                    });
+                }
+            }
+            (def, index_defs)
+        };
+
+        let id = def.id;
+        let mut ephemeral_def = def.clone();
+        ephemeral_def.storage = TableStorage::Reference;
+        let ephemeral = Arc::new(Table::new(
+            id,
+            Arc::new(crate::reference::RefAuthority::new(
+                ephemeral_def,
+                self.snapshot.read_ts,
+                0,
+                self.engine.locks.clone(),
+            )),
+            None,
+        ));
+        for idx_def in &index_defs {
+            ephemeral
+                .sink
+                .index_added(idx_def, &def, self.snapshot.read_ts)?;
+            ephemeral.sink.index_backfilled(idx_def.id);
+            ephemeral.sink.set_index_complete(idx_def.id);
+        }
+
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        let _ = self.ensure_staged_ddl();
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.next_table_id = id.get() + 1;
+        s.next_index_id += u32::try_from(index_defs.len()).expect("index count fits u32");
+        s.created_tables.insert(id);
+        s.overlay.add_table(
+            CatalogEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                def: def.clone(),
+            },
+            ephemeral,
+        );
+        for idx_def in &index_defs {
+            s.overlay.catalog.add_index(IndexEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                def: idx_def.clone(),
+            });
+            s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                change: Lifecycle::IndexReady(idx_def.id),
+            });
+        }
+        let change = if index_defs.is_empty() {
+            CatalogChange::CreateTable(def)
+        } else {
+            CatalogChange::CreateTableWithIndexes {
+                table: def,
+                indexes: index_defs,
+            }
+        };
+        s.ops.push(change);
+        if let Some(m) = mark.as_mut() {
+            m.added_created_table = Some(id);
+            self.undo.push(UndoEntry::Ddl(mark.expect("some")));
+        }
+        Ok(Some(id))
+    }
+
+    /// Stages `CREATE [UNIQUE] INDEX` (ordered, bitmap, fulltext, or JSON-bitmap) inside this
+    /// transaction (`ADR-0060`).
+    ///
+    /// For `UNIQUE` ordered indexes, validates all visible rows (committed + own writes)
+    /// immediately and records committed unique tuples so subsequent writes in the same
+    /// transaction enforce uniqueness before commit.
+    pub fn create_index_def(
+        &mut self,
+        name: &str,
+        table: TableId,
+        kind: IndexKind,
+        if_not_exists: bool,
+    ) -> Result<Option<IndexId>> {
+        self.writable()?;
+        self.enter()?;
+        let (table_def, idx_def, is_created_in_txn) = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            let table_def = store.catalog.table_def(ver, table)?.clone();
+            if store.catalog.indexes.iter().any(|e| {
+                e.version <= ver
+                    && e.def.name == name
+                    && !store.catalog.index_dropped(ver, e.def.id)
+            }) {
+                if if_not_exists {
+                    return Ok(None);
+                }
+                return Err(Error::TableExists {
+                    name: name.to_owned(),
+                });
+            }
+            let next_idx = self.staged_ddl.as_ref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .indexes
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0)
+                },
+                |s| s.next_index_id,
+            );
+            let idx_def = IndexDef {
+                id: IndexId::new(next_idx),
+                name: name.to_owned(),
+                table,
+                kind,
+            };
+            idx_def.validate(&table_def)?;
+            let is_created = self
+                .staged_ddl
+                .as_ref()
+                .is_some_and(|s| s.created_tables.contains(&table));
+            (table_def, idx_def, is_created)
+        };
+
+        // For unique ordered indexes, immediately validate uniqueness over all visible rows
+        // (committed snapshot overlaid with uncommitted writes in this transaction).
+        let mut committed_unique_tuples: Vec<(Key, RowId)> = Vec::new();
+        if idx_def.is_ordered() && idx_def.is_unique() {
+            let ix = OrderedIx::new(&idx_def, &table_def);
+            let visible = self.scan(table)?;
+            let mut seen: HashSet<Key> = HashSet::new();
+            for (rid, row) in visible {
+                let (prefix, null) = ix.prefix(&table_def, &row);
+                if null {
+                    continue;
+                }
+                if !seen.insert(prefix.clone()) {
+                    return Err(Error::UniqueViolation {
+                        table,
+                        index: idx_def.id,
+                    });
+                }
+                if !is_created_in_txn && !self.writes.contains_key(&(table, rid)) {
+                    committed_unique_tuples.push((prefix, rid));
+                }
+            }
+        }
+
+        // Collect own-write index entries for any rows already buffered on `table` so `self.indexes`
+        // tracks their unique tuples and old entries across future writes / commit.
+        let own_rows_for_index: Vec<(RowId, Row, bool)> = if idx_def.is_ordered() {
+            self.writes
+                .range((table, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == table)
+                .filter_map(|((_, rid), op)| match op {
+                    WriteOp::Insert(row) => Some((*rid, row.clone(), false)),
+                    WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        Some((*rid, row.clone(), true))
+                    }
+                    WriteOp::Delete(..) => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        let _ = self.ensure_staged_ddl();
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+
+        let mut attached_ephemeral = None;
+        if is_created_in_txn && idx_def.is_ordered() {
+            let ephemeral = s.overlay.table(table);
+            ephemeral.sink.index_added(&idx_def, &table_def, read_ts)?;
+            ephemeral.sink.index_backfilled(idx_def.id);
+            ephemeral.sink.set_index_complete(idx_def.id);
+            attached_ephemeral = Some((table, idx_def.id));
+        }
+
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.next_index_id = idx_def.id.get() + 1;
+        s.overlay.catalog.add_index(IndexEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            def: idx_def.clone(),
+        });
+        s.ops.push(CatalogChange::CreateIndex(idx_def.clone()));
+        if is_created_in_txn && idx_def.is_ordered() {
+            s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                change: Lifecycle::IndexReady(idx_def.id),
+            });
+            s.ops.push(CatalogChange::IndexReady { index: idx_def.id });
+        }
+        let mut added_unique_table = None;
+        let mut added_unique_index = None;
+        if !is_created_in_txn && idx_def.is_ordered() && idx_def.is_unique() {
+            if s.unique_index_tables.insert(table) {
+                added_unique_table = Some(table);
+            }
+            if !committed_unique_tuples.is_empty() {
+                added_unique_index = Some(idx_def.id);
+                for (prefix, owner) in committed_unique_tuples {
+                    s.staged_unique_existing.insert((idx_def.id, prefix), owner);
+                }
+            }
+        }
+        if let Some(m) = mark.as_mut() {
+            m.added_unique_table = added_unique_table;
+            m.added_unique_index = added_unique_index;
+            m.attached_ephemeral_index = attached_ephemeral;
+            self.undo.push(UndoEntry::Ddl(mark.expect("some")));
+        }
+
+        // Refresh `self.indexes` for any uncommitted rows already in `self.writes` on `table` so
+        // uniqueness checks for subsequent writes in this transaction see them.
+        if !own_rows_for_index.is_empty() && idx_def.is_unique() {
+            let ixs = self.ordered_of(table)?;
+            for (rid, row, _is_committed) in own_rows_for_index {
+                let mut w = rizzdb_index::ordered::IndexWrite::default();
+                for ix in ixs.iter().filter(|ix| ix.unique) {
+                    let (prefix, null) = ix.prefix(&table_def, &row);
+                    if !null {
+                        w.tuples.push((ix.id, prefix));
+                        if let Some(flag) = self.indexes.probe_flag(table, rid, ix.id) {
+                            w.probes.push((ix.id, flag));
+                        } else if is_created_in_txn {
+                            w.probes.push((ix.id, true));
+                        }
+                    }
+                }
+                self.indexes
+                    .record_with_undo(table, rid, w, !self.savepoints.is_empty());
+            }
+        }
+        Ok(Some(idx_def.id))
+    }
+
+    /// Stages `DROP INDEX` inside this transaction (`ADR-0060`).
+    pub fn drop_index(&mut self, index: IndexId) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            let _ = store.catalog.index_def(ver, index)?;
+            if store.catalog.index_dropped(ver, index) {
+                return Err(Error::UnknownIndex { index });
+            }
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_lifecycle(LifecycleEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            change: Lifecycle::DropIndex(index),
+        });
+        s.ops.push(CatalogChange::DropIndex { index });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Stages `DROP TABLE` (along with all its live indexes) inside this transaction (`ADR-0060`).
+    /// Any uncommitted writes buffered for `table` in this transaction are discarded with undo
+    /// entries so `ROLLBACK TO SAVEPOINT` restores them completely.
+    pub fn drop_table(&mut self, table: TableId) -> Result<()> {
+        let sp = self.savepoint();
+        match self.drop_table_inner(table) {
+            Ok(()) => {
+                self.release_savepoint(sp);
+                Ok(())
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    fn drop_table_inner(&mut self, table: TableId) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        let live_indexes: Vec<IndexId> = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            let _ = store.catalog.table_def(ver, table)?;
+            for other in store.catalog.live_tables(ver) {
+                if other.id == table {
+                    continue;
+                }
+                if let Some(fk) = other
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .find(|fk| fk.parent_table == table)
+                {
+                    return Err(Error::ForeignKeyViolation {
+                        table: other.name.clone(),
+                        constraint: fk
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                    });
+                }
+            }
+            store.catalog.live_indexes_of(ver, table)
+        };
+
+        // Discard any uncommitted writes / own_keys / indexes for the dropped table via
+        // undo-logged removals so `ROLLBACK TO SAVEPOINT` restores them cleanly.
+        let table_rows: Vec<(RowId, Option<Key>)> = {
+            let def = self.def_of(table)?.clone();
+            self.writes
+                .range((table, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == table)
+                .map(|((_, rid), op)| {
+                    let key = match op {
+                        WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
+                            def.key_of(r)
+                        }
+                        WriteOp::Delete(..) => None,
+                    };
+                    (*rid, key)
+                })
+                .collect()
+        };
+        for (rid, key) in table_rows {
+            if self.remove_write(table, rid)?
+                && let Some(k) = &key
+            {
+                self.remove_own_key(table, k, rid);
+            }
+            self.indexes
+                .forget_with_undo(table, rid, !self.savepoints.is_empty());
+        }
+
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        for idx_id in live_indexes {
+            s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                change: Lifecycle::DropIndex(idx_id),
+            });
+            s.ops.push(CatalogChange::DropIndex { index: idx_id });
+        }
+        s.overlay.catalog.add_lifecycle(LifecycleEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            change: Lifecycle::DropTable(table),
+        });
+        s.ops.push(CatalogChange::DropTable { table });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... ADD COLUMN` inside this transaction (`ADR-0060`), conforming any
+    /// buffered uncommitted writes on `table` to the new column list (with undo entries for
+    /// savepoint rollback).
+    pub fn add_column(
+        &mut self,
+        table: TableId,
+        column: ColumnDef,
+        default: Value,
+    ) -> Result<ColumnId> {
+        let sp = self.savepoint();
+        match self.add_column_inner(table, column, default) {
+            Ok(cid) => {
+                self.release_savepoint(sp);
+                Ok(cid)
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    fn add_column_inner(
+        &mut self,
+        table: TableId,
+        column: ColumnDef,
+        default: Value,
+    ) -> Result<ColumnId> {
+        let change = SchemaChange::AddColumn {
+            column,
+            default: default.clone(),
+        };
+        let def = self.stage_alter_table(table, change)?;
+        let new_cid = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("col fits u16"));
+        let rows: Vec<(RowId, WriteOp)> = self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == table)
+            .filter_map(|((_, rid), op)| {
+                let next_op = match op {
+                    WriteOp::Insert(row) => {
+                        let mut vals = row.values().to_vec();
+                        vals.push(default.clone());
+                        WriteOp::Insert(Row::new(vals))
+                    }
+                    WriteOp::Update(row, prev_len) => {
+                        let mut vals = row.values().to_vec();
+                        vals.push(default.clone());
+                        WriteOp::Update(Row::new(vals), *prev_len)
+                    }
+                    WriteOp::Patch(row, changed, prev_len, base_ts) => {
+                        let mut vals = row.values().to_vec();
+                        vals.push(default.clone());
+                        WriteOp::Patch(Row::new(vals), changed.clone(), *prev_len, *base_ts)
+                    }
+                    WriteOp::Delete(..) => return None,
+                };
+                Some((*rid, next_op))
+            })
+            .collect();
+        for (rid, next_op) in rows {
+            self.insert_write(table, rid, next_op)?;
+        }
+        Ok(new_cid)
+    }
+
+    /// Stages `ALTER TABLE ... RENAME COLUMN` inside this transaction (`ADR-0060`).
+    pub fn rename_column(&mut self, table: TableId, column: ColumnId, name: &str) -> Result<()> {
+        let change = SchemaChange::RenameColumn {
+            column,
+            name: name.to_owned(),
+        };
+        let _ = self.stage_alter_table(table, change)?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... DROP COLUMN` inside this transaction (`ADR-0060`), conforming any
+    /// buffered uncommitted writes on `table` so dropped slots hold `Value::Null` and are removed
+    /// from `Patch` slot lists (with undo entries for savepoint rollback).
+    pub fn drop_column(&mut self, table: TableId, column: ColumnId) -> Result<()> {
+        let sp = self.savepoint();
+        match self.drop_column_inner(table, column) {
+            Ok(()) => {
+                self.release_savepoint(sp);
+                Ok(())
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    fn drop_column_inner(&mut self, table: TableId, column: ColumnId) -> Result<()> {
+        let _ = self.stage_alter_table(table, SchemaChange::DropColumn { column })?;
+        let rows: Vec<(RowId, WriteOp)> = self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == table)
+            .filter_map(|((_, rid), op)| {
+                let next_op = match op {
+                    WriteOp::Insert(row) => {
+                        let mut vals = row.values().to_vec();
+                        if let Some(slot) = vals.get_mut(column.index()) {
+                            *slot = Value::Null;
+                        }
+                        WriteOp::Insert(Row::new(vals))
+                    }
+                    WriteOp::Update(row, prev_len) => {
+                        let mut vals = row.values().to_vec();
+                        if let Some(slot) = vals.get_mut(column.index()) {
+                            *slot = Value::Null;
+                        }
+                        WriteOp::Update(Row::new(vals), *prev_len)
+                    }
+                    WriteOp::Patch(row, changed, prev_len, base_ts) => {
+                        let mut vals = row.values().to_vec();
+                        if let Some(slot) = vals.get_mut(column.index()) {
+                            *slot = Value::Null;
+                        }
+                        let next_changed: Vec<ColumnId> =
+                            changed.iter().copied().filter(|c| *c != column).collect();
+                        if next_changed.is_empty() {
+                            WriteOp::Update(Row::new(vals), *prev_len)
+                        } else {
+                            WriteOp::Patch(Row::new(vals), next_changed, *prev_len, *base_ts)
+                        }
+                    }
+                    WriteOp::Delete(..) => return None,
+                };
+                Some((*rid, next_op))
+            })
+            .collect();
+        for (rid, next_op) in rows {
+            self.insert_write(table, rid, next_op)?;
+        }
+        Ok(())
+    }
+
+    fn stage_alter_table(&mut self, table: TableId, change: SchemaChange) -> Result<TableDef> {
+        self.writable()?;
+        self.enter()?;
+        let next_def =
+            {
+                let store = self.catalog_view();
+                let ver = self.effective_catalog_version();
+                let current = store.catalog.table_def(ver, table)?;
+                if let SchemaChange::DropColumn { column } = &change {
+                    let indexed = store.catalog.indexes.iter().any(|e| {
+                        e.version <= ver
+                            && e.def.table == table
+                            && e.def.columns().contains(column)
+                            && !store.catalog.index_dropped(ver, e.def.id)
+                    });
+                    if indexed {
+                        return Err(Error::ColumnInUse {
+                            table,
+                            column: *column,
+                        });
+                    }
+                    if let Some(fk) = current.constraints.foreign_keys.iter().find(|fk| {
+                        fk.columns.contains(column)
+                            || (fk.parent_table == table && fk.parent_columns.contains(column))
+                    }) {
+                        return Err(Error::ForeignKeyViolation {
+                            table: current.name.clone(),
+                            constraint: fk
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("{}_fkey", current.name)),
+                        });
+                    }
+                    for other in store.catalog.live_tables(ver) {
+                        if other.id == table {
+                            continue;
+                        }
+                        if let Some(fk) = other.constraints.foreign_keys.iter().find(|fk| {
+                            fk.parent_table == table && fk.parent_columns.contains(column)
+                        }) {
+                            return Err(Error::ForeignKeyViolation {
+                                table: other.name.clone(),
+                                constraint: fk
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                            });
+                        }
+                    }
+                }
+                let next_ver = ver.next();
+                current.evolve(&change, self.snapshot.read_ts, next_ver.get())?
+            };
+
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_table(CatalogEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            def: next_def.clone(),
+        });
+        s.ops.push(CatalogChange::AlterTable { table, change });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(next_def)
+    }
+
+    /// Commits a transaction containing staged DDL (with or without buffered DML writes) inside a
+    /// single drained `CommitSection` (`ADR-0060`).
+    pub(super) fn commit_with_ddl(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+        if let Err(e) = self.engine.close.check() {
+            return (Err(e), None);
+        }
+        if let Err(e) = self.enter() {
+            return (Err(e), None);
+        }
+        let staged = self
+            .staged_ddl
+            .as_deref()
+            .expect("commit_with_ddl requires staged_ddl");
+        let engine = &*self.engine;
+
+        // Admit existing written tables before acquiring the drained section.
+        let existing_written_ids: BTreeSet<TableId> = self
+            .writes
+            .keys()
+            .map(|(t, _)| *t)
+            .filter(|t| t.get() < staged.base_table_count)
+            .collect();
+        for &t in &existing_written_ids {
+            let table = self.catalog.table(t).clone();
+            if let Err(e) = table
+                .sink
+                .admit_write()
+                .and_then(|()| engine.admit_storage(&table))
+            {
+                return (Err(e), None);
+            }
+        }
+        if let Err(e) = self.enter() {
+            return (Err(e), None);
+        }
+
+        // Prepare DML payloads against the post-DDL staged catalog overlay before locking.
+        let dml_prep = if self.writes.is_empty() {
+            None
+        } else {
+            match self.prepare_dml_for_ddl_commit() {
+                Ok(p) => Some(p),
+                Err(e) => return (Err(e), None),
+            }
+        };
+
+        let Some(mut section) = engine.committer_section() else {
+            return (Err(Error::Poisoned), None);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if engine.poisoned.load(Ordering::Acquire) {
+            return (Err(Error::Poisoned), None);
+        }
+        if let Err(e) = engine.close.check() {
+            return (Err(e), None);
+        }
+        let trace = CommitTrace {
+            assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
+            visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
+        };
+
+        // Prune conflicts and verify transaction liveness inside the drained section.
+        let base_batch = engine.config.test_conflict_prune_batch();
+        let live_res = prune_then_check_liveness(
+            &mut section.conflicts,
+            &engine.snapshots.conflict_horizon,
+            crate::conflict::ConflictTable::prune_budget(base_batch, self.writes.len()),
+            || self.enter(),
+        );
+        engine
+            .lsm_env
+            .counters
+            .set_conflict_bytes(section.conflicts.heap_bytes());
+        if let Err(e) = live_res {
+            return (Err(e), Some(trace));
+        }
+
+        // FCW 1: Reject if any concurrent DDL committed since `BEGIN` (SQLSTATE 40001).
+        let latest_ver = section.catalog.catalog.latest_catalog_version();
+        if latest_ver != staged.base_version {
+            let conflict_table = staged
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    CatalogChange::CreateTable(d)
+                    | CatalogChange::CreateTableWithIndexes { table: d, .. } => Some(d.id),
+                    CatalogChange::CreateIndex(d) => Some(d.table),
+                    CatalogChange::DropTable { table }
+                    | CatalogChange::AlterTable { table, .. } => Some(*table),
+                    _ => None,
+                })
+                .unwrap_or(TableId::new(0));
+            return (
+                Err(Error::WriteConflict {
+                    table: conflict_table,
+                    target: ConflictTarget::Row(RowId::new(0)),
+                }),
+                Some(trace),
+            );
+        }
+
+        // FCW 2: Reject if any existing table receiving a staged `CREATE UNIQUE INDEX` was mutated
+        // concurrently after `read_ts`.
+        for &t in &staged.unique_index_tables {
+            if section.catalog.last_mutation(t) > self.snapshot.read_ts
+                || section
+                    .conflicts
+                    .table_bulk_loaded_after(t, self.snapshot.read_ts)
+            {
+                return (
+                    Err(Error::WriteConflict {
+                        table: t,
+                        target: ConflictTarget::Row(RowId::new(0)),
+                    }),
+                    Some(trace),
+                );
+            }
+        }
+
+        // FCW 3: Validate buffered DML writes, `staged_unique_building`, `index_complete`
+        // (ADR-0030 decision 4), and `key_refs` against `section.conflicts`.
+        if !section.staged_unique_building.is_empty() {
+            for &(t, _) in self.writes.keys() {
+                if section.staged_unique_building.contains_key(&t) {
+                    return (Err(Error::SchemaChanged { table: t }), Some(trace));
+                }
+            }
+        }
+        if let Some(prep) = &dml_prep {
+            if let Err(e) =
+                self.validate_dml_conflicts(&section.conflicts, &prep.keys, &prep.tuples)
+            {
+                return (Err(e), Some(trace));
+            }
+            for t in &prep.tuples.taken {
+                if t.table.get() < staged.base_table_count
+                    && section.catalog.table(t.table).sink.index_complete(t.index)
+                    && !self.indexes.probed_complete(t.table, t.row, t.index)
+                {
+                    return (Err(Error::SchemaChanged { table: t.table }), Some(trace));
+                }
+            }
+        }
+
+        // Build the atomic `CatalogRecord` (all staged ops at one `cat_ts` and `cat_version`).
+        let cat_ts = section.durable.meta().visible_ts.next();
+        let cat_version = latest_ver.next();
+        let change = if staged.ops.len() == 1 {
+            staged.ops[0].clone()
+        } else {
+            CatalogChange::Batch(staged.ops.clone())
+        };
+        let cat_rec = CatalogRecord {
+            commit_ts: cat_ts,
+            catalog_version: cat_version,
+            change,
+        };
+        let cat_record = Record::Catalog(cat_rec.clone());
+
+        let (commit_record, final_ts) = if let Some(prep) = dml_prep {
+            let commit_ts = cat_ts.next();
+            let commit_rec = CommitRecord {
+                commit_ts,
+                txn_id: self.txn_id,
+                catalog_version: cat_version,
+                mutations: prep.mutations,
+            };
+            // Single CRC32C WAL frame carrying BOTH `cat_rec` and `commit_rec` (`ADR-0060`).
+            match section.durable.commit_pair(&cat_rec, &commit_rec) {
+                Ok(()) => engine.note_durable_append(&section, commit_ts),
+                Err(e @ Error::TransactionTooLarge { .. }) => return (Err(e), Some(trace)),
+                Err(Error::CommitOutcomeUnknown) => {
+                    engine.poison();
+                    return (Err(Error::CommitOutcomeUnknown), Some(trace));
+                }
+                Err(Error::Poisoned) => {
+                    engine.poison();
+                    return (Err(Error::Poisoned), Some(trace));
+                }
+                Err(e) => {
+                    panic!("engine bug: durable layer rejected validated transactional DDL: {e}")
+                }
+            }
+            (
+                Some((
+                    commit_rec,
+                    prep.keys,
+                    prep.prevs,
+                    prep.images,
+                    prep.deltas,
+                    prep.tuples,
+                )),
+                commit_ts,
+            )
+        } else {
+            if let Err(e) = engine.ddl_append(&mut section, &cat_record, "transactional_ddl") {
+                return (Err(e), Some(trace));
+            }
+            (None, cat_ts)
+        };
+
+        // From here on, the WAL frame is durable: any unwind must poison the engine.
+        let _poison = crate::PoisonOnUnwind(&engine.poisoned);
+        section.push_history(&cat_record);
+
+        let mut next_snap = (*section.catalog).clone();
+        let mut created_lsm_tables: Vec<TableId> = Vec::new();
+        let mut new_bitmap_reps: Vec<(IndexId, Arc<index::IndexShared>)> = Vec::new();
+        let mut dropped_indexes: Vec<IndexDef> = Vec::new();
+        let mut pending_ordered_builds: Vec<(IndexDef, TableDef)> = Vec::new();
+        let mut pending_fts_builds: Vec<(
+            IndexId,
+            TableId,
+            Vec<ColumnId>,
+            Arc<crate::fts::LiveFts>,
+        )> = Vec::new();
+        let mut pending_jbm_builds: Vec<(
+            IndexId,
+            TableId,
+            ColumnId,
+            Arc<crate::json_bitmap::LiveJsonBitmap>,
+        )> = Vec::new();
+        let mut altered_existing_tables = false;
+
+        // Collect all table definitions as they evolve across the batch ops.
+        for op in cat_rec.change.ops() {
+            match op {
+                CatalogChange::CreateTable(def) => {
+                    let next_seq = max_written_seq(&self.writes, def.id);
+                    let table = EngineInner::new_authority(
+                        &engine.config,
+                        &engine.locks,
+                        &engine.lsm_env,
+                        def,
+                        cat_ts,
+                        next_seq,
+                        None,
+                    )
+                    .expect("validated table storage kind");
+                    if let Some(storage) = table.storage() {
+                        storage.start_storage();
+                        created_lsm_tables.push(def.id);
+                    }
+                    next_snap.add_table(
+                        CatalogEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            def: def.clone(),
+                        },
+                        table,
+                    );
+                }
+                CatalogChange::CreateTableWithIndexes {
+                    table: def,
+                    indexes,
+                } => {
+                    let next_seq = max_written_seq(&self.writes, def.id);
+                    let table = EngineInner::new_authority(
+                        &engine.config,
+                        &engine.locks,
+                        &engine.lsm_env,
+                        def,
+                        cat_ts,
+                        next_seq,
+                        None,
+                    )
+                    .expect("validated table storage kind");
+                    if let Some(storage) = table.storage() {
+                        storage.start_storage();
+                        created_lsm_tables.push(def.id);
+                    }
+                    for idx_def in indexes {
+                        if let Err(e) = table.sink.index_added(idx_def, def, cat_ts) {
+                            engine.poisoned.store(true, Ordering::Release);
+                            return (Err(e), Some(trace));
+                        }
+                        table.sink.index_backfilled(idx_def.id);
+                        table.sink.set_index_complete(idx_def.id);
+                    }
+                    next_snap.add_table(
+                        CatalogEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            def: def.clone(),
+                        },
+                        table,
+                    );
+                    for idx_def in indexes {
+                        next_snap.catalog.add_index(IndexEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            def: idx_def.clone(),
+                        });
+                        next_snap.catalog.add_lifecycle(LifecycleEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            change: Lifecycle::IndexReady(idx_def.id),
+                        });
+                    }
+                }
+                CatalogChange::CreateIndex(idx_def) => {
+                    let table_def = next_snap
+                        .catalog
+                        .table_def(cat_version, idx_def.table)
+                        .expect("validated table exists")
+                        .clone();
+                    let table_handle = next_snap.table(idx_def.table).clone();
+                    let is_created = staged.created_tables.contains(&idx_def.table);
+                    match &idx_def.kind {
+                        IndexKind::Ordered { .. } => {
+                            if let Err(e) =
+                                table_handle.sink.index_added(idx_def, &table_def, cat_ts)
+                            {
+                                engine.poisoned.store(true, Ordering::Release);
+                                return (Err(e), Some(trace));
+                            }
+                            if is_created {
+                                table_handle.sink.index_backfilled(idx_def.id);
+                                table_handle.sink.set_index_complete(idx_def.id);
+                            } else {
+                                pending_ordered_builds.push((idx_def.clone(), table_def));
+                            }
+                        }
+                        IndexKind::Bitmap { .. } => {
+                            let defaults: Vec<Value> = idx_def
+                                .bitmap_positions()
+                                .iter()
+                                .map(|p| table_def.default_of(p.column).clone())
+                                .collect();
+                            new_bitmap_reps.push((
+                                idx_def.id,
+                                Arc::new(index::IndexShared::new(idx_def.clone(), defaults)),
+                            ));
+                        }
+                        IndexKind::Fulltext { columns } => {
+                            let live = engine.fts.register_building(
+                                idx_def.id,
+                                idx_def.table,
+                                columns.clone(),
+                                final_ts,
+                            );
+                            pending_fts_builds.push((
+                                idx_def.id,
+                                idx_def.table,
+                                columns.clone(),
+                                live,
+                            ));
+                        }
+                        IndexKind::JsonBitmap { column } => {
+                            let live = engine
+                                .json_bitmaps
+                                .register_building(idx_def, *column, final_ts);
+                            pending_jbm_builds.push((idx_def.id, idx_def.table, *column, live));
+                        }
+                    }
+                    next_snap.catalog.add_index(IndexEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        def: idx_def.clone(),
+                    });
+                }
+                CatalogChange::IndexReady { index } => {
+                    next_snap.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        change: Lifecycle::IndexReady(*index),
+                    });
+                }
+                CatalogChange::DropIndex { index } => {
+                    let old_def = next_snap
+                        .catalog
+                        .index_def(cat_version, *index)
+                        .expect("validated index exists")
+                        .clone();
+                    if old_def.is_ordered() {
+                        next_snap
+                            .table(old_def.table)
+                            .sink
+                            .index_dropped(old_def.id, cat_ts);
+                    }
+                    dropped_indexes.push(old_def);
+                    // Cancel any earlier pending build created in this same batch if dropped later.
+                    pending_ordered_builds.retain(|(d, _)| d.id != *index);
+                    pending_fts_builds.retain(|(id, ..)| *id != *index);
+                    pending_jbm_builds.retain(|(id, ..)| *id != *index);
+                    new_bitmap_reps.retain(|(id, _)| *id != *index);
+                    next_snap.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        change: Lifecycle::DropIndex(*index),
+                    });
+                }
+                CatalogChange::DropTable { table } => {
+                    created_lsm_tables.retain(|t| *t != *table);
+                    next_snap.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        change: Lifecycle::DropTable(*table),
+                    });
+                }
+                CatalogChange::AlterTable { table, change } => {
+                    let current = next_snap
+                        .catalog
+                        .table_def(cat_version, *table)
+                        .expect("validated table exists")
+                        .clone();
+                    let evolved = current
+                        .evolve(change, cat_ts, cat_version.get())
+                        .expect("validated schema change");
+                    next_snap
+                        .table(*table)
+                        .sink
+                        .schema_changed(&evolved, cat_ts);
+                    if table.get() < staged.base_table_count {
+                        altered_existing_tables = true;
+                    }
+                    next_snap.catalog.add_table(CatalogEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        def: evolved,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Swap the catalog snapshot, retire dropped reps, register new bitmap reps, apply mixed
+        // DML mutations if present, and publish `visible_ts` atomically to `final_ts` in ONE
+        // `Release` store so no reader ever observes DDL without its paired DML.
+        let locks = engine.locks.clone();
+        let previous = crate::catalog::swap_for_ddl(
+            &engine.locks,
+            &engine.catalog,
+            &mut section.catalog,
+            next_snap,
+        );
+        {
+            let mut failures = engine
+                .builds
+                .build_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut rep_map = write(&engine.reps.indexes);
+            for old_idx in &dropped_indexes {
+                failures.remove(&old_idx.id);
+                let rep = RepId::Index(old_idx.id);
+                section.sync.retire(rep);
+                if let Some(s) = rep_map.get(&old_idx.id) {
+                    s.clear_cached_bytes();
+                    section.sync.retired.push(s.rep.reset(&locks));
+                }
+            }
+            for (idx_id, shared) in &new_bitmap_reps {
+                rep_map.insert(*idx_id, Arc::clone(shared));
+            }
+        }
+        section.publish(&cat_record, &[]);
+
+        let mut mutated_lsm_tables: Vec<crate::table::LsmStorage> = Vec::new();
+        let had_dml = commit_record.is_some();
+        if let Some((commit_rec, keys, prevs, images, deltas, tuples)) = commit_record {
+            let commit_ts = commit_rec.commit_ts;
+            let written_ids: Vec<TableId> = {
+                let mut ids: Vec<TableId> = commit_rec.mutations.iter().map(|m| m.table).collect();
+                ids.dedup();
+                ids
+            };
+            let real_tables: Vec<Arc<Table>> = written_ids
+                .iter()
+                .map(|t| section.catalog.table(*t).clone())
+                .collect();
+            crate::catalog::apply_commit(&real_tables, &commit_rec, &prevs, &images, &deltas);
+            let freed_pks: Vec<(TableId, Key)> = self
+                .writes
+                .iter()
+                .zip(&keys)
+                .filter_map(|(((t, _), op), key)| {
+                    if matches!(op, WriteOp::Delete(..)) {
+                        key.as_ref().map(|k| (*t, k.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            section.conflicts.record_with_refs(
+                commit_ts,
+                self.writes
+                    .keys()
+                    .zip(keys)
+                    .map(|((t, id), key)| (*t, *id, key)),
+                freed_pks,
+                tuples
+                    .taken
+                    .into_iter()
+                    .map(|t| (t.table, t.index, t.prefix)),
+                tuples.freed,
+                self.key_refs.iter().cloned(),
+            );
+            engine
+                .lsm_env
+                .counters
+                .set_conflict_bytes(section.conflicts.heap_bytes());
+            let commit_wal = Record::Commit(commit_rec);
+            section
+                .sync
+                .apply(&commit_wal, &images, &engine.locks, &engine.reps.sync_stats);
+            if let Record::Commit(ref c) = commit_wal {
+                engine.fts.apply_commit(c, &images);
+                engine.json_bitmaps.apply_commit(c, &images);
+            }
+            section.publish(&commit_wal, &images);
+            if engine.tasks.executor.is_some() {
+                for t in &real_tables {
+                    if let Some(s) = t.storage() {
+                        mutated_lsm_tables.push(s.clone());
+                    }
+                }
+            }
+        }
+
+        engine
+            .commit
+            .visible_ts
+            .store(final_ts.get(), Ordering::Release);
+
+        // Pin `final_ts` while still holding `CommitSection` if any FTS/JsonBitmap backfill runs.
+        let build_pin =
+            (!pending_fts_builds.is_empty() || !pending_jbm_builds.is_empty()).then(|| {
+                crate::registry::SnapshotRegistry::pin_current(
+                    &engine.snapshots.registry,
+                    &engine.commit.visible_ts,
+                    crate::registry::PinKind::Maintenance(
+                        crate::registry::MaintenancePurpose::Build,
+                    ),
+                    &*engine.config.clock,
+                )
+            });
+
+        // When waiting synchronously on staged `CREATE UNIQUE INDEX` backfills on existing tables,
+        // fence concurrent writers on those tables inside `CommitSection` until the backfills
+        // finish so no concurrent duplicate can slip in before `Phase::Flag` (`ADR-0060`).
+        let can_help_ordered = !engine.tasks.background.load(Ordering::Acquire)
+            || engine
+                .tasks
+                .executor
+                .as_deref()
+                .is_some_and(|e| e.concurrent_workers() > 0);
+        let guarded_unique_tables: Vec<TableId> = if can_help_ordered {
+            let mut tables: Vec<TableId> = pending_ordered_builds
+                .iter()
+                .filter(|(idx, _)| idx.is_unique())
+                .map(|(idx, _)| idx.table)
+                .collect();
+            tables.sort_unstable();
+            tables.dedup();
+            for &t in &tables {
+                *section.staged_unique_building.entry(t).or_insert(0) += 1;
+            }
+            tables
+        } else {
+            Vec::new()
+        };
+        let _unique_build_guard = StagedUniqueBuildGuard {
+            engine,
+            tables: guarded_unique_tables,
+        };
+        let had_dropped_tables = staged
+            .ops
+            .iter()
+            .any(|op| matches!(op, CatalogChange::DropTable { .. }));
+        drop(section);
+        drop(previous);
+
+        // Clean up dropped index tasks, builds, reps, sidecars, and dropped tables outside section.
+        for old_idx in &dropped_indexes {
+            if let Some(shared) = write(&engine.reps.indexes).remove(&old_idx.id) {
+                shared.rep.control().notify();
+                shared.clear_cached_bytes();
+                drop(shared);
+            }
+            engine.remove_rep(RepId::Index(old_idx.id));
+            engine.end_dropped_build(old_idx.id);
+            if matches!(old_idx.kind, IndexKind::Fulltext { .. }) {
+                engine.fts.remove_index(old_idx.id, engine.vfs.as_ref());
+            }
+            if matches!(old_idx.kind, IndexKind::JsonBitmap { .. }) {
+                engine
+                    .json_bitmaps
+                    .remove_index(old_idx.id, engine.vfs.as_ref());
+            }
+        }
+        if had_dropped_tables {
+            engine.lsm_env.progress.bump();
+            engine.reap_dropped_tables();
+        }
+        if !dropped_indexes.is_empty() || had_dropped_tables || had_dml {
+            engine.reconcile_memory_budget();
+        }
+        for tid in created_lsm_tables {
+            engine.spawn_storage_task(tid);
+        }
+        for (idx_id, _) in &new_bitmap_reps {
+            engine.add_rep(RepId::Index(*idx_id));
+            engine.spawn_task(RepId::Index(*idx_id));
+        }
+        if altered_existing_tables {
+            engine.wake_storage_news();
+        }
+        if !mutated_lsm_tables.is_empty() {
+            engine.wake_after_commit(&mutated_lsm_tables);
+        }
+
+        // Register ALL pending ordered builds before waiting on any of them so no build is
+        // orphaned even if an earlier FTS/JsonBitmap/ordered step returns an error.
+        for (idx_def, table_def) in &pending_ordered_builds {
+            engine.register_build(idx_def, table_def, cat_ts);
+        }
+
+        // Complete ALL FTS / JsonBitmap builds synchronously while `build_pin` holds `final_ts`,
+        // ensuring every registered `Building` slot is either published or removed on failure.
+        let mut first_build_err: Option<Error> = None;
+        for (idx_id, table_id, columns, live) in pending_fts_builds {
+            if let Err(e) =
+                engine.finish_staged_fts_build(idx_id, table_id, &columns, final_ts, &live)
+            {
+                engine.fts.remove_index(idx_id, engine.vfs.as_ref());
+                if first_build_err.is_none() {
+                    first_build_err = Some(e);
+                }
+            }
+        }
+        for (idx_id, table_id, column, live) in pending_jbm_builds {
+            if let Err(e) =
+                engine.finish_staged_jbm_build(idx_id, table_id, column, final_ts, &live)
+            {
+                engine
+                    .json_bitmaps
+                    .remove_index(idx_id, engine.vfs.as_ref());
+                if first_build_err.is_none() {
+                    first_build_err = Some(e);
+                }
+            }
+        }
+        drop(build_pin);
+
+        // Wait synchronously for ordered builds when this thread or a worker pool can advance
+        // them (avoiding deadlock under single-threaded deterministic test executors).
+        if can_help_ordered {
+            for (idx_def, _) in &pending_ordered_builds {
+                loop {
+                    match engine.wait_index_ready(idx_def.id, Duration::from_millis(50)) {
+                        Ok(_) => break,
+                        Err(Error::NotCovered { .. }) => continue,
+                        Err(e) => {
+                            if first_build_err.is_none() {
+                                first_build_err = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        drop(_unique_build_guard);
+
+        if let Some(e) = first_build_err {
+            return (Err(e), Some(trace));
+        }
+
+        // `self.pin` drops here, after all index builds have completed.
+        (Ok(Some(final_ts)), Some(trace))
+    }
+
+    fn prepare_dml_for_ddl_commit(&self) -> Result<PreparedDdlDml> {
+        let store = self.catalog_view();
+        let ver = self.effective_catalog_version();
+        let keys: Vec<Option<Key>> = self
+            .writes
+            .iter()
+            .map(|((t, _), op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    let def = store.catalog.table_def(ver, *t).expect("validated table");
+                    def.key_of(row)
+                }
+                WriteOp::Delete(key, _) => key.clone(),
+            })
+            .collect();
+        let mutations: Vec<RowMutation> = self
+            .writes
+            .iter()
+            .map(|((t, id), op)| RowMutation {
+                table: *t,
+                row_id: *id,
+                op: match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
+                    WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
+                        base_ts: *base_ts,
+                        slots: changed
+                            .iter()
+                            .map(|c| (*c, row.get(*c).cloned().unwrap_or(Value::Null)))
+                            .collect(),
+                    },
+                    WriteOp::Delete(..) => MutationOp::Delete,
+                },
+            })
+            .collect();
+        let prevs = self
+            .writes
+            .values()
+            .zip(&keys)
+            .map(|(op, key)| {
+                op.prev_len().map(|len| OwnedPrev {
+                    len,
+                    key: key.clone(),
+                    ts: Timestamp::ZERO,
+                    row: None,
+                })
+            })
+            .collect();
+        let images = self
+            .writes
+            .values()
+            .map(|op| match op {
+                WriteOp::Patch(row, ..) => Some(row.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
+        let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
+        let mut deltas = Vec::with_capacity(self.writes.len());
+        for ((t, id), op) in &self.writes {
+            if !ordered.contains_key(t) {
+                let def = store.catalog.table_def(ver, *t)?;
+                ordered.insert(*t, ordered_of_table(&store.catalog, ver, def));
+            }
+            let ixs = &ordered[t];
+            if ixs.is_empty() {
+                deltas.push(Vec::new());
+                continue;
+            }
+            let after = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    Some(row)
+                }
+                WriteOp::Delete(..) => None,
+            };
+            let def = store.catalog.table_def(ver, *t)?;
+            let row_deltas = self.indexes.deltas(ixs, def, *id, after, &mut tuples);
+            deltas.push(row_deltas);
+        }
+        Ok(PreparedDdlDml {
+            keys,
+            mutations,
+            prevs,
+            images,
+            deltas,
+            tuples,
+        })
+    }
+
+    fn validate_dml_conflicts(
+        &self,
+        conflicts: &crate::conflict::ConflictTable,
+        keys: &[Option<Key>],
+        tuples: &rizzdb_index::ordered::WriteIndexes,
+    ) -> Result<()> {
+        if let Some((table, target)) = self.find_conflict(conflicts, keys, self.snapshot.read_ts) {
+            return Err(Error::WriteConflict { table, target });
+        }
+        if let Some(t) = tuples.taken.iter().find(|t| {
+            conflicts.index_changed_after(t.table, t.index, &t.prefix, self.snapshot.read_ts)
+        }) {
+            return Err(Error::WriteConflict {
+                table: t.table,
+                target: ConflictTarget::IndexKey {
+                    index: t.index,
+                    key: t.prefix.clone(),
+                },
+            });
+        }
+        for (table, space, key) in &self.key_refs {
+            match *space {
+                crate::conflict::KeyRefSpace::Primary => {
+                    if conflicts.pk_freed_after(*table, key, self.snapshot.read_ts) {
+                        return Err(Error::WriteConflict {
+                            table: *table,
+                            target: ConflictTarget::Key(key.clone()),
+                        });
+                    }
+                }
+                crate::conflict::KeyRefSpace::Index(index) => {
+                    if conflicts.index_freed_after(*table, index, key, self.snapshot.read_ts) {
+                        return Err(Error::WriteConflict {
+                            table: *table,
+                            target: ConflictTarget::IndexKey {
+                                index,
+                                key: key.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        for (((t, _), op), key) in self.writes.iter().zip(keys) {
+            if matches!(op, WriteOp::Delete(..))
+                && let Some(key) = key
+                && conflicts.pk_referenced_after(*t, key, self.snapshot.read_ts)
+            {
+                return Err(Error::WriteConflict {
+                    table: *t,
+                    target: ConflictTarget::Key(key.clone()),
+                });
+            }
+        }
+        for (t, index, key) in &tuples.freed {
+            if conflicts.index_referenced_after(*t, *index, key, self.snapshot.read_ts) {
+                return Err(Error::WriteConflict {
+                    table: *t,
+                    target: ConflictTarget::IndexKey {
+                        index: *index,
+                        key: key.clone(),
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PreparedDdlDml {
+    keys: Vec<Option<Key>>,
+    mutations: Vec<RowMutation>,
+    prevs: Vec<Option<OwnedPrev>>,
+    images: Vec<Option<Row>>,
+    deltas: Vec<Vec<crate::authority::IndexDelta>>,
+    tuples: rizzdb_index::ordered::WriteIndexes,
+}
+
+fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, table: TableId) -> u64 {
+    writes
+        .range((table, RowId::new(0))..)
+        .take_while(|((wt, _), _)| *wt == table)
+        .last()
+        .map_or(0, |((_, id), _)| id.sequence.saturating_add(1))
+}
+
+struct StagedUniqueBuildGuard<'e> {
+    engine: &'e crate::EngineInner,
+    tables: Vec<TableId>,
+}
+
+impl Drop for StagedUniqueBuildGuard<'_> {
+    fn drop(&mut self) {
+        if self.tables.is_empty() {
+            return;
+        }
+        let mut section = self
+            .engine
+            .commit
+            .section
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &t in &self.tables {
+            if let std::collections::hash_map::Entry::Occupied(mut e) =
+                section.staged_unique_building.entry(t)
+            {
+                if *e.get() <= 1 {
+                    e.remove();
+                } else {
+                    *e.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}

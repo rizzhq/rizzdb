@@ -63,7 +63,7 @@ impl<'e> Txn<'e> {
     /// Checks that inserting/replacing `(t, id) -> op` stays within the 16 MiB WAL record limit
     /// (`ADR-0002`), then stores `op` in `self.writes` and updates `self.writes_bytes`.
     /// Returns `true` if `(t, id)` already had an uncommitted write.
-    fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<bool> {
+    pub(super) fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<bool> {
         let new_op = estimate_write_op_bytes(&op);
         let old_op = self.writes.get(&(t, id)).map_or(0, estimate_write_op_bytes);
         let next_bytes = self
@@ -95,7 +95,7 @@ impl<'e> Txn<'e> {
 
     /// Removes `(t, id)` from `self.writes` and refunds its estimated bytes from `self.writes_bytes`.
     /// Returns `Ok(true)` if `(t, id)` was present.
-    fn remove_write(&mut self, t: TableId, id: RowId) -> Result<bool> {
+    pub(super) fn remove_write(&mut self, t: TableId, id: RowId) -> Result<bool> {
         let Some(existing) = self.writes.get(&(t, id)) else {
             return Ok(false);
         };
@@ -155,7 +155,7 @@ impl<'e> Txn<'e> {
         if next_bytes > rizzdb_log::wal::MAX_RECORD {
             return Err(Error::TransactionTooLarge { size: next_bytes });
         }
-        let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
+        let id = RowId::new(self.catalog_view().table(t).sink.allocate_sequence());
         self.record_fresh_insert_write(t, id, op, next_bytes);
         if let Some(key) = key {
             self.add_own_key(t, key, id);
@@ -177,10 +177,10 @@ impl<'e> Txn<'e> {
         self.writable()?;
         self.enter()?;
         let (def, authority, ixs) = {
-            let store = &*self.catalog;
+            let store = self.catalog_view();
             let def = store
                 .catalog
-                .table_def(self.snapshot.catalog_version, t)?
+                .table_def(self.effective_catalog_version(), t)?
                 .clone();
             let authority = store.table(t).clone();
             let ixs = self.ordered_of(t)?;
@@ -289,7 +289,7 @@ impl<'e> Txn<'e> {
     /// Uncounts a row of the write set with `key` that left it or became a `Delete`.
     ///
     /// Called after `writes` changed: row `id` is no longer among the rows counted.
-    fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
+    pub(super) fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
         let prev = *self
             .own_keys
             .get(&t)
@@ -316,11 +316,11 @@ impl<'e> Txn<'e> {
             // Several own rows held the key (only where uniqueness is not enforced): the
             // lowest of the others, found among the table's writes.
             let def = self
+                .catalog_view()
                 .catalog
-                .catalog
-                .table_def(self.snapshot.catalog_version, t)
+                .table_def(self.effective_catalog_version(), t)
                 .expect("engine bug: a write to a table outside the snapshot");
-            *lowest = self
+            let next_lowest = self
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
@@ -333,6 +333,12 @@ impl<'e> Txn<'e> {
                     _ => None,
                 })
                 .expect("engine bug: a counted key without its row");
+            self.own_keys
+                .get_mut(&t)
+                .expect("engine bug: a write without its key")
+                .get_mut(key)
+                .expect("engine bug: a write without its key")
+                .1 = next_lowest;
         }
     }
 
@@ -340,10 +346,12 @@ impl<'e> Txn<'e> {
     /// `key_owner` (ADR-0017) and the own writes; returns the row's key too (`None` for a
     /// keyless table).
     fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Option<Key>)> {
-        // Borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
+        // Borrow `&TableDef` and `&Table` directly from `self.catalog_view()` (zero
         // `Arc<Table>` clone per inserted row).
-        let store = &*self.catalog;
-        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let store = self.catalog_view();
+        let def = store
+            .catalog
+            .table_def(self.effective_catalog_version(), t)?;
         def.check_row(row)?;
         let key = def.key_of(row);
         let authority = store.table(t);
@@ -1134,8 +1142,8 @@ impl<'e> Txn<'e> {
     pub(super) fn ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
         let def = self.def_of(t)?;
         Ok(ordered_of_table(
-            &self.catalog.catalog,
-            self.snapshot.catalog_version,
+            &self.catalog_view().catalog,
+            self.effective_catalog_version(),
             def,
         ))
     }
@@ -1206,6 +1214,7 @@ impl<'e> Txn<'e> {
                         r => r?,
                     };
                 let committed_owner = probed
+                    .or_else(|| self.staged_unique_owner(ix.id, &prefix))
                     .filter(|owner| Some(*owner) != id && !self.writes.contains_key(&(t, *owner)));
                 let own = self.indexes.own_holder(t, ix.id, &prefix, id);
                 if committed_owner.is_some() || own.is_some() {

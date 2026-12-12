@@ -6,13 +6,14 @@ use std::time::Duration;
 use rizzdb_core::{Error, Result, Timestamp};
 
 #[cfg(test)]
-use crate::codec::{CATALOG_KIND_VERSION_7, KIND_VERSION};
+use crate::codec::{CATALOG_KIND_VERSION_7, KIND_VERSION, decode_record};
 use crate::codec::{
-    FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, decode_record, encode_record, is_known_kind_version,
+    FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, WalFrame, decode_wal_frame,
+    encode_catalog_and_commit, encode_record, is_known_kind_version,
 };
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
-use crate::record::Record;
+use crate::record::{CatalogRecord, CommitRecord, Record};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
@@ -583,7 +584,7 @@ fn plausible_frame_head(h: &[u8], remaining_from_pos: u64, last_ts: Timestamp) -
     ts.copy_from_slice(&p[3..11]);
     (MIN_PLAUSIBLE_PAYLOAD..=MAX_RECORD).contains(&len)
         && (FRAME_HEADER + len) as u64 <= remaining_from_pos
-        && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
+        && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG || p[1] == KIND_CATALOG_AND_COMMIT)
         && is_known_kind_version(p[1], p[2])
         && u64::from_le_bytes(ts) > last_ts.get()
 }
@@ -731,10 +732,10 @@ fn torn_group_window(
         if let Some(e) = payload_format_error(name, payload) {
             return Err(e);
         }
-        let Ok(record) = decode_record(payload) else {
+        let Ok(frame) = decode_wal_frame(payload) else {
             return Ok(None);
         };
-        if record.commit_ts() <= torn || synced >= torn {
+        if frame.first_ts() <= torn || synced >= torn {
             return Ok(None);
         }
         lost += 1;
@@ -866,6 +867,7 @@ pub struct WalReader<'a> {
     done: bool,
     window_size: usize,
     active: Option<ActiveSegment>,
+    pending: Option<Box<WalEntry>>,
     torn_tail: bool,
     lost_after_tear: u64,
     last_segment: Option<(Timestamp, String)>,
@@ -898,6 +900,7 @@ impl<'a> WalReader<'a> {
             done: false,
             window_size: window_size.max(HEADER_LEN),
             active: None,
+            pending: None,
             torn_tail: false,
             lost_after_tear: 0,
             last_segment: None,
@@ -1156,6 +1159,10 @@ impl<'a> WalReader<'a> {
     }
 
     fn step_active_frame(&mut self) -> Result<FrameStep> {
+        if let Some(entry) = self.pending.take() {
+            self.expected = entry.record.commit_ts().next();
+            return Ok(FrameStep::Entry(entry));
+        }
         let after = self.after;
         let seg = self.active.as_mut().expect("active segment");
         loop {
@@ -1198,7 +1205,10 @@ impl<'a> WalReader<'a> {
             }
 
             enum DecodedFrame {
-                Valid { record: Box<Record>, frame_len: u64 },
+                Valid {
+                    frame: Box<WalFrame>,
+                    frame_len: u64,
+                },
                 Invalid,
             }
 
@@ -1210,35 +1220,68 @@ impl<'a> WalReader<'a> {
                 if let Some(e) = payload_format_error(&name, payload) {
                     return Err(e);
                 }
-                let record = decode_record(payload)
+                let frame = decode_wal_frame(payload)
                     .map_err(|reason| corrupted_at(&name, pos, format!("record: {reason}")))?;
                 Ok(DecodedFrame::Valid {
-                    record: Box::new(record),
+                    frame: Box::new(frame),
                     frame_len: (FRAME_HEADER + plen) as u64,
                 })
             })?;
 
             match decoded {
-                DecodedFrame::Valid { record, frame_len } => {
-                    let ts = record.commit_ts();
-                    if ts != seg.seg_next {
-                        return Err(corrupted_at(
-                            &name,
-                            pos,
-                            format!("record {ts}, expected {}", seg.seg_next),
-                        ));
+                DecodedFrame::Valid { frame, frame_len } => match *frame {
+                    WalFrame::Single(record) => {
+                        let ts = record.commit_ts();
+                        if ts != seg.seg_next {
+                            return Err(corrupted_at(
+                                &name,
+                                pos,
+                                format!("record {ts}, expected {}", seg.seg_next),
+                            ));
+                        }
+                        seg.seg_next = ts.next();
+                        seg.pos = pos + frame_len;
+                        if ts > after {
+                            self.expected = ts.next();
+                            return Ok(FrameStep::Entry(Box::new(WalEntry {
+                                record,
+                                file: name,
+                                offset: pos,
+                            })));
+                        }
                     }
-                    seg.seg_next = ts.next();
-                    seg.pos = pos + frame_len;
-                    if ts > after {
-                        self.expected = ts.next();
-                        return Ok(FrameStep::Entry(Box::new(WalEntry {
-                            record: *record,
-                            file: name,
+                    WalFrame::Pair(cat, commit) => {
+                        let cat_ts = cat.commit_ts;
+                        let commit_ts = commit.commit_ts;
+                        if cat_ts != seg.seg_next {
+                            return Err(corrupted_at(
+                                &name,
+                                pos,
+                                format!("record {cat_ts}, expected {}", seg.seg_next),
+                            ));
+                        }
+                        seg.seg_next = commit_ts.next();
+                        seg.pos = pos + frame_len;
+                        let commit_entry = Box::new(WalEntry {
+                            record: Record::Commit(commit),
+                            file: name.clone(),
                             offset: pos,
-                        })));
+                        });
+                        if cat_ts > after {
+                            self.expected = cat_ts.next();
+                            self.pending = Some(commit_entry);
+                            return Ok(FrameStep::Entry(Box::new(WalEntry {
+                                record: Record::Catalog(cat),
+                                file: name,
+                                offset: pos,
+                            })));
+                        }
+                        if commit_ts > after {
+                            self.expected = commit_ts.next();
+                            return Ok(FrameStep::Entry(commit_entry));
+                        }
                     }
-                }
+                },
                 DecodedFrame::Invalid => {
                     let last_ts = Timestamp::new(seg.seg_next.get().saturating_sub(1));
                     if last
@@ -1269,12 +1312,16 @@ impl<'a> WalReader<'a> {
     pub fn count_remaining_frames(&mut self) -> Result<(u64, Option<Timestamp>)> {
         self.done = true;
         let (mut count, mut last) = (0u64, None::<Timestamp>);
+        if let Some(p) = self.pending.take() {
+            count += 1;
+            last = last.max(Some(p.record.commit_ts()));
+        }
         if let Some(mut seg) = self.active.take() {
             let header = seg.header;
             let mut pos = seg.pos;
             seg.win.with(|w| {
-                while let Some((ts, len)) = frame_ts_at_window(w, pos, &header)? {
-                    count += 1;
+                while let Some((n, ts, len)) = frame_ts_at_window(w, pos, &header)? {
+                    count += n;
                     last = last.max(Some(ts));
                     pos += len;
                 }
@@ -1291,8 +1338,8 @@ impl<'a> WalReader<'a> {
                 continue;
             };
             let mut pos = HEADER_LEN as u64;
-            while let Some((ts, len)) = frame_ts_at_window(&mut win, pos, &header)? {
-                count += 1;
+            while let Some((n, ts, len)) = frame_ts_at_window(&mut win, pos, &header)? {
+                count += n;
                 last = last.max(Some(ts));
                 pos += len;
             }
@@ -1301,13 +1348,13 @@ impl<'a> WalReader<'a> {
     }
 }
 
-/// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record
-/// beyond its timestamp (at payload offset 3).
+/// The record count, last record timestamp, and total length of a CRC-valid frame at `pos`,
+/// without decoding the record beyond its kind byte (offset 1) and timestamp (offset 3).
 fn frame_ts_at_window(
     win: &mut SegmentWindow<'_>,
     pos: u64,
     header: &SegmentHeader,
-) -> Result<Option<(Timestamp, u64)>> {
+) -> Result<Option<(u64, Timestamp, u64)>> {
     let Some((plen, _)) = win.checked_frame_at(pos, header)? else {
         return Ok(None);
     };
@@ -1315,8 +1362,11 @@ fn frame_ts_at_window(
     let Some(ts_bytes) = payload.get(3..11) else {
         return Ok(None);
     };
-    let ts = u64::from_le_bytes(ts_bytes.try_into().expect("8 bytes"));
-    Ok(Some((Timestamp::new(ts), (FRAME_HEADER + plen) as u64)))
+    let ts = Timestamp::new(u64::from_le_bytes(ts_bytes.try_into().expect("8 bytes")));
+    if payload.get(1) == Some(&crate::codec::KIND_CATALOG_AND_COMMIT) {
+        return Ok(Some((2, ts.next(), (FRAME_HEADER + plen) as u64)));
+    }
+    Ok(Some((1, ts, (FRAME_HEADER + plen) as u64)))
 }
 
 /// Sub-buckets per power of two of [`SyncStats`]'s histogram.
@@ -1833,10 +1883,39 @@ impl WalWriter {
                 size: payload.len(),
             });
         }
-        self.write(&payload, record.commit_ts()).map_err(|_| {
+        let ts = record.commit_ts();
+        self.write(&payload, ts, ts).map_err(|_| {
             self.shared.fail();
             Error::CommitOutcomeUnknown
         })
+    }
+
+    /// Appends an atomic `(CatalogRecord, CommitRecord)` pair in a single CRC32C-protected WAL
+    /// frame (`KIND_CATALOG_AND_COMMIT`, `ADR-0060`) and syncs it durably.
+    ///
+    /// # Errors
+    ///
+    /// As [`WalWriter::append`].
+    pub fn append_pair(&mut self, cat: &CatalogRecord, commit: &CommitRecord) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        let payload = encode_catalog_and_commit(cat, commit);
+        if payload.len() > MAX_RECORD {
+            return Err(Error::TransactionTooLarge {
+                size: payload.len(),
+            });
+        }
+        self.write(&payload, cat.commit_ts, commit.commit_ts)
+            .map_err(|_| {
+                self.shared.fail();
+                Error::CommitOutcomeUnknown
+            })?;
+        let took = self
+            .shared
+            .sync(self.handle.as_ref(), self.appended_through)?;
+        self.last.sync += took;
+        Ok(())
     }
 
     /// Advances the WAL past `synced_ts` (made durable directly in the manifest, e.g. by a bulk
@@ -1945,7 +2024,7 @@ impl WalWriter {
         self.shared.spares_used.load(Ordering::Relaxed)
     }
 
-    fn write(&mut self, payload: &[u8], commit_ts: Timestamp) -> Result<()> {
+    fn write(&mut self, payload: &[u8], first_ts: Timestamp, last_ts: Timestamp) -> Result<()> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
         let rollover = self.frames > 0 && self.len + framed_len > self.current_segment_size;
         let mut synced = Duration::ZERO;
@@ -1957,7 +2036,7 @@ impl WalWriter {
             synced = self
                 .shared
                 .sync(self.handle.as_ref(), self.appended_through)?;
-            self.next_segment(commit_ts)?;
+            self.next_segment(first_ts)?;
         }
         // Framed after a rollover: the CRC carries the salt of the segment it goes into.
         let framed = self.header.frame(payload, self.synced_through());
@@ -1968,7 +2047,7 @@ impl WalWriter {
             sync: synced,
             rollover,
         };
-        self.appended_through = commit_ts;
+        self.appended_through = last_ts;
         self.len += framed.len() as u64;
         self.frames += 1;
         self.appended
@@ -4494,6 +4573,87 @@ mod review_b4_tests {
         let (remaining, last_ts) = reader2.count_remaining_frames().unwrap();
         assert_eq!(remaining, 5); // frames 2..=6 before torn frame 7
         assert_eq!(last_ts, Some(Timestamp::new(6)));
+    }
+
+    #[test]
+    fn paired_catalog_and_commit_frame_atomic_tear_rollover_and_count_remaining() {
+        use crate::record::{CatalogChange, MutationOp, RowMutation};
+        use rizzdb_core::{
+            CatalogVersion, ColumnDef, DataType, Row, RowId, TableConstraints, TableDef, TableId,
+            TableStorage, TxnId, Value,
+        };
+
+        let sim: Arc<dyn Vfs> = Arc::new(SimVfs::new(1));
+        let def = TableDef {
+            id: TableId::new(0),
+            name: "paired".to_owned(),
+            columns: vec![ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![rizzdb_core::ColumnId::ZERO],
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: TableConstraints::default(),
+        };
+        let cat = CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateTable(def.clone()),
+        };
+        let commit = CommitRecord {
+            commit_ts: Timestamp::new(2),
+            txn_id: TxnId::new(1),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: TableId::new(0),
+                row_id: RowId::new(0),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(42)])),
+            }],
+        };
+
+        let mut writer = WalWriter::create(Arc::clone(&sim), Timestamp::new(1), 1).unwrap();
+        writer.append_pair(&cat, &commit).unwrap();
+        writer.sync_point().unwrap().sync().unwrap();
+
+        // Reading back yields Catalog(1) followed by Commit(2) in order.
+        let mut reader = WalReader::new(&*sim, Timestamp::ZERO).unwrap();
+        let e1 = reader.next_entry().unwrap().unwrap();
+        let e2 = reader.next_entry().unwrap().unwrap();
+        assert_eq!(e1.record, Record::Catalog(cat.clone()));
+        assert_eq!(e2.record, Record::Commit(commit.clone()));
+        assert!(reader.next_entry().unwrap().is_none());
+
+        // `count_remaining_frames` accounts for BOTH records and `last_lost == Timestamp(2)`.
+        let mut reader_cnt = WalReader::new(&*sim, Timestamp::ZERO).unwrap();
+        let (cnt, last) = reader_cnt.count_remaining_frames().unwrap();
+        assert_eq!(cnt, 2);
+        assert_eq!(last, Some(Timestamp::new(2)));
+
+        // Truncating ANY byte inside the single paired frame recovers ZERO records (never partial).
+        let segs = list_segments(&*sim).unwrap();
+        assert_eq!(segs.len(), 1);
+        let seg_name = &segs[0].1;
+        let full_bytes = {
+            let f = sim.open_read(seg_name).unwrap();
+            let len = f.len().unwrap() as usize;
+            f.read_at(0, len).unwrap()
+        };
+        assert!(full_bytes.len() > HEADER_LEN + FRAME_HEADER);
+        for cut in (HEADER_LEN + 1)..full_bytes.len() {
+            let torn = SimVfs::new(cut as u64);
+            let mut f = torn.create(seg_name).unwrap();
+            f.append(&full_bytes[..cut]).unwrap();
+            f.sync_data().unwrap();
+            let mut r = WalReader::new(&torn, Timestamp::ZERO).unwrap();
+            assert!(
+                r.next_entry().unwrap().is_none(),
+                "torn paired frame at byte {cut}/{} must yield 0 records",
+                full_bytes.len()
+            );
+            assert!(r.torn_tail());
+        }
     }
 }
 

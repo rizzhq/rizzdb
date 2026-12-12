@@ -317,6 +317,7 @@ impl EngineInner {
                     history,
                     queue: std::collections::VecDeque::new(),
                     catalog: catalog.clone(),
+                    staged_unique_building: std::collections::HashMap::new(),
                 }),
                 visible_ts: AtomicU64::new(visible),
                 assigned_ts: AtomicU64::new(visible),

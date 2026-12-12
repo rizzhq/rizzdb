@@ -6,7 +6,7 @@ use rizzdb_core::{
     RowId, TableDef, TableId, Value,
 };
 use rizzdb_sql::ParsedForeignKey;
-use rizzdb_txn::{Engine, Txn};
+use rizzdb_txn::Txn;
 
 use super::{CompiledTableConstraints, live_col_ci};
 
@@ -35,9 +35,9 @@ fn sorted_cols(cols: &[ColumnId]) -> Vec<ColumnId> {
 }
 
 /// Validates and resolves all `FOREIGN KEY` clauses of a `CREATE TABLE` statement against the
-/// catalog snapshot (or the new table itself for self-referencing constraints).
+/// transaction's effective catalog (or the new table itself for self-referencing constraints).
 pub(super) fn resolve_create_table_fks(
-    engine: &Engine,
+    ro: &Txn<'_>,
     table_name: &str,
     columns: &[ColumnDef],
     pk_ids: &[ColumnId],
@@ -47,7 +47,6 @@ pub(super) fn resolve_create_table_fks(
     if parsed_fks.is_empty() {
         return Ok(Vec::new());
     }
-    let ro = engine.begin_read_only();
     let pk_sorted = sorted_cols(pk_ids);
     let mut out = Vec::with_capacity(parsed_fks.len());
 

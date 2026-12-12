@@ -747,7 +747,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::CardinalityViolation { .. } => "21000",
         Error::InvalidSavepoint { .. } => "3B001",
         Error::NoActiveTransaction => "25P01",
-        Error::WriteConflict { .. } => "40001",
+        Error::WriteConflict { .. } | Error::SchemaChanged { .. } => "40001",
         Error::MemoryBudgetExceeded { .. } => "53200",
         Error::QueryCancelled { .. } => "57014",
         Error::PermissionDenied { .. } => "42501",

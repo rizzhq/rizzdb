@@ -1075,9 +1075,10 @@ impl Connection {
     /// Executes a SQL statement on this connection.
     ///
     /// Supports SQL transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
-    /// `ROLLBACK TO SAVEPOINT`). If an explicit transaction is active, DML and `SELECT` run
-    /// inside it; otherwise each statement auto-commits. DDL statements are rejected while inside
-    /// an explicit transaction.
+    /// `ROLLBACK TO SAVEPOINT`). If an explicit transaction is active, `SELECT`, DML, and catalog
+    /// DDL (`CREATE`/`DROP`/`ALTER`) run transactionally inside it (rolled back on `ROLLBACK` or
+    /// `ROLLBACK TO SAVEPOINT`); otherwise each statement auto-commits. Maintenance statements
+    /// (`CHECKPOINT`, `COMPACT`) are rejected inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         let engine = self.engine()?;
         let first_word = sql.split_whitespace().next().unwrap_or("");

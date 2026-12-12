@@ -29,3 +29,4 @@ mod read_errors;
 mod recovery_v2;
 mod storage_policy;
 mod touched_apply;
+mod transactional_ddl;

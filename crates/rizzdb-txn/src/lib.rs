@@ -154,6 +154,10 @@ pub(crate) struct CommitSection {
     /// before the cell. The publish step and the sequence step's schema check read it, never
     /// the transaction's own snapshot.
     pub catalog: Arc<CatalogSnapshot>,
+    /// Existing tables currently finishing a synchronous transactional `CREATE UNIQUE INDEX`
+    /// backfill after WAL commit (`ADR-0060`): concurrent writers to these tables receive
+    /// `SchemaChanged` until the backfill completes so no duplicate can race `Phase::Flag`.
+    pub staged_unique_building: std::collections::HashMap<TableId, usize>,
 }
 
 impl CommitSection {

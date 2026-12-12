@@ -55,10 +55,14 @@ pub const CATALOG_KIND_VERSION_7: u8 = 7;
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
 pub const KIND_CATALOG: u8 = 2;
+/// Record kind tag of an atomic mixed catalog + commit WAL frame (ADR-0060).
+pub const KIND_CATALOG_AND_COMMIT: u8 = 3;
+/// Version 1 of [`KIND_CATALOG_AND_COMMIT`].
+pub const MIXED_KIND_VERSION_1: u8 = 1;
 
 /// Whether `(kind, kind_version)` is a known WAL record kind and version.
 pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
-    kind_version == KIND_VERSION
+    (matches!(kind, KIND_COMMIT | KIND_CATALOG) && kind_version == KIND_VERSION)
         || (kind == KIND_CATALOG
             && matches!(
                 kind_version,
@@ -69,6 +73,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_6
                     | CATALOG_KIND_VERSION_7
             ))
+        || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }
 
 /// A decoding failure, with a short reason.
@@ -1675,6 +1680,94 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     };
     r.finish()?;
     Ok(record)
+}
+
+/// Decoded contents of one WAL frame payload (`ADR-0060`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalFrame {
+    /// A single `Commit` or `Catalog` WAL record.
+    Single(Record),
+    /// An atomic mixed transactional DDL + DML pair committed in one CRC32C WAL frame:
+    /// `cat` at `commit_ts = T`, followed by `commit` at `commit_ts = T + 1` with
+    /// `commit.catalog_version == cat.catalog_version`.
+    Pair(CatalogRecord, CommitRecord),
+}
+
+impl WalFrame {
+    /// First commit timestamp carried by this frame.
+    pub fn first_ts(&self) -> Timestamp {
+        match self {
+            WalFrame::Single(r) => r.commit_ts(),
+            WalFrame::Pair(cat, _) => cat.commit_ts,
+        }
+    }
+}
+
+/// Encodes a `(CatalogRecord, CommitRecord)` pair into a single atomic WAL frame payload
+/// (`KIND_CATALOG_AND_COMMIT`, `ADR-0060`).
+pub fn encode_catalog_and_commit(cat: &CatalogRecord, commit: &CommitRecord) -> Vec<u8> {
+    let cat_bytes = encode_record(&Record::Catalog(cat.clone()));
+    let commit_bytes = encode_record(&Record::Commit(commit.clone()));
+    let mut w = Writer::default();
+    w.u8(FORMAT_VERSION);
+    w.u8(KIND_CATALOG_AND_COMMIT);
+    w.u8(MIXED_KIND_VERSION_1);
+    w.u64(cat.commit_ts.get());
+    w.len(cat_bytes.len());
+    w.raw(&cat_bytes);
+    w.len(commit_bytes.len());
+    w.raw(&commit_bytes);
+    w.into_bytes()
+}
+
+/// Decodes one WAL frame payload into either a single record or an atomic catalog+commit pair.
+pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
+    if data.get(1) != Some(&KIND_CATALOG_AND_COMMIT) {
+        return decode_record(data).map(WalFrame::Single);
+    }
+    let mut r = Reader::new(data);
+    let version = r.u8()?;
+    if version != FORMAT_VERSION {
+        return Err(format!("unknown format version {version}"));
+    }
+    let kind = r.u8()?;
+    let kind_version = r.u8()?;
+    if !is_known_kind_version(kind, kind_version) {
+        return Err(format!(
+            "unknown version {kind_version} of record kind {kind}"
+        ));
+    }
+    let header_ts = Timestamp::new(r.u64()?);
+    let cat_len = r.u32()? as usize;
+    let cat_slice = r.bytes(cat_len)?;
+    let commit_len = r.u32()? as usize;
+    let commit_slice = r.bytes(commit_len)?;
+    r.finish()?;
+    let Record::Catalog(cat) = decode_record(cat_slice)? else {
+        return Err("mixed frame first payload must be a catalog record".to_owned());
+    };
+    let Record::Commit(commit) = decode_record(commit_slice)? else {
+        return Err("mixed frame second payload must be a commit record".to_owned());
+    };
+    if cat.commit_ts != header_ts {
+        return Err(format!(
+            "mixed frame header ts {header_ts} differs from catalog ts {}",
+            cat.commit_ts
+        ));
+    }
+    if commit.commit_ts != cat.commit_ts.next() {
+        return Err(format!(
+            "mixed frame commit ts {} does not follow catalog ts {}",
+            commit.commit_ts, cat.commit_ts
+        ));
+    }
+    if commit.catalog_version != cat.catalog_version {
+        return Err(format!(
+            "mixed frame commit catalog_version {} differs from catalog {}",
+            commit.catalog_version, cat.catalog_version
+        ));
+    }
+    Ok(WalFrame::Pair(cat, commit))
 }
 
 #[cfg(test)]
