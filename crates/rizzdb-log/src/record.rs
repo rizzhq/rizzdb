@@ -35,6 +35,12 @@ impl Record {
             Record::Catalog(c) => {
                 let change = match &c.change {
                     CatalogChange::CreateTable(d) => format!("create table {} {:?}", d.id, d.name),
+                    CatalogChange::CreateTableWithIndexes { table, indexes } => format!(
+                        "create table {} {:?} with {} index(es)",
+                        table.id,
+                        table.name,
+                        indexes.len()
+                    ),
                     CatalogChange::CreateIndex(d) => {
                         format!("create index {} {:?} on table {}", d.id, d.name, d.table)
                     }
@@ -115,6 +121,14 @@ pub struct CatalogRecord {
 pub enum CatalogChange {
     /// Create a table.
     CreateTable(TableDef),
+    /// Create a table together with one or more initially-ready ordered indexes atomically
+    /// (change tag 11, catalog record version 6; ADR-0056 amendment).
+    CreateTableWithIndexes {
+        /// The table definition.
+        table: TableDef,
+        /// Attached ordered indexes created ready on the empty table.
+        indexes: Vec<IndexDef>,
+    },
     /// Create an index: a bitmap index (ADR-0008) or an ordered index (ADR-0029).
     CreateIndex(IndexDef),
     /// Drop an index of either kind (change tag 6; ADR-0030).

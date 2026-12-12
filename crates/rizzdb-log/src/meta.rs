@@ -162,6 +162,22 @@ impl DurableMeta {
                             },
                         );
                     }
+                    CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                        self.tables.insert(
+                            table.id,
+                            TableMeta {
+                                def: table.clone(),
+                                created_at: ts,
+                                next_sequence: 0,
+                            },
+                        );
+                        for idx in indexes {
+                            self.indexes.insert(idx.id, (idx.clone(), ts));
+                            if idx.is_ordered() {
+                                self.lifecycle.index_ready.insert(idx.id, ts);
+                            }
+                        }
+                    }
                     CatalogChange::CreateIndex(def) => {
                         self.indexes.insert(def.id, (def.clone(), ts));
                     }
@@ -347,6 +363,54 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                         return Err(format!("table {:?} exists", def.name));
                     }
                     def.validate().map_err(|e| e.to_string())
+                }
+                CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                    let next_id = u32::try_from(view.table_count())
+                        .map_err(|_| "too many tables".to_owned())?;
+                    if table.id != TableId::new(next_id) {
+                        return Err(format!("table id {}, expected {next_id}", table.id));
+                    }
+                    if view.has_table_named(&table.name) {
+                        return Err(format!("table {:?} exists", table.name));
+                    }
+                    table.validate().map_err(|e| e.to_string())?;
+                    if indexes.is_empty() {
+                        return Err(
+                            "CreateTableWithIndexes must include at least one index".to_owned()
+                        );
+                    }
+                    let base_idx = view.indexes().len();
+                    let lifecycle = view.lifecycle();
+                    let mut seen_names = std::collections::BTreeSet::new();
+                    for (offset, idx) in indexes.iter().enumerate() {
+                        let expected_idx = u32::try_from(base_idx + offset)
+                            .map_err(|_| "too many indexes".to_owned())?;
+                        if idx.id != IndexId::new(expected_idx) {
+                            return Err(format!("index id {}, expected {expected_idx}", idx.id));
+                        }
+                        if idx.table != table.id {
+                            return Err(format!(
+                                "index {} belongs to table {}, expected {}",
+                                idx.id, idx.table, table.id
+                            ));
+                        }
+                        if !idx.is_ordered() {
+                            return Err(format!(
+                                "CreateTableWithIndexes index {} must be an ordered index",
+                                idx.id
+                            ));
+                        }
+                        idx.validate(table).map_err(|e| e.to_string())?;
+                        if !seen_names.insert(idx.name.as_str())
+                            || view.indexes().iter().any(|(id, (existing, _))| {
+                                existing.name == idx.name
+                                    && !lifecycle.index_dropped.contains_key(id)
+                            })
+                        {
+                            return Err(format!("index {:?} exists", idx.name));
+                        }
+                    }
+                    Ok(())
                 }
                 CatalogChange::CreateIndex(def) => validate_index(view, def, None),
                 CatalogChange::AlterTable { table, change } => {

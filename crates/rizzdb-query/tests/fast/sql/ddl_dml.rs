@@ -3455,3 +3455,165 @@ fn upsert_proposed_row_validation_and_cardinality_matches_postgres() {
         assert_eq!(rs.to_rows(), vec![vec![Value::Int64(7), Value::Int64(70)]]);
     }
 }
+
+#[test]
+fn create_table_unique_collision_is_atomic_with_and_without_if_not_exists() {
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4321));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE existing_t (id BIGINT PRIMARY KEY, k TEXT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX shared_u_name ON existing_t (k)").unwrap();
+
+        // Collision on 1st UNIQUE constraint name fails with TableExists (42P07) and leaves no
+        // visible table or stray 2nd unique index.
+        let err1 = execute_sql(
+            &engine,
+            "CREATE TABLE ghost1 (\
+                id BIGINT PRIMARY KEY, \
+                a TEXT NOT NULL, \
+                b TEXT NOT NULL, \
+                CONSTRAINT shared_u_name UNIQUE (a), \
+                CONSTRAINT ghost1_b_u UNIQUE (b)\
+            )",
+        );
+        assert!(matches!(err1, Err(Error::TableExists { .. })), "{err1:?}");
+        assert!(matches!(
+            execute_sql(&engine, "SELECT * FROM ghost1"),
+            Err(Error::UnknownTableName { .. })
+        ));
+        assert!(engine.begin_read_only().index("ghost1_b_u").is_none());
+
+        // Retrying with IF NOT EXISTS STILL fails with TableExists (does NOT silently succeed or
+        // allow duplicates into a half-created table).
+        let err1_ine = execute_sql(
+            &engine,
+            "CREATE TABLE IF NOT EXISTS ghost1 (\
+                id BIGINT PRIMARY KEY, \
+                a TEXT NOT NULL, \
+                CONSTRAINT shared_u_name UNIQUE (a)\
+            )",
+        );
+        assert!(
+            matches!(err1_ine, Err(Error::TableExists { .. })),
+            "{err1_ine:?}"
+        );
+        assert!(matches!(
+            execute_sql(&engine, "SELECT * FROM ghost1"),
+            Err(Error::UnknownTableName { .. })
+        ));
+
+        // Collision on 2nd UNIQUE constraint name also leaves neither table nor 1st index.
+        let err2 = execute_sql(
+            &engine,
+            "CREATE TABLE ghost2 (\
+                id BIGINT PRIMARY KEY, \
+                a TEXT NOT NULL, \
+                b TEXT NOT NULL, \
+                CONSTRAINT ghost2_a_u UNIQUE (a), \
+                CONSTRAINT shared_u_name UNIQUE (b)\
+            )",
+        );
+        assert!(matches!(err2, Err(Error::TableExists { .. })), "{err2:?}");
+        assert!(matches!(
+            execute_sql(&engine, "SELECT * FROM ghost2"),
+            Err(Error::UnknownTableName { .. })
+        ));
+        assert!(engine.begin_read_only().index("ghost2_a_u").is_none());
+
+        // Duplicate explicit UNIQUE constraint names within the same CREATE TABLE also fail
+        // atomically.
+        let err_dup = execute_sql(
+            &engine,
+            "CREATE TABLE ghost3 (\
+                id BIGINT PRIMARY KEY, \
+                a TEXT NOT NULL, \
+                b TEXT NOT NULL, \
+                CONSTRAINT dup_u UNIQUE (a), \
+                CONSTRAINT dup_u UNIQUE (b)\
+            )",
+        );
+        assert!(
+            matches!(err_dup, Err(Error::TableExists { .. })),
+            "{err_dup:?}"
+        );
+        assert!(matches!(
+            execute_sql(&engine, "SELECT * FROM ghost3"),
+            Err(Error::UnknownTableName { .. })
+        ));
+
+        // Valid CREATE TABLE with multiple UNIQUE constraints (plus keyless table with UNIQUE)
+        // enforces every constraint immediately and survives reopen.
+        execute_sql(
+            &engine,
+            "CREATE TABLE good_t (\
+                id BIGINT PRIMARY KEY, \
+                a TEXT NOT NULL, \
+                b TEXT NOT NULL, \
+                CONSTRAINT good_a_u UNIQUE (a), \
+                CONSTRAINT good_b_u UNIQUE (b)\
+            )",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO good_t VALUES (1, 'a1', 'b1')").unwrap();
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO good_t VALUES (2, 'a1', 'b2')"),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO good_t VALUES (3, 'a3', 'b1')"),
+            Err(Error::UniqueViolation { .. })
+        ));
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE good_keyless (code TEXT NOT NULL UNIQUE, val INT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO good_keyless VALUES ('k1', 1)").unwrap();
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO good_keyless VALUES ('k1', 2)"),
+            Err(Error::UniqueViolation { .. })
+        ));
+
+        // IF NOT EXISTS on an already-existing table is a clean no-op.
+        execute_sql(
+            &engine,
+            "CREATE TABLE IF NOT EXISTS good_t (id BIGINT PRIMARY KEY, CONSTRAINT shared_u_name UNIQUE (id))",
+        )
+        .unwrap();
+
+        // Reopen and verify failed ghosts stayed absent while `good_t` and `good_keyless` still
+        // enforce all UNIQUE constraints.
+        drop(engine);
+        let reopened = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        assert!(matches!(
+            execute_sql(&reopened, "SELECT * FROM ghost1"),
+            Err(Error::UnknownTableName { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&reopened, "SELECT * FROM ghost2"),
+            Err(Error::UnknownTableName { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&reopened, "INSERT INTO good_t VALUES (4, 'a1', 'b4')"),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&reopened, "INSERT INTO good_t VALUES (5, 'a5', 'b1')"),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&reopened, "INSERT INTO good_keyless VALUES ('k1', 3)"),
+            Err(Error::UniqueViolation { .. })
+        ));
+    }
+}

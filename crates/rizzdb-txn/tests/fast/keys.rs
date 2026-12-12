@@ -967,3 +967,236 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
     assert_eq!(remapped_fk.columns, vec![ColumnId::new(1)]);
     assert_eq!(remapped_fk.parent_columns, vec![ColumnId::new(0)]);
 }
+
+/// Verifies that `Engine::create_table_with_unique_indexes` publishes a table and all its unique
+/// indexes atomically: index-name collisions leave neither table nor stray indexes, WAL write/sync
+/// failure injection + reopen leaves either the complete table + all ready unique indexes or
+/// neither, and concurrent readers/writers never observe the table before all unique indexes are
+/// ready and enforced (`ADR-0056` amendment).
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(4317);
+        let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let engine = Arc::new(Engine::create(Arc::clone(&shared), config(storage)).unwrap());
+
+        let (base_id, _) = engine
+            .create_table(TableDefInput {
+                name: "base".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "k".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (taken_idx, _) = engine
+            .create_ordered_index("taken_u", base_id, vec![ColumnId::new(1)], true)
+            .unwrap();
+        while engine.build_step(taken_idx) != rizzdb_txn::Step::Done {}
+
+        let make_input = |name: &str| TableDefInput {
+            name: name.to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "a".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "b".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        };
+
+        // 1. Collision on the 1st unique index leaves neither table nor stray indexes (even with
+        //    `if_not_exists = true`).
+        assert_eq!(
+            engine.create_table_with_unique_indexes(
+                make_input("t_first"),
+                None,
+                Default::default(),
+                vec![
+                    ("taken_u".to_owned(), vec![ColumnId::new(1)]),
+                    ("t_first_b_u".to_owned(), vec![ColumnId::new(2)]),
+                ],
+                true,
+            ),
+            Err(Error::TableExists {
+                name: "taken_u".to_owned()
+            })
+        );
+        let ro = engine.begin_read_only();
+        assert!(ro.table("t_first").is_err());
+        assert!(ro.index("t_first_b_u").is_none());
+        drop(ro);
+
+        // 2. Collision on the 2nd unique index leaves neither table nor the 1st unique index.
+        assert_eq!(
+            engine.create_table_with_unique_indexes(
+                make_input("t_second"),
+                None,
+                Default::default(),
+                vec![
+                    ("t_second_a_u".to_owned(), vec![ColumnId::new(1)]),
+                    ("taken_u".to_owned(), vec![ColumnId::new(2)]),
+                ],
+                false,
+            ),
+            Err(Error::TableExists {
+                name: "taken_u".to_owned()
+            })
+        );
+        let ro = engine.begin_read_only();
+        assert!(ro.table("t_second").is_err());
+        assert!(ro.index("t_second_a_u").is_none());
+        drop(ro);
+
+        // 3. Concurrent observer during publication: the moment the table becomes visible, BOTH
+        //    unique indexes are already ready and duplicate writes are rejected immediately.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let obs_engine = Arc::clone(&engine);
+        let obs_stop = Arc::clone(&stop);
+        let observer = std::thread::spawn(move || {
+            while !obs_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let mut tx = obs_engine.begin();
+                if let Ok(tid) = tx.table("t_live") {
+                    let ready = tx.ready_unique_indexes_of(tid);
+                    assert_eq!(
+                        ready.len(),
+                        2,
+                        "{storage:?}: visible table must expose both ready unique indexes immediately"
+                    );
+                    tx.insert(
+                        tid,
+                        Row::new(vec![Value::Int64(1), Value::text("x"), Value::text("y")]),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        tx.insert(
+                            tid,
+                            Row::new(vec![Value::Int64(2), Value::text("x"), Value::text("z")]),
+                        ),
+                        Err(Error::UniqueViolation { .. })
+                    ));
+                    assert!(matches!(
+                        tx.insert(
+                            tid,
+                            Row::new(vec![Value::Int64(3), Value::text("w"), Value::text("y")]),
+                        ),
+                        Err(Error::UniqueViolation { .. })
+                    ));
+                    tx.abort();
+                    break;
+                }
+                tx.abort();
+                std::thread::yield_now();
+            }
+        });
+        let (live_id, _) = engine
+            .create_table_with_unique_indexes(
+                make_input("t_live"),
+                None,
+                Default::default(),
+                vec![
+                    ("t_live_a_u".to_owned(), vec![ColumnId::new(1)]),
+                    ("t_live_b_u".to_owned(), vec![ColumnId::new(2)]),
+                ],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        observer.join().unwrap();
+
+        // `if_not_exists = true` returns `Ok(None)` when the table itself already exists.
+        assert_eq!(
+            engine
+                .create_table_with_unique_indexes(
+                    make_input("t_live"),
+                    None,
+                    Default::default(),
+                    vec![("taken_u".to_owned(), vec![ColumnId::new(1)])],
+                    true,
+                )
+                .unwrap(),
+            None
+        );
+
+        // 4. WAL write failure injection: failed `create_table_with_unique_indexes` leaves neither
+        //    the failed table nor any of its indexes after reopen, while `t_live` + its 2 unique
+        //    indexes survive intact and enforce uniqueness after reopen + checkpoint.
+        vfs.fail_writes(1.0);
+        let fail_res = engine.create_table_with_unique_indexes(
+            make_input("t_failed_wal"),
+            None,
+            Default::default(),
+            vec![
+                ("t_failed_a_u".to_owned(), vec![ColumnId::new(1)]),
+                ("t_failed_b_u".to_owned(), vec![ColumnId::new(2)]),
+            ],
+            false,
+        );
+        assert!(matches!(fail_res, Err(Error::CommitOutcomeUnknown)));
+        drop(engine);
+
+        vfs.fail_writes(0.0);
+        let reopened = Engine::open(Arc::clone(&shared), config(storage)).unwrap();
+        {
+            let ro = reopened.begin_read_only();
+            assert!(ro.table("t_failed_wal").is_err());
+            assert!(ro.index("t_failed_a_u").is_none());
+            assert!(ro.index("t_failed_b_u").is_none());
+            assert_eq!(ro.table("t_live").unwrap(), live_id);
+            assert_eq!(ro.ready_unique_indexes_of(live_id).len(), 2);
+        }
+        let mut tx = reopened.begin();
+        tx.insert(
+            live_id,
+            Row::new(vec![Value::Int64(1), Value::text("x"), Value::text("y")]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let mut tx2 = reopened.begin();
+        assert!(matches!(
+            tx2.insert(
+                live_id,
+                Row::new(vec![Value::Int64(2), Value::text("x"), Value::text("z")]),
+            ),
+            Err(Error::UniqueViolation { .. })
+        ));
+        tx2.abort();
+
+        // Checkpoint + reopen preserves the atomic v6 catalog record cleanly.
+        reopened.checkpoint_flushing().unwrap();
+        drop(reopened);
+        let after_ckpt = Engine::open(Arc::clone(&shared), config(storage)).unwrap();
+        let mut tx3 = after_ckpt.begin();
+        assert_eq!(tx3.ready_unique_indexes_of(live_id).len(), 2);
+        assert!(matches!(
+            tx3.insert(
+                live_id,
+                Row::new(vec![Value::Int64(3), Value::text("w"), Value::text("y")]),
+            ),
+            Err(Error::UniqueViolation { .. })
+        ));
+        tx3.abort();
+    }
+}

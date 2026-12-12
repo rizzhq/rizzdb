@@ -41,6 +41,11 @@ pub const CATALOG_KIND_VERSION_4: u8 = 4;
 /// (`key_count == 0`). Written only when `primary_key` is empty, keeping v1–v4 records
 /// byte-identical for tables with a primary key.
 pub const CATALOG_KIND_VERSION_5: u8 = 5;
+/// Version 6 of the catalog record kind (ADR-0056 amendment): adds change tag 11
+/// (`CreateTableWithIndexes`) to persist a table together with its initially-ready ordered unique
+/// indexes in one atomic WAL frame. Written only for `CreateTableWithIndexes`, keeping v1–v5
+/// records byte-identical.
+pub const CATALOG_KIND_VERSION_6: u8 = 6;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -56,6 +61,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_3
                     | CATALOG_KIND_VERSION_4
                     | CATALOG_KIND_VERSION_5
+                    | CATALOG_KIND_VERSION_6
             ))
 }
 
@@ -1207,6 +1213,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let with_indexes = matches!(&c.change, CatalogChange::CreateTableWithIndexes { .. });
             let keyless = matches!(
                 &c.change,
                 CatalogChange::CreateTable(d) if !d.has_primary_key()
@@ -1218,7 +1225,9 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            w.u8(if keyless {
+            w.u8(if with_indexes {
+                CATALOG_KIND_VERSION_6
+            } else if keyless {
                 CATALOG_KIND_VERSION_5
             } else if has_fks {
                 CATALOG_KIND_VERSION_4
@@ -1243,6 +1252,16 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                         put_table_constraints(&mut w, &def.constraints, false);
                     } else if lsm {
                         w.u8(storage_tag(def.storage));
+                    }
+                }
+                CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                    w.u8(11);
+                    put_table_def(&mut w, table);
+                    w.u8(storage_tag(table.storage));
+                    put_table_constraints(&mut w, &table.constraints, true);
+                    w.len(indexes.len());
+                    for idx in indexes {
+                        put_index_def(&mut w, idx);
                     }
                 }
                 CatalogChange::CreateIndex(def) => {
@@ -1518,6 +1537,32 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                     index: IndexId::new(r.u32()?),
                     reason: r.str()?,
                 },
+                11 => {
+                    if kind_version < CATALOG_KIND_VERSION_6 {
+                        return Err(format!(
+                            "CreateTableWithIndexes requires catalog record version {CATALOG_KIND_VERSION_6}"
+                        ));
+                    }
+                    let mut table = get_table_def(&mut r)?;
+                    table.storage = match r.u8()? {
+                        1 => TableStorage::Reference,
+                        2 => TableStorage::Lsm,
+                        3 => TableStorage::Column,
+                        t => return Err(format!("invalid storage kind {t}")),
+                    };
+                    table.constraints = get_table_constraints(&mut r, true)?;
+                    let n_idx = r.count(12)?;
+                    if n_idx == 0 {
+                        return Err(
+                            "CreateTableWithIndexes must include at least one index".to_owned()
+                        );
+                    }
+                    let mut indexes = Vec::with_capacity(n_idx);
+                    for _ in 0..n_idx {
+                        indexes.push(get_index_def(&mut r)?);
+                    }
+                    CatalogChange::CreateTableWithIndexes { table, indexes }
+                }
                 // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
                 // are no longer catalog changes.
                 t @ (1 | 7) => {
@@ -2358,12 +2403,12 @@ mod tests {
         expected.extend_from_slice(&[3, 0, 0, 0, b'b', b'a', b'd']);
         assert_eq!(encode_record(&idx_failed), expected);
         assert_eq!(decode_record(&expected), Ok(idx_failed));
-        let mut unknown = head(11);
+        let mut unknown = head(12);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 11")
+                .contains("invalid catalog change tag 12")
         );
     }
 
@@ -2891,6 +2936,123 @@ mod tests {
         let mut downgraded = bytes.clone();
         downgraded[2] = CATALOG_KIND_VERSION_4;
         assert!(decode_record(&downgraded).is_err());
+        let mut truncated = bytes;
+        truncated.pop();
+        assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn catalog_v6_create_table_with_indexes_round_trip() {
+        let mut constraints = rizzdb_core::TableConstraints::default();
+        constraints
+            .default_exprs
+            .insert(ColumnId::new(1), "'u'".to_owned());
+        constraints.checks.push(CheckConstraint {
+            name: Some("c_pos".to_owned()),
+            expr: "id > 0".to_owned(),
+        });
+        constraints
+            .foreign_keys
+            .push(rizzdb_core::ForeignKeyConstraint {
+                name: Some("fk_parent".to_owned()),
+                columns: vec![ColumnId::new(0)],
+                parent_table: TableId::new(1),
+                parent_columns: vec![ColumnId::new(0)],
+                on_delete: rizzdb_core::ForeignKeyAction::Restrict,
+                on_update: rizzdb_core::ForeignKeyAction::Cascade,
+            });
+        let table = TableDef {
+            id: TableId::new(2),
+            name: "users".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "email".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "handle".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+            storage: TableStorage::Column,
+            evolution: Default::default(),
+            constraints,
+        };
+        let indexes = vec![
+            IndexDef {
+                id: IndexId::new(0),
+                name: "users_email_key".to_owned(),
+                table: TableId::new(2),
+                kind: IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    desc: vec![false],
+                    unique: true,
+                },
+            },
+            IndexDef {
+                id: IndexId::new(1),
+                name: "users_handle_key".to_owned(),
+                table: TableId::new(2),
+                kind: IndexKind::Ordered {
+                    columns: vec![ColumnId::new(2)],
+                    desc: vec![false],
+                    unique: true,
+                },
+            },
+        ];
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(7),
+            catalog_version: CatalogVersion::new(5),
+            change: CatalogChange::CreateTableWithIndexes {
+                table: table.clone(),
+                indexes: indexes.clone(),
+            },
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_6);
+        assert_eq!(decode_record(&bytes).unwrap(), rec);
+
+        // Keyless table with unique index also round-trips cleanly under v6.
+        let mut keyless_table = table;
+        keyless_table.primary_key.clear();
+        let keyless_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(8),
+            catalog_version: CatalogVersion::new(6),
+            change: CatalogChange::CreateTableWithIndexes {
+                table: keyless_table.clone(),
+                indexes: vec![indexes[0].clone()],
+            },
+        });
+        let keyless_bytes = encode_record(&keyless_rec);
+        assert_eq!(keyless_bytes[2], CATALOG_KIND_VERSION_6);
+        assert_eq!(decode_record(&keyless_bytes).unwrap(), keyless_rec);
+
+        // Empty index list under tag 11 is rejected cleanly.
+        let empty_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(9),
+            catalog_version: CatalogVersion::new(7),
+            change: CatalogChange::CreateTableWithIndexes {
+                table: keyless_table,
+                indexes: Vec::new(),
+            },
+        });
+        let empty_bytes = encode_record(&empty_rec);
+        assert!(decode_record(&empty_bytes).is_err());
+
+        // Older catalog version byte is rejected.
+        let mut downgraded = bytes.clone();
+        downgraded[2] = CATALOG_KIND_VERSION_5;
+        assert!(decode_record(&downgraded).is_err());
+
+        // Truncated payload is rejected cleanly.
         let mut truncated = bytes;
         truncated.pop();
         assert!(decode_record(&truncated).is_err());

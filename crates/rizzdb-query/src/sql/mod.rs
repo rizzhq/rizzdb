@@ -654,15 +654,18 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                     col_ids.push(cid);
                     canonical_names.push(columns[pos].name.as_str());
                 }
-                let base_name = opt_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{name}_{}_key", canonical_names.join("_")));
-                let mut idx_name = base_name.clone();
-                let mut suffix = 1usize;
-                while resolved_uniques.iter().any(|(prev, _)| prev == &idx_name) {
-                    idx_name = format!("{base_name}_{suffix}");
-                    suffix += 1;
-                }
+                let idx_name = if let Some(explicit) = opt_name {
+                    explicit.clone()
+                } else {
+                    let base_name = format!("{name}_{}_key", canonical_names.join("_"));
+                    let mut candidate = base_name.clone();
+                    let mut suffix = 1usize;
+                    while resolved_uniques.iter().any(|(prev, _)| prev == &candidate) {
+                        candidate = format!("{base_name}_{suffix}");
+                        suffix += 1;
+                    }
+                    candidate
+                };
                 resolved_uniques.push((idx_name, col_ids));
             }
             let resolved_fks = fk::resolve_create_table_fks(
@@ -675,7 +678,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             )?;
             let constraints =
                 build_table_constraints(name, columns, default_exprs, checks, resolved_fks)?;
-            match engine.create_table_with_options(
+            let _ = engine.create_table_with_unique_indexes(
                 TableDefInput {
                     name: name.clone(),
                     columns: columns.clone(),
@@ -683,31 +686,10 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                 },
                 *storage,
                 constraints,
-            ) {
-                Ok((table_id, _)) => {
-                    for (idx_name, col_ids) in resolved_uniques {
-                        let desc = vec![false; col_ids.len()];
-                        match engine.create_ordered_index_on_empty_table(
-                            &idx_name,
-                            table_id,
-                            col_ids.clone(),
-                            desc.clone(),
-                            true,
-                        ) {
-                            Ok(_) => {}
-                            Err(Error::InvalidSchema { .. }) => {
-                                engine.create_ordered_index_with_desc(
-                                    &idx_name, table_id, col_ids, desc, true,
-                                )?;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Ok(SqlResult::Ddl)
-                }
-                Err(Error::TableExists { .. }) if *if_not_exists => Ok(SqlResult::Ddl),
-                Err(e) => Err(e),
-            }
+                resolved_uniques,
+                *if_not_exists,
+            )?;
+            Ok(SqlResult::Ddl)
         }
         Statement::CreateIndex {
             name,

@@ -3,7 +3,7 @@ id: ADR-0056
 title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
 status: accepted
 created: 2026-12-11
-issues: [ISS-fwmy, ISS-47m6]
+issues: [ISS-fwmy, ISS-47m6, ISS-xymt]
 ---
 
 # ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
@@ -68,3 +68,13 @@ integrity is enforced transactionally under MVCC snapshot isolation across `INSE
 `DELETE`, `ON CONFLICT DO UPDATE`, and `COPY FROM STDIN`, failing with `Error::ForeignKeyViolation`
 (PostgreSQL SQLSTATE `23503`).
 
+### 2026-12-12, ISS-xymt
+
+Added `CatalogChange::CreateTableWithIndexes { table: TableDef, indexes: Vec<IndexDef> }` (change
+tag `11`) and additive `CATALOG_KIND_VERSION_6 = 6` in `crates/rizzdb-log/src/codec.rs` so
+`CREATE TABLE` with inline `UNIQUE` constraints writes a single WAL frame (CRC-protected, one
+`commit_ts`, one `catalog_version`) and publishes the table together with all of its already-ready
+unique ordered indexes in one drained `committer_section` and one `catalog.swap`. Tables without
+inline unique indexes continue emitting `CatalogChange::CreateTable` (`v1`–`v5`) byte-identically.
+On recovery and checkpoint reopen, either the table and all its ready unique indexes appear together
+or neither appears.

@@ -108,6 +108,37 @@ impl EngineInner {
                         store.catalog.add_table(entry);
                     }
                 }
+                CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                    let entry = CatalogEntry {
+                        commit_ts: r.commit_ts,
+                        version: r.catalog_version,
+                        def: table.clone(),
+                    };
+                    if let Some(authority) = authorities.remove(&table.id) {
+                        store.add_table(entry, authority);
+                    } else {
+                        assert!(
+                            meta.lifecycle.table_dropped.contains_key(&table.id),
+                            "engine bug: live table {} of the history has no authority",
+                            table.id
+                        );
+                        store.catalog.add_table(entry);
+                    }
+                    for idx in indexes {
+                        store.catalog.add_index(IndexEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            def: idx.clone(),
+                        });
+                        if idx.is_ordered() {
+                            store.catalog.add_lifecycle(LifecycleEntry {
+                                commit_ts: r.commit_ts,
+                                version: r.catalog_version,
+                                change: Lifecycle::IndexReady(idx.id),
+                            });
+                        }
+                    }
+                }
                 CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
                     commit_ts: r.commit_ts,
                     version: r.catalog_version,
