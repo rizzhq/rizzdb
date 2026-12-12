@@ -308,28 +308,57 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let commit_ts = section.durable.meta().visible_ts.next();
-        let (def, version, table_handle) = {
-            let store = section.catalog.clone();
-            let latest = store.catalog.latest_catalog_version();
-            let current = store.catalog.table_def(latest, table)?;
-            if let rizzdb_core::SchemaChange::DropColumn { column } = &change {
-                // Dropped indexes no longer reference the column.
-                let indexed = store.catalog.indexes.iter().any(|e| {
-                    e.def.table == table
-                        && e.def.columns().contains(column)
-                        && !store.catalog.index_dropped(latest, e.def.id)
-                });
-                if indexed {
-                    return Err(Error::ColumnInUse {
-                        table,
-                        column: *column,
+        let (def, version, table_handle) =
+            {
+                let store = section.catalog.clone();
+                let latest = store.catalog.latest_catalog_version();
+                let current = store.catalog.table_def(latest, table)?;
+                if let rizzdb_core::SchemaChange::DropColumn { column } = &change {
+                    // Dropped indexes no longer reference the column.
+                    let indexed = store.catalog.indexes.iter().any(|e| {
+                        e.def.table == table
+                            && e.def.columns().contains(column)
+                            && !store.catalog.index_dropped(latest, e.def.id)
                     });
+                    if indexed {
+                        return Err(Error::ColumnInUse {
+                            table,
+                            column: *column,
+                        });
+                    }
+                    if let Some(fk) = current.constraints.foreign_keys.iter().find(|fk| {
+                        fk.columns.contains(column)
+                            || (fk.parent_table == table && fk.parent_columns.contains(column))
+                    }) {
+                        return Err(Error::ForeignKeyViolation {
+                            table: current.name.clone(),
+                            constraint: fk
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("{}_fkey", current.name)),
+                        });
+                    }
+                    for other in store.catalog.live_tables(latest) {
+                        if other.id == table {
+                            continue;
+                        }
+                        if let Some(fk) = other.constraints.foreign_keys.iter().find(|fk| {
+                            fk.parent_table == table && fk.parent_columns.contains(column)
+                        }) {
+                            return Err(Error::ForeignKeyViolation {
+                                table: other.name.clone(),
+                                constraint: fk
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                            });
+                        }
+                    }
                 }
-            }
-            let version = latest.next();
-            let def = current.evolve(&change, commit_ts, version.get())?;
-            (def, version, store.table(table).clone())
-        };
+                let version = latest.next();
+                let def = current.evolve(&change, commit_ts, version.get())?;
+                (def, version, store.table(table).clone())
+            };
         let record = Record::Catalog(CatalogRecord {
             commit_ts,
             catalog_version: version,
@@ -1242,7 +1271,8 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// `UnknownTable` (also if dropped), `Poisoned`, `CommitOutcomeUnknown`.
+    /// `UnknownTable` (also if dropped), `ForeignKeyViolation` (if another live table holds a
+    /// foreign key referencing `table`), `InvalidSchema`, `Poisoned`, `CommitOutcomeUnknown`.
     pub fn truncate_table(&self, table: TableId) -> Result<(TableId, u64, Timestamp)> {
         // Estimate pre-truncate row count outside `CommitSection`: exact for small tables
         // (<= 4096 rows), O(1) metadata estimate for large tables.
@@ -1295,6 +1325,28 @@ impl EngineInner {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
             let old_def = store.catalog.table_def(latest, table)?.clone();
+            // Reject truncating a table referenced by any other live table's foreign key
+            // atomically inside `committer_section` (self-references are allowed and remapped
+            // below).
+            for other in store.catalog.live_tables(latest) {
+                if other.id == table {
+                    continue;
+                }
+                if let Some(fk) = other
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .find(|fk| fk.parent_table == table)
+                {
+                    return Err(Error::ForeignKeyViolation {
+                        table: other.name.clone(),
+                        constraint: fk
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                    });
+                }
+            }
             let old_handle = store.table(table).clone();
             let old_idx_ids = store.catalog.live_indexes_of(latest, table);
             let old_idx_defs: Vec<IndexDef> = old_idx_ids
@@ -1333,6 +1385,55 @@ impl EngineInner {
                         message: "too many tables".to_owned(),
                     }
                 })?);
+
+            // Preserve and remap defaults (including non-NULL `ALTER TABLE ADD COLUMN` defaults
+            // stored in `evolution.defaults`), `CHECK` constraints, and outgoing/self-referencing
+            // foreign keys (ADR-0056).
+            let mut new_default_exprs = std::collections::BTreeMap::new();
+            for (&old_cid, expr_sql) in &old_def.constraints.default_exprs {
+                if let Some(&new_cid) = slot_map.get(&old_cid) {
+                    new_default_exprs.insert(new_cid, expr_sql.clone());
+                }
+            }
+            for (&old_cid, default_val) in &old_def.evolution.defaults {
+                if *default_val != Value::Null
+                    && let Some(&new_cid) = slot_map.get(&old_cid)
+                {
+                    new_default_exprs
+                        .entry(new_cid)
+                        .or_insert_with(|| default_val.to_sql_literal());
+                }
+            }
+            let new_foreign_keys = old_def
+                .constraints
+                .foreign_keys
+                .iter()
+                .map(|fk| {
+                    let columns = fk.columns.iter().map(|&c| remap(c)).collect();
+                    let (parent_table, parent_columns) = if fk.parent_table == table {
+                        (
+                            new_table_id,
+                            fk.parent_columns.iter().map(|&c| remap(c)).collect(),
+                        )
+                    } else {
+                        (fk.parent_table, fk.parent_columns.clone())
+                    };
+                    rizzdb_core::ForeignKeyConstraint {
+                        name: fk.name.clone(),
+                        columns,
+                        parent_table,
+                        parent_columns,
+                        on_delete: fk.on_delete,
+                        on_update: fk.on_update,
+                    }
+                })
+                .collect();
+            let new_constraints = rizzdb_core::TableConstraints {
+                default_exprs: new_default_exprs,
+                checks: old_def.constraints.checks.clone(),
+                foreign_keys: new_foreign_keys,
+            };
+
             let new_def = TableDef {
                 id: new_table_id,
                 name: old_def.name.clone(),
@@ -1340,7 +1441,7 @@ impl EngineInner {
                 primary_key: new_pk,
                 storage: old_def.storage,
                 evolution: Default::default(),
-                constraints: Default::default(),
+                constraints: new_constraints,
             };
             new_def.validate()?;
 

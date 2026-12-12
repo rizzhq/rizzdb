@@ -867,9 +867,14 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
         .create_table_with_options(child_input("children"), None, good_fk)
         .unwrap();
 
-    // Dropping the referenced parent table or its sole backing unique index is rejected atomically.
+    // Dropping or truncating the referenced parent table, or dropping its sole backing unique
+    // index, is rejected atomically.
     assert!(matches!(
         e.drop_table(parent_id),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+    assert!(matches!(
+        e.truncate_table(parent_id),
         Err(Error::ForeignKeyViolation { .. })
     ));
     assert!(matches!(
@@ -893,7 +898,72 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
         Err(Error::ForeignKeyViolation { .. })
     ));
 
-    // Dropping the child removes the dependency and allows dropping the parent table.
-    e.drop_table(child_id).unwrap();
+    // Dropping an FK column on the child table is rejected atomically (so truncate_table can
+    // never encounter a dangling dropped ColumnId in `constraints.foreign_keys`).
+    assert!(matches!(
+        e.drop_column(child_id, ColumnId::new(1)),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+
+    // Truncating the child preserves its outgoing FK and still blocks dropping the parent.
+    let (new_child_id, _, _) = e.truncate_table(child_id).unwrap();
+    assert_ne!(new_child_id, child_id);
+    assert!(matches!(
+        e.drop_table(parent_id),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+
+    // Dropping the truncated child removes the dependency and allows dropping the parent table.
+    e.drop_table(new_child_id).unwrap();
     e.drop_table(parent_id).unwrap();
+
+    // Self-referencing FK survives `truncate_table` with remapped column slots and self TableId
+    // after a prior column drop.
+    let self_fk = TableConstraints {
+        foreign_keys: vec![ForeignKeyConstraint {
+            name: Some("nodes_self_fk".to_owned()),
+            columns: vec![ColumnId::new(2)],
+            parent_table: ForeignKeyConstraint::SELF_TABLE_SENTINEL,
+            parent_columns: vec![ColumnId::new(1)],
+            on_delete: ForeignKeyAction::Restrict,
+            on_update: ForeignKeyAction::Restrict,
+        }],
+        ..TableConstraints::default()
+    };
+    let (nodes_id, _) = e
+        .create_table_with_options(
+            TableDefInput {
+                name: "nodes".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "drop_me".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                    },
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "parent_id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(1)],
+            },
+            None,
+            self_fk,
+        )
+        .unwrap();
+    e.drop_column(nodes_id, ColumnId::new(0)).unwrap();
+    let (new_nodes_id, _, _) = e.truncate_table(nodes_id).unwrap();
+    assert_ne!(new_nodes_id, nodes_id);
+    let new_nodes_def = e.begin_read_only().table_def(new_nodes_id).unwrap();
+    assert_eq!(new_nodes_def.constraints.foreign_keys.len(), 1);
+    let remapped_fk = &new_nodes_def.constraints.foreign_keys[0];
+    assert_eq!(remapped_fk.parent_table, new_nodes_id);
+    assert_eq!(remapped_fk.columns, vec![ColumnId::new(1)]);
+    assert_eq!(remapped_fk.parent_columns, vec![ColumnId::new(0)]);
 }
