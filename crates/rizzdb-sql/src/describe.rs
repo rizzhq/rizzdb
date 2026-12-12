@@ -169,6 +169,14 @@ fn infer_expr_type(
             "JSON_BOOL"
             | "IS_DISTINCT_FROM"
             | "IS_NOT_DISTINCT_FROM"
+            | "PG_IS_TRUE"
+            | "PG_IS_NOT_TRUE"
+            | "PG_IS_FALSE"
+            | "PG_IS_NOT_FALSE"
+            | "PG_BETWEEN"
+            | "PG_IN_LIST"
+            | "PG_CMP_ANY_LIST"
+            | "PG_CMP_ALL_LIST"
             | "FTS_MATCH"
             | "FTS_MATCH_COLS"
             | "PG_TABLE_IS_VISIBLE"
@@ -404,6 +412,35 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
                 }
                 if let (SqlExpr::Param(idx), Some(dt)) = (&args[1], lt) {
                     set_param(params, *idx, dt);
+                }
+            }
+            if matches!(
+                name.as_str(),
+                "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE"
+            ) && let Some(SqlExpr::Param(idx)) = args.first()
+            {
+                set_param(params, *idx, DataType::Bool);
+            }
+            if matches!(name.as_str(), "PG_BETWEEN" | "PG_IN_LIST") && args.len() >= 2 {
+                let target_dt = args.iter().find_map(|a| infer_expr_type(a, scope, params));
+                if let Some(dt) = target_dt {
+                    for a in args {
+                        if let SqlExpr::Param(idx) = a {
+                            set_param(params, *idx, dt);
+                        }
+                    }
+                }
+            }
+            if matches!(name.as_str(), "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST") && args.len() >= 3 {
+                let target_dt = args[1..]
+                    .iter()
+                    .find_map(|a| infer_expr_type(a, scope, params));
+                if let Some(dt) = target_dt {
+                    for a in &args[1..] {
+                        if let SqlExpr::Param(idx) = a {
+                            set_param(params, *idx, dt);
+                        }
+                    }
                 }
             }
             if matches!(
