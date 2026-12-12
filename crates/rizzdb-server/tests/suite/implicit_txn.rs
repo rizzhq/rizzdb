@@ -912,3 +912,223 @@ fn implicit_txn_dml_copy_pins_and_commit_conflict() {
     obs.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn quoted_savepoint_case_identity_row_and_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create(dir.path()).expect("create");
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("start");
+        let addr = handle.local_addr();
+        let mut w = WireClient::connect(addr);
+        let mut obs = WireClient::connect(addr);
+
+        for layout in ["row", "column"] {
+            let t = format!("sp_case_{layout}");
+            let (msgs, status) = w.simple_query(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, qty INT CHECK (qty > 0)) WITH (storage = '{layout}')"
+            ));
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+
+            // 1. Distinct quoted names: "A" and "a" do NOT collide.
+            for sql in [
+                "BEGIN".to_owned(),
+                format!("INSERT INTO {t} VALUES (1, 1)"),
+                r#"SAVEPOINT "A""#.to_owned(),
+                format!("INSERT INTO {t} VALUES (2, 1)"),
+                r#"SAVEPOINT "a""#.to_owned(),
+                format!("INSERT INTO {t} VALUES (3, 1)"),
+                r#"ROLLBACK TO "A""#.to_owned(),
+                "COMMIT".to_owned(),
+            ] {
+                let (msgs, _) = w.simple_query(&sql);
+                assert!(error_sqlstate(&msgs).is_none(), "failed {sql}: {msgs:?}");
+            }
+            assert_eq!(obs.query_ids(&t), vec![1]);
+
+            // 2. Unquoted A and a fold to the same identity "a" (inner shadows outer).
+            for sql in [
+                "BEGIN".to_owned(),
+                format!("INSERT INTO {t} VALUES (10, 1)"),
+                "SAVEPOINT A".to_owned(),
+                format!("INSERT INTO {t} VALUES (11, 1)"),
+                "SAVEPOINT a".to_owned(),
+                format!("INSERT INTO {t} VALUES (12, 1)"),
+                "ROLLBACK TO A".to_owned(),
+                "COMMIT".to_owned(),
+            ] {
+                let (msgs, _) = w.simple_query(&sql);
+                assert!(error_sqlstate(&msgs).is_none(), "failed {sql}: {msgs:?}");
+            }
+            assert_eq!(obs.query_ids(&t), vec![1, 10, 11]);
+
+            // 3. Mixed quoted & unquoted: unquoted A matches "a", while "A" does NOT match A.
+            let (_, status) = w.simple_query("BEGIN");
+            assert_eq!(status, b'T');
+            let _ = w.simple_query(&format!("INSERT INTO {t} VALUES (20, 1)"));
+            let (msgs, _) = w.simple_query(r#"SAVEPOINT "A""#);
+            assert!(error_sqlstate(&msgs).is_none());
+            let _ = w.simple_query(&format!("INSERT INTO {t} VALUES (21, 1)"));
+            let (msgs, _) = w.simple_query("SAVEPOINT A");
+            assert!(error_sqlstate(&msgs).is_none());
+            let _ = w.simple_query(&format!("INSERT INTO {t} VALUES (22, 1)"));
+            // Unquoted A folded to "a", so ROLLBACK TO "a" matches SAVEPOINT A and discards 22 only.
+            let (msgs, status) = w.simple_query(r#"ROLLBACK TO "a""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            // Release inner "a" via unquoted RELEASE A, then confirm unquoted A is gone while "A" remains.
+            let (msgs, status) = w.simple_query("RELEASE SAVEPOINT A");
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query("ROLLBACK TO A");
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("3B001"));
+            // Recover from aborted 'E' state by rolling back to outer quoted "A" (discards 21).
+            let (msgs, status) = w.simple_query(r#"ROLLBACK TO SAVEPOINT "A""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query("COMMIT");
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 10, 11, 20]);
+
+            // 4. Escaped quotes & semicolons inside quoted savepoint names + repeated rollback
+            // and rollback after constraint error.
+            let (msgs, status) = w.simple_query(&format!(
+                r#"BEGIN; SAVEPOINT "sp""A;1"; INSERT INTO {t} VALUES (30, 1); SAVEPOINT "sp""a;1"; INSERT INTO {t} VALUES (31, 1);"#
+            ));
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            // Release inner "sp""a;1" keeps 31, then ROLLBACK TO "sp""A;1" discards both 30 and 31.
+            let (msgs, status) = w.simple_query(r#"RELEASE SAVEPOINT "sp""a;1""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query(r#"ROLLBACK TO "sp""A;1""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            // Repeated rollback to the same savepoint after a write and after a CHECK error.
+            let _ = w.simple_query(&format!("INSERT INTO {t} VALUES (32, 1)"));
+            let (msgs, status) = w.simple_query(r#"ROLLBACK TO "sp""A;1""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query(&format!("INSERT INTO {t} VALUES (33, -5)"));
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23514"));
+            let (msgs, status) = w.simple_query(r#"ROLLBACK TO "sp""A;1""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let _ = w.simple_query(&format!("INSERT INTO {t} VALUES (34, 1)"));
+            let (msgs, status) = w.simple_query(r#"RELEASE "sp""A;1""#);
+            assert_eq!(status, b'T');
+            assert!(error_sqlstate(&msgs).is_none());
+            let (msgs, status) = w.simple_query("COMMIT");
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 10, 11, 20, 34]);
+
+            // 5. UTF-8, spaces, SQL keyword quoted names, shadowed RELEASE leaving outer active,
+            // and Extended Query quoted savepoint + 'E' -> 'T' recovery.
+            for sql in [
+                "BEGIN".to_owned(),
+                format!("INSERT INTO {t} VALUES (40, 1)"),
+                r#"SAVEPOINT "aaaaaaaé""#.to_owned(),
+                r#"SAVEPOINT "éééé""#.to_owned(),
+                r#"SAVEPOINT "SAVEPOINT""#.to_owned(),
+                format!("INSERT INTO {t} VALUES (41, 1)"),
+                r#"ROLLBACK TO "éééé""#.to_owned(),
+                r#"RELEASE "aaaaaaaé""#.to_owned(),
+                "SAVEPOINT A".to_owned(),
+                format!("INSERT INTO {t} VALUES (42, 1)"),
+                "SAVEPOINT a".to_owned(),
+                format!("INSERT INTO {t} VALUES (43, 1)"),
+                "RELEASE A".to_owned(),
+                r#"ROLLBACK TO "a""#.to_owned(),
+                "COMMIT".to_owned(),
+            ] {
+                let (msgs, _) = w.simple_query(&sql);
+                assert!(error_sqlstate(&msgs).is_none(), "failed {sql}: {msgs:?}");
+            }
+            assert_eq!(obs.query_ids(&t), vec![1, 10, 11, 20, 34, 40]);
+
+            // Extended Query quoted savepoint identity & 'E' -> 'T' recovery.
+            w.send_exec_unnamed("BEGIN");
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (50, 1)"));
+            w.send_exec_unnamed(r#"SAVEPOINT "Ext Sp""#);
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (51, 1)"));
+            w.send_exec_unnamed(r#"SAVEPOINT "ext sp""#);
+            w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (52, -1)"));
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("23514"));
+
+            // Wrong-case unquoted/quoted target returns 3B001 and stays in 'E'.
+            w.send_exec_unnamed(r#"ROLLBACK TO "EXT SP""#);
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs).as_deref(), Some("3B001"));
+
+            // Exact-case "Ext Sp" rolls back 51 and 52 and recovers 'E' -> 'T'.
+            w.send_exec_unnamed(r#"ROLLBACK TO "Ext Sp""#);
+            w.send_exec_unnamed("COMMIT");
+            w.send_sync();
+            let (msgs, status) = w.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(error_sqlstate(&msgs).is_none());
+            assert_eq!(obs.query_ids(&t), vec![1, 10, 11, 20, 34, 40, 50]);
+
+            // 6. Malformed savepoint names are rejected cleanly across SAVEPOINT/RELEASE/ROLLBACK TO.
+            for bad in [
+                r#"SAVEPOINT """#,
+                r#"SAVEPOINT "a" "b""#,
+                r#"SAVEPOINT "unterminated"#,
+                r#"SAVEPOINT a"b""#,
+                "SAVEPOINT 123",
+                "SAVEPOINT a;b",
+                r#"RELEASE """#,
+                r#"ROLLBACK TO "a"b"#,
+            ] {
+                let (_, _) = w.simple_query("BEGIN");
+                let (msgs, status) = w.simple_query(bad);
+                assert_eq!(status, b'E');
+                assert!(error_sqlstate(&msgs).is_some(), "expected error for {bad}");
+                let (_, status) = w.simple_query("ROLLBACK");
+                assert_eq!(status, b'I');
+            }
+        }
+
+        w.terminate();
+        obs.terminate();
+        handle.shutdown().expect("shutdown");
+    }
+
+    // Reopen on disk and verify identical committed rows on both layouts.
+    let db = Database::open(dir.path()).expect("reopen");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("restart");
+    let mut obs = WireClient::connect(handle.local_addr());
+    for layout in ["row", "column"] {
+        assert_eq!(
+            obs.query_ids(&format!("sp_case_{layout}")),
+            vec![1, 10, 11, 20, 34, 40, 50],
+            "reopened {layout} table must preserve exact savepoint rollback outcomes"
+        );
+    }
+    obs.terminate();
+    handle.shutdown().expect("shutdown");
+}

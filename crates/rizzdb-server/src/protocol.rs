@@ -1344,12 +1344,32 @@ fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
         });
     }
     if let Some(rest) = trimmed.strip_prefix('"') {
-        let Some(inner) = rest.strip_suffix('"') else {
+        let mut unescaped = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    unescaped.push('"');
+                } else {
+                    closed = true;
+                    break;
+                }
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        if !closed {
             return Err(Error::InvalidQuery {
                 message: format!("unterminated quoted savepoint name in {ctx}"),
             });
-        };
-        let unescaped = inner.replace("\"\"", "\"");
+        }
+        if chars.peek().is_some() {
+            return Err(Error::InvalidQuery {
+                message: format!("unexpected trailing tokens in {ctx}: {trimmed:?}"),
+            });
+        }
         if unescaped.is_empty() {
             return Err(Error::InvalidQuery {
                 message: format!("savepoint name cannot be empty in {ctx}"),
@@ -1357,12 +1377,19 @@ fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
         }
         return Ok(unescaped);
     }
-    if trimmed.contains(char::is_whitespace) {
+    let bytes = trimmed.as_bytes();
+    let valid_unquoted = bytes
+        .first()
+        .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+    if !valid_unquoted {
         return Err(Error::InvalidQuery {
-            message: format!("unexpected trailing tokens in {ctx}: {trimmed:?}"),
+            message: format!("invalid savepoint name in {ctx}: {trimmed:?}"),
         });
     }
-    Ok(trimmed.to_owned())
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 fn parse_savepoint_command(raw: &str) -> Result<ControlCommand> {
@@ -1418,11 +1445,14 @@ fn parse_rollback_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
 
 fn strip_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     let trimmed = s.trim_start();
-    if trimmed.len() < kw.len() || !trimmed[..kw.len()].eq_ignore_ascii_case(kw) {
+    if !trimmed
+        .get(..kw.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kw))
+    {
         return None;
     }
     let rest = &trimmed[kw.len()..];
-    if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+    if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() || rest.as_bytes()[0] == b'"' {
         Some(rest.trim_start())
     } else {
         None
@@ -1819,15 +1849,14 @@ fn execute_control(
                 return Err(Error::NoActiveTransaction);
             };
             let sp = tx.savepoint();
-            state.savepoints.push((name.to_ascii_lowercase(), sp));
+            state.savepoints.push((name.clone(), sp));
             Ok(PortalResult::command("SAVEPOINT"))
         }
         ControlCommand::ReleaseSavepoint(name) => {
             if !state.in_explicit_transaction() {
                 return Err(Error::NoActiveTransaction);
             }
-            let key = name.to_ascii_lowercase();
-            let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == &key) else {
+            let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == name) else {
                 return Err(Error::InvalidSavepoint { name: name.clone() });
             };
             state.savepoints.truncate(idx);
@@ -1837,8 +1866,7 @@ fn execute_control(
             if !state.in_explicit_transaction() && !state.txn_aborted {
                 return Err(Error::NoActiveTransaction);
             }
-            let key = name.to_ascii_lowercase();
-            let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == &key) else {
+            let Some(idx) = state.savepoints.iter().rposition(|(n, _)| n == name) else {
                 return Err(Error::InvalidSavepoint { name: name.clone() });
             };
             state.savepoints.truncate(idx + 1);
@@ -2777,13 +2805,15 @@ fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
     }
 }
 
-/// Splits a SQL string on top-level `;` (respecting `'...'` string literals and `--` comments).
+/// Splits a SQL string on top-level `;` (respecting `'...'` string literals, `"..."` quoted
+/// identifiers, and `--` / `/* */` comments).
 fn split_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut in_str = false;
+    let mut in_ident = false;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -2797,6 +2827,20 @@ fn split_statements(sql: &str) -> Vec<String> {
                     i += 1;
                 } else {
                     in_str = false;
+                }
+            }
+            continue;
+        }
+        if in_ident {
+            let ch = sql[i..].chars().next().expect("valid utf8");
+            cur.push(ch);
+            i += ch.len_utf8();
+            if b == b'"' {
+                if bytes.get(i) == Some(&b'"') {
+                    cur.push('"');
+                    i += 1;
+                } else {
+                    in_ident = false;
                 }
             }
             continue;
@@ -2833,6 +2877,10 @@ fn split_statements(sql: &str) -> Vec<String> {
         if b == b'\'' {
             in_str = true;
             cur.push('\'');
+            i += 1;
+        } else if b == b'"' {
+            in_ident = true;
+            cur.push('"');
             i += 1;
         } else if b == b';' {
             let trimmed = cur.trim();
