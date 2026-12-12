@@ -75,7 +75,7 @@ fn value_of(t: DataType, k: u32, wide: bool) -> Value {
             n
         }),
         DataType::Decimal { scale, .. } => {
-            Value::Decimal(Decimal::new(n % 999_999_999, scale).unwrap())
+            Value::Decimal(Decimal::new(i128::from(n % 999_999_999), scale).unwrap())
         }
         DataType::Date => Value::date_days(i32::try_from(n % 100_000).unwrap()).unwrap(),
         DataType::Float64 => Value::Float64(F64::new(n as f64 / 3.0)),
@@ -215,7 +215,7 @@ proptest! {
         let col = column(t, &values);
         let lengths = candidate_lengths(s, &col);
         let rank = |e: Encoding| match e {
-            Encoding::For | Encoding::Float | Encoding::Bool => 0,
+            Encoding::For | Encoding::Float | Encoding::Bool | Encoding::Int128 => 0,
             Encoding::Rle | Encoding::JsonShredded => 1,
             Encoding::Delta2 | Encoding::FloatXor => 2,
             Encoding::Dict => 3,

@@ -762,6 +762,7 @@ impl GroupBuilder {
                     });
                     (q * w).div_ceil(8) + 9
                 }
+                PhysicalType::I128 => 16 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
                 PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
@@ -801,6 +802,7 @@ impl GroupBuilder {
                     });
                     (q * w).div_ceil(8)
                 }
+                PhysicalType::I128 => 16 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
                 PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
@@ -877,9 +879,14 @@ impl GroupBuilder {
             return bytes;
         };
         for (c, v) in row.values().iter().enumerate() {
-            bytes += match v.physical() {
+            let p = self
+                .specs
+                .get(c)
+                .map_or_else(|| v.physical(), |s| v.physical_for(s.data_type));
+            bytes += match p {
                 Physical::Null => 1,
                 Physical::I64(x) => self.i64_widening_bytes(c, x),
+                Physical::I128(_) => 17,
                 Physical::F64(_) => 9,
                 Physical::Bool(_) => 2,
                 Physical::Text(s) => 9 + s.len(),
@@ -910,6 +917,7 @@ impl GroupBuilder {
             }
             bytes += match col.data() {
                 ColumnVec::Int64(v) => self.i64_widening_bytes(c, v[j]),
+                ColumnVec::Int128(_) => 17,
                 ColumnVec::Float64(_) => 9,
                 ColumnVec::Bool(_) => 2,
                 ColumnVec::Text(v) => 9 + v[j].len(),
@@ -1097,7 +1105,7 @@ impl GroupBuilder {
             ColumnVec::Json(v) => self.text_bytes[c] += v[j].as_str().len(),
             ColumnVec::Bytes(v) => self.text_bytes[c] += v[j].len(),
             ColumnVec::Dict(d) => self.text_bytes[c] += d.string(d.codes[j]).len(),
-            ColumnVec::Float64(_) | ColumnVec::Bool(_) => {}
+            ColumnVec::Int128(_) | ColumnVec::Float64(_) | ColumnVec::Bool(_) => {}
         }
         self.nonnull[c] += 1;
     }
@@ -1113,7 +1121,11 @@ impl GroupBuilder {
     }
 
     fn note(&mut self, c: usize, v: &Value) {
-        match v.physical() {
+        let p = self
+            .specs
+            .get(c)
+            .map_or_else(|| v.physical(), |s| v.physical_for(s.data_type));
+        match p {
             Physical::Null => return,
             Physical::I64(x) => {
                 let b = (x as u64) ^ (1 << 63);
@@ -1124,7 +1136,7 @@ impl GroupBuilder {
             Physical::Text(s) => self.text_bytes[c] += s.len(),
             Physical::Json(j) => self.text_bytes[c] += j.as_str().len(),
             Physical::Bytes(b) => self.text_bytes[c] += b.len(),
-            Physical::F64(_) | Physical::Bool(_) => {}
+            Physical::I128(_) | Physical::F64(_) | Physical::Bool(_) => {}
         }
         self.nonnull[c] += 1;
     }
@@ -1496,7 +1508,7 @@ impl CheckedGroup {
                     .collect();
                 let refs: Vec<&Value> = present.iter().collect();
                 let nulls = u32::try_from(col.len() - present.len()).expect("fits");
-                zones.push(Zone::of(&refs, nulls));
+                zones.push(Zone::of_typed(specs[c].data_type, &refs, nulls));
             }
         }
         GroupMeta {
@@ -1542,6 +1554,7 @@ impl CheckedGroup {
             heap += col.len();
             heap += match col.data() {
                 ColumnVec::Int64(v) => 8 * v.len(),
+                ColumnVec::Int128(v) => 16 * v.len(),
                 ColumnVec::Float64(v) => 8 * v.len(),
                 ColumnVec::Bool(v) => v.len(),
                 ColumnVec::Text(v) => v

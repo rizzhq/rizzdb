@@ -319,7 +319,7 @@ fn date_decimal_and_timestamp_index_files_load_without_a_rebuild() {
             DataType::Date,
             (|v: i64| Value::date_days(i32::try_from(v).unwrap()).unwrap()) as fn(i64) -> Value,
         ),
-        (money, |v| Value::decimal(v, 2).unwrap()),
+        (money, |v| Value::decimal(i128::from(v), 2).unwrap()),
         (DataType::Timestamp, |v| Value::timestamp_micros(v).unwrap()),
     ] {
         let vfs = SimVfs::new(21);

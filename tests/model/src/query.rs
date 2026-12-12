@@ -136,7 +136,7 @@ impl Acc {
         match v {
             Value::Int64(x) => self.int_sum += i128::from(*x),
             // Decimals sum their units exactly (ADR-0026 decision 5).
-            Value::Decimal(d) => self.int_sum += i128::from(d.units()),
+            Value::Decimal(d) => self.int_sum += d.units(),
             Value::Float64(x) => {
                 self.float_sum += x.get();
                 if x.get().is_finite() {
@@ -181,25 +181,13 @@ impl Acc {
                 0.0,
             ),
             AggFunc::Sum if matches!(agg.input, DataType::Decimal { .. }) => {
-                let DataType::Decimal { scale, .. } = agg.input else {
-                    unreachable!()
-                };
-                let units = i64::try_from(self.int_sum).map_err(|_| Error::NumericOverflow)?;
-                let sum = Value::decimal(units, scale).map_err(|_| Error::NumericOverflow)?;
-                (sum, 0.0)
+                (agg.input.sum_finish(self.int_sum)?, 0.0)
             }
             AggFunc::Sum => (Value::float(self.float_sum), tol(self.abs_sum)),
-            AggFunc::Avg if matches!(agg.input, DataType::Decimal { .. }) => {
-                let DataType::Decimal { scale, .. } = agg.input else {
-                    unreachable!()
-                };
-                // The exact sum converted once, divided once by `count × 10^scale` (exact in
-                // `u128`, then converted).
-                let divisor = u128::from(self.non_null as u64) * 10u128.pow(u32::from(scale));
-                #[allow(clippy::cast_precision_loss)]
-                let avg = self.int_sum as f64 / divisor as f64;
-                (Value::float(avg), 0.0)
-            }
+            AggFunc::Avg if matches!(agg.input, DataType::Decimal { .. }) => (
+                Value::float(agg.input.avg_finish(self.int_sum, self.non_null as u64)),
+                0.0,
+            ),
             AggFunc::Avg if agg.input == DataType::Int64 => {
                 // Exact sum, one rounding: i128 → f64 then divide.
                 #[allow(clippy::cast_precision_loss)]

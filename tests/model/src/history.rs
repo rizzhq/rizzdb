@@ -269,7 +269,7 @@ impl LineSpec {
             Value::Int64(line),
             Value::text(SKUS[usize::from(self.sku) % SKUS.len()]),
             Value::Int64(self.qty),
-            Value::decimal(self.cents, 2).unwrap(),
+            Value::decimal(i128::from(self.cents), 2).unwrap(),
             Value::date_days(self.day).unwrap(),
             self.at
                 .map_or(Value::Null, |us| Value::timestamp_micros(us).unwrap()),

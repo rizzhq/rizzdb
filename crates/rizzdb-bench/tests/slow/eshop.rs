@@ -221,7 +221,7 @@ fn facet_emulation_equals_a_scan_oracle() {
             let mut r = [1, 2, 3, 4, 5, 6, 7]
                 .map(|c| match &row.values()[c] {
                     Value::Int64(v) => *v,
-                    Value::Decimal(d) => d.units(),
+                    Value::Decimal(d) => i64::try_from(d.units()).unwrap(),
                     other => panic!("column {c}: {other:?}"),
                 })
                 .to_vec();
@@ -618,7 +618,7 @@ fn eshop_analytics_completes_at_small_scale() {
     let tx = engine.begin_read_only();
     let t = tx.table("order_lines").unwrap();
     let units = |v: &Value| match v {
-        Value::Decimal(d) => i128::from(d.units()),
+        Value::Decimal(d) => d.units(),
         other => panic!("{other:?}"),
     };
     let (mut total, mut per_cat, mut recent) = (
@@ -859,7 +859,7 @@ fn facet_bands_are_pinned_at_their_bounds() {
         changes.push((rizzdb_core::ColumnId::new(2), Value::Int64(*category)));
         changes.push((
             rizzdb_core::ColumnId::new(6),
-            Value::decimal(*cents, 2).unwrap(),
+            Value::decimal(i128::from(*cents), 2).unwrap(),
         ));
         changes.push((rizzdb_core::ColumnId::new(7), Value::Int64(*stock)));
         tx.update_columns(shop.products, rid, &changes)

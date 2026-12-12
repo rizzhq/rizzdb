@@ -33,10 +33,12 @@ pub struct DeltaRoot {
     pub(super) json_len: usize,
     pub(super) bytes: Arena<Arc<[u8]>>,
     pub(super) bytes_len: usize,
+    pub(super) i128s: Arena<i128>,
+    pub(super) i128s_len: usize,
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
     pub(super) rows: RowSet,
-    /// Bytes of the strings, JSON texts, and byte payloads below the arenas' lengths.
+    /// Bytes of the strings, JSON texts, byte payloads, and i128s below the arenas' lengths.
     pub(super) value_bytes: usize,
 }
 
@@ -94,6 +96,12 @@ impl DeltaRoot {
         self.bytes.get(raw as usize)
     }
 
+    /// The `i128` value of arena index `raw`.
+    pub(super) fn i128_value(&self, raw: u64) -> i128 {
+        debug_assert!((raw as usize) < self.i128s_len, "I128 {raw} published");
+        self.i128s.get(raw as usize)
+    }
+
     /// Column `c` of entry `i` as a value.
     fn value(&self, c: usize, i: usize) -> Value {
         let Some(raw) = self.raw(c, i) else {
@@ -104,6 +112,7 @@ impl DeltaRoot {
             // Two's complement of the appended value.
             #[allow(clippy::cast_possible_wrap)]
             PhysicalType::I64 => Value::from_physical(t, Physical::I64(raw as i64)),
+            PhysicalType::I128 => Value::from_physical(t, Physical::I128(self.i128_value(raw))),
             PhysicalType::F64 => Value::Float64(float_of(raw)),
             PhysicalType::Bool => Value::Bool(raw != 0),
             PhysicalType::Text => Value::Text(self.text(raw)),
@@ -252,6 +261,9 @@ impl DeltaRoot {
             .max(std::mem::size_of::<crate::memtable::sync::SetOnce<Arc<[u8]>>>());
         let arenas =
             (self.text.chunks() + self.json.chunks() + self.bytes.chunks()) * ce * arena_slot
+                + self.i128s.chunks()
+                    * ce
+                    * std::mem::size_of::<crate::memtable::sync::SetOnce<i128>>()
                 + self.value_bytes
                 + 32 * self.text_len;
         let entry = std::mem::size_of::<RunEntry>();

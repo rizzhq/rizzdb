@@ -1387,8 +1387,8 @@ fn typed_engine() -> (Engine, TableId) {
             Row::new(vec![
                 Value::Int64(id),
                 Value::date_days(i32::try_from(id % 4).unwrap() + 19_000).unwrap(),
-                opt(Value::decimal(id * 1_234 - 9_999, 2).unwrap()),
-                opt(Value::decimal(id * 700, 2).unwrap()),
+                opt(Value::decimal(i128::from(id) * 1_234 - 9_999, 2).unwrap()),
+                opt(Value::decimal(i128::from(id) * 700, 2).unwrap()),
                 opt(Value::timestamp_micros(id * 3_600_000_001 - 7).unwrap()),
                 Value::Null,
             ]),
@@ -1426,7 +1426,7 @@ fn new_type_queries_on_every_path() {
     use rizzdb_core::DataType;
     let (e, t) = typed_engine();
     let day = |d: i32| lit(Value::date_days(19_000 + d).unwrap());
-    let cents = |c: i64| lit(Value::decimal(c, 2).unwrap());
+    let cents = |c: i128| lit(Value::decimal(c, 2).unwrap());
     let q = Query::table("lines")
         .filter(col("price").ge(cents(1_250)).or(col("day").eq(day(1))))
         .group_by(["day"])
@@ -1476,7 +1476,7 @@ fn new_type_queries_on_every_path() {
         t,
         &Query::table("lines").agg(sum("price")).agg(avg("price")),
     );
-    let sum: i64 = (0..30)
+    let sum: i128 = (0..30)
         .filter(|id| id % 7 != 3)
         .map(|id| id * 1_234 - 9_999)
         .sum();
@@ -1520,7 +1520,7 @@ fn decimal_literals_beyond_the_column_precision() {
             .unwrap();
         let (i, _) = e.create_index("t_p", t, ColumnId::new(1)).unwrap();
         let mut tx = e.begin();
-        for k in -20i64..20 {
+        for k in -20i128..20 {
             let row = vec![
                 Value::decimal(k * 450, 2).unwrap(),
                 Value::decimal(k * 400, 2).unwrap(),
@@ -1530,7 +1530,7 @@ fn decimal_literals_beyond_the_column_precision() {
         tx.commit().unwrap();
         assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
         e.maintain_storage();
-        let cents = |c: i64| lit(Value::decimal(c, 2).unwrap());
+        let cents = |c: i128| lit(Value::decimal(c, 2).unwrap());
         for name in ["k", "p"] {
             for v in [100_000, -100_000] {
                 for filter in [

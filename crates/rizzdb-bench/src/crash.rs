@@ -827,7 +827,7 @@ fn line_row(order: i64, line: i64) -> rizzdb_core::Row {
     rizzdb_core::Row::new(vec![
         Value::Int64(order),
         Value::Int64(line),
-        Value::decimal(order * 100 + line, 2).expect("decimal"),
+        Value::decimal(i128::from(order) * 100 + i128::from(line), 2).expect("decimal"),
         Value::date_days(i32::try_from(order % 1_000).expect("day")).expect("date"),
         if line == 0 {
             Value::Null
@@ -842,7 +842,7 @@ fn line_patch(ts: i64) -> [(rizzdb_core::ColumnId, Value); 2] {
     [
         (
             rizzdb_core::ColumnId::new(2),
-            Value::decimal(-ts, 2).expect("decimal"),
+            Value::decimal(-i128::from(ts), 2).expect("decimal"),
         ),
         (
             rizzdb_core::ColumnId::new(4),

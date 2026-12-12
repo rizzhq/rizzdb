@@ -2055,7 +2055,7 @@ pub fn run_adversarial_never_panics_seed(seed: u64, cases: usize) {
 
         // Also test top-level `execute_sql` on non-destructive adversarial DDL/maintenance errors.
         for bad_ddl in [
-            "CREATE TABLE bad1 (id INT PRIMARY KEY, d DECIMAL(25, 2))",
+            "CREATE TABLE bad1 (id INT PRIMARY KEY, d DECIMAL(39, 2))",
             "CREATE TABLE bad2 (id INT PRIMARY KEY, d DECIMAL(3, 6))",
             "ALTER TABLE t DROP COLUMN id",
             "ALTER TABLE t DROP COLUMN txt", // indexed by idx_t_fts -> ColumnInUse

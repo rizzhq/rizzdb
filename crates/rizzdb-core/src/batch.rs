@@ -15,6 +15,8 @@ use crate::value::{F64, Json, Value};
 pub enum ColumnVec {
     /// `Int64` values.
     Int64(Vec<i64>),
+    /// `Int128` values (wide `Decimal` units; ADR-0026).
+    Int128(Vec<i128>),
     /// `Float64` values.
     Float64(Vec<F64>),
     /// `Bool` values.
@@ -43,6 +45,9 @@ impl ColumnVec {
         match (&mut *self, p) {
             (ColumnVec::Int64(v), Physical::I64(x)) => v.push(x),
             (ColumnVec::Int64(v), Physical::Null) => v.push(0),
+            (ColumnVec::Int128(v), Physical::I128(x)) => v.push(x),
+            (ColumnVec::Int128(v), Physical::I64(x)) => v.push(i128::from(x)),
+            (ColumnVec::Int128(v), Physical::Null) => v.push(0),
             (ColumnVec::Float64(v), Physical::F64(x)) => v.push(x),
             (ColumnVec::Float64(v), Physical::Null) => v.push(F64::new(0.0)),
             (ColumnVec::Bool(v), Physical::Bool(x)) => v.push(x),
@@ -257,6 +262,7 @@ pub struct Column {
 fn variant_name(data: &ColumnVec) -> &'static str {
     match data {
         ColumnVec::Int64(_) => "Int64",
+        ColumnVec::Int128(_) => "Int128",
         ColumnVec::Float64(_) => "Float64",
         ColumnVec::Bool(_) => "Bool",
         ColumnVec::Text(_) => "Text",
@@ -271,6 +277,7 @@ fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
     matches!(
         (data, p),
         (ColumnVec::Int64(_), PhysicalType::I64)
+            | (ColumnVec::Int128(_), PhysicalType::I128)
             | (ColumnVec::Float64(_), PhysicalType::F64)
             | (ColumnVec::Bool(_), PhysicalType::Bool)
             | (ColumnVec::Text(_) | ColumnVec::Dict(_), PhysicalType::Text)
@@ -283,6 +290,7 @@ fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
 fn data_len(data: &ColumnVec) -> usize {
     match data {
         ColumnVec::Int64(v) => v.len(),
+        ColumnVec::Int128(v) => v.len(),
         ColumnVec::Float64(v) => v.len(),
         ColumnVec::Bool(v) => v.len(),
         ColumnVec::Text(v) => v.len(),
@@ -317,10 +325,14 @@ impl Column {
     ///
     /// # Panics
     ///
-    /// Unless `data` and `validity` have one length (an engine bug; checked in every build).
+    /// Unless `data` and `validity` have one length, or for [`ColumnVec::Int128`] which has no
+    /// P0 type (an engine bug; checked in every build).
     pub fn new(data: ColumnVec, validity: Vec<bool>) -> Self {
         let data_type = match &data {
             ColumnVec::Int64(_) => DataType::Int64,
+            ColumnVec::Int128(_) => {
+                panic!("Int128 columns have no P0 type; use Column::typed")
+            }
             ColumnVec::Float64(_) => DataType::Float64,
             ColumnVec::Bool(_) => DataType::Bool,
             ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
@@ -408,6 +420,7 @@ impl Column {
     pub fn with_capacity(data_type: DataType, n: usize) -> Self {
         let data = match data_type.physical() {
             PhysicalType::I64 => ColumnVec::Int64(Vec::with_capacity(n)),
+            PhysicalType::I128 => ColumnVec::Int128(Vec::with_capacity(n)),
             PhysicalType::F64 => ColumnVec::Float64(Vec::with_capacity(n)),
             PhysicalType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
             PhysicalType::Text => ColumnVec::Text(Vec::with_capacity(n)),
@@ -454,6 +467,7 @@ impl Column {
     pub fn push_null(&mut self) {
         match &mut self.data {
             ColumnVec::Int64(v) => v.push(0),
+            ColumnVec::Int128(v) => v.push(0),
             ColumnVec::Float64(v) => v.push(F64::new(0.0)),
             ColumnVec::Bool(v) => v.push(false),
             ColumnVec::Text(v) => v.push(Arc::from("")),
@@ -474,11 +488,22 @@ impl Column {
         self.validity.push(true);
     }
 
-    /// Appends a non-NULL `I64` physical value (`Int64`, `Decimal`, `Date`, `Timestamp`) directly.
+    /// Appends a non-NULL `I64` physical value (`Int64`, narrow `Decimal`, `Date`, `Timestamp`)
+    /// directly.
     #[inline]
     pub fn push_i64(&mut self, x: i64) {
         let ColumnVec::Int64(v) = &mut self.data else {
             panic!("I64 does not fit column {}", variant_name(&self.data));
+        };
+        v.push(x);
+        self.validity.push(true);
+    }
+
+    /// Appends a non-NULL `I128` physical value (wide `Decimal` units) directly.
+    #[inline]
+    pub fn push_i128(&mut self, x: i128) {
+        let ColumnVec::Int128(v) = &mut self.data else {
+            panic!("I128 does not fit column {}", variant_name(&self.data));
         };
         v.push(x);
         self.validity.push(true);
@@ -550,6 +575,7 @@ impl Column {
     pub fn truncate(&mut self, n: usize) {
         match &mut self.data {
             ColumnVec::Int64(v) => v.truncate(n),
+            ColumnVec::Int128(v) => v.truncate(n),
             ColumnVec::Float64(v) => v.truncate(n),
             ColumnVec::Bool(v) => v.truncate(n),
             ColumnVec::Text(v) => v.truncate(n),
@@ -570,6 +596,7 @@ impl Column {
         let t = self.data_type;
         match &self.data {
             ColumnVec::Int64(v) => Value::from_physical(t, Physical::I64(v[i])),
+            ColumnVec::Int128(v) => Value::from_physical(t, Physical::I128(v[i])),
             ColumnVec::Float64(v) => Value::from_physical(t, Physical::F64(v[i])),
             ColumnVec::Bool(v) => Value::from_physical(t, Physical::Bool(v[i])),
             ColumnVec::Text(v) => Value::Text(v[i].clone()),
@@ -591,6 +618,7 @@ impl Column {
         let ok = src.validity[i];
         match (&mut self.data, &src.data) {
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v.push(s[i]),
+            (ColumnVec::Int128(v), ColumnVec::Int128(s)) => v.push(s[i]),
             (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v.push(s[i]),
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v.push(s[i]),
             (ColumnVec::Text(v), ColumnVec::Text(s)) => v.push(s[i].clone()),
@@ -628,6 +656,7 @@ impl Column {
         assert!(i < self.validity.len(), "set_from at {i} of {}", self.len());
         match (&mut self.data, &src.data) {
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v[i] = s[j],
+            (ColumnVec::Int128(v), ColumnVec::Int128(s)) => v[i] = s[j],
             (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v[i] = s[j],
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v[i] = s[j],
             (ColumnVec::Text(v), ColumnVec::Text(s)) => v[i] = s[j].clone(),
@@ -686,6 +715,10 @@ impl Column {
         }
         let extended = match (&mut self.data, &src.data) {
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Int128(v), ColumnVec::Int128(s)) => {
                 v.extend_from_slice(&s[r.clone()]);
                 true
             }
@@ -769,9 +802,9 @@ impl Column {
     }
 
     /// A new column with the values at `rows`, in that order (repeats allowed). Typed copy:
-    /// `Int64`/`Float64`/`Bool` copy values, `Text`/`Json`/`Bytes` clone `Arc`s, `Dict` gathers
-    /// codes and shares `dict` (the `Arc`), with `extra`/`extra_codes` cloned. Logically equal to
-    /// pushing `self.get(r)` for each `r`. Known cost: O(distinct extras) per gather of a
+    /// `Int64`/`Int128`/`Float64`/`Bool` copy values, `Text`/`Json`/`Bytes` clone `Arc`s, `Dict`
+    /// gathers codes and shares `dict` (the `Arc`), with `extra`/`extra_codes` cloned. Logically
+    /// equal to pushing `self.get(r)` for each `r`. Known cost: O(distinct extras) per gather of a
     /// `Dict` column (the extras are cloned whole, also when `rows` uses none of them); extras
     /// are rare (text outside the segment dictionary: delta and own-write rows).
     ///
@@ -784,6 +817,7 @@ impl Column {
         }
         let data = match &self.data {
             ColumnVec::Int64(v) => ColumnVec::Int64(pick(v, rows)),
+            ColumnVec::Int128(v) => ColumnVec::Int128(pick(v, rows)),
             ColumnVec::Float64(v) => ColumnVec::Float64(pick(v, rows)),
             ColumnVec::Bool(v) => ColumnVec::Bool(pick(v, rows)),
             ColumnVec::Text(v) => ColumnVec::Text(pick(v, rows)),
@@ -818,6 +852,7 @@ impl PartialEq for Column {
         let v = &self.validity;
         match (&self.data, &other.data) {
             (ColumnVec::Int64(a), ColumnVec::Int64(b)) => valid_eq(a, b, v),
+            (ColumnVec::Int128(a), ColumnVec::Int128(b)) => valid_eq(a, b, v),
             (ColumnVec::Float64(a), ColumnVec::Float64(b)) => valid_eq(a, b, v),
             (ColumnVec::Bool(a), ColumnVec::Bool(b)) => valid_eq(a, b, v),
             (ColumnVec::Text(a), ColumnVec::Text(b)) => valid_eq(a, b, v),
@@ -1001,6 +1036,46 @@ impl ValueRange {
         })
     }
 
+    /// Like [`ValueRange::i64_bounds`], for an `I128` physical type (wide `Decimal(p > 18, s)`).
+    pub fn i128_bounds(&self, t: DataType) -> Option<(i128, i128)> {
+        if t.physical() != PhysicalType::I128 || t.i128_range().is_none() {
+            return None;
+        }
+        let sample = Value::from_physical(t, Physical::I128(0));
+        let raw = |b: &Value| match b.physical_for(t) {
+            Physical::I128(v) => Value::try_from_physical(t, Physical::I128(v))
+                .filter(|x| x == b)
+                .map(|_| v),
+            _ => None,
+        };
+        let lower = match &self.lower {
+            Bound::Unbounded => Some(i128::MIN),
+            Bound::Included(b) => match raw(b) {
+                Some(v) => Some(v),
+                None => (sample > *b).then_some(i128::MIN),
+            },
+            Bound::Excluded(b) => match raw(b) {
+                Some(v) => v.checked_add(1),
+                None => (sample > *b).then_some(i128::MIN),
+            },
+        };
+        let upper = match &self.upper {
+            Bound::Unbounded => Some(i128::MAX),
+            Bound::Included(b) => match raw(b) {
+                Some(v) => Some(v),
+                None => (sample < *b).then_some(i128::MAX),
+            },
+            Bound::Excluded(b) => match raw(b) {
+                Some(v) => v.checked_sub(1),
+                None => (sample < *b).then_some(i128::MAX),
+            },
+        };
+        Some(match (lower, upper) {
+            (Some(lo), Some(hi)) => (lo, hi),
+            _ => (1, 0),
+        })
+    }
+
     /// Checks that each bounded side has the column's type.
     pub fn validate(&self, data_type: DataType) -> Result<()> {
         for bound in [&self.lower, &self.upper] {
@@ -1172,7 +1247,7 @@ pub(crate) mod testing {
             6 => match k {
                 0 => Value::decimal(-999_999_999_999, 2),
                 255 => Value::decimal(999_999_999_999, 2),
-                _ => Value::decimal(i64::from(k % 16) * 125 - 1000, 2),
+                _ => Value::decimal(i128::from(k % 16) * 125 - 1000, 2),
             }
             .expect("valid decimal"),
             7 => match k {
@@ -1214,6 +1289,7 @@ pub(crate) mod testing {
         for (i, _) in seeds.iter().enumerate().filter(|(_, s)| s.is_none()) {
             match &mut col.data {
                 ColumnVec::Int64(v) => v[i] = i64::from(junk),
+                ColumnVec::Int128(v) => v[i] = i128::from(junk),
                 ColumnVec::Float64(v) => v[i] = F64::new(f64::from(junk)),
                 ColumnVec::Bool(v) => v[i] = junk % 2 == 1,
                 ColumnVec::Text(v) => v[i] = Arc::from(format!("junk{junk}")),
@@ -1558,7 +1634,7 @@ mod tests {
                 // Another scale, another type, NULL: compared as values, decided once.
                 1 => match t {
                     DataType::Decimal { precision, scale } if scale < precision => {
-                        Value::decimal(x.clamp(-999, 999), scale + 1).unwrap()
+                        Value::decimal(i128::from(x.clamp(-999, 999)), scale + 1).unwrap()
                     }
                     _ => Value::Int64(x),
                 },

@@ -542,6 +542,7 @@ impl std::hash::Hash for HashedValue {
         match self.0.physical() {
             Physical::Null => {}
             Physical::I64(x) => x.hash(state),
+            Physical::I128(x) => x.hash(state),
             Physical::F64(x) => {
                 let f = x.get();
                 let canonical = if f == 0.0 { 0.0f64 } else { f };
@@ -2067,25 +2068,38 @@ impl<'a> Parser<'a> {
             if !self.consume_if(&Token::LParen) {
                 return DataType::decimal(18, 6);
             }
-            let precision = match self.bump() {
-                Some(Token::Int(p)) => {
-                    u8::try_from(p).map_err(|_| self.err("DECIMAL precision out of range"))?
-                }
-                other => {
-                    return Err(self.err(format!("expected precision, found {other:?}")));
+            let parse_mod_int = |p: &mut Self, label: &str| -> Result<(bool, u64)> {
+                let neg = p.consume_if(&Token::Minus);
+                match p.bump() {
+                    Some(Token::Int(v)) => Ok((neg, v)),
+                    Some(Token::Decimal(s))
+                        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        Ok((neg, u64::MAX))
+                    }
+                    other => Err(p.err(format!("expected {label}, found {other:?}"))),
                 }
             };
-            let scale = if self.consume_if(&Token::Comma) {
-                match self.bump() {
-                    Some(Token::Int(s)) => {
-                        u8::try_from(s).map_err(|_| self.err("DECIMAL scale out of range"))?
-                    }
-                    other => return Err(self.err(format!("expected scale, found {other:?}"))),
-                }
+            let (p_neg, p_mag) = parse_mod_int(self, "precision")?;
+            let (s_neg, s_mag) = if self.consume_if(&Token::Comma) {
+                parse_mod_int(self, "scale")?
             } else {
-                0
+                (false, 0)
             };
             self.expect(&Token::RParen)?;
+            let bad_param = || Error::InvalidParameterValue {
+                message: format!(
+                    "Decimal({}{p_mag}, {}{s_mag}): needs 1 ≤ p ≤ {} and s ≤ p",
+                    if p_neg { "-" } else { "" },
+                    if s_neg { "-" } else { "" },
+                    rizzdb_core::types::MAX_DECIMAL_PRECISION
+                ),
+            };
+            if p_neg || s_neg {
+                return Err(bad_param());
+            }
+            let precision = u8::try_from(p_mag).map_err(|_| bad_param())?;
+            let scale = u8::try_from(s_mag).map_err(|_| bad_param())?;
             return DataType::decimal(precision, scale);
         }
         Err(self.err(format!("unknown data type {name:?}")))
@@ -3063,7 +3077,7 @@ impl<'a> Parser<'a> {
                     } else if let Ok(pos) = i64::try_from(n) {
                         Ok(Value::Int64(-pos))
                     } else {
-                        Err(self.err("integer literal out of range"))
+                        Value::decimal(-i128::from(n), 0)
                     }
                 }
                 Some(Token::Float(f)) => Ok(Value::float(-f)),
@@ -3107,9 +3121,10 @@ impl<'a> Parser<'a> {
             return Ok(Value::Json(Json::parse(&s)?));
         }
         match self.bump() {
-            Some(Token::Int(n)) => i64::try_from(n)
-                .map(Value::Int64)
-                .map_err(|_| self.err(format!("integer literal {n} out of range"))),
+            Some(Token::Int(n)) => match i64::try_from(n) {
+                Ok(v) => Ok(Value::Int64(v)),
+                Err(_) => Value::decimal(i128::from(n), 0),
+            },
             Some(Token::Float(f)) => Ok(Value::float(f)),
             Some(Token::Decimal(s)) => Value::parse_decimal_untyped(&s),
             Some(Token::Str(s)) => Ok(Value::text(&s)),

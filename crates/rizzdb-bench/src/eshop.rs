@@ -269,7 +269,7 @@ fn money_type() -> DataType {
 
 /// A price or amount of `cents` units.
 fn money(cents: i64) -> Value {
-    Value::decimal(cents, 2).expect("cents fit Decimal(14, 2)")
+    Value::decimal(i128::from(cents), 2).expect("cents fit Decimal(14, 2)")
 }
 
 /// The synthetic clock's `ms` as a `Timestamp`.
@@ -287,7 +287,7 @@ fn date(day: i64) -> Value {
 fn units(v: &Value) -> i64 {
     match v {
         Value::Int64(v) => *v,
-        Value::Decimal(d) => d.units(),
+        Value::Decimal(d) => i64::try_from(d.units()).expect("eshop cents fit i64"),
         Value::Date(d) => i64::from(d.days()),
         Value::Timestamp(t) => t.micros(),
         other => panic!("expected an integer-valued column, got {other:?}"),

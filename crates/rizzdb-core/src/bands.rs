@@ -161,7 +161,7 @@ mod tests {
         assert!(message(Bands::new(DataType::Date, ints(&[1]))).contains("not a value"));
         // Decimal: the column's scale and precision (review round 1 M6).
         let money = DataType::decimal(6, 2).unwrap();
-        let d = |units: i64, scale: u8| Value::decimal(units, scale).unwrap();
+        let d = |units: i128, scale: u8| Value::decimal(units, scale).unwrap();
         assert!(Bands::new(money, vec![d(1_000, 2), d(2_000, 2)]).is_ok());
         assert!(message(Bands::new(money, vec![d(10, 1)])).contains("not a value"));
         assert!(message(Bands::new(money, vec![d(1_000_000, 2)])).contains("not a value"));
@@ -204,7 +204,7 @@ mod tests {
         // catalog's typed check refuses it.
         let text = Bands::from_decoded(vec![Value::text("a"), Value::text("b")]).unwrap();
         assert!(!text.admits(DataType::Int64));
-        let money = |units: i64, scale: u8| Value::decimal(units, scale).unwrap();
+        let money = |units: i128, scale: u8| Value::decimal(units, scale).unwrap();
         let scales = Bands::from_decoded(vec![money(1, 1), money(2, 2)]).unwrap();
         assert!(!scales.admits(DataType::decimal(9, 2).unwrap()));
     }
@@ -238,7 +238,7 @@ mod tests {
             [0, 1, 1, 2, 2]
         );
         let money = DataType::decimal(14, 2).unwrap();
-        let d = |units: i64| Value::decimal(units, 2).unwrap();
+        let d = |units: i128| Value::decimal(units, 2).unwrap();
         let prices = Bands::new(money, vec![d(1_000), d(2_000)]).unwrap();
         assert_eq!(
             [-1, 999, 1_000, 1_999, 2_000].map(|u| prices.band_of(&d(u))),
@@ -259,7 +259,7 @@ mod tests {
             let sorted: Vec<i64> = std::mem::take(&mut raw).into_iter().collect();
             let (ty, of): (DataType, fn(i64) -> Value) = match kind {
                 0 => (DataType::Int64, Value::Int64),
-                1 => (DataType::decimal(9, 3).unwrap(), |u| Value::decimal(u, 3).unwrap()),
+                1 => (DataType::decimal(9, 3).unwrap(), |u| Value::decimal(i128::from(u), 3).unwrap()),
                 2 => (DataType::Date, |d| Value::date_days(i32::try_from(d).unwrap()).unwrap()),
                 _ => (DataType::Timestamp, |m| Value::timestamp_micros(m).unwrap()),
             };

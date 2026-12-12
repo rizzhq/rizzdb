@@ -2002,7 +2002,7 @@ impl<'q> Aggregator<'q> {
                     ..Sums::default()
                 };
                 if matches!(agg.func, AggFunc::Sum | AggFunc::Avg) {
-                    s.int = sum_at(summed);
+                    s.add_i128_only(sum_at(summed));
                     summed += 1;
                 }
                 self.sums[a].push(s);
@@ -2030,7 +2030,7 @@ impl<'q> Aggregator<'q> {
                 let s = &mut self.sums[a][g];
                 s.non_null += rows;
                 if matches!(agg.func, AggFunc::Sum | AggFunc::Avg) {
-                    s.int += *summed.next().expect("a summed aggregate");
+                    s.add_i128_only(*summed.next().expect("a summed aggregate"));
                 }
             }
         }
@@ -2373,20 +2373,31 @@ impl<'q> Aggregator<'q> {
                                     if s.non_null == 0 {
                                         col.push_null();
                                     } else {
-                                        let x = i64::try_from(s.int)
+                                        let sum = s
+                                            .exact_i128()
+                                            .ok_or(rizzdb_core::Error::NumericOverflow)?;
+                                        let x = i64::try_from(sum)
                                             .map_err(|_| rizzdb_core::Error::NumericOverflow)?;
                                         col.push_i64(x);
                                     }
                                 }
                                 col
                             }
-                            AggFunc::Sum if agg.input.physical() == PhysicalType::I64 => {
+                            AggFunc::Sum
+                                if matches!(
+                                    agg.input.physical(),
+                                    PhysicalType::I64 | PhysicalType::I128
+                                ) =>
+                            {
                                 let mut col = Column::with_capacity(out_type, n);
                                 for s in sums {
                                     col.push(&if s.non_null == 0 {
                                         Value::Null
                                     } else {
-                                        agg.input.sum_finish(s.int)?
+                                        let sum = s
+                                            .exact_i128()
+                                            .ok_or(rizzdb_core::Error::NumericOverflow)?;
+                                        agg.input.sum_finish(sum)?
                                     });
                                 }
                                 col
@@ -2394,11 +2405,16 @@ impl<'q> Aggregator<'q> {
                             AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
                             // ADR-0010: one rounding of the exact sum (and, for a decimal, the
                             // scale's power of ten).
-                            AggFunc::Avg if agg.input.physical() == PhysicalType::I64 => {
+                            AggFunc::Avg
+                                if matches!(
+                                    agg.input.physical(),
+                                    PhysicalType::I64 | PhysicalType::I128
+                                ) =>
+                            {
                                 float_column(
                                     sums.iter().map(|s| {
-                                        agg.input
-                                            .avg_finish(s.int, s.non_null.max(1).unsigned_abs())
+                                        let count = s.non_null.max(1).unsigned_abs();
+                                        agg.input.avg_finish_i192(s.int_lo, s.int_hi, count)
                                     }),
                                     some,
                                 )

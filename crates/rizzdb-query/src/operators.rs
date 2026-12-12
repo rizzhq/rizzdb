@@ -125,8 +125,10 @@ fn cmp_slot_value(col: &Column, row: usize, val: &Value) -> Ordering {
         (true, true) => return Ordering::Greater,
         (true, false) => {}
     }
-    if let (ColumnVec::Int64(v), Physical::I64(x)) = (col.data(), val.physical()) {
-        return v[row].cmp(&x);
+    match (col.data(), val.physical_for(col.data_type())) {
+        (ColumnVec::Int64(v), Physical::I64(x)) => return v[row].cmp(&x),
+        (ColumnVec::Int128(v), Physical::I128(x)) => return v[row].cmp(&x),
+        _ => {}
     }
     match (col.data(), val) {
         (ColumnVec::Float64(v), Value::Float64(x)) => v[row].cmp(x),

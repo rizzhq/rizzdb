@@ -79,6 +79,13 @@ fn candidates(
                 out.push((Encoding::Dict, data));
             }
         }
+        (ColumnVec::Int128(v), PhysicalType::I128) => {
+            let mut data = Vec::with_capacity(16 * q);
+            for i in present {
+                data.extend_from_slice(&v[i].to_le_bytes());
+            }
+            out.push((Encoding::Int128, data));
+        }
         (ColumnVec::Float64(v), PhysicalType::F64) => {
             let raw_f64: Vec<rizzdb_core::F64> = present.iter().map(|i| v[*i]).collect();
             let mut data = Vec::with_capacity(8 * q);
@@ -203,7 +210,7 @@ fn candidates(
 #[inline]
 const fn encoding_rank(e: Encoding) -> u8 {
     match e {
-        Encoding::For | Encoding::Float | Encoding::Bool => 0,
+        Encoding::For | Encoding::Float | Encoding::Bool | Encoding::Int128 => 0,
         Encoding::Rle | Encoding::JsonShredded => 1,
         Encoding::Delta2 | Encoding::FloatXor => 2,
         Encoding::Dict => 3,
@@ -336,6 +343,15 @@ fn choose_best_encoding(
             let mut data = Vec::with_capacity(for_len);
             put_for_u64(&biased, &mut data);
             (Encoding::For, data)
+        }
+        (ColumnVec::Int128(v), PhysicalType::I128) => {
+            let mut data = Vec::new();
+            for (&x, &ok) in v.iter().zip(validity.iter()) {
+                if ok {
+                    data.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            (Encoding::Int128, data)
         }
         (ColumnVec::Float64(v), PhysicalType::F64) => {
             let mut raw_f64 = Vec::with_capacity(v.len());

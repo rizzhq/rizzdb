@@ -323,6 +323,12 @@ pub enum Error {
         /// What was violated.
         message: String,
     },
+    /// A SQL type modifier or function parameter is outside its valid domain (e.g. `DECIMAL(0, 0)`
+    /// or `DECIMAL(39, 0)`; SQLSTATE `22023`).
+    InvalidParameterValue {
+        /// What parameter was invalid.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -472,6 +478,9 @@ impl std::fmt::Display for Error {
                 )
             }
             Self::CardinalityViolation { message } => f.write_str(message),
+            Self::InvalidParameterValue { message } => {
+                write!(f, "invalid parameter value: {message}")
+            }
         }
     }
 }

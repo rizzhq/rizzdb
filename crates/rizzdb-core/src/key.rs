@@ -35,6 +35,8 @@ const ESCAPE: u8 = 0xFF;
 const TERMINATOR: u8 = 0x00;
 /// The sign-bit flip of the `I64` encoding.
 const SIGN: u64 = 1 << 63;
+/// The sign-bit flip of the `I128` encoding.
+const SIGN128: u128 = 1 << 127;
 /// The component of a NULL in a nullable index column.
 const NULL_MARK: u8 = 0x00;
 /// The prefix of a present value in a nullable index column.
@@ -193,7 +195,7 @@ impl Key {
             if !t.is_key_type() || !t.admits(v) {
                 return Err(Error::TypeMismatch { column });
             }
-            push_component(&mut out, v);
+            push_component(&mut out, t, v);
         }
         Ok(out.into_key())
     }
@@ -251,12 +253,10 @@ impl Key {
         let values = row.values();
         let mut out = KeyBuf::new();
         for c in &def.primary_key {
+            let t = def.columns[c.index()].data_type;
             let v = &values[c.index()];
-            debug_assert!(
-                def.columns[c.index()].data_type.admits(v),
-                "key column {c} holds {v:?}"
-            );
-            push_component(&mut out, v);
+            debug_assert!(t.admits(v), "key column {c} holds {v:?}");
+            push_component(&mut out, t, v);
         }
         Some(out.into_key())
     }
@@ -463,15 +463,18 @@ impl KeyBuf {
     }
 }
 
-/// Appends the encoding of one key component.
+/// Appends the encoding of one key component of type `t`.
 ///
 /// # Panics
 ///
 /// Panics for a value that cannot be a key component (`NULL`, `Float64`, `Json`).
-fn push_component(out: &mut KeyBuf, v: &Value) {
-    match v.physical() {
+fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
+    match v.physical_for(t) {
         Physical::I64(n) => {
             out.extend_from_slice(&(u64::from_ne_bytes(n.to_ne_bytes()) ^ SIGN).to_be_bytes());
+        }
+        Physical::I128(n) => {
+            out.extend_from_slice(&(u128::from_ne_bytes(n.to_ne_bytes()) ^ SIGN128).to_be_bytes());
         }
         Physical::Bool(b) => out.push(u8::from(b)),
         Physical::Text(s) => {
@@ -512,9 +515,9 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
         if c.nullable {
             out.push(PRESENT);
         }
-        match v.physical() {
+        match v.physical_for(c.data_type) {
             Physical::F64(f) => out.extend_from_slice(&float_bits(f.get()).to_be_bytes()),
-            _ => push_component(out, v),
+            _ => push_component(out, c.data_type, v),
         }
         if c.desc {
             out.invert_from(start);
@@ -578,6 +581,16 @@ fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &
                 Value::try_from_physical(t, Physical::I64(i64::from_ne_bytes(raw.to_ne_bytes())))?;
             Some((v, rest))
         }
+        PhysicalType::I128 => {
+            let (head, rest) = bytes.split_first_chunk::<16>()?;
+            let mask = if flip != 0 { u128::MAX } else { 0 };
+            let raw = (u128::from_be_bytes(*head) ^ mask) ^ SIGN128;
+            let v = Value::try_from_physical(
+                t,
+                Physical::I128(i128::from_ne_bytes(raw.to_ne_bytes())),
+            )?;
+            Some((v, rest))
+        }
         PhysicalType::Bool => match *bytes.first()? ^ flip {
             0 => Some((Value::Bool(false), &bytes[1..])),
             1 => Some((Value::Bool(true), &bytes[1..])),
@@ -625,6 +638,8 @@ pub(crate) mod tests {
             Just(DataType::Text),
             Just(DataType::decimal(12, 2).unwrap()),
             Just(DataType::decimal(18, 0).unwrap()),
+            Just(DataType::decimal(25, 5).unwrap()),
+            Just(DataType::decimal(38, 10).unwrap()),
             Just(DataType::Date),
             Just(DataType::Timestamp),
         ]
@@ -640,8 +655,8 @@ pub(crate) mod tests {
                 .boxed(),
             DataType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
             DataType::Decimal { precision, scale } => {
-                let max = 10i64.pow(u32::from(precision)) - 1;
-                prop_oneof![Just(-max), Just(max), -150i64..=150, -max..=max]
+                let max = 10i128.pow(u32::from(precision)) - 1;
+                prop_oneof![Just(-max), Just(max), -150i128..=150, -max..=max]
                     .prop_map(move |u| Value::decimal(u, scale).unwrap())
                     .boxed()
             }

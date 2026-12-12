@@ -73,6 +73,8 @@ pub enum Encoding {
     Delta2 = 10,
     /// Blocked 128-value Gorilla/Chimp XOR bitstream encoding for `F64` columns.
     FloatXor = 11,
+    /// Fixed-width 16-byte little-endian signed 128-bit integers (wide `Decimal` units; ADR-0026).
+    Int128 = 12,
 }
 
 impl Encoding {
@@ -89,6 +91,7 @@ impl Encoding {
             9 => Encoding::JsonShredded,
             10 => Encoding::Delta2,
             11 => Encoding::FloatXor,
+            12 => Encoding::Int128,
             _ => return None,
         })
     }
@@ -97,6 +100,7 @@ impl Encoding {
     pub fn base_of(t: PhysicalType) -> Self {
         match t {
             PhysicalType::I64 => Encoding::For,
+            PhysicalType::I128 => Encoding::Int128,
             PhysicalType::F64 => Encoding::Float,
             PhysicalType::Bool => Encoding::Bool,
             PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => Encoding::Plain,
@@ -108,6 +112,7 @@ impl Encoding {
         matches!(
             (self, t),
             (Encoding::For | Encoding::Delta2, PhysicalType::I64)
+                | (Encoding::Int128, PhysicalType::I128)
                 | (Encoding::Float | Encoding::FloatXor, PhysicalType::F64)
                 | (Encoding::Bool, PhysicalType::Bool)
                 | (Encoding::Rle, PhysicalType::I64 | PhysicalType::Bool)
@@ -188,6 +193,8 @@ pub struct ShreddedSubcolRef<'a> {
 #[derive(Clone, Debug)]
 enum Data {
     For(ForHdr),
+    /// Byte offset of `q` little-endian `i128`s.
+    Int128(usize),
     /// Byte offset of `q` canonical `u64`s.
     Float(usize),
     /// Byte offset of `bitmap(q)`.
@@ -353,6 +360,16 @@ impl ValueChunk {
         }
         let data = match encoding {
             Encoding::For => Data::For(ForHdr::parse(body, &mut at, q, "FOR")?),
+            Encoding::Int128 => {
+                let start = at;
+                let len = q
+                    .checked_mul(16)
+                    .ok_or_else(|| "G7: INT128 length overflow".to_owned())?;
+                at = at
+                    .checked_add(len)
+                    .ok_or_else(|| "G7: INT128 length overflow".to_owned())?;
+                Data::Int128(start)
+            }
             Encoding::Float => {
                 let start = at;
                 at += 8 * q;
@@ -748,6 +765,30 @@ impl ValueChunk {
                     }
                     fused.fold_raw(min);
                     fused.fold_raw(max);
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::Int128(at) => {
+                if self.q > 0 {
+                    let (t_lo, t_hi) = t
+                        .i128_range()
+                        .ok_or_else(|| format!("G12: INT128 slot has non-I128 type {t:?}"))?;
+                    let mut imin = i128::MAX;
+                    let mut imax = i128::MIN;
+                    for word in b[*at..*at + 16 * self.q].as_chunks::<16>().0 {
+                        let x = i128::from_le_bytes(*word);
+                        if x < t_lo || x > t_hi {
+                            return Err(format!("G12: {x} is not a value of {t:?}"));
+                        }
+                        if x < imin {
+                            imin = x;
+                        }
+                        if x > imax {
+                            imax = x;
+                        }
+                    }
+                    fused.i128_min = Some(imin);
+                    fused.i128_max = Some(imax);
                 }
                 fused.finish(self, fold_zone)?;
             }
@@ -1198,7 +1239,8 @@ impl ValueChunk {
             .collect();
         let refs: Vec<&Value> = values.iter().collect();
         let nulls = u32::try_from(self.puts - values.len()).expect("fits");
-        let want = crate::colblock::zoned(self.spec.data_type).then(|| Zone::of(&refs, nulls));
+        let want = crate::colblock::zoned(self.spec.data_type)
+            .then(|| Zone::of_typed(self.spec.data_type, &refs, nulls));
         if want.as_ref() != zone {
             return Err(format!("G13: the zone {zone:?} is not the slot's {want:?}"));
         }
@@ -1395,6 +1437,12 @@ impl ValueChunk {
                 }
                 Ok(Value::from_physical(t, Physical::I64(x)))
             }
+            Data::Int128(at) => {
+                let x =
+                    i128::from_le_bytes(b[at + 16 * j..at + 16 * j + 16].try_into().expect("16"));
+                Value::try_from_physical(t, Physical::I128(x))
+                    .ok_or_else(|| format!("G12: {x} is not a value of {t:?}"))
+            }
             Data::Float(at) => {
                 let bits = u64::from_le_bytes(b[at + 8 * j..at + 8 * j + 8].try_into().expect("8"));
                 let x = F64::new(f64::from_bits(bits));
@@ -1537,6 +1585,21 @@ impl ValueChunk {
                 }
                 if let Some(f) = fused {
                     f.fold_raw(d);
+                }
+                v.push(x);
+            }
+            (Data::Int128(at), ColumnVec::Int128(v)) => {
+                let x =
+                    i128::from_le_bytes(b[at + 16 * j..at + 16 * j + 16].try_into().expect("16"));
+                let (t_lo, t_hi) = t
+                    .i128_range()
+                    .ok_or_else(|| format!("G12: INT128 slot has non-I128 type {t:?}"))?;
+                if x < t_lo || x > t_hi {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                if let Some(f) = fused {
+                    f.i128_min = Some(f.i128_min.map_or(x, |m| m.min(x)));
+                    f.i128_max = Some(f.i128_max.map_or(x, |m| m.max(x)));
                 }
                 v.push(x);
             }

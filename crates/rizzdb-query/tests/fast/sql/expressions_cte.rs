@@ -1694,7 +1694,8 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
         "expected InvalidQuery for mixed Decimal/Text CASE, got {bad:?}"
     );
 
-    // 5. Rescaling overflow (> 18 decimal digits) returns InvalidValue cleanly.
+    // 5. 18-digit decimal rescaling now succeeds via 128-bit DECIMAL(38, 2), while > 38-digit
+    //    rescaling overflow returns InvalidValue cleanly.
     execute_sql(
         &engine,
         "CREATE TABLE big_decs (id INT PRIMARY KEY, a DECIMAL(18, 0), b DECIMAL(18, 2))",
@@ -1707,13 +1708,37 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
             (2, DECIMAL '1', DECIMAL '0.01')",
     )
     .unwrap();
+    let widened = query_rows(
+        &engine,
+        "SELECT CASE WHEN id = 1 THEN a ELSE b END FROM big_decs ORDER BY id",
+    );
+    assert_eq!(
+        widened,
+        vec![
+            vec![Value::decimal(99_999_999_999_999_999_900, 2).unwrap()],
+            vec![Value::decimal(1, 2).unwrap()],
+        ]
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE max_decs (id INT PRIMARY KEY, a DECIMAL(38, 0), b DECIMAL(38, 2))",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO max_decs VALUES \
+            (1, DECIMAL '99999999999999999999999999999999999999', DECIMAL '0.01'), \
+            (2, DECIMAL '1', DECIMAL '0.01')",
+    )
+    .unwrap();
     let overflow = execute_sql(
         &engine,
-        "SELECT CASE WHEN id = 1 THEN a ELSE b END FROM big_decs",
+        "SELECT CASE WHEN id = 1 THEN a ELSE b END FROM max_decs",
     );
     assert!(
         matches!(overflow, Err(rizzdb_core::Error::InvalidValue { .. })),
-        "expected InvalidValue on 18-digit decimal rescale overflow, got {overflow:?}"
+        "expected InvalidValue on 38-digit decimal rescale overflow, got {overflow:?}"
     );
 }
 
@@ -1914,7 +1939,11 @@ fn sql_semantics_unification_and_edge_cases() {
         ]]
     );
     assert!(execute_sql(&engine, "SELECT 1 /* unterminated").is_err());
-    assert!(execute_sql(&engine, "SELECT -9223372036854775809").is_err());
+    assert_eq!(
+        query_rows(&engine, "SELECT -9223372036854775809"),
+        vec![vec![Value::decimal(-9_223_372_036_854_775_809, 0).unwrap()]]
+    );
+    assert!(execute_sql(&engine, "SELECT -100000000000000000000000000000000000000").is_err());
 
     // 2. Case-insensitive identifiers across DDL, INSERT, UPDATE, SELECT, ORDER BY, and Decimal
     //    numeric literal coercion + column defaults on omitted INSERT columns.

@@ -399,7 +399,8 @@ pub struct DeltaWriter {
     text_codes: HashMap<Arc<str>, u64>,
     json: ArenaWriter<Json>,
     bytes: ArenaWriter<Arc<[u8]>>,
-    /// Bytes of the strings, JSON texts, and byte payloads stored (heap accounting).
+    i128s: ArenaWriter<i128>,
+    /// Bytes of the strings, JSON texts, byte payloads, and i128s stored (heap accounting).
     value_bytes: usize,
     /// Rows with an entry in this generation (published with the root).
     rows: RowSet,
@@ -438,6 +439,7 @@ impl DeltaWriter {
             text_codes: HashMap::new(),
             json: ArenaWriter::new(chunk_entries),
             bytes: ArenaWriter::new(chunk_entries),
+            i128s: ArenaWriter::new(chunk_entries),
             value_bytes: 0,
             rows: RowSet::default(),
             last_ts: Timestamp::ZERO,
@@ -474,10 +476,14 @@ impl DeltaWriter {
     fn encode(&mut self, c: usize, v: &Value) -> Option<u64> {
         let t = self.types[c];
         debug_assert!(*v == Value::Null || t.admits(v), "{v:?} in a {t:?} column");
-        match (t.physical(), v.physical()) {
+        match (t.physical(), v.physical_for(t)) {
             (_, Physical::Null) => None,
             // Two's complement: the reader casts back.
             (PhysicalType::I64, Physical::I64(x)) => Some(x as u64),
+            (PhysicalType::I128, Physical::I128(x)) => {
+                self.value_bytes += 16;
+                Some(self.i128s.push(x) as u64)
+            }
             (PhysicalType::F64, Physical::F64(x)) => Some(x.get().to_bits()),
             (PhysicalType::Bool, Physical::Bool(x)) => Some(u64::from(x)),
             (PhysicalType::Text, Physical::Text(_)) => {
@@ -572,6 +578,8 @@ impl DeltaWriter {
             json_len: self.json.len,
             bytes: self.bytes.arena.clone(),
             bytes_len: self.bytes.len,
+            i128s: self.i128s.arena.clone(),
+            i128s_len: self.i128s.len,
             rows: self.rows.clone(),
             value_bytes: self.value_bytes,
         }

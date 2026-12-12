@@ -72,6 +72,7 @@ impl Hash for JoinKey {
             match v.physical() {
                 Physical::Null => {}
                 Physical::I64(x) => x.hash(state),
+                Physical::I128(x) => x.hash(state),
                 Physical::F64(x) => x.get().to_bits().hash(state),
                 Physical::Bool(b) => b.hash(state),
                 Physical::Text(s) => s.hash(state),

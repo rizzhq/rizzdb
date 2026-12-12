@@ -12,27 +12,35 @@ use std::fmt;
 use crate::error::{Error, Result};
 use crate::value::{F64, Json, Value};
 
-/// The largest precision of a [`DataType::Decimal`] (an `i64` holds 18 decimal digits).
-pub const MAX_DECIMAL_PRECISION: u8 = 18;
+/// The largest precision of a narrow [`DataType::Decimal`] stored physically as `i64` (18 digits;
+/// `ADR-0026`).
+pub const MAX_NARROW_DECIMAL_PRECISION: u8 = 18;
 
-/// `10^p` for `p` in `0..=18`.
-const POW10: [i64; 19] = {
-    let mut t = [1i64; 19];
+/// The largest precision of a [`DataType::Decimal`] (an `i128` holds 38 decimal digits;
+/// `ADR-0026`).
+pub const MAX_DECIMAL_PRECISION: u8 = 38;
+
+/// `10^p` for `p` in `0..=38`.
+const POW10: [i128; 39] = {
+    let mut t = [1i128; 39];
     let mut i = 1;
-    while i < 19 {
+    while i < 39 {
         t[i] = t[i - 1] * 10;
         i += 1;
     }
     t
 };
 
-/// The largest magnitude of a decimal of 18 digits: `10^18 − 1`.
-const MAX_UNITS: i64 = POW10[MAX_DECIMAL_PRECISION as usize] - 1;
+/// The largest magnitude of a narrow decimal of 18 digits: `10^18 − 1`.
+const MAX_NARROW_UNITS: i64 = 999_999_999_999_999_999;
+
+/// The largest magnitude of a decimal of 38 digits: `10^38 − 1`.
+const MAX_UNITS: i128 = POW10[MAX_DECIMAL_PRECISION as usize] - 1;
 
 /// The largest magnitude of a value of `Decimal(precision, scale)`: `10^precision − 1`;
-/// `None` for an invalid type (`precision` outside `1..=18` or `scale > precision`), which
+/// `None` for an invalid type (`precision` outside `1..=38` or `scale > precision`), which
 /// the variant's public fields let a caller build. Total.
-const fn max_units(precision: u8, scale: u8) -> Option<i64> {
+const fn max_units(precision: u8, scale: u8) -> Option<i128> {
     if precision >= 1 && precision <= MAX_DECIMAL_PRECISION && scale <= precision {
         Some(POW10[precision as usize] - 1)
     } else {
@@ -54,7 +62,7 @@ pub enum DataType {
     /// Normalized JSON.
     Json,
     /// An exact decimal `units × 10^-scale` with at most `precision` digits
-    /// (`1 ≤ precision ≤ 18`, `scale ≤ precision`); built with [`DataType::decimal`].
+    /// (`1 ≤ precision ≤ 38`, `scale ≤ precision`); built with [`DataType::decimal`].
     Decimal {
         /// Total number of decimal digits.
         precision: u8,
@@ -74,8 +82,10 @@ pub enum DataType {
 /// encoding dispatch on. Physical order equals logical order for every data type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalType {
-    /// `i64`: `Int64`, `Decimal` (units), `Date` (days), `Timestamp` (microseconds).
+    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp` (microseconds).
     I64,
+    /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units).
+    I128,
     /// Canonical `f64`.
     F64,
     /// Boolean.
@@ -118,6 +128,8 @@ pub enum Physical<'a> {
     Null,
     /// The integer of an [`PhysicalType::I64`] type.
     I64(i64),
+    /// The integer of a [`PhysicalType::I128`] type.
+    I128(i128),
     /// A float.
     F64(F64),
     /// A boolean.
@@ -130,14 +142,38 @@ pub enum Physical<'a> {
     Bytes(&'a [u8]),
 }
 
-/// An exact decimal value: `units × 10^-scale`, at most 18 digits (ADR-0026 decision 1).
+/// An exact decimal value: `units × 10^-scale`, at most 38 digits (ADR-0026).
 ///
-/// The field order makes the derived order compare the scale first, then the units: values of
-/// one scale (one column) order numerically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Stored as `(scale, units_ne_bytes)` with 1-byte alignment (`size_of::<Decimal>() == 17`) so
+/// `Value` stays 24 bytes instead of doubling to 48 bytes from `i128`'s 16-byte alignment.
+/// Ordering compares `scale` first, then signed `units`: values of one scale order numerically.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Decimal {
     scale: u8,
-    units: i64,
+    units: [u8; 16],
+}
+
+impl fmt::Debug for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decimal")
+            .field("scale", &self.scale)
+            .field("units", &self.units())
+            .finish()
+    }
+}
+
+impl PartialOrd for Decimal {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Decimal {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.scale, self.units()).cmp(&(other.scale, other.units()))
+    }
 }
 
 /// A date: days since 1970-01-01 (proleptic Gregorian), 0001-01-01 to 9999-12-31.
@@ -214,7 +250,7 @@ pub enum NumericOp {
     Rem,
 }
 
-const MAX_UNITS_128: i128 = MAX_UNITS as i128;
+const MAX_UNITS_U128: u128 = MAX_UNITS as u128;
 
 /// Divides `num` by positive `den`, rounding half away from zero without intermediate overflow.
 #[inline]
@@ -230,27 +266,62 @@ fn div_round_half_away(num: i128, den: i128) -> i128 {
     }
 }
 
-/// Converts a scaled 128-bit integer `val × 10^-scale` into an 18-digit [`Decimal`], rounding
-/// half away from zero if `scale > 18` or `|val| >= 10^18` while fractional digits remain.
-fn decimal_from_i128_rounded(mut val: i128, mut scale: u32) -> Result<Decimal> {
-    if scale > u32::from(MAX_DECIMAL_PRECISION) {
-        let drop = scale - u32::from(MAX_DECIMAL_PRECISION);
-        if drop > 38 {
-            return Decimal::new(0, MAX_DECIMAL_PRECISION);
+/// Exact widening 128×128 -> 256-bit unsigned product `(hi, lo)`.
+#[inline]
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+    let a_hi = a >> 64;
+    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let (mid1, c1) = (ll >> 64).overflowing_add(lh);
+    let (mid2, c2) = mid1.overflowing_add(hl);
+    let lo = (ll & 0xFFFF_FFFF_FFFF_FFFF) | (mid2 << 64);
+    let hi = hh + (mid2 >> 64) + (((c1 as u128) + (c2 as u128)) << 64);
+    (hi, lo)
+}
+
+/// Exact 256-by-128 unsigned division `(hi, lo) / den`, returning `(q_hi, q_lo, rem)`.
+#[inline]
+fn div_rem_u256_by_u128(hi: u128, lo: u128, den: u128) -> (u128, u128, u128) {
+    debug_assert!(den > 0);
+    let q_hi = hi / den;
+    let rem_hi = hi % den;
+    if rem_hi == 0 {
+        return (q_hi, lo / den, lo % den);
+    }
+    let mut r = rem_hi;
+    let mut q_lo = 0u128;
+    for shift in (0..128).rev() {
+        let bit = (lo >> shift) & 1;
+        let carry = r >> 127;
+        r = (r << 1) | bit;
+        if carry != 0 || r >= den {
+            r = r.wrapping_sub(den);
+            q_lo |= 1u128 << shift;
         }
-        val = div_round_half_away(val, 10_i128.pow(drop));
-        scale = u32::from(MAX_DECIMAL_PRECISION);
     }
-    while val.abs() > MAX_UNITS_128 && scale > 0 {
-        val = div_round_half_away(val, 10);
-        scale -= 1;
-    }
-    if val.abs() > MAX_UNITS_128 {
-        return Err(Error::NumericOverflow);
-    }
-    let units = i64::try_from(val).map_err(|_| Error::NumericOverflow)?;
-    let scale = u8::try_from(scale).map_err(|_| Error::NumericOverflow)?;
-    Decimal::new(units, scale)
+    (q_hi, q_lo, r)
+}
+
+#[inline]
+fn u256_add(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    let (lo, carry) = a.1.overflowing_add(b.1);
+    let hi = a.0 + b.0 + u128::from(carry);
+    (hi, lo)
+}
+
+#[inline]
+fn u256_sub(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+    debug_assert!(a >= b);
+    let (lo, borrow) = a.1.overflowing_sub(b.1);
+    let hi = a.0 - b.0 - u128::from(borrow);
+    (hi, lo)
 }
 
 fn count_decimal_digits(mut n: u128) -> u8 {
@@ -262,30 +333,112 @@ fn count_decimal_digits(mut n: u128) -> u8 {
     digits
 }
 
+fn u256_decimal_digits(mut hi: u128, mut lo: u128) -> u32 {
+    let mut digits = 0u32;
+    while hi != 0 {
+        let (q_hi, q_lo, _) = div_rem_u256_by_u128(hi, lo, POW10[38] as u128);
+        hi = q_hi;
+        lo = q_lo;
+        digits += 38;
+    }
+    digits + u32::from(count_decimal_digits(lo))
+}
+
+/// Drops `drop >= 1` decimal digits from `(hi, lo)` with exact single-step half-away-from-zero
+/// rounding, returning `Some(q)` when the rounded quotient fits in `u128`.
+fn u256_div_pow10_round_half_away(mut hi: u128, mut lo: u128, drop: u32) -> Option<u128> {
+    if drop == 0 {
+        return (hi == 0).then_some(lo);
+    }
+    // Truncate by 10^(drop - 1) first, then check the exact leading dropped digit (mod 10):
+    // half-away-from-zero depends solely on that digit (>= 5 rounds away from zero).
+    let mut rem_trunc = drop - 1;
+    while rem_trunc > 0 {
+        let step = rem_trunc.min(38);
+        let (q_hi, q_lo, _) = div_rem_u256_by_u128(hi, lo, POW10[step as usize] as u128);
+        hi = q_hi;
+        lo = q_lo;
+        rem_trunc -= step;
+    }
+    let (q_hi, mut q_lo, last_digit) = div_rem_u256_by_u128(hi, lo, 10);
+    if q_hi != 0 {
+        return None;
+    }
+    if last_digit >= 5 {
+        q_lo = q_lo.checked_add(1)?;
+    }
+    Some(q_lo)
+}
+
+/// Converts a scaled unsigned 256-bit integer `±((hi, lo) × 10^-scale)` into a 38-digit
+/// [`Decimal`], performing at most one half-away-from-zero rounding step if `scale > 38` or
+/// total digits exceed 38 while fractional digits remain.
+fn decimal_from_u256_rounded(hi: u128, lo: u128, neg: bool, scale: u32) -> Result<Decimal> {
+    let max_p = u32::from(MAX_DECIMAL_PRECISION);
+    if hi == 0 && lo == 0 {
+        return Decimal::new(0, u8::try_from(scale.min(max_p)).expect("<= 38"));
+    }
+    let total_digits = u256_decimal_digits(hi, lo);
+    let drop_scale = scale.saturating_sub(max_p);
+    let drop_prec = total_digits.saturating_sub(max_p).min(scale);
+    let drop = drop_scale.max(drop_prec);
+    let mut out_scale = scale - drop;
+    let mut q = if drop > 77 {
+        0u128
+    } else {
+        u256_div_pow10_round_half_away(hi, lo, drop).ok_or(Error::NumericOverflow)?
+    };
+    // Carrying across 38 nines yields exactly 10^38; if fractional digits remain, shifting right
+    // by one digit is exact (remainder 0) and avoids spurious overflow.
+    if q == POW10[MAX_DECIMAL_PRECISION as usize] as u128 && out_scale > 0 {
+        q /= 10;
+        out_scale -= 1;
+    }
+    if q > MAX_UNITS_U128 {
+        return Err(Error::NumericOverflow);
+    }
+    let units_abs = i128::try_from(q).map_err(|_| Error::NumericOverflow)?;
+    let units = if neg { -units_abs } else { units_abs };
+    let out_scale = u8::try_from(out_scale).map_err(|_| Error::NumericOverflow)?;
+    Decimal::new(units, out_scale)
+}
+
 impl Decimal {
+    #[inline]
+    fn from_raw(scale: u8, units: i128) -> Self {
+        Self {
+            scale,
+            units: units.to_ne_bytes(),
+        }
+    }
+
     /// The decimal `units × 10^-scale`.
     ///
     /// # Errors
     ///
-    /// `InvalidValue` for a scale above 18 or more than 18 digits.
-    pub fn new(units: i64, scale: u8) -> Result<Decimal> {
+    /// `InvalidValue` for a scale above 38 or more than 38 digits.
+    pub fn new(units: i128, scale: u8) -> Result<Decimal> {
         if scale > MAX_DECIMAL_PRECISION {
-            return Err(invalid_value(format!("decimal scale {scale} above 18")));
-        }
-        if units.unsigned_abs() > MAX_UNITS.unsigned_abs() {
             return Err(invalid_value(format!(
-                "decimal units {units} above 18 digits"
+                "decimal scale {scale} above {MAX_DECIMAL_PRECISION}"
             )));
         }
-        Ok(Decimal { scale, units })
+        if units.unsigned_abs() > MAX_UNITS_U128 {
+            return Err(invalid_value(format!(
+                "decimal units {units} above {MAX_DECIMAL_PRECISION} digits"
+            )));
+        }
+        Ok(Self::from_raw(scale, units))
     }
 
     /// The integer `units` of `units × 10^-scale`.
-    pub fn units(self) -> i64 {
-        self.units
+    #[inline]
+    pub fn units(self) -> i128 {
+        i128::from_ne_bytes(self.units)
     }
 
     /// The scale.
+    #[inline]
     pub fn scale(self) -> u8 {
         self.scale
     }
@@ -293,14 +446,15 @@ impl Decimal {
     /// Approximate conversion to `f64`.
     #[allow(clippy::cast_precision_loss)]
     pub fn to_f64(self) -> f64 {
+        let u = self.units();
         match POW10.get(usize::from(self.scale)) {
-            Some(&p) => self.units as f64 / p as f64,
-            None => self.units as f64 / 10_f64.powi(i32::from(self.scale)),
+            Some(&p) => u as f64 / p as f64,
+            None => u as f64 / 10_f64.powi(i32::from(self.scale)),
         }
     }
 
     /// Parses `[-+][digits][.digits]` at `scale` (at least one digit, and digits after a
-    /// point): at most `scale` fraction digits (padded with zeros, never rounded) and at most 18
+    /// point): at most `scale` fraction digits (padded with zeros, never rounded) and at most 38
     /// digits in all.
     ///
     /// # Errors
@@ -326,7 +480,7 @@ impl Decimal {
         {
             return Err(bad());
         }
-        let mut units: i64 = 0;
+        let mut units: i128 = 0;
         let padded = frac
             .bytes()
             .chain(std::iter::repeat(b'0'))
@@ -334,7 +488,7 @@ impl Decimal {
         for b in int.bytes().chain(padded) {
             units = units
                 .checked_mul(10)
-                .and_then(|u| u.checked_add(i64::from(b - b'0')))
+                .and_then(|u| u.checked_add(i128::from(b - b'0')))
                 .filter(|u| *u <= MAX_UNITS)
                 .ok_or_else(bad)?;
         }
@@ -342,13 +496,13 @@ impl Decimal {
     }
 
     /// Parses an untyped SQL fixed-point decimal literal `[-+][digits][.digits]` at its exact
-    /// natural scale (up to 18 digits), trimming leading integer zeros and trimming excess
-    /// trailing fractional zeros only when required to fit the 18-digit bound without precision
+    /// natural scale (up to 38 digits), trimming leading integer zeros and trimming excess
+    /// trailing fractional zeros only when required to fit the 38-digit bound without precision
     /// loss (`ADR-0026`).
     ///
     /// # Errors
     ///
-    /// `InvalidValue` for malformed text or literals exceeding 18 significant decimal digits.
+    /// `InvalidValue` for malformed text or literals exceeding 38 significant decimal digits.
     pub fn parse_untyped(text: &str) -> Result<Decimal> {
         Self::parse_untyped_signed(text, false)
     }
@@ -374,7 +528,7 @@ impl Decimal {
         }
         let int_trimmed = int_raw.trim_start_matches('0');
         let mut frac = frac_raw;
-        // Trim excess trailing fractional zeros only when the raw precision/scale exceeds 18,
+        // Trim excess trailing fractional zeros only when the raw precision/scale exceeds 38,
         // preserving the declared scale for ordinary literals like `0.20` or `1.50`.
         let max_p = usize::from(MAX_DECIMAL_PRECISION);
         if frac.len() > max_p || int_trimmed.len() + frac.len() > max_p {
@@ -390,119 +544,152 @@ impl Decimal {
             frac = &frac[..frac.len() - needed];
         }
         let scale = u8::try_from(frac.len()).map_err(|_| bad())?;
-        let mut units: i64 = 0;
+        let mut units: i128 = 0;
         for b in int_trimmed.bytes().chain(frac.bytes()) {
             units = units
                 .checked_mul(10)
-                .and_then(|u| u.checked_add(i64::from(b - b'0')))
+                .and_then(|u| u.checked_add(i128::from(b - b'0')))
                 .filter(|u| *u <= MAX_UNITS)
                 .ok_or_else(bad)?;
         }
         Decimal::new(if negative { -units } else { units }, scale)
     }
 
-    /// The sum of two decimals of one scale; `None` for different scales or more than 18 digits
+    /// The sum of two decimals of one scale; `None` for different scales or more than 38 digits
     /// (used only by `SUM`, ADR-0026 decision 5).
     pub fn checked_add(self, o: Decimal) -> Option<Decimal> {
         if self.scale != o.scale {
             return None;
         }
-        Decimal::new(self.units.checked_add(o.units)?, self.scale).ok()
+        Decimal::new(self.units().checked_add(o.units())?, self.scale).ok()
     }
 
-    /// Exact sum of two decimals of arbitrary scales (`0..=18`) at `max(s1, s2)` via 128-bit
+    fn add_sub_mixed(self, other: Decimal, sub: bool) -> Result<Decimal> {
+        let s = self.scale.max(other.scale);
+        let a_u = self.units();
+        let b_u = other.units();
+        let a_neg = a_u < 0;
+        let b_neg = (b_u < 0) ^ sub;
+        let a_mag = mul_u128_wide(
+            a_u.unsigned_abs(),
+            POW10[usize::from(s - self.scale)] as u128,
+        );
+        let b_mag = mul_u128_wide(
+            b_u.unsigned_abs(),
+            POW10[usize::from(s - other.scale)] as u128,
+        );
+        let (res_neg, res_mag) = if a_neg == b_neg {
+            (a_neg, u256_add(a_mag, b_mag))
+        } else if a_mag >= b_mag {
+            (a_neg, u256_sub(a_mag, b_mag))
+        } else {
+            (b_neg, u256_sub(b_mag, a_mag))
+        };
+        if res_mag.0 != 0 || res_mag.1 > MAX_UNITS_U128 {
+            return Err(Error::NumericOverflow);
+        }
+        let mag = i128::try_from(res_mag.1).map_err(|_| Error::NumericOverflow)?;
+        Decimal::new(if res_neg { -mag } else { mag }, s)
+    }
+
+    /// Exact sum of two decimals of arbitrary scales (`0..=38`) at `max(s1, s2)` via exact
     /// intermediate math (`ADR-0026`).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NumericOverflow`] if the aligned sum exceeds 18 decimal digits.
+    /// Returns [`Error::NumericOverflow`] if the aligned sum exceeds 38 decimal digits.
     pub fn checked_add_mixed(self, other: Decimal) -> Result<Decimal> {
-        let s = self.scale.max(other.scale);
-        let a = i128::from(self.units) * i128::from(POW10[usize::from(s - self.scale)]);
-        let b = i128::from(other.units) * i128::from(POW10[usize::from(s - other.scale)]);
-        let sum = a + b;
-        if sum.abs() > MAX_UNITS_128 {
-            return Err(Error::NumericOverflow);
-        }
-        Decimal::new(i64::try_from(sum).map_err(|_| Error::NumericOverflow)?, s)
+        self.add_sub_mixed(other, false)
     }
 
-    /// Exact difference of two decimals of arbitrary scales (`0..=18`) at `max(s1, s2)`.
+    /// Exact difference of two decimals of arbitrary scales (`0..=38`) at `max(s1, s2)`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NumericOverflow`] if the aligned difference exceeds 18 decimal digits.
+    /// Returns [`Error::NumericOverflow`] if the aligned difference exceeds 38 decimal digits.
     pub fn checked_sub_mixed(self, other: Decimal) -> Result<Decimal> {
-        let s = self.scale.max(other.scale);
-        let a = i128::from(self.units) * i128::from(POW10[usize::from(s - self.scale)]);
-        let b = i128::from(other.units) * i128::from(POW10[usize::from(s - other.scale)]);
-        let diff = a - b;
-        if diff.abs() > MAX_UNITS_128 {
-            return Err(Error::NumericOverflow);
-        }
-        Decimal::new(i64::try_from(diff).map_err(|_| Error::NumericOverflow)?, s)
+        self.add_sub_mixed(other, true)
     }
 
-    /// Product of two decimals of arbitrary scales (`0..=18`) using exact 128-bit multiplication,
-    /// rounding half away from zero if `s1 + s2 > 18` or `|product| >= 10^18`.
+    /// Product of two decimals of arbitrary scales (`0..=38`) using exact 256-bit multiplication,
+    /// rounding half away from zero if `s1 + s2 > 38` or `|product| >= 10^38`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NumericOverflow`] if the integer part exceeds 18 decimal digits.
+    /// Returns [`Error::NumericOverflow`] if the integer part exceeds 38 decimal digits.
     pub fn checked_mul_mixed(self, other: Decimal) -> Result<Decimal> {
-        let prod = i128::from(self.units) * i128::from(other.units);
+        let a_u = self.units();
+        let b_u = other.units();
+        let neg = (a_u < 0) ^ (b_u < 0);
+        let (hi, lo) = mul_u128_wide(a_u.unsigned_abs(), b_u.unsigned_abs());
         let scale = u32::from(self.scale) + u32::from(other.scale);
-        decimal_from_i128_rounded(prod, scale)
+        decimal_from_u256_rounded(hi, lo, neg, scale)
     }
 
-    /// Quotient of two decimals at `target_scale = max(s1, s2, 6)` clamped to `18 - int_digits`
+    /// Quotient of two decimals at `target_scale = max(s1, s2, 6)` clamped to `38 - int_digits`
     /// with half-away-from-zero rounding.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidQuery`] on division by zero, or [`Error::NumericOverflow`] if the
-    /// integer part exceeds 18 decimal digits.
+    /// integer part exceeds 38 decimal digits.
     pub fn checked_div_mixed(self, other: Decimal) -> Result<Decimal> {
-        if other.units == 0 {
+        let a_u = self.units();
+        let b_u = other.units();
+        if b_u == 0 {
             return Err(Error::InvalidQuery {
                 message: "division by zero".to_owned(),
             });
         }
         let min_scale = self.scale.max(other.scale).clamp(6, MAX_DECIMAL_PRECISION);
-        if self.units == 0 {
+        if a_u == 0 {
             return Decimal::new(0, min_scale);
         }
-        let s_align = self.scale.max(other.scale);
-        let a_aligned =
-            i128::from(self.units) * i128::from(POW10[usize::from(s_align - self.scale)]);
-        let b_aligned =
-            i128::from(other.units) * i128::from(POW10[usize::from(s_align - other.scale)]);
-        let int_abs = (a_aligned / b_aligned).unsigned_abs();
-        if int_abs > MAX_UNITS as u128 {
-            return Err(Error::NumericOverflow);
-        }
+        let n = a_u.unsigned_abs();
+        let d = b_u.unsigned_abs();
+        let int_abs = if other.scale >= self.scale {
+            let k = usize::from(other.scale - self.scale);
+            let (hi, lo) = mul_u128_wide(n, POW10[k] as u128);
+            let (q_hi, q_lo, _) = div_rem_u256_by_u128(hi, lo, d);
+            if q_hi != 0 || q_lo > MAX_UNITS_U128 {
+                return Err(Error::NumericOverflow);
+            }
+            q_lo
+        } else {
+            let k = usize::from(self.scale - other.scale);
+            (n / (POW10[k] as u128)) / d
+        };
         let int_digits = count_decimal_digits(int_abs);
         let max_scale = MAX_DECIMAL_PRECISION.saturating_sub(int_digits);
-        let target_scale = min_scale.min(max_scale);
+        let mut target_scale = min_scale.min(max_scale);
 
         let exp = i32::from(target_scale) + i32::from(other.scale) - i32::from(self.scale);
-        let neg = (self.units < 0) ^ (other.units < 0);
-        let n = i128::from(self.units).abs();
-        let d = i128::from(other.units).abs();
+        let neg = (a_u < 0) ^ (b_u < 0);
 
-        let q = if exp < 0 {
-            let p = 10_i128.pow((-exp) as u32);
-            div_round_half_away(n, d * p)
+        let mut q = if exp < 0 {
+            let k = (-exp) as usize;
+            let (den_hi, den_lo) = mul_u128_wide(d, POW10[k] as u128);
+            if den_hi != 0 {
+                0u128
+            } else {
+                let mut q = n / den_lo;
+                let r = n % den_lo;
+                if r >= den_lo - r {
+                    q += 1;
+                }
+                q
+            }
         } else {
             let mut q = n / d;
             let mut r = n % d;
             let mut rem_exp = exp as u32;
             while rem_exp > 0 {
                 let step = rem_exp.min(u32::from(MAX_DECIMAL_PRECISION));
-                let p = i128::from(POW10[step as usize]);
-                r *= p;
-                let dq = r / d;
-                r %= d;
+                let p = POW10[step as usize] as u128;
+                let (hi, lo) = mul_u128_wide(r, p);
+                let (dq_hi, dq, next_r) = div_rem_u256_by_u128(hi, lo, d);
+                debug_assert_eq!(dq_hi, 0, "r < d guarantees (r * 10^step) / d < 10^step");
+                r = next_r;
                 q = q
                     .checked_mul(p)
                     .and_then(|v| v.checked_add(dq))
@@ -510,34 +697,54 @@ impl Decimal {
                 rem_exp -= step;
             }
             if r >= d - r {
-                q += 1;
+                q = q.checked_add(1).ok_or(Error::NumericOverflow)?;
             }
             q
         };
-        let signed_q = if neg { -q } else { q };
-        decimal_from_i128_rounded(signed_q, u32::from(target_scale))
+        if q == POW10[MAX_DECIMAL_PRECISION as usize] as u128 && target_scale > 0 {
+            q /= 10;
+            target_scale -= 1;
+        }
+        if q > MAX_UNITS_U128 {
+            return Err(Error::NumericOverflow);
+        }
+        let units_abs = i128::try_from(q).map_err(|_| Error::NumericOverflow)?;
+        Decimal::new(if neg { -units_abs } else { units_abs }, target_scale)
     }
 
-    /// Exact remainder of two decimals of arbitrary scales (`0..=18`) at `max(s1, s2)`.
+    /// Exact remainder of two decimals of arbitrary scales (`0..=38`) at `max(s1, s2)`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`] on division by zero, or [`Error::NumericOverflow`] if the
-    /// aligned remainder exceeds 18 decimal digits.
+    /// Returns [`Error::InvalidQuery`] on division by zero.
     pub fn checked_rem_mixed(self, other: Decimal) -> Result<Decimal> {
-        if other.units == 0 {
+        let a_u = self.units();
+        let b_u = other.units();
+        if b_u == 0 {
             return Err(Error::InvalidQuery {
                 message: "division by zero".to_owned(),
             });
         }
         let s = self.scale.max(other.scale);
-        let a = i128::from(self.units) * i128::from(POW10[usize::from(s - self.scale)]);
-        let b = i128::from(other.units) * i128::from(POW10[usize::from(s - other.scale)]);
-        let rem = a % b;
-        if rem.abs() > MAX_UNITS_128 {
-            return Err(Error::NumericOverflow);
-        }
-        Decimal::new(i64::try_from(rem).map_err(|_| Error::NumericOverflow)?, s)
+        let neg = a_u < 0;
+        let rem_abs = if self.scale == other.scale {
+            a_u.unsigned_abs() % b_u.unsigned_abs()
+        } else if self.scale < other.scale {
+            let k = usize::from(other.scale - self.scale);
+            let (hi, lo) = mul_u128_wide(a_u.unsigned_abs(), POW10[k] as u128);
+            let (_, _, r) = div_rem_u256_by_u128(hi, lo, b_u.unsigned_abs());
+            r
+        } else {
+            let k = usize::from(self.scale - other.scale);
+            let (den_hi, den_lo) = mul_u128_wide(b_u.unsigned_abs(), POW10[k] as u128);
+            if den_hi != 0 {
+                a_u.unsigned_abs()
+            } else {
+                a_u.unsigned_abs() % den_lo
+            }
+        };
+        let mag = i128::try_from(rem_abs).map_err(|_| Error::NumericOverflow)?;
+        Decimal::new(if neg { -mag } else { mag }, s)
     }
 
     /// Rounds this decimal half away from zero to `digits` places right of the decimal point
@@ -545,13 +752,13 @@ impl Decimal {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NumericOverflow`] if rounding away from zero overflows 18 digits.
+    /// Returns [`Error::NumericOverflow`] if rounding away from zero overflows 38 digits.
     pub fn round(self, digits: i64) -> Result<Decimal> {
         let s = i64::from(self.scale);
         if digits >= s {
             return Ok(self);
         }
-        let drop = s - digits;
+        let drop = s.saturating_sub(digits);
         if drop > i64::from(MAX_DECIMAL_PRECISION) {
             let out_scale = if digits >= 0 {
                 u8::try_from(digits).unwrap_or(0).min(MAX_DECIMAL_PRECISION)
@@ -560,24 +767,27 @@ impl Decimal {
             };
             return Decimal::new(0, out_scale);
         }
-        let factor = i128::from(POW10[drop as usize]);
-        let rounded = div_round_half_away(i128::from(self.units), factor);
+        let factor = POW10[drop as usize];
+        let rounded = div_round_half_away(self.units(), factor);
         if digits >= 0 {
             let out_scale = u8::try_from(digits).map_err(|_| Error::NumericOverflow)?;
-            Decimal::new(
-                i64::try_from(rounded).map_err(|_| Error::NumericOverflow)?,
-                out_scale,
-            )
+            Decimal::new(rounded, out_scale).map_err(|_| Error::NumericOverflow)
         } else {
             let shift = (-digits) as usize;
-            let scaled = rounded * i128::from(POW10[shift]);
-            if scaled.abs() > MAX_UNITS_128 {
+            if shift > usize::from(MAX_DECIMAL_PRECISION) {
+                return if rounded == 0 {
+                    Decimal::new(0, 0)
+                } else {
+                    Err(Error::NumericOverflow)
+                };
+            }
+            let scaled = rounded
+                .checked_mul(POW10[shift])
+                .ok_or(Error::NumericOverflow)?;
+            if scaled.unsigned_abs() > MAX_UNITS_U128 {
                 return Err(Error::NumericOverflow);
             }
-            Decimal::new(
-                i64::try_from(scaled).map_err(|_| Error::NumericOverflow)?,
-                0,
-            )
+            Decimal::new(scaled, 0).map_err(|_| Error::NumericOverflow)
         }
     }
 
@@ -587,7 +797,7 @@ impl Decimal {
             return Ok(self);
         }
         let factor = POW10[usize::from(self.scale)];
-        Decimal::new(self.units.div_euclid(factor), 0)
+        Decimal::new(self.units().div_euclid(factor), 0)
     }
 
     /// Smallest integer `Decimal` (scale 0) greater than or equal to `self`.
@@ -596,7 +806,7 @@ impl Decimal {
             return Ok(self);
         }
         let factor = POW10[usize::from(self.scale)];
-        Decimal::new(-((-self.units).div_euclid(factor)), 0)
+        Decimal::new(-((-self.units()).div_euclid(factor)), 0)
     }
 
     /// Rescales this decimal to `target_scale` without loss of precision (widening with trailing
@@ -605,8 +815,8 @@ impl Decimal {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidValue` if `target_scale > 18`, if narrowing would discard non-zero
-    /// fractional digits, or if widening overflows 18 decimal digits.
+    /// Returns `InvalidValue` if `target_scale > 38`, if narrowing would discard non-zero
+    /// fractional digits, or if widening overflows 38 decimal digits.
     pub fn rescale(self, target_scale: u8) -> Result<Decimal> {
         if target_scale == self.scale {
             return Ok(self);
@@ -617,52 +827,66 @@ impl Decimal {
                 self.scale
             )));
         }
+        let u = self.units();
         if target_scale < self.scale {
             let delta = usize::from(self.scale - target_scale);
             let factor = POW10[delta];
-            if self.units % factor != 0 {
+            if u % factor != 0 {
                 return Err(invalid_value(format!(
                     "cannot rescale decimal {self} from scale {} to scale {target_scale} without loss",
                     self.scale
                 )));
             }
-            return Decimal::new(self.units / factor, target_scale);
+            return Decimal::new(u / factor, target_scale);
         }
         let delta = usize::from(target_scale - self.scale);
         let factor = POW10[delta];
-        let units = self.units.checked_mul(factor).ok_or_else(|| {
+        let units = u.checked_mul(factor).ok_or_else(|| {
             invalid_value(format!(
-                "decimal {self} overflows 18 digits when rescaled to scale {target_scale}"
+                "decimal {self} overflows {MAX_DECIMAL_PRECISION} digits when rescaled to scale {target_scale}"
             ))
         })?;
         Decimal::new(units, target_scale)
     }
 
-    /// Exact numerical comparison of two [`Decimal`] values of arbitrary scales (`0..=18`) via
-    /// 128-bit rescaling (`|units| * 10^18 < 10^36 < i128::MAX`, so rescaling never overflows;
-    /// ADR-0026).
+    /// Exact numerical comparison of two [`Decimal`] values of arbitrary scales (`0..=38`)
+    /// without intermediate overflow (`ADR-0026`).
     pub fn cmp_mixed(self, other: Decimal) -> std::cmp::Ordering {
+        let a_u = self.units();
+        let b_u = other.units();
         if self.scale == other.scale {
-            return self.units.cmp(&other.units);
+            return a_u.cmp(&b_u);
+        }
+        let sign_ord = a_u.signum().cmp(&b_u.signum());
+        if sign_ord.is_ne() {
+            return sign_ord;
+        }
+        let div_a = POW10[usize::from(self.scale)];
+        let div_b = POW10[usize::from(other.scale)];
+        let int_ord = (a_u / div_a).cmp(&(b_u / div_b));
+        if int_ord.is_ne() {
+            return int_ord;
         }
         let max_s = self.scale.max(other.scale);
-        let lhs = i128::from(self.units) * i128::from(POW10[usize::from(max_s - self.scale)]);
-        let rhs = i128::from(other.units) * i128::from(POW10[usize::from(max_s - other.scale)]);
-        lhs.cmp(&rhs)
+        // `|frac| < 10^s`, so scaling to `max_s <= 38` stays strictly below `10^38 < i128::MAX`.
+        let frac_a = (a_u % div_a) * POW10[usize::from(max_s - self.scale)];
+        let frac_b = (b_u % div_b) * POW10[usize::from(max_s - other.scale)];
+        frac_a.cmp(&frac_b)
     }
 }
 
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sign = if self.units < 0 { "-" } else { "" };
-        let abs = self.units.unsigned_abs();
+        let u = self.units();
+        let sign = if u < 0 { "-" } else { "" };
+        let abs = u.unsigned_abs();
         if self.scale == 0 {
             return write!(f, "{sign}{abs}");
         }
         let width = usize::from(self.scale);
         let Some(div) = POW10.get(width) else {
-            // A scale above 18, which only `Value::from_physical` builds for an invalid type:
-            // every `i64` is below `10^19`, so the integer part is 0.
+            // A scale above 38, which only `Value::from_physical` builds for an invalid type:
+            // every `i128` is below `10^39`, so the integer part is 0.
             return write!(f, "{sign}0.{abs:0width$}");
         };
         let div = div.unsigned_abs();
@@ -816,7 +1040,7 @@ impl TimestampMicros {
         let us = if frac.is_empty() {
             0
         } else {
-            num(frac)? * POW10[6 - frac.len()]
+            num(frac)? * (POW10[6 - frac.len()] as i64)
         };
         let micros =
             i64::from(date.days()) * MICROS_PER_DAY + ((h * 60 + mi) * 60 + s) * 1_000_000 + us;
@@ -941,11 +1165,23 @@ impl fmt::Display for TimestampMicros {
     }
 }
 
+const fn widened_decimal_precision(p: u8) -> u8 {
+    if p <= MAX_NARROW_DECIMAL_PRECISION {
+        MAX_NARROW_DECIMAL_PRECISION
+    } else {
+        MAX_DECIMAL_PRECISION
+    }
+}
+
 impl DataType {
-    /// The physical type (ADR-0026 decision 2).
+    /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
+    /// decimals (`19 ≤ p ≤ 38`) use `I128`.
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
+            DataType::Decimal { precision, .. } if precision > MAX_NARROW_DECIMAL_PRECISION => {
+                PhysicalType::I128
+            }
             DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
                 PhysicalType::I64
             }
@@ -959,18 +1195,35 @@ impl DataType {
 
     /// For an `I64` type, the integers that are values of it, inclusive
     /// (`Value::try_from_physical(self, Physical::I64(v))` is `Some` exactly inside): all of
-    /// `i64` for `Int64`, `±(10^p − 1)` units for `Decimal(p, s)`, the day and microsecond
-    /// numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for other types
-    /// and for an invalid `Decimal` ([`DataType::is_valid`]).
+    /// `i64` for `Int64`, `±(10^p − 1)` units for narrow `Decimal(p, s)` (`p ≤ 18`), the day and
+    /// microsecond numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for
+    /// other types (including wide `Decimal`s with `p > 18`) and for an invalid `Decimal`
+    /// ([`DataType::is_valid`]).
     pub const fn i64_range(self) -> Option<(i64, i64)> {
         match self {
             DataType::Int64 => Some((i64::MIN, i64::MAX)),
-            DataType::Decimal { precision, scale } => match max_units(precision, scale) {
-                Some(m) => Some((-m, m)),
-                None => None,
-            },
+            DataType::Decimal { precision, scale } if precision <= MAX_NARROW_DECIMAL_PRECISION => {
+                match max_units(precision, scale) {
+                    Some(m) => Some((-(m as i64), m as i64)),
+                    None => None,
+                }
+            }
             DataType::Date => Some((Date::MIN.0 as i64, Date::MAX.0 as i64)),
             DataType::Timestamp => Some((TimestampMicros::MIN.0, TimestampMicros::MAX.0)),
+            _ => None,
+        }
+    }
+
+    /// For an `I128` type (wide `Decimal(p, s)` with `19 ≤ p ≤ 38`), the integers that are values
+    /// of it, inclusive (`±(10^p − 1)`). `None` for other types and for an invalid `Decimal`.
+    pub const fn i128_range(self) -> Option<(i128, i128)> {
+        match self {
+            DataType::Decimal { precision, scale } if precision > MAX_NARROW_DECIMAL_PRECISION => {
+                match max_units(precision, scale) {
+                    Some(m) => Some((-m, m)),
+                    None => None,
+                }
+            }
             _ => None,
         }
     }
@@ -994,18 +1247,21 @@ impl DataType {
     ///
     /// # Errors
     ///
-    /// `InvalidSchema` unless `1 ≤ precision ≤ 18` and `scale ≤ precision`.
+    /// `InvalidParameterValue` (`SQLSTATE 22023`) unless `1 ≤ precision ≤ 38` and
+    /// `scale ≤ precision`.
     pub fn decimal(precision: u8, scale: u8) -> Result<DataType> {
         if !(1..=MAX_DECIMAL_PRECISION).contains(&precision) || scale > precision {
-            return Err(Error::InvalidSchema {
-                message: format!("Decimal({precision}, {scale}): needs 1 ≤ p ≤ 18 and s ≤ p"),
+            return Err(Error::InvalidParameterValue {
+                message: format!(
+                    "Decimal({precision}, {scale}): needs 1 ≤ p ≤ {MAX_DECIMAL_PRECISION} and s ≤ p"
+                ),
             });
         }
         Ok(DataType::Decimal { precision, scale })
     }
 
     /// Whether the type's parameters are valid (a decoded or user-built `Decimal` has
-    /// `1 ≤ precision ≤ 18` and `scale ≤ precision`; the other types have none).
+    /// `1 ≤ precision ≤ 38` and `scale ≤ precision`; the other types have none).
     pub fn is_valid(self) -> bool {
         match self {
             DataType::Decimal { precision, scale } => DataType::decimal(precision, scale).is_ok(),
@@ -1029,8 +1285,9 @@ impl DataType {
             | (DataType::Timestamp, Value::Timestamp(_))
             | (DataType::Bytes, Value::Bytes(_)) => true,
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
-                max_units(precision, scale)
-                    .is_some_and(|m| d.scale == scale && d.units.unsigned_abs() <= m.unsigned_abs())
+                max_units(precision, scale).is_some_and(|m| {
+                    d.scale == scale && d.units().unsigned_abs() <= m.unsigned_abs()
+                })
             }
             _ => false,
         }
@@ -1085,6 +1342,17 @@ impl DataType {
         )
     }
 
+    /// Whether both types are `Decimal` and `self`'s scale is at least `other`'s (`ADR-0026`).
+    pub const fn decimal_scale_ge(self, other: DataType) -> bool {
+        matches!(
+            (self, other),
+            (
+                DataType::Decimal { scale: a, .. },
+                DataType::Decimal { scale: b, .. }
+            ) if a >= b
+        )
+    }
+
     /// Common output type for two expression branches (e.g. `CASE` / `COALESCE`, ADR-0026):
     /// exact equality for non-numeric types, and the numeric promotion lattice
     /// `Int64 -> Decimal -> Float64` (`Decimal` pair widens scale to `max(s1, s2)`).
@@ -1103,19 +1371,24 @@ impl DataType {
                     precision: p2,
                     scale: s2,
                 },
-            ) => Some(DataType::Decimal {
-                precision: if s1 == s2 {
+            ) => {
+                let scale = s1.max(s2);
+                let precision = if s1 == s2 {
                     p1.max(p2)
                 } else {
-                    MAX_DECIMAL_PRECISION
-                },
-                scale: s1.max(s2),
-            }),
-            (DataType::Int64, DataType::Decimal { scale, .. })
-            | (DataType::Decimal { scale, .. }, DataType::Int64) => Some(DataType::Decimal {
-                precision: MAX_DECIMAL_PRECISION,
-                scale,
-            }),
+                    let int_digits = p1.saturating_sub(s1).max(p2.saturating_sub(s2));
+                    let needed = int_digits.saturating_add(scale).min(MAX_DECIMAL_PRECISION);
+                    widened_decimal_precision(needed)
+                };
+                Some(DataType::Decimal { precision, scale })
+            }
+            (DataType::Int64, DataType::Decimal { precision, scale })
+            | (DataType::Decimal { precision, scale }, DataType::Int64) => {
+                Some(DataType::Decimal {
+                    precision: widened_decimal_precision(precision),
+                    scale,
+                })
+            }
             (DataType::Int64 | DataType::Decimal { .. }, DataType::Float64)
             | (DataType::Float64, DataType::Int64 | DataType::Decimal { .. }) => {
                 Some(DataType::Float64)
@@ -1128,10 +1401,13 @@ impl DataType {
     pub fn arith_result(self, other: DataType, is_div: bool) -> Option<DataType> {
         let common = self.common_type(other)?;
         match common {
-            DataType::Decimal { scale, .. } if is_div => Some(DataType::Decimal {
-                precision: MAX_DECIMAL_PRECISION,
-                scale: scale.clamp(6, MAX_DECIMAL_PRECISION),
-            }),
+            DataType::Decimal { precision, scale } if is_div => {
+                let p = widened_decimal_precision(precision);
+                Some(DataType::Decimal {
+                    precision: p,
+                    scale: scale.clamp(6, p),
+                })
+            }
             DataType::Int64 | DataType::Float64 | DataType::Decimal { .. } => Some(common),
             _ => None,
         }
@@ -1142,14 +1418,14 @@ impl DataType {
         match self {
             DataType::Int64 => Some(DataType::Int64),
             DataType::Float64 => Some(DataType::Float64),
-            DataType::Decimal { scale, .. } => {
+            DataType::Decimal { precision, scale } => {
                 let out_scale = match digits {
                     None => 0,
                     Some(d) if d <= 0 => 0,
                     Some(d) => u8::try_from(d).unwrap_or(scale).min(scale),
                 };
                 Some(DataType::Decimal {
-                    precision: MAX_DECIMAL_PRECISION,
+                    precision: widened_decimal_precision(precision),
                     scale: out_scale,
                 })
             }
@@ -1158,7 +1434,8 @@ impl DataType {
     }
 
     /// The binding type of a literal (`None` for NULL): its kind's type, a decimal as
-    /// `Decimal(18, its scale)`. Only for binding, never for a column check.
+    /// `Decimal(18, its scale)` if it fits in 18 digits else `Decimal(38, its scale)`. Only for
+    /// binding, never for a column check.
     pub fn of_literal(v: &Value) -> Option<DataType> {
         Some(match v {
             Value::Null => return None,
@@ -1168,7 +1445,13 @@ impl DataType {
             Value::Text(_) => DataType::Text,
             Value::Json(_) => DataType::Json,
             Value::Decimal(d) => DataType::Decimal {
-                precision: MAX_DECIMAL_PRECISION,
+                precision: if d.scale <= MAX_NARROW_DECIMAL_PRECISION
+                    && d.units().unsigned_abs() <= MAX_NARROW_UNITS as u128
+                {
+                    MAX_NARROW_DECIMAL_PRECISION
+                } else {
+                    MAX_DECIMAL_PRECISION
+                },
                 scale: d.scale,
             },
             Value::Date(_) => DataType::Date,
@@ -1178,12 +1461,13 @@ impl DataType {
     }
 
     /// The result type of `SUM` over the type: `Int64` → `Int64`, `Float64` → `Float64`,
-    /// `Decimal(_, s)` → `Decimal(18, s)`; `None` where `SUM` is rejected.
+    /// narrow `Decimal(p ≤ 18, s)` → `Decimal(18, s)`, wide `Decimal(p > 18, s)` →
+    /// `Decimal(38, s)`; `None` where `SUM` is rejected.
     pub fn sum_type(self) -> Option<DataType> {
         match self {
             DataType::Int64 | DataType::Float64 => Some(self),
-            DataType::Decimal { scale, .. } => Some(DataType::Decimal {
-                precision: MAX_DECIMAL_PRECISION,
+            DataType::Decimal { precision, scale } => Some(DataType::Decimal {
+                precision: widened_decimal_precision(precision),
                 scale,
             }),
             _ => None,
@@ -1202,7 +1486,8 @@ impl DataType {
     }
 
     /// The `SUM` result from the exact `i128` sum of the physical integers of a column of this
-    /// type (`Int64`: fits `i64`; `Decimal(_, s)`: at most 18 digits, as `Decimal(18, s)`).
+    /// type (`Int64`: fits `i64`; narrow `Decimal(p ≤ 18, s)`: at most 18 digits as
+    /// `Decimal(18, s)`; wide `Decimal(p > 18, s)`: at most 38 digits as `Decimal(38, s)`).
     ///
     /// # Errors
     ///
@@ -1213,11 +1498,19 @@ impl DataType {
             DataType::Int64 => i64::try_from(sum)
                 .map(Value::Int64)
                 .map_err(|_| Error::NumericOverflow),
-            DataType::Decimal { scale, .. } => i64::try_from(sum)
-                .ok()
-                .and_then(|units| Decimal::new(units, scale).ok())
-                .map(Value::Decimal)
-                .ok_or(Error::NumericOverflow),
+            DataType::Decimal { precision, scale } => {
+                let limit = if precision <= MAX_NARROW_DECIMAL_PRECISION {
+                    MAX_NARROW_UNITS as u128
+                } else {
+                    MAX_UNITS_U128
+                };
+                if sum.unsigned_abs() > limit {
+                    return Err(Error::NumericOverflow);
+                }
+                Decimal::new(sum, scale)
+                    .map(Value::Decimal)
+                    .map_err(|_| Error::NumericOverflow)
+            }
             t => Err(Error::InvalidQuery {
                 message: format!("SUM({t:?}) has no integer sum"),
             }),
@@ -1226,12 +1519,16 @@ impl DataType {
 
     /// The `AVG` result (`Float64`) from the exact `i128` sum and the count: one conversion of
     /// the sum, divided once by `count` or, for `Decimal(_, s)`, by `count × 10^s` (computed
-    /// exactly in `u128`, then converted).
+    /// exactly in `u128` when it fits, else in `f64`).
     pub fn avg_finish(self, sum: i128, count: u64) -> f64 {
         let divisor = match self {
             DataType::Decimal { scale, .. } => match POW10.get(usize::from(scale)) {
-                Some(p) => u128::from(count) * u128::from(p.unsigned_abs()),
-                // The scale of an invalid type (above 18): the same quotient in `f64`.
+                Some(p) => match u128::from(count).checked_mul(p.unsigned_abs()) {
+                    Some(d) => d,
+                    #[allow(clippy::cast_precision_loss)]
+                    None => return sum as f64 / (count as f64 * (p.unsigned_abs() as f64)),
+                },
+                // The scale of an invalid type (above 38): the same quotient in `f64`.
                 #[allow(clippy::cast_precision_loss)]
                 None => return sum as f64 / (count as f64 * 10f64.powi(i32::from(scale))),
             },
@@ -1240,6 +1537,29 @@ impl DataType {
         #[allow(clippy::cast_precision_loss)]
         {
             sum as f64 / divisor as f64
+        }
+    }
+
+    /// The `AVG` result (`Float64`) from an exact 192-bit signed two's-complement sum
+    /// (`hi * 2^128 + lo`) and the count: delegates to [`Self::avg_finish`] whenever the sum
+    /// fits in `i128`, and converts the exact 192-bit total once otherwise (`ADR-0026`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn avg_finish_i192(self, lo: u128, hi: i64, count: u64) -> f64 {
+        let signed = lo.cast_signed();
+        if (hi == 0 && signed >= 0) || (hi == -1 && signed < 0) {
+            return self.avg_finish(signed, count);
+        }
+        // `2^128` is exact in IEEE-754 f64.
+        const TWO_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
+        let sum_f = (hi as f64) * TWO_128 + (lo as f64);
+        match self {
+            DataType::Decimal { scale, .. } => {
+                let scale_f = POW10
+                    .get(usize::from(scale))
+                    .map_or_else(|| 10f64.powi(i32::from(scale)), |p| p.unsigned_abs() as f64);
+                sum_f / (count as f64 * scale_f)
+            }
+            _ => sum_f / (count as f64),
         }
     }
 
@@ -1804,7 +2124,9 @@ impl Value {
         true
     }
 
-    /// The borrowed physical value (ADR-0026 decision 2).
+    /// The borrowed physical value (ADR-0026 decision 2): decimals whose units fit in `i64` yield
+    /// `Physical::I64`; wider decimals yield `Physical::I128`. Use [`Value::physical_for`] when
+    /// matching a column's declared [`DataType`].
     #[inline]
     pub fn physical(&self) -> Physical<'_> {
         match self {
@@ -1814,10 +2136,27 @@ impl Value {
             Value::Float64(x) => Physical::F64(*x),
             Value::Text(s) => Physical::Text(s),
             Value::Json(j) => Physical::Json(j),
-            Value::Decimal(d) => Physical::I64(d.units),
+            Value::Decimal(d) => {
+                let u = d.units();
+                match i64::try_from(u) {
+                    Ok(n) => Physical::I64(n),
+                    Err(_) => Physical::I128(u),
+                }
+            }
             Value::Date(d) => Physical::I64(i64::from(d.0)),
             Value::Timestamp(t) => Physical::I64(t.0),
             Value::Bytes(b) => Physical::Bytes(b),
+        }
+    }
+
+    /// The borrowed physical value matching column type `t` (`ADR-0026`): widens `Physical::I64`
+    /// to `Physical::I128` when `t.physical() == PhysicalType::I128` so small-magnitude values in
+    /// wide `Decimal(p > 18, s)` columns produce `Physical::I128`.
+    #[inline]
+    pub fn physical_for(&self, t: DataType) -> Physical<'_> {
+        match (self.physical(), t.physical()) {
+            (Physical::I64(n), PhysicalType::I128) => Physical::I128(i128::from(n)),
+            (p, _) => p,
         }
     }
 
@@ -1833,9 +2172,18 @@ impl Value {
         match (t, p) {
             (_, Physical::Null) => Value::Null,
             (DataType::Int64, Physical::I64(n)) => Value::Int64(n),
-            (DataType::Decimal { scale, .. }, Physical::I64(units)) => {
+            (DataType::Decimal { precision, scale }, Physical::I64(units))
+                if precision <= MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                let units = i128::from(units);
                 debug_assert!(Decimal::new(units, scale).is_ok(), "decimal in range");
-                Value::Decimal(Decimal { scale, units })
+                Value::Decimal(Decimal::from_raw(scale, units))
+            }
+            (DataType::Decimal { precision, scale }, Physical::I128(units))
+                if precision > MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                debug_assert!(Decimal::new(units, scale).is_ok(), "decimal in range");
+                Value::Decimal(Decimal::from_raw(scale, units))
             }
             (DataType::Date, Physical::I64(days)) => {
                 debug_assert!(
@@ -1864,12 +2212,19 @@ impl Value {
     /// The value of type `t` whose physical value is `p`, or `None` if `p` is not of `t`'s
     /// physical type or `t` does not admit the value (a decimal beyond its precision, a date or
     /// timestamp out of range): the check of storage decoders, which read integers of any
-    /// `I64` type and must refuse those that are no value of the column's type.
+    /// `I64` or `I128` type and must refuse those that are no value of the column's type.
     #[inline]
     pub fn try_from_physical(t: DataType, p: Physical<'_>) -> Option<Value> {
         let v = match (t, p) {
             (_, Physical::Null) => return Some(Value::Null),
-            (DataType::Decimal { scale, .. }, Physical::I64(units)) => {
+            (DataType::Decimal { precision, scale }, Physical::I64(units))
+                if precision <= MAX_NARROW_DECIMAL_PRECISION =>
+            {
+                Value::Decimal(Decimal::new(i128::from(units), scale).ok()?)
+            }
+            (DataType::Decimal { precision, scale }, Physical::I128(units))
+                if precision > MAX_NARROW_DECIMAL_PRECISION =>
+            {
                 Value::Decimal(Decimal::new(units, scale).ok()?)
             }
             (DataType::Date, Physical::I64(days)) => {
@@ -1911,8 +2266,8 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// `InvalidValue` above 18 digits or for a scale above 18.
-    pub fn decimal(units: i64, scale: u8) -> Result<Value> {
+    /// `InvalidValue` above 38 digits or for a scale above 38.
+    pub fn decimal(units: i128, scale: u8) -> Result<Value> {
         Decimal::new(units, scale).map(Value::Decimal)
     }
 
@@ -1944,12 +2299,12 @@ impl Value {
                 return Ok(cmp_i64_f64(*i, f.get()).map(std::cmp::Ordering::reverse));
             }
             (Value::Int64(i), Value::Decimal(d)) => {
-                let lhs = i128::from(*i) * i128::from(POW10[usize::from(d.scale())]);
-                return Ok(Some(lhs.cmp(&i128::from(d.units()))));
+                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
+                return Ok(Some(id.cmp_mixed(*d)));
             }
             (Value::Decimal(d), Value::Int64(i)) => {
-                let rhs = i128::from(*i) * i128::from(POW10[usize::from(d.scale())]);
-                return Ok(Some(i128::from(d.units()).cmp(&rhs)));
+                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
+                return Ok(Some(d.cmp_mixed(id)));
             }
             (Value::Decimal(d), Value::Float64(f)) => {
                 return Ok(Some(F64::new(d.to_f64()).cmp(f)));
@@ -1993,14 +2348,14 @@ impl Value {
                 }
             }
             (Value::Int64(n), DataType::Decimal { scale, .. }) => {
-                let factor = i128::from(POW10[usize::from(scale)]);
-                let scaled = i128::from(n) * factor;
-                if scaled.abs() > MAX_UNITS_128 {
+                let Some(&factor) = POW10.get(usize::from(scale)) else {
                     return Err(invalid_value(format!("integer {n} overflows {target:?}")));
-                }
-                let units = i64::try_from(scaled)
-                    .map_err(|_| invalid_value(format!("integer {n} overflows {target:?}")))?;
-                let v = Value::Decimal(Decimal::new(units, scale)?);
+                };
+                let scaled = i128::from(n)
+                    .checked_mul(factor)
+                    .filter(|u| u.unsigned_abs() <= MAX_UNITS_U128)
+                    .ok_or_else(|| invalid_value(format!("integer {n} overflows {target:?}")))?;
+                let v = Value::Decimal(Decimal::new(scaled, scale)?);
                 if target.admits(&v) {
                     Ok(v)
                 } else {
@@ -2072,9 +2427,11 @@ impl Value {
             (Value::Decimal(d), DataType::Decimal { .. }) => {
                 Value::Decimal(*d).coerce_to_type(col_dt).ok()
             }
-            (Value::Decimal(d), DataType::Int64) => {
-                d.rescale(0).ok().map(|r| Value::Int64(r.units()))
-            }
+            (Value::Decimal(d), DataType::Int64) => d
+                .rescale(0)
+                .ok()
+                .and_then(|r| i64::try_from(r.units()).ok())
+                .map(Value::Int64),
             (Value::Decimal(d), DataType::Float64) => Some(Value::float(d.to_f64())),
             (Value::Float64(f), DataType::Int64) => {
                 let x = f.get();
@@ -2129,16 +2486,16 @@ impl Value {
                         }
                     }
                 }
-                .ok_or_else(|| inv("integer arithmetic overflow".to_owned()))?;
+                .ok_or(Error::NumericOverflow)?;
                 Ok(Value::Int64(res))
             }
             (Value::Decimal(a), Value::Decimal(b)) => eval_decimal_op(op, a, b),
             (Value::Decimal(a), Value::Int64(b)) => {
-                let bd = Decimal::new(b, 0).map_err(|_| Error::NumericOverflow)?;
+                let bd = Decimal::new(i128::from(b), 0).map_err(|_| Error::NumericOverflow)?;
                 eval_decimal_op(op, a, bd)
             }
             (Value::Int64(a), Value::Decimal(b)) => {
-                let ad = Decimal::new(a, 0).map_err(|_| Error::NumericOverflow)?;
+                let ad = Decimal::new(i128::from(a), 0).map_err(|_| Error::NumericOverflow)?;
                 eval_decimal_op(op, ad, b)
             }
             (l, r) if l.as_numeric_f64().is_some() && r.as_numeric_f64().is_some() => {
@@ -2330,16 +2687,17 @@ impl Value {
         match (self, target) {
             (Value::Decimal(d), DataType::Int64) => Some(
                 d.round(0)
-                    .map(|r| Value::Int64(r.units()))
-                    .map_err(|_| Error::InvalidQuery {
-                        message: format!("CAST({d} AS INT) out of range"),
-                    }),
+                    .and_then(|r| i64::try_from(r.units()).map_err(|_| Error::NumericOverflow))
+                    .map(Value::Int64),
             ),
             (Value::Decimal(d), DataType::Float64) => Some(Ok(Value::float(d.to_f64()))),
-            (Value::Decimal(d), DataType::Decimal { precision, scale }) => {
+            (Value::Decimal(d), DataType::Decimal { .. }) => {
+                let DataType::Decimal { scale, .. } = target else {
+                    unreachable!()
+                };
                 let res = d.round(i64::from(scale)).and_then(|r| {
                     let r = if r.scale() < scale {
-                        r.rescale(scale)?
+                        r.rescale(scale).map_err(|_| Error::NumericOverflow)?
                     } else {
                         r
                     };
@@ -2347,19 +2705,29 @@ impl Value {
                     if target.admits(&v) {
                         Ok(v)
                     } else {
-                        Err(invalid_value(format!(
-                            "decimal {d} overflows DECIMAL({precision}, {scale})"
-                        )))
+                        Err(Error::NumericOverflow)
                     }
                 });
                 Some(res)
             }
-            (Value::Int64(n), DataType::Decimal { .. }) => {
-                Some(Value::Int64(*n).coerce_to_type(target))
-            }
+            (Value::Int64(n), DataType::Decimal { .. }) => Some(
+                Value::Int64(*n)
+                    .coerce_to_type(target)
+                    .map_err(|_| Error::NumericOverflow),
+            ),
             (Value::Float64(f), DataType::Decimal { scale, .. }) => {
+                if !f.get().is_finite() {
+                    return Some(Err(invalid_value(format!(
+                        "cannot cast non-finite float {} to {target:?}",
+                        f.get()
+                    ))));
+                }
                 let fixed = format!("{:.*}", usize::from(scale), f.get());
-                Some(target.parse_value(&fixed))
+                Some(
+                    target
+                        .parse_value(&fixed)
+                        .map_err(|_| Error::NumericOverflow),
+                )
             }
             (Value::Date(d), DataType::Timestamp) => Some(
                 TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
@@ -2384,7 +2752,8 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidQuery` for non-numeric inputs or overflow.
+    /// Returns [`Error::InvalidQuery`] for non-numeric inputs or [`Error::NumericOverflow`] on
+    /// overflow.
     #[allow(clippy::cast_precision_loss)]
     pub fn sum_accum(acc: Option<Value>, val: &Value) -> Result<Value> {
         let err = |msg: String| Error::InvalidQuery { message: msg };
@@ -2393,22 +2762,21 @@ impl Value {
             (Some(Value::Int64(a)), Value::Int64(x)) => a
                 .checked_add(*x)
                 .map(Value::Int64)
-                .ok_or_else(|| err("SUM integer overflow".to_owned())),
+                .ok_or(Error::NumericOverflow),
             (None, Value::Float64(f)) => Ok(Value::float(f.get())),
             (Some(Value::Float64(a)), Value::Float64(f)) => Ok(Value::float(a.get() + f.get())),
             (None, Value::Decimal(d)) => Ok(Value::Decimal(*d)),
-            (Some(Value::Decimal(a)), Value::Decimal(b)) => a
-                .checked_add_mixed(*b)
-                .map(Value::Decimal)
-                .map_err(|_| err("SUM decimal overflow".to_owned())),
-            (Some(Value::Decimal(a)), Value::Int64(b)) => Decimal::new(*b, 0)
+            (Some(Value::Decimal(a)), Value::Decimal(b)) => {
+                a.checked_add_mixed(*b).map(Value::Decimal)
+            }
+            (Some(Value::Decimal(a)), Value::Int64(b)) => Decimal::new(i128::from(*b), 0)
+                .map_err(|_| Error::NumericOverflow)
                 .and_then(|bd| a.checked_add_mixed(bd))
-                .map(Value::Decimal)
-                .map_err(|_| err("SUM decimal overflow".to_owned())),
-            (Some(Value::Int64(a)), Value::Decimal(b)) => Decimal::new(a, 0)
+                .map(Value::Decimal),
+            (Some(Value::Int64(a)), Value::Decimal(b)) => Decimal::new(i128::from(a), 0)
+                .map_err(|_| Error::NumericOverflow)
                 .and_then(|ad| ad.checked_add_mixed(*b))
-                .map(Value::Decimal)
-                .map_err(|_| err("SUM decimal overflow".to_owned())),
+                .map(Value::Decimal),
             (Some(a), b) if a.as_numeric_f64().is_some() && b.as_numeric_f64().is_some() => {
                 Ok(Value::float(
                     a.as_numeric_f64().expect("numeric") + b.as_numeric_f64().expect("numeric"),
@@ -2553,9 +2921,18 @@ mod tests {
 
     #[test]
     fn decimal_type_bounds() {
-        assert!(DataType::decimal(0, 0).is_err());
-        assert!(DataType::decimal(19, 0).is_err());
-        assert!(DataType::decimal(4, 5).is_err());
+        assert!(matches!(
+            DataType::decimal(0, 0),
+            Err(Error::InvalidParameterValue { .. })
+        ));
+        assert!(matches!(
+            DataType::decimal(39, 0),
+            Err(Error::InvalidParameterValue { .. })
+        ));
+        assert!(matches!(
+            DataType::decimal(4, 5),
+            Err(Error::InvalidParameterValue { .. })
+        ));
         assert_eq!(
             dec(18, 18),
             DataType::Decimal {
@@ -2563,6 +2940,9 @@ mod tests {
                 scale: 18
             }
         );
+        assert_eq!(dec(18, 18).physical(), PhysicalType::I64);
+        assert_eq!(dec(19, 0).physical(), PhysicalType::I128);
+        assert_eq!(dec(38, 38).physical(), PhysicalType::I128);
         assert!(
             !DataType::Decimal {
                 precision: 3,
@@ -2570,37 +2950,50 @@ mod tests {
             }
             .is_valid()
         );
-        assert!(DataType::Date.is_valid() && dec(1, 0).is_valid());
+        assert!(
+            !DataType::Decimal {
+                precision: 39,
+                scale: 0
+            }
+            .is_valid()
+        );
+        assert_eq!(std::mem::size_of::<Decimal>(), 17);
+        assert_eq!(std::mem::size_of::<Value>(), 24);
+        assert!(DataType::Date.is_valid() && dec(1, 0).is_valid() && dec(38, 10).is_valid());
     }
 
-    /// A decimal of a scale above 18 (which only `Value::from_physical` builds, unchecked in
+    /// A decimal of a scale above 38 (which only `Value::from_physical` builds, unchecked in
     /// release, for a hand-built invalid type) displays instead of indexing `POW10` out of bounds;
-    /// its integer part is 0, as every `i64` is below `10^19`. In a release build the value is
+    /// its integer part is 0, as every `i128` is below `10^39`. In a release build the value is
     /// read back through `from_physical` too (a debug build refuses it there).
     #[test]
-    fn a_decimal_of_a_scale_above_18_displays() {
-        let at = |units, scale| Decimal { scale, units }.to_string();
-        assert_eq!(at(5, 19), "0.0000000000000000005");
-        assert_eq!(at(-5, 19), "-0.0000000000000000005");
-        assert_eq!(at(i64::MIN, 19), "-0.9223372036854775808");
-        assert_eq!(at(0, 20), "0.00000000000000000000");
+    fn a_decimal_of_a_scale_above_38_displays() {
+        let at = |units: i128, scale| Decimal::from_raw(scale, units).to_string();
+        assert_eq!(at(5, 39), format!("0.{}5", "0".repeat(38)));
+        assert_eq!(at(-5, 39), format!("-0.{}5", "0".repeat(38)));
+        assert_eq!(
+            at(i128::MIN, 39),
+            "-0.170141183460469231731687303715884105728"
+        );
+        assert_eq!(at(0, 40), format!("0.{}", "0".repeat(40)));
         assert_eq!(at(7, 255), format!("0.{}7", "0".repeat(254)));
         // Valid scales are unchanged.
         assert_eq!(at(-123_456, 3), "-123.456");
-        assert_eq!(at(MAX_UNITS, 18), "0.999999999999999999");
+        assert_eq!(at(i128::from(MAX_NARROW_UNITS), 18), "0.999999999999999999");
+        assert_eq!(at(MAX_UNITS, 38), format!("0.{}", "9".repeat(38)));
         if !cfg!(debug_assertions) {
             let t = DataType::Decimal {
-                precision: 19,
-                scale: 19,
+                precision: 39,
+                scale: 39,
             };
-            let Value::Decimal(d) = Value::from_physical(t, Physical::I64(5)) else {
+            let Value::Decimal(d) = Value::from_physical(t, Physical::I128(5)) else {
                 panic!("not a decimal")
             };
-            assert_eq!(d.to_string(), "0.0000000000000000005");
+            assert_eq!(d.to_string(), format!("0.{}5", "0".repeat(38)));
         }
     }
 
-    /// A `Decimal` type built by hand outside `1 ≤ p ≤ 18`, `s ≤ p` (the variant's fields are
+    /// A `Decimal` type built by hand outside `1 ≤ p ≤ 38`, `s ≤ p` (the variant's fields are
     /// public) admits no value and has no integer range, and the public functions over it return
     /// their errors instead of indexing `POW10` out of bounds.
     #[test]
@@ -2608,11 +3001,10 @@ mod tests {
         use crate::{Bands, Column, ColumnId, Key, ValueRange};
         use std::ops::Bound;
         let invalid = |precision, scale| DataType::Decimal { precision, scale };
-        // The `f64` path of an invalid scale: exact, as `10^19`, `2 × 10^19` and the one division
-        // are (in debug and release builds alike).
-        assert_eq!(invalid(19, 19).avg_finish(10, 2), 5e-19);
+        // The `f64` path of an invalid scale.
+        assert!((invalid(39, 39).avg_finish(10, 2) - 5e-39).abs() < 1e-53);
         for t in [
-            invalid(19, 0),
+            invalid(39, 0),
             invalid(255, 255),
             invalid(0, 0),
             invalid(4, 5),
@@ -2620,10 +3012,12 @@ mod tests {
             let DataType::Decimal { scale, .. } = t else {
                 unreachable!()
             };
-            let v = Value::decimal(0, scale.min(18)).unwrap();
+            let v = Value::decimal(0, scale.min(MAX_DECIMAL_PRECISION)).unwrap();
             assert!(!t.is_valid() && !t.admits(&v), "{t:?}");
             assert_eq!(t.i64_range(), None, "{t:?}");
+            assert_eq!(t.i128_range(), None, "{t:?}");
             assert_eq!(Value::try_from_physical(t, Physical::I64(0)), None);
+            assert_eq!(Value::try_from_physical(t, Physical::I128(0)), None);
             assert!(matches!(
                 Key::encode_typed(&[t], std::slice::from_ref(&v)),
                 Err(Error::TypeMismatch { .. })
@@ -2636,6 +3030,7 @@ mod tests {
             };
             assert!(range.validate(t).is_err(), "{t:?}");
             assert_eq!(range.i64_bounds(t), None, "{t:?}");
+            assert_eq!(range.i128_bounds(t), None, "{t:?}");
             assert!(t.avg_finish(10, 2).is_finite(), "{t:?}");
             // `Column::push` keeps its documented debug check of the value against the type.
             let mut column = Column::empty(t);
@@ -2661,11 +3056,16 @@ mod tests {
         assert!(!t.admits(&Value::decimal(1, 3).unwrap()), "scale mismatch");
         assert!(!t.admits(&Value::Int64(1)));
         assert!(!t.admits(&Value::Null));
+        let narrow_max = i128::from(MAX_NARROW_UNITS);
+        assert!(dec(18, 0).admits(&Value::decimal(narrow_max, 0).unwrap()));
+        assert!(!dec(18, 0).admits(&Value::decimal(narrow_max + 1, 0).unwrap()));
+        assert!(dec(19, 0).admits(&Value::decimal(narrow_max + 1, 0).unwrap()));
         let max = MAX_UNITS;
-        assert!(dec(18, 0).admits(&Value::decimal(max, 0).unwrap()));
+        assert!(dec(38, 0).admits(&Value::decimal(max, 0).unwrap()));
+        assert!(dec(38, 0).admits(&Value::decimal(-max, 0).unwrap()));
         assert!(Value::decimal(max + 1, 0).is_err());
         assert!(Value::decimal(-max - 1, 0).is_err());
-        assert!(Value::decimal(0, 19).is_err());
+        assert!(Value::decimal(0, 39).is_err());
         assert!(DataType::Date.admits(&Value::Date(Date::MIN)));
         assert!(DataType::Date.admits(&Value::Date(Date::MAX)));
         assert!(Value::date_days(Date::MIN.days() - 1).is_err());
@@ -2709,12 +3109,23 @@ mod tests {
     #[test]
     fn display_and_parse() {
         for (text, scale, units) in [
-            ("12.50", 2, 1_250),
+            ("12.50", 2, 1_250i128),
             ("-12.50", 2, -1_250),
             ("0.05", 2, 5),
             ("-0.05", 2, -5),
             ("7", 0, 7),
             ("0.000000000000000001", 18, 1),
+            (
+                "12345678901234567890.12345",
+                5,
+                1_234_567_890_123_456_789_012_345,
+            ),
+            (
+                "-1234567890123456789012345678.0123456789",
+                10,
+                -12_345_678_901_234_567_890_123_456_780_123_456_789,
+            ),
+            ("0.00000000000000000000000000000000000001", 38, 1),
         ] {
             let d = Decimal::parse(text, scale).unwrap();
             assert_eq!((d.units(), d.scale()), (units, scale));
@@ -2726,14 +3137,23 @@ mod tests {
         for bad in ["", "-", ".", "1.", "1.234", "1e3", "--1", " 1", "1,5"] {
             assert!(Decimal::parse(bad, 2).is_err(), "{bad:?}");
         }
+        // 19 digits succeeds now; 39 digits fails.
+        assert_eq!(
+            Decimal::parse("1000000000000000000", 0).unwrap().units(),
+            1_000_000_000_000_000_000
+        );
         assert!(
-            Decimal::parse("1000000000000000000", 0).is_err(),
-            "19 digits"
+            Decimal::parse(&format!("1{}", "0".repeat(38)), 0).is_err(),
+            "39 digits"
         );
         assert_eq!(dec(4, 2).parse_value("12.50"), Value::decimal(1_250, 2));
         assert!(
             dec(3, 2).parse_value("12.50").is_err(),
             "above the precision"
+        );
+        assert_eq!(
+            dec(25, 5).parse_value("12345678901234567890.12345"),
+            Value::decimal(1_234_567_890_123_456_789_012_345, 5)
         );
         assert_eq!(
             DataType::Date.parse_value("2024-10-04"),
@@ -2806,14 +3226,16 @@ mod tests {
             DataType::Text,
             DataType::Json,
             dec(12, 2),
+            dec(25, 5),
             DataType::Date,
             DataType::Timestamp,
         ];
         let keys: Vec<_> = all.iter().filter(|t| t.is_key_type()).collect();
-        assert_eq!(keys.len(), 6);
+        assert_eq!(keys.len(), 7);
         assert!(all.iter().all(|t| t.is_key_type() == t.is_index_type()));
-        assert_eq!(all.iter().filter(|t| t.is_orderable()).count(), 7);
+        assert_eq!(all.iter().filter(|t| t.is_orderable()).count(), 8);
         assert!(DataType::comparable(dec(12, 2), dec(14, 2)));
+        assert!(DataType::comparable(dec(12, 2), dec(25, 2)));
         assert!(!DataType::comparable(dec(12, 2), dec(12, 3)));
         assert!(DataType::comparable(
             dec(12, 2),
@@ -2826,21 +3248,33 @@ mod tests {
             DataType::of_literal(&Value::Int64(1)),
             Some(DataType::Int64)
         );
+        assert_eq!(
+            DataType::of_literal(&Value::decimal(1_234_567_890_123_456_789_012_345, 5).unwrap()),
+            Some(dec(38, 5))
+        );
         for t in all {
-            assert_eq!(
-                t.physical() == PhysicalType::I64,
-                matches!(
-                    t.kind(),
-                    TypeKind::Int64 | TypeKind::Decimal | TypeKind::Date | TypeKind::Timestamp
-                )
-            );
+            match t {
+                DataType::Decimal { precision, .. } if precision > MAX_NARROW_DECIMAL_PRECISION => {
+                    assert_eq!(t.physical(), PhysicalType::I128);
+                }
+                DataType::Int64
+                | DataType::Decimal { .. }
+                | DataType::Date
+                | DataType::Timestamp => assert_eq!(t.physical(), PhysicalType::I64),
+                _ => assert!(!matches!(
+                    t.physical(),
+                    PhysicalType::I64 | PhysicalType::I128
+                )),
+            }
         }
     }
 
     #[test]
     fn aggregate_types_and_finishers() {
         assert_eq!(dec(4, 2).sum_type(), Some(dec(18, 2)));
+        assert_eq!(dec(25, 5).sum_type(), Some(dec(38, 5)));
         assert_eq!(dec(4, 2).avg_type(), Some(DataType::Float64));
+        assert_eq!(dec(25, 5).avg_type(), Some(DataType::Float64));
         assert_eq!(DataType::Date.sum_type(), None);
         assert_eq!(DataType::Timestamp.avg_type(), None);
         assert_eq!(DataType::Int64.sum_type(), Some(DataType::Int64));
@@ -2850,7 +3284,15 @@ mod tests {
             Ok(Value::decimal(1_250, 2).unwrap())
         );
         assert_eq!(
-            dec(4, 2).sum_finish(i128::from(MAX_UNITS) + 1),
+            dec(4, 2).sum_finish(i128::from(MAX_NARROW_UNITS) + 1),
+            Err(Error::NumericOverflow)
+        );
+        assert_eq!(
+            dec(25, 5).sum_finish(MAX_UNITS),
+            Ok(Value::decimal(MAX_UNITS, 5).unwrap())
+        );
+        assert_eq!(
+            dec(25, 5).sum_finish(MAX_UNITS + 1),
             Err(Error::NumericOverflow)
         );
         assert_eq!(
@@ -2859,6 +3301,7 @@ mod tests {
         );
         assert_eq!(DataType::Int64.sum_finish(-3), Ok(Value::Int64(-3)));
         assert!((dec(4, 2).avg_finish(1_000, 4) - 2.5).abs() < 1e-12);
+        assert!((dec(38, 38).avg_finish(POW10[38] - 1, 2) - 0.5).abs() < 1e-12);
         assert!((DataType::Int64.avg_finish(7, 2) - 3.5).abs() < 1e-12);
         let a = Decimal::new(5, 2).unwrap();
         assert_eq!(a.checked_add(a), Decimal::new(10, 2).ok());
@@ -2869,7 +3312,7 @@ mod tests {
 
     fn typed_value() -> impl Strategy<Value = (DataType, Value)> {
         prop_oneof![
-            (1u8..=18, 0u8..=18, any::<i64>()).prop_map(|(p, s, u)| {
+            (1u8..=38, 0u8..=38, any::<i128>()).prop_map(|(p, s, u)| {
                 let s = s.min(p);
                 let t = dec(p, s);
                 let units = u % POW10[usize::from(p)];
@@ -2907,6 +3350,17 @@ mod tests {
             Value::decimal(999, 1).ok()
         );
         assert_eq!(Value::try_from_physical(d, i(-1000)), None);
+        assert_eq!(Value::try_from_physical(d, Physical::I128(999)), None);
+        let wide = dec(25, 5);
+        assert_eq!(
+            Value::try_from_physical(wide, Physical::I128(1_234_567_890_123_456_789_012_345)),
+            Value::decimal(1_234_567_890_123_456_789_012_345, 5).ok()
+        );
+        assert_eq!(
+            Value::try_from_physical(wide, Physical::I128(POW10[25])),
+            None
+        );
+        assert_eq!(Value::try_from_physical(wide, i(0)), None);
         let (lo, hi) = (i64::from(Date::MIN.days()), i64::from(Date::MAX.days()));
         assert!(Value::try_from_physical(DataType::Date, i(lo)).is_some());
         assert!(Value::try_from_physical(DataType::Date, i(hi)).is_some());
@@ -2943,47 +3397,58 @@ mod tests {
         #[test]
         fn physical_round_trip((t, v) in typed_value()) {
             prop_assert!(t.admits(&v));
-            prop_assert_eq!(Value::from_physical(t, v.physical()), v.clone());
-            prop_assert_eq!(Value::try_from_physical(t, v.physical()), Some(v.clone()));
+            let p = v.physical_for(t);
+            prop_assert_eq!(Value::from_physical(t, p), v.clone());
+            prop_assert_eq!(Value::try_from_physical(t, p), Some(v.clone()));
             prop_assert_eq!(t.parse_value(&text_of(&v)), Ok(v));
         }
 
         /// `try_from_physical` admits exactly the integers that are values of the type (the
         /// storage decoders' check).
         #[test]
-        fn try_from_physical_checks_the_range((t, _) in typed_value(), n in any::<i64>()) {
-            let got = Value::try_from_physical(t, Physical::I64(n));
+        fn try_from_physical_checks_the_range((t, _) in typed_value(), n in any::<i64>(), w in any::<i128>()) {
+            let got64 = Value::try_from_physical(t, Physical::I64(n));
             if t.physical() == PhysicalType::I64 {
-                prop_assert_eq!(got.as_ref().is_some_and(|v| t.admits(v)), got.is_some());
-                prop_assert!(got.is_none_or(|v| v.physical() == Physical::I64(n)));
+                prop_assert_eq!(got64.as_ref().is_some_and(|v| t.admits(v)), got64.is_some());
+                prop_assert!(got64.is_none_or(|v| v.physical_for(t) == Physical::I64(n)));
             } else {
-                prop_assert_eq!(got, None);
+                prop_assert_eq!(got64, None);
+            }
+            let got128 = Value::try_from_physical(t, Physical::I128(w));
+            if t.physical() == PhysicalType::I128 {
+                prop_assert_eq!(got128.as_ref().is_some_and(|v| t.admits(v)), got128.is_some());
+                prop_assert!(got128.is_none_or(|v| v.physical_for(t) == Physical::I128(w)));
+            } else {
+                prop_assert_eq!(got128, None);
             }
         }
 
         /// Within one type the internal order is the numeric (physical) order.
         #[test]
-        fn order_is_numeric((t, a) in typed_value(), b in any::<i64>()) {
+        fn order_is_numeric((t, a) in typed_value(), b in any::<i128>()) {
             let b = match (t, &a) {
                 (DataType::Decimal { precision, scale }, _) => {
                     Value::decimal(b % POW10[usize::from(precision)], scale).unwrap()
                 }
                 (DataType::Date, _) => Value::date_days(
-                    i32::try_from(b.rem_euclid(i64::from(Date::MAX.days() - Date::MIN.days())))
-                        .unwrap()
+                    i32::try_from(
+                        b.rem_euclid(i128::from(Date::MAX.days() - Date::MIN.days())),
+                    )
+                    .unwrap()
                         + Date::MIN.days(),
                 )
                 .unwrap(),
                 (DataType::Timestamp, _) => Value::timestamp_micros(
-                    b.rem_euclid(TimestampMicros::MAX.micros()),
+                    i64::try_from(b.rem_euclid(i128::from(TimestampMicros::MAX.micros()))).unwrap(),
                 )
                 .unwrap(),
                 _ => return Ok(()),
             };
-            let (Physical::I64(x), Physical::I64(y)) = (a.physical(), b.physical()) else {
-                panic!("I64 types");
-            };
-            prop_assert_eq!(a.cmp(&b), x.cmp(&y));
+            match (a.physical_for(t), b.physical_for(t)) {
+                (Physical::I64(x), Physical::I64(y)) => prop_assert_eq!(a.cmp(&b), x.cmp(&y)),
+                (Physical::I128(x), Physical::I128(y)) => prop_assert_eq!(a.cmp(&b), x.cmp(&y)),
+                other => panic!("unexpected physical pair: {other:?}"),
+            }
             prop_assert!(a.same_type(&b));
         }
 
@@ -2993,6 +3458,18 @@ mod tests {
             let (y, m, dd) = d.ymd();
             prop_assert_eq!(Date::from_ymd(y, m, dd), Ok(d));
             prop_assert_eq!(Date::parse(&d.to_string()), Ok(d));
+        }
+
+        /// Exact 256-bit multiply-then-divide identity: `(a * b + r) / b == a` with remainder `r`.
+        #[test]
+        fn u256_mul_div_round_trip(a in any::<u128>(), b in 1u128..=u128::MAX, r_raw in any::<u128>()) {
+            let r = r_raw % b;
+            let prod = mul_u128_wide(a, b);
+            let sum = u256_add(prod, (0, r));
+            let (q_hi, q_lo, rem) = div_rem_u256_by_u128(sum.0, sum.1, b);
+            prop_assert_eq!(q_hi, 0);
+            prop_assert_eq!(q_lo, a);
+            prop_assert_eq!(rem, r);
         }
     }
 
@@ -3020,13 +3497,51 @@ mod tests {
                 .to_string(),
             "0.0200"
         );
-        // Scale sum > 18 rounds half away from zero to 18 digits.
+        // Scale sum 20 <= 38 is exact; scale sum > 38 rounds half away from zero to 38 digits.
         assert_eq!(
             d("0.1234567890", 10)
                 .checked_mul_mixed(d("0.1234567890", 10))
                 .unwrap()
                 .to_string(),
-            "0.015241578750190521"
+            "0.01524157875019052100"
+        );
+        assert_eq!(
+            d("0.00000000000000000005", 20)
+                .checked_mul_mixed(d("0.00000000000000000010", 20))
+                .unwrap()
+                .to_string(),
+            "0.00000000000000000000000000000000000001"
+        );
+        // 25-digit and 38-digit exact arithmetic.
+        assert_eq!(
+            d("12345678901234567890.12345", 5)
+                .checked_add_mixed(d("0.87655", 5))
+                .unwrap()
+                .to_string(),
+            "12345678901234567891.00000"
+        );
+        assert_eq!(
+            d("10000000000000000000", 0)
+                .checked_mul_mixed(d("1000000000000000000", 0))
+                .unwrap()
+                .to_string(),
+            "10000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            d("100000000000000000000000000000.00", 2)
+                .checked_div_mixed(d("4", 0))
+                .unwrap()
+                .to_string(),
+            "25000000000000000000000000000.000000"
+        );
+        // Exact cmp_mixed at 38-digit extremes without intermediate overflow.
+        assert_eq!(
+            d(&"9".repeat(38), 0).cmp_mixed(d(&format!("0.{}", "9".repeat(38)), 38)),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            d("12345678901234567890.12345", 5).cmp_mixed(d("12345678901234567890.1234500000", 10)),
+            std::cmp::Ordering::Equal
         );
         assert_eq!(
             d("10.00", 2)
@@ -3069,6 +3584,7 @@ mod tests {
         assert_eq!(d("-2.50", 2).round(0).unwrap().to_string(), "-3");
         assert_eq!(d("123.456", 3).round(2).unwrap().to_string(), "123.46");
         assert_eq!(d("125.4", 1).round(-1).unwrap().to_string(), "130");
+        assert_eq!(d("1.23", 2).round(i64::MIN).unwrap().to_string(), "0");
         assert_eq!(d("12.50", 2).floor().unwrap().to_string(), "12");
         assert_eq!(d("-12.50", 2).floor().unwrap().to_string(), "-13");
         assert_eq!(d("12.50", 2).ceil().unwrap().to_string(), "13");
@@ -3128,6 +3644,8 @@ mod tests {
         );
         // Numeric promotion lattice in common_type and coerce_to_type.
         assert_eq!(DataType::Int64.common_type(dec(10, 2)), Some(dec(18, 2)));
+        assert_eq!(DataType::Int64.common_type(dec(25, 5)), Some(dec(38, 5)));
+        assert_eq!(dec(18, 2).common_type(dec(18, 10)), Some(dec(38, 10)));
         assert_eq!(
             DataType::Int64.common_type(DataType::Float64),
             Some(DataType::Float64)
@@ -3222,22 +3740,29 @@ mod tests {
         assert_eq!(d_neg.units(), -9_007_199_254_740_993);
         assert_eq!(d_neg.scale(), 2);
 
-        // Leading integer zeros and excess trailing fractional zeros trim losslessly to fit 18 digits.
-        let lead = Decimal::parse_untyped("00000000000000000001.50").unwrap();
+        // Leading integer zeros and excess trailing fractional zeros trim losslessly to fit 38 digits.
+        let lead = Decimal::parse_untyped(&format!("{}1.50", "0".repeat(40))).unwrap();
         assert_eq!(lead, Decimal::new(150, 2).unwrap());
-        let trail = Decimal::parse_untyped("90071992547409.920000").unwrap();
-        assert_eq!(trail, Decimal::new(900_719_925_474_099_200, 4).unwrap());
+        let trail = Decimal::parse_untyped(&format!(
+            "123456789012345678901234567890.12{}",
+            "0".repeat(12)
+        ))
+        .unwrap();
+        assert_eq!(
+            trail,
+            Decimal::new(12_345_678_901_234_567_890_123_456_789_012_000_000, 8).unwrap()
+        );
 
-        // 18-digit positive and negative boundaries succeed; 19 significant digits fail cleanly.
+        // 38-digit positive and negative boundaries succeed; 39 significant digits fail cleanly.
         assert_eq!(
-            Decimal::parse_untyped("9999999999999999.99").unwrap(),
-            Decimal::new(999_999_999_999_999_999, 2).unwrap()
+            Decimal::parse_untyped(&format!("{}.99", "9".repeat(36))).unwrap(),
+            Decimal::new(MAX_UNITS, 2).unwrap()
         );
         assert_eq!(
-            Decimal::parse_untyped("-9999999999999999.99").unwrap(),
-            Decimal::new(-999_999_999_999_999_999, 2).unwrap()
+            Decimal::parse_untyped(&format!("-{}.99", "9".repeat(36))).unwrap(),
+            Decimal::new(-MAX_UNITS, 2).unwrap()
         );
-        assert!(Decimal::parse_untyped("90071992547409.92001").is_err());
+        assert!(Decimal::parse_untyped(&format!("{}.991", "9".repeat(36))).is_err());
         assert!(Decimal::parse_untyped("10.").is_err());
 
         // Comparison literal coercion: exact Decimal rescaling, lossy returns None, Float64 promotes.

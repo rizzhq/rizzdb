@@ -260,7 +260,7 @@ fn new_types_through_every_storage() {
     let row = |k: i32, cents: i64| {
         Row::new(vec![
             day(k),
-            Value::decimal(cents, 2).unwrap(),
+            Value::decimal(i128::from(cents), 2).unwrap(),
             if k % 5 == 0 {
                 Value::Null
             } else {
