@@ -13,15 +13,14 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-*(No active milestone — pick the next milestone from `## Next` and activate it in a fresh session.)*
-
-## Next
 - [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
   harden `pg_extensions_bench.py` methodology (confirmed commits, matched container memory,
   mandatory fingerprints, judged search relevance; `ISS-4v9c`), true per-doc TF BM25 & phrase
   search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown (`ISS-t53m`), and ordered-index +
   JSON-filter Top-N pushdown & multi-index concurrent checkout throughput (`ISS-egeb`), verified
   head-to-head via `pg_extensions_bench.py`.
+
+## Next
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
   (`ISS-g798`), parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto
