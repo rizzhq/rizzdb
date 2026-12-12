@@ -943,6 +943,72 @@ def run_isolation(psycopg_mod: Any, rizz_dsn: str) -> SuiteResult:
     else:
         res.fail("savepoint-rollback", f"unexpected rows: {rows}")
 
+    # Concurrent parent UNIQUE-key UPDATE vs child COPY referencing old value across
+    # RESTRICT, CASCADE, SET NULL on both row and column tables, plus savepoint-rollback
+    # and unrelated-key non-abort controls.
+    for storage in ("row", "column"):
+        opts = " WITH (storage = 'column')" if storage == "column" else ""
+        for action in ("RESTRICT", "CASCADE", "SET NULL"):
+            tag = action.lower().replace(" ", "_")
+            for case in ("child_first", "parent_first", "reverted", "unrelated"):
+                p_tbl = f"iso_ufk_p_{storage}_{tag}_{case}"
+                c_tbl = f"iso_ufk_c_{storage}_{tag}_{case}"
+                with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+                    c.execute(f"DROP TABLE IF EXISTS {c_tbl}")
+                    c.execute(f"DROP TABLE IF EXISTS {p_tbl}")
+                    c.execute(
+                        f"CREATE TABLE {p_tbl} (id BIGINT PRIMARY KEY, code BIGINT UNIQUE){opts}"
+                    )
+                    c.execute(
+                        f"CREATE TABLE {c_tbl} (id BIGINT PRIMARY KEY, "
+                        f"pcode BIGINT REFERENCES {p_tbl}(code) ON UPDATE {action}){opts}"
+                    )
+                    c.execute(f"INSERT INTO {p_tbl} VALUES (1, 10), (2, 20)")
+
+                with (
+                    psycopg_mod.connect(rizz_dsn, autocommit=False) as c_parent,
+                    psycopg_mod.connect(rizz_dsn, autocommit=False) as c_child,
+                ):
+                    _ = c_parent.execute(f"SELECT id, code FROM {p_tbl} ORDER BY id").fetchall()
+                    _ = c_child.execute(f"SELECT id, code FROM {p_tbl} ORDER BY id").fetchall()
+                    if case == "reverted":
+                        c_parent.execute("SAVEPOINT sp_rev")
+                        c_parent.execute(f"UPDATE {p_tbl} SET code = 11 WHERE id = 1")
+                        c_parent.execute("ROLLBACK TO SAVEPOINT sp_rev")
+                        c_parent.execute(f"UPDATE {p_tbl} SET code = 22 WHERE id = 2")
+                    elif case == "unrelated":
+                        c_parent.execute(f"UPDATE {p_tbl} SET code = 22 WHERE id = 2")
+                    else:
+                        c_parent.execute(f"UPDATE {p_tbl} SET code = 11 WHERE id = 1")
+
+                    with c_child.cursor().copy(f"COPY {c_tbl} FROM STDIN") as cp:
+                        cp.write("100\t10\n")
+
+                    first, second = (
+                        (c_parent, c_child) if case == "parent_first" else (c_child, c_parent)
+                    )
+                    first.commit()
+                    second_state = "OK"
+                    try:
+                        second.commit()
+                    except psycopg_mod.Error as exc:
+                        second_state = exc.sqlstate or "ERR"
+                        second.rollback()
+
+                with psycopg_mod.connect(rizz_dsn, autocommit=True) as obs:
+                    parents = {r[0] for r in obs.execute(f"SELECT code FROM {p_tbl}").fetchall()}
+                    children = obs.execute(f"SELECT id, pcode FROM {c_tbl}").fetchall()
+                dangling = [ch for ch in children if ch[1] is not None and ch[1] not in parents]
+                expected_state = "OK" if case in ("reverted", "unrelated") else "40001"
+                if not dangling and second_state == expected_state:
+                    res.ok()
+                else:
+                    res.fail(
+                        f"concurrent-unique-fk-copy/{storage}/{tag}/{case}",
+                        f"state={second_state!r} (expected {expected_state!r}), "
+                        f"dangling={dangling}, parents={parents}, children={children}",
+                    )
+
     res.duration_s = time.monotonic() - t0
     return res
 
@@ -1088,8 +1154,193 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
     except Exception as exc:  # noqa: BLE001
         res.fail("pipeline", f"{type(exc).__name__}: {exc}")
 
+    # 5. Independent-reader committed-state differential checks across row & column tables:
+    #    Simple Query batch atomicity, Extended Query pipeline atomicity vs Sync boundary,
+    #    quoted vs unquoted SAVEPOINT case sensitivity, mixed/failed DDL in explicit BEGIN,
+    #    and line-item DECIMAL division precision, scale rounding, and AVG(numeric).
+    def err_code(action: Any) -> str:
+        try:
+            action()
+        except psycopg_mod.Error as exc:
+            return exc.sqlstate or "ERR"
+        return "OK"
+
+    def obs_ids(obs_conn: Any, tbl: str) -> list[int]:
+        return [r[0] for r in obs_conn.execute(f"SELECT id FROM {tbl} ORDER BY id").fetchall()]
+
+    for storage in ("row", "column"):
+        rizz_opts = " WITH (storage = 'column')" if storage == "column" else ""
+
+        def run_tx_suite(
+            dsn: str, table_opts: str, storage_tag: str = storage
+        ) -> dict[str, tuple[str, list[int]]]:
+            out_cases: dict[str, tuple[str, list[int]]] = {}
+            with (
+                psycopg_mod.connect(
+                    dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+                ) as c,
+                psycopg_mod.connect(
+                    dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+                ) as obs,
+            ):
+                for case in (
+                    "simple_batch",
+                    "pipeline",
+                    "pipeline_sync",
+                    "pipeline_tx",
+                    "savepoint_quoted",
+                    "savepoint_unquoted",
+                ):
+                    tbl = f"obs_{case}_{storage_tag}"
+                    c.execute(f"DROP TABLE IF EXISTS {tbl}")
+                    c.execute(f"CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, qty BIGINT){table_opts}")
+                    ins = f"INSERT INTO {tbl} VALUES (1, 1)"
+                    if case == "simple_batch":
+                        code = err_code(lambda sql=f"{ins}; {ins}": c.execute(sql))
+                    elif case in ("pipeline", "pipeline_sync", "pipeline_tx"):
+                        if case == "pipeline_tx":
+                            c.execute("BEGIN")
+
+                        def run_pipe(
+                            stmt: str = ins, do_sync: bool = case == "pipeline_sync"
+                        ) -> None:
+                            with c.pipeline() as pipe:
+                                c.execute(stmt)
+                                if do_sync:
+                                    pipe.sync()
+                                c.execute(stmt)
+
+                        code = err_code(run_pipe)
+                        if case == "pipeline_tx":
+                            c.execute("ROLLBACK")
+                    else:
+                        first_sp, second_sp = (
+                            ('"A"', '"a"') if case == "savepoint_quoted" else ("A", "a")
+                        )
+                        c.execute("BEGIN")
+                        c.execute(f"INSERT INTO {tbl} VALUES (1, 1)")
+                        c.execute(f"SAVEPOINT {first_sp}")
+                        c.execute(f"INSERT INTO {tbl} VALUES (2, 1)")
+                        c.execute(f"SAVEPOINT {second_sp}")
+                        c.execute(f"INSERT INTO {tbl} VALUES (3, 1)")
+                        c.execute(f"ROLLBACK TO SAVEPOINT {first_sp}")
+                        c.execute("COMMIT")
+                        code = "OK"
+                    out_cases[case] = (code, obs_ids(obs, tbl))
+            return out_cases
+
+        pg_tx = run_tx_suite(pg_dsn, "")
+        rz_tx = run_tx_suite(rizz_dsn, rizz_opts)
+        for case in pg_tx:
+            if pg_tx[case] == rz_tx[case]:
+                res.ok()
+            else:
+                res.fail(
+                    f"independent-reader/{storage}/{case}",
+                    f"PG={pg_tx[case]} vs RizzDB={rz_tx[case]}",
+                )
+
+        # Mixed/failed DDL inside explicit BEGIN must never silently commit prior DML.
+        with (
+            psycopg_mod.connect(
+                rizz_dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+            ) as c,
+            psycopg_mod.connect(
+                rizz_dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+            ) as obs,
+        ):
+            for kind in ("fresh", "duplicate"):
+                tbl = f"obs_ddl_{kind}_{storage}"
+                fresh_tbl = f"obs_ddl_never_{storage}"
+                c.execute(f"DROP TABLE IF EXISTS {tbl}")
+                c.execute(f"DROP TABLE IF EXISTS {fresh_tbl}")
+                c.execute(f"CREATE TABLE {tbl} (id BIGINT PRIMARY KEY){rizz_opts}")
+                c.execute("BEGIN")
+                c.execute(f"INSERT INTO {tbl} VALUES (1)")
+                dest = fresh_tbl if kind == "fresh" else tbl
+                code = err_code(
+                    lambda d=dest: c.execute(f"CREATE TABLE {d} (id BIGINT PRIMARY KEY)")
+                )
+                c.execute("ROLLBACK")
+                committed = obs_ids(obs, tbl)
+                fresh_err = (
+                    err_code(lambda f=fresh_tbl: obs.execute(f"SELECT * FROM {f}"))
+                    if kind == "fresh"
+                    else "42P01"
+                )
+                if code == "25001" and committed == [] and fresh_err == "42P01":
+                    res.ok()
+                else:
+                    res.fail(
+                        f"independent-reader/{storage}/mixed-ddl-{kind}",
+                        f"code={code!r}, committed={committed}, fresh_err={fresh_err!r}",
+                    )
+
+        # Line-item DECIMAL division precision, scale rounding, and exact AVG(numeric) vs PG 16.
+        def run_decimal_suite(
+            dsn: str, table_opts: str, storage_tag: str = storage
+        ) -> dict[str, Any]:
+            with psycopg_mod.connect(
+                dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
+            ) as c:
+                tbl = f"obs_dec_{storage_tag}"
+                c.execute(f"DROP TABLE IF EXISTS {tbl}")
+                c.execute(
+                    f"CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, unit NUMERIC(18,2), total NUMERIC(18,2)){table_opts}"
+                )
+                with c.cursor().copy(f"COPY {tbl} FROM STDIN") as cp:
+                    for i in range(1, 31):
+                        cp.write(f"{i}\t{i // 100}.{i % 100:02d}\t0.00\n")
+                    cp.write("100\t1.00\t0.00\n200\t2.00\t0.00\n")
+                c.execute(f"UPDATE {tbl} SET total = (unit / 3) * 30000")
+                line_items = c.execute(f"SELECT id, total FROM {tbl} ORDER BY id").fetchall()
+                c.execute(f"INSERT INTO {tbl} VALUES (999, 1.005, 0.00)")
+                rounded = c.execute(f"SELECT unit FROM {tbl} WHERE id = 999").fetchone()[0]
+                exact_pred = c.execute(f"SELECT id FROM {tbl} WHERE unit = 1.005").fetchall()
+                wide_tbl = f"obs_dec_wide_{storage_tag}"
+                c.execute(f"DROP TABLE IF EXISTS {wide_tbl}")
+                c.execute(
+                    f"CREATE TABLE {wide_tbl} (id BIGINT PRIMARY KEY, amt NUMERIC(38,2)){table_opts}"
+                )
+                c.execute(f"INSERT INTO {wide_tbl} VALUES (1, 9007199254740993.01)")
+                avg_val = c.execute(f"SELECT AVG(amt) FROM {wide_tbl}").fetchone()[0]
+                return {
+                    "line_items": [(r[0], str(r[1])) for r in line_items],
+                    "rounded": str(rounded),
+                    "exact_pred": exact_pred,
+                    "avg": (type(avg_val).__name__, str(avg_val)),
+                }
+
+        pg_dec = run_decimal_suite(pg_dsn, "")
+        rz_dec = run_decimal_suite(rizz_dsn, rizz_opts)
+        if pg_dec == rz_dec:
+            res.ok()
+        else:
+            res.fail(
+                f"independent-reader/{storage}/decimal-line-item-avg",
+                f"PG={pg_dec} vs RizzDB={rz_dec}",
+            )
+
     res.duration_s = time.monotonic() - t0
     return res
+
+
+def parse_pg_major(server_version_num: int) -> int:
+    """Extract the PostgreSQL major version (e.g. 160016 -> 16) from `server_version_num`."""
+    if server_version_num < 100000:
+        return server_version_num // 10000
+    return server_version_num // 10000
+
+
+def check_expected_pg_major(server_version_num: int, expect_major: int | None) -> int:
+    """Return actual PostgreSQL major version or raise ValueError if it mismatches `expect_major`."""
+    actual = parse_pg_major(server_version_num)
+    if expect_major is not None and actual != expect_major:
+        raise ValueError(
+            f"PostgreSQL major version mismatch: expected {expect_major}, "
+            f"got {actual} (server_version_num={server_version_num})"
+        )
+    return actual
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1105,6 +1356,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="Directory containing PostgreSQL initdb & postgres binaries (auto-discovered if omitted)",
+    )
+    ap.add_argument(
+        "--expect-pg-major",
+        type=int,
+        default=None,
+        help="Require live PostgreSQL server_version_num to match this major version (e.g. 16)",
     )
     ap.add_argument(
         "--suite",
@@ -1166,10 +1423,22 @@ def main(argv: list[str] | None = None) -> int:
     pg_bin = find_pg_bin(args.pg_bin)
     t0 = time.monotonic()
     results: list[SuiteResult] = []
+    pg_ver = ""
+    pg_version_num = 0
+    pg_major = 0
     with LivePostgres(pg_bin) as pg, LiveRizzDB(args.server_bin) as rizz:
         with psycopg.connect(pg.dsn(), autocommit=True) as pg_info:
-            pg_ver = pg_info.execute("SELECT version()").fetchone()[0]
-        print(f"verify-pg-compat: PostgreSQL = {pg_ver}")
+            pg_ver = str(pg_info.execute("SELECT version()").fetchone()[0])
+            pg_version_num = int(pg_info.execute("SHOW server_version_num").fetchone()[0])
+        try:
+            pg_major = check_expected_pg_major(pg_version_num, args.expect_pg_major)
+        except ValueError as exc:
+            print(f"verify-pg-compat: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"verify-pg-compat: PostgreSQL = {pg_ver} "
+            f"(major={pg_major}, server_version_num={pg_version_num})"
+        )
         print(f"verify-pg-compat: rizzdb-server = {args.server_bin} (port {rizz.port})")
 
         for name in suites:
@@ -1209,6 +1478,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.json is not None:
         payload = {
             "seed": args.seed,
+            "pg_version": pg_ver,
+            "pg_version_num": pg_version_num,
+            "pg_major": pg_major,
             "elapsed_s": round(elapsed, 3),
             "total_passed": total_passed,
             "total_failed": total_failed,

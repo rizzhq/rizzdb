@@ -183,17 +183,45 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: mold
-      - name: Ensure PostgreSQL server binaries and psycopg v3 are installed
+      - name: Ensure PostgreSQL 16 server binaries and psycopg v3 are installed
         run: |
-          if ! ls /usr/lib/postgresql/*/bin/postgres >/dev/null 2>&1; then
+          if [ ! -x /usr/lib/postgresql/16/bin/postgres ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq postgresql
+            sudo apt-get install -y -qq postgresql-16
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2"
       - name: Build rizzdb-server
         run: cargo build -p rizzdb-server --bin rizzdb-server
       - name: Run live PostgreSQL 16 differential, TLP/4-way, isolation, and pgwire suite
-        run: python3 scripts/verify-pg-compat.py --server-bin target/debug/rizzdb-server
+        run: >-
+          python3 scripts/verify-pg-compat.py
+          --pg-bin /usr/lib/postgresql/16/bin
+          --expect-pg-major 16
+          --server-bin target/debug/rizzdb-server
+
+  # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql, psycopg).
+  orm-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Install ORM test dependencies (psql, SQLAlchemy, pytest, psycopg)
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client
+          fi
+          python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "pytest>=8.0"
+      - name: Build rizzdb-server
+        run: cargo build -p rizzdb-server --bin rizzdb-server
+      - name: Run ORM compatibility verification suite
+        run: python3 scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server --require-all
 
   # Cross-OS Darwin/BSD socket, TLS, directory flock, and POSIX VFS smoke (`macos-latest`) to catch
   # Linux-only assumptions (e.g. BSD inherited `O_NONBLOCK` on accepted sockets or `SO_RCVTIMEO`).

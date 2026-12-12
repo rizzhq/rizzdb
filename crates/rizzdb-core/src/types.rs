@@ -611,9 +611,110 @@ impl Decimal {
         }
     }
 
-    /// Parses `[-+][digits][.digits]` at `scale` (at least one digit, and digits after a
-    /// point): at most `scale` fraction digits (padded with zeros, never rounded) and at most 38
-    /// digits in all.
+    /// Normalizes a scientific-notation decimal string (`[-+][digits][.digits][eE][+-]?digits`)
+    /// into plain fixed-point text with bounded allocation. Returns `Ok(None)` when `text` has no
+    /// exponent, `Ok(Some(plain))` on valid scientific notation, `Err(Error::NumericOverflow)`
+    /// when the integer part exceeds 38 digits, or `Err(Error::InvalidValue)` on syntax error.
+    fn normalize_sci_decimal(
+        text: &str,
+        allow_underflow_zero: bool,
+        max_frac_keep: usize,
+    ) -> Result<Option<String>> {
+        let trimmed = text.trim();
+        let Some(e_pos) = trimmed.find(['e', 'E']) else {
+            return Ok(None);
+        };
+        let bad = || invalid_value(format!("{text:?} is not a valid Decimal literal"));
+        let mantissa = &trimmed[..e_pos];
+        let exp_str = &trimmed[e_pos + 1..];
+        if exp_str.is_empty() || exp_str.contains(['e', 'E']) {
+            return Err(bad());
+        }
+        let (exp_neg, exp_digits) = match exp_str.as_bytes().first() {
+            Some(b'-') => (true, &exp_str[1..]),
+            Some(b'+') => (false, &exp_str[1..]),
+            _ => (false, exp_str),
+        };
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let exp_abs: i64 = exp_digits.parse().unwrap_or(i64::MAX / 2);
+        let exp: i64 = if exp_neg { -exp_abs } else { exp_abs };
+
+        let (negative, rest) = match mantissa.as_bytes().first() {
+            Some(b'-') => (true, &mantissa[1..]),
+            Some(b'+') => (false, &mantissa[1..]),
+            _ => (false, mantissa),
+        };
+        let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+        let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if (int_raw.is_empty() && frac_raw.is_empty())
+            || !all_digits(int_raw)
+            || !all_digits(frac_raw)
+            || rest.contains('.') && frac_raw.contains('.')
+        {
+            return Err(bad());
+        }
+        let all: String = int_raw.chars().chain(frac_raw.chars()).collect();
+        let Some(first_nz) = all.bytes().position(|b| b != b'0') else {
+            return Ok(Some("0".to_owned()));
+        };
+        let last_nz = all.bytes().rposition(|b| b != b'0').unwrap_or(first_nz);
+        let sig = &all[first_nz..=last_nz];
+        // Position of decimal point relative to `sig[0]`.
+        let dec_pos = (int_raw.len() as i64)
+            .saturating_sub(first_nz as i64)
+            .saturating_add(exp);
+        if dec_pos > i64::from(MAX_DECIMAL_PRECISION) {
+            return Err(Error::NumericOverflow);
+        }
+        let mut out = String::with_capacity(64);
+        if negative {
+            out.push('-');
+        }
+        if dec_pos <= 0 {
+            let lead_zeros = (-dec_pos) as usize;
+            if lead_zeros > max_frac_keep {
+                if allow_underflow_zero {
+                    return Ok(Some("0".to_owned()));
+                }
+                return Err(bad());
+            }
+            out.push_str("0.");
+            for _ in 0..lead_zeros {
+                out.push('0');
+            }
+            let keep = (max_frac_keep + 2)
+                .saturating_sub(lead_zeros)
+                .min(sig.len());
+            if !allow_underflow_zero && lead_zeros + sig.len() > max_frac_keep {
+                return Err(bad());
+            }
+            out.push_str(&sig[..keep]);
+        } else {
+            let dp = dec_pos as usize;
+            if dp >= sig.len() {
+                out.push_str(sig);
+                for _ in 0..(dp - sig.len()) {
+                    out.push('0');
+                }
+            } else {
+                out.push_str(&sig[..dp]);
+                out.push('.');
+                let frac_part = &sig[dp..];
+                if !allow_underflow_zero && frac_part.len() > max_frac_keep {
+                    return Err(bad());
+                }
+                let keep = frac_part.len().min(max_frac_keep + 2);
+                out.push_str(&frac_part[..keep]);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Parses `[-+][digits][.digits][eE[+-]?digits]` at `scale` (at least one digit, and digits
+    /// after a point): at most `scale` fraction digits (padded with zeros, never rounded) and at
+    /// most 38 digits in all.
     ///
     /// # Errors
     ///
@@ -622,6 +723,11 @@ impl Decimal {
         let bad = || invalid_value(format!("{text:?} is not a decimal at scale {scale}"));
         if scale > MAX_DECIMAL_PRECISION {
             return Err(bad());
+        }
+        if let Some(plain) =
+            Self::normalize_sci_decimal(text, false, usize::from(scale)).map_err(|_| bad())?
+        {
+            return Self::parse(&plain, scale);
         }
         let (negative, rest) = match text.as_bytes().first() {
             Some(b'-') => (true, &text[1..]),
@@ -653,8 +759,9 @@ impl Decimal {
         Decimal::new(if negative { -units } else { units }, scale)
     }
 
-    /// Parses `[-+][digits][.digits]` for SQL assignment/cast into `NUMERIC(precision, scale)`,
-    /// rounding excess fractional digits half away from zero (`ADR-0026`).
+    /// Parses `[-+][digits][.digits][eE[+-]?digits]` for SQL assignment/cast into
+    /// `NUMERIC(precision, scale)`, rounding excess fractional digits half away from zero
+    /// (`ADR-0026`).
     ///
     /// # Errors
     ///
@@ -664,6 +771,9 @@ impl Decimal {
         let bad = || invalid_value(format!("{text:?} is not a decimal at scale {scale}"));
         if precision == 0 || precision > MAX_DECIMAL_PRECISION || scale > precision {
             return Err(Error::NumericOverflow);
+        }
+        if let Some(plain) = Self::normalize_sci_decimal(text, true, usize::from(scale))? {
+            return Self::parse_rounded(&plain, precision, scale);
         }
         let trimmed = text.trim();
         let (negative, rest) = match trimmed.as_bytes().first() {
@@ -722,10 +832,10 @@ impl Decimal {
         .map_err(|_| Error::NumericOverflow)
     }
 
-    /// Parses an untyped SQL fixed-point decimal literal `[-+][digits][.digits]` at its exact
-    /// natural scale (up to 38 digits), trimming leading integer zeros and trimming excess
-    /// trailing fractional zeros only when required to fit the 38-digit bound without precision
-    /// loss (`ADR-0026`).
+    /// Parses an untyped SQL fixed-point decimal literal `[-+][digits][.digits][eE[+-]?digits]` at
+    /// its exact natural scale (up to 38 digits), trimming leading integer zeros and trimming
+    /// excess trailing fractional zeros only when required to fit the 38-digit bound without
+    /// precision loss (`ADR-0026`).
     ///
     /// # Errors
     ///
@@ -738,6 +848,12 @@ impl Decimal {
     /// allocating a temporary string (`ADR-0026`).
     pub fn parse_untyped_signed(text: &str, negate: bool) -> Result<Decimal> {
         let bad = || invalid_value(format!("{text:?} is not a valid Decimal literal"));
+        if let Some(plain) =
+            Self::normalize_sci_decimal(text, false, usize::from(MAX_DECIMAL_PRECISION))
+                .map_err(|_| bad())?
+        {
+            return Self::parse_untyped_signed(&plain, negate);
+        }
         let (sign_neg, rest) = match text.as_bytes().first() {
             Some(b'-') => (true, &text[1..]),
             Some(b'+') => (false, &text[1..]),
@@ -2317,14 +2433,13 @@ impl DataType {
     }
 
     /// Parses a PostgreSQL text-format bound parameter against an inferred column type.
-    /// For `Decimal` columns, accepts finer-scale numeric parameters via [`Decimal::parse_untyped`]
-    /// so `WHERE dec_col = $1` compares accurately while `INSERT`/`UPDATE` still enforce column
-    /// precision and scale (`ADR-0026`).
+    /// For `Decimal` columns, preserves the parameter's exact natural scale via
+    /// [`Decimal::parse_untyped`] so `SELECT $1` does not pad to a synthetic scale, `WHERE`
+    /// predicates remain lossless, and `INSERT`/`UPDATE` coerce to target `(precision, scale)`
+    /// (`ADR-0026`).
     pub fn parse_pg_text_param(self, text: &str) -> Result<Value> {
         match self {
-            DataType::Decimal { .. } => self
-                .parse_value(text)
-                .or_else(|_| Decimal::parse_untyped(text).map(Value::Decimal)),
+            DataType::Decimal { .. } => Decimal::parse_untyped(text).map(Value::Decimal),
             _ => self.parse_value(text),
         }
     }
@@ -3964,7 +4079,10 @@ mod tests {
         assert_eq!(Decimal::parse("12.5", 2).unwrap().units(), 1_250);
         assert_eq!(Decimal::parse("+3", 1).unwrap().units(), 30);
         assert_eq!(Decimal::parse(".5", 1).unwrap().units(), 5);
-        for bad in ["", "-", ".", "1.", "1.234", "1e3", "--1", " 1", "1,5"] {
+        assert_eq!(Decimal::parse("1e3", 2).unwrap().units(), 100_000);
+        for bad in [
+            "", "-", ".", "1.", "1.234", "1e", "1e+a", "--1", " 1", "1,5",
+        ] {
             assert!(Decimal::parse(bad, 2).is_err(), "{bad:?}");
         }
         // 19 digits succeeds now; 39 digits fails.
@@ -4455,6 +4573,39 @@ mod tests {
             Decimal::parse_rounded("-9.995", 3, 2),
             Err(Error::NumericOverflow)
         );
+        // Scientific-notation Decimal parsing (e.g. Python Decimal('1E-7'), Decimal('4E+8')).
+        assert_eq!(
+            Decimal::parse_untyped("1E-7").unwrap().to_string(),
+            "0.0000001"
+        );
+        assert_eq!(
+            Decimal::parse_untyped("6.96E-12").unwrap().to_string(),
+            "0.00000000000696"
+        );
+        assert_eq!(
+            Decimal::parse_untyped("4E+8").unwrap().to_string(),
+            "400000000"
+        );
+        assert_eq!(
+            Decimal::parse_untyped("-1.521E+15").unwrap().to_string(),
+            "-1521000000000000"
+        );
+        assert_eq!(
+            Decimal::parse_rounded("1E-500", 10, 2).unwrap().to_string(),
+            "0.00"
+        );
+        assert_eq!(
+            Decimal::parse_rounded("0E+999999", 10, 2)
+                .unwrap()
+                .to_string(),
+            "0.00"
+        );
+        assert_eq!(
+            Decimal::parse_rounded("1E+500", 38, 2),
+            Err(Error::NumericOverflow)
+        );
+        assert!(Decimal::parse_untyped("1E").is_err());
+        assert!(Decimal::parse_untyped("1E2E3").is_err());
         assert_eq!(
             d("10.50", 2)
                 .checked_rem_mixed(d("3", 0))

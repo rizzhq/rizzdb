@@ -184,8 +184,23 @@ impl PreparedSql {
     /// Describes this prepared statement's parameter types and output columns against `reader`
     /// without executing it (used by PostgreSQL Extended Query `Describe`).
     pub fn describe(&self, reader: &impl Reader) -> Result<PreparedDescription> {
+        self.describe_with_param_hints(reader, &[])
+    }
+
+    /// Like [`Self::describe`], seeding parameter slots with client-declared type hints from
+    /// PostgreSQL Extended Query `Parse` OIDs.
+    pub fn describe_with_param_hints(
+        &self,
+        reader: &impl Reader,
+        param_hints: &[Option<DataType>],
+    ) -> Result<PreparedDescription> {
         let cat = pg_catalog::CatalogReader::new(reader);
-        describe::describe_stmt(&ReaderCatalog(&cat), &self.stmt, self.param_count)
+        describe::describe_stmt_with_hints(
+            &ReaderCatalog(&cat),
+            &self.stmt,
+            self.param_count,
+            param_hints,
+        )
     }
 
     /// Whether this prepared statement is a `SELECT` query.

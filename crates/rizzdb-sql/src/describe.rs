@@ -691,7 +691,23 @@ pub fn describe_stmt(
     stmt: &Statement,
     param_count: usize,
 ) -> Result<PreparedDescription> {
+    describe_stmt_with_hints(reader, stmt, param_count, &[])
+}
+
+/// Like [`describe_stmt`], but seeds unknown parameter slots with caller-supplied type hints
+/// (e.g. client-declared OIDs from a PostgreSQL Extended Query `Parse` message).
+pub fn describe_stmt_with_hints(
+    reader: &impl CatalogLookup,
+    stmt: &Statement,
+    param_count: usize,
+    param_hints: &[Option<DataType>],
+) -> Result<PreparedDescription> {
     let mut param_types = vec![None; param_count];
+    for (dst, &hint) in param_types.iter_mut().zip(param_hints) {
+        if hint.is_some() {
+            *dst = hint;
+        }
+    }
     match stmt {
         Statement::Select(select) => {
             let cols = describe_select(reader, select, &[], &mut param_types)?;

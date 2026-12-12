@@ -2404,11 +2404,21 @@ fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Resul
         _ => unreachable!("handled above"),
     };
 
+    let param_hints: Vec<Option<DataType>> = declared_param_oids
+        .iter()
+        .map(|&oid| {
+            if oid == 0 {
+                None
+            } else {
+                DataType::from_pg_oid(oid)
+            }
+        })
+        .collect();
     let desc: PreparedDescription = if let Some(tx) = state.txn.as_ref() {
-        prepared.describe(tx)?
+        prepared.describe_with_param_hints(tx, &param_hints)?
     } else {
         let ro = state.engine.begin_read_only();
-        prepared.describe(&ro)?
+        prepared.describe_with_param_hints(&ro, &param_hints)?
     };
     let n = desc.param_types.len().max(declared_param_oids.len());
     let mut oids = Vec::with_capacity(n);
