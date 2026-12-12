@@ -403,6 +403,52 @@ impl CompactionPlan {
         } else {
             level + 1
         };
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                !inputs.is_empty(),
+                "compaction plan requires at least one input"
+            );
+            let level_runs = levels.level(level);
+            let first = level_runs
+                .iter()
+                .position(|r| r.id() == inputs[0].id())
+                .expect("compaction input missing from level");
+            assert!(
+                first + inputs.len() <= level_runs.len()
+                    && level_runs[first..first + inputs.len()]
+                        .iter()
+                        .zip(&inputs)
+                        .all(|(a, b)| a.id() == b.id()),
+                "compaction inputs must be a contiguous span of level {level}"
+            );
+            if level == 0 && output_level == 0 {
+                let expected_older = &level_runs[first + inputs.len()..];
+                assert!(
+                    expected_older.len() == older_l0.len()
+                        && expected_older
+                            .iter()
+                            .zip(&older_l0)
+                            .all(|(a, b)| a.id() == b.id()),
+                    "in-place level-0 compaction must include all older L0 runs in older_l0"
+                );
+            }
+            if !overlaps.is_empty() {
+                let out_runs = levels.level(output_level);
+                let ov_first = out_runs
+                    .iter()
+                    .position(|r| r.id() == overlaps[0].id())
+                    .expect("compaction overlap missing from output level");
+                assert!(
+                    ov_first + overlaps.len() <= out_runs.len()
+                        && out_runs[ov_first..ov_first + overlaps.len()]
+                            .iter()
+                            .zip(&overlaps)
+                            .all(|(a, b)| a.id() == b.id()),
+                    "compaction overlaps must be a contiguous span of level {output_level}"
+                );
+            }
+        }
         Self {
             tree: levels.tree(),
             kind,
@@ -726,32 +772,38 @@ impl Picker {
             .then(|| CompactionPlan::down(levels, CompactionKind::Merge, 0, inputs, horizon))
     }
 
-    /// An in-place rewrite of the runs of `level` that `include` selects (a GC rewrite, never a
-    /// trivial move), if the level holds a run: what `lsm_compact_all` runs per level so a
-    /// dropped column's data leaves every run.
+    /// An in-place rewrite of the contiguous span of `level` covering every run that `include`
+    /// selects (a GC rewrite, never a trivial move), if any run matches: what `lsm_compact_all`
+    /// runs per level so a dropped column's data leaves every run.
+    ///
+    /// Selecting the contiguous slice `runs[first..=last]` (including any intermediate runs)
+    /// preserves the sorted non-overlapping invariant at levels ≥ 1 and newest-first source order
+    /// at level 0, while passing `runs[last + 1..]` as `older_l0` when `level == 0` so tombstones
+    /// shadowing older level-0 runs are never dropped.
     pub fn rewrite(
         levels: &Levels,
         level: usize,
         horizon: Timestamp,
         include: impl Fn(&RunHandle) -> bool,
     ) -> Option<CompactionPlan> {
-        let inputs: Vec<_> = levels
-            .level(level)
-            .iter()
-            .filter(|r| include(r))
-            .cloned()
-            .collect();
-        (!inputs.is_empty()).then(|| {
-            CompactionPlan::new(
-                levels,
-                CompactionKind::Gc,
-                level,
-                inputs,
-                Vec::new(),
-                horizon,
-                Vec::new(),
-            )
-        })
+        let runs = levels.level(level);
+        let first = runs.iter().position(|r| include(r))?;
+        let last = runs.iter().rposition(|r| include(r))?;
+        let inputs = runs[first..=last].to_vec();
+        let older_l0 = if level == 0 {
+            runs[last + 1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Some(CompactionPlan::new(
+            levels,
+            CompactionKind::Gc,
+            level,
+            inputs,
+            Vec::new(),
+            horizon,
+            older_l0,
+        ))
     }
 }
 
@@ -946,11 +998,11 @@ impl Compaction {
         if self.cursor.is_none() {
             self.cursor = Some(self.open()?);
         }
-        // A GC rewrite keeps its run's boundaries; a whole-level rewrite (`Picker::rewrite`,
-        // several inputs) splits like a merge. An intra-L0 merge has one output (ADR-0037: a
-        // split would hand level 0 as many runs as it merged).
+        // A GC rewrite keeps its run's boundaries; a multi-run level-≥1 rewrite
+        // (`Picker::rewrite`) splits like a merge. Level-0 in-place merges/rewrites emit one
+        // output (ADR-0037: splitting would hand level 0 multiple runs).
         let split = match self.plan.kind {
-            CompactionKind::Gc => self.plan.inputs.len() > 1,
+            CompactionKind::Gc => self.plan.level >= 1 && self.plan.inputs.len() > 1,
             CompactionKind::IntraL0 => false,
             _ => true,
         };
