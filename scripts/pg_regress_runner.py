@@ -198,7 +198,12 @@ def _split_top_level_statements(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
-def parse_pg_regress_text(text: str, filename: str = "<memory>") -> RegressFile:
+def parse_pg_regress_text(
+    text: str,
+    filename: str = "<memory>",
+    *,
+    base_dir: Path | None = None,
+) -> RegressFile:
     """Parse an adapted `pg_regress` `.sql` file with machine-checked directives."""
     steps: list[RegressStep] = []
     skip_tags: list[SkipTag] = []
@@ -252,6 +257,19 @@ def parse_pg_regress_text(text: str, filename: str = "<memory>") -> RegressFile:
             raise ValueError(
                 f"{filename}:{lineno}: expected `-- |<data>` or `-- @end_copy` inside @copy_stdin"
             )
+
+        if stripped.startswith("-- @include "):
+            flush_chunk()
+            inc_name = stripped[len("-- @include ") :].strip()
+            if base_dir is None:
+                raise ValueError(f"{filename}:{lineno}: @include {inc_name!r} requires base_dir")
+            inc_path = base_dir / inc_name
+            if not inc_path.is_file():
+                raise ValueError(f"{filename}:{lineno}: included file not found: {inc_path}")
+            inc_rf = parse_pg_regress_file(inc_path)
+            steps.extend(inc_rf.steps)
+            skip_tags.extend(inc_rf.skip_tags)
+            continue
 
         if re.match(r"^--\s*@skip\b", stripped):
             m = SKIP_TAG_RE.match(stripped)
@@ -321,7 +339,11 @@ def parse_pg_regress_text(text: str, filename: str = "<memory>") -> RegressFile:
 
 
 def parse_pg_regress_file(path: Path) -> RegressFile:
-    return parse_pg_regress_text(path.read_text(encoding="utf-8"), filename=path.name)
+    return parse_pg_regress_text(
+        path.read_text(encoding="utf-8"),
+        filename=path.name,
+        base_dir=path.parent,
+    )
 
 
 def _exec_step_on_conn(
@@ -357,7 +379,7 @@ def run_pg_regress_suite(
     file_filter: list[str] | None = None,
 ) -> list[FileOutcome]:
     """Run all adapted `tests/pg_regress/*.sql` files against PG 16 and RizzDB (`row` + `column`)."""
-    sql_files = sorted(regress_dir.glob("*.sql"))
+    sql_files = sorted(p for p in regress_dir.glob("*.sql") if not p.name.startswith("_"))
     if file_filter:
         wanted = set(file_filter)
         sql_files = [p for p in sql_files if p.name in wanted or p.stem in wanted]
