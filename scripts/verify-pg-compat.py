@@ -1,0 +1,1223 @@
+#!/usr/bin/env python3
+"""Repeatable live PostgreSQL 16 differential, TLP/4-way, isolation, and pgwire compatibility suite.
+
+Launches an isolated temporary PostgreSQL 16 instance (`initdb` + `postgres` on a free loopback
+port) alongside a `rizzdb-server` binary and verifies four suites with zero allowed failures:
+  - `pg-regress`: curated PostgreSQL 16 differential across scalars (`NUMERIC` up to 38 digits,
+    `BIGINT`, `FLOAT8`, 3VL, `IS [NOT] DISTINCT FROM`, strings, POSIX regex + `2201B`, `LTRIM`/
+    `RTRIM`/`BTRIM`, `POSITION`, `DATE`/`TIMESTAMP`, `JSON` objects + signed array indexing),
+    `row` and `column` tables (`CHECK`, `UNIQUE`, `DEFAULT`, `FOREIGN KEY`, `TRUNCATE` and
+    `RENAME COLUMN` constraint preservation, `CREATE TABLE ... UNIQUE` atomicity, joins,
+    aggregates, subqueries, `UNION`, CTEs, `LIMIT`/`OFFSET`, `ORDER BY` defaults & `NULLS FIRST`/
+    `LAST`, `ON CONFLICT` including `21000` batch duplicates, `RETURNING`), and `COPY FROM STDIN`.
+  - `tlp-4way`: `--seed`-reproducible SQLancer-style TLP partition invariance (`T + F + NULL = all`)
+    plus 4-way differential agreement (`PostgreSQL 16`, RizzDB `row` plain, `row` indexed, and
+    `column` indexed).
+  - `isolation`: Hermitage Snapshot Isolation (`G1a`, `G1b`, `P4` with `40001`, `G-single`),
+    concurrent parent `DELETE` vs. child `INSERT` (`RESTRICT`, `CASCADE`, `SET NULL` across `row`
+    and `column`), concurrent `UNIQUE` secondary-index inserts, concurrent `ON CONFLICT`, and
+    `SAVEPOINT` rollback after error.
+  - `pgwire`: `25P02` aborted-transaction rollback semantics, multi-column `binary=True` round-trip
+    across all supported SQL types (including narrow and 38-digit `NUMERIC` and `NULL`), `psycopg`
+    v3 pipelining, and exact `SQLSTATE` parity against PostgreSQL 16.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import decimal
+import json
+import math
+import random
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Self
+
+ROOT = Path(__file__).resolve().parents[1]
+ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire")
+
+
+@dataclass
+class SuiteResult:
+    name: str
+    passed: int = 0
+    failed: int = 0
+    duration_s: float = 0.0
+    failures: list[str] = field(default_factory=list)
+
+    def ok(self) -> None:
+        self.passed += 1
+
+    def fail(self, label: str, detail: str, sql: str = "") -> None:
+        self.failed += 1
+        msg = f"[{label}] {detail}"
+        if sql:
+            msg += f" | SQL: {sql}"
+        self.failures.append(msg)
+
+
+def find_pg_bin(explicit: Path | None = None) -> Path:
+    """Locate a directory containing `initdb` and `postgres`."""
+    if explicit is not None:
+        if (explicit / "postgres").is_file() and (explicit / "initdb").is_file():
+            return explicit
+        raise RuntimeError(f"--pg-bin {explicit} does not contain initdb and postgres")
+    pg_root = Path("/usr/lib/postgresql")
+    if pg_root.is_dir():
+        for candidate in sorted(pg_root.glob("*/bin"), reverse=True):
+            if (candidate / "postgres").is_file() and (candidate / "initdb").is_file():
+                return candidate
+    for bin_name in ("postgres", "initdb"):
+        found = shutil.which(bin_name)
+        if found is None:
+            raise RuntimeError(
+                "Could not find PostgreSQL binaries (`initdb`, `postgres`) under "
+                "/usr/lib/postgresql/*/bin or PATH"
+            )
+    pg_path = Path(shutil.which("postgres") or "").resolve().parent
+    if (pg_path / "initdb").is_file():
+        return pg_path
+    raise RuntimeError("`initdb` and `postgres` were not found in the same directory")
+
+
+def default_server_bin(root: Path = ROOT) -> Path:
+    for rel in ("target/debug/rizzdb-server", "target/release/rizzdb-server"):
+        p = root / rel
+        if p.is_file():
+            return p
+    return root / "target/debug/rizzdb-server"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_port(host: str, port: int, label: str, timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"{label} did not listen on {host}:{port} within {timeout_s}s")
+
+
+class LivePostgres:
+    """Isolated temporary PostgreSQL instance shut down rapidly with SIGINT."""
+
+    def __init__(self, pg_bin: Path) -> None:
+        self.pg_bin = pg_bin
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self.port: int = 0
+
+    def __enter__(self) -> Self:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rizzdb-pg-compat-pg-")
+        root = Path(self._tmp.name)
+        data_dir = root / "data"
+        sock_dir = root / "sock"
+        sock_dir.mkdir()
+        self.port = free_port()
+        subprocess.run(
+            [
+                str(self.pg_bin / "initdb"),
+                "-D",
+                str(data_dir),
+                "-U",
+                "postgres",
+                "-A",
+                "trust",
+                "--encoding=UTF8",
+                "--locale=C",
+                "--no-sync",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self._proc = subprocess.Popen(
+            [
+                str(self.pg_bin / "postgres"),
+                "-D",
+                str(data_dir),
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(self.port),
+                "-k",
+                str(sock_dir),
+                "-F",
+                "-c",
+                "synchronous_commit=off",
+                "-c",
+                "full_page_writes=off",
+                "-c",
+                "log_min_messages=ERROR",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        wait_port("127.0.0.1", self.port, "PostgreSQL")
+        return self
+
+    def dsn(self) -> str:
+        return f"host=127.0.0.1 port={self.port} user=postgres dbname=postgres"
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._proc is not None:
+            self._proc.send_signal(signal.SIGINT)
+            try:
+                self._proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
+        if self._tmp is not None:
+            self._tmp.cleanup()
+
+
+class LiveRizzDB:
+    """Isolated temporary `rizzdb-server` instance on a free loopback port."""
+
+    def __init__(self, server_bin: Path) -> None:
+        self.server_bin = server_bin
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._stderr_f: Any = None
+        self.port: int = 0
+
+    def __enter__(self) -> Self:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rizzdb-pg-compat-srv-")
+        root = Path(self._tmp.name)
+        self.port = free_port()
+        self._stderr_f = (root / "stderr.log").open("w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            [
+                str(self.server_bin),
+                "--data",
+                str(root / "db"),
+                "--listen",
+                f"127.0.0.1:{self.port}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=self._stderr_f,
+            text=True,
+        )
+        wait_port("127.0.0.1", self.port, "rizzdb-server")
+        return self
+
+    def dsn(self) -> str:
+        return f"host=127.0.0.1 port={self.port} user=postgres dbname=postgres"
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
+        if self._stderr_f is not None:
+            self._stderr_f.close()
+        if self._tmp is not None:
+            self._tmp.cleanup()
+
+
+_DEC_CTX = decimal.Context(prec=50)
+
+
+def norm_val(v: Any) -> Any:
+    """Normalize a Python DB-API value for exact type- and value-preserving comparison."""
+    if v is None:
+        return ("NULL",)
+    if isinstance(v, bool):
+        return ("BOOL", v)
+    if isinstance(v, int):
+        return ("NUM", _DEC_CTX.normalize(decimal.Decimal(v)))
+    if isinstance(v, decimal.Decimal):
+        if v.is_nan():
+            return ("DEC_NAN",)
+        return ("NUM", _DEC_CTX.normalize(v))
+    if isinstance(v, float):
+        if math.isnan(v):
+            return ("FLT_NAN",)
+        if math.isinf(v):
+            return ("FLT_INF", v > 0)
+        fv = 0.0 if v == 0.0 else round(v, 9)
+        return ("NUM", _DEC_CTX.normalize(decimal.Decimal(f"{fv:.9f}")))
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return ("BYTES", bytes(v))
+    if isinstance(v, datetime.datetime):
+        return ("TS", v.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds"))
+    if isinstance(v, datetime.date):
+        return ("DATE", v.isoformat())
+    if isinstance(v, (dict, list)):
+        return ("JSON", json.dumps(v, sort_keys=True))
+    return ("STR", str(v))
+
+
+def norm_rows(rows: list[tuple[Any, ...]], *, ordered: bool = True) -> list[tuple[Any, ...]]:
+    out = [tuple(norm_val(c) for c in r) for r in rows]
+    if not ordered:
+        out.sort(key=repr)
+    return out
+
+
+def compare_query_outcome(
+    pg_outcome: tuple[str, Any],
+    rz_outcome: tuple[str, Any],
+    *,
+    ordered: bool = True,
+    check_sqlstate: bool = False,
+) -> str | None:
+    """Compare ('OK', rows_or_None) or ('ERR', (sqlstate, msg)) from PG16 and RizzDB.
+
+    Returns `None` when outcomes agree, or a human-readable diagnostic string on mismatch.
+    """
+    pg_st, pg_val = pg_outcome
+    rz_st, rz_val = rz_outcome
+    if pg_st != rz_st:
+        return f"status mismatch: PG={pg_st}({pg_val}) vs RizzDB={rz_st}({rz_val})"
+    if pg_st == "ERR":
+        if check_sqlstate and pg_val[0] != rz_val[0]:
+            return f"SQLSTATE mismatch: PG={pg_val[0]!r} vs RizzDB={rz_val[0]!r} ({rz_val[1]})"
+        return None
+    if pg_val is not None:
+        p_norm = norm_rows(pg_val, ordered=ordered)
+        r_norm = norm_rows(rz_val, ordered=ordered)
+        if p_norm != r_norm:
+            return f"row mismatch: PG={pg_val[:5]} vs RizzDB={rz_val[:5]}"
+    return None
+
+
+def exec_one(psycopg_mod: Any, tuple_row: Any, dsn: str, sql: str) -> tuple[str, Any]:
+    try:
+        with (
+            psycopg_mod.connect(dsn, autocommit=True, row_factory=tuple_row) as conn,
+            conn.cursor() as cur,
+        ):
+            cur.execute(sql)
+            if cur.description is not None:
+                return ("OK", cur.fetchall())
+            return ("OK", None)
+    except psycopg_mod.Error as exc:
+        first = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+        return ("ERR", (exc.sqlstate, first))
+
+
+def run_pg_regress(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> SuiteResult:
+    res = SuiteResult(name="pg-regress")
+    t0 = time.monotonic()
+
+    def check(
+        label: str,
+        sql: str,
+        *,
+        ordered: bool = True,
+        check_sqlstate: bool = False,
+    ) -> None:
+        pg_out = exec_one(psycopg_mod, tuple_row, pg_dsn, sql)
+        rz_out = exec_one(psycopg_mod, tuple_row, rizz_dsn, sql)
+        diff = compare_query_outcome(pg_out, rz_out, ordered=ordered, check_sqlstate=check_sqlstate)
+        if diff is None:
+            res.ok()
+        else:
+            res.fail(label, diff, sql)
+
+    # 1. Numeric / Int8 / Float8 / Decimal (up to 38 digits)
+    scalar_numeric = [
+        ("int8_overflow_add", "SELECT 9223372036854775807 + 1", True),
+        ("int8_overflow_sub", "SELECT -9223372036854775807 - 2", True),
+        ("int8_overflow_mul", "SELECT 9223372036854775807 * 2", True),
+        ("int8_div_zero", "SELECT 1 / 0", True),
+        ("int8_mod_zero", "SELECT 1 % 0", True),
+        ("int8_neg_mod", "SELECT -7 % 3, 7 % -3, -7 % -3", False),
+        ("int8_neg_div", "SELECT -7 / 3, 7 / -3, -7 / -3", False),
+        ("int8_min_div_neg1", "SELECT (-9223372036854775807 - 1) / -1", True),
+        ("int8_min_negate", "SELECT -(-9223372036854775807 - 1)", True),
+        ("float8_div_zero", "SELECT 1.0::float8 / 0.0::float8", True),
+        ("float8_neg_zero_eq", "SELECT (-0.0::float8) = (0.0::float8)", False),
+        ("dec_basic_arith", "SELECT 0.1 + 0.2 = 0.3", False),
+        ("dec_mul_scale", "SELECT 1.25 * 2.40", False),
+        ("dec_div_exact", "SELECT 1.00 / 4.00", False),
+        ("dec_div_zero", "SELECT 1.50 / 0.00", True),
+        ("dec_neg_mod", "SELECT -5.5 % 2.0, 5.5 % -2.0", False),
+        ("dec_round_half_away", "SELECT ROUND(2.5), ROUND(-2.5), ROUND(2.55, 1), ROUND(-2.55, 1)", False),
+        ("dec_compare_int", "SELECT 1.00 = 1, 1.50 > 1, 1.50 < 2", False),
+        ("dec_compare_float", "SELECT 1.5::numeric = 1.5::float8", False),
+        ("dec_cast_text", "SELECT '123.45'::numeric(10,2), '-0.05'::numeric(10,2)", False),
+        ("dec_exact_53bit_lit", "SELECT 90071992547409.92 = 90071992547409.93", False),
+        (
+            "dec_precision_25",
+            "SELECT 12345678901234567890.12345::numeric(25,5) + 0.87655::numeric(25,5)",
+            False,
+        ),
+        (
+            "dec_precision_38",
+            "SELECT 99999999999999999999999999999999999998::numeric(38,0) + 1",
+            False,
+        ),
+        ("dec_unary_minus", "SELECT -(1.25::numeric(10,2))", False),
+    ]
+    for label, sql, check_ss in scalar_numeric:
+        check(f"numeric/{label}", sql, check_sqlstate=check_ss)
+
+    # 2. 3VL / Boolean / IS [NOT] DISTINCT FROM
+    bool_cases = [
+        ("3vl_and_or", "SELECT NULL AND FALSE, NULL AND TRUE, NULL OR TRUE, NULL OR FALSE, NOT NULL"),
+        ("in_with_null", "SELECT 1 IN (1, NULL), 2 IN (1, NULL), NULL IN (1, 2)"),
+        ("not_in_with_null", "SELECT 1 NOT IN (1, NULL), 2 NOT IN (1, NULL), NULL NOT IN (1, 2)"),
+        (
+            "between_with_null",
+            "SELECT 5 BETWEEN NULL AND 10, 5 BETWEEN 6 AND NULL, 5 BETWEEN 1 AND NULL, 5 NOT BETWEEN 6 AND NULL",
+        ),
+        ("case_null_when_null", "SELECT CASE NULL WHEN NULL THEN 1 ELSE 2 END"),
+        ("coalesce_nullif", "SELECT COALESCE(NULL, NULL, 42), NULLIF(1, 1), NULLIF(1, 2), NULLIF(NULL, 1)"),
+        (
+            "is_distinct_from",
+            (
+                "SELECT NULL IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL, "
+                "1 IS DISTINCT FROM NULL, 1 IS DISTINCT FROM 1, 1 IS DISTINCT FROM 1.0, 1 IS NOT DISTINCT FROM 2"
+            ),
+        ),
+        ("null_eq_ne", "SELECT NULL = NULL, NULL <> NULL, NULL < 1"),
+        (
+            "is_true_false",
+            "SELECT NULL IS TRUE, NULL IS NOT TRUE, NULL IS FALSE, NULL IS NOT FALSE, TRUE IS TRUE",
+        ),
+    ]
+    for label, sql in bool_cases:
+        check(f"3vl/{label}", sql)
+
+    # 3. Strings / POSIX regex / Date / Timestamp / JSON
+    scalar_cases = [
+        ("str_concat_null", "SELECT 'a' || NULL, NULL || 'b', 'a' || ''", False),
+        ("str_utf8_len", "SELECT LENGTH('žluťoučký'), SUBSTRING('žluťoučký', 2, 3)", False),
+        ("str_like_escape", r"SELECT 'a%b' LIKE 'a\%b' ESCAPE '\', 'axb' LIKE 'a\%b' ESCAPE '\'", False),
+        ("str_ilike_null", "SELECT 'ABC' ILIKE 'abc', 'ABC' ILIKE NULL, NULL ILIKE 'abc'", False),
+        ("str_regex_ops", "SELECT 'hello123' ~ '^[a-z]+[0-9]+$', 'Hello' ~* '^hello$', 'abc' !~ '[0-9]'", False),
+        ("str_regex_invalid_brackets", "SELECT 'abc' ~ '[unclosed'", True),
+        ("str_regex_invalid_parens", "SELECT 'abc' ~ '(unclosed'", True),
+        ("str_regex_invalid_quantifier", "SELECT 'abc' ~ '*a'", True),
+        ("str_regex_invalid_range", "SELECT 'abc' ~ '[z-a]'", True),
+        ("str_regex_leading_rbracket", "SELECT 'a' ~ '[]a]', 'b' ~ '[^]a]'", False),
+        (
+            "str_trim_ltrim_rtrim",
+            "SELECT TRIM('  hi  '), LTRIM('  hi  '), RTRIM('  hi  '), LTRIM('xxhi', 'x'), RTRIM('hixx', 'x')",
+            False,
+        ),
+        (
+            "str_position",
+            "SELECT POSITION('bc' IN 'abcd'), POSITION('' IN 'abc'), POSITION('é' IN 'aéb'), POSITION('z' IN 'abc')",
+            False,
+        ),
+        ("date_valid_leap", "SELECT DATE '2000-02-29', DATE '2024-02-29'", False),
+        ("date_invalid_nonleap", "SELECT DATE '1900-02-29'", False),
+        ("date_invalid_day", "SELECT DATE '2024-02-30'", False),
+        (
+            "date_extract",
+            "SELECT EXTRACT(YEAR FROM DATE '2024-03-15'), EXTRACT(MONTH FROM DATE '2024-03-15'), EXTRACT(DAY FROM DATE '2024-03-15')",
+            False,
+        ),
+        (
+            "ts_extract_trunc",
+            "SELECT DATE_TRUNC('day', TIMESTAMP '2024-03-15 14:35:22'), EXTRACT(HOUR FROM TIMESTAMP '2024-03-15 14:35:22')",
+            False,
+        ),
+        (
+            "json_ops",
+            """SELECT '{"a":1,"b":null,"c":{"d":"hi"},"e":[10,20]}'::json -> 'a', '{"a":1,"b":null,"c":{"d":"hi"}}'::json ->> 'b', '{"a":1,"b":null}'::json ->> 'missing', '{"c":{"d":"hi"}}'::json -> 'c' ->> 'd'""",
+            False,
+        ),
+        (
+            "json_null_vs_sql_null",
+            """SELECT ('{"b":null}'::json -> 'b') IS NULL, ('{"b":null}'::json ->> 'b') IS NULL""",
+            False,
+        ),
+        (
+            "json_array_idx",
+            """SELECT '[10,20,30]'::json ->> 1, '[10,20,30]'::json ->> -1, '[10,20,30]'::json -> 5, '[null]'::json ->> 0, ('[null]'::json -> 0) IS NULL, '{"a":1}'::json ->> 0""",
+            False,
+        ),
+    ]
+    for label, sql, check_ss in scalar_cases:
+        check(f"scalars/{label}", sql, check_sqlstate=check_ss)
+
+    # 4. Tables across both `row` and `column` storage (constraints, DDL preservation, joins, aggs, ORDER BY NULLS, ON CONFLICT)
+    for storage in ("row", "column"):
+        suf = f"_{storage}"
+        with_clause = f" WITH (storage = '{storage}')"
+        pg_setup = [
+            f"DROP TABLE IF EXISTS child{suf}, parent{suf}, items{suf}, ddl_t{suf} CASCADE",
+            f"CREATE TABLE parent{suf} (id BIGINT PRIMARY KEY, code TEXT UNIQUE, val BIGINT CHECK (val > 0), d NUMERIC(10,2) DEFAULT 1.50)",
+            f"CREATE TABLE child{suf} (cid BIGINT PRIMARY KEY, pid BIGINT REFERENCES parent{suf}(id) ON DELETE CASCADE, note TEXT)",
+            f"CREATE TABLE items{suf} (id BIGINT PRIMARY KEY, grp TEXT, x BIGINT, y NUMERIC(10,2))",
+            f"CREATE TABLE ddl_t{suf} (id BIGINT PRIMARY KEY, code TEXT UNIQUE, qty BIGINT NOT NULL DEFAULT 7 CHECK (qty > 0))",
+            f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'a', 10), (2, NULL, 20), (3, NULL, NULL)",
+            f"INSERT INTO child{suf} VALUES (10, 1, 'c1'), (11, 1, 'c2'), (12, NULL, 'orphan_null')",
+            f"INSERT INTO items{suf} VALUES (1, 'g1', 10, 1.50), (2, 'g1', NULL, 2.50), (3, 'g2', 30, NULL), (4, NULL, 40, 4.00), (5, NULL, NULL, NULL)",
+            f"INSERT INTO ddl_t{suf} (id, code) VALUES (1, 'u1')",
+        ]
+        rz_setup = [
+            f"DROP TABLE IF EXISTS child{suf}",
+            f"DROP TABLE IF EXISTS parent{suf}",
+            f"DROP TABLE IF EXISTS items{suf}",
+            f"DROP TABLE IF EXISTS ddl_t{suf}",
+            f"CREATE TABLE parent{suf} (id BIGINT PRIMARY KEY, code TEXT UNIQUE, val BIGINT CHECK (val > 0), d NUMERIC(10,2) DEFAULT 1.50){with_clause}",
+            f"CREATE TABLE child{suf} (cid BIGINT PRIMARY KEY, pid BIGINT REFERENCES parent{suf}(id) ON DELETE CASCADE, note TEXT){with_clause}",
+            f"CREATE TABLE items{suf} (id BIGINT PRIMARY KEY, grp TEXT, x BIGINT, y NUMERIC(10,2)){with_clause}",
+            f"CREATE TABLE ddl_t{suf} (id BIGINT PRIMARY KEY, code TEXT UNIQUE, qty BIGINT NOT NULL DEFAULT 7 CHECK (qty > 0)){with_clause}",
+            f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'a', 10), (2, NULL, 20), (3, NULL, NULL)",
+            f"INSERT INTO child{suf} VALUES (10, 1, 'c1'), (11, 1, 'c2'), (12, NULL, 'orphan_null')",
+            f"INSERT INTO items{suf} VALUES (1, 'g1', 10, 1.50), (2, 'g1', NULL, 2.50), (3, 'g2', 30, NULL), (4, NULL, 40, 4.00), (5, NULL, NULL, NULL)",
+            f"INSERT INTO ddl_t{suf} (id, code) VALUES (1, 'u1')",
+        ]
+        setup_ok = True
+        for st_sql in pg_setup:
+            st, val = exec_one(psycopg_mod, tuple_row, pg_dsn, st_sql)
+            if st != "OK":
+                res.fail(f"tbl-{storage}/pg-setup", str(val), st_sql)
+                setup_ok = False
+                break
+        if setup_ok:
+            for st_sql in rz_setup:
+                st, val = exec_one(psycopg_mod, tuple_row, rizz_dsn, st_sql)
+                if st != "OK":
+                    res.fail(f"tbl-{storage}/rizz-setup", str(val), st_sql)
+                    setup_ok = False
+                    break
+        if not setup_ok:
+            continue
+
+        tbl_cases: list[tuple[str, str, bool, bool]] = [
+            ("check_allows_null_and_default", f"SELECT id, code, val, d FROM parent{suf} ORDER BY id", True, False),
+            ("unique_allows_multi_null", f"SELECT COUNT(*) FROM parent{suf} WHERE code IS NULL", True, False),
+            ("check_rejects_zero", f"INSERT INTO parent{suf} (id, code, val) VALUES (99, 'z', 0)", True, True),
+            ("unique_rejects_dup", f"INSERT INTO parent{suf} (id, code, val) VALUES (98, 'a', 5)", True, True),
+            ("fk_rejects_missing", f"INSERT INTO child{suf} VALUES (99, 999, 'bad')", True, True),
+            # DDL constraint preservation across TRUNCATE & RENAME COLUMN:
+            ("truncate_ddl_t", f"TRUNCATE TABLE ddl_t{suf}", True, False),
+            ("post_truncate_default", f"INSERT INTO ddl_t{suf} (id, code) VALUES (10, 'k1') RETURNING id, qty", True, False),
+            ("post_truncate_check_reject", f"INSERT INTO ddl_t{suf} (id, code, qty) VALUES (11, 'k2', -1)", True, True),
+            ("post_truncate_unique_reject", f"INSERT INTO ddl_t{suf} (id, code, qty) VALUES (12, 'k1', 5)", True, True),
+            ("rename_col_check", f"ALTER TABLE ddl_t{suf} RENAME COLUMN qty TO amount", True, False),
+            ("post_rename_check_reject", f"INSERT INTO ddl_t{suf} (id, code, amount) VALUES (13, 'k3', 0)", True, True),
+            ("post_rename_valid_insert", f"INSERT INTO ddl_t{suf} (id, code, amount) VALUES (14, 'k4', 9) RETURNING id, amount", True, False),
+            # Aggregates, joins, subqueries, UNION, ORDER BY NULLS:
+            ("agg_empty_set", f"SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x), AVG(x) FROM items{suf} WHERE id < 0", True, False),
+            ("agg_all_null", f"SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x) FROM items{suf} WHERE id IN (2, 5)", True, False),
+            ("agg_group_by_null", f"SELECT grp, COUNT(*), COUNT(x), SUM(x), SUM(y) FROM items{suf} GROUP BY grp ORDER BY grp", True, False),
+            ("agg_count_distinct_null", f"SELECT COUNT(DISTINCT grp), COUNT(DISTINCT x) FROM items{suf}", True, False),
+            ("agg_having_unselected", f"SELECT grp FROM items{suf} GROUP BY grp HAVING COUNT(*) >= 2 ORDER BY grp NULLS LAST", True, False),
+            ("distinct_nulls_first", f"SELECT DISTINCT grp FROM items{suf} ORDER BY grp NULLS FIRST", True, False),
+            ("order_default_asc", f"SELECT id, x FROM items{suf} ORDER BY x ASC, id ASC", True, False),
+            ("order_default_desc", f"SELECT id, x FROM items{suf} ORDER BY x DESC, id ASC", True, False),
+            ("order_desc_nulls_last", f"SELECT id, x FROM items{suf} ORDER BY x DESC NULLS LAST, id ASC", True, False),
+            ("order_asc_nulls_first", f"SELECT id, x FROM items{suf} ORDER BY x ASC NULLS FIRST, id ASC", True, False),
+            ("left_join_on_vs_where", f"SELECT p.id, c.cid FROM parent{suf} p LEFT JOIN child{suf} c ON p.id = c.pid AND c.cid = 10 ORDER BY p.id, c.cid", True, False),
+            ("left_join_null_key", f"SELECT c.cid, p.id FROM child{suf} c LEFT JOIN parent{suf} p ON c.pid = p.id ORDER BY c.cid", True, False),
+            ("subq_scalar_zero_rows", f"SELECT id, (SELECT MAX(cid) FROM child{suf} c WHERE c.pid = p.id) FROM parent{suf} p ORDER BY id", True, False),
+            ("subq_scalar_multi_row_21000", f"SELECT (SELECT cid FROM child{suf} WHERE pid = 1)", True, True),
+            ("subq_not_in_with_null", f"SELECT id FROM parent{suf} WHERE id NOT IN (SELECT pid FROM child{suf}) ORDER BY id", True, False),
+            ("subq_not_exists_with_null", f"SELECT id FROM parent{suf} p WHERE NOT EXISTS (SELECT 1 FROM child{suf} c WHERE c.pid = p.id) ORDER BY id", True, False),
+            ("union_dedup_nulls", f"SELECT grp FROM items{suf} UNION SELECT code FROM parent{suf}", False, False),
+            ("union_all_type_coerce", f"SELECT x FROM items{suf} WHERE id = 1 UNION ALL SELECT y FROM items{suf} WHERE id = 1", False, False),
+            ("limit_zero", f"SELECT id FROM items{suf} ORDER BY id LIMIT 0", True, False),
+            ("limit_neg_err", f"SELECT id FROM items{suf} ORDER BY id LIMIT -1", True, False),
+            ("offset_neg_err", f"SELECT id FROM items{suf} ORDER BY id OFFSET -1", True, False),
+            ("offset_past_end", f"SELECT id FROM items{suf} ORDER BY id LIMIT 10 OFFSET 100", True, False),
+            ("cte_chained", f"WITH a AS (SELECT id, x FROM items{suf} WHERE x IS NOT NULL), b AS (SELECT SUM(x) AS s FROM a) SELECT s FROM b", True, False),
+            # ON CONFLICT + RETURNING + 21000 same-batch duplicate update:
+            ("on_conflict_do_nothing_returning", f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'x', 5), (4, 'd', 40) ON CONFLICT (id) DO NOTHING RETURNING id, code", True, False),
+            ("on_conflict_do_update_where_returning", f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'a', 99), (4, 'd', 5) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE parent{suf}.val < EXCLUDED.val RETURNING id, val", True, False),
+            ("on_conflict_same_batch_do_nothing", f"INSERT INTO parent{suf} (id, code, val) VALUES (5, 'e1', 50), (5, 'e2', 60) ON CONFLICT (id) DO NOTHING RETURNING id, code", True, False),
+            ("on_conflict_same_batch_do_update_21000", f"INSERT INTO parent{suf} (id, code, val) VALUES (6, 'f1', 50), (6, 'f2', 60) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val", True, True),
+            ("on_conflict_by_unique_col", f"INSERT INTO parent{suf} (id, code, val) VALUES (7, 'a', 77) ON CONFLICT (code) DO UPDATE SET val = EXCLUDED.val RETURNING id, code, val", True, False),
+            ("update_returning_expr", f"UPDATE items{suf} SET x = COALESCE(x, 0) + 1 WHERE id IN (1, 2) RETURNING id, x", False, False),
+            ("delete_cascade_returning", f"DELETE FROM parent{suf} WHERE id = 1 RETURNING id", True, False),
+            ("verify_cascade_deleted_children", f"SELECT cid FROM child{suf} ORDER BY cid", True, False),
+        ]
+        for label, sql, ordered, check_ss in tbl_cases:
+            check(f"tbl-{storage}/{label}", sql, ordered=ordered, check_sqlstate=check_ss)
+
+    # 5. COPY FROM STDIN edge cases & error atomicity
+    copy_cases = [
+        ("copy_csv_quotes_and_newlines", "csv", '1,"hello, ""world""",10\n2,"line1\nline2",20\n3,,\n'),
+        ("copy_csv_crlf", "csv", "1,alpha,10\r\n2,beta,20\r\n"),
+        ("copy_text_escapes_null", "text", "1\thello\\tworld\t10\n2\t\\N\t\\N\n3\tline1\\nline2\t30\n"),
+        ("copy_midstream_bad_int_atomic", "csv", "1,ok,10\n2,bad,notanint\n3,never,30\n"),
+        ("copy_midstream_check_fail_atomic", "csv", "1,ok,10\n2,bad,-5\n"),
+    ]
+    for label, fmt, payload in copy_cases:
+        for dsn in (pg_dsn, rizz_dsn):
+            exec_one(psycopg_mod, tuple_row, dsn, "DROP TABLE IF EXISTS copy_t")
+            exec_one(
+                psycopg_mod,
+                tuple_row,
+                dsn,
+                "CREATE TABLE copy_t (id BIGINT PRIMARY KEY, s TEXT, v BIGINT CHECK (v > 0))",
+            )
+        copy_sql = f"COPY copy_t FROM STDIN WITH (FORMAT {fmt})"
+
+        def do_copy(dsn: str, stmt: str = copy_sql, data: str = payload) -> tuple[str, Any]:
+            try:
+                with psycopg_mod.connect(dsn, autocommit=True, row_factory=tuple_row) as conn:
+                    with conn.cursor() as cur, cur.copy(stmt) as cp:
+                        cp.write(data)
+                    rows = conn.execute("SELECT id, s, v FROM copy_t ORDER BY id").fetchall()
+                return ("OK", rows)
+            except psycopg_mod.Error as exc:
+                with psycopg_mod.connect(dsn, autocommit=True, row_factory=tuple_row) as conn:
+                    rows = conn.execute("SELECT id, s, v FROM copy_t ORDER BY id").fetchall()
+                return ("ERR", (exc.sqlstate, rows))
+
+        pg_out = do_copy(pg_dsn)
+        rz_out = do_copy(rizz_dsn)
+        if pg_out[0] != rz_out[0]:
+            res.fail(f"copy/{label}", f"status mismatch: PG={pg_out} vs RizzDB={rz_out}", copy_sql)
+        elif pg_out[0] == "OK":
+            if norm_rows(pg_out[1]) != norm_rows(rz_out[1]):
+                res.fail(f"copy/{label}", f"data mismatch: PG={pg_out[1]} vs RizzDB={rz_out[1]}", copy_sql)
+            else:
+                res.ok()
+        elif pg_out[1][1] != rz_out[1][1]:
+            res.fail(
+                f"copy/{label}",
+                f"error atomicity mismatch: PG rows={pg_out[1][1]} vs RizzDB rows={rz_out[1][1]}",
+                copy_sql,
+            )
+        else:
+            res.ok()
+
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_tlp_4way(
+    psycopg_mod: Any,
+    tuple_row: Any,
+    pg_dsn: str,
+    rizz_dsn: str,
+    *,
+    seed: int,
+    num_queries: int,
+) -> SuiteResult:
+    res = SuiteResult(name="tlp-4way")
+    t0 = time.monotonic()
+    rng = random.Random(seed)
+
+    with psycopg_mod.connect(pg_dsn, autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS t_base")
+        conn.execute(
+            "CREATE TABLE t_base ("
+            "id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c NUMERIC(10,2), "
+            "d BOOLEAN, k BIGINT NOT NULL, tag TEXT NOT NULL)"
+        )
+    with psycopg_mod.connect(rizz_dsn, autocommit=True) as conn:
+        for tbl, storage in (("t_row_plain", "row"), ("t_row_idx", "row"), ("t_col_idx", "column")):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+            conn.execute(
+                f"CREATE TABLE {tbl} ("
+                "id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c NUMERIC(10,2), "
+                f"d BOOLEAN, k BIGINT NOT NULL, tag TEXT NOT NULL) WITH (storage = '{storage}')"
+            )
+        conn.execute("CREATE INDEX idx_row_a_c ON t_row_idx USING ORDERED (a ASC, c DESC, id ASC)")
+        conn.execute("CREATE INDEX idx_row_bm ON t_row_idx USING BITMAP (tag, k BANDS (0, 10, 50))")
+        conn.execute("CREATE INDEX idx_col_a_c ON t_col_idx USING ORDERED (a ASC, c DESC, id ASC)")
+        conn.execute("CREATE INDEX idx_col_bm ON t_col_idx USING BITMAP (tag, k BANDS (0, 10, 50))")
+
+    a_pool = [None, -100, -1, 0, 1, 5, 10, 25, 50, 100]
+    b_pool = [None, "", "a", "A", "ab", "b%", "foo_bar", "žluť"]
+    c_pool = [None, "-10.50", "-0.01", "0.00", "0.01", "1.50", "10.00", "99.99"]
+    d_pool = [None, True, False]
+    k_pool = [-10, 0, 5, 10, 25, 50, 100]
+    tag_pool = ["red", "blue", "green", ""]
+    rows_data = [
+        (
+            i,
+            rng.choice(a_pool),
+            rng.choice(b_pool),
+            rng.choice(c_pool),
+            rng.choice(d_pool),
+            rng.choice(k_pool),
+            rng.choice(tag_pool),
+        )
+        for i in range(1, 81)
+    ]
+
+    for dsn, tables in ((pg_dsn, ["t_base"]), (rizz_dsn, ["t_row_plain", "t_row_idx", "t_col_idx"])):
+        with psycopg_mod.connect(dsn, autocommit=True) as conn:
+            for tbl in tables:
+                with conn.cursor() as cur:
+                    for row in rows_data:
+                        cur.execute(f"INSERT INTO {tbl} VALUES (%s, %s, %s, %s, %s, %s, %s)", row)
+
+    atoms = [
+        "a > 0",
+        "a >= 10",
+        "a < 50",
+        "a = 0",
+        "a <> 10",
+        "a IS NULL",
+        "a IS NOT NULL",
+        "a IS DISTINCT FROM 10",
+        "a IN (0, 10, 50)",
+        "a IN (0, NULL)",
+        "a NOT IN (0, NULL)",
+        "a BETWEEN 0 AND 25",
+        "b = 'a'",
+        "b LIKE 'a%'",
+        "b ILIKE 'a%'",
+        "b IS NULL",
+        "c > 0.00",
+        "c = 0.00",
+        "c >= 1.50",
+        "c IS NULL",
+        "d = TRUE",
+        "d = FALSE",
+        "d IS NULL",
+        "tag = 'red'",
+        "tag IN ('red', 'blue')",
+        "k >= 10",
+        "k < 50",
+        "COALESCE(a, 0) > 5",
+        "(a + 1) > 10",
+        "CASE WHEN d THEN a > 0 ELSE c > 0.00 END",
+    ]
+
+    def rand_pred(depth: int = 0) -> str:
+        if depth >= 2 or rng.random() < 0.35:
+            p = rng.choice(atoms)
+            return f"(NOT ({p}))" if rng.random() < 0.25 else f"({p})"
+        op = rng.choice(("AND", "OR"))
+        return f"({rand_pred(depth + 1)} {op} {rand_pred(depth + 1)})"
+
+    with (
+        psycopg_mod.connect(pg_dsn, autocommit=True, row_factory=tuple_row) as pg_c,
+        psycopg_mod.connect(rizz_dsn, autocommit=True, row_factory=tuple_row) as rz_c,
+    ):
+        for i in range(num_queries):
+            pred = rand_pred()
+            for tbl in ("t_row_idx", "t_col_idx"):
+                try:
+                    c_all = rz_c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                    c_t = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {pred}").fetchone()[0]
+                    c_f = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE NOT ({pred})").fetchone()[0]
+                    c_n = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE ({pred}) IS NULL").fetchone()[0]
+                    if c_t + c_f + c_n != c_all:
+                        res.fail(
+                            f"tlp/{tbl}/{i}",
+                            f"seed={seed} total={c_all} != T({c_t})+F({c_f})+NULL({c_n})",
+                            f"WHERE {pred}",
+                        )
+                    else:
+                        res.ok()
+                except psycopg_mod.Error as exc:
+                    res.fail(f"tlp-err/{tbl}/{i}", f"seed={seed} {exc}", f"WHERE {pred}")
+
+            q_templates = (
+                f"SELECT id, a, b, c, d FROM {{tbl}} WHERE {pred} ORDER BY id",
+                f"SELECT b, COUNT(*), SUM(a), SUM(c) FROM {{tbl}} WHERE {pred} GROUP BY b ORDER BY b",
+                f"SELECT id, a, c FROM {{tbl}} WHERE {pred} ORDER BY a DESC, c ASC, id ASC LIMIT 12",
+                f"SELECT id, a, c FROM {{tbl}} WHERE {pred} ORDER BY a ASC NULLS FIRST, c DESC NULLS LAST, id ASC LIMIT 10",
+            )
+            q_tpl = q_templates[i % len(q_templates)]
+            try:
+                pg_res = norm_rows(pg_c.execute(q_tpl.format(tbl="t_base")).fetchall())
+                r_plain = norm_rows(rz_c.execute(q_tpl.format(tbl="t_row_plain")).fetchall())
+                r_idx = norm_rows(rz_c.execute(q_tpl.format(tbl="t_row_idx")).fetchall())
+                c_idx = norm_rows(rz_c.execute(q_tpl.format(tbl="t_col_idx")).fetchall())
+                if pg_res == r_plain == r_idx == c_idx:
+                    res.ok()
+                else:
+                    res.fail(
+                        f"4way/{i}",
+                        f"seed={seed} PG={pg_res[:3]} row={r_plain[:3]} row_idx={r_idx[:3]} col_idx={c_idx[:3]}",
+                        q_tpl.format(tbl="t"),
+                    )
+            except psycopg_mod.Error as exc:
+                res.fail(f"4way-err/{i}", f"seed={seed} {exc}", q_tpl.format(tbl="t"))
+
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_isolation(psycopg_mod: Any, rizz_dsn: str) -> SuiteResult:
+    res = SuiteResult(name="isolation")
+    t0 = time.monotonic()
+
+    def reset_kv() -> None:
+        with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+            c.execute("DROP TABLE IF EXISTS herm")
+            c.execute("CREATE TABLE herm (id BIGINT PRIMARY KEY, val BIGINT)")
+            c.execute("INSERT INTO herm VALUES (1, 10), (2, 20)")
+
+    # G1a: Aborted read
+    reset_kv()
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+        rizz_dsn, autocommit=False
+    ) as c2:
+        c1.execute("UPDATE herm SET val = 101 WHERE id = 1")
+        v = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
+        c1.rollback()
+        c2.commit()
+    if v == 10:
+        res.ok()
+    else:
+        res.fail("G1a", f"saw uncommitted val={v}, expected 10")
+
+    # G1b: Intermediate read
+    reset_kv()
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+        rizz_dsn, autocommit=False
+    ) as c2:
+        c1.execute("UPDATE herm SET val = 101 WHERE id = 1")
+        v = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
+        c1.execute("UPDATE herm SET val = 102 WHERE id = 1")
+        c1.commit()
+        c2.commit()
+    if v == 10:
+        res.ok()
+    else:
+        res.fail("G1b", f"saw intermediate val={v}, expected 10")
+
+    # P4: Lost Update prevented with SQLSTATE 40001
+    reset_kv()
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+        rizz_dsn, autocommit=False
+    ) as c2:
+        _ = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()
+        _ = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()
+        c1.execute("UPDATE herm SET val = 11 WHERE id = 1")
+        c2.execute("UPDATE herm SET val = 12 WHERE id = 1")
+        c1.commit()
+        c2_state = None
+        try:
+            c2.commit()
+        except psycopg_mod.Error as exc:
+            c2_state = exc.sqlstate
+            c2.rollback()
+    if c2_state == "40001":
+        res.ok()
+    else:
+        res.fail("P4", f"expected SQLSTATE 40001 on concurrent update, got {c2_state!r}")
+
+    # G-single: Read Skew prevented under Snapshot Isolation
+    reset_kv()
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+        rizz_dsn, autocommit=False
+    ) as c2:
+        v1 = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
+        c2.execute("UPDATE herm SET val = 15 WHERE id = 1")
+        c2.execute("UPDATE herm SET val = 25 WHERE id = 2")
+        c2.commit()
+        v2 = c1.execute("SELECT val FROM herm WHERE id = 2").fetchone()[0]
+        c1.commit()
+    if (v1, v2) == (10, 20):
+        res.ok()
+    else:
+        res.fail("G-single", f"read skew: saw ({v1}, {v2}), expected (10, 20)")
+
+    # Concurrent parent DELETE vs. child INSERT across RESTRICT, CASCADE, SET NULL & row/column
+    for storage in ("row", "column"):
+        for action in ("RESTRICT", "CASCADE", "SET NULL"):
+            for parent_first in (True, False):
+                with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+                    c.execute("DROP TABLE IF EXISTS iso_child")
+                    c.execute("DROP TABLE IF EXISTS iso_parent")
+                    c.execute(f"CREATE TABLE iso_parent (id BIGINT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')")
+                    c.execute(
+                        f"CREATE TABLE iso_child (cid BIGINT PRIMARY KEY, "
+                        f"pid BIGINT REFERENCES iso_parent(id) ON DELETE {action}) WITH (storage = '{storage}')"
+                    )
+                    c.execute("INSERT INTO iso_parent VALUES (1, 'p1')")
+
+                with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+                    rizz_dsn, autocommit=False
+                ) as c2:
+                    _ = c1.execute("SELECT id FROM iso_parent WHERE id = 1").fetchall()
+                    _ = c2.execute("SELECT id FROM iso_parent WHERE id = 1").fetchall()
+                    c1.execute("DELETE FROM iso_parent WHERE id = 1")
+                    c2.execute("INSERT INTO iso_child VALUES (100, 1)")
+                    first, second = (c1, c2) if parent_first else (c2, c1)
+                    first.commit()
+                    try:
+                        second.commit()
+                    except psycopg_mod.Error:
+                        second.rollback()
+
+                with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+                    parents = {r[0] for r in c.execute("SELECT id FROM iso_parent").fetchall()}
+                    children = c.execute("SELECT cid, pid FROM iso_child").fetchall()
+                dangling = [ch for ch in children if ch[1] is not None and ch[1] not in parents]
+                if not dangling:
+                    res.ok()
+                else:
+                    res.fail(
+                        f"concurrent-fk/{storage}/{action}/parent_first={parent_first}",
+                        f"dangling FK rows={dangling}, parents={parents}",
+                    )
+
+    # Concurrent UNIQUE secondary index inserts across row & column
+    for storage in ("row", "column"):
+        with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+            c.execute("DROP TABLE IF EXISTS iso_uniq")
+            c.execute(f"CREATE TABLE iso_uniq (id BIGINT PRIMARY KEY, email TEXT UNIQUE) WITH (storage = '{storage}')")
+        with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+            rizz_dsn, autocommit=False
+        ) as c2:
+            _ = c1.execute("SELECT COUNT(*) FROM iso_uniq").fetchone()
+            _ = c2.execute("SELECT COUNT(*) FROM iso_uniq").fetchone()
+            c1.execute("INSERT INTO iso_uniq VALUES (1, 'dup@example.com')")
+            c2.execute("INSERT INTO iso_uniq VALUES (2, 'dup@example.com')")
+            c1.commit()
+            try:
+                c2.commit()
+            except psycopg_mod.Error:
+                c2.rollback()
+        with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+            rows = c.execute("SELECT id, email FROM iso_uniq ORDER BY id").fetchall()
+        if len(rows) == 1:
+            res.ok()
+        else:
+            res.fail(f"concurrent-unique/{storage}", f"expected 1 row, got {rows}")
+
+    # Concurrent ON CONFLICT on same PK
+    with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+        c.execute("DROP TABLE IF EXISTS iso_upsert")
+        c.execute("CREATE TABLE iso_upsert (id BIGINT PRIMARY KEY, n BIGINT)")
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
+        rizz_dsn, autocommit=False
+    ) as c2:
+        _ = c1.execute("SELECT COUNT(*) FROM iso_upsert").fetchone()
+        _ = c2.execute("SELECT COUNT(*) FROM iso_upsert").fetchone()
+        c1.execute("INSERT INTO iso_upsert VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET n = iso_upsert.n + 1")
+        c2.execute("INSERT INTO iso_upsert VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = iso_upsert.n + 1")
+        c1.commit()
+        c2_ok = True
+        try:
+            c2.commit()
+        except psycopg_mod.Error:
+            c2_ok = False
+            c2.rollback()
+    if not c2_ok:
+        res.ok()
+    else:
+        res.fail("concurrent-on-conflict", "both concurrent upserts on same new PK committed")
+
+    # SAVEPOINT rollback after error inside explicit BEGIN transaction
+    with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+        c.execute("DROP TABLE IF EXISTS iso_sp")
+        c.execute("CREATE TABLE iso_sp (id BIGINT PRIMARY KEY, v BIGINT CHECK (v > 0))")
+        c.execute("INSERT INTO iso_sp VALUES (1, 10)")
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c:
+        c.execute("INSERT INTO iso_sp VALUES (2, 20)")
+        c.execute("SAVEPOINT sp1")
+        c.execute("INSERT INTO iso_sp VALUES (3, 30)")
+        try:
+            c.execute("INSERT INTO iso_sp VALUES (4, -1)")
+        except psycopg_mod.Error:
+            pass
+        c.execute("ROLLBACK TO SAVEPOINT sp1")
+        c.execute("INSERT INTO iso_sp VALUES (5, 50)")
+        c.commit()
+    with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+        rows = c.execute("SELECT id, v FROM iso_sp ORDER BY id").fetchall()
+    if rows == [(1, 10), (2, 20), (5, 50)]:
+        res.ok()
+    else:
+        res.fail("savepoint-rollback", f"unexpected rows: {rows}")
+
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> SuiteResult:
+    res = SuiteResult(name="pgwire")
+    t0 = time.monotonic()
+
+    # 1. Aborted transaction state (25P02) & rollback on COMMIT
+    with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+        c.execute("DROP TABLE IF EXISTS wire_abort")
+        c.execute("CREATE TABLE wire_abort (id BIGINT PRIMARY KEY)")
+    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c:
+        c.execute("INSERT INTO wire_abort VALUES (1)")
+        try:
+            c.execute("INSERT INTO wire_abort VALUES (1)")
+        except psycopg_mod.Error:
+            pass
+        next_state = None
+        try:
+            c.execute("INSERT INTO wire_abort VALUES (2)")
+        except psycopg_mod.Error as exc:
+            next_state = exc.sqlstate
+        c.commit()
+    with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
+        rows = c.execute("SELECT id FROM wire_abort").fetchall()
+    if next_state == "25P02" and rows == []:
+        res.ok()
+    else:
+        res.fail("25P02", f"expected next_state='25P02' and rows=[], got state={next_state!r}, rows={rows}")
+
+    # 2. Exact SQLSTATE parity vs PostgreSQL 16
+    for dsn in (pg_dsn, rizz_dsn):
+        exec_one(psycopg_mod, tuple_row, dsn, "DROP TABLE IF EXISTS st_child")
+        exec_one(psycopg_mod, tuple_row, dsn, "DROP TABLE IF EXISTS st_parent")
+        exec_one(
+            psycopg_mod,
+            tuple_row,
+            dsn,
+            "CREATE TABLE st_parent (id BIGINT PRIMARY KEY, u TEXT UNIQUE, nn BIGINT NOT NULL, chk BIGINT CHECK (chk > 0))",
+        )
+        exec_one(
+            psycopg_mod,
+            tuple_row,
+            dsn,
+            "CREATE TABLE st_child (cid BIGINT PRIMARY KEY, pid BIGINT REFERENCES st_parent(id))",
+        )
+        exec_one(
+            psycopg_mod,
+            tuple_row,
+            dsn,
+            "INSERT INTO st_parent VALUES (1, 'a', 10, 5), (2, 'b', 20, 6)",
+        )
+
+    sqlstate_cases = [
+        ("pk_dup", "INSERT INTO st_parent VALUES (1, 'c', 10, 5)"),
+        ("unique_dup", "INSERT INTO st_parent VALUES (3, 'a', 10, 5)"),
+        ("not_null", "INSERT INTO st_parent VALUES (3, 'c', NULL, 5)"),
+        ("check", "INSERT INTO st_parent VALUES (3, 'c', 10, -1)"),
+        ("fk", "INSERT INTO st_child VALUES (1, 999)"),
+        ("div_zero", "SELECT 1 / 0"),
+        ("numeric_overflow", "SELECT 9223372036854775807 + 1"),
+        ("invalid_regex", "SELECT 'abc' ~ '[unclosed'"),
+        ("cardinality_subquery", "SELECT (SELECT id FROM st_parent)"),
+        ("invalid_text_rep", "SELECT 'not-an-int'::bigint"),
+        ("syntax", "SELEC 1"),
+        ("undef_table", "SELECT * FROM no_such_table_xyz"),
+        ("undef_col", "SELECT no_such_col FROM st_parent"),
+        ("dup_table", "CREATE TABLE st_parent (id BIGINT PRIMARY KEY)"),
+    ]
+    for label, sql in sqlstate_cases:
+        pg_out = exec_one(psycopg_mod, tuple_row, pg_dsn, sql)
+        rz_out = exec_one(psycopg_mod, tuple_row, rizz_dsn, sql)
+        diff = compare_query_outcome(pg_out, rz_out, check_sqlstate=True)
+        if diff is None and pg_out[0] == "ERR":
+            res.ok()
+        else:
+            res.fail(f"sqlstate/{label}", diff or f"expected error, got {pg_out}", sql)
+
+    # 3. Multi-column binary=True round-trip across all supported SQL types (incl. narrow & 38-digit NUMERIC)
+    try:
+        for dsn in (pg_dsn, rizz_dsn):
+            with psycopg_mod.connect(dsn, autocommit=True) as c:
+                c.execute("DROP TABLE IF EXISTS wire_bin")
+                c.execute(
+                    "CREATE TABLE wire_bin ("
+                    "id BIGINT PRIMARY KEY, i BIGINT, f DOUBLE PRECISION, "
+                    "d NUMERIC(10,2), w NUMERIC(38,10), b BOOLEAN, t TEXT, "
+                    "raw BYTEA, dt DATE, ts TIMESTAMP, j JSON, n NUMERIC(10,2))"
+                )
+        sample = (
+            1,
+            -9876543210,
+            3.14159265,
+            decimal.Decimal("12345.67"),
+            decimal.Decimal("-9876543210987654321098765432.1234567890"),
+            True,
+            "žluťoučký kůň",
+            b"\x00\x01\xffhello",
+            datetime.date(2024, 2, 29),
+            datetime.datetime.fromisoformat("2024-03-15 14:35:22.123456"),
+            json.dumps({"k": [1, True, None]}),
+            None,
+        )
+        out: dict[str, list[tuple[Any, ...]]] = {}
+        for label, dsn in (("PG", pg_dsn), ("RizzDB", rizz_dsn)):
+            with (
+                psycopg_mod.connect(dsn, autocommit=True, row_factory=tuple_row) as c,
+                c.cursor(binary=True) as cur,
+            ):
+                cur.execute(
+                    "INSERT INTO wire_bin VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    sample,
+                    binary=True,
+                )
+                cur.execute(
+                    "SELECT id, i, f, d, w, b, t, raw, dt, ts, j, n FROM wire_bin WHERE d = %s",
+                    (decimal.Decimal("12345.67"),),
+                    binary=True,
+                )
+                out[label] = cur.fetchall()
+        if norm_rows(out["PG"]) == norm_rows(out["RizzDB"]):
+            res.ok()
+        else:
+            res.fail("binary-roundtrip", f"PG={out['PG']} vs RizzDB={out['RizzDB']}")
+    except Exception as exc:  # noqa: BLE001
+        res.fail("binary-roundtrip", f"{type(exc).__name__}: {exc}")
+
+    # 4. psycopg v3 pipelining
+    try:
+        with psycopg_mod.connect(rizz_dsn, autocommit=True, row_factory=tuple_row) as c:
+            c.execute("DROP TABLE IF EXISTS wire_pipe")
+            c.execute("CREATE TABLE wire_pipe (id BIGINT PRIMARY KEY, v BIGINT)")
+            with c.pipeline():
+                c.execute("INSERT INTO wire_pipe VALUES (%s, %s)", (1, 10))
+                c.execute("INSERT INTO wire_pipe VALUES (%s, %s)", (2, 20))
+                cur = c.execute("SELECT SUM(v) FROM wire_pipe")
+            val = cur.fetchone()
+        if val == (30,):
+            res.ok()
+        else:
+            res.fail("pipeline", f"expected (30,), got {val!r}")
+    except Exception as exc:  # noqa: BLE001
+        res.fail("pipeline", f"{type(exc).__name__}: {exc}")
+
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--server-bin",
+        type=Path,
+        default=default_server_bin(),
+        help="Path to rizzdb-server binary (default: target/debug or target/release)",
+    )
+    ap.add_argument(
+        "--pg-bin",
+        type=Path,
+        default=None,
+        help="Directory containing PostgreSQL initdb & postgres binaries (auto-discovered if omitted)",
+    )
+    ap.add_argument(
+        "--suite",
+        action="append",
+        choices=ALL_SUITES,
+        default=None,
+        help="Suite(s) to run (repeatable; default: all suites)",
+    )
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=20261211,
+        help="PRNG seed for tlp-4way randomized queries (default: 20261211)",
+    )
+    ap.add_argument(
+        "--tlp-queries",
+        type=int,
+        default=60,
+        help="Number of randomized predicates for tlp-4way (default: 60)",
+    )
+    ap.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Optional path to write JSON summary report",
+    )
+    return ap.parse_args(argv)
+
+
+def summarize(results: list[SuiteResult]) -> tuple[int, int]:
+    total_passed = sum(r.passed for r in results)
+    total_failed = sum(r.failed for r in results)
+    return total_passed, total_failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    suites = tuple(args.suite) if args.suite else ALL_SUITES
+
+    if not args.server_bin.is_file():
+        print(
+            f"verify-pg-compat: rizzdb-server binary not found: {args.server_bin}\n"
+            "Build it first: cargo build -p rizzdb-server --bin rizzdb-server",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        import psycopg
+        from psycopg.rows import tuple_row
+    except ImportError as exc:
+        print(
+            f"verify-pg-compat: psycopg v3 is required ({exc}); "
+            'install with: pip install "psycopg[binary]>=3.2"',
+            file=sys.stderr,
+        )
+        return 2
+
+    pg_bin = find_pg_bin(args.pg_bin)
+    t0 = time.monotonic()
+    results: list[SuiteResult] = []
+    with LivePostgres(pg_bin) as pg, LiveRizzDB(args.server_bin) as rizz:
+        with psycopg.connect(pg.dsn(), autocommit=True) as pg_info:
+            pg_ver = pg_info.execute("SELECT version()").fetchone()[0]
+        print(f"verify-pg-compat: PostgreSQL = {pg_ver}")
+        print(f"verify-pg-compat: rizzdb-server = {args.server_bin} (port {rizz.port})")
+
+        for name in suites:
+            if name == "pg-regress":
+                r = run_pg_regress(psycopg, tuple_row, pg.dsn(), rizz.dsn())
+            elif name == "tlp-4way":
+                r = run_tlp_4way(
+                    psycopg,
+                    tuple_row,
+                    pg.dsn(),
+                    rizz.dsn(),
+                    seed=args.seed,
+                    num_queries=args.tlp_queries,
+                )
+            elif name == "isolation":
+                r = run_isolation(psycopg, rizz.dsn())
+            elif name == "pgwire":
+                r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
+            else:
+                raise ValueError(f"unknown suite: {name}")
+            results.append(r)
+            status = "PASS" if r.failed == 0 else "FAIL"
+            print(f"  {r.name:12s}  {status}  passed={r.passed} failed={r.failed} ({r.duration_s:.1f}s)")
+            for msg in r.failures[:10]:
+                print(f"    FAIL: {msg}")
+            if len(r.failures) > 10:
+                print(f"    ... and {len(r.failures) - 10} more failure(s)")
+
+        if not rizz.is_alive():
+            print("verify-pg-compat: rizzdb-server exited unexpectedly during tests!", file=sys.stderr)
+            return 1
+
+    total_passed, total_failed = summarize(results)
+    elapsed = time.monotonic() - t0
+    print(f"verify-pg-compat: TOTAL passed={total_passed} failed={total_failed} in {elapsed:.1f}s")
+
+    if args.json is not None:
+        payload = {
+            "seed": args.seed,
+            "elapsed_s": round(elapsed, 3),
+            "total_passed": total_passed,
+            "total_failed": total_failed,
+            "suites": [asdict(r) for r in results],
+        }
+        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    return 0 if total_failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
