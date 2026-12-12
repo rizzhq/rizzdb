@@ -13,12 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
-  harden `pg_extensions_bench.py` methodology (confirmed commits, matched container memory,
-  mandatory fingerprints, judged search relevance; `ISS-4v9c`), true per-doc TF BM25 & phrase
-  search (`ISS-c0mf`), FTS Top-K BM25 tie-breaker pushdown (`ISS-t53m`), and ordered-index +
-  JSON-filter Top-N pushdown & multi-index concurrent checkout throughput (`ISS-egeb`), verified
-  head-to-head via `pg_extensions_bench.py`.
+*(No active milestone; pick the next one from `## Next`.)*
 
 ## Next
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
@@ -154,6 +149,17 @@ scripts/records.py issue next                       # what to work on
   `ISS-ygg4`, and external SQLite/DataFusion/DuckDB SLT corpora + repeatable PCI scorecard at
   **81.5%** `ISS-pajv`), verified with 9/9 green `nightly.yml` (`49005508579`: live PG 16.16
   `3,248/0`, ORM `322/0`) and 0 open suggestion-box entries.
+- [MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md):
+  closed on 2026-12-12; E1–E5 met (all 4 issues done: hardened containerized 5-way
+  `pg_extensions_bench.py` with confirmed commits, reconciliation, matched container memory, and
+  judged search relevance `ISS-4v9c`; `.fts` v5 per-doc TF BM25 + exact phrases via `ADR-0046`
+  reaching `1.0000` NDCG@10 / P@10 parity with ParadeDB `ISS-c0mf`; FTS Top-K tie-breaker pushdown
+  cutting `fts_broad_bm25` `9.469 -> 0.794 ms` `ISS-t53m`; and `JsonOrderedTopNScan` + column-aware
+  FK `Patch` / pre-lock index skip cutting `json_attr_filter` `3.431 -> 0.447 ms`, lifting
+  `oltp_checkout_8c` `311.0 -> 553.0 tx/s` (#1 of 5, `p99 24.0 ms`), and `oltp_product_update_1c`
+  `p99 21.94 -> 4.04 ms` `ISS-egeb`), verified head-to-head in Docker (`52.4 MiB` peak container
+  RAM, `all_agreed=True`, `all_ok=True`) and with 9/9 green `nightly.yml` (`49024112238`).
+
 
 
 

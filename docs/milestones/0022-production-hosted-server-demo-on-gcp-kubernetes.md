@@ -1,8 +1,9 @@
 ---
 id: MS-0022
 title: "Search and HTAP parity vs. PostgreSQL + extensions"
-status: in-review
+status: done
 created: 2026-12-11
+closed: 2026-12-12
 ---
 
 # MS-0022 — Search and HTAP parity vs. PostgreSQL + extensions
