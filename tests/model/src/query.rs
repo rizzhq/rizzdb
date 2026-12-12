@@ -184,10 +184,9 @@ impl Acc {
                 (agg.input.sum_finish(self.int_sum)?, 0.0)
             }
             AggFunc::Sum => (Value::float(self.float_sum), tol(self.abs_sum)),
-            AggFunc::Avg if matches!(agg.input, DataType::Decimal { .. }) => (
-                Value::float(agg.input.avg_finish(self.int_sum, self.non_null as u64)),
-                0.0,
-            ),
+            AggFunc::Avg if matches!(agg.input, DataType::Decimal { .. }) => {
+                unreachable!("Decimal AVG is harmonized column-wise in evaluate()")
+            }
             AggFunc::Avg if agg.input == DataType::Int64 => {
                 // Exact sum, one rounding: i128 → f64 then divide.
                 #[allow(clippy::cast_precision_loss)]
@@ -233,6 +232,7 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
                 .is_none_or(|f| eval(f, row) == Value::Bool(true))
         })
         .map(|(_, row)| row);
+    let mut harmonized_types: Vec<Option<DataType>> = vec![None; q.output.len()];
     let mut out: Vec<(Vec<Value>, Vec<f64>)> = if q.is_aggregate() {
         let mut groups: BTreeMap<Vec<Value>, Vec<Acc>> = BTreeMap::new();
         if q.group_by.is_empty() {
@@ -254,12 +254,36 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
                 );
             }
         }
-        let mut out = Vec::new();
-        for (key, accs) in groups {
+        let entries: Vec<(Vec<Value>, Vec<Acc>)> = groups.into_iter().collect();
+        let mut decimal_avgs: Vec<Option<Column>> = Vec::with_capacity(q.aggs.len());
+        for (a, agg) in q.aggs.iter().enumerate() {
+            if agg.func.plain().0 == AggFunc::Avg && matches!(agg.input, DataType::Decimal { .. }) {
+                let col = agg
+                    .input
+                    .avg_finish_column_i192(entries.iter().map(|(_, accs)| {
+                        let acc = &accs[a];
+                        let valid = acc.non_null > 0;
+                        let count = acc.non_null.max(1).unsigned_abs();
+                        let lo = acc.int_sum.cast_unsigned();
+                        let hi = if acc.int_sum < 0 { -1 } else { 0 };
+                        (lo, hi, count, valid)
+                    }))?;
+                harmonized_types[q.group_by.len() + a] = Some(col.data_type());
+                decimal_avgs.push(Some(col));
+            } else {
+                decimal_avgs.push(None);
+            }
+        }
+        let mut out = Vec::with_capacity(entries.len());
+        for (gi, (key, accs)) in entries.into_iter().enumerate() {
             let mut tolerance = vec![0.0; key.len()];
             let mut values = key;
-            for (acc, agg) in accs.iter().zip(&q.aggs) {
-                let (v, t) = acc.finish(agg)?;
+            for (a, (acc, agg)) in accs.iter().zip(&q.aggs).enumerate() {
+                let (v, t) = if let Some(col) = &decimal_avgs[a] {
+                    (col.get(gi), 0.0)
+                } else {
+                    acc.finish(agg)?
+                };
                 values.push(v);
                 tolerance.push(t);
             }
@@ -284,8 +308,16 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
         out.truncate(n);
     }
     let (rows, tolerance): (Vec<Vec<Value>>, _) = out.into_iter().unzip();
+    let mut out_columns = q.output.clone();
+    if !rows.is_empty() {
+        for ((_, dt), h) in out_columns.iter_mut().zip(harmonized_types) {
+            if let Some(h_dt) = h {
+                *dt = h_dt;
+            }
+        }
+    }
     Ok(Expected {
-        result: batched(&q.output, &rows),
+        result: batched(&out_columns, &rows),
         tolerance,
     })
 }
