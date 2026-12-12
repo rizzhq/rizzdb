@@ -3,7 +3,7 @@ id: ADR-0055
 title: "Server SCRAM-SHA-256 auth and safe default limits"
 status: accepted
 created: 2026-12-11
-issues: [ISS-d3zt]
+issues: [ISS-d3zt, ISS-1mns]
 ---
 
 # ADR-0055 — Server SCRAM-SHA-256 auth and safe default limits
@@ -36,3 +36,25 @@ issues: [ISS-d3zt]
 
 - Real PostgreSQL drivers (`libpq`/`psycopg`, `tokio-postgres`, `sqlx`) negotiate `SCRAM-SHA-256` automatically without sending cleartext passwords.
 - Out-of-the-box `rizzdb-server` instances bound connection threads, per-statement runtime, and query memory; callers needing higher limits opt in explicitly via `ServerConfig` or CLI flags.
+
+## Amendments
+
+### 2026-12-12, ISS-1mns
+
+Hardened server accept loops and expanded default resource bounds:
+
+1. **Resilient accept loops:** Both the main `pgwire` accept loop and the HTTP metrics listener
+   retry transient `accept()` errors (`EMFILE`, `ENFILE`, `ECONNABORTED`, `ECONNRESET`,
+   `Interrupted`, etc.) with bounded exponential backoff (`5 ms` -> `100 ms`), throttled stderr
+   logging, and a Prometheus/JSON `rizzdb_server_accept_errors_total` counter; only server
+   shutdown exits the loops.
+2. **Pre-authentication isolation and handshake timeout:** Added `max_pre_auth_connections`
+   (default `DEFAULT_MAX_PRE_AUTH_CONNECTIONS = 32`, CLI `--max-pre-auth-connections`) and
+   `DEFAULT_AUTH_TIMEOUT = 10s`. Unauthenticated slow handshakes occupy only pre-auth slots and
+   release them upon transitioning to authenticated `max_connections` slots.
+3. **Default idle timeouts and prepared-statement byte cap:** `ServerConfig::default()` now sets
+   `idle_in_transaction_timeout = Some(300s)` (`DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT`) and
+   `connection_timeout = Some(3600s)` (`DEFAULT_CONNECTION_TIMEOUT`) (CLI accepts `0` to disable),
+   and per-connection prepared statements are bounded to `4 MiB` (`MAX_PREPARED_BYTES_PER_CONN`,
+   returning `SQLSTATE 53200`) in addition to the 256-statement count limit.
+
