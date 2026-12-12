@@ -29,7 +29,7 @@ Move RizzDB's reference target and advertised wire identity to the latest major 
      with 0 failures, resolving any PG 16 → PG 18 semantic or SQLSTATE differences.
 2. **Align advertised `server_version` and virtual `pg_catalog`:**
    - Bump `server_version` to `"18.0 (RizzDB)"` and `server_version_num` to `"180000"` across
-     `rizzdb-server` startup `ParameterStatus`, `SHOW server_version[ _num]`, `current_setting()`,
+     `rizzdb-server` startup `ParameterStatus`, `SHOW server_version[_num]`, `current_setting()`,
      and `pg_settings`.
    - Audit and fill any `pg_catalog` columns queried by `psql 18`, SQLAlchemy 2.x `inspect()`,
      Drizzle ORM, and `sqlx` when `server_version_num >= 180000` (e.g., `pg_constraint.conenforced`
