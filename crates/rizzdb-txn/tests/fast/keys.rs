@@ -742,3 +742,158 @@ fn keyless_table_bulk_load_skips_key_tree() {
         assert_eq!(reopened.begin_read_only().scan(t).unwrap().len(), 200);
     }
 }
+
+/// Validates `assert_unique_index_exists` NULL/type safety (no panic on NULL in a NOT NULL
+/// unique column or mismatched value type) and atomic DDL foreign-key guards in `create_table`,
+/// `drop_table`, and `drop_index` (`ADR-0017`).
+#[test]
+fn fk_ref_validation_and_atomic_ddl_guards() {
+    use rizzdb_core::{ForeignKeyAction, ForeignKeyConstraint, TableConstraints};
+
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(77));
+    let e = Engine::create(vfs, config(RowStorage::Lsm)).unwrap();
+
+    let (parent_id, _) = e
+        .create_table(TableDefInput {
+            name: "parents".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "code".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (u_idx, _) = e
+        .create_ordered_index("parents_code_u", parent_id, vec![ColumnId::new(1)], true)
+        .unwrap();
+
+    let mut tx = e.begin();
+    tx.insert(
+        parent_id,
+        Row::new(vec![Value::Int64(1), Value::text("k1")]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    // `assert_unique_index_exists` handles NULL in a NOT NULL unique column without panicking
+    // and returns `TypeMismatch` on wrong value types.
+    let mut probe_tx = e.begin();
+    assert!(
+        !probe_tx
+            .assert_unique_index_exists(parent_id, u_idx, &Row::new(vec![Value::Null, Value::Null]))
+            .unwrap()
+    );
+    assert_eq!(
+        probe_tx.assert_unique_index_exists(
+            parent_id,
+            u_idx,
+            &Row::new(vec![Value::Null, Value::Int64(42)]),
+        ),
+        Err(Error::TypeMismatch {
+            column: ColumnId::new(1),
+        })
+    );
+    assert!(
+        probe_tx
+            .assert_unique_index_exists(
+                parent_id,
+                u_idx,
+                &Row::new(vec![Value::Null, Value::text("k1")]),
+            )
+            .unwrap()
+    );
+    probe_tx.abort();
+
+    // `create_table_with_options` atomically rejects missing parents and non-unique parent keys.
+    let bad_parent = TableConstraints {
+        foreign_keys: vec![ForeignKeyConstraint {
+            name: None,
+            columns: vec![ColumnId::new(1)],
+            parent_table: TableId::new(999),
+            parent_columns: vec![ColumnId::new(0)],
+            on_delete: ForeignKeyAction::Restrict,
+            on_update: ForeignKeyAction::Restrict,
+        }],
+        ..TableConstraints::default()
+    };
+    let child_input = |name: &str| TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "pcode".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::new(0)],
+    };
+    assert!(matches!(
+        e.create_table_with_options(child_input("bad_child"), None, bad_parent),
+        Err(Error::UnknownTable { .. })
+    ));
+
+    // Create a valid child referencing `parents(code)`: rejected while `u_idx` is still building
+    // (not yet `IndexReady`), then accepted once `u_idx` finishes building.
+    let good_fk = TableConstraints {
+        foreign_keys: vec![ForeignKeyConstraint {
+            name: None,
+            columns: vec![ColumnId::new(1)],
+            parent_table: parent_id,
+            parent_columns: vec![ColumnId::new(1)],
+            on_delete: ForeignKeyAction::Restrict,
+            on_update: ForeignKeyAction::Restrict,
+        }],
+        ..TableConstraints::default()
+    };
+    assert!(matches!(
+        e.create_table_with_options(child_input("children_unready"), None, good_fk.clone()),
+        Err(Error::InvalidSchema { .. })
+    ));
+    while e.build_step(u_idx) != rizzdb_txn::Step::Done {}
+    let (child_id, _) = e
+        .create_table_with_options(child_input("children"), None, good_fk)
+        .unwrap();
+
+    // Dropping the referenced parent table or its sole backing unique index is rejected atomically.
+    assert!(matches!(
+        e.drop_table(parent_id),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+    assert!(matches!(
+        e.drop_index(u_idx),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+
+    // A second unique index does not satisfy the FK until it is ready; once ready, dropping the
+    // first unique index succeeds and the second becomes the sole backing index.
+    let (u_idx2, _) = e
+        .create_ordered_index("parents_code_u2", parent_id, vec![ColumnId::new(1)], true)
+        .unwrap();
+    assert!(matches!(
+        e.drop_index(u_idx),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+    while e.build_step(u_idx2) != rizzdb_txn::Step::Done {}
+    e.drop_index(u_idx).unwrap();
+    assert!(matches!(
+        e.drop_index(u_idx2),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+
+    // Dropping the child removes the dependency and allows dropping the parent table.
+    e.drop_table(child_id).unwrap();
+    e.drop_table(parent_id).unwrap();
+}

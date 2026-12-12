@@ -10,13 +10,29 @@ use rizzdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 /// twice what it records ([`ConflictTable::prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
 
-/// Which keys of a table a recorded key belongs to: the primary key, or the tuples of a unique
-/// ordered index (ADR-0029 decision 4).
+/// Which keys of a table a recorded key belongs to: the primary key, a unique ordered index's
+/// tuple prefixes (ADR-0029 decision 4), or their symmetric key-existence conflict spaces
+/// (`PrimaryFreed`/`PrimaryRef`, `IndexFreed`/`IndexRef`; ADR-0017).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KeySpace {
-    /// The encoded primary key.
+    /// Any write (insert/update/delete) on the encoded primary key.
     Primary,
-    /// A unique ordered index's tuple prefixes.
+    /// A commit that freed (deleted) a primary key.
+    PrimaryFreed,
+    /// A commit that asserted existence of (referenced) a primary key.
+    PrimaryRef,
+    /// A unique ordered index's tuple prefixes (taken or freed).
+    Index(IndexId),
+    /// A commit that freed (deleted or modified away from) a unique ordered index tuple.
+    IndexFreed(IndexId),
+    /// A commit that asserted existence of (referenced) a unique ordered index tuple.
+    IndexRef(IndexId),
+}
+
+/// Which unique key space a cross-table existence dependency (`Txn::key_refs`) targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum KeyRefSpace {
+    Primary,
     Index(IndexId),
 }
 
@@ -95,11 +111,26 @@ impl ConflictTable {
     /// Records one commit: for each write, the row and the primary key it held if the table has
     /// one (for a put the new row's key, for a delete the key of the row deleted), and every
     /// unique-index tuple a write took or freed. Commits are recorded in order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn record(
         &mut self,
         commit_ts: Timestamp,
         writes: impl IntoIterator<Item = (TableId, RowId, Option<Key>)>,
         tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
+    ) {
+        self.record_with_refs(commit_ts, writes, [], tuples, [], []);
+    }
+
+    /// Records one commit together with its freed primary keys, freed unique-index tuples, and
+    /// cross-table key-existence references (`ADR-0017`). Commits are recorded in order.
+    pub fn record_with_refs(
+        &mut self,
+        commit_ts: Timestamp,
+        writes: impl IntoIterator<Item = (TableId, RowId, Option<Key>)>,
+        freed_pks: impl IntoIterator<Item = (TableId, Key)>,
+        taken_tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
+        freed_tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
+        key_refs: impl IntoIterator<Item = (TableId, KeyRefSpace, Key)>,
     ) {
         debug_assert!(
             self.by_ts.back().is_none_or(|(ts, _)| *ts < commit_ts),
@@ -115,8 +146,29 @@ impl ConflictTable {
                 entries.push(Entry::Key(space, key));
             }
         }
-        for (table, index, key) in tuples {
+        for (table, key) in freed_pks {
+            let space = (table, KeySpace::PrimaryFreed);
+            self.insert_key(space, key.clone(), commit_ts);
+            entries.push(Entry::Key(space, key));
+        }
+        for (table, index, key) in taken_tuples {
             let space = (table, KeySpace::Index(index));
+            self.insert_key(space, key.clone(), commit_ts);
+            entries.push(Entry::Key(space, key));
+        }
+        for (table, index, key) in freed_tuples {
+            let space = (table, KeySpace::Index(index));
+            self.insert_key(space, key.clone(), commit_ts);
+            entries.push(Entry::Key(space, key.clone()));
+            let freed_space = (table, KeySpace::IndexFreed(index));
+            self.insert_key(freed_space, key.clone(), commit_ts);
+            entries.push(Entry::Key(freed_space, key));
+        }
+        for (table, ref_space, key) in key_refs {
+            let space = match ref_space {
+                KeyRefSpace::Primary => (table, KeySpace::PrimaryRef),
+                KeyRefSpace::Index(index) => (table, KeySpace::IndexRef(index)),
+            };
             self.insert_key(space, key.clone(), commit_ts);
             entries.push(Entry::Key(space, key));
         }
@@ -144,10 +196,13 @@ impl ConflictTable {
         self.bulk_loaded.get(&table).is_some_and(|ts| *ts > read_ts)
     }
 
-    /// The entries [`ConflictTable::record`] pushes for a commit of `writes` writes that takes
-    /// or frees `tuples` unique-index tuples: a row and a key per write, one per tuple.
-    pub fn entries_of(writes: usize, tuples: usize) -> usize {
-        writes.saturating_mul(2).saturating_add(tuples)
+    /// The entries [`ConflictTable::record_with_refs`] pushes for a commit of `writes` writes,
+    /// `tuples` unique-index tuple entries, and `extra_key_entries` freed/ref key entries.
+    pub fn entries_of(writes: usize, tuples: usize, extra_key_entries: usize) -> usize {
+        writes
+            .saturating_mul(2)
+            .saturating_add(tuples)
+            .saturating_add(extra_key_entries)
     }
 
     /// The prune budget of a commit that records `recorded` entries
@@ -173,6 +228,17 @@ impl ConflictTable {
             || self.space_changed_after((table, KeySpace::Primary), key, read_ts)
     }
 
+    /// Whether primary key `key` was freed (deleted) or `table` bulk-loaded after `read_ts`.
+    pub fn pk_freed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
+        self.table_bulk_loaded_after(table, read_ts)
+            || self.space_changed_after((table, KeySpace::PrimaryFreed), key, read_ts)
+    }
+
+    /// Whether any commit asserted existence of primary key `key` after `read_ts`.
+    pub fn pk_referenced_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
+        self.space_changed_after((table, KeySpace::PrimaryRef), key, read_ts)
+    }
+
     /// Whether any row holding tuple `key` (an encoded prefix) of unique index `index` took or
     /// freed it after `read_ts` (a write taking it conflicts).
     pub fn index_changed_after(
@@ -184,6 +250,30 @@ impl ConflictTable {
     ) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.space_changed_after((table, KeySpace::Index(index)), key, read_ts)
+    }
+
+    /// Whether unique-index tuple `key` was freed (deleted or updated away from) or `table`
+    /// bulk-loaded after `read_ts`.
+    pub fn index_freed_after(
+        &self,
+        table: TableId,
+        index: IndexId,
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
+        self.table_bulk_loaded_after(table, read_ts)
+            || self.space_changed_after((table, KeySpace::IndexFreed(index)), key, read_ts)
+    }
+
+    /// Whether any commit asserted existence of unique-index tuple `key` after `read_ts`.
+    pub fn index_referenced_after(
+        &self,
+        table: TableId,
+        index: IndexId,
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
+        self.space_changed_after((table, KeySpace::IndexRef(index)), key, read_ts)
     }
 
     fn space_changed_after(
@@ -374,7 +464,7 @@ mod tests {
         let _section = rizzdb_base::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let per_commit: u64 = 5_000;
-        let recorded = ConflictTable::entries_of(5_000, 0);
+        let recorded = ConflictTable::entries_of(5_000, 0, 0);
         for i in 0..20u64 {
             c.prune(ts(i), ConflictTable::prune_budget(PRUNE_BATCH, recorded));
             c.record(
@@ -408,8 +498,8 @@ mod tests {
             (0..3).map(|n| (T, r(n), Some(key(n.cast_signed())))),
             (0..5).map(|n| (T, i, key(n))),
         );
-        assert_eq!(c.owed, ConflictTable::entries_of(3, 5));
-        assert_eq!(ConflictTable::entries_of(3, 5), 11);
+        assert_eq!(c.owed, ConflictTable::entries_of(3, 5, 0));
+        assert_eq!(ConflictTable::entries_of(3, 5, 0), 11);
         assert_eq!(ConflictTable::prune_budget(4, 11), 22);
         assert_eq!(ConflictTable::prune_budget(PRUNE_BATCH, 11), PRUNE_BATCH);
     }
@@ -438,5 +528,57 @@ mod tests {
         // Pruning up to ts(5) removes it cleanly.
         assert_eq!(c.prune(ts(5), 10), 1);
         assert!(!c.table_bulk_loaded_after(T, ts(0)));
+    }
+
+    #[test]
+    fn symmetric_key_refs_and_freed_spaces_conflict_and_prune() {
+        let _section = rizzdb_base::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let parent = TableId::new(1);
+        let child = TableId::new(2);
+        let idx = IndexId::new(7);
+
+        c.record_with_refs(
+            ts(3),
+            [(child, r(0), Some(key(100)))],
+            [],
+            [],
+            [],
+            [
+                (parent, KeyRefSpace::Primary, key(1)),
+                (parent, KeyRefSpace::Index(idx), key(10)),
+            ],
+        );
+        assert_eq!(c.owed, ConflictTable::entries_of(1, 0, 2));
+        assert!(c.pk_referenced_after(parent, &key(1), ts(2)));
+        assert!(!c.pk_referenced_after(parent, &key(1), ts(3)));
+        assert!(!c.pk_referenced_after(parent, &key(2), ts(0)));
+        assert!(c.index_referenced_after(parent, idx, &key(10), ts(2)));
+        assert!(!c.index_referenced_after(parent, idx, &key(10), ts(3)));
+
+        c.record_with_refs(
+            ts(5),
+            [(parent, r(1), Some(key(2)))],
+            [(parent, key(2))],
+            [],
+            [(parent, idx, key(20))],
+            [],
+        );
+        assert!(c.pk_freed_after(parent, &key(2), ts(4)));
+        assert!(!c.pk_freed_after(parent, &key(2), ts(5)));
+        assert!(!c.pk_freed_after(parent, &key(1), ts(0)));
+        assert!(c.index_freed_after(parent, idx, &key(20), ts(4)));
+        assert!(!c.index_freed_after(parent, idx, &key(20), ts(5)));
+
+        // Non-delete update on PK(3) does NOT mark PrimaryFreed.
+        c.record_with_refs(ts(6), [(parent, r(2), Some(key(3)))], [], [], [], []);
+        assert!(c.key_changed_after(parent, &key(3), ts(5)));
+        assert!(!c.pk_freed_after(parent, &key(3), ts(0)));
+
+        while c.prune(ts(6), 100) > 0 {}
+        assert_eq!(c.len(), (0, 0));
+        assert_eq!(c.owed, 0);
+        assert_eq!(c.key_entries, 0);
+        assert_eq!(c.key_payload_bytes, 0);
     }
 }

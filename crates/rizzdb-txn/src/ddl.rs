@@ -138,6 +138,42 @@ impl EngineInner {
             if store.catalog.table_by_name(latest, &def.name).is_ok() {
                 return Err(Error::TableExists { name: def.name });
             }
+            // Re-validate external foreign keys atomically inside `committer_section` against
+            // `latest` so concurrent `DROP TABLE` / `TRUNCATE` / `DROP INDEX` cannot leave a
+            // newly created table pointing at a dropped parent or unindexed column (ADR-0017).
+            for fk in &def.constraints.foreign_keys {
+                if fk.parent_table == id {
+                    continue;
+                }
+                let parent_def = store.catalog.table_def(latest, fk.parent_table)?;
+                let mut target_sorted = fk.parent_columns.clone();
+                target_sorted.sort();
+                let mut pk_sorted = parent_def.primary_key.clone();
+                pk_sorted.sort();
+                let matches_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
+                let matches_ready_unique = !matches_pk
+                    && store
+                        .catalog
+                        .ordered_indexes_of(latest, fk.parent_table)
+                        .into_iter()
+                        .any(|ix| {
+                            if !ix.is_unique() || store.catalog.index_ready(latest, ix.id).is_none()
+                            {
+                                return false;
+                            }
+                            let mut cols = ix.columns().to_vec();
+                            cols.sort();
+                            cols == target_sorted
+                        });
+                if !matches_pk && !matches_ready_unique {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "foreign key on {:?} requires a primary key or ready unique index on referenced table {:?}",
+                            def.name, parent_def.name
+                        ),
+                    });
+                }
+            }
             // A column-primary name under a reference engine, checked after schema and name
             // validation.
             if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
@@ -813,6 +849,49 @@ impl EngineInner {
             if store.catalog.index_dropped(latest, i) {
                 return Err(Error::UnknownIndex { index: i });
             }
+            if auto_failure.is_none() && def.is_unique() {
+                let parent_def = store.catalog.table_def(latest, def.table)?;
+                let mut target_sorted = def.columns().to_vec();
+                target_sorted.sort();
+                let mut pk_sorted = parent_def.primary_key.clone();
+                pk_sorted.sort();
+                let backed_by_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
+                let backed_by_other_unique = !backed_by_pk
+                    && store
+                        .catalog
+                        .ordered_indexes_of(latest, def.table)
+                        .into_iter()
+                        .any(|other| {
+                            if other.id == i
+                                || !other.is_unique()
+                                || store.catalog.index_ready(latest, other.id).is_none()
+                            {
+                                return false;
+                            }
+                            let mut cols = other.columns().to_vec();
+                            cols.sort();
+                            cols == target_sorted
+                        });
+                if !backed_by_pk && !backed_by_other_unique {
+                    for t in store.catalog.live_tables(latest) {
+                        for fk in &t.constraints.foreign_keys {
+                            if fk.parent_table == def.table {
+                                let mut pcols = fk.parent_columns.clone();
+                                pcols.sort();
+                                if pcols == target_sorted {
+                                    return Err(Error::ForeignKeyViolation {
+                                        table: t.name.clone(),
+                                        constraint: fk
+                                            .name
+                                            .clone()
+                                            .unwrap_or_else(|| format!("{}_fkey", t.name)),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let ordered = def.is_ordered().then(|| store.table(def.table).clone());
             (
                 latest.next(),
@@ -921,6 +1000,25 @@ impl EngineInner {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
             store.catalog.table_def(latest, table)?;
+            for other in store.catalog.live_tables(latest) {
+                if other.id == table {
+                    continue;
+                }
+                if let Some(fk) = other
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .find(|fk| fk.parent_table == table)
+                {
+                    return Err(Error::ForeignKeyViolation {
+                        table: other.name.clone(),
+                        constraint: fk
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                    });
+                }
+            }
             let old_handle = store.table(table).clone();
             let old_idx_ids = store.catalog.live_indexes_of(latest, table);
             let old_idx_defs: Vec<IndexDef> = old_idx_ids
