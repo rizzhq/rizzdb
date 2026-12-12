@@ -1,0 +1,114 @@
+# 05_official_slt_pg_evidence.slt
+# Curated PostgreSQL-dialect suite adapted from SQLite official sqllogictest (Public Domain):
+# covers evidence/ 3VL & NULL rules, select1-5 compound predicates, joins, DISTINCT, GROUP BY,
+# HAVING, aggregates, onlyif/skipif postgresql guards, valuesort, and hash-threshold.
+
+hash-threshold 100
+
+onlyif sqlite
+statement ok
+PRAGMA legacy_file_format = ON
+
+skipif postgresql
+statement ok
+SELECT sqlite_version()
+
+onlyif postgresql
+statement ok
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, e INT)
+
+statement ok
+INSERT INTO t1 VALUES
+  (1, 104, 100, 102, 101, 103),
+  (2, 107, 105, 106, 108, 109),
+  (3, 111, 112, 113, 114, 110),
+  (4, 115, 118, 119, 116, 117),
+  (5, 121, 124, 120, 123, 122),
+  (6, 125, NULL, 127, 128, 126),
+  (7, NULL, 130, 131, NULL, 132)
+
+# Official select1/select2 compound predicate + arithmetic expressions
+query II rowsort
+SELECT a + b * 2 + c * 3 + d * 4 + e * 5,
+       CASE WHEN a < b - 3 THEN 111 WHEN a <= b THEN 222 WHEN a < b + 3 THEN 333 ELSE 444 END
+  FROM t1
+  WHERE (a > b - 2 AND a < b + 2) OR c > d
+----
+1529	444
+1680	222
+1757	222
+
+# Official evidence/in1: IN and NOT IN with NULL 3VL
+query I rowsort
+SELECT id FROM t1 WHERE a IN (104, 111, NULL)
+----
+1
+3
+
+query I rowsort
+SELECT id FROM t1 WHERE a NOT IN (104, 111, NULL)
+----
+
+query I rowsort
+SELECT id FROM t1 WHERE a NOT IN (104, 111)
+----
+2
+4
+5
+6
+
+# Official select3/select4: multi-branch BETWEEN, DISTINCT, and aggregates with NULLs
+query I valuesort
+SELECT DISTINCT CASE WHEN a IS NULL THEN -1 WHEN a < 115 THEN 1 ELSE 2 END FROM t1
+----
+-1
+1
+2
+
+query IIIII nosort
+SELECT COUNT(*), COUNT(a), COUNT(b), MIN(a), MAX(a) FROM t1
+----
+7	6	6	104	125
+
+# Official random/groupby & random/aggregates style GROUP BY + HAVING + JOIN
+statement ok
+CREATE TABLE t2 (id INT PRIMARY KEY, k INT, grp TEXT, val INT)
+
+statement ok
+INSERT INTO t2 VALUES
+  (1, 1, 'x', 10),
+  (2, 1, 'x', 20),
+  (3, 2, 'y', 30),
+  (4, 3, 'y', NULL),
+  (5, 4, 'z', 50),
+  (6, 5, NULL, 60)
+
+query TII nosort
+SELECT t2.grp, COUNT(*), SUM(t2.val)
+  FROM t2
+  INNER JOIN t1 ON t1.id = t2.k
+  WHERE t1.c >= 102
+  GROUP BY t2.grp
+  HAVING COUNT(*) >= 1
+  ORDER BY t2.grp ASC NULLS LAST
+----
+x	2	30
+y	2	30
+z	1	50
+NULL	1	60
+
+# Official select5: LEFT JOIN anti-join with NULL preservation
+query I nosort
+SELECT t1.id
+  FROM t1 LEFT JOIN t2 ON t1.id = t2.k
+  WHERE t2.id IS NULL
+  ORDER BY t1.id
+----
+6
+7
+
+halt
+
+# Anything below halt must be ignored by the runner
+statement ok
+INVALID SQL AFTER HALT

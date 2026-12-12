@@ -31,6 +31,18 @@ const CORPUS: &[(&str, &str)] = &[
         "04_expressions_ctes_and_subqueries.slt",
         include_str!("../slt/04_expressions_ctes_and_subqueries.slt"),
     ),
+    (
+        "05_official_slt_pg_evidence.slt",
+        include_str!("../slt/05_official_slt_pg_evidence.slt"),
+    ),
+    (
+        "06_datafusion_pg_compat.slt",
+        include_str!("../slt/06_datafusion_pg_compat.slt"),
+    ),
+    (
+        "07_duckdb_rigger_regressions.slt",
+        include_str!("../slt/07_duckdb_rigger_regressions.slt"),
+    ),
 ];
 
 fn format_cell(v: &Value) -> String {
@@ -44,6 +56,141 @@ fn format_cell(v: &Value) -> String {
     }
 }
 
+/// Minimal RFC 1321 MD5 digest for official `sqllogictest` `hash-threshold` assertions.
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (idx, word) in m.iter_mut().enumerate() {
+            let off = idx * 4;
+            *word =
+                u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn is_pg_engine_label(label: &str) -> bool {
+    label.eq_ignore_ascii_case("postgresql")
+        || label.eq_ignore_ascii_case("postgres")
+        || label.eq_ignore_ascii_case("rizzdb")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    None,
+    Row,
+    Value,
+}
+
 fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
     let vfs = Arc::new(SimVfs::new(seed));
     let cfg = EngineConfig {
@@ -54,20 +201,63 @@ fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
 
     let lines: Vec<&str> = content.lines().collect();
     let mut i = 0;
+    let mut hash_threshold: Option<usize> = None;
+
     while i < lines.len() {
         let line = lines[i].trim();
         if line.is_empty() || line.starts_with('#') {
             i += 1;
             continue;
         }
+        if line == "halt" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("hash-threshold ") {
+            let n: usize = rest
+                .trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("{name}:{}: bad hash-threshold: {e}", i + 1));
+            hash_threshold = Some(n);
+            i += 1;
+            continue;
+        }
+
+        let mut skip_record = false;
+        while i < lines.len() {
+            let cur = lines[i].trim();
+            if let Some(eng) = cur.strip_prefix("onlyif ") {
+                if !is_pg_engine_label(eng.trim()) {
+                    skip_record = true;
+                }
+                i += 1;
+            } else if let Some(eng) = cur.strip_prefix("skipif ") {
+                if is_pg_engine_label(eng.trim()) {
+                    skip_record = true;
+                }
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= lines.len() {
+            break;
+        }
+        let line = lines[i].trim();
         let header_line = i + 1;
-        if line == "statement ok" || line == "statement error" {
+        if line == "statement ok"
+            || line == "statement error"
+            || line.starts_with("statement error ")
+        {
             let expect_ok = line == "statement ok";
+            let err_substr = line.strip_prefix("statement error ").map(str::trim);
             i += 1;
             let mut sql_lines = Vec::new();
             while i < lines.len() && !lines[i].trim().is_empty() {
                 sql_lines.push(lines[i]);
                 i += 1;
+            }
+            if skip_record {
+                continue;
             }
             let sql = sql_lines.join("\n");
             let res = execute_sql(&engine, &sql);
@@ -87,14 +277,27 @@ fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
                     );
                 }
             } else {
-                assert!(
-                    res.is_err(),
-                    "[{storage:?}] {name}:{header_line}: expected error, got {res:?}\nSQL:\n{sql}"
-                );
+                let err = res.expect_err(&format!(
+                    "[{storage:?}] {name}:{header_line}: expected error, got ok\nSQL:\n{sql}"
+                ));
+                if let Some(substr) = err_substr
+                    && !substr.is_empty()
+                {
+                    let msg = err.to_string();
+                    assert!(
+                        msg.to_ascii_lowercase()
+                            .contains(&substr.to_ascii_lowercase()),
+                        "[{storage:?}] {name}:{header_line}: error {msg:?} did not contain {substr:?}\nSQL:\n{sql}"
+                    );
+                }
             }
         } else if let Some(rest) = line.strip_prefix("query ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            let sort_rows = parts.get(1).copied() == Some("rowsort");
+            let sort_mode = match parts.get(1).copied() {
+                Some("rowsort") => SortMode::Row,
+                Some("valuesort") => SortMode::Value,
+                _ => SortMode::None,
+            };
             i += 1;
             let mut sql_lines = Vec::new();
             while i < lines.len() && lines[i].trim() != "----" {
@@ -111,6 +314,9 @@ fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
                 expected.push(lines[i].to_owned());
                 i += 1;
             }
+            if skip_record {
+                continue;
+            }
             let sql = sql_lines.join("\n");
             let rs = match execute_sql(&engine, &sql) {
                 Ok(SqlResult::Query(rs)) => rs,
@@ -118,12 +324,85 @@ fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
                     "[{storage:?}] {name}:{header_line}: expected Query result, got {other:?}\nSQL:\n{sql}"
                 ),
             };
-            let mut actual: Vec<String> = rs
-                .to_rows()
+            let rows_vec = rs.to_rows();
+            let mut flat_values: Vec<String> = rows_vec
+                .iter()
+                .flat_map(|row| row.iter().map(format_cell))
+                .collect();
+
+            // Support official `hash-threshold` expectation: `<N> values hashing to <md5>`.
+            if expected.len() == 1
+                && let Some((count_s, want_hash)) = expected[0].split_once(" values hashing to ")
+            {
+                let want_count: usize = count_s.trim().parse().expect("hash count");
+                if sort_mode == SortMode::Value {
+                    flat_values.sort();
+                } else if sort_mode == SortMode::Row {
+                    let mut row_strs: Vec<Vec<String>> = rows_vec
+                        .iter()
+                        .map(|r| r.iter().map(format_cell).collect())
+                        .collect();
+                    row_strs.sort();
+                    flat_values = row_strs.into_iter().flatten().collect();
+                }
+                let _ = hash_threshold;
+                let mut payload = String::new();
+                for v in &flat_values {
+                    payload.push_str(v);
+                    payload.push('\n');
+                }
+                let got_hash = md5_hex(payload.as_bytes());
+                assert_eq!(
+                    (flat_values.len(), got_hash.as_str()),
+                    (want_count, want_hash.trim()),
+                    "[{storage:?}] {name}:{header_line}: hashed query mismatch\nSQL:\n{sql}"
+                );
+                continue;
+            }
+
+            if sort_mode == SortMode::Value {
+                flat_values.sort();
+                let mut exp_vals: Vec<String> = expected
+                    .iter()
+                    .flat_map(|l| l.split('\t').map(str::to_owned))
+                    .collect();
+                exp_vals.sort();
+                assert_eq!(
+                    flat_values, exp_vals,
+                    "[{storage:?}] {name}:{header_line}: valuesort query mismatch\nSQL:\n{sql}"
+                );
+                continue;
+            }
+
+            // Support both tab-delimited rows and official one-value-per-line SLT results.
+            let is_single_val_per_line = !expected.is_empty()
+                && !expected.iter().any(|l| l.contains('\t'))
+                && !rows_vec.is_empty()
+                && rows_vec[0].len() > 1
+                && expected.len() == flat_values.len();
+            if is_single_val_per_line {
+                let actual_flat = if sort_mode == SortMode::Row {
+                    let mut row_strs: Vec<Vec<String>> = rows_vec
+                        .iter()
+                        .map(|r| r.iter().map(format_cell).collect())
+                        .collect();
+                    row_strs.sort();
+                    row_strs.into_iter().flatten().collect::<Vec<_>>()
+                } else {
+                    flat_values
+                };
+                assert_eq!(
+                    actual_flat, expected,
+                    "[{storage:?}] {name}:{header_line}: flat query result mismatch\nSQL:\n{sql}"
+                );
+                continue;
+            }
+
+            let mut actual: Vec<String> = rows_vec
                 .into_iter()
                 .map(|row| row.iter().map(format_cell).collect::<Vec<_>>().join("\t"))
                 .collect();
-            if sort_rows {
+            if sort_mode == SortMode::Row {
                 actual.sort();
                 expected.sort();
             }
@@ -135,6 +414,53 @@ fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
             panic!("{name}:{header_line}: unknown sqllogictest directive: {line:?}");
         }
     }
+}
+
+#[test]
+fn sqllogictest_directives_onlyif_skipif_halt_valuesort_and_hash() {
+    let expected_hash = md5_hex(b"1\n2\n3\n4\n");
+    let script = format!(
+        "\
+hash-threshold 4
+
+onlyif sqlite
+statement ok
+THIS IS INVALID SQL AND MUST BE SKIPPED
+
+skipif postgresql
+statement ok
+THIS IS ALSO SKIPPED ON POSTGRESQL
+
+onlyif postgresql
+statement ok
+CREATE TABLE slt_dir_t (id BIGINT PRIMARY KEY, v BIGINT)
+
+statement ok
+INSERT INTO slt_dir_t VALUES (2, 4), (1, 3)
+
+query II valuesort
+SELECT id, v FROM slt_dir_t
+----
+4
+1
+3
+2
+
+query II valuesort
+SELECT id, v FROM slt_dir_t
+----
+4 values hashing to {expected_hash}
+
+statement error division by zero
+SELECT 1 / 0
+
+halt
+
+statement ok
+UNREACHABLE AFTER HALT
+"
+    );
+    run_slt("directives_unit.slt", &script, RowStorage::Lsm, 4799);
 }
 
 #[test]

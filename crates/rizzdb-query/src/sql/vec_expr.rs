@@ -2076,12 +2076,21 @@ pub(super) fn try_exec_agg_vectorized(
         agg.finish()?
     };
 
-    if let Some(dp) = direct_proj {
+    if let Some(first) = finished.as_ref() {
+        for ((_, dt), col) in agg_output.iter_mut().zip(first.columns()) {
+            *dt = col.data_type();
+        }
+    }
+
+    if let Some(mut dp) = direct_proj {
         let batches = match finished {
             None => Vec::new(),
             Some(rb) => {
                 let src = rb.columns();
                 let out_cols: Vec<Column> = dp.positions.iter().map(|&p| src[p].clone()).collect();
+                for ((_, dt), col) in dp.out_meta.iter_mut().zip(&out_cols) {
+                    *dt = col.data_type();
+                }
                 vec![ResultBatch::new(out_cols)]
             }
         };

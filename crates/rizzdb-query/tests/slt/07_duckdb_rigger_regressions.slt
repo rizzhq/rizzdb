@@ -1,0 +1,135 @@
+# 07_duckdb_rigger_regressions.slt
+# SPDX-License-Identifier: MIT
+# Curated minimized SQLancer/Rigger logic-bug reproducers adapted from:
+# refs/duckdb/test/issues/rigger/ (decimal_int_between, delete_empty_result,
+# expression_equality_bug, overflow_filter_pushdown, 3VL/NULL/join/aggregate edge cases).
+
+# 1. decimal_int_between.test — mixed int and decimal bounds in BETWEEN
+statement ok
+CREATE TABLE r_bet (id BIGINT PRIMARY KEY, c1 BIGINT)
+
+statement ok
+INSERT INTO r_bet VALUES (1, -1), (2, 3), (3, 4), (4, 5), (5, NULL)
+
+query I nosort
+SELECT c1 FROM r_bet WHERE c1 BETWEEN 3.1 AND c1 ORDER BY id
+----
+4
+5
+
+query I nosort
+SELECT c1 FROM r_bet WHERE c1 BETWEEN 3.0 AND 4.5 ORDER BY id
+----
+3
+4
+
+# 2. delete_empty_result.test — DELETE with static FALSE / NULL predicate must leave all rows intact
+statement ok
+CREATE TABLE r_del (id BIGINT PRIMARY KEY, c0 BIGINT)
+
+statement ok
+INSERT INTO r_del VALUES (1, 10), (2, 20)
+
+statement ok
+DELETE FROM r_del WHERE false
+
+statement ok
+DELETE FROM r_del WHERE NULL
+
+query I nosort
+SELECT COUNT(*) FROM r_del
+----
+2
+
+# 3. 3VL NOT + OR + NULL equivalence (Rigger TLP-derived regressions)
+statement ok
+CREATE TABLE r_3vl (id BIGINT PRIMARY KEY, a BIGINT, b BOOLEAN)
+
+statement ok
+INSERT INTO r_3vl VALUES (1, 0, true), (2, 1, false), (3, NULL, true), (4, 0, NULL), (5, NULL, NULL)
+
+query I nosort
+SELECT COUNT(*) FROM r_3vl WHERE (a = 0 OR b)
+----
+3
+
+query I nosort
+SELECT COUNT(*) FROM r_3vl WHERE NOT (a = 0 OR b)
+----
+1
+
+query I nosort
+SELECT COUNT(*) FROM r_3vl WHERE (a = 0 OR b) IS NULL
+----
+1
+
+# 4. Empty-table aggregate vs grouped aggregate semantics
+statement ok
+CREATE TABLE r_empty (id BIGINT PRIMARY KEY, g BIGINT, v BIGINT)
+
+query II nosort
+SELECT COUNT(*), SUM(v) FROM r_empty
+----
+0	NULL
+
+query II nosort
+SELECT g, COUNT(*) FROM r_empty GROUP BY g
+----
+
+# 5. Short-circuit CASE avoiding division by zero in filtered and projected expressions
+query II nosort
+SELECT id, CASE WHEN a IS NOT NULL AND a <> 0 THEN 100 / a ELSE -1 END
+  FROM r_3vl
+  ORDER BY id
+----
+1	-1
+2	100
+3	-1
+4	-1
+5	-1
+
+# 6. Overflow and division by zero must error cleanly
+statement error
+SELECT 9223372036854775807 + 1
+
+statement error
+SELECT 10 / 0
+
+# 7. Self-equality on NULL is UNKNOWN (must not match in WHERE or JOIN)
+query I nosort
+SELECT id FROM r_3vl WHERE a = a ORDER BY id
+----
+1
+2
+4
+
+query II nosort
+SELECT x.id, y.id
+  FROM r_3vl x INNER JOIN r_3vl y ON x.a = y.a
+  WHERE x.id = 3 OR y.id = 3
+----
+
+# 8. AVG(numeric) over all-NULL groups with HAVING and direct projection
+statement ok
+CREATE TABLE r_dec_null (id BIGINT PRIMARY KEY, grp TEXT, amt NUMERIC(10, 2))
+
+statement ok
+INSERT INTO r_dec_null VALUES (1, 'a', NULL), (2, 'a', NULL), (3, 'b', NULL)
+
+query TI nosort
+SELECT grp, COUNT(*) FROM r_dec_null GROUP BY grp HAVING COUNT(*) >= 1 AND AVG(amt) IS NULL ORDER BY grp
+----
+a	2
+b	1
+
+query TT nosort
+SELECT grp, AVG(amt) FROM r_dec_null GROUP BY grp HAVING COUNT(*) >= 1 ORDER BY grp
+----
+a	NULL
+b	NULL
+
+query TT nosort
+SELECT grp, AVG(amt) FROM r_dec_null GROUP BY grp ORDER BY grp
+----
+a	NULL
+b	NULL

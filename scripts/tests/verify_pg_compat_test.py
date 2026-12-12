@@ -551,5 +551,28 @@ class ElleCycleDetectorTest(unittest.TestCase):
         self.assertTrue(any("P4/LostWrite" in v for v in rep_p4.violations), rep_p4.violations)
 
 
+class PciScorecardTest(unittest.TestCase):
+    def test_pci_scorecard_evaluates_12_categories_and_skip_manifest(self) -> None:
+        pci_path = REPO_ROOT / "scripts" / "pg_pci_scorecard.py"
+        spec = importlib.util.spec_from_file_location("pg_pci_scorecard", pci_path)
+        assert spec is not None and spec.loader is not None
+        pci = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = pci
+        spec.loader.exec_module(pci)
+
+        report = pci.evaluate_pci(REPO_ROOT)
+        self.assertEqual(len(report["categories"]), 12)
+        self.assertGreater(report["overall_pci_pct"], 70.0)
+        self.assertLessEqual(report["overall_pci_pct"], 100.0)
+        m = report["skip_manifest"]
+        self.assertGreaterEqual(m["pg_regress_files"], 32)
+        self.assertGreaterEqual(m["pg_isolation_specs"], 7)
+        self.assertGreater(m["total_skip_tags"], 0)
+        md = pci.format_markdown(report)
+        self.assertIn("PostgreSQL Compatibility Index (PCI) Scorecard", md)
+        self.assertIn("| C1 |", md)
+        self.assertIn("| C12 |", md)
+
+
 if __name__ == "__main__":
     unittest.main()
