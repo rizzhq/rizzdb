@@ -236,8 +236,21 @@ impl PreparedSql {
         )
     }
 
-    /// Whether this statement is a DDL statement executed at the engine catalog level.
-    pub fn is_ddl(&self) -> bool {
+    /// Whether this statement is a transactional DML statement (`INSERT`, `UPDATE`, `DELETE`, or
+    /// `TRUNCATE`) that executes inside an MVCC transaction.
+    pub fn is_dml(&self) -> bool {
+        matches!(
+            self.stmt,
+            Statement::Insert { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+                | Statement::Truncate { .. }
+        )
+    }
+
+    /// Whether this statement is a non-transactional catalog DDL statement executed at the engine
+    /// catalog level (`CREATE`/`DROP`/`ALTER`), excluding transactional `TRUNCATE`.
+    pub fn is_catalog_ddl(&self) -> bool {
         matches!(
             self.stmt,
             Statement::CreateTable { .. }
@@ -245,8 +258,12 @@ impl PreparedSql {
                 | Statement::DropTable { .. }
                 | Statement::DropIndex { .. }
                 | Statement::AlterTable { .. }
-                | Statement::Truncate { .. }
         )
+    }
+
+    /// Whether this statement is a DDL statement executed at the engine catalog level.
+    pub fn is_ddl(&self) -> bool {
+        self.is_catalog_ddl() || matches!(self.stmt, Statement::Truncate { .. })
     }
 
     /// Formats the PostgreSQL `CommandComplete` tag for this statement and its execution result.

@@ -488,11 +488,24 @@ struct StoredPortal {
     _mem: Option<MemoryReservation>,
 }
 
+/// Transaction ownership mode of a pgwire connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxnMode {
+    /// Idle (no active transaction).
+    None,
+    /// Explicit transaction block started by `BEGIN` / `START TRANSACTION`.
+    Explicit,
+    /// Implicit transaction block started for a multi-statement Simple Query or an Extended Query
+    /// execution before `Sync`.
+    Implicit,
+}
+
 struct SessionState {
     session: Session,
     engine: Arc<Engine>,
     query_pool: Option<Arc<QueryMemoryPool>>,
     txn: Option<OwnedTxn>,
+    txn_mode: TxnMode,
     savepoints: Vec<(String, TxnSavepoint)>,
     gucs: SessionGucs,
     statements: HashMap<String, StoredStatement>,
@@ -501,8 +514,8 @@ struct SessionState {
     row_scratch: Vec<u8>,
     /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.
     skip_until_sync: bool,
-    /// Inside a `BEGIN` block where a statement failed: reject everything until `ROLLBACK`/`COMMIT`
-    /// or `ROLLBACK TO SAVEPOINT`.
+    /// Inside an explicit `BEGIN` block where a statement failed: reject everything until
+    /// `ROLLBACK`/`COMMIT` or `ROLLBACK TO SAVEPOINT`.
     txn_aborted: bool,
     /// Per-connection cancellation flag set by PostgreSQL `CancelRequest`.
     cancel_flag: Arc<AtomicBool>,
@@ -519,8 +532,59 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn in_explicit_transaction(&self) -> bool {
+        self.txn_mode == TxnMode::Explicit
+    }
+
+    fn in_implicit_transaction(&self) -> bool {
+        self.txn_mode == TxnMode::Implicit
+    }
+
     fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.txn_mode != TxnMode::None
+    }
+
+    fn begin_implicit_txn(&mut self) -> Result<()> {
+        debug_assert_eq!(self.txn_mode, TxnMode::None);
+        debug_assert!(self.txn.is_none());
+        self.txn = Some(self.session.begin()?);
+        self.txn_mode = TxnMode::Implicit;
+        self.savepoints.clear();
+        Ok(())
+    }
+
+    fn abort_implicit_txn(&mut self) {
+        if self.txn_mode == TxnMode::Implicit {
+            self.txn = None;
+            self.txn_mode = TxnMode::None;
+            self.savepoints.clear();
+            self.portals.clear();
+        }
+    }
+
+    /// Commits an active implicit transaction at the end of a Simple Query message or at an
+    /// Extended Query `Sync` boundary. Always leaves `txn_mode == TxnMode::None`.
+    fn finish_implicit_txn(&mut self) -> Result<()> {
+        if self.txn_mode != TxnMode::Implicit {
+            return Ok(());
+        }
+        let tx = self.txn.take();
+        self.txn_mode = TxnMode::None;
+        self.savepoints.clear();
+        if self.cancel_flag.swap(false, Ordering::AcqRel) {
+            drop(tx);
+            self.portals.clear();
+            return Err(Error::QueryCancelled {
+                reason: "canceling statement due to user request".to_owned(),
+            });
+        }
+        if let Some(tx) = tx
+            && let Err(err) = tx.commit()
+        {
+            self.portals.clear();
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn current_catalog_version(&self) -> CatalogVersion {
@@ -532,9 +596,13 @@ impl SessionState {
     }
 
     fn ready_status(&self) -> u8 {
+        debug_assert!(
+            !self.in_implicit_transaction(),
+            "implicit transaction must be committed or aborted before ReadyForQuery"
+        );
         if self.txn_aborted {
             b'E'
-        } else if self.in_transaction() {
+        } else if self.in_explicit_transaction() {
             b'T'
         } else {
             b'I'
@@ -542,16 +610,25 @@ impl SessionState {
     }
 
     fn mark_error(&mut self) {
-        if self.in_transaction() {
-            // Keep `txn` alive while savepoints exist so `ROLLBACK TO SAVEPOINT` can recover from
-            // `E` -> `T`. Without savepoints, release the MVCC snapshot pin immediately while
-            // keeping `txn_aborted = true` until ROLLBACK/COMMIT.
-            if self.savepoints.is_empty() {
-                self.txn = None;
+        match self.txn_mode {
+            TxnMode::Explicit => {
+                // Keep `txn` alive while savepoints exist so `ROLLBACK TO SAVEPOINT` can recover
+                // from `E` -> `T`. Without savepoints, release the MVCC snapshot pin immediately
+                // while keeping `txn_aborted = true` until ROLLBACK/COMMIT.
+                if self.savepoints.is_empty() {
+                    self.txn = None;
+                }
+                self.txn_aborted = true;
+                // Destroy suspended portals on transaction abort and release their pool
+                // reservations.
+                self.portals.clear();
             }
-            self.txn_aborted = true;
-            // Destroy suspended portals on transaction abort and release their pool reservations.
-            self.portals.clear();
+            TxnMode::Implicit => {
+                // Roll back the implicit transaction immediately so zero partial writes survive
+                // and ReadyForQuery reports 'I' (idle).
+                self.abort_implicit_txn();
+            }
+            TxnMode::None => {}
         }
     }
 }
@@ -774,6 +851,7 @@ fn handle_post_startup(
         engine: Arc::clone(&runtime.engine),
         query_pool: runtime.query_pool.clone(),
         txn: None,
+        txn_mode: TxnMode::None,
         savepoints: Vec::new(),
         gucs,
         statements: HashMap::new(),
@@ -808,6 +886,7 @@ fn handle_post_startup(
                     && idle >= txn_timeout
                 {
                     state.txn = None;
+                    state.txn_mode = TxnMode::None;
                     state.savepoints.clear();
                     state.txn_aborted = false;
                     state.portals.clear();
@@ -827,6 +906,7 @@ fn handle_post_startup(
                     && idle >= conn_timeout
                 {
                     state.txn = None;
+                    state.txn_mode = TxnMode::None;
                     state.savepoints.clear();
                     state.portals.clear();
                     runtime
@@ -845,6 +925,7 @@ fn handle_post_startup(
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 state.txn = None;
+                state.txn_mode = TxnMode::None;
                 state.savepoints.clear();
                 state.portals.clear();
                 runtime
@@ -871,14 +952,18 @@ fn handle_post_startup(
         if state.skip_until_sync {
             if tag == b'S' {
                 state.skip_until_sync = false;
+                state.cancel_flag.store(false, Ordering::Release);
                 write_ready(stream, state.ready_status())?;
                 stream.flush()?;
             }
             continue;
         }
 
-        // Clear any stale cancel flag from a previous statement before dispatching the next one.
-        state.cancel_flag.store(false, Ordering::Release);
+        // Clear any stale cancel flag from an idle period or prior command, but keep an
+        // in-flight CancelRequest armed across messages of an active implicit pipeline until Sync.
+        if !state.in_implicit_transaction() {
+            state.cancel_flag.store(false, Ordering::Release);
+        }
 
         let panicked = match tag {
             b'Q' => {
@@ -891,6 +976,7 @@ fn handle_post_startup(
                 }) {
                     Ok(res) => {
                         res?;
+                        state.cancel_flag.store(false, Ordering::Release);
                         write_ready(stream, state.ready_status())?;
                         stream.flush()?;
                         false
@@ -970,12 +1056,26 @@ fn handle_post_startup(
                 stream.flush()?;
                 false
             }
-            b'S' => {
-                write_ready(stream, state.ready_status())?;
-                stream.flush()?;
-                false
-            }
+            b'S' => match run_step(propagate_panics, || state.finish_implicit_txn()) {
+                Ok(Ok(())) => {
+                    state.cancel_flag.store(false, Ordering::Release);
+                    write_ready(stream, state.ready_status())?;
+                    stream.flush()?;
+                    false
+                }
+                Ok(Err(err)) => {
+                    let code = aborted_sqlstate(&state, &err);
+                    state.cancel_flag.store(false, Ordering::Release);
+                    write_error(stream, code, &err.to_string())?;
+                    write_ready(stream, state.ready_status())?;
+                    stream.flush()?;
+                    false
+                }
+                Err(_) => true,
+            },
             other => {
+                state.mark_error();
+                state.cancel_flag.store(false, Ordering::Release);
                 write_error(
                     stream,
                     "0A000",
@@ -989,7 +1089,8 @@ fn handle_post_startup(
         if panicked {
             state.mark_error();
             write_error(stream, "XX000", "internal error during statement execution")?;
-            if tag == b'Q' {
+            if tag == b'Q' || tag == b'S' {
+                state.cancel_flag.store(false, Ordering::Release);
                 write_ready(stream, state.ready_status())?;
                 stream.flush()?;
             } else {
@@ -1584,7 +1685,9 @@ fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static str {
     let msg = err.to_string();
     if state.txn_aborted && msg.contains("current transaction is aborted") {
         "25P02"
-    } else if msg.contains("cannot run inside a transaction block") {
+    } else if msg.contains("cannot run inside a transaction block")
+        || msg.contains("cannot run inside an implicit transaction")
+    {
         "25001"
     } else if msg.contains("unrecognized configuration parameter") {
         "42704"
@@ -1603,15 +1706,31 @@ fn handle_simple_query(
 ) -> io::Result<()> {
     let stmts = split_statements(sql);
     if stmts.is_empty() {
+        if state.in_implicit_transaction()
+            && let Err(err) = state.finish_implicit_txn()
+        {
+            let code = aborted_sqlstate(state, &err);
+            write_error(stream, code, &err.to_string())?;
+            return Ok(());
+        }
         write_empty_query(stream)?;
         return Ok(());
     }
+    let is_multi = stmts.len() > 1;
+    let mut failed = false;
     for stmt in stmts {
         runtime
             .metrics
             .queries_total
             .fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = execute_simple_statement(stream, state, runtime, &stmt) {
+        let step_res = if state.cancel_flag.load(Ordering::Acquire) {
+            Err(Error::QueryCancelled {
+                reason: "canceling statement due to user request".to_owned(),
+            })
+        } else {
+            execute_simple_statement(stream, state, runtime, &stmt, is_multi)
+        };
+        if let Err(err) = step_res {
             if matches!(
                 err,
                 Error::Io {
@@ -1624,8 +1743,16 @@ fn handle_simple_query(
             let code = aborted_sqlstate(state, &err);
             state.mark_error();
             write_error(stream, code, &err.to_string())?;
+            failed = true;
             break;
         }
+    }
+    if !failed
+        && state.in_implicit_transaction()
+        && let Err(err) = state.finish_implicit_txn()
+    {
+        let code = aborted_sqlstate(state, &err);
+        write_error(stream, code, &err.to_string())?;
     }
     Ok(())
 }
@@ -1635,31 +1762,43 @@ fn execute_control(
     runtime: &ServerRuntime,
     cmd: &ControlCommand,
     result_formats: &[i16],
+    in_multi_simple: bool,
 ) -> Result<PortalResult> {
     check_not_aborted(state, cmd.is_txn_end())?;
 
     match cmd {
-        ControlCommand::Begin => {
-            if state.in_transaction() {
-                return Ok(PortalResult::NoticeAndCommand {
-                    code: "25001",
-                    notice: "there is already a transaction in progress",
-                    tag: "BEGIN".to_owned(),
-                });
+        ControlCommand::Begin => match state.txn_mode {
+            TxnMode::Explicit => Ok(PortalResult::NoticeAndCommand {
+                code: "25001",
+                notice: "there is already a transaction in progress",
+                tag: "BEGIN".to_owned(),
+            }),
+            TxnMode::Implicit => {
+                // Promote an active implicit transaction to an explicit transaction block
+                // without warning, matching PostgreSQL's TBLOCK_IMPLICIT_INPROGRESS transition.
+                state.txn_mode = TxnMode::Explicit;
+                state.savepoints.clear();
+                Ok(PortalResult::command("BEGIN"))
             }
-            state.txn = Some(state.session.begin()?);
-            state.savepoints.clear();
-            Ok(PortalResult::command("BEGIN"))
-        }
+            TxnMode::None => {
+                state.txn = Some(state.session.begin()?);
+                state.txn_mode = TxnMode::Explicit;
+                state.savepoints.clear();
+                Ok(PortalResult::command("BEGIN"))
+            }
+        },
         ControlCommand::Commit => {
             state.portals.clear();
             state.savepoints.clear();
             if state.txn_aborted {
                 state.txn = None;
+                state.txn_mode = TxnMode::None;
                 state.txn_aborted = false;
                 return Ok(PortalResult::command("ROLLBACK"));
             }
-            if let Some(tx) = state.txn.take() {
+            let tx = state.txn.take();
+            state.txn_mode = TxnMode::None;
+            if let Some(tx) = tx {
                 tx.commit()?;
             }
             Ok(PortalResult::command("COMMIT"))
@@ -1667,15 +1806,15 @@ fn execute_control(
         ControlCommand::Rollback => {
             state.portals.clear();
             state.savepoints.clear();
-            if state.txn_aborted {
-                state.txn = None;
-                state.txn_aborted = false;
-                return Ok(PortalResult::command("ROLLBACK"));
-            }
             state.txn = None;
+            state.txn_mode = TxnMode::None;
+            state.txn_aborted = false;
             Ok(PortalResult::command("ROLLBACK"))
         }
         ControlCommand::Savepoint(name) => {
+            if !state.in_explicit_transaction() {
+                return Err(Error::NoActiveTransaction);
+            }
             let Some(tx) = state.txn.as_ref() else {
                 return Err(Error::NoActiveTransaction);
             };
@@ -1684,7 +1823,7 @@ fn execute_control(
             Ok(PortalResult::command("SAVEPOINT"))
         }
         ControlCommand::ReleaseSavepoint(name) => {
-            if !state.in_transaction() {
+            if !state.in_explicit_transaction() {
                 return Err(Error::NoActiveTransaction);
             }
             let key = name.to_ascii_lowercase();
@@ -1695,7 +1834,7 @@ fn execute_control(
             Ok(PortalResult::command("RELEASE"))
         }
         ControlCommand::RollbackToSavepoint(name) => {
-            if !state.in_transaction() && !state.txn_aborted {
+            if !state.in_explicit_transaction() && !state.txn_aborted {
                 return Err(Error::NoActiveTransaction);
             }
             let key = name.to_ascii_lowercase();
@@ -1776,7 +1915,7 @@ fn execute_control(
         },
         ControlCommand::Discard(kind) => match kind {
             DiscardKind::All => {
-                if state.in_transaction() {
+                if state.in_transaction() || in_multi_simple {
                     return Err(Error::InvalidQuery {
                         message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
                     });
@@ -1804,7 +1943,7 @@ fn execute_control(
             message: "COPY must be executed directly over the pgwire stream".to_owned(),
         }),
         ControlCommand::Backup(dest) => {
-            if state.in_transaction() {
+            if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
                     message: "BACKUP cannot run inside a transaction block".to_owned(),
                 });
@@ -1856,11 +1995,15 @@ fn execute_simple_statement(
     state: &mut SessionState,
     runtime: &ServerRuntime,
     stmt: &str,
+    is_multi: bool,
 ) -> Result<()> {
     let trimmed = stmt.trim();
     if let Some(cmd) = parse_control_command(trimmed)? {
         if let ControlCommand::Copy(spec) = cmd {
             check_not_aborted(state, false)?;
+            if is_multi && state.txn_mode == TxnMode::None {
+                state.begin_implicit_txn()?;
+            }
             return crate::copy::handle_copy_from_stdin(
                 stream,
                 &state.engine,
@@ -1871,7 +2014,7 @@ fn execute_simple_statement(
                 state.frame_timeout,
             );
         }
-        let res = execute_control(state, runtime, &cmd, &[])?;
+        let res = execute_control(state, runtime, &cmd, &[], is_multi)?;
         return emit_portal_result_all(stream, &mut state.row_scratch, res)
             .map_err(|e| crate::io_err("pgwire_write", e));
     }
@@ -1880,7 +2023,7 @@ fn execute_simple_statement(
     if prepared.is_select() {
         return stream_prepared_select(stream, state, &prepared, &[], &[], true);
     }
-    let res = execute_prepared_sql(state, &prepared, &[], &[])?;
+    let res = execute_prepared_sql(state, &prepared, &[], &[], is_multi, is_multi)?;
     emit_portal_result_all(stream, &mut state.row_scratch, res)
         .map_err(|e| crate::io_err("pgwire_write", e))
 }
@@ -1995,6 +2138,8 @@ fn execute_prepared_sql(
     prepared: &PreparedSql,
     params: &[Value],
     result_formats: &[i16],
+    implicit_eligible: bool,
+    in_multi_simple: bool,
 ) -> Result<PortalResult> {
     check_not_aborted(state, false)?;
     if prepared.is_maintenance() && !state.allow_maintenance {
@@ -2002,17 +2147,30 @@ fn execute_prepared_sql(
             message: "maintenance statements (CHECKPOINT, COMPACT) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
         });
     }
+    if prepared.is_maintenance() && (state.in_transaction() || in_multi_simple) {
+        return Err(Error::InvalidQuery {
+            message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
+        });
+    }
+    if prepared.is_catalog_ddl() && state.in_implicit_transaction() {
+        return Err(Error::InvalidQuery {
+            message: "DDL cannot run inside an implicit transaction block".to_owned(),
+        });
+    }
+    if implicit_eligible && state.txn_mode == TxnMode::None && prepared.is_dml() {
+        state.begin_implicit_txn()?;
+    }
     let pool = state.query_pool.clone();
     let deadline = state.statement_timeout.map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let disconnect_hook = build_disconnect_hook(state);
     let run = || {
         let mut exec = || {
-            if prepared.is_ddl() && state.txn.is_some() {
+            if prepared.is_catalog_ddl() && state.in_explicit_transaction() {
+                state.savepoints.clear();
                 if let Some(tx) = state.txn.take() {
                     tx.commit()?;
                 }
-                state.savepoints.clear();
                 let res = prepared.execute(&state.engine, params);
                 state.txn = Some(state.session.begin()?);
                 res
@@ -2444,6 +2602,12 @@ fn handle_execute(
         .queries_total
         .fetch_add(1, Ordering::Relaxed);
 
+    if state.in_implicit_transaction() && state.cancel_flag.load(Ordering::Acquire) {
+        return Err(Error::QueryCancelled {
+            reason: "canceling statement due to user request".to_owned(),
+        });
+    }
+
     // Take portal out temporarily so we can mutate `state` cleanly, then re-insert if suspended.
     let mut portal = state.portals.remove(&portal_name).ok_or_else(|| {
         if state.txn_aborted {
@@ -2484,6 +2648,9 @@ fn handle_execute(
         {
             let spec = spec.clone();
             check_not_aborted(state, false)?;
+            if state.txn_mode == TxnMode::None {
+                state.begin_implicit_txn()?;
+            }
             return crate::copy::handle_copy_from_stdin(
                 stream,
                 &state.engine,
@@ -2505,13 +2672,20 @@ fn handle_execute(
                 kind: StatementKind::Control(cmd),
             }) => {
                 let cmd = cmd.clone();
-                execute_control(state, runtime, &cmd, &portal.result_formats)
+                execute_control(state, runtime, &cmd, &portal.result_formats, false)
             }
             Some(StoredStatement {
                 kind: StatementKind::Sql { prepared, .. },
             }) => {
                 let prepared = Arc::clone(prepared);
-                execute_prepared_sql(state, &prepared, &portal.params, &portal.result_formats)
+                execute_prepared_sql(
+                    state,
+                    &prepared,
+                    &portal.params,
+                    &portal.result_formats,
+                    true,
+                    false,
+                )
             }
         };
         match exec_res {
