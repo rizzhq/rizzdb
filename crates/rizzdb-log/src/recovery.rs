@@ -917,35 +917,38 @@ fn replay_record(
         }
         Record::Catalog(c) => {
             history.push(c).map_err(RecordFailure::Rule)?;
-            match &c.change {
-                CatalogChange::CreateTable(def) => {
-                    target.create_table(def, ts).map_err(RecordFailure::Fatal)?;
-                }
-                CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                    target
-                        .create_table(table, ts)
-                        .map_err(RecordFailure::Fatal)?;
-                    for idx in indexes {
-                        if idx.is_ordered() {
-                            target.create_index(idx, ts).map_err(RecordFailure::Fatal)?;
+            for op in c.change.ops() {
+                match op {
+                    CatalogChange::CreateTable(def) => {
+                        target.create_table(def, ts).map_err(RecordFailure::Fatal)?;
+                    }
+                    CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                        target
+                            .create_table(table, ts)
+                            .map_err(RecordFailure::Fatal)?;
+                        for idx in indexes {
+                            if idx.is_ordered() {
+                                target.create_index(idx, ts).map_err(RecordFailure::Fatal)?;
+                            }
                         }
                     }
+                    CatalogChange::AlterTable { table, .. } => {
+                        let (def, _) = history
+                            .table_at(*table, ts)
+                            .expect("the history took the record");
+                        let def = def.clone();
+                        target.alter_table(&def, ts).map_err(RecordFailure::Fatal)?;
+                    }
+                    CatalogChange::CreateIndex(def) if def.is_ordered() => {
+                        target.create_index(def, ts).map_err(RecordFailure::Fatal)?;
+                    }
+                    CatalogChange::DropIndex { index }
+                    | CatalogChange::IndexFailed { index, .. } => {
+                        target.drop_index(*index, ts);
+                    }
+                    CatalogChange::DropTable { table } => target.drop_table(*table, ts),
+                    _ => {}
                 }
-                CatalogChange::AlterTable { table, .. } => {
-                    let (def, _) = history
-                        .table_at(*table, ts)
-                        .expect("the history took the record");
-                    let def = def.clone();
-                    target.alter_table(&def, ts).map_err(RecordFailure::Fatal)?;
-                }
-                CatalogChange::CreateIndex(def) if def.is_ordered() => {
-                    target.create_index(def, ts).map_err(RecordFailure::Fatal)?;
-                }
-                CatalogChange::DropIndex { index } | CatalogChange::IndexFailed { index, .. } => {
-                    target.drop_index(*index, ts)
-                }
-                CatalogChange::DropTable { table } => target.drop_table(*table, ts),
-                _ => {}
             }
         }
         Record::Commit(c) => {

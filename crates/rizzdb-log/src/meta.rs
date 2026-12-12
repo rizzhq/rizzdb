@@ -151,48 +151,63 @@ impl DurableMeta {
             Record::Catalog(c) => {
                 self.catalog_version = c.catalog_version;
                 let ts = c.commit_ts;
-                match &c.change {
-                    CatalogChange::CreateTable(def) => {
-                        self.tables.insert(
-                            def.id,
-                            TableMeta {
-                                def: def.clone(),
-                                created_at: ts,
-                                next_sequence: 0,
-                            },
-                        );
-                    }
-                    CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                        self.tables.insert(
-                            table.id,
-                            TableMeta {
-                                def: table.clone(),
-                                created_at: ts,
-                                next_sequence: 0,
-                            },
-                        );
-                        for idx in indexes {
-                            self.indexes.insert(idx.id, (idx.clone(), ts));
-                            if idx.is_ordered() {
-                                self.lifecycle.index_ready.insert(idx.id, ts);
-                            }
-                        }
-                    }
-                    CatalogChange::CreateIndex(def) => {
-                        self.indexes.insert(def.id, (def.clone(), ts));
-                    }
-                    CatalogChange::AlterTable { table, change } => {
-                        let t = self.tables.get_mut(table).expect("validated table");
-                        t.def = altered(&t.def, change, ts, c.catalog_version);
-                    }
-                    change => {
-                        let applied = self.lifecycle.apply(change, ts);
-                        debug_assert!(applied, "a lifecycle change");
-                    }
+                for op in c.change.ops() {
+                    self.apply_single_catalog_change(op, ts, c.catalog_version);
                 }
             }
         }
         self.visible_ts = record.commit_ts();
+    }
+
+    /// Applies one atomic (non-`Batch`) catalog change to this meta state.
+    pub(crate) fn apply_single_catalog_change(
+        &mut self,
+        change: &CatalogChange,
+        ts: Timestamp,
+        catalog_version: CatalogVersion,
+    ) {
+        match change {
+            CatalogChange::CreateTable(def) => {
+                self.tables.insert(
+                    def.id,
+                    TableMeta {
+                        def: def.clone(),
+                        created_at: ts,
+                        next_sequence: 0,
+                    },
+                );
+            }
+            CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                self.tables.insert(
+                    table.id,
+                    TableMeta {
+                        def: table.clone(),
+                        created_at: ts,
+                        next_sequence: 0,
+                    },
+                );
+                for idx in indexes {
+                    self.indexes.insert(idx.id, (idx.clone(), ts));
+                    if idx.is_ordered() {
+                        self.lifecycle.index_ready.insert(idx.id, ts);
+                    }
+                }
+            }
+            CatalogChange::CreateIndex(def) => {
+                self.indexes.insert(def.id, (def.clone(), ts));
+            }
+            CatalogChange::AlterTable { table, change } => {
+                let t = self.tables.get_mut(table).expect("validated table");
+                t.def = altered(&t.def, change, ts, catalog_version);
+            }
+            CatalogChange::Batch(_) => {
+                unreachable!("nested CatalogChange::Batch rejected by validate_meta")
+            }
+            change => {
+                let applied = self.lifecycle.apply(change, ts);
+                debug_assert!(applied, "a lifecycle change");
+            }
+        }
     }
 
     /// Validates then applies.
@@ -213,6 +228,9 @@ pub(crate) trait CatalogView {
     fn has_table_named(&self, name: &str) -> bool;
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)>;
     fn lifecycle(&self) -> &CatalogLifecycle;
+    /// Materializes a scratch [`DurableMeta`] snapshot used only for sequential multi-op
+    /// `CatalogChange::Batch` validation.
+    fn snapshot_meta(&self) -> DurableMeta;
 }
 
 impl CatalogView for DurableMeta {
@@ -238,6 +256,9 @@ impl CatalogView for DurableMeta {
     }
     fn lifecycle(&self) -> &CatalogLifecycle {
         &self.lifecycle
+    }
+    fn snapshot_meta(&self) -> DurableMeta {
+        self.clone()
     }
 }
 
@@ -300,6 +321,80 @@ fn check_patch(def: &TableDef, slots: &[(ColumnId, Value)]) -> Result<(), String
     Ok(())
 }
 
+/// Validates a single atomic (non-`Batch`) catalog change against `view`.
+fn validate_single_catalog_change(
+    view: &impl CatalogView,
+    change: &CatalogChange,
+    ts: Timestamp,
+    catalog_version: CatalogVersion,
+) -> Result<(), String> {
+    match change {
+        CatalogChange::CreateTable(def) => {
+            let next_id =
+                u32::try_from(view.table_count()).map_err(|_| "too many tables".to_owned())?;
+            if def.id != TableId::new(next_id) {
+                return Err(format!("table id {}, expected {next_id}", def.id));
+            }
+            if view.has_table_named(&def.name) {
+                return Err(format!("table {:?} exists", def.name));
+            }
+            def.validate().map_err(|e| e.to_string())
+        }
+        CatalogChange::CreateTableWithIndexes { table, indexes } => {
+            let next_id =
+                u32::try_from(view.table_count()).map_err(|_| "too many tables".to_owned())?;
+            if table.id != TableId::new(next_id) {
+                return Err(format!("table id {}, expected {next_id}", table.id));
+            }
+            if view.has_table_named(&table.name) {
+                return Err(format!("table {:?} exists", table.name));
+            }
+            table.validate().map_err(|e| e.to_string())?;
+            if indexes.is_empty() {
+                return Err("CreateTableWithIndexes must include at least one index".to_owned());
+            }
+            let base_idx = view.indexes().len();
+            let lifecycle = view.lifecycle();
+            let mut seen_names = std::collections::BTreeSet::new();
+            for (offset, idx) in indexes.iter().enumerate() {
+                let expected_idx =
+                    u32::try_from(base_idx + offset).map_err(|_| "too many indexes".to_owned())?;
+                if idx.id != IndexId::new(expected_idx) {
+                    return Err(format!("index id {}, expected {expected_idx}", idx.id));
+                }
+                if idx.table != table.id {
+                    return Err(format!(
+                        "index {} belongs to table {}, expected {}",
+                        idx.id, idx.table, table.id
+                    ));
+                }
+                if !idx.is_ordered() {
+                    return Err(format!(
+                        "CreateTableWithIndexes index {} must be an ordered index",
+                        idx.id
+                    ));
+                }
+                idx.validate(table).map_err(|e| e.to_string())?;
+                if !seen_names.insert(idx.name.as_str())
+                    || view.indexes().iter().any(|(id, (existing, _))| {
+                        existing.name == idx.name && !lifecycle.index_dropped.contains_key(id)
+                    })
+                {
+                    return Err(format!("index {:?} exists", idx.name));
+                }
+            }
+            Ok(())
+        }
+        CatalogChange::CreateIndex(def) => validate_index(view, def, None),
+        CatalogChange::AlterTable { table, change } => {
+            validate_alter(view, *table, change, ts, catalog_version).map(|_| ())
+        }
+        CatalogChange::Batch(_) => Err("nested CatalogChange::Batch is not allowed".to_owned()),
+        // Drops and readiness of live objects (ADR-0030).
+        change => validate_lifecycle(view, change),
+    }
+}
+
 /// The meta rules shared by [`DurableMeta::validate`] and `crate::DurableState::validate`.
 pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<(), String> {
     let ts = record.commit_ts();
@@ -353,71 +448,18 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 ));
             }
             match &c.change {
-                CatalogChange::CreateTable(def) => {
-                    let next_id = u32::try_from(view.table_count())
-                        .map_err(|_| "too many tables".to_owned())?;
-                    if def.id != TableId::new(next_id) {
-                        return Err(format!("table id {}, expected {next_id}", def.id));
+                CatalogChange::Batch(ops) => {
+                    if ops.is_empty() {
+                        return Err("CatalogChange::Batch must include at least one op".to_owned());
                     }
-                    if view.has_table_named(&def.name) {
-                        return Err(format!("table {:?} exists", def.name));
-                    }
-                    def.validate().map_err(|e| e.to_string())
-                }
-                CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                    let next_id = u32::try_from(view.table_count())
-                        .map_err(|_| "too many tables".to_owned())?;
-                    if table.id != TableId::new(next_id) {
-                        return Err(format!("table id {}, expected {next_id}", table.id));
-                    }
-                    if view.has_table_named(&table.name) {
-                        return Err(format!("table {:?} exists", table.name));
-                    }
-                    table.validate().map_err(|e| e.to_string())?;
-                    if indexes.is_empty() {
-                        return Err(
-                            "CreateTableWithIndexes must include at least one index".to_owned()
-                        );
-                    }
-                    let base_idx = view.indexes().len();
-                    let lifecycle = view.lifecycle();
-                    let mut seen_names = std::collections::BTreeSet::new();
-                    for (offset, idx) in indexes.iter().enumerate() {
-                        let expected_idx = u32::try_from(base_idx + offset)
-                            .map_err(|_| "too many indexes".to_owned())?;
-                        if idx.id != IndexId::new(expected_idx) {
-                            return Err(format!("index id {}, expected {expected_idx}", idx.id));
-                        }
-                        if idx.table != table.id {
-                            return Err(format!(
-                                "index {} belongs to table {}, expected {}",
-                                idx.id, idx.table, table.id
-                            ));
-                        }
-                        if !idx.is_ordered() {
-                            return Err(format!(
-                                "CreateTableWithIndexes index {} must be an ordered index",
-                                idx.id
-                            ));
-                        }
-                        idx.validate(table).map_err(|e| e.to_string())?;
-                        if !seen_names.insert(idx.name.as_str())
-                            || view.indexes().iter().any(|(id, (existing, _))| {
-                                existing.name == idx.name
-                                    && !lifecycle.index_dropped.contains_key(id)
-                            })
-                        {
-                            return Err(format!("index {:?} exists", idx.name));
-                        }
+                    let mut scratch = view.snapshot_meta();
+                    for op in ops {
+                        validate_single_catalog_change(&scratch, op, ts, c.catalog_version)?;
+                        scratch.apply_single_catalog_change(op, ts, c.catalog_version);
                     }
                     Ok(())
                 }
-                CatalogChange::CreateIndex(def) => validate_index(view, def, None),
-                CatalogChange::AlterTable { table, change } => {
-                    validate_alter(view, *table, change, ts, c.catalog_version).map(|_| ())
-                }
-                // Drops and readiness of live objects (ADR-0030).
-                change => validate_lifecycle(view, change),
+                single => validate_single_catalog_change(view, single, ts, c.catalog_version),
             }
         }
     }
@@ -495,6 +537,9 @@ pub(crate) fn validate_alter(
     let (def, _) = view
         .table(table)
         .ok_or_else(|| format!("alter of unknown table {table}"))?;
+    if view.lifecycle().table_dropped.contains_key(&table) {
+        return Err(format!("table {table} is dropped"));
+    }
     if let rizzdb_core::SchemaChange::DropColumn { column } = change {
         // Dropped representations no longer reference the column.
         let lifecycle = view.lifecycle();
@@ -550,6 +595,9 @@ pub(crate) fn validate_index(
     let (table, table_created) = view
         .table(def.table)
         .ok_or_else(|| format!("unknown table {}", def.table))?;
+    if view.lifecycle().table_dropped.contains_key(&def.table) {
+        return Err(format!("table {} is dropped", def.table));
+    }
     if created_at.is_some_and(|ts| ts <= table_created) {
         return Err(format!("index {} created before its table", def.id));
     }

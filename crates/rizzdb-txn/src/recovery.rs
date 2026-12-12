@@ -145,18 +145,19 @@ impl<'a> EngineReplay<'a> {
             // so no shape change of it lies in `(replay_from, checkpoint_ts]`.
             if meta.def.storage.is_lsm() {
                 let from = component.replay_from();
-                let late = plan
-                    .history
-                    .records_through(plan.manifest.checkpoint_ts)
-                    .iter()
-                    .find(|r| {
-                        r.commit_ts > from
-                            && matches!(
-                                &r.change,
-                                rizzdb_log::record::CatalogChange::AlterTable { table, change }
-                                    if *table == id && change.changes_shape()
-                            )
-                    });
+                let late =
+                    plan.history
+                        .records_through(plan.manifest.checkpoint_ts)
+                        .iter()
+                        .find(|r| {
+                            r.commit_ts > from && r.change.ops().iter().any(|op| {
+                                matches!(
+                                    op,
+                                    rizzdb_log::record::CatalogChange::AlterTable { table, change }
+                                        if *table == id && change.changes_shape()
+                                )
+                            })
+                        });
                 if let Some(r) = late {
                     return Err(corrupted(
                         &manifest,

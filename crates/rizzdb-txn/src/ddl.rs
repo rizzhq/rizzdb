@@ -1174,79 +1174,34 @@ impl EngineInner {
             (old_handle, old_idx_defs)
         };
 
-        // Append `DropIndex` for every live index plus `DropTable` unsynced inside the drained
-        // `CommitSection`, then fsync once so no crash can expose a half-dropped table.
-        let mut records: Vec<(
-            Timestamp,
-            rizzdb_core::CatalogVersion,
-            Record,
-            CatalogChange,
-        )> = Vec::with_capacity(old_indexes.len() + 1);
-        let mut next_ver = section.catalog.catalog.latest_catalog_version();
-        let mut push_change = |change: CatalogChange| -> Result<()> {
-            next_ver = next_ver.next();
-            let ts = section.durable.meta().visible_ts.next();
-            let rec = Record::Catalog(CatalogRecord {
-                commit_ts: ts,
-                catalog_version: next_ver,
-                change: change.clone(),
-            });
-            match section.durable.append(&rec) {
-                Ok(()) => {
-                    records.push((ts, next_ver, rec, change));
-                    Ok(())
-                }
-                Err(Error::CommitOutcomeUnknown) => {
-                    self.poison();
-                    Err(Error::CommitOutcomeUnknown)
-                }
-                Err(Error::Poisoned) => {
-                    self.poison();
-                    Err(Error::Poisoned)
-                }
-                Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
-                Err(e) => {
-                    panic!("engine bug: durable layer rejected validated drop_table: {e}")
-                }
-            }
-        };
+        // Emit a single atomic WAL catalog record (`DropTable` when the table has no live
+        // indexes, `CatalogChange::Batch([DropIndex..., DropTable])` otherwise; ADR-0012
+        // amendment) so no crash, `SIGKILL`, WAL rollover, or `TransactionTooLarge` can leave a
+        // half-dropped table.
+        let mut ops: Vec<CatalogChange> = Vec::with_capacity(old_indexes.len() + 1);
         for old_idx in &old_indexes {
-            push_change(CatalogChange::DropIndex { index: old_idx.id })?;
+            ops.push(CatalogChange::DropIndex { index: old_idx.id });
         }
-        push_change(CatalogChange::DropTable { table })?;
-
-        match section.durable.sync_point().and_then(|sp| sp.sync()) {
-            Ok(_) => {}
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poison();
-                return Err(Error::CommitOutcomeUnknown);
-            }
-            Err(Error::Poisoned) => {
-                self.poison();
-                return Err(Error::Poisoned);
-            }
-            Err(e) => {
-                self.poison();
-                return Err(e);
-            }
-        }
-        let final_ts = records
-            .last()
-            .expect("drop_table emits at least DropTable")
-            .0;
-        self.note_durable_append(&section, final_ts);
-        for (_, _, rec, _) in &records {
-            section.push_history(rec);
-        }
+        ops.push(CatalogChange::DropTable { table });
+        let change = if ops.len() == 1 {
+            ops.pop().expect("drop_table emits DropTable")
+        } else {
+            CatalogChange::Batch(ops)
+        };
+        let final_ts = section.durable.meta().visible_ts.next();
+        let version = section.catalog.catalog.latest_catalog_version().next();
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts: final_ts,
+            catalog_version: version,
+            change,
+        });
+        self.ddl_append(&mut section, &record, "drop_table")?;
+        section.push_history(&record);
 
         let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        for (ts, _, _, change) in &records {
-            if let CatalogChange::DropIndex { index } = change
-                && old_indexes
-                    .iter()
-                    .any(|idx| idx.id == *index && idx.is_ordered())
-            {
-                old_table_handle.sink.index_dropped(*index, *ts);
+        for old_idx in &old_indexes {
+            if old_idx.is_ordered() {
+                old_table_handle.sink.index_dropped(old_idx.id, final_ts);
             }
         }
         let locks = self.locks.clone();
@@ -1254,19 +1209,22 @@ impl EngineInner {
             &mut section,
             final_ts,
             |next| {
-                for (ts, ver, _, change) in &records {
-                    match change {
+                let Record::Catalog(cat) = &record else {
+                    unreachable!("drop_table builds a catalog record");
+                };
+                for op in cat.change.ops() {
+                    match op {
                         CatalogChange::DropIndex { index } => {
                             next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: *ts,
-                                version: *ver,
+                                commit_ts: final_ts,
+                                version,
                                 change: crate::catalog::Lifecycle::DropIndex(*index),
                             });
                         }
                         CatalogChange::DropTable { table } => {
                             next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: *ts,
-                                version: *ver,
+                                commit_ts: final_ts,
+                                version,
                                 change: crate::catalog::Lifecycle::DropTable(*table),
                             });
                         }
@@ -1290,9 +1248,7 @@ impl EngineInner {
                     }
                 }
                 drop(failures);
-                for (_, _, rec, _) in &records {
-                    section.publish(rec, &[]);
-                }
+                section.publish(&record, &[]);
             },
         );
         drop(section);
@@ -1610,92 +1566,38 @@ impl EngineInner {
             (old_handle, old_idx_defs, new_def, new_idx_defs)
         };
 
-        // Append all DDL records unsynced inside the drained CommitSection, then sync once.
-        let mut records: Vec<(
-            Timestamp,
-            rizzdb_core::CatalogVersion,
-            Record,
-            CatalogChange,
-        )> = Vec::new();
-        let mut next_ver = section.catalog.catalog.latest_catalog_version();
-
-        let mut push_change = |change: CatalogChange| -> Result<()> {
-            next_ver = next_ver.next();
-            let ts = section.durable.meta().visible_ts.next();
-            let rec = Record::Catalog(CatalogRecord {
-                commit_ts: ts,
-                catalog_version: next_ver,
-                change: change.clone(),
-            });
-            match section.durable.append(&rec) {
-                Ok(()) => {
-                    records.push((ts, next_ver, rec, change));
-                    Ok(())
-                }
-                Err(Error::CommitOutcomeUnknown) => {
-                    self.poison();
-                    Err(Error::CommitOutcomeUnknown)
-                }
-                Err(Error::Poisoned) => {
-                    self.poison();
-                    Err(Error::Poisoned)
-                }
-                Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
-                Err(e) => {
-                    panic!("engine bug: durable layer rejected validated truncate_table: {e}")
-                }
-            }
-        };
-
+        // Emit a single atomic WAL catalog batch record (ADR-0012 amendment) so no crash,
+        // `SIGKILL`, WAL rollover, or `TransactionTooLarge` can leave a half-truncated table or
+        // missing `UNIQUE` indexes.
+        let mut ops: Vec<CatalogChange> =
+            Vec::with_capacity(old_indexes.len() + 2 + new_indexes.len() * 2);
         for old_idx in &old_indexes {
-            push_change(CatalogChange::DropIndex { index: old_idx.id })?;
+            ops.push(CatalogChange::DropIndex { index: old_idx.id });
         }
-        push_change(CatalogChange::DropTable { table })?;
-        let create_table_idx = old_indexes.len() + 1;
-        push_change(CatalogChange::CreateTable(new_def.clone()))?;
+        ops.push(CatalogChange::DropTable { table });
+        ops.push(CatalogChange::CreateTable(new_def.clone()));
         for new_idx in &new_indexes {
-            push_change(CatalogChange::CreateIndex(new_idx.clone()))?;
+            ops.push(CatalogChange::CreateIndex(new_idx.clone()));
             if new_idx.is_ordered() {
-                push_change(CatalogChange::IndexReady { index: new_idx.id })?;
+                ops.push(CatalogChange::IndexReady { index: new_idx.id });
             }
         }
-
-        // Single fsync covering the entire truncate DDL sequence.
-        match section.durable.sync_point().and_then(|sp| sp.sync()) {
-            Ok(_) => {}
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poison();
-                return Err(Error::CommitOutcomeUnknown);
-            }
-            Err(Error::Poisoned) => {
-                self.poison();
-                return Err(Error::Poisoned);
-            }
-            Err(e) => {
-                self.poison();
-                return Err(e);
-            }
-        }
-        let final_ts = records
-            .last()
-            .expect("truncate emits at least DropTable + CreateTable")
-            .0;
-        let create_table_ts = records[create_table_idx].0;
-        self.note_durable_append(&section, final_ts);
-        for (_, _, rec, _) in &records {
-            section.push_history(rec);
-        }
+        let final_ts = section.durable.meta().visible_ts.next();
+        let version = section.catalog.catalog.latest_catalog_version().next();
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts: final_ts,
+            catalog_version: version,
+            change: CatalogChange::Batch(ops),
+        });
+        self.ddl_append(&mut section, &record, "truncate_table")?;
+        section.push_history(&record);
 
         let _poison = crate::PoisonOnUnwind(&self.poisoned);
 
         // Detach old ordered indexes from the old table's sink.
-        for (ts, _, _, change) in &records {
-            if let CatalogChange::DropIndex { index } = change
-                && old_indexes
-                    .iter()
-                    .any(|idx| idx.id == *index && idx.is_ordered())
-            {
-                old_table_handle.sink.index_dropped(*index, *ts);
+        for old_idx in &old_indexes {
+            if old_idx.is_ordered() {
+                old_table_handle.sink.index_dropped(old_idx.id, final_ts);
             }
         }
 
@@ -1705,7 +1607,7 @@ impl EngineInner {
             &self.locks,
             &self.lsm_env,
             &new_def,
-            create_table_ts,
+            final_ts,
             0,
             None,
         )
@@ -1714,16 +1616,14 @@ impl EngineInner {
         if let Some(storage) = new_table.storage() {
             storage.start_storage();
         }
-        for (ts, _, _, change) in &records {
-            if let CatalogChange::CreateIndex(def) = change
-                && def.is_ordered()
-            {
-                if let Err(e) = new_table.sink.index_added(def, &new_def, *ts) {
+        for new_idx in &new_indexes {
+            if new_idx.is_ordered() {
+                if let Err(e) = new_table.sink.index_added(new_idx, &new_def, final_ts) {
                     self.poisoned.store(true, Ordering::Release);
                     return Err(e);
                 }
-                new_table.sink.index_backfilled(def.id);
-                new_table.sink.set_index_complete(def.id);
+                new_table.sink.index_backfilled(new_idx.id);
+                new_table.sink.set_index_complete(new_idx.id);
             }
         }
 
@@ -1779,27 +1679,30 @@ impl EngineInner {
             &mut section,
             final_ts,
             |next| {
-                for (ts, ver, _, change) in &records {
-                    match change {
+                let Record::Catalog(cat) = &record else {
+                    unreachable!("truncate_table builds a catalog record");
+                };
+                for op in cat.change.ops() {
+                    match op {
                         CatalogChange::DropIndex { index } => {
                             next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: *ts,
-                                version: *ver,
+                                commit_ts: final_ts,
+                                version,
                                 change: crate::catalog::Lifecycle::DropIndex(*index),
                             });
                         }
                         CatalogChange::DropTable { table } => {
                             next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: *ts,
-                                version: *ver,
+                                commit_ts: final_ts,
+                                version,
                                 change: crate::catalog::Lifecycle::DropTable(*table),
                             });
                         }
                         CatalogChange::CreateTable(def) => {
                             next.add_table(
                                 CatalogEntry {
-                                    commit_ts: *ts,
-                                    version: *ver,
+                                    commit_ts: final_ts,
+                                    version,
                                     def: def.clone(),
                                 },
                                 std::sync::Arc::clone(&new_table),
@@ -1807,15 +1710,15 @@ impl EngineInner {
                         }
                         CatalogChange::CreateIndex(def) => {
                             next.catalog.add_index(IndexEntry {
-                                commit_ts: *ts,
-                                version: *ver,
+                                commit_ts: final_ts,
+                                version,
                                 def: def.clone(),
                             });
                         }
                         CatalogChange::IndexReady { index } => {
                             next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: *ts,
-                                version: *ver,
+                                commit_ts: final_ts,
+                                version,
                                 change: crate::catalog::Lifecycle::IndexReady(*index),
                             });
                         }
@@ -1848,9 +1751,7 @@ impl EngineInner {
                         idx_map.insert(*id, Arc::clone(shared));
                     }
                 }
-                for (_, _, rec, _) in &records {
-                    section.publish(rec, &[]);
-                }
+                section.publish(&record, &[]);
             },
         );
         drop(section);

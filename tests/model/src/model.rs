@@ -264,8 +264,9 @@ impl Model {
         Ok((id, commit_ts))
     }
 
-    /// Drops a live table (auto-commit DDL). Consumes one commit timestamp and catalog version per
-    /// live ordered index on `table` plus one for `DropTable`, matching `Engine::drop_table`.
+    /// Drops a live table (auto-commit DDL). Consumes one commit timestamp and one catalog
+    /// version for the table and all of its live indexes atomically (`ADR-0012` amendment),
+    /// matching `Engine::drop_table`.
     ///
     /// # Errors
     ///
@@ -273,23 +274,20 @@ impl Model {
     pub fn drop_table(&mut self, table: TableId) -> Result<Timestamp> {
         let latest = self.latest_catalog_version();
         self.table_def(latest, table)?;
-        let live_ordered: Vec<IndexId> = self
-            .ordered
-            .iter()
-            .filter(|i| i.table == table && i.dropped.is_none())
-            .map(|i| i.id)
-            .collect();
-        for ix_id in live_ordered {
-            self.drop_ordered_index(ix_id)?;
-        }
         let commit_ts = self.record_other_ddl();
         let version = self.latest_catalog_version();
+        for ix in &mut self.ordered {
+            if ix.table == table && ix.dropped.is_none() {
+                ix.dropped = Some(version);
+            }
+        }
         self.table_dropped.insert(table, (commit_ts, version));
         Ok(commit_ts)
     }
 
     /// Truncates a live table at the metadata level (`DropTable` + `CreateTable` with compacted
-    /// live columns, matching `Engine::truncate_table` on an unindexed table).
+    /// live columns in one atomic WAL batch, `ADR-0012` amendment, consuming one commit timestamp
+    /// and one catalog version, matching `Engine::truncate_table` on an unindexed table).
     ///
     /// # Errors
     ///
@@ -305,12 +303,33 @@ impl Model {
             new_columns.push(col_def.clone());
         }
         let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|c| slot_map[c]).collect();
-        self.drop_table(table)?;
-        self.create_table(TableDefInput {
+        let id = TableId::new(u32::try_from(self.tables.len()).unwrap());
+        let new_def = TableDef {
+            id,
             name: old_def.name,
             columns: new_columns,
             primary_key: new_pk,
-        })
+            storage: Default::default(),
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        new_def.validate()?;
+        let commit_ts = self.visible_ts.next();
+        let version = latest.next();
+        for ix in &mut self.ordered {
+            if ix.table == table && ix.dropped.is_none() {
+                ix.dropped = Some(version);
+            }
+        }
+        self.table_dropped.insert(table, (commit_ts, version));
+        self.catalog.push(CatalogEntry {
+            commit_ts,
+            version,
+            def: new_def,
+        });
+        self.tables.insert(id, TableState::default());
+        self.visible_ts = commit_ts;
+        Ok((id, commit_ts))
     }
 
     /// Bulk-loads `rows` into `table` (`ADR-0051`): `0` rows returns `Ok(0)` without advancing

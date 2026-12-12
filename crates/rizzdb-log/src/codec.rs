@@ -46,6 +46,11 @@ pub const CATALOG_KIND_VERSION_5: u8 = 5;
 /// indexes in one atomic WAL frame. Written only for `CreateTableWithIndexes`, keeping v1–v5
 /// records byte-identical.
 pub const CATALOG_KIND_VERSION_6: u8 = 6;
+/// Version 7 of the catalog record kind (ADR-0012 amendment): adds change tag 12
+/// (`CatalogChange::Batch`) to persist an ordered, non-empty sequence of atomic catalog changes
+/// (such as `DROP TABLE` with indexes, `TRUNCATE`, or transactional DDL) in one WAL frame.
+/// Written only for `Batch`, keeping v1–v6 records byte-identical.
+pub const CATALOG_KIND_VERSION_7: u8 = 7;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -62,6 +67,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_4
                     | CATALOG_KIND_VERSION_5
                     | CATALOG_KIND_VERSION_6
+                    | CATALOG_KIND_VERSION_7
             ))
 }
 
@@ -1257,6 +1263,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let is_batch = matches!(&c.change, CatalogChange::Batch(_));
             let with_indexes = matches!(&c.change, CatalogChange::CreateTableWithIndexes { .. });
             let keyless = matches!(
                 &c.change,
@@ -1269,7 +1276,9 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            w.u8(if with_indexes {
+            let kind_version = if is_batch {
+                CATALOG_KIND_VERSION_7
+            } else if with_indexes {
                 CATALOG_KIND_VERSION_6
             } else if keyless {
                 CATALOG_KIND_VERSION_5
@@ -1281,79 +1290,223 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                 CATALOG_KIND_VERSION_2
             } else {
                 KIND_VERSION
-            });
+            };
+            w.u8(kind_version);
             w.u64(c.commit_ts.get());
             w.u64(c.catalog_version.get());
             match &c.change {
-                CatalogChange::CreateTable(def) => {
-                    w.u8(0);
-                    put_table_def(&mut w, def);
-                    if keyless || has_fks {
-                        w.u8(storage_tag(def.storage));
-                        put_table_constraints(&mut w, &def.constraints, true);
-                    } else if has_constraints {
-                        w.u8(storage_tag(def.storage));
-                        put_table_constraints(&mut w, &def.constraints, false);
-                    } else if lsm {
-                        w.u8(storage_tag(def.storage));
+                CatalogChange::Batch(ops) => {
+                    w.u8(12);
+                    w.len(ops.len());
+                    for op in ops {
+                        put_single_catalog_change(&mut w, op, CATALOG_KIND_VERSION_7);
                     }
                 }
-                CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                    w.u8(11);
-                    put_table_def(&mut w, table);
-                    w.u8(storage_tag(table.storage));
-                    put_table_constraints(&mut w, &table.constraints, true);
-                    w.len(indexes.len());
-                    for idx in indexes {
-                        put_index_def(&mut w, idx);
-                    }
-                }
-                CatalogChange::CreateIndex(def) => {
-                    w.u8(2);
-                    put_index_def(&mut w, def);
-                }
-                CatalogChange::AlterTable { table, change } => match change {
-                    SchemaChange::AddColumn { column, default } => {
-                        w.u8(3);
-                        w.u32(table.get());
-                        w.str(&column.name);
-                        put_data_type(&mut w, column.data_type);
-                        w.u8(u8::from(column.nullable));
-                        put_value(&mut w, default);
-                    }
-                    SchemaChange::RenameColumn { column, name } => {
-                        w.u8(4);
-                        w.u32(table.get());
-                        w.u16(column.get());
-                        w.str(name);
-                    }
-                    SchemaChange::DropColumn { column } => {
-                        w.u8(5);
-                        w.u32(table.get());
-                        w.u16(column.get());
-                    }
-                },
-                CatalogChange::DropIndex { index } => {
-                    w.u8(6);
-                    w.u32(index.get());
-                }
-                CatalogChange::IndexReady { index } => {
-                    w.u8(8);
-                    w.u32(index.get());
-                }
-                CatalogChange::DropTable { table } => {
-                    w.u8(9);
-                    w.u32(table.get());
-                }
-                CatalogChange::IndexFailed { index, reason } => {
-                    w.u8(10);
-                    w.u32(index.get());
-                    w.str(reason);
-                }
+                single => put_single_catalog_change(&mut w, single, kind_version),
             }
         }
     }
     w.into_bytes()
+}
+
+fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_version: u8) {
+    match change {
+        CatalogChange::CreateTable(def) => {
+            w.u8(0);
+            put_table_def(w, def);
+            if kind_version >= CATALOG_KIND_VERSION_4 {
+                w.u8(storage_tag(def.storage));
+                put_table_constraints(w, &def.constraints, true);
+            } else if kind_version >= CATALOG_KIND_VERSION_3 {
+                w.u8(storage_tag(def.storage));
+                put_table_constraints(w, &def.constraints, false);
+            } else if kind_version >= CATALOG_KIND_VERSION_2 {
+                w.u8(storage_tag(def.storage));
+            }
+        }
+        CatalogChange::CreateTableWithIndexes { table, indexes } => {
+            w.u8(11);
+            put_table_def(w, table);
+            w.u8(storage_tag(table.storage));
+            put_table_constraints(w, &table.constraints, true);
+            w.len(indexes.len());
+            for idx in indexes {
+                put_index_def(w, idx);
+            }
+        }
+        CatalogChange::CreateIndex(def) => {
+            w.u8(2);
+            put_index_def(w, def);
+        }
+        CatalogChange::AlterTable { table, change } => match change {
+            SchemaChange::AddColumn { column, default } => {
+                w.u8(3);
+                w.u32(table.get());
+                w.str(&column.name);
+                put_data_type(w, column.data_type);
+                w.u8(u8::from(column.nullable));
+                put_value(w, default);
+            }
+            SchemaChange::RenameColumn { column, name } => {
+                w.u8(4);
+                w.u32(table.get());
+                w.u16(column.get());
+                w.str(name);
+            }
+            SchemaChange::DropColumn { column } => {
+                w.u8(5);
+                w.u32(table.get());
+                w.u16(column.get());
+            }
+        },
+        CatalogChange::DropIndex { index } => {
+            w.u8(6);
+            w.u32(index.get());
+        }
+        CatalogChange::IndexReady { index } => {
+            w.u8(8);
+            w.u32(index.get());
+        }
+        CatalogChange::DropTable { table } => {
+            w.u8(9);
+            w.u32(table.get());
+        }
+        CatalogChange::IndexFailed { index, reason } => {
+            w.u8(10);
+            w.u32(index.get());
+            w.str(reason);
+        }
+        CatalogChange::Batch(_) => {
+            unreachable!("nested CatalogChange::Batch is not encodable")
+        }
+    }
+}
+
+fn get_single_catalog_change(
+    r: &mut Reader<'_>,
+    kind_version: u8,
+    allow_batch: bool,
+) -> DecodeResult<CatalogChange> {
+    match r.u8()? {
+        0 => {
+            let mut def = get_table_def(r)?;
+            if def.primary_key.is_empty() && kind_version < CATALOG_KIND_VERSION_5 {
+                return Err(format!(
+                    "primary key of 0 columns requires catalog record version {CATALOG_KIND_VERSION_5}"
+                ));
+            }
+            if kind_version >= CATALOG_KIND_VERSION_2 {
+                def.storage = match r.u8()? {
+                    1 => TableStorage::Reference,
+                    2 => TableStorage::Lsm,
+                    3 => TableStorage::Column,
+                    t => return Err(format!("invalid storage kind {t}")),
+                };
+            }
+            if kind_version >= CATALOG_KIND_VERSION_3 {
+                def.constraints = get_table_constraints(r, kind_version >= CATALOG_KIND_VERSION_4)?;
+            }
+            Ok(CatalogChange::CreateTable(def))
+        }
+        2 => Ok(CatalogChange::CreateIndex(get_index_def(r)?)),
+        // ALTER TABLE (structure only; `validate_meta` checks the change).
+        3 => {
+            let table = TableId::new(r.u32()?);
+            let name = r.str()?;
+            let data_type = get_data_type(r)?;
+            let nullable = r.bool()?;
+            let default = get_value(r)?;
+            Ok(CatalogChange::AlterTable {
+                table,
+                change: SchemaChange::AddColumn {
+                    column: ColumnDef {
+                        name,
+                        data_type,
+                        nullable,
+                    },
+                    default,
+                },
+            })
+        }
+        4 => Ok(CatalogChange::AlterTable {
+            table: TableId::new(r.u32()?),
+            change: SchemaChange::RenameColumn {
+                column: ColumnId::new(r.u16()?),
+                name: r.str()?,
+            },
+        }),
+        5 => Ok(CatalogChange::AlterTable {
+            table: TableId::new(r.u32()?),
+            change: SchemaChange::DropColumn {
+                column: ColumnId::new(r.u16()?),
+            },
+        }),
+        // Drops, readiness, and permanent build failure (ADR-0030; structure only;
+        // `validate_meta` checks them).
+        6 => Ok(CatalogChange::DropIndex {
+            index: IndexId::new(r.u32()?),
+        }),
+        8 => Ok(CatalogChange::IndexReady {
+            index: IndexId::new(r.u32()?),
+        }),
+        9 => Ok(CatalogChange::DropTable {
+            table: TableId::new(r.u32()?),
+        }),
+        10 => Ok(CatalogChange::IndexFailed {
+            index: IndexId::new(r.u32()?),
+            reason: r.str()?,
+        }),
+        11 => {
+            if kind_version < CATALOG_KIND_VERSION_6 {
+                return Err(format!(
+                    "CreateTableWithIndexes requires catalog record version {CATALOG_KIND_VERSION_6}"
+                ));
+            }
+            let mut table = get_table_def(r)?;
+            table.storage = match r.u8()? {
+                1 => TableStorage::Reference,
+                2 => TableStorage::Lsm,
+                3 => TableStorage::Column,
+                t => return Err(format!("invalid storage kind {t}")),
+            };
+            table.constraints = get_table_constraints(r, true)?;
+            let n_idx = r.count(12)?;
+            if n_idx == 0 {
+                return Err("CreateTableWithIndexes must include at least one index".to_owned());
+            }
+            let mut indexes = Vec::with_capacity(n_idx);
+            for _ in 0..n_idx {
+                indexes.push(get_index_def(r)?);
+            }
+            Ok(CatalogChange::CreateTableWithIndexes { table, indexes })
+        }
+        12 => {
+            if !allow_batch {
+                return Err("nested CatalogChange::Batch is not allowed".to_owned());
+            }
+            if kind_version < CATALOG_KIND_VERSION_7 {
+                return Err(format!(
+                    "CatalogChange::Batch requires catalog record version {CATALOG_KIND_VERSION_7}"
+                ));
+            }
+            // Smallest valid sub-op (`DropIndex`/`DropTable`/`IndexReady`) is 5 bytes.
+            let n_ops = r.count(5)?;
+            if n_ops == 0 {
+                return Err("CatalogChange::Batch must include at least one op".to_owned());
+            }
+            let mut ops = Vec::with_capacity(n_ops);
+            for _ in 0..n_ops {
+                ops.push(get_single_catalog_change(r, kind_version, false)?);
+            }
+            Ok(CatalogChange::Batch(ops))
+        }
+        // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
+        // are no longer catalog changes.
+        t @ (1 | 7) => Err(format!(
+            "invalid catalog change tag {t} (removed column projection, ADR-0035)"
+        )),
+        t => Err(format!("invalid catalog change tag {t}")),
+    }
 }
 
 fn put_table_constraints(w: &mut Writer, c: &TableConstraints, include_fks: bool) {
@@ -1511,111 +1664,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
         KIND_CATALOG => {
             let commit_ts = Timestamp::new(r.u64()?);
             let catalog_version = CatalogVersion::new(r.u64()?);
-            let change = match r.u8()? {
-                0 => {
-                    let mut def = get_table_def(&mut r)?;
-                    if def.primary_key.is_empty() && kind_version < CATALOG_KIND_VERSION_5 {
-                        return Err(format!(
-                            "primary key of 0 columns requires catalog record version {CATALOG_KIND_VERSION_5}"
-                        ));
-                    }
-                    if kind_version >= CATALOG_KIND_VERSION_2 {
-                        def.storage = match r.u8()? {
-                            1 => TableStorage::Reference,
-                            2 => TableStorage::Lsm,
-                            3 => TableStorage::Column,
-                            t => return Err(format!("invalid storage kind {t}")),
-                        };
-                    }
-                    if kind_version >= CATALOG_KIND_VERSION_3 {
-                        def.constraints =
-                            get_table_constraints(&mut r, kind_version >= CATALOG_KIND_VERSION_4)?;
-                    }
-                    CatalogChange::CreateTable(def)
-                }
-                2 => CatalogChange::CreateIndex(get_index_def(&mut r)?),
-                // ALTER TABLE (structure only; `validate_meta` checks the change).
-                3 => {
-                    let table = TableId::new(r.u32()?);
-                    let name = r.str()?;
-                    let data_type = get_data_type(&mut r)?;
-                    let nullable = r.bool()?;
-                    let default = get_value(&mut r)?;
-                    CatalogChange::AlterTable {
-                        table,
-                        change: SchemaChange::AddColumn {
-                            column: ColumnDef {
-                                name,
-                                data_type,
-                                nullable,
-                            },
-                            default,
-                        },
-                    }
-                }
-                4 => CatalogChange::AlterTable {
-                    table: TableId::new(r.u32()?),
-                    change: SchemaChange::RenameColumn {
-                        column: ColumnId::new(r.u16()?),
-                        name: r.str()?,
-                    },
-                },
-                5 => CatalogChange::AlterTable {
-                    table: TableId::new(r.u32()?),
-                    change: SchemaChange::DropColumn {
-                        column: ColumnId::new(r.u16()?),
-                    },
-                },
-                // Drops, readiness, and permanent build failure (ADR-0030; structure only;
-                // `validate_meta` checks them).
-                6 => CatalogChange::DropIndex {
-                    index: IndexId::new(r.u32()?),
-                },
-                8 => CatalogChange::IndexReady {
-                    index: IndexId::new(r.u32()?),
-                },
-                9 => CatalogChange::DropTable {
-                    table: TableId::new(r.u32()?),
-                },
-                10 => CatalogChange::IndexFailed {
-                    index: IndexId::new(r.u32()?),
-                    reason: r.str()?,
-                },
-                11 => {
-                    if kind_version < CATALOG_KIND_VERSION_6 {
-                        return Err(format!(
-                            "CreateTableWithIndexes requires catalog record version {CATALOG_KIND_VERSION_6}"
-                        ));
-                    }
-                    let mut table = get_table_def(&mut r)?;
-                    table.storage = match r.u8()? {
-                        1 => TableStorage::Reference,
-                        2 => TableStorage::Lsm,
-                        3 => TableStorage::Column,
-                        t => return Err(format!("invalid storage kind {t}")),
-                    };
-                    table.constraints = get_table_constraints(&mut r, true)?;
-                    let n_idx = r.count(12)?;
-                    if n_idx == 0 {
-                        return Err(
-                            "CreateTableWithIndexes must include at least one index".to_owned()
-                        );
-                    }
-                    let mut indexes = Vec::with_capacity(n_idx);
-                    for _ in 0..n_idx {
-                        indexes.push(get_index_def(&mut r)?);
-                    }
-                    CatalogChange::CreateTableWithIndexes { table, indexes }
-                }
-                // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
-                // are no longer catalog changes.
-                t @ (1 | 7) => {
-                    return Err(format!(
-                        "invalid catalog change tag {t} (removed column projection, ADR-0035)"
-                    ));
-                }
-                t => return Err(format!("invalid catalog change tag {t}")),
-            };
+            let change = get_single_catalog_change(&mut r, kind_version, true)?;
             Record::Catalog(CatalogRecord {
                 commit_ts,
                 catalog_version,
@@ -2457,12 +2506,12 @@ mod tests {
         expected.extend_from_slice(&[3, 0, 0, 0, b'b', b'a', b'd']);
         assert_eq!(encode_record(&idx_failed), expected);
         assert_eq!(decode_record(&expected), Ok(idx_failed));
-        let mut unknown = head(12);
+        let mut unknown = head(13);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 12")
+                .contains("invalid catalog change tag 13")
         );
     }
 
@@ -3105,6 +3154,93 @@ mod tests {
         let mut downgraded = bytes.clone();
         downgraded[2] = CATALOG_KIND_VERSION_5;
         assert!(decode_record(&downgraded).is_err());
+
+        // Truncated payload is rejected cleanly.
+        let mut truncated = bytes;
+        truncated.pop();
+        assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn catalog_batch_v7_codec_and_rejects_malformed() {
+        let new_table = TableDef {
+            id: TableId::new(1),
+            name: "items".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "code".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+            storage: TableStorage::Column,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        let new_idx = IndexDef {
+            id: IndexId::new(1),
+            name: "items_code_key".to_owned(),
+            table: TableId::new(1),
+            kind: IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: true,
+            },
+        };
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(5),
+            catalog_version: CatalogVersion::new(3),
+            change: CatalogChange::Batch(vec![
+                CatalogChange::DropIndex {
+                    index: IndexId::new(0),
+                },
+                CatalogChange::DropTable {
+                    table: TableId::new(0),
+                },
+                CatalogChange::CreateTable(new_table),
+                CatalogChange::CreateIndex(new_idx),
+                CatalogChange::IndexReady {
+                    index: IndexId::new(1),
+                },
+            ]),
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_7);
+        assert_eq!(decode_record(&bytes).unwrap(), rec);
+
+        // Downgraded catalog version byte is rejected.
+        let mut downgraded = bytes.clone();
+        downgraded[2] = CATALOG_KIND_VERSION_6;
+        assert!(decode_record(&downgraded).is_err());
+
+        // Empty batch is rejected.
+        let empty = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(6),
+            catalog_version: CatalogVersion::new(4),
+            change: CatalogChange::Batch(Vec::new()),
+        });
+        assert!(decode_record(&encode_record(&empty)).is_err());
+
+        // Nested batch (tag 12 inside tag 12) is rejected on decode.
+        let mut nested = Writer::new();
+        nested.u8(FORMAT_VERSION);
+        nested.u8(KIND_CATALOG);
+        nested.u8(CATALOG_KIND_VERSION_7);
+        nested.u64(6);
+        nested.u64(4);
+        nested.u8(12); // outer Batch
+        nested.len(1);
+        nested.u8(12); // nested Batch
+        nested.len(1);
+        nested.u8(9); // DropTable
+        nested.u32(0);
+        assert!(decode_record(&nested.into_bytes()).is_err());
 
         // Truncated payload is rejected cleanly.
         let mut truncated = bytes;

@@ -465,3 +465,223 @@ fn drop_index_racing_background_compaction_does_not_panic_storage_task() {
         .close()
         .unwrap();
 }
+
+/// Helper: creates table `t(k, u0..u{n-1})` with `n` ready UNIQUE ordered indexes and 1 row.
+fn create_multi_unique_table(e: &Engine, n_unique: usize) -> TableId {
+    let mut columns = vec![ColumnDef {
+        name: "k".to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    }];
+    for i in 0..n_unique {
+        columns.push(ColumnDef {
+            name: format!("u{i}"),
+            data_type: DataType::Int64,
+            nullable: false,
+        });
+    }
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns,
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    for i in 0..n_unique {
+        let (ix, _) = e
+            .create_ordered_index_on_empty_table(
+                &format!("u_idx_{i}"),
+                t,
+                vec![ColumnId::new(u16::try_from(i + 1).unwrap())],
+                vec![false],
+                true,
+            )
+            .unwrap();
+        e.wait_index_ready(ix, Duration::from_secs(5)).unwrap();
+    }
+    let mut vals = vec![Value::Int64(1)];
+    for _ in 0..n_unique {
+        vals.push(Value::Int64(100));
+    }
+    let mut tx = e.begin();
+    tx.insert(t, Row::new(vals)).unwrap();
+    tx.commit().unwrap();
+    t
+}
+
+fn check_all_unique_enforced(e: &Engine, t: TableId, n_unique: usize, seed_key: i64) {
+    // Verify every unique index exists in the catalog and rejects duplicates.
+    let ro = e.begin_read_only();
+    for i in 0..n_unique {
+        assert!(
+            ro.index(&format!("u_idx_{i}")).is_some(),
+            "unique index u_idx_{i} missing after reopen"
+        );
+    }
+    drop(ro);
+
+    // Insert a baseline row with unique values = seed_key, then verify each column rejects a dup.
+    let mut base = vec![Value::Int64(seed_key)];
+    for i in 0..n_unique {
+        base.push(Value::Int64(seed_key * 1000 + i64::try_from(i).unwrap()));
+    }
+    let mut tx = e.begin();
+    tx.insert(t, Row::new(base.clone())).unwrap();
+    tx.commit().unwrap();
+
+    for i in 0..n_unique {
+        let mut dup = vec![Value::Int64(seed_key + 100 + i64::try_from(i).unwrap())];
+        for j in 0..n_unique {
+            if j == i {
+                dup.push(base[j + 1].clone());
+            } else {
+                dup.push(Value::Int64(
+                    (seed_key + 500) * 1000 + i64::try_from(i * 100 + j).unwrap(),
+                ));
+            }
+        }
+        let mut tx = e.begin();
+        let res = tx
+            .insert(t, Row::new(dup))
+            .and_then(|_| tx.commit().map(|_| ()));
+        assert!(
+            matches!(res, Err(Error::UniqueViolation { .. })),
+            "unique index u_idx_{i} failed to enforce after reopen: {res:?}"
+        );
+    }
+}
+
+/// `DROP TABLE` and `TRUNCATE` on a multi-UNIQUE-index table commit as one atomic WAL batch
+/// frame (`ADR-0012` amendment): tearing the WAL at any byte offset recovers either the complete
+/// pre-DDL state (all unique indexes intact) or the complete post-DDL state, never a table
+/// missing a subset of its unique indexes.
+#[test]
+fn drop_table_and_truncate_are_crash_atomic_with_many_unique_indexes() {
+    const N_UNIQUE: usize = 12;
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        for is_truncate in [false, true] {
+            let vfs = SimVfs::new(if is_truncate { 0xE780 } else { 0xD809 });
+            let mut cfg = config(storage);
+            cfg.durable.preallocate = false;
+            let e = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+            let t = create_multi_unique_table(&e, N_UNIQUE);
+
+            // Find the active WAL file length before the DDL statement.
+            let wal_name = vfs
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.starts_with("wal-"))
+                .max()
+                .unwrap();
+            let pre_len = vfs.open(&wal_name).unwrap().read_all().unwrap().len();
+
+            if is_truncate {
+                e.truncate_table(t).unwrap();
+            } else {
+                e.drop_table(t).unwrap();
+            }
+
+            // Pick the segment where the DDL frame landed (may have rolled over).
+            let post_wal_name = vfs
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.starts_with("wal-"))
+                .max()
+                .unwrap();
+            let full_wal = vfs.open(&post_wal_name).unwrap().read_all().unwrap();
+            let start_off = if post_wal_name == wal_name {
+                pre_len
+            } else {
+                // New segment starts with the segment header; tear across the entire new file.
+                0
+            };
+            assert!(full_wal.len() > start_off, "DDL must append a WAL frame");
+
+            // Tear the WAL frame across byte offsets spanning the entire newly appended DDL
+            // record BEFORE dropping `e` (simulating SIGKILL without clean shutdown): every
+            // partial prefix must recover the untouched pre-DDL table with all `N_UNIQUE`
+            // indexes; the full record must recover the complete post-DDL state.
+            let delta = full_wal.len() - start_off;
+            let mut offsets: Vec<usize> = (0..delta)
+                .step_by((delta / 16).max(1))
+                .map(|off| start_off + off)
+                .collect();
+            offsets.push(full_wal.len() - 1);
+            offsets.push(full_wal.len());
+
+            for cut in offsets {
+                let crashed = vfs.crash(cut as u64);
+                // Replace the active WAL segment with its torn prefix.
+                crashed.remove(&post_wal_name).unwrap();
+                let mut f = crashed.create(&post_wal_name).unwrap();
+                f.append(&full_wal[..cut]).unwrap();
+                f.sync().unwrap();
+                drop(f);
+                crashed.sync_dir().unwrap();
+
+                let reopened = Engine::open(Arc::new(crashed), cfg.clone()).unwrap();
+                let ro = reopened.begin_read_only();
+                match ro.table("t") {
+                    Err(Error::UnknownTableName { .. }) => {
+                        assert!(
+                            !is_truncate && cut == full_wal.len(),
+                            "table vanished unexpectedly (is_truncate={is_truncate}, cut={cut}/{})",
+                            full_wal.len()
+                        );
+                    }
+                    Ok(tid) => {
+                        assert!(
+                            is_truncate || cut < full_wal.len(),
+                            "dropped table survived full WAL frame"
+                        );
+                        let rows = ro.scan(tid).unwrap();
+                        if cut == full_wal.len() {
+                            assert!(is_truncate);
+                            assert_eq!(rows.len(), 0, "truncated table must be empty");
+                        } else {
+                            assert_eq!(rows.len(), 1, "torn DDL must preserve existing row");
+                        }
+                        drop(ro);
+                        check_all_unique_enforced(&reopened, tid, N_UNIQUE, 50);
+                    }
+                    Err(e) => panic!("unexpected error looking up table t: {e:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// Tiny WAL segment sizes force segment rollovers right across `drop_table` and `truncate_table`
+/// on a multi-index table; because each statement is one atomic `CatalogChange::Batch` frame,
+/// recovery across a rollover never exposes a half-applied DDL.
+#[test]
+fn drop_table_and_truncate_across_wal_rollover_are_atomic() {
+    const N_UNIQUE: usize = 12;
+    for is_truncate in [false, true] {
+        let vfs = SimVfs::new(if is_truncate { 0x7001 } else { 0x7002 });
+        let mut cfg = config(RowStorage::Column);
+        cfg.durable.segment_size = 512;
+        let e = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+        let t = create_multi_unique_table(&e, N_UNIQUE);
+
+        if is_truncate {
+            e.truncate_table(t).unwrap();
+        } else {
+            e.drop_table(t).unwrap();
+        }
+        e.close().unwrap();
+
+        let reopened = Engine::open(Arc::new(vfs), cfg).unwrap();
+        let ro = reopened.begin_read_only();
+        if is_truncate {
+            let tid = ro.table("t").unwrap();
+            assert_eq!(ro.scan(tid).unwrap().len(), 0);
+            drop(ro);
+            check_all_unique_enforced(&reopened, tid, N_UNIQUE, 200);
+        } else {
+            assert!(matches!(ro.table("t"), Err(Error::UnknownTableName { .. })));
+        }
+    }
+}

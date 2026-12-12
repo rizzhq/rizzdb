@@ -57,6 +57,11 @@ impl CatalogView for At<'_> {
     fn lifecycle(&self) -> &crate::meta::CatalogLifecycle {
         &self.meta.lifecycle
     }
+    fn snapshot_meta(&self) -> DurableMeta {
+        let mut m = self.meta.clone();
+        m.visible_ts = self.visible_ts;
+        m
+    }
 }
 
 impl CatalogHistory {
@@ -133,13 +138,21 @@ impl CatalogHistory {
         };
         validate_meta(&view, &wrapped)?;
         self.current.apply(&wrapped);
-        let changed = match &record.change {
-            CatalogChange::CreateTable(def)
-            | CatalogChange::CreateTableWithIndexes { table: def, .. } => Some(def.id),
-            CatalogChange::AlterTable { table, .. } => Some(*table),
-            _ => None,
-        };
-        if let Some(t) = changed {
+        let mut touched: Vec<TableId> = Vec::new();
+        for op in record.change.ops() {
+            let changed = match op {
+                CatalogChange::CreateTable(def)
+                | CatalogChange::CreateTableWithIndexes { table: def, .. } => Some(def.id),
+                CatalogChange::AlterTable { table, .. } => Some(*table),
+                _ => None,
+            };
+            if let Some(t) = changed
+                && !touched.contains(&t)
+            {
+                touched.push(t);
+            }
+        }
+        for t in touched {
             let def = self.current.tables[&t].def.clone();
             self.versions.entry(t).or_default().push((ts, def));
         }
