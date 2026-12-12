@@ -1,0 +1,44 @@
+Captured 2026-12-12 at commit cfd70fca, release build, 4 vCPU / 15 GiB cloud container,
+reference PostgreSQL 16.15. Commands are in ../2026-12-12-claude.md#reproduction.
+
+== unique_index_backfill.py (excerpt; 13 of 26 rizzdb variants FAIL, PostgreSQL ok) ==
+FAIL rizz  storage=row     using=USING ORDERED prefill=1    reconnect=False first=('ok', 1) second=('err', '23505') dups=[(1, 2)]
+FAIL rizz  storage=column  using=-             prefill=500  reconnect=False first=('ok', 1) second=('err', '23505') dups=[(1, 2)]
+FAIL rizz  storage=row     using=USING ORDERED prefill=3    reconnect=True  first=('ok', 1) second=('ok', 1) update=('ok', 1) dups=[(1, 4)]
+ok   pg    storage=default using=-             prefill=3    reconnect=False first=('err', '23505') second=('err', '23505') dups=[]
+delay between CREATE UNIQUE INDEX ack and duplicate INSERT: 0 ms -> accepted, 1 ms -> accepted, 10 ms+ -> 23505
+pre-existing duplicates: CREATE UNIQUE INDEX -> 'CREATE INDEX' (success); 1 s later pg_indexes lists only the pkey
+
+== ddl_crash.py --attempts 25 --op drop ==
+  10  acked gone
+   1  unacked exists rows=1 unique_indexes=23/40
+   1  unacked exists rows=1 unique_indexes=30/40
+   3  unacked exists rows=1 unique_indexes=40/40
+  10  unacked gone
+== ddl_crash.py --attempts 30 --op truncate --seed 3 (3 s settle wait before counting) ==
+   4  acked exists rows=0 unique_indexes=40/40
+   1  unacked exists rows=0 unique_indexes=17/40
+   1  unacked exists rows=0 unique_indexes=33/40
+  20  unacked exists rows=0 unique_indexes=40/40
+   4  unacked exists rows=1 unique_indexes=40/40
+
+== server_liveness.py all ==
+regex-stack: result=('err', None) server_alive=False
+   log:  / thread 'rizzdb-conn-2' (4102) has overflowed its stack / fatal runtime error: stack overflow, aborting
+regex-cpu: statement_timeout=3s, cancel sent at 6s, still running at 20s=True result=[]
+copy-mem: limit=64 MiB sent=768 MiB rss 10 -> 787 MiB server_alive=True send_error=None
+copy-partial: (COPY outcome, rows left in table) = [('error: invalid value: COPY line 12001: "oops" is not a Int64', 10000), ('error: client aborts the COPY (CopyFail)', 10000)]
+   reconnect after fd exhaustion: connection failed: ... Connection refused
+accept-emfile: opened=80 sockets under RLIMIT_NOFILE=48, process_alive=True, accepts_again=False
+
+== txn_scaling.py ==
+rizzdb   n= 1000 inserts=  0.08s updates=  0.13s (0.13 ms/update)
+rizzdb   n= 2000 inserts=  0.16s updates=  0.41s (0.21 ms/update)
+rizzdb   n= 4000 inserts=  0.32s updates=  1.52s (0.38 ms/update)
+rizzdb   n= 8000 inserts=  0.57s updates=  4.70s (0.59 ms/update)
+postgres n= 8000 inserts=  0.62s updates=  0.82s (0.10 ms/update)
+
+== passing probes ==
+crash_bank.py --rounds 6 (row):              10,478 acked transfers, 6 SIGKILLs, 0 problems
+crash_bank.py --storage column --rounds 12:  12,436 acked transfers, 12 SIGKILLs, 0 problems
+iso_constraints.py (row and column):         33 of 34 scenarios ok; the failure is finding 1

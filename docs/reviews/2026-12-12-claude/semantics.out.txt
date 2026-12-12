@@ -1,0 +1,157 @@
+DIFF: SELECT 2147483647 + 1
+   rizz: ('ok', [(2147483648,)])
+   pg:   ('err', '22003', 'integer out of range')
+DIFF: SELECT 2147483647::int + 1::int
+   rizz: ('ok', [(2147483648,)])
+   pg:   ('err', '22003', 'integer out of range')
+DIFF: SELECT 32767::smallint + 1::smallint
+   rizz: ('ok', [(32768,)])
+   pg:   ('err', '22003', 'smallint out of range')
+DIFF: SELECT round(2.5), round(-2.5), round(3.5), round(2.5::float8), round(0.5::float8)
+   rizz: ('ok', [(Decimal('3'), Decimal('-3'), Decimal('4'), 3.0, 1.0)])
+   pg:   ('ok', [(Decimal('3'), Decimal('-3'), Decimal('4'), 2.0, 0.0)])
+DIFF: SELECT round(1.005, 2), round(123.456, -1), trunc(-1.7), ceil(-1.2), floor(-1.2)
+   rizz: ('err', '42601', 'invalid query: unknown scalar function "TRUNC"')
+   pg:   ('ok', [(Decimal('1.01'), Decimal('120'), Decimal('-1'), Decimal('-1'), Decimal('-2'))])
+DIFF: SELECT 'NaN'::float8 = 'NaN'::float8, 'NaN'::float8 > 1e308, 'Infinity'::float8 > 1
+   rizz: ('err', '22P02', 'invalid value: CAST to FLOAT produced non-finite value')
+   pg:   ('ok', [(True, True, True)])
+DIFF: SELECT ' 42 '::int, '+7'::int, '0x10'::int
+   rizz: ('err', '22P02', 'invalid value: invalid integer in CAST: "0x10"')
+   pg:   ('ok', [(42, 7, 16)])
+DIFF: SELECT 12345678901234567890.123456789 * 12345678901234567890.123456789
+   rizz: ('err', '22003', 'numeric overflow')
+   pg:   ('ok', [(Decimal('152415787532388367504953515625361987875.019051998750190521'),)])
+DIFF: SELECT avg(x) FROM (SELECT 1 AS x UNION ALL SELECT 2) t
+   rizz: ('ok', [(1.5,)])
+   pg:   ('ok', [(Decimal('1.5000000000000000'),)])
+DIFF: SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 1) t
+   rizz: ('err', '22003', 'numeric overflow')
+   pg:   ('ok', [(Decimal('9223372036854775808'),)])
+DIFF: SELECT length('héllo'), octet_length('héllo'), upper('straße'), lower('ÀÉ'), reverse('añb')
+   rizz: ('ok', [(5, 6, 'STRASSE', 'àé', 'bña')])
+   pg:   ('ok', [(5, 6, 'STRAßE', 'àé', 'bña')])
+DIFF: SELECT substring('hello' FROM 2 FOR -1)
+   rizz: ('ok', [('',)])
+   pg:   ('err', '22011', 'negative substring length not allowed')
+DIFF: SELECT chr(65), ascii('A'), initcap('hello world'), lpad('7', 3, '0'), rpad('7', 3, 'ab'), md5('a')
+   rizz: ('err', '42601', 'invalid query: unknown scalar function "CHR"')
+   pg:   ('ok', [('A', 65, 'Hello World', '007', '7ab', '0cc175b9c0f1b6a831c399e269772661')])
+DIFF: SELECT split_part('a,b,c', ',', 2), position('b' in 'abc'), char_length('abc'), to_hex(255)
+   rizz: ('err', '42601', 'invalid query: unknown scalar function "SPLIT_PART"')
+   pg:   ('ok', [('b', 2, 3, 'ff')])
+DIFF: SELECT 'abc'::varchar(2), 'abc'::char(5) || '|', 'ab  '::char(2) = 'ab'
+   rizz: ('ok', [('abc', 'abc|', False)])
+   pg:   ('ok', [('ab', 'abc|', True)])
+DIFF: SELECT '2024-02-29'::date + 1, '2024-03-01'::date - 1, '2024-03-01'::date - '2024-02-01'::date
+   rizz: ('err', '42601', 'invalid query: arithmetic Add requires numeric operands, found Some(Date) and Some(Int64)')
+   pg:   ('ok', [(datetime.date(2024, 3, 1), datetime.date(2024, 2, 29), 29)])
+DIFF: SELECT extract(year FROM '2024-02-29'::date), extract(dow FROM '2024-02-29'::date), extract(doy FROM '2024-12-31'::date), extract(epoch FROM '1970-01-02 00:00:00'::timestamp)
+   rizz: ('ok', [(2024.0, 4.0, 366.0, 86400.0)])
+   pg:   ('ok', [(Decimal('2024'), Decimal('4'), Decimal('366'), Decimal('86400.000000'))])
+DIFF: SELECT '2024-01-01'::date < '2024-01-01 00:00:01'::timestamp
+   rizz: ('err', '42601', 'invalid query: comparison of Date with Timestamp')
+   pg:   ('ok', [(True,)])
+DIFF: SELECT '2024-01-31'::timestamp::date, '2024-01-31 23:59:59'::timestamp::date
+   rizz: ('err', '22007', 'invalid datetime format: "2024-01-31" is not a timestamp (YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z|+00:00])')
+   pg:   ('ok', [(datetime.date(2024, 1, 31), datetime.date(2024, 1, 31))])
+DIFF: INSERT INTO t1 VALUES (5, 5, 'n', 0, false, 'NaN')
+   rizz: ('err', 'XX000', 'type mismatch in column 5')
+   pg:   ('ok', 1)
+DIFF: DELETE FROM t1 WHERE id = 5
+   rizz: ('ok', 0)
+   pg:   ('ok', 1)
+DIFF: SELECT a AS z FROM t1 GROUP BY z ORDER BY z
+   rizz: ('err', '42703', 'unknown column "z"')
+   pg:   ('ok', [(10,), (30,), (None,)])
+DIFF: SELECT 1 UNION SELECT 'a'
+   rizz: ('ok', [('1',), ('a',)])
+   pg:   ('err', '22P02', 'invalid input syntax for type integer: "a"')
+DIFF: SELECT 1 UNION SELECT 1.5 ORDER BY 1
+   rizz: ('ok', [(Decimal('1.0'),), (Decimal('1.5'),)])
+   pg:   ('ok', [(Decimal('1'),), (Decimal('1.5'),)])
+DIFF: UPDATE t1 SET a = (SELECT max(id) FROM t1) WHERE id = 2 RETURNING a
+   rizz: ('err', '42601', 'invalid query: subqueries are not allowed in UPDATE SET expression')
+   pg:   ('ok', [(4,)])
+DIFF: UPDATE t1 SET id = 100 WHERE id = 4
+   rizz: ('err', 'XX000', 'update of row RowId(3) in table 0 changes its primary key')
+   pg:   ('ok', 1)
+DIFF: SELECT id FROM t1 ORDER BY id
+   rizz: ('ok', [(1,), (2,), (3,), (4,)])
+   pg:   ('ok', [(1,), (2,), (3,), (100,)])
+DIFF: UPDATE t1 SET id = id + 1
+   rizz: ('err', 'XX000', 'update of row RowId(0) in table 0 changes its primary key')
+   pg:   ('ok', 4)
+DIFF: SELECT id FROM t1 ORDER BY id
+   rizz: ('ok', [(1,), (2,), (3,), (4,)])
+   pg:   ('ok', [(2,), (3,), (4,), (101,)])
+DIFF: DELETE FROM t1 WHERE a IS NULL RETURNING id
+   rizz: ('ok', [(1,), (2,)])
+   pg:   ('ok', [(2,)])
+DIFF: INSERT INTO t1 (id, b) SELECT id + 1000, b FROM t1 RETURNING id
+   rizz: ('ok', [(1003,), (1004,), (1051,), (1052,), (1053,), (1061,)])
+   pg:   ('ok', [(1004,), (1003,), (1101,), (1052,), (1051,), (1053,), (1061,)])
+DIFF: INSERT INTO t1 VALUES (70)
+   rizz: ('err', '42601', 'invalid query: INSERT expected 6 values, got 1')
+   pg:   ('ok', 1)
+DIFF: INSERT INTO t1 (id, a) VALUES (76, 2147483648)
+   rizz: ('ok', 1)
+   pg:   ('err', '22003', 'integer out of range')
+DIFF: SELECT id, a FROM t1 WHERE id >= 70 ORDER BY id
+   rizz: ('ok', [(76, 2147483648), (1003, None), (1004, None), (1051, None), (1052, None), (1053, None), (1061, None)])
+   pg:   ('ok', [(70, None), (101, 11), (1003, None), (1004, None), (1051, None), (1052, None), (1053, None), (1061, None), (1101, None)])
+DIFF: SELECT * FROM ck WHERE (a, b) = (1, 'b')
+   rizz: ('err', '42601', 'invalid query: expected RParen, found Some(Comma)')
+   pg:   ('ok', [(1, 'b', 2)])
+DIFF: SELECT * FROM ck WHERE (a, b) > (1, 'a') ORDER BY a, b
+   rizz: ('err', '42601', 'invalid query: expected RParen, found Some(Comma)')
+   pg:   ('ok', [(1, 'b', 2), (2, 'a', 3)])
+DIFF: ALTER TABLE ck DROP COLUMN a
+   rizz: ('err', 'XX000', 'invalid schema: a primary key column cannot be dropped')
+   pg:   ('ok', -1)
+DIFF: ALTER TABLE c1 DROP COLUMN u
+   rizz: ('err', 'XX000', 'column 1 of table 1 is used by an index')
+   pg:   ('ok', -1)
+DIFF: ALTER TABLE c1 DROP COLUMN k
+   rizz: ('err', '42601', 'invalid query: cannot drop column "k" because a CHECK constraint depends on it')
+   pg:   ('ok', -1)
+DIFF: WITH a AS (SELECT id FROM t1) SELECT count(*) FROM a x JOIN a y ON x.id = y.id
+   rizz: ('ok', [(13,)])
+   pg:   ('ok', [(15,)])
+DIFF: SELECT t.* FROM (SELECT 1 AS a, 2 AS b) t
+   rizz: ('err', '42601', 'invalid query: expected identifier, found Some(Star)')
+   pg:   ('ok', [(1, 2)])
+DIFF: SELECT count(*) FROM t1 WHERE id IN (SELECT id FROM t1 WHERE id IN (SELECT id FROM t1))
+   rizz: ('ok', [(13,)])
+   pg:   ('ok', [(15,)])
+DIFF: SELECT ('{"n": 1.50}'::jsonb ->> 'n')::numeric + 1
+   rizz: ('ok', [(Decimal('2.500000'),)])
+   pg:   ('ok', [(Decimal('2.50'),)])
+DIFF: SELECT id FROM t1 WHERE a = ANY (SELECT a FROM t1)
+   rizz: ('ok', [(3,), (4,), (51,), (52,), (53,), (61,), (76,)])
+   pg:   ('ok', [(4,), (3,), (101,), (52,), (51,), (53,), (61,)])
+DIFF: SELECT - - 1, 2 ^ 3, 2 * 3 + 4 * 5, 10 - 2 - 3, 2 - - 2, NOT true AND false, 1 + 2 || 'x'
+   rizz: ('err', '42601', "invalid query: unexpected character '^'")
+   pg:   ('ok', [(1, 8.0, 26, 5, 4, False, '3x')])
+DIFF: SELECT 5 & 3, 5 | 3, 5 # 3, ~5, 1 << 3, -8 >> 1
+   rizz: ('err', '42601', "invalid query: unexpected character '&'")
+   pg:   ('ok', [(1, 7, 6, -6, 8, -4)])
+DIFF: SELECT 'It''s', E'a\nb', $$dollar 'q'$$, U&'\0041'
+   rizz: ('err', '42601', "invalid query: expected parameter index after '$'")
+   pg:   ('ok', [("It's", 'a\nb', "dollar 'q'", 'A')])
+DIFF: SELECT "ID" FROM t1
+   rizz: ('ok', [(3,), (4,), (51,), (52,), (53,), (61,), (1003,), (1004,), (1051,), (1052,), (1053,), (1061,), (76,)])
+   pg:   ('err', '42703', 'column "ID" does not exist')
+DIFF: SELECT ID FROM T1 WHERE Id = 3
+   rizz: ('err', '42P01', 'unknown table "T1"')
+   pg:   ('ok', [(3,)])
+DIFF: CREATE TABLE "Mixed" ("Col" int, col int)
+   rizz: ('err', '42601', 'invalid query: duplicate column name "col"')
+   pg:   ('ok', -1)
+DIFF: INSERT INTO "Mixed" VALUES (1, 2)
+   rizz: ('err', '42P01', 'unknown table "Mixed"')
+   pg:   ('ok', 1)
+DIFF: SELECT "Col", col, COL FROM "Mixed"
+   rizz: ('err', '42P01', 'unknown table "Mixed"')
+   pg:   ('ok', [(1, 2, 2)])
+232 statements, 52 differences

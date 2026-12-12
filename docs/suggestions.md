@@ -29,3 +29,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-12 (review-2026-12-12-claude): records.py issue new cannot take the Goal text, so filing five review P0s meant creating placeholders and patching each file by script; an optional --goal-file (or stdin) would make review filing one step.
