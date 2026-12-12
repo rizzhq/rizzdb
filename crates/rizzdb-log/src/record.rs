@@ -53,6 +53,9 @@ impl Record {
                     CatalogChange::IndexFailed { index, reason } => {
                         format!("index {index} failed: {reason}")
                     }
+                    CatalogChange::Batch(ops) => {
+                        format!("catalog batch ({} op(s))", ops.len())
+                    }
                 };
                 format!("catalog record at commit_ts {} ({change})", c.commit_ts)
             }
@@ -160,4 +163,19 @@ pub enum CatalogChange {
         /// The change.
         change: rizzdb_core::SchemaChange,
     },
+    /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL
+    /// frame at one `commit_ts` and one `catalog_version` (change tag 12, catalog record version
+    /// 7; ADR-0012 amendment). Nested `Batch` variants are forbidden.
+    Batch(Vec<CatalogChange>),
+}
+
+impl CatalogChange {
+    /// Returns the slice of atomic catalog operations carried by this change (the batch's inner
+    /// slice for [`CatalogChange::Batch`], or a 1-element slice of `self` otherwise).
+    pub fn ops(&self) -> &[CatalogChange] {
+        match self {
+            CatalogChange::Batch(ops) => ops.as_slice(),
+            other => std::slice::from_ref(other),
+        }
+    }
 }

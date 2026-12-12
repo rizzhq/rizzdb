@@ -127,6 +127,9 @@ impl CatalogView for DurableState {
     fn lifecycle(&self) -> &CatalogLifecycle {
         &self.lifecycle
     }
+    fn snapshot_meta(&self) -> DurableMeta {
+        self.meta()
+    }
 }
 
 impl DurableState {
@@ -241,30 +244,35 @@ impl DurableState {
             }
             Record::Catalog(c) => {
                 self.catalog_version = c.catalog_version;
-                match &c.change {
-                    CatalogChange::CreateTable(def) => {
-                        self.tables.insert(def.id, TableState::new(def.clone(), ts));
-                    }
-                    CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                        self.tables
-                            .insert(table.id, TableState::new(table.clone(), ts));
-                        for idx in indexes {
-                            self.indexes.insert(idx.id, (idx.clone(), ts));
-                            if idx.is_ordered() {
-                                self.lifecycle.index_ready.insert(idx.id, ts);
+                for op in c.change.ops() {
+                    match op {
+                        CatalogChange::CreateTable(def) => {
+                            self.tables.insert(def.id, TableState::new(def.clone(), ts));
+                        }
+                        CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                            self.tables
+                                .insert(table.id, TableState::new(table.clone(), ts));
+                            for idx in indexes {
+                                self.indexes.insert(idx.id, (idx.clone(), ts));
+                                if idx.is_ordered() {
+                                    self.lifecycle.index_ready.insert(idx.id, ts);
+                                }
                             }
                         }
-                    }
-                    CatalogChange::CreateIndex(def) => {
-                        self.indexes.insert(def.id, (def.clone(), ts));
-                    }
-                    CatalogChange::AlterTable { table, change } => {
-                        let t = self.tables.get_mut(table).expect("validated table");
-                        t.def = crate::meta::altered(&t.def, change, ts, c.catalog_version);
-                    }
-                    change => {
-                        let applied = self.lifecycle.apply(change, ts);
-                        debug_assert!(applied, "a lifecycle change");
+                        CatalogChange::CreateIndex(def) => {
+                            self.indexes.insert(def.id, (def.clone(), ts));
+                        }
+                        CatalogChange::AlterTable { table, change } => {
+                            let t = self.tables.get_mut(table).expect("validated table");
+                            t.def = crate::meta::altered(&t.def, change, ts, c.catalog_version);
+                        }
+                        CatalogChange::Batch(_) => {
+                            unreachable!("nested CatalogChange::Batch rejected by validate_meta")
+                        }
+                        change => {
+                            let applied = self.lifecycle.apply(change, ts);
+                            debug_assert!(applied, "a lifecycle change");
+                        }
                     }
                 }
             }

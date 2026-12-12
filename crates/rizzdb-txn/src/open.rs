@@ -90,106 +90,112 @@ impl EngineInner {
         // The catalog in DDL order, with the versions and timestamps of the history.
         let mut store = CatalogSnapshot::default();
         for r in history.records() {
-            match &r.change {
-                CatalogChange::CreateTable(def) => {
-                    let entry = CatalogEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        def: def.clone(),
-                    };
-                    if let Some(authority) = authorities.remove(&def.id) {
-                        store.add_table(entry, authority);
-                    } else {
-                        assert!(
-                            meta.lifecycle.table_dropped.contains_key(&def.id),
-                            "engine bug: live table {} of the history has no authority",
-                            def.id
-                        );
-                        store.catalog.add_table(entry);
-                    }
-                }
-                CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                    let entry = CatalogEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        def: table.clone(),
-                    };
-                    if let Some(authority) = authorities.remove(&table.id) {
-                        store.add_table(entry, authority);
-                    } else {
-                        assert!(
-                            meta.lifecycle.table_dropped.contains_key(&table.id),
-                            "engine bug: live table {} of the history has no authority",
-                            table.id
-                        );
-                        store.catalog.add_table(entry);
-                    }
-                    for idx in indexes {
-                        store.catalog.add_index(IndexEntry {
+            for op in r.change.ops() {
+                match op {
+                    CatalogChange::CreateTable(def) => {
+                        let entry = CatalogEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            def: idx.clone(),
-                        });
-                        if idx.is_ordered() {
-                            store.catalog.add_lifecycle(LifecycleEntry {
-                                commit_ts: r.commit_ts,
-                                version: r.catalog_version,
-                                change: Lifecycle::IndexReady(idx.id),
-                            });
+                            def: def.clone(),
+                        };
+                        if let Some(authority) = authorities.remove(&def.id) {
+                            store.add_table(entry, authority);
+                        } else {
+                            assert!(
+                                meta.lifecycle.table_dropped.contains_key(&def.id),
+                                "engine bug: live table {} of the history has no authority",
+                                def.id
+                            );
+                            store.catalog.add_table(entry);
                         }
                     }
-                }
-                CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
-                    commit_ts: r.commit_ts,
-                    version: r.catalog_version,
-                    def: def.clone(),
-                }),
-                // The table's definition from this record on.
-                CatalogChange::AlterTable { table, .. } => {
-                    let (def, _) = history
-                        .table_at(*table, r.commit_ts)
-                        .expect("engine bug: an altered table of the history");
-                    store.catalog.add_table(CatalogEntry {
+                    CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                        let entry = CatalogEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            def: table.clone(),
+                        };
+                        if let Some(authority) = authorities.remove(&table.id) {
+                            store.add_table(entry, authority);
+                        } else {
+                            assert!(
+                                meta.lifecycle.table_dropped.contains_key(&table.id),
+                                "engine bug: live table {} of the history has no authority",
+                                table.id
+                            );
+                            store.catalog.add_table(entry);
+                        }
+                        for idx in indexes {
+                            store.catalog.add_index(IndexEntry {
+                                commit_ts: r.commit_ts,
+                                version: r.catalog_version,
+                                def: idx.clone(),
+                            });
+                            if idx.is_ordered() {
+                                store.catalog.add_lifecycle(LifecycleEntry {
+                                    commit_ts: r.commit_ts,
+                                    version: r.catalog_version,
+                                    change: Lifecycle::IndexReady(idx.id),
+                                });
+                            }
+                        }
+                    }
+                    CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
                         commit_ts: r.commit_ts,
                         version: r.catalog_version,
                         def: def.clone(),
-                    });
+                    }),
+                    // The table's definition from this record on.
+                    CatalogChange::AlterTable { table, .. } => {
+                        let (def, _) = history
+                            .table_at(*table, r.commit_ts)
+                            .expect("engine bug: an altered table of the history");
+                        store.catalog.add_table(CatalogEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            def: def.clone(),
+                        });
+                    }
+                    // Readiness and drops (ADR-0030). The representation of a dropped index is
+                    // never built (`DurableMeta::bitmap_indexes`).
+                    CatalogChange::IndexReady { index } => {
+                        store.catalog.add_lifecycle(LifecycleEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            change: Lifecycle::IndexReady(*index),
+                        })
+                    }
+                    CatalogChange::IndexFailed { index, reason } => {
+                        store.catalog.add_lifecycle(LifecycleEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            change: Lifecycle::IndexFailed(
+                                *index,
+                                std::sync::Arc::from(reason.as_str()),
+                            ),
+                        })
+                    }
+                    CatalogChange::DropIndex { index } => {
+                        store.catalog.add_lifecycle(LifecycleEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            change: Lifecycle::DropIndex(*index),
+                        })
+                    }
+                    CatalogChange::DropTable { table } => {
+                        store.catalog.add_lifecycle(LifecycleEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            change: Lifecycle::DropTable(*table),
+                        });
+                        store.tables.remove(table);
+                    }
+                    // The format of a history with a projection's change (payload 5) is refused at
+                    // its manifest (v6), and payload 6 has no such change.
+                    other => {
+                        unreachable!("engine bug: catalog change {other:?} has no engine form")
+                    }
                 }
-                // Readiness and drops (ADR-0030). The representation of a dropped index is
-                // never built (`DurableMeta::bitmap_indexes`).
-                CatalogChange::IndexReady { index } => {
-                    store.catalog.add_lifecycle(LifecycleEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        change: Lifecycle::IndexReady(*index),
-                    })
-                }
-                CatalogChange::IndexFailed { index, reason } => {
-                    store.catalog.add_lifecycle(LifecycleEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        change: Lifecycle::IndexFailed(
-                            *index,
-                            std::sync::Arc::from(reason.as_str()),
-                        ),
-                    })
-                }
-                CatalogChange::DropIndex { index } => store.catalog.add_lifecycle(LifecycleEntry {
-                    commit_ts: r.commit_ts,
-                    version: r.catalog_version,
-                    change: Lifecycle::DropIndex(*index),
-                }),
-                CatalogChange::DropTable { table } => {
-                    store.catalog.add_lifecycle(LifecycleEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        change: Lifecycle::DropTable(*table),
-                    });
-                    store.tables.remove(table);
-                }
-                // The format of a history with a projection's change (payload 5) is refused at
-                // its manifest (v6), and payload 6 has no such change.
-                other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
             }
         }
         debug_assert!(

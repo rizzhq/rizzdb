@@ -6,6 +6,7 @@ created: 2026-10-31
 superseded-in-part-by: [ADR-0036]
 amended-by: [ADR-0018, ADR-0020, ADR-0022, ADR-0029, ADR-0030, ADR-0035, ADR-0038]
 note: "amended in Phase 29a (another format is `UnsupportedFormat`)"
+issues: [ISS-ef80]
 ---
 
 # ADR-0012 — Catalog durability, DDL and the manifest
@@ -133,3 +134,18 @@ The Amendment note (Phase 19)'s "`open` fails with `Unsupported`" no longer hold
 of another format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`
 (format byte 0 only when CRC-valid), and `create` says `DatabaseExists` for an older one
 ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR-0036 and ADR-0018).
+
+### 2026-12-12, ISS-ef80
+
+Multi-step DDL operations (`DROP TABLE` with indexes, `TRUNCATE`, and future transactional DDL
+batches) now commit as a single atomic WAL catalog record (`CatalogChange::Batch(Vec<CatalogChange>)`,
+change tag `12`, `CATALOG_KIND_VERSION_7 = 7`) carrying one `commit_ts`, one `catalog_version`, and
+one CRC32C frame. Previously `drop_table` and `truncate_table` appended multiple independent WAL
+frames and fsynced once, allowing a crash, `SIGKILL`, or WAL segment rollover mid-sequence to replay
+a prefix that left a table missing some of its `UNIQUE` indexes (and allowing a mid-sequence
+`TransactionTooLarge` to leave unpublished records in the WAL buffer).
+
+`Batch` is non-empty, disallows nested `Batch` entries, validates each sub-operation sequentially
+against an incrementally updated catalog view, and replays all-or-nothing during recovery. Single-op
+DDL records keep versions `1..=6` unchanged.
+
