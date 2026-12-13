@@ -2,6 +2,9 @@
 
 **One database for OLTP, analytics, and search — PostgreSQL wire-compatible.**
 
+One MVCC core, per-table row or column storage, built-in BM25 search and faceted bitmaps — no
+Elasticsearch, no ClickHouse, no CDC lag.
+
 > **Status: experimental, not production-ready.** There is no stable on-disk format or API yet
 > (older database directories are refused at open). See [docs/roadmap.md](docs/roadmap.md) for
 > current status and planned work.
