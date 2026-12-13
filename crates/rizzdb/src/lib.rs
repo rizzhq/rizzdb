@@ -490,11 +490,11 @@ impl Database {
     where
         I: IntoIterator<Item = Vec<Value>>,
     {
-        let (table_id, def) = {
+        let (table_id, cat_ver, def) = {
             let tx = self.engine.begin_read_only();
             let id = tx.table(table)?;
             let def = tx.table_def(id)?;
-            (id, def)
+            (id, tx.snapshot().catalog_version, def)
         };
         if !def.constraints.foreign_keys.is_empty() {
             if mode == BulkLoadMode::DirectOnly {
@@ -573,9 +573,10 @@ impl Database {
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
 
         if all_live && !has_checks && !has_bounds {
-            self.engine.bulk_load_with_mode(
+            self.engine.bulk_load_try_with_mode_checked(
                 table_id,
-                rows.into_iter().map(rizzdb_core::Row::new),
+                Some(cat_ver),
+                rows.into_iter().map(|v| Ok(rizzdb_core::Row::new(v))),
                 mode,
             )
         } else {
@@ -603,8 +604,12 @@ impl Database {
                 }
                 Ok(row)
             };
-            self.engine
-                .bulk_load_try_with_mode(table_id, rows.into_iter().map(map_row), mode)
+            self.engine.bulk_load_try_with_mode_checked(
+                table_id,
+                Some(cat_ver),
+                rows.into_iter().map(map_row),
+                mode,
+            )
         }
     }
 
@@ -1095,7 +1100,8 @@ impl Connection {
     /// (`CHECKPOINT`, `COMPACT`) are rejected inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         let engine = self.engine()?;
-        let first_word = sql.split_whitespace().next().unwrap_or("");
+        let stripped = strip_leading_sql_comments(sql);
+        let first_word = stripped.split_whitespace().next().unwrap_or("");
         let first_word = first_word.trim_end_matches(';');
         if first_word.eq_ignore_ascii_case("BEGIN")
             || first_word.eq_ignore_ascii_case("START")
@@ -1344,6 +1350,41 @@ impl<'a> NamedRow<'a> {
             other => Err(Error::InvalidQuery {
                 message: format!("column {name:?} is not Json: {other:?}"),
             }),
+        }
+    }
+}
+
+/// Strips leading ASCII whitespace, `-- ...` line comments, and `/* ... */` (including nested)
+/// block comments from `sql` so control-command detection handles commented statements cleanly.
+fn strip_leading_sql_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => sql = &rest[idx + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            let bytes = rest.as_bytes();
+            let mut i = 0;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return sql;
+            }
+            sql = &rest[i..];
+        } else {
+            return sql;
         }
     }
 }

@@ -3141,7 +3141,9 @@ fn pgwire_portal_params_budget_guc_savepoint_and_saturated_cancel() {
     let mut c = PgClient::connect(addr, false);
     let (pid, secret_key) = c.backend_key.expect("BackendKeyData");
 
-    // 1. Bind decoded parameters are metered under QueryMemoryPool and released on Close.
+    // 1. Bind decoded parameters are metered under QueryMemoryPool and released on Close
+    //    (multi-Sync portals live inside an explicit transaction block per PostgreSQL protocol).
+    assert!(c.query("BEGIN").errors.is_empty());
     let mut parse_body = Vec::new();
     parse_body.extend_from_slice(b"s1\0SELECT $1::text\0");
     parse_body.extend_from_slice(&0_i16.to_be_bytes());
@@ -3169,12 +3171,7 @@ fn pgwire_portal_params_budget_guc_savepoint_and_saturated_cancel() {
     };
     assert!(send_bind(&mut c, "p1", &big_param).errors.is_empty());
     assert!(send_bind(&mut c, "p2", &big_param).errors.is_empty());
-    // 3rd 200 KiB portal exceeds 512 KiB QueryMemoryPool and fails with 53200.
-    let oom = send_bind(&mut c, "p3", &big_param);
-    assert_eq!(oom.errors.len(), 1, "{oom:?}");
-    assert_eq!(oom.errors[0].0, "53200", "{oom:?}");
-
-    // Close p1 & p2 -> reservation released, binding p3 succeeds.
+    // Close p1 & p2 -> reservation released, binding p3 & p4 succeeds.
     for p in ["p1", "p2"] {
         let mut close = vec![b'P'];
         close.extend_from_slice(p.as_bytes());
@@ -3185,12 +3182,12 @@ fn pgwire_portal_params_budget_guc_savepoint_and_saturated_cancel() {
     c.stream.flush().unwrap();
     assert!(c.read_until_ready().errors.is_empty());
     assert!(send_bind(&mut c, "p3", &big_param).errors.is_empty());
-    let mut close_p3 = vec![b'P'];
-    close_p3.extend_from_slice(b"p3\0");
-    c.send_msg(b'C', &close_p3);
-    c.send_msg(b'S', &[]);
-    c.stream.flush().unwrap();
-    assert!(c.read_until_ready().errors.is_empty());
+    assert!(send_bind(&mut c, "p4", &big_param).errors.is_empty());
+    // 3rd simultaneous 200 KiB portal exceeds 512 KiB QueryMemoryPool and fails with 53200.
+    let oom = send_bind(&mut c, "p5", &big_param);
+    assert_eq!(oom.errors.len(), 1, "{oom:?}");
+    assert_eq!(oom.errors[0].0, "53200", "{oom:?}");
+    assert!(c.query("ROLLBACK").errors.is_empty());
 
     // 2. Session GUC string values exceeding 4 KiB are rejected cleanly.
     let huge_guc = "a".repeat(5000);
@@ -3612,6 +3609,382 @@ fn pgwire_ident_length_prepared_param_budget_and_copy_crlf() {
         assert!(
             !r.errors.is_empty(),
             "expected COPY QUOTE/ESCAPE CR/LF rejection for {bad_opt}: {r:?}"
+        );
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_round4_server_hardening() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 0. Embedded Connection::execute strips leading SQL comments before control commands.
+    {
+        let mut conn = db.connect();
+        conn.execute("/* start */ BEGIN").unwrap();
+        conn.execute("CREATE TABLE emb_c (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute("-- abort\n/* nested /* block */ */ ROLLBACK")
+            .unwrap();
+        assert!(conn.query("SELECT * FROM emb_c").is_err());
+    }
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1a. Suspended portal created outside explicit BEGIN is destroyed on Sync.
+    assert!(
+        c.query("CREATE TABLE p_sync (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("INSERT INTO p_sync VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .errors
+            .is_empty()
+    );
+    {
+        let mut parse = Vec::new();
+        parse.extend_from_slice(b"s_sync\0SELECT id, v FROM p_sync ORDER BY id\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        let mut bind = Vec::new();
+        bind.extend_from_slice(b"p_sync\0s_sync\0");
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'B', &bind);
+        let mut exec = Vec::new();
+        exec.extend_from_slice(b"p_sync\0");
+        exec.extend_from_slice(&1_i32.to_be_bytes());
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+
+        let mut saw_suspended = false;
+        let ready_status = loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b's' => saw_suspended = true,
+                b'E' => panic!("unexpected error: {}", String::from_utf8_lossy(&body)),
+                b'Z' => break body[0],
+                _ => {}
+            }
+        };
+        assert!(saw_suspended, "expected PortalSuspended");
+        assert_eq!(ready_status, b'I');
+
+        // Re-executing p_sync after Sync must fail because portals outside BEGIN do not survive Sync.
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        let mut saw_err = String::new();
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => saw_err = String::from_utf8_lossy(&body).into_owned(),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_err.contains("does not exist"),
+            "expected portal cleared on Sync, got: {saw_err:?}"
+        );
+    }
+
+    // 1b. Inside explicit BEGIN, accumulated suspended portal results exceeding the 16 MiB
+    //     per-connection ceiling are rejected with SQLSTATE 53200 without starving other connections.
+    assert!(
+        c.query("CREATE TABLE p_big (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+    let payload = "x".repeat(600 * 1024);
+    for i in 0..2 {
+        let r = c.query(&format!(
+            "INSERT INTO p_big VALUES ({i}, '{i:04}_{payload}')"
+        ));
+        assert!(r.errors.is_empty(), "{r:?}");
+    }
+    assert!(c.query("BEGIN").errors.is_empty());
+    {
+        let mut parse = Vec::new();
+        parse.extend_from_slice(b"s_big\0SELECT id, v FROM p_big\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => panic!("unexpected parse error: {}", String::from_utf8_lossy(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        let mut hit_cap = false;
+        for i in 0..20 {
+            let pname = format!("p_big_{i}");
+            let mut bind = Vec::new();
+            bind.extend_from_slice(pname.as_bytes());
+            bind.extend_from_slice(b"\0s_big\0");
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            c.send_msg(b'B', &bind);
+            let mut exec = Vec::new();
+            exec.extend_from_slice(pname.as_bytes());
+            exec.push(0);
+            exec.extend_from_slice(&1_i32.to_be_bytes());
+            c.send_msg(b'E', &exec);
+            c.send_msg(b'S', &[]);
+            c.stream.flush().unwrap();
+            let mut saw_err = None;
+            loop {
+                let (tag, body) = c.read_msg();
+                match tag {
+                    b'E' => saw_err = Some(String::from_utf8_lossy(&body).into_owned()),
+                    b'Z' => break,
+                    _ => {}
+                }
+            }
+            if let Some(err) = saw_err {
+                assert!(
+                    err.contains("53200") || err.contains("memory budget"),
+                    "expected 53200 per-connection portal result ceiling error, got {err:?}"
+                );
+                hit_cap = true;
+                break;
+            }
+        }
+        assert!(
+            hit_cap,
+            "expected MAX_PORTAL_RESULT_BYTES_PER_CONN rejection across accumulated portals"
+        );
+    }
+    assert!(c.query("ROLLBACK").errors.is_empty());
+
+    // 2. Extended Query error followed by Flush ('H') without Sync must flush ErrorResponse
+    //    immediately rather than deadlocking the client.
+    {
+        c.stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut parse = Vec::new();
+        parse.extend_from_slice(b"\0SELECT * FROM nonexistent_flush_tbl\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        let mut bind = Vec::new();
+        bind.extend_from_slice(b"\0\0");
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'B', &bind);
+        c.send_msg(b'D', b"P\0");
+        let mut exec = Vec::new();
+        exec.push(0);
+        exec.extend_from_slice(&0_i32.to_be_bytes());
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'H', &[]);
+        c.stream.flush().unwrap();
+
+        let mut saw_err = false;
+        for _ in 0..8 {
+            let (tag, _) = c.read_msg();
+            if tag == b'E' {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_err,
+            "expected ErrorResponse immediately after Flush without Sync"
+        );
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        let (tag, body) = c.read_msg();
+        assert_eq!(tag, b'Z');
+        assert_eq!(body[0], b'I');
+        c.stream.set_read_timeout(None).unwrap();
+    }
+
+    // 3. Autocommit COPY ... FROM STDIN detects concurrent ALTER TABLE RENAME COLUMN TOCTOU
+    //    between CopyInResponse and CopyDone and aborts with SQLSTATE 40001 across row and column.
+    let mut c2 = PgClient::connect(handle.local_addr(), false);
+    for storage in ["row", "column"] {
+        let tbl = format!("cp_toctou_{storage}");
+        assert!(
+            c.query(&format!(
+                "CREATE TABLE {tbl} (id INT PRIMARY KEY, a TEXT, b TEXT) WITH (storage = '{storage}')"
+            ))
+            .errors
+            .is_empty()
+        );
+        let mut q = format!("COPY {tbl} (id, a, b) FROM STDIN").into_bytes();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.stream.flush().unwrap();
+        let (tag, _) = c.read_msg();
+        assert_eq!(tag, b'G', "{storage}: expected CopyInResponse");
+
+        // Swap columns a <-> b on a second session while COPY-IN is open.
+        assert!(
+            c2.query(&format!("ALTER TABLE {tbl} RENAME COLUMN a TO tmp_col"))
+                .errors
+                .is_empty()
+        );
+        assert!(
+            c2.query(&format!("ALTER TABLE {tbl} RENAME COLUMN b TO a"))
+                .errors
+                .is_empty()
+        );
+        assert!(
+            c2.query(&format!("ALTER TABLE {tbl} RENAME COLUMN tmp_col TO b"))
+                .errors
+                .is_empty()
+        );
+
+        c.send_msg(b'd', b"1\talpha\tbeta\n");
+        c.send_msg(b'c', &[]);
+        c.stream.flush().unwrap();
+
+        let mut saw_err = String::new();
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => saw_err = String::from_utf8_lossy(&body).into_owned(),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_err.contains("40001"),
+            "{storage}: expected SQLSTATE 40001 on schema-drift COPY, got {saw_err:?}"
+        );
+        let check = c2.query(&format!("SELECT COUNT(*) FROM {tbl}"));
+        assert!(check.errors.is_empty(), "{check:?}");
+        assert_eq!(check.rows, vec![vec![Some("0".to_owned())]]);
+    }
+    c2.terminate();
+
+    // 4. Re-parsing unnamed statement "" after Bind("p_keep", "") must not redirect p_keep.
+    assert!(
+        c.query("CREATE TABLE pt_snap (id INT PRIMARY KEY)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("INSERT INTO pt_snap VALUES (1), (2)")
+            .errors
+            .is_empty()
+    );
+    {
+        let mut p1 = Vec::new();
+        p1.extend_from_slice(b"\0SELECT id FROM pt_snap ORDER BY id\0");
+        p1.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &p1);
+        let mut bind = Vec::new();
+        bind.extend_from_slice(b"p_keep\0\0");
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'B', &bind);
+        // Overwrite unnamed statement "" with DELETE before Describing/Executing p_keep.
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(b"\0DELETE FROM pt_snap\0");
+        p2.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &p2);
+        c.send_msg(b'D', b"Pp_keep\0");
+        let mut exec = Vec::new();
+        exec.extend_from_slice(b"p_keep\0");
+        exec.extend_from_slice(&0_i32.to_be_bytes());
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+
+        let mut saw_row_desc = false;
+        let mut data_rows = 0usize;
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'T' => saw_row_desc = true,
+                b'D' => data_rows += 1,
+                b'E' => panic!("unexpected error: {}", String::from_utf8_lossy(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(saw_row_desc, "expected RowDescription for p_keep");
+        assert_eq!(data_rows, 2, "expected p_keep to run original SELECT");
+        let cnt = c.query("SELECT COUNT(*) FROM pt_snap");
+        assert_eq!(cnt.rows, vec![vec![Some("2".to_owned())]]);
+    }
+
+    // 5. Leading SQL comments before BEGIN/ROLLBACK work in Extended Query Parse.
+    {
+        let mut p_begin = Vec::new();
+        p_begin.extend_from_slice(b"\0/* c */ BEGIN\0");
+        p_begin.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &p_begin);
+        let mut bind = Vec::new();
+        bind.extend_from_slice(b"\0\0");
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        bind.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'B', &bind);
+        let mut exec = Vec::new();
+        exec.push(0);
+        exec.extend_from_slice(&0_i32.to_be_bytes());
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        let ready = loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => panic!("unexpected error: {}", String::from_utf8_lossy(&body)),
+                b'Z' => break body[0],
+                _ => {}
+            }
+        };
+        assert_eq!(ready, b'T', "expected explicit txn after /* c */ BEGIN");
+
+        // Abort the transaction, then recover using commented ROLLBACK via Parse.
+        let err = c.query("SELECT 1 / 0");
+        assert!(!err.errors.is_empty());
+
+        let mut p_rb = Vec::new();
+        p_rb.extend_from_slice(b"\0-- recover\n/* a /* b */ c */ ROLLBACK\0");
+        p_rb.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &p_rb);
+        c.send_msg(b'B', &bind);
+        c.send_msg(b'E', &exec);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+        let ready_after = loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => panic!("unexpected error: {}", String::from_utf8_lossy(&body)),
+                b'Z' => break body[0],
+                _ => {}
+            }
+        };
+        assert_eq!(
+            ready_after, b'I',
+            "expected idle txn after commented ROLLBACK"
         );
     }
 

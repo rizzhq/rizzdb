@@ -547,6 +547,7 @@ impl<'a> CopySqlParser<'a> {
 /// Resolved target table and column mapping validated before emitting `CopyInResponse`.
 struct ResolvedCopyTarget {
     table_id: TableId,
+    catalog_version: rizzdb_core::CatalogVersion,
     def: TableDef,
     target_slots: Vec<ColumnId>,
     row_defaults: Vec<Value>,
@@ -558,15 +559,15 @@ fn resolve_copy_target(
     txn: Option<&OwnedTxn>,
     spec: &CopySpec,
 ) -> Result<ResolvedCopyTarget> {
-    let (table_id, def) = if let Some(tx) = txn {
+    let (table_id, catalog_version, def) = if let Some(tx) = txn {
         let tid = tx.table(&spec.table)?;
         let def = tx.table_def(tid)?;
-        (tid, def)
+        (tid, tx.snapshot().catalog_version, def)
     } else {
         let ro = engine.begin_read_only();
         let tid = ro.table(&spec.table)?;
         let def = ro.table_def(tid)?;
-        (tid, def)
+        (tid, ro.snapshot().catalog_version, def)
     };
 
     let target_slots: Vec<ColumnId> = match &spec.columns {
@@ -608,6 +609,7 @@ fn resolve_copy_target(
 
     Ok(ResolvedCopyTarget {
         table_id,
+        catalog_version,
         def,
         target_slots,
         row_defaults,
@@ -754,6 +756,13 @@ pub(crate) fn handle_copy_from_stdin(
                 Ok(0)
             } else {
                 let mut tx = session.begin()?;
+                if tx.snapshot().catalog_version != target.catalog_version {
+                    drop(prefix_res);
+                    drop(tx);
+                    return Err(Error::SchemaChanged {
+                        table: target.table_id,
+                    });
+                }
                 let count = prefix.len();
                 let mut insert_err = None;
                 for row in prefix {
@@ -774,21 +783,33 @@ pub(crate) fn handle_copy_from_stdin(
         } else {
             let chained = prefix.into_iter().map(Ok).chain(&mut wire_iter);
             let res = engine
-                .bulk_load_try_with_mode(target.table_id, chained, BulkLoadMode::Atomic)
+                .bulk_load_try_with_mode_checked(
+                    target.table_id,
+                    Some(target.catalog_version),
+                    chained,
+                    BulkLoadMode::Atomic,
+                )
                 .map(|r| r.rows);
             drop(prefix_res);
             res
         }
     } else {
         let mut tx = session.begin()?;
-        match insert_with_fks(&mut tx, &mut wire_iter) {
-            Ok(count) => {
-                tx.commit()?;
-                Ok(count)
-            }
-            Err(err) => {
-                drop(tx);
-                Err(err)
+        if tx.snapshot().catalog_version != target.catalog_version {
+            drop(tx);
+            Err(Error::SchemaChanged {
+                table: target.table_id,
+            })
+        } else {
+            match insert_with_fks(&mut tx, &mut wire_iter) {
+                Ok(count) => {
+                    tx.commit()?;
+                    Ok(count)
+                }
+                Err(err) => {
+                    drop(tx);
+                    Err(err)
+                }
             }
         }
     };
