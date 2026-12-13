@@ -4132,10 +4132,13 @@ fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
         );
     }
 
-    // 3. COPY ... FROM STDIN with out-of-order 100 KiB primary keys (~1.6 MiB > DIRECT_BULK_MIN_BYTES
-    //    and > 1 MiB key_buf_cap under 4 MiB QueryMemoryPool) succeeds via external key spilling,
-    //    and cross-spill duplicate PKs fail cleanly with 23505 across both row and column storage.
-    let pad = "k".repeat(100 * 1024);
+    // 3. COPY ... FROM STDIN with out-of-order 15 KiB primary keys (110 rows, ~1.65 MiB >
+    //    DIRECT_BULK_MIN_BYTES and > 1 MiB key_buf_cap under 4 MiB QueryMemoryPool, within
+    //    MAX_ENCODED_KEY_BYTES = 16 KiB) succeeds via external key spilling, and cross-spill
+    //    duplicate PKs fail cleanly with 23505 across both row and column storage.
+    let pad = "k".repeat(15 * 1024);
+    const SPILL_ROWS: i64 = 110;
+    let expected_sum = SPILL_ROWS * (SPILL_ROWS - 1) / 2;
     for storage in ["row", "column"] {
         let tbl = format!("cp_spill_{storage}");
         assert!(
@@ -4151,8 +4154,8 @@ fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
         c.stream.flush().unwrap();
         assert_eq!(c.read_msg().0, b'G');
 
-        for i in 0..16_i64 {
-            let perm = (i * 5 + 3) % 16;
+        for i in 0..SPILL_ROWS {
+            let perm = (i * 7 + 3) % SPILL_ROWS;
             let line = format!("pk_{perm:04}_{pad}\t{perm}\n");
             c.send_msg(b'd', line.as_bytes());
         }
@@ -4175,7 +4178,10 @@ fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
         assert!(cnt.errors.is_empty(), "{cnt:?}");
         assert_eq!(
             cnt.rows,
-            vec![vec![Some("16".to_owned()), Some("120".to_owned())]]
+            vec![vec![
+                Some(SPILL_ROWS.to_string()),
+                Some(expected_sum.to_string())
+            ]]
         );
 
         // Cross-spill duplicate PK in COPY must fail with 23505 and commit 0 rows.
@@ -4193,8 +4199,8 @@ fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
         c.stream.flush().unwrap();
         assert_eq!(c.read_msg().0, b'G');
 
-        for i in 0..16_i64 {
-            let key_idx = if i == 15 { 0 } else { i };
+        for i in 0..SPILL_ROWS {
+            let key_idx = if i == SPILL_ROWS - 1 { 0 } else { i };
             let line = format!("dk_{key_idx:04}_{pad}\t{i}\n");
             c.send_msg(b'd', line.as_bytes());
         }

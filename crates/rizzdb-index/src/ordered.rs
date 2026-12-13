@@ -94,6 +94,27 @@ impl OrderedIx {
     pub fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
         Key::encode_index(&self.cols, &self.tuple(def, row), id).expect("a checked row encodes")
     }
+
+    /// Whether any column of this ordered index is variable-length (`PhysicalType::Text`).
+    ///
+    /// Fixed-width ordered indexes (up to 16 columns × 16 bytes + markers + 8-byte suffix)
+    /// are always well below [`rizzdb_core::MAX_ENCODED_KEY_BYTES`].
+    #[inline]
+    pub fn has_variable_key_column(&self) -> bool {
+        self.cols
+            .iter()
+            .any(|c| c.data_type.physical() == rizzdb_core::PhysicalType::Text)
+    }
+
+    /// Rejects a row whose encoded entry in this ordered index would exceed
+    /// [`rizzdb_core::MAX_ENCODED_KEY_BYTES`] (`ADR-0025`).
+    pub fn check_row_key_len(&self, def: &TableDef, row: &Row) -> rizzdb_core::Result<()> {
+        if !self.has_variable_key_column() {
+            return Ok(());
+        }
+        let tuple = self.tuple(def, row);
+        Key::check_index_entry_len(&self.cols, &tuple)
+    }
 }
 
 /// A superseded committed version's entry of one ordered index.

@@ -1,7 +1,13 @@
-//! MVCC-safe sharded O(1) LRU primary-key row cache.
+//! Engine-wide MVCC-safe sharded O(1) LRU primary-key row cache (`ADR-0014`).
 //!
 //! Eliminates the two-tree LSM indirection (`key_tree` `PK -> RowId`, then `row_tree` `RowId -> Row`)
-//! on warm primary-key point reads while preserving exact MVCC snapshot isolation:
+//! on warm primary-key point reads while preserving exact MVCC snapshot isolation and staying
+//! strictly bounded inside `LsmConfig::memory_budget`:
+//! - One [`RowCache`] is shared across all LSM tables in an engine (`LsmEnv`), with keys scoped
+//!   by `[table_id_le: 4][pk_bytes]` so tables cannot collide and `clear()` drops only one table's
+//!   entries.
+//! - Each `LsmAuthority` holds a [`TableRowCache`] view carrying its own atomic `entries` counter
+//!   so cold tables still skip shard locking via the Dekker handshake (`has_entries_for_writer`).
 //! - Entries store `(valid_from, RowId, Row)` for the latest committed live version of a key.
 //! - `get(key, read_ts)` returns a hit only when `read_ts >= valid_from`; historical snapshots
 //!   fall through to the LSM trees.
@@ -9,6 +15,8 @@
 //!   removes any already-cached keys before `visible_ts` advances.
 //! - Miss fills check `write_gen` under the shard lock (`insert_if_clean`), so a concurrent
 //!   writer can never be overwritten by an older miss fill.
+//! - `RowCache::set_effective_capacity` dynamically shrinks/grows capacity and evicts excess
+//!   entries immediately when `EngineInner::reconcile_memory_budget` observes resident pressure.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -20,7 +28,7 @@ use shuttle::sync::atomic::{AtomicUsize, fence as atomic_fence};
 #[cfg(not(any(loom, shuttle)))]
 use std::sync::atomic::{AtomicUsize, fence as atomic_fence};
 
-use rizzdb_base::sync::{AtomicU64, Mutex, MutexGuard, Ordering, lock};
+use rizzdb_base::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering, lock};
 use rizzdb_core::{Row, RowId, Timestamp};
 
 const SHARDS: usize = 16;
@@ -69,8 +77,28 @@ impl BuildHasher for BytesHashBuilder {
     }
 }
 
+/// Invokes `f` with `[table_id_le: 4][key]` using a 64-byte stack buffer for normal keys
+/// (avoiding heap allocation on hot point reads and batch lookups).
+#[inline]
+fn with_table_key<R>(table_id: u32, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    const STACK: usize = 64;
+    let total = 4 + key.len();
+    if total <= STACK {
+        let mut buf = [0u8; STACK];
+        buf[..4].copy_from_slice(&table_id.to_le_bytes());
+        buf[4..total].copy_from_slice(key);
+        f(&buf[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&table_id.to_le_bytes());
+        buf.extend_from_slice(key);
+        f(&buf)
+    }
+}
+
 struct Node {
     key: Box<[u8]>,
+    owner_entries: Arc<AtomicUsize>,
     valid_from: Timestamp,
     row_id: RowId,
     row: Row,
@@ -170,7 +198,10 @@ impl Shard {
         Some((node.row_id, node.row.clone()))
     }
 
-    /// Inserts or updates `key` and returns the net delta in entry count (`-1`, `0`, or `+1` minus evictions).
+    /// Inserts or updates `key` and returns `true` if a new node was created (which takes
+    /// ownership of the caller's optimistic `+1` `owner_entries` reservation). Any evicted
+    /// nodes decrement their own `owner_entries` directly.
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
         key: &[u8],
@@ -179,12 +210,13 @@ impl Shard {
         row: Row,
         charge: u64,
         capacity: u64,
-    ) -> isize {
+        owner_entries: &Arc<AtomicUsize>,
+    ) -> bool {
         if charge > capacity {
-            return if self.remove(key) { -1 } else { 0 };
+            self.remove(key);
+            return false;
         }
-        let mut delta: isize = 0;
-        if let Some(&idx) = self.map.get(key) {
+        let inserted_new = if let Some(&idx) = self.map.get(key) {
             let node = self.nodes[idx].as_mut().expect("mapped node exists");
             if valid_from >= node.valid_from {
                 self.bytes = self.bytes - node.charge + charge;
@@ -197,10 +229,12 @@ impl Shard {
                     self.push_tail(idx);
                 }
             }
+            false
         } else {
             let boxed: Box<[u8]> = key.into();
             let node = Node {
                 key: boxed.clone(),
+                owner_entries: Arc::clone(owner_entries),
                 valid_from,
                 row_id,
                 row,
@@ -219,10 +253,10 @@ impl Shard {
             self.push_tail(idx);
             self.map.insert(boxed, idx);
             self.bytes += charge;
-            delta += 1;
-        }
-        delta -= self.evict_to(capacity) as isize;
-        delta
+            true
+        };
+        self.evict_to(capacity);
+        inserted_new
     }
 
     fn update_if_present(
@@ -231,15 +265,16 @@ impl Shard {
         commit_ts: Timestamp,
         value: Option<(RowId, Row)>,
         capacity: u64,
-    ) -> isize {
+    ) {
         let Some(&idx) = self.map.get(key) else {
-            return 0;
+            return;
         };
         match value {
             Some((row_id, row)) => {
                 let charge = estimate_charge(key, &row);
                 if charge > capacity {
-                    return if self.remove(key) { -1 } else { 0 };
+                    self.remove(key);
+                    return;
                 }
                 let node = self.nodes[idx].as_mut().expect("mapped node exists");
                 self.bytes = self.bytes - node.charge + charge;
@@ -251,14 +286,10 @@ impl Shard {
                     self.unlink(idx);
                     self.push_tail(idx);
                 }
-                -(self.evict_to(capacity) as isize)
+                self.evict_to(capacity);
             }
             None => {
-                if self.remove(key) {
-                    -1
-                } else {
-                    0
-                }
+                self.remove(key);
             }
         }
     }
@@ -269,34 +300,43 @@ impl Shard {
         };
         self.unlink(idx);
         let node = self.nodes[idx].take().expect("mapped node exists");
+        node.owner_entries.fetch_sub(1, Ordering::Relaxed);
         self.free.push(idx);
         self.bytes -= node.charge;
         true
     }
 
-    fn evict_to(&mut self, capacity: u64) -> usize {
-        let mut evicted = 0;
+    fn evict_to(&mut self, capacity: u64) {
         while self.bytes > capacity && self.head != NONE {
             let lru = self.head;
             self.unlink(lru);
             let node = self.nodes[lru].take().expect("head node exists");
             self.map.remove(&node.key);
+            node.owner_entries.fetch_sub(1, Ordering::Relaxed);
             self.free.push(lru);
             self.bytes -= node.charge;
-            evicted += 1;
         }
-        evicted
     }
 
-    fn clear(&mut self) -> usize {
-        let n = self.map.len();
-        self.map.clear();
-        self.nodes.clear();
-        self.free.clear();
-        self.head = NONE;
-        self.tail = NONE;
-        self.bytes = 0;
-        n
+    /// Removes every entry belonging to `table_prefix` (`table_id.to_le_bytes()`) in this shard
+    /// without touching other tables' cached entries.
+    fn clear_table(&mut self, table_prefix: [u8; 4]) {
+        let mut cur = self.head;
+        while cur != NONE {
+            let (next, matches) = {
+                let n = self.nodes[cur].as_ref().expect("valid node index");
+                (n.next, n.key.starts_with(&table_prefix))
+            };
+            if matches {
+                self.unlink(cur);
+                let node = self.nodes[cur].take().expect("valid node index");
+                self.map.remove(&node.key);
+                node.owner_entries.fetch_sub(1, Ordering::Relaxed);
+                self.free.push(cur);
+                self.bytes -= node.charge;
+            }
+            cur = next;
+        }
     }
 }
 
@@ -315,16 +355,16 @@ fn shard_index(key: &[u8]) -> usize {
     i
 }
 
-/// Bounded 16-shard MVCC-safe LRU row cache.
+/// Engine-wide bounded 16-shard MVCC-safe LRU row cache shared across all LSM tables (`ADR-0014`).
 pub(crate) struct RowCache {
     shards: Box<[Mutex<Shard>]>,
-    shard_capacity: u64,
-    /// Approximate number of cached entries across all shards (fast-path skip when 0).
-    entries: AtomicUsize,
+    max_capacity: u64,
+    shard_capacity: AtomicU64,
+    used_bytes: AtomicU64,
 }
 
 impl RowCache {
-    /// Creates a new row cache with `capacity_bytes` total budget (`0` disables caching).
+    /// Creates a new shared row cache with `capacity_bytes` maximum budget (`0` disables caching).
     pub(crate) fn new(capacity_bytes: u64) -> Self {
         let shard_capacity = capacity_bytes / (SHARDS as u64);
         let shards = if shard_capacity == 0 {
@@ -334,14 +374,86 @@ impl RowCache {
         };
         Self {
             shards,
-            shard_capacity,
-            entries: AtomicUsize::new(0),
+            max_capacity: shard_capacity.saturating_mul(SHARDS as u64),
+            shard_capacity: AtomicU64::new(shard_capacity),
+            used_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates a per-table view backed by this shared engine-wide cache.
+    pub(crate) fn for_table(shared: &Arc<Self>, table_id: u32) -> TableRowCache {
+        TableRowCache {
+            shared: Arc::clone(shared),
+            table_id,
+            entries: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     #[inline]
     pub(crate) fn enabled(&self) -> bool {
-        self.shard_capacity > 0
+        !self.shards.is_empty() && self.shard_capacity.load(Ordering::Relaxed) > 0
+    }
+
+    /// Total bytes currently charged across all shards of this shared cache.
+    #[allow(dead_code)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Current effective total capacity in bytes across all shards.
+    #[allow(dead_code)]
+    pub(crate) fn effective_capacity(&self) -> u64 {
+        self.shard_capacity
+            .load(Ordering::Relaxed)
+            .saturating_mul(SHARDS as u64)
+    }
+
+    /// Adjusts the effective total capacity (clamped to the configured maximum) and immediately
+    /// evicts excess cached entries across all shards (`ADR-0014`).
+    pub(crate) fn set_effective_capacity(&self, capacity_bytes: u64) {
+        if self.shards.is_empty() {
+            return;
+        }
+        let clamped = capacity_bytes.min(self.max_capacity);
+        let new_shard_cap = clamped / (SHARDS as u64);
+        self.shard_capacity.store(new_shard_cap, Ordering::Release);
+        for shard in &self.shards {
+            let mut s = lock(shard);
+            let before = s.bytes;
+            s.evict_to(new_shard_cap);
+            self.adjust_used_bytes(before, s.bytes);
+        }
+    }
+
+    #[inline]
+    fn adjust_used_bytes(&self, before: u64, after: u64) {
+        if after > before {
+            self.used_bytes.fetch_add(after - before, Ordering::Relaxed);
+        } else if before > after {
+            self.used_bytes.fetch_sub(before - after, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn shard(&self, table_key: &[u8]) -> MutexGuard<'_, Shard> {
+        lock(&self.shards[shard_index(table_key)])
+    }
+}
+
+/// Per-table handle into the engine-wide shared [`RowCache`].
+///
+/// Tracks the exact count of live and in-flight entries belonging to `table_id` so writes on
+/// tables with zero cached rows skip shard locking via the Dekker handshake (`has_entries_for_writer`).
+pub(crate) struct TableRowCache {
+    shared: Arc<RowCache>,
+    table_id: u32,
+    entries: Arc<AtomicUsize>,
+}
+
+impl TableRowCache {
+    #[inline]
+    pub(crate) fn enabled(&self) -> bool {
+        self.shared.enabled()
     }
 
     #[inline]
@@ -349,41 +461,29 @@ impl RowCache {
         self.entries.load(Ordering::Relaxed) == 0
     }
 
-    /// Writer-side check paired with `write_gen.fetch_add(1, Release)` and `insert_if_clean`'s
+    /// Writer-side check paired with `write_gen.fetch_add(1, SeqCst)` and `insert_if_clean`'s
     /// `entries.fetch_add(1, Relaxed)` -> `fence(SeqCst)` -> `write_gen.load(Acquire)` Dekker
-    /// handshake: guarantees that a concurrent reader populating an initially empty cache either
-    /// observes the bumped `write_gen` and aborts its insert, or is observed here so the writer
-    /// invalidates it.
+    /// handshake: guarantees that a concurrent reader populating an initially empty table cache
+    /// either observes the bumped `write_gen` and aborts its insert, or is observed here so the
+    /// writer invalidates it.
     #[inline]
     pub(crate) fn has_entries_for_writer(&self) -> bool {
-        if self.shard_capacity == 0 {
+        if self.shared.shards.is_empty() {
             return false;
         }
         atomic_fence(Ordering::SeqCst);
         self.entries.load(Ordering::Acquire) != 0
     }
 
-    #[inline]
-    fn shard(&self, key: &[u8]) -> MutexGuard<'_, Shard> {
-        lock(&self.shards[shard_index(key)])
-    }
-
-    fn apply_delta(&self, delta: isize) {
-        if delta > 0 {
-            self.entries.fetch_add(delta as usize, Ordering::Relaxed);
-        } else if delta < 0 {
-            self.entries
-                .fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
-        }
-    }
-
     /// Returns the cached `(RowId, Row)` if present and valid for `read_ts`.
     #[inline]
     pub(crate) fn get(&self, key: &[u8], read_ts: Timestamp) -> Option<(RowId, Row)> {
-        if self.shard_capacity == 0 || self.entries.load(Ordering::Relaxed) == 0 {
+        if !self.shared.enabled() || self.entries.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        self.shard(key).get(key, read_ts)
+        with_table_key(self.table_id, key, |tk| {
+            self.shared.shard(tk).get(tk, read_ts)
+        })
     }
 
     /// Shard-batched, scan-resistant lookup for range scans: groups `specs`
@@ -398,23 +498,26 @@ impl RowCache {
     ) -> usize {
         debug_assert_eq!(specs.len(), out.len());
         let n = specs.len();
-        if n == 0 || self.shard_capacity == 0 || self.entries.load(Ordering::Relaxed) == 0 {
+        if n == 0 || !self.shared.enabled() || self.entries.load(Ordering::Relaxed) == 0 {
             return 0;
         }
         if n == 1 {
             let (start, len, seq) = specs[0];
             let key = &arena[start..start + len];
-            if let Some(hit) = self.shard(key).get_no_lru(key, read_ts, seq) {
-                out[0] = Some(hit);
-                return 1;
-            }
-            return 0;
+            return with_table_key(self.table_id, key, |tk| {
+                if let Some(hit) = self.shared.shard(tk).get_no_lru(tk, read_ts, seq) {
+                    out[0] = Some(hit);
+                    1
+                } else {
+                    0
+                }
+            });
         }
         let mut counts = [0usize; SHARDS];
         let mut shard_of = Vec::with_capacity(n);
         for &(start, len, _) in specs {
             let key = &arena[start..start + len];
-            let s = shard_index(key);
+            let s = with_table_key(self.table_id, key, shard_index);
             counts[s] += 1;
             shard_of.push(s as u8);
         }
@@ -437,11 +540,13 @@ impl RowCache {
             if starts[s] == end {
                 continue;
             }
-            let shard = lock(&self.shards[s]);
+            let shard = lock(&self.shared.shards[s]);
             for &i in &order[starts[s]..end] {
                 let (start, len, seq) = specs[i];
                 let key = &arena[start..start + len];
-                if let Some(hit) = shard.get_no_lru(key, read_ts, seq) {
+                let hit =
+                    with_table_key(self.table_id, key, |tk| shard.get_no_lru(tk, read_ts, seq));
+                if let Some(hit) = hit {
                     out[i] = Some(hit);
                     hits += 1;
                 }
@@ -453,9 +558,9 @@ impl RowCache {
     /// Populates `key` on a read miss only if `write_gen` has not changed since before the
     /// miss read started.
     ///
-    /// Announces the pending fill with `entries.fetch_add(1, SeqCst)` *before* reading
-    /// `write_gen.load(SeqCst)` while holding the shard lock, closing both the unlock-to-count
-    /// scheduling window and StoreLoad reordering against `LsmAuthority::apply`.
+    /// Announces the pending fill with `entries.fetch_add(1, Relaxed)` -> `fence(SeqCst)` *before*
+    /// reading `write_gen.load(Acquire)` while holding the shard lock, closing both the
+    /// unlock-to-count scheduling window and StoreLoad reordering against `LsmAuthority::apply`.
     pub(crate) fn insert_if_clean(
         &self,
         key: &[u8],
@@ -465,24 +570,44 @@ impl RowCache {
         write_gen: &AtomicU64,
         expected_gen: u64,
     ) {
-        if self.shard_capacity == 0 {
+        if self.shared.shards.is_empty() {
             return;
         }
-        let charge = estimate_charge(key, &row);
-        if charge > self.shard_capacity {
+        let fast_cap = self.shared.shard_capacity.load(Ordering::Acquire);
+        if fast_cap == 0 {
             return;
         }
-        let mut s = self.shard(key);
-        self.entries.fetch_add(1, Ordering::Relaxed);
-        atomic_fence(Ordering::SeqCst);
-        if write_gen.load(Ordering::Acquire) != expected_gen {
-            self.entries.fetch_sub(1, Ordering::Relaxed);
-            return;
-        }
-        let delta = s.put(key, valid_from, row_id, row, charge, self.shard_capacity);
-        // Net count change adjusts for the optimistic `+1` reservation above while still holding
-        // the shard lock so `entries` never drops to 0 before the entry is visible.
-        self.apply_delta(delta - 1);
+        with_table_key(self.table_id, key, |tk| {
+            let charge = estimate_charge(tk, &row);
+            if charge > fast_cap {
+                return;
+            }
+            let mut s = self.shared.shard(tk);
+            let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
+            if shard_cap == 0 || charge > shard_cap {
+                return;
+            }
+            self.entries.fetch_add(1, Ordering::Relaxed);
+            atomic_fence(Ordering::SeqCst);
+            if write_gen.load(Ordering::Acquire) != expected_gen {
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            let before = s.bytes;
+            let inserted_new = s.put(
+                tk,
+                valid_from,
+                row_id,
+                row,
+                charge,
+                shard_cap,
+                &self.entries,
+            );
+            if !inserted_new {
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+            }
+            self.shared.adjust_used_bytes(before, s.bytes);
+        });
     }
 
     /// Updates or removes `key` if it is already cached (called by `LsmAuthority::apply`).
@@ -493,28 +618,34 @@ impl RowCache {
         commit_ts: Timestamp,
         value: Option<(RowId, Row)>,
     ) {
-        if self.shard_capacity == 0 || self.entries.load(Ordering::Acquire) == 0 {
+        if self.shared.shards.is_empty() || self.entries.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut s = self.shard(key);
-        let delta = s.update_if_present(key, commit_ts, value, self.shard_capacity);
-        self.apply_delta(delta);
+        with_table_key(self.table_id, key, |tk| {
+            let mut s = self.shared.shard(tk);
+            let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
+            let before = s.bytes;
+            s.update_if_present(tk, commit_ts, value, shard_cap);
+            self.shared.adjust_used_bytes(before, s.bytes);
+        });
     }
 
-    /// Drops all cached entries (called on schema change / DDL / bulk load under an odd
-    /// `write_gen`). Subtracts the exact per-shard removed count under each shard lock so
-    /// concurrent aborted `insert_if_clean` reservations cannot underflow `entries`.
+    /// Drops all cached entries belonging to this table (called on schema change / DDL / bulk
+    /// load under an odd `write_gen`, and on `LsmAuthority::drop`) without evicting other tables.
     pub(crate) fn clear(&self) {
-        if self.shard_capacity == 0 {
+        if self.shared.shards.is_empty() {
             return;
         }
         atomic_fence(Ordering::SeqCst);
-        for shard in &self.shards {
+        if self.entries.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let prefix = self.table_id.to_le_bytes();
+        for shard in &self.shared.shards {
             let mut s = lock(shard);
-            let removed = s.clear();
-            if removed > 0 {
-                self.entries.fetch_sub(removed, Ordering::Relaxed);
-            }
+            let before = s.bytes;
+            s.clear_table(prefix);
+            self.shared.adjust_used_bytes(before, s.bytes);
         }
     }
 }
@@ -526,7 +657,8 @@ mod tests {
 
     #[test]
     fn mvcc_validity_invalidation_and_write_gen_guard() {
-        let cache = RowCache::new(64 * 1024);
+        let shared = Arc::new(RowCache::new(64 * 1024));
+        let cache = RowCache::for_table(&shared, 1);
         let wgen = AtomicU64::new(0);
         let k = b"key-1";
         let r1 = Row::new(vec![Value::Int64(1), Value::Int64(100)]);
@@ -554,11 +686,13 @@ mod tests {
         cache.update_if_present(k, Timestamp::new(11), None);
         assert!(cache.get(k, Timestamp::new(11)).is_none());
         assert!(cache.is_empty());
+        assert_eq!(shared.used_bytes(), 0);
     }
 
     #[test]
     fn get_batch_respects_mvcc_seq_and_shards() {
-        let cache = RowCache::new(256 * 1024);
+        let shared = Arc::new(RowCache::new(256 * 1024));
+        let cache = RowCache::for_table(&shared, 7);
         let wgen = AtomicU64::new(0);
         let mut arena = Vec::new();
         let mut specs = Vec::new();
@@ -597,13 +731,71 @@ mod tests {
     }
 
     #[test]
+    fn shared_row_cache_isolates_tables_bounds_memory_and_shrinks() {
+        let cap = 64 * 1024u64;
+        let shared = Arc::new(RowCache::new(cap));
+        let t1 = RowCache::for_table(&shared, 1);
+        let t2 = RowCache::for_table(&shared, 2);
+        let wgen = AtomicU64::new(0);
+        let payload = "x".repeat(512);
+
+        for i in 0u64..200 {
+            let k = i.to_be_bytes();
+            let r1 = Row::new(vec![
+                Value::Int64(i as i64),
+                Value::Text(payload.clone().into()),
+            ]);
+            let r2 = Row::new(vec![
+                Value::Int64((i + 1000) as i64),
+                Value::Text(payload.clone().into()),
+            ]);
+            t1.insert_if_clean(&k, Timestamp::new(1), RowId::new(i), r1, &wgen, 0);
+            t2.insert_if_clean(&k, Timestamp::new(1), RowId::new(i + 1000), r2, &wgen, 0);
+        }
+        assert!(
+            shared.used_bytes() <= cap,
+            "used={} > cap={}",
+            shared.used_bytes(),
+            cap
+        );
+        assert!(shared.used_bytes() > 0);
+
+        // Clearing t1 leaves t2 intact.
+        t1.clear();
+        assert!(t1.is_empty());
+        assert!(!t2.is_empty());
+
+        // Dynamic capacity reduction evicts immediately and drops to 0 at 0.
+        shared.set_effective_capacity(16 * 1024);
+        assert!(shared.used_bytes() <= 16 * 1024);
+        shared.set_effective_capacity(0);
+        assert_eq!(shared.used_bytes(), 0);
+        assert!(t2.is_empty());
+        assert!(!shared.enabled());
+
+        // Restoring capacity re-enables caching cleanly.
+        shared.set_effective_capacity(cap);
+        assert!(shared.enabled());
+        t1.insert_if_clean(
+            b"restored",
+            Timestamp::new(1),
+            RowId::new(1),
+            Row::new(vec![Value::Int64(42)]),
+            &wgen,
+            0,
+        );
+        assert!(t1.get(b"restored", Timestamp::new(1)).is_some());
+    }
+
+    #[test]
     #[allow(clippy::disallowed_methods)]
     fn empty_cache_concurrent_fill_never_retains_superseded_or_deleted_row() {
         let k = b"hot-pk";
         let old_row = Row::new(vec![Value::Int64(1), Value::Int64(10)]);
         let new_row = Row::new(vec![Value::Int64(1), Value::Int64(20)]);
         for iter in 0..200u64 {
-            let cache = std::sync::Arc::new(RowCache::new(64 * 1024));
+            let shared = Arc::new(RowCache::new(64 * 1024));
+            let cache = std::sync::Arc::new(RowCache::for_table(&shared, 1));
             let wgen = std::sync::Arc::new(AtomicU64::new(0));
             let c_reader = std::sync::Arc::clone(&cache);
             let w_reader = std::sync::Arc::clone(&wgen);
@@ -642,7 +834,8 @@ mod tests {
 
     #[test]
     fn clear_with_aborted_insert_keeps_entries_exact() {
-        let cache = RowCache::new(64 * 1024);
+        let shared = Arc::new(RowCache::new(64 * 1024));
+        let cache = RowCache::for_table(&shared, 1);
         let wgen = AtomicU64::new(0);
         let k = b"k";
         let r = Row::new(vec![Value::Int64(1)]);
@@ -656,23 +849,25 @@ mod tests {
         wgen.fetch_add(1, Ordering::SeqCst);
         assert!(cache.is_empty());
         assert_eq!(cache.entries.load(Ordering::SeqCst), 0);
+        assert_eq!(shared.used_bytes(), 0);
     }
 }
 
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::*;
-    use loom::sync::Arc;
     use loom::thread;
     use rizzdb_core::Value;
 
-    /// Exhaustive loom proof that populating an initially empty `RowCache` concurrently with an
-    /// `LsmAuthority::apply` update or delete can never leave the stale row visible at `commit_ts`.
+    /// Exhaustive loom proof that populating an initially empty `TableRowCache` concurrently with
+    /// an `LsmAuthority::apply` update or delete can never leave the stale row visible at
+    /// `commit_ts`.
     #[test]
     fn loom_row_cache_empty_fast_path_coherency() {
         for delete_case in [false, true] {
             loom::model(move || {
-                let cache = Arc::new(RowCache::new(64 * 1024));
+                let shared = Arc::new(RowCache::new(64 * 1024));
+                let cache = Arc::new(RowCache::for_table(&shared, 1));
                 let wgen = Arc::new(AtomicU64::new(0));
                 let c_reader = Arc::clone(&cache);
                 let w_reader = Arc::clone(&wgen);
@@ -723,12 +918,13 @@ mod loom_tests {
         }
     }
 
-    /// Exhaustive loom proof that `RowCache::clear` racing `insert_if_clean` never leaves a stale
-    /// entry and never underflows the `entries` counter.
+    /// Exhaustive loom proof that `TableRowCache::clear` racing `insert_if_clean` never leaves a
+    /// stale entry and never underflows the `entries` counter.
     #[test]
     fn loom_row_cache_clear_concurrent_with_insert() {
         loom::model(|| {
-            let cache = Arc::new(RowCache::new(64 * 1024));
+            let shared = Arc::new(RowCache::new(64 * 1024));
+            let cache = Arc::new(RowCache::for_table(&shared, 1));
             let wgen = Arc::new(AtomicU64::new(0));
             let c_reader = Arc::clone(&cache);
             let w_reader = Arc::clone(&wgen);

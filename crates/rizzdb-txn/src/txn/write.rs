@@ -192,6 +192,9 @@ impl<'e> Txn<'e> {
         let mut count = 0usize;
         for row in rows {
             def.check_row(&row)?;
+            for ix in &ixs {
+                ix.check_row_key_len(&def, &row)?;
+            }
             let key = def.key_of(&row);
             if let Some(key) = &key {
                 let committed = authority
@@ -1207,6 +1210,9 @@ impl<'e> Txn<'e> {
         let Some(after) = after else {
             return Ok(w);
         };
+        for ix in ixs {
+            ix.check_row_key_len(def, after)?;
+        }
         for ix in ixs.iter().filter(|ix| ix.unique) {
             let (prefix, null) = ix.prefix(def, after);
             if null {

@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029]
 note: "(Phase 22); amended in Phase 29a (another format is `UnsupportedFormat`)"
-issues: [ISS-b5rm]
+issues: [ISS-b5rm, ISS-6xww]
 ---
 
 # ADR-0025 — Encoded keys, composite primary keys and a `RowId` without a partition
@@ -155,3 +155,8 @@ Decision 3 is amended by `ADR-0059`: `TableDef::primary_key` now permits `0` to 
 (empty for tables without a primary key), persisted via additive `CATALOG_KIND_VERSION_5`.
 `Key::of_row` and `TableDef::key_of` return `Option<Key>` (`None` when keyless), and `Key::encode`
 rejects keyless tables with `Error::InvalidQuery`.
+
+### 2026-12-13, ISS-6xww
+
+Caps stored encoded primary-key and ordered-index keys at `MAX_ENCODED_KEY_BYTES = 16 * 1024` (16 KiB) in `rizzdb-core::key::check_encoded_key_len`, rejecting oversized keys with `Error::InvalidValue` on all write and index-creation paths (`TableDef::check_row`, `Txn::insert*`, `Txn::update*`, `bulk_load`, transactional `create_index`, online `BuildJob` backfill, and `Txn::commit`). Because LSM run metadata stores `min_key` and `max_key` inside the manifest (`MAX_MANIFEST_LEN = 64 MiB`), bounding stored key length guarantees that valid committed rows cannot permanently brick flushing, checkpointing, or recovery. Read/lookup probe key encoding (`Key::encode`, `Key::encode_index_prefix`) remains unrestricted so queries with oversized literals cleanly return no match.
+

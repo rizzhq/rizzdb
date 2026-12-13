@@ -13,23 +13,28 @@ impl EngineInner {
     /// skipped. The only code that sets index bits. A maintenance entry point
     /// (`crate::close`): `Done` after the close.
     pub fn maintain(&self) -> Step {
-        let Ok(_gate) = self.close.enter() else {
-            return Step::Done;
-        };
         let mut progress = false;
-        for rep in self.rep_ids() {
-            progress |= self.maintain_one(rep) == Step::Progress;
-        }
-        // One step of each storage task and of the checkpoint task.
-        let lsm = self.storage_tables();
-        for table in &lsm {
-            progress |= self.storage_step(table) == Step::Progress;
-        }
-        if !lsm.is_empty() {
-            progress |= self.checkpoint_step() == Step::Progress;
-        }
-        // One step of each ordered-index build.
-        for i in self.build_ids() {
+        let build_ids = {
+            let Ok(_gate) = self.close.enter() else {
+                return Step::Done;
+            };
+            for rep in self.rep_ids() {
+                progress |= self.maintain_one(rep) == Step::Progress;
+            }
+            // One step of each storage task and of the checkpoint task.
+            let lsm = self.storage_tables();
+            for table in &lsm {
+                progress |= self.storage_step(table) == Step::Progress;
+            }
+            if !lsm.is_empty() {
+                progress |= self.checkpoint_step() == Step::Progress;
+            }
+            self.build_ids()
+        };
+        // One step of each ordered-index build (outside `_gate` so follow-up DDL such as
+        // `drop_index_with_failure` -> `TaskHandle::stop` never runs while `CloseState::gate`
+        // is held).
+        for i in build_ids {
             progress |= self.build_step(i) == Step::Progress;
         }
         if progress { Step::Progress } else { Step::Idle }

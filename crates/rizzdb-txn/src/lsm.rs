@@ -84,7 +84,7 @@ pub(crate) use memtable::*;
 pub use probe::*;
 pub(crate) use read::*;
 pub(crate) use retained::*;
-use row_cache::RowCache;
+use row_cache::{RowCache, TableRowCache};
 
 type Handle = std::sync::Arc<RunHandle>;
 
@@ -178,8 +178,8 @@ pub struct LsmAuthority {
     /// memtable, an installed flush, compaction or backfill); set under the table's locks,
     /// taken by whoever then wakes the task with no lock held.
     storage_news: AtomicBool,
-    /// MVCC-safe sharded primary-key row cache (untimed leaf lock).
-    row_cache: RowCache,
+    /// Per-table view into the engine-wide shared primary-key row cache (`ADR-0014`).
+    row_cache: TableRowCache,
     /// Even/odd generation bracket around `apply` / `schema_changed` guarding cache
     /// miss population against concurrent writes.
     write_gen: AtomicU64,
@@ -193,6 +193,7 @@ fn std_lock<T>(
 
 impl Drop for LsmAuthority {
     fn drop(&mut self) {
+        self.row_cache.clear();
         let root = self.load();
         let bytes = root.mem.bytes + root.frozen.iter().map(|f| f.mem.bytes).sum::<usize>();
         let key_bytes =

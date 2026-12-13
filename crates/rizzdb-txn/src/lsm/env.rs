@@ -22,6 +22,8 @@ pub(crate) struct LsmEnv {
     pub vfs: std::sync::Arc<dyn Vfs>,
     pub retire: RetireQueue,
     pub cache: std::sync::Arc<BlockCache>,
+    /// Engine-wide primary-key row cache shared across all LSM tables (`ADR-0014`).
+    pub row_cache: rizzdb_base::sync::Arc<super::RowCache>,
     /// Open run files, at most `LsmConfig::max_open_runs` (ADR-0043).
     pub files: std::sync::Arc<RunFiles>,
     pub clock: std::sync::Arc<dyn Clock>,
@@ -87,18 +89,22 @@ impl LsmEnv {
         config: &crate::EngineConfig,
         counters: std::sync::Arc<StorageCounters>,
     ) -> std::sync::Arc<Self> {
-        let cache = BlockCache::new(config.lsm.cache_bytes())
+        let cache = BlockCache::new(config.lsm.block_cache_bytes())
             .with_guard(rizzdb_base::locks::in_commit_section);
         let cache = if config.lsm.scan_chunks_cached() {
             cache
         } else {
             cache.without_scan_chunks()
         };
+        let row_cache = rizzdb_base::sync::Arc::new(super::RowCache::new(
+            config.lsm.effective_row_cache_bytes(),
+        ));
         std::sync::Arc::new(Self {
             files: std::sync::Arc::new(RunFiles::new(vfs.clone(), config.lsm.max_open_runs)),
             vfs,
             retire,
             cache: std::sync::Arc::new(cache),
+            row_cache,
             clock: config.clock.clone(),
             backoff: config.rebuild_backoff,
             run_merge_policy: config.run_merge_policy,

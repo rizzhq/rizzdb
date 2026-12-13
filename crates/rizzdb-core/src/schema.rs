@@ -776,6 +776,13 @@ impl TableDef {
                 }
             }
         }
+        if self
+            .primary_key
+            .iter()
+            .any(|c| self.columns[c.index()].data_type.physical() == crate::PhysicalType::Text)
+        {
+            crate::key::check_encoded_key_len(crate::Key::encoded_row_key_len(self, row))?;
+        }
         Ok(())
     }
 

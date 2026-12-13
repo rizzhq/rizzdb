@@ -34,7 +34,7 @@ pub use json::{
     json_field_text, json_flatten_scalars, json_for_each_indexable, json_for_each_scalar,
     json_from_flat_object, json_scalar_value, reconstruct_json_row, shred_json_batch,
 };
-pub use key::{IndexColumn, Key};
+pub use key::{IndexColumn, Key, MAX_ENCODED_KEY_BYTES, check_encoded_key_len};
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{

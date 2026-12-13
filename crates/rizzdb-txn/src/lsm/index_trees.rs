@@ -108,7 +108,7 @@ impl LsmAuthority {
                     self.def.id,
                     &BlockFormat::Entries,
                 )
-                .map(std::sync::Arc::new)
+                .map(|h| std::sync::Arc::new(h.with_files(self.env.files.clone())))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut cursor = MergeCursor::over_runs(&handles, &[])?;
@@ -211,6 +211,11 @@ impl LsmAuthority {
             .keys()
             .map(|i| Tree::Index(*i))
             .collect()
+    }
+
+    /// Number of ordered-index trees currently attached to this table.
+    pub(crate) fn index_tree_count(&self) -> usize {
+        std_lock(&self.index_states).len()
     }
 
     /// Bytes of index `index`'s tree above its last level (`None`: no such tree).

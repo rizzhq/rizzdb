@@ -1186,6 +1186,11 @@ impl LsmStorage {
         self.0.retire_files(ids);
     }
 
+    /// Number of ordered-index trees currently attached to this table.
+    pub fn index_tree_count(&self) -> usize {
+        self.0.index_tree_count()
+    }
+
     /// The upper bound of the bytes of `index`'s tree.
     pub fn index_upper_bytes(&self, index: IndexId) -> Option<u64> {
         self.0.index_upper_bytes(index)
