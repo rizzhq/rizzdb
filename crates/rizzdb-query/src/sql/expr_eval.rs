@@ -4266,10 +4266,18 @@ pub(super) fn finish_agg_rows(
     }
 
     let gb_len = effective_group_by.len();
-    let eval_order_keys = select
-        .order_by
+    let eval_order_keys = !select.order_by.is_empty();
+    let known_quals: Vec<&str> = select
+        .from
         .iter()
-        .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
+        .map(|tr| tr.alias.as_deref().unwrap_or(tr.name.as_str()))
+        .chain(
+            select
+                .joins
+                .iter()
+                .map(|j| j.table.alias.as_deref().unwrap_or(j.table.name.as_str())),
+        )
+        .collect();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut meta = infer_agg_select_meta(&select.items, effective_group_by, aggs, base_cols);
@@ -4290,6 +4298,12 @@ pub(super) fn finish_agg_rows(
             None
         };
         let resolve_col = |c: &ColRef| -> Result<Value> {
+            if let Some(tbl) = &c.table
+                && !known_quals.is_empty()
+                && !known_quals.contains(&tbl.as_str())
+            {
+                return Err(Error::UnknownTableName { name: tbl.clone() });
+            }
             for (i, g) in effective_group_by.iter().enumerate() {
                 if let SqlExpr::Column(gc) = g
                     && col_ref_matches(c, gc)
@@ -5112,14 +5126,32 @@ pub(super) fn infer_empty_meta(
     quals: &[String],
 ) -> Result<Vec<(String, DataType)>> {
     let mut meta = Vec::new();
+    let check_cap = |len: usize| -> Result<()> {
+        if len >= rizzdb_sql::MAX_COLUMNS {
+            return Err(invalid(format!(
+                "SELECT projection exceeds maximum column limit ({})",
+                rizzdb_sql::MAX_COLUMNS
+            )));
+        }
+        Ok(())
+    };
     for (i, item) in items.iter().enumerate() {
         match item {
-            SelectItem::Wildcard => meta.extend(base_cols.iter().cloned()),
+            SelectItem::Wildcard => {
+                if meta.len().saturating_add(base_cols.len()) > rizzdb_sql::MAX_COLUMNS {
+                    return Err(invalid(format!(
+                        "SELECT projection exceeds maximum column limit ({})",
+                        rizzdb_sql::MAX_COLUMNS
+                    )));
+                }
+                meta.extend(base_cols.iter().cloned());
+            }
             SelectItem::QualifiedWildcard(qual) => {
                 let mut found = false;
                 for (ci, col) in base_cols.iter().enumerate() {
                     if quals.get(ci).is_some_and(|q| q == qual) {
                         found = true;
+                        check_cap(meta.len())?;
                         meta.push(col.clone());
                     }
                 }
@@ -5128,11 +5160,13 @@ pub(super) fn infer_empty_meta(
                 }
             }
             SelectItem::Column { col, alias } => {
+                check_cap(meta.len())?;
                 let idx = resolve_col_in_meta(col, base_cols, quals)?;
                 let name = alias.clone().unwrap_or_else(|| base_cols[idx].0.clone());
                 meta.push((name, base_cols[idx].1));
             }
             SelectItem::Agg { func, col, .. } => {
+                check_cap(meta.len())?;
                 let input = col.as_ref().and_then(|c| {
                     resolve_col_in_meta(c, base_cols, quals)
                         .ok()
@@ -5144,6 +5178,7 @@ pub(super) fn infer_empty_meta(
                 ));
             }
             SelectItem::Expr { expr, .. } => {
+                check_cap(meta.len())?;
                 let dt = super::describe::infer_expr_type_in_meta(expr, base_cols, quals)
                     .unwrap_or(DataType::Int64);
                 meta.push((select_item_name(item, i), dt));

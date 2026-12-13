@@ -591,6 +591,9 @@ fn resolve_tie_keys(
             }
             SelectItem::Agg { .. } => return None,
         }
+        if expanded.len() > rizzdb_sql::MAX_COLUMNS {
+            return None;
+        }
     }
 
     let mut tie_keys = Vec::with_capacity(order_tail.len());

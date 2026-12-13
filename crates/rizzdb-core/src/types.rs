@@ -691,13 +691,14 @@ impl Decimal {
             out.push('-');
         }
         if dec_pos <= 0 {
-            let lead_zeros = (-dec_pos) as usize;
-            if lead_zeros > max_frac_keep {
+            let lead_zeros_u64 = dec_pos.unsigned_abs();
+            if lead_zeros_u64 > max_frac_keep as u64 {
                 if allow_underflow_zero {
                     return Ok(Some("0".to_owned()));
                 }
                 return Err(bad());
             }
+            let lead_zeros = lead_zeros_u64 as usize;
             out.push_str("0.");
             for _ in 0..lead_zeros {
                 out.push('0');
@@ -3541,12 +3542,16 @@ impl Value {
                         x
                     }
                 } else {
-                    let pow = i32::try_from((-digits).min(308)).unwrap_or(308);
-                    let factor = 10_f64.powi(pow);
-                    if factor.is_finite() {
-                        (x / factor).round_ties_even() * factor
-                    } else {
+                    let abs_digits = digits.unsigned_abs();
+                    if abs_digits > 308 {
                         0.0
+                    } else {
+                        let factor = 10_f64.powi(abs_digits as i32);
+                        if factor.is_finite() {
+                            (x / factor).round_ties_even() * factor
+                        } else {
+                            0.0
+                        }
                     }
                 };
                 if !res.is_finite() {

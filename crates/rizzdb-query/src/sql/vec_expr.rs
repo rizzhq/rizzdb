@@ -1830,6 +1830,9 @@ fn compile_vec_scan(
             }
             SelectItem::Agg { .. } => return None,
         }
+        if out_meta.len() > rizzdb_sql::MAX_COLUMNS {
+            return None;
+        }
     }
     Some(CompiledVecScan {
         plan,

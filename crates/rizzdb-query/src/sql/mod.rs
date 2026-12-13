@@ -2297,6 +2297,14 @@ fn project_returning_rows(
     let mut param_types: Vec<Option<DataType>> =
         params.iter().map(expr_eval::value_data_type).collect();
     let mut meta = describe::describe_returning_items(def, items, &mut param_types)?;
+    if meta.len() > rizzdb_sql::MAX_COLUMNS {
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "RETURNING projection exceeds maximum column limit ({})",
+                rizzdb_sql::MAX_COLUMNS
+            ),
+        });
+    }
     let mut bound_items = Vec::with_capacity(items.len());
     for item in items {
         match item {
@@ -2364,28 +2372,7 @@ fn project_returning_rows(
         }
         out_rows.push(vals);
     }
-    // Reconcile output column types with actual evaluated values (for untyped/polymorphic
-    // expressions where static inference defaulted to Int64).
-    for (col_idx, (_, col_dt)) in meta.iter_mut().enumerate() {
-        let mut inferred: Option<DataType> = None;
-        for row in &out_rows {
-            if let Some(vt) = expr_eval::value_data_type(&row[col_idx]) {
-                inferred = Some(match inferred {
-                    None => vt,
-                    Some(prev) => prev.common_type(vt).unwrap_or(prev),
-                });
-            }
-        }
-        if let Some(actual_dt) = inferred {
-            *col_dt = actual_dt;
-            for row in &mut out_rows {
-                if row[col_idx] != Value::Null && !actual_dt.admits(&row[col_idx]) {
-                    let v = std::mem::replace(&mut row[col_idx], Value::Null);
-                    row[col_idx] = v.coerce_numeric_literal(actual_dt)?;
-                }
-            }
-        }
-    }
+    expr_eval::reconcile_result_columns(&mut meta, &mut out_rows)?;
     Ok(ResultSet::from_rows(meta, out_rows))
 }
 
@@ -2433,7 +2420,7 @@ fn exec_insert(
     let collect_returning = returning.is_some();
     let has_child_fks = !def.constraints.foreign_keys.is_empty();
     let has_parent_refs = compiled_conflict.is_some() && fk::has_referencing_fks(txn, table_id);
-    let mut fk_rows_to_check: Vec<Row> = Vec::new();
+    let mut fk_row_ids_to_check: Vec<rizzdb_core::RowId> = Vec::new();
     let mut parent_updates: Vec<(Row, Row)> = Vec::new();
     let track_cardinality = matches!(
         compiled_conflict.as_ref().map(|oc| &oc.action),
@@ -2504,7 +2491,7 @@ fn exec_insert(
                         returned_rows.push(updated.clone());
                     }
                     if has_child_fks {
-                        fk_rows_to_check.push(updated.clone());
+                        fk_row_ids_to_check.push(existing_rid);
                     }
                     if has_parent_refs {
                         parent_updates.push((existing, updated.clone()));
@@ -2519,10 +2506,10 @@ fn exec_insert(
         if collect_returning {
             returned_rows.push(proposed.clone());
         }
-        if has_child_fks {
-            fk_rows_to_check.push(proposed.clone());
-        }
         let inserted_rid = txn.insert(table_id, proposed)?;
+        if has_child_fks {
+            fk_row_ids_to_check.push(inserted_rid);
+        }
         if track_cardinality {
             affected_targets.insert(inserted_rid);
         }
@@ -2594,11 +2581,13 @@ fn exec_insert(
             }
         }
     }
-    for row in &fk_rows_to_check {
-        fk::check_row_foreign_keys(txn, &def, row)?;
-    }
     if !parent_updates.is_empty() {
         fk::enforce_parent_update(txn, table_id, &def, &parent_updates, 0)?;
+    }
+    for rid in fk_row_ids_to_check {
+        if let Some(row) = txn.get(table_id, rid)? {
+            fk::check_row_foreign_keys(txn, &def, &row)?;
+        }
     }
     if let Some(ret_items) = returning {
         Ok(SqlResult::Query(project_returning_rows(
@@ -3113,7 +3102,7 @@ fn exec_update(
     };
     let mut affected = 0;
     let mut returned_rows = Vec::new();
-    let mut fk_rows_to_check = Vec::new();
+    let mut fk_row_ids_to_check = Vec::new();
     let mut changed_pairs = Vec::new();
     for (row_id, row) in txn.get_many(table_id, &ids)? {
         let mut values: Vec<Value> = (0..def.columns.len())
@@ -3133,7 +3122,7 @@ fn exec_update(
             returned_rows.push(new_row.clone());
         }
         if has_child_fks {
-            fk_rows_to_check.push(new_row.clone());
+            fk_row_ids_to_check.push(row_id);
         }
         if has_parent_refs {
             changed_pairs.push((row, new_row.clone()));
@@ -3141,11 +3130,13 @@ fn exec_update(
         txn.update(table_id, row_id, new_row)?;
         affected += 1;
     }
-    for new_row in &fk_rows_to_check {
-        fk::check_row_foreign_keys(txn, &def, new_row)?;
-    }
     if !changed_pairs.is_empty() {
         fk::enforce_parent_update(txn, table_id, &def, &changed_pairs, 0)?;
+    }
+    for rid in fk_row_ids_to_check {
+        if let Some(cur) = txn.get(table_id, rid)? {
+            fk::check_row_foreign_keys(txn, &def, &cur)?;
+        }
     }
     if let Some(ret_items) = returning {
         Ok(SqlResult::Query(project_returning_rows(
