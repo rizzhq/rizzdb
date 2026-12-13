@@ -41,6 +41,7 @@ fresh session so it begins with clean context.
 
 | Kind | Location | When |
 | --- | --- | --- |
+| Architecture | `docs/architecture.md` | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
 | Positioning | `docs/positioning.md` | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
 | Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
@@ -171,7 +172,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.
-- README and ADRs agree with the code.
+- `README.md`, `docs/architecture.md`, and ADRs agree with the code.
 
 ## Measurements
 

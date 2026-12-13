@@ -36,7 +36,8 @@ production readiness.
 ## Architecture & Capabilities
 
 **The transaction commits logical changes; physical storage materializes them**
-([ADR-0035](docs/adr/0035-resident-projections-retired.md)):
+([ADR-0035](docs/adr/0035-resident-projections-retired.md); full system overview in
+[docs/architecture.md](docs/architecture.md)):
 
 - **One MVCC core:** Snapshot isolation with first-committer-wins, logical WAL with group commit,
   `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, online backup, and strict **snapshot equivalence**
@@ -119,6 +120,7 @@ LIMIT 20;
 
 ## Documentation
 
+- **Architecture:** [docs/architecture.md](docs/architecture.md)
 - **Positioning & alternatives:** [docs/positioning.md](docs/positioning.md)
 - **PostgreSQL compatibility & SQL matrix:** [docs/postgresql-compatibility.md](docs/postgresql-compatibility.md)
   ([ADR-0058](docs/adr/0058-layered-sql-dialect-postgresql-compatibility.md))

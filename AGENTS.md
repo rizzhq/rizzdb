@@ -1,7 +1,8 @@
 # AGENTS.md
 
 - **Project:** renamed from **nexdb** to **rizzdb** on 2026-11-30 (older logs and GCP bench
-  resources in `docs/bench-gcp.md` still use `nexdb`). Architecture & status: [README.md](README.md).
+  resources in `docs/bench-gcp.md` still use `nexdb`). High-level architecture:
+  [docs/architecture.md](docs/architecture.md). Overview & status: [README.md](README.md).
 - **Process (single source of truth):** [docs/development-process.md](docs/development-process.md).
   Testing architecture & commands: [docs/testing.md](docs/testing.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
   History (P0–P4, Phases 0–71, old reviews): `docs/archive/`.
@@ -25,10 +26,11 @@
   **milestone close**.
 - **Issue close checklist:** Run closeout checks, pause to review the whole session (including
   verification and CI retries) and log any friction via `scripts/records.py suggest`, write
-  `## Outcome`, add/amend an ADR if warranted, update `README.md` if crates/architecture/public
-  capabilities changed, run `scripts/records.py issue close ISS-XXXX` (read its closeout reminders)
-  and `scripts/records.py check`, commit & push, and include a 1-line `Friction / suggestions:`
-  line in the close report (`none` only after verifying zero retries or workarounds occurred).
+  `## Outcome`, add/amend an ADR if warranted, update `README.md` / `docs/architecture.md` if
+  crates/architecture/public capabilities changed, run `scripts/records.py issue close ISS-XXXX`
+  (read its closeout reminders) and `scripts/records.py check`, commit & push, and include a 1-line
+  `Friction / suggestions:` line in the close report (`none` only after verifying zero retries or
+  workarounds occurred).
 - **Milestone review checklist:** Before requesting sign-off on `in-review`, (1) audit the entire
   milestone including `nightly.yml` closeout, reproducers, and tooling for unlogged friction and
   append entries via `scripts/records.py suggest` **before** proposing triage, and (2) give every
