@@ -174,11 +174,11 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
                 }
                 "QUOTE" => {
                     let s = p.parse_string()?;
-                    quote = Some(parse_single_ascii_byte("QUOTE", &s, false)?);
+                    quote = Some(parse_single_ascii_byte("QUOTE", &s, true)?);
                 }
                 "ESCAPE" => {
                     let s = p.parse_string()?;
-                    escape = Some(parse_single_ascii_byte("ESCAPE", &s, false)?);
+                    escape = Some(parse_single_ascii_byte("ESCAPE", &s, true)?);
                 }
                 "ENCODING" => {
                     let enc = p.parse_string()?;
@@ -244,13 +244,13 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
                     p.try_kw("AS");
                     p.skip_ws();
                     let s = p.parse_string()?;
-                    quote = Some(parse_single_ascii_byte("QUOTE", &s, false)?);
+                    quote = Some(parse_single_ascii_byte("QUOTE", &s, true)?);
                 }
                 "ESCAPE" => {
                     p.try_kw("AS");
                     p.skip_ws();
                     let s = p.parse_string()?;
-                    escape = Some(parse_single_ascii_byte("ESCAPE", &s, false)?);
+                    escape = Some(parse_single_ascii_byte("ESCAPE", &s, true)?);
                 }
                 "ENCODING" => {
                     let enc = p.parse_string()?;

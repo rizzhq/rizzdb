@@ -3513,3 +3513,108 @@ fn pgwire_copy_utf8_text_escapes_csv_quotes_and_config_debug_redaction() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_ident_length_prepared_param_budget_and_copy_crlf() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Over-long quoted and unquoted identifiers (> 256 bytes) are rejected by the lexer.
+    let long_ident = "a".repeat(257);
+    let r_unquoted = c.query(&format!("SELECT 1 AS {long_ident}"));
+    assert!(
+        !r_unquoted.errors.is_empty(),
+        "expected unquoted identifier length rejection: {r_unquoted:?}"
+    );
+    let r_quoted = c.query(&format!("SELECT 1 AS \"{long_ident}\""));
+    assert!(
+        !r_quoted.errors.is_empty(),
+        "expected quoted identifier length rejection: {r_quoted:?}"
+    );
+    // Boundary 256-byte identifier is accepted.
+    let ok_ident = "a".repeat(256);
+    let r_ok = c.query(&format!("SELECT 1 AS \"{ok_ident}\""));
+    assert!(
+        r_ok.errors.is_empty(),
+        "expected 256-byte ident to pass: {r_ok:?}"
+    );
+
+    // 2. High-numbered sparse placeholders ($32767) are accounted against
+    //    MAX_PREPARED_BYTES_PER_CONN so repeated Parse+Describe cannot pin tens of MiB.
+    let mut rejected_budget = false;
+    for i in 0..32 {
+        let stmt_name = format!("bigp_{i}");
+        let mut parse = Vec::new();
+        parse.extend_from_slice(stmt_name.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(b"SELECT $32767\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        let mut desc = Vec::new();
+        desc.push(b'S');
+        desc.extend_from_slice(stmt_name.as_bytes());
+        desc.push(0);
+        c.send_msg(b'D', &desc);
+        c.send_msg(b'S', &[]);
+        c.stream.flush().unwrap();
+
+        let mut saw_err = None;
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => {
+                    let s = String::from_utf8_lossy(&body).into_owned();
+                    saw_err = Some(s);
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if let Some(err) = saw_err {
+            assert!(
+                err.contains("53200") || err.contains("memory budget"),
+                "expected 53200 memory budget error, got {err:?}"
+            );
+            rejected_budget = true;
+            break;
+        }
+    }
+    assert!(
+        rejected_budget,
+        "expected MAX_PREPARED_BYTES_PER_CONN rejection for repeated SELECT $32767"
+    );
+
+    // 3. COPY QUOTE and ESCAPE must reject CR and LF.
+    assert!(
+        c.query("CREATE TABLE cp_crlf (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+    for bad_opt in [
+        "COPY cp_crlf FROM STDIN WITH (FORMAT csv, QUOTE E'\\n')",
+        "COPY cp_crlf FROM STDIN WITH (FORMAT csv, QUOTE E'\\r')",
+        "COPY cp_crlf FROM STDIN WITH (FORMAT csv, ESCAPE E'\\n')",
+        "COPY cp_crlf FROM STDIN WITH (FORMAT csv, ESCAPE E'\\r')",
+    ] {
+        let r = c.query(bad_opt);
+        assert!(
+            !r.errors.is_empty(),
+            "expected COPY QUOTE/ESCAPE CR/LF rejection for {bad_opt}: {r:?}"
+        );
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

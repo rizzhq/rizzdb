@@ -261,12 +261,18 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                 Token::Str(s)
             }
             b'"' => {
+                const MAX_IDENT_BYTES: usize = 256;
                 i += 1;
                 let mut s = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
                     if bytes[i] == b'"' {
                         if bytes.get(i + 1) == Some(&b'"') {
+                            if s.len() >= MAX_IDENT_BYTES {
+                                return Err(lex_err(format!(
+                                    "identifier exceeds maximum length ({MAX_IDENT_BYTES} bytes)"
+                                )));
+                            }
                             s.push('"');
                             i += 2;
                         } else {
@@ -276,6 +282,11 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                         }
                     } else {
                         let ch = sql[i..].chars().next().expect("valid utf8");
+                        if s.len().saturating_add(ch.len_utf8()) > MAX_IDENT_BYTES {
+                            return Err(lex_err(format!(
+                                "identifier exceeds maximum length ({MAX_IDENT_BYTES} bytes)"
+                            )));
+                        }
                         s.push(ch);
                         i += ch.len_utf8();
                     }
@@ -336,9 +347,15 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                const MAX_IDENT_BYTES: usize = 256;
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
+                }
+                if i - start > MAX_IDENT_BYTES {
+                    return Err(lex_err(format!(
+                        "identifier exceeds maximum length ({MAX_IDENT_BYTES} bytes)"
+                    )));
                 }
                 Token::Ident(sql[start..i].to_owned())
             }

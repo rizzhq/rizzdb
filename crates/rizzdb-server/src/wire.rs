@@ -690,7 +690,16 @@ pub(crate) fn effective_result_format(dt: DataType, req: i16) -> i16 {
 }
 
 pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
-    let len = i32::try_from(payload.len() + 4).expect("wire message fits in i32");
+    let len = payload
+        .len()
+        .checked_add(4)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wire message payload exceeds pgwire i32 length limit",
+            )
+        })?;
     stream.write_all(&[tag])?;
     stream.write_all(&len.to_be_bytes())?;
     stream.write_all(payload)
@@ -923,7 +932,13 @@ pub(crate) fn write_row_view(
             scratch[len_at..len_at + 4].copy_from_slice(&(-1_i32).to_be_bytes());
         }
     }
-    write_msg(stream, b'D', scratch)
+    let res = write_msg(stream, b'D', scratch);
+    const ROW_SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+    if scratch.capacity() > ROW_SCRATCH_RETAIN_CAP {
+        scratch.clear();
+        scratch.shrink_to(ROW_SCRATCH_RETAIN_CAP);
+    }
+    res
 }
 
 pub(crate) fn sqlstate(err: &Error) -> &'static str {
