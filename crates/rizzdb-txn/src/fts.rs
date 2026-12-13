@@ -148,38 +148,38 @@ struct LiveFtsState {
     /// concurrent commits append here and readers fall back to an exact snapshot scan until the
     /// build installs and replays `buf`.
     build_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
+    /// Approximate heap bytes currently held in `build_buffer`.
+    build_buffer_bytes: usize,
     /// `Some(buf)` while [`FtsStore::persist_one`] is streaming a snapshot to disk outside the
     /// lock: concurrent commits apply to `index` immediately *and* record their ops here so
     /// `persist_one` can rebase them onto the newly persisted lazy disk-backed segment without
     /// discarding the compaction under continuous writes.
     persist_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
+    /// Approximate heap bytes currently held in `persist_buffer`.
+    persist_buffer_bytes: usize,
+    /// Set if concurrent writes during `persist_one` overflowed `persist_buffer`'s budget; tells
+    /// `persist_one` not to replace `state.index` with a disk segment missing unbuffered commits.
+    persist_overflow: bool,
     /// Minimum snapshot `read_ts` covered by `recent_commits`.
     min_covered_ts: u64,
     /// Commit timestamp -> doc IDs mutated by that commit.
     recent_commits: BTreeMap<u64, Vec<u32>>,
     /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
     has_u64_row_ids: bool,
-    /// True if the initial backfill failed after catalog commit; commits are not buffered and
-    /// searches fall back to exact table scans until reopen rebuilds the index.
+    /// True if the initial backfill failed or `build_buffer` exceeded the memory budget; commits
+    /// are not buffered and searches fall back to exact table scans until reopen rebuilds the
+    /// index.
     scan_fallback: bool,
 }
 
-fn buffered_ops_bytes(buf: &Option<Vec<(u64, Vec<BufferedFtsOp>)>>) -> usize {
-    buf.as_ref().map_or(0, |buf| {
-        buf.iter()
-            .map(|(_, ops)| {
-                32 + ops
-                    .iter()
-                    .map(|op| match op {
-                        BufferedFtsOp::Delete(_) => 24,
-                        BufferedFtsOp::Put { title, body, .. } => {
-                            56 + title.capacity() + body.capacity()
-                        }
-                    })
-                    .sum::<usize>()
-            })
-            .sum()
-    })
+fn fts_ops_bytes(ops: &[BufferedFtsOp]) -> usize {
+    32 + ops
+        .iter()
+        .map(|op| match op {
+            BufferedFtsOp::Delete(_) => 24,
+            BufferedFtsOp::Put { title, body, .. } => 56 + title.capacity() + body.capacity(),
+        })
+        .sum::<usize>()
 }
 
 impl LiveFtsState {
@@ -187,7 +187,10 @@ impl LiveFtsState {
         Self {
             index,
             build_buffer: None,
+            build_buffer_bytes: 0,
             persist_buffer: None,
+            persist_buffer_bytes: 0,
+            persist_overflow: false,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids,
@@ -199,11 +202,29 @@ impl LiveFtsState {
         Self {
             index: FtsIndex::new(),
             build_buffer: Some(Vec::new()),
+            build_buffer_bytes: 0,
             persist_buffer: None,
+            persist_buffer_bytes: 0,
+            persist_overflow: false,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids: false,
             scan_fallback: false,
+        }
+    }
+
+    fn scan_fallback(min_covered_ts: u64) -> Self {
+        Self {
+            index: FtsIndex::new(),
+            build_buffer: None,
+            build_buffer_bytes: 0,
+            persist_buffer: None,
+            persist_buffer_bytes: 0,
+            persist_overflow: false,
+            min_covered_ts,
+            recent_commits: BTreeMap::new(),
+            has_u64_row_ids: false,
+            scan_fallback: true,
         }
     }
 
@@ -251,8 +272,9 @@ impl LiveFtsState {
             .values()
             .map(|docs| 32 + docs.capacity() * std::mem::size_of::<u32>())
             .sum();
-        let buffered = buffered_ops_bytes(&self.build_buffer)
-            .saturating_add(buffered_ops_bytes(&self.persist_buffer));
+        let buffered = self
+            .build_buffer_bytes
+            .saturating_add(self.persist_buffer_bytes);
         self.index
             .memory_bytes()
             .saturating_add(commits)
@@ -296,6 +318,8 @@ pub(crate) struct FtsStore {
     count: AtomicU64,
     by_index: RwLock<HashMap<IndexId, Arc<LiveFts>>>,
     by_table: RwLock<HashMap<TableId, Vec<Arc<LiveFts>>>>,
+    max_buffer_bytes: usize,
+    max_build_bytes: usize,
 }
 
 impl Default for FtsStore {
@@ -306,11 +330,48 @@ impl Default for FtsStore {
 
 impl FtsStore {
     pub(crate) fn new() -> Self {
+        Self::with_budget(
+            usize::try_from(crate::LsmConfig::default().memory_budget).unwrap_or(usize::MAX),
+        )
+    }
+
+    pub(crate) fn with_budget(memory_budget: usize) -> Self {
+        let max_buffer_bytes = (memory_budget / 4).clamp(64 * 1024, 32 * 1024 * 1024);
+        let max_build_bytes = (memory_budget / 2).clamp(256 * 1024, 64 * 1024 * 1024);
         Self {
             count: AtomicU64::new(0),
             by_index: RwLock::new(HashMap::new()),
             by_table: RwLock::new(HashMap::new()),
+            max_buffer_bytes,
+            max_build_bytes,
         }
+    }
+
+    pub(crate) fn max_build_bytes(&self) -> usize {
+        self.max_build_bytes
+    }
+
+    pub(crate) fn register_scan_fallback(
+        &self,
+        id: IndexId,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        ts: Timestamp,
+    ) -> Arc<LiveFts> {
+        let live = Arc::new(LiveFts {
+            id,
+            table,
+            columns,
+            inner: RwLock::new(LiveFtsState::scan_fallback(ts.get())),
+            dirty: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+            last_ts: AtomicU64::new(ts.get()),
+            apply_gen: AtomicU64::new(0),
+            cached_bytes: AtomicU64::new(0),
+            updates: AtomicU64::new(0),
+            persist_lock: Mutex::new(()),
+        });
+        self.insert_live(live)
     }
 
     /// Exact resident heap estimate across all live full-text indexes (also refreshing cached
@@ -504,7 +565,7 @@ impl FtsStore {
                 if state.scan_fallback {
                     continue;
                 }
-                if let Some(buf) = state.build_buffer.as_mut() {
+                if state.build_buffer.is_some() {
                     let mut ops = Vec::new();
                     let mut saw_u64 = false;
                     for (m, img) in commit
@@ -551,11 +612,23 @@ impl FtsStore {
                     }
                     if !ops.is_empty() {
                         let n_ops = ops.len();
-                        buf.push((commit_ts, ops));
-                        live.dirty.store(true, Ordering::Release);
-                        live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                        live.apply_gen.fetch_add(1, Ordering::AcqRel);
-                        live.maybe_refresh_cached_bytes(&state, n_ops);
+                        let added_bytes = fts_ops_bytes(&ops);
+                        let new_bytes = state.build_buffer_bytes.saturating_add(added_bytes);
+                        if new_bytes > self.max_buffer_bytes {
+                            // Concurrent commit volume during backfill exceeded budget: drop
+                            // buffered ops and degrade cleanly to exact snapshot scans.
+                            state.build_buffer = None;
+                            state.build_buffer_bytes = 0;
+                            state.scan_fallback = true;
+                            live.refresh_cached_bytes(&state);
+                        } else if let Some(buf) = state.build_buffer.as_mut() {
+                            buf.push((commit_ts, ops));
+                            state.build_buffer_bytes = new_bytes;
+                            live.dirty.store(true, Ordering::Release);
+                            live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                            live.apply_gen.fetch_add(1, Ordering::AcqRel);
+                            live.maybe_refresh_cached_bytes(&state, n_ops);
+                        }
                     }
                     if saw_u64 {
                         state.has_u64_row_ids = true;
@@ -633,9 +706,18 @@ impl FtsStore {
                     let n_touched = touched_docs.len();
                     if let Some(ops) = persist_ops
                         && !ops.is_empty()
-                        && let Some(buf) = state.persist_buffer.as_mut()
+                        && state.persist_buffer.is_some()
                     {
-                        buf.push((commit_ts, ops));
+                        let added_bytes = fts_ops_bytes(&ops);
+                        let new_bytes = state.persist_buffer_bytes.saturating_add(added_bytes);
+                        if new_bytes > self.max_buffer_bytes {
+                            state.persist_buffer = None;
+                            state.persist_buffer_bytes = 0;
+                            state.persist_overflow = true;
+                        } else if let Some(buf) = state.persist_buffer.as_mut() {
+                            buf.push((commit_ts, ops));
+                            state.persist_buffer_bytes = new_bytes;
+                        }
                     }
                     state.record_commit(commit_ts, touched_docs);
                     live.dirty.store(true, Ordering::Release);
@@ -667,6 +749,8 @@ impl FtsStore {
                 if self.armed {
                     let mut state = write(&self.live.inner);
                     state.persist_buffer = None;
+                    state.persist_buffer_bytes = 0;
+                    state.persist_overflow = false;
                     self.live.refresh_cached_bytes(&state);
                 }
             }
@@ -684,6 +768,8 @@ impl FtsStore {
                 return Ok(());
             }
             state.persist_buffer = Some(Vec::new());
+            state.persist_buffer_bytes = 0;
+            state.persist_overflow = false;
             (
                 state.index.snapshot_for_persist(),
                 live.last_ts.load(Ordering::Acquire),
@@ -729,11 +815,19 @@ impl FtsStore {
             .map(|(_, idx)| idx);
         let mut state = write(&live.inner);
         let buffered = state.persist_buffer.take().unwrap_or_default();
+        state.persist_buffer_bytes = 0;
+        let overflowed = std::mem::take(&mut state.persist_overflow);
         buf_guard.armed = false;
         if !live.dropped.load(Ordering::Acquire) && !state.uses_scan_fallback() {
-            let had_concurrent =
-                !buffered.is_empty() || live.apply_gen.load(Ordering::Acquire) != snap_gen;
-            if let Some(mut disk_fts) = disk_fts {
+            let had_concurrent = overflowed
+                || !buffered.is_empty()
+                || live.apply_gen.load(Ordering::Acquire) != snap_gen;
+            if overflowed {
+                // `persist_buffer` exceeded budget during I/O, so `disk_fts` is missing some
+                // concurrent commits; retain the live in-memory index and leave `dirty = true`
+                // so a later checkpoint retries once writes subside.
+                live.dirty.store(true, Ordering::Release);
+            } else if let Some(mut disk_fts) = disk_fts {
                 if !buffered.is_empty() {
                     let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
                     for (_, ops) in buffered {
@@ -939,6 +1033,7 @@ fn build_fts_shard_from_groups(
     groups: &[(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)],
     unique_slots: &[usize],
     pos_to_col: &[usize],
+    max_build_bytes: usize,
 ) -> Result<rizzdb_index::fts::SortedFtsShard> {
     let mut builder = FtsBulkBuilder::new();
     let mut doc_ids: Vec<u32> = Vec::new();
@@ -1017,6 +1112,12 @@ fn build_fts_shard_from_groups(
             }
             builder.finish_doc(doc_id);
         }
+        if builder.estimated_bytes() > max_build_bytes {
+            return Err(Error::MemoryBudgetExceeded {
+                used: builder.estimated_bytes(),
+                budget: max_build_bytes,
+            });
+        }
     }
     Ok(builder.into_sorted_shard())
 }
@@ -1044,6 +1145,7 @@ impl EngineInner {
         let reader = tbl.reader.clone();
         drop(cat);
 
+        let max_build_bytes = self.fts.max_build_bytes();
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
         let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
         if let Some(lsm) = tbl.storage()
@@ -1063,6 +1165,7 @@ impl EngineInner {
             let workers = executor.map_or(0, crate::Executor::concurrent_workers);
             if workers >= 1 && all_groups.len() >= 4 {
                 let num_shards = (1 + workers).min(4).min(all_groups.len() / 2);
+                let per_shard_budget = (max_build_bytes / num_shards).max(64 * 1024);
                 let total = all_groups.len();
                 let mut tasks = Vec::with_capacity(num_shards);
                 for s in 0..num_shards {
@@ -1071,7 +1174,9 @@ impl EngineInner {
                     let slice = all_groups[start..end].to_vec();
                     let slots = unique_slots.clone();
                     let p2c = pos_to_col.clone();
-                    tasks.push(move || build_fts_shard_from_groups(&slice, &slots, &p2c));
+                    tasks.push(move || {
+                        build_fts_shard_from_groups(&slice, &slots, &p2c, per_shard_budget)
+                    });
                 }
                 let shards =
                     crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks)?;
@@ -1082,6 +1187,7 @@ impl EngineInner {
                     &all_groups,
                     &unique_slots,
                     &pos_to_col,
+                    max_build_bytes,
                 )?],
                 false,
             ));
@@ -1120,6 +1226,12 @@ impl EngineInner {
                 } else {
                     saw_u64 = true;
                 }
+            }
+            if builder.estimated_bytes() > max_build_bytes {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: builder.estimated_bytes(),
+                    budget: max_build_bytes,
+                });
             }
             if !chunk.more {
                 break;
@@ -1229,11 +1341,20 @@ impl EngineInner {
                     has_u64,
                 );
             } else {
-                let (fts, saw_u64) =
-                    self.build_and_persist_fts_from_table(def.id, def.table, &cols, visible_ts)?;
-                self.fts.register(
-                    def.id, def.table, cols, fts, false, visible_ts, visible_ts, saw_u64,
-                );
+                match self.build_and_persist_fts_from_table(def.id, def.table, &cols, visible_ts) {
+                    Ok((fts, saw_u64)) => {
+                        self.fts.register(
+                            def.id, def.table, cols, fts, false, visible_ts, visible_ts, saw_u64,
+                        );
+                    }
+                    Err(Error::MemoryBudgetExceeded { .. }) => {
+                        // Rebuilding this FTS sidecar would exceed `LsmConfig::memory_budget`;
+                        // keep `Engine::open()` non-failing and answer queries via exact scans.
+                        self.fts
+                            .register_scan_fallback(def.id, def.table, cols, visible_ts);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         self.reconcile_memory_budget();
@@ -1249,9 +1370,17 @@ impl EngineInner {
         columns: &[ColumnId],
         ts: Timestamp,
     ) -> Result<(FtsIndex, bool)> {
+        let max_build_bytes = self.fts.max_build_bytes();
         let (shards, saw_u64) = self.build_fts_shards_from_table(id, table, columns, ts)?;
         let mut buf = Vec::new();
         FtsBulkBuilder::write_merged_with_ts(shards, ts.get(), |chunk| {
+            let next = buf.len().saturating_add(chunk.len());
+            if next > max_build_bytes {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: max_build_bytes,
+                });
+            }
             buf.extend_from_slice(chunk);
             Ok(())
         })?;
@@ -1364,13 +1493,25 @@ impl EngineInner {
                 Ok((idx, u64_seen)) => (idx, u64_seen, true),
                 Err(persist_err) => {
                     // The catalog DDL is already durable in the WAL. Fall back to an in-memory FTS
-                    // build on transient disk-persist errors so the committed index remains live and
-                    // consistent; only degrade to scan-fallback if scanning the table itself fails.
+                    // build on transient disk-persist errors (not budget exhaustion) so the
+                    // committed index remains live and consistent; degrade to scan-fallback if
+                    // scanning or budget fails.
+                    if matches!(persist_err, Error::MemoryBudgetExceeded { .. }) {
+                        let mut state = write(&live.inner);
+                        state.build_buffer = None;
+                        state.build_buffer_bytes = 0;
+                        state.scan_fallback = true;
+                        live.refresh_cached_bytes(&state);
+                        drop(state);
+                        self.reconcile_memory_budget();
+                        return Err(persist_err);
+                    }
                     match self.build_fts_in_memory_from_table(index_id, table, columns, commit_ts) {
                         Ok((idx, u64_seen)) => (idx, u64_seen, false),
                         Err(_) => {
                             let mut state = write(&live.inner);
                             state.build_buffer = None;
+                            state.build_buffer_bytes = 0;
                             state.scan_fallback = true;
                             live.refresh_cached_bytes(&state);
                             drop(state);
@@ -1384,7 +1525,7 @@ impl EngineInner {
         // Install the built base and catch up every concurrent commit buffered during the scan.
         let replayed = {
             let mut state = write(&live.inner);
-            if live.dropped.load(Ordering::Acquire) {
+            if live.dropped.load(Ordering::Acquire) || state.scan_fallback {
                 drop(state);
                 let name = fts_filename(index_id);
                 let _ = self.vfs.remove(&name);
@@ -1394,6 +1535,7 @@ impl EngineInner {
             state.index = disk_fts;
             state.has_u64_row_ids |= saw_u64;
             let buffered = state.build_buffer.take().unwrap_or_default();
+            state.build_buffer_bytes = 0;
             let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
             let mut replayed_count = 0usize;
             for (op_ts, ops) in buffered {

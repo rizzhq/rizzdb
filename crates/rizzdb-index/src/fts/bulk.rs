@@ -472,6 +472,26 @@ impl FtsBulkBuilder {
         Self::default()
     }
 
+    /// Approximate heap bytes currently held by this bulk builder (O(1) estimate covering term
+    /// arena, hash table, doc-length arrays, and accumulated postings/positions).
+    pub fn estimated_bytes(&self) -> usize {
+        let terms_bytes = self
+            .terms
+            .arena
+            .capacity()
+            .saturating_add(self.terms.entries.capacity() * std::mem::size_of::<TermEntry>())
+            .saturating_add(self.terms.hashes.capacity() * std::mem::size_of::<u32>())
+            .saturating_add(self.terms.buckets.capacity() * std::mem::size_of::<u32>());
+        let doc_bytes = (self.doc_lengths.capacity() * std::mem::size_of::<u16>())
+            .saturating_add(self.sparse_doc_lengths.capacity() * 16);
+        let posting_bytes = usize::try_from(self.total_doc_len)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(16);
+        terms_bytes
+            .saturating_add(doc_bytes)
+            .saturating_add(posting_bytes)
+    }
+
     #[inline]
     fn record_doc_len(&mut self, doc_id: u32, dl: u16) {
         let idx = doc_id as usize;

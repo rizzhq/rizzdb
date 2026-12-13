@@ -84,6 +84,8 @@ struct LiveJsonBitmapState {
     /// `Some(buf)` while `CREATE INDEX ... USING BITMAP (json_col)` is scanning the table outside
     /// `CommitSection`: concurrent commits append here and queries receive `NotCovered`.
     build_buffer: Option<Vec<(u64, Vec<BufferedJbmOp>)>>,
+    /// Approximate heap bytes currently held in `build_buffer`.
+    build_buffer_bytes: usize,
     /// Minimum snapshot `read_ts` covered by `recent_commits` (all commits with `ts > read_ts`
     /// are still present in `recent_commits`).
     min_covered_ts: u64,
@@ -91,9 +93,19 @@ struct LiveJsonBitmapState {
     recent_commits: BTreeMap<u64, Vec<u32>>,
     /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
     has_u64_row_ids: bool,
-    /// True if the initial backfill failed after catalog commit; commits are not buffered and
-    /// lookups fall back to table scans until reopen rebuilds the index.
+    /// True if the initial backfill failed or `build_buffer` exceeded the memory budget; commits
+    /// are not buffered and lookups fall back to table scans until reopen rebuilds the index.
     scan_fallback: bool,
+}
+
+fn jbm_ops_bytes(ops: &[BufferedJbmOp]) -> usize {
+    32 + ops
+        .iter()
+        .map(|op| match op {
+            BufferedJbmOp::Delete(_) => 24,
+            BufferedJbmOp::Put { json, .. } => 48 + json.as_ref().map_or(0, |j| j.as_str().len()),
+        })
+        .sum::<usize>()
 }
 
 impl LiveJsonBitmapState {
@@ -101,6 +113,7 @@ impl LiveJsonBitmapState {
         Self {
             index,
             build_buffer: None,
+            build_buffer_bytes: 0,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids,
@@ -108,10 +121,11 @@ impl LiveJsonBitmapState {
         }
     }
 
-    fn building(min_covered_ts: u64) -> Self {
+    fn building(min_covered_ts: u64, max_index_bytes: usize) -> Self {
         Self {
-            index: JsonBitmapIndex::new(),
+            index: JsonBitmapIndex::new().with_max_bytes(max_index_bytes),
             build_buffer: Some(Vec::new()),
+            build_buffer_bytes: 0,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids: false,
@@ -163,26 +177,11 @@ impl LiveJsonBitmapState {
             .values()
             .map(|docs| 32 + docs.capacity() * std::mem::size_of::<u32>())
             .sum();
-        let buffered: usize = self.build_buffer.as_ref().map_or(0, |buf| {
-            buf.iter()
-                .map(|(_, ops)| {
-                    32 + ops
-                        .iter()
-                        .map(|op| match op {
-                            BufferedJbmOp::Delete(_) => 24,
-                            BufferedJbmOp::Put { json, .. } => {
-                                48 + json.as_ref().map_or(0, |j| j.as_str().len())
-                            }
-                        })
-                        .sum::<usize>()
-                })
-                .sum()
-        });
         self.index
             .stats()
             .memory_bytes
             .saturating_add(commits)
-            .saturating_add(buffered)
+            .saturating_add(self.build_buffer_bytes)
     }
 }
 
@@ -222,6 +221,8 @@ pub(crate) struct JsonBitmapStore {
     count: AtomicU64,
     by_index: RwLock<HashMap<IndexId, Arc<LiveJsonBitmap>>>,
     by_table: RwLock<HashMap<TableId, Vec<Arc<LiveJsonBitmap>>>>,
+    max_index_bytes: usize,
+    max_buffer_bytes: usize,
 }
 
 impl Default for JsonBitmapStore {
@@ -232,11 +233,24 @@ impl Default for JsonBitmapStore {
 
 impl JsonBitmapStore {
     pub(crate) fn new() -> Self {
+        Self::with_budget(
+            usize::try_from(crate::LsmConfig::default().memory_budget).unwrap_or(usize::MAX),
+        )
+    }
+
+    pub(crate) fn with_budget(memory_budget: usize) -> Self {
+        let quarter = (memory_budget / 4).clamp(64 * 1024, 32 * 1024 * 1024);
         Self {
             count: AtomicU64::new(0),
             by_index: RwLock::new(HashMap::new()),
             by_table: RwLock::new(HashMap::new()),
+            max_index_bytes: quarter,
+            max_buffer_bytes: quarter,
         }
+    }
+
+    pub(crate) fn max_index_bytes(&self) -> usize {
+        self.max_index_bytes
     }
 
     /// Exact resident heap estimate across all live JSON bitmap indexes (also refreshing cached
@@ -291,12 +305,13 @@ impl JsonBitmapStore {
         &self,
         def: &IndexDef,
         column: ColumnId,
-        index: JsonBitmapIndex,
+        mut index: JsonBitmapIndex,
         dirty: bool,
         ts: Timestamp,
         min_covered_ts: Timestamp,
         has_u64_row_ids: bool,
     ) -> Arc<LiveJsonBitmap> {
+        index.set_max_bytes(self.max_index_bytes);
         let init_state = LiveJsonBitmapState::new(index, min_covered_ts.get(), has_u64_row_ids);
         let init_bytes = init_state.heap_bytes() as u64;
         let live = Arc::new(LiveJsonBitmap {
@@ -328,7 +343,10 @@ impl JsonBitmapStore {
             id: def.id,
             table: def.table,
             column,
-            inner: RwLock::new(LiveJsonBitmapState::building(build_ts.get())),
+            inner: RwLock::new(LiveJsonBitmapState::building(
+                build_ts.get(),
+                self.max_index_bytes,
+            )),
             dirty: AtomicBool::new(true),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(build_ts.get()),
@@ -414,7 +432,7 @@ impl JsonBitmapStore {
                 if state.scan_fallback {
                     continue;
                 }
-                if let Some(buf) = state.build_buffer.as_mut() {
+                if state.build_buffer.is_some() {
                     let mut ops = Vec::new();
                     let mut saw_u64 = false;
                     for (m, img) in commit
@@ -453,11 +471,23 @@ impl JsonBitmapStore {
                         }
                     }
                     if !ops.is_empty() {
-                        buf.push((commit_ts, ops));
-                        live.dirty.store(true, Ordering::Release);
-                        live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                        live.apply_gen.fetch_add(1, Ordering::AcqRel);
-                        live.maybe_refresh_cached_bytes(&state);
+                        let added_bytes = jbm_ops_bytes(&ops);
+                        let new_bytes = state.build_buffer_bytes.saturating_add(added_bytes);
+                        if new_bytes > self.max_buffer_bytes {
+                            // Concurrent commit volume during backfill exceeded budget: drop
+                            // buffered ops and degrade cleanly to exact snapshot scans.
+                            state.build_buffer = None;
+                            state.build_buffer_bytes = 0;
+                            state.scan_fallback = true;
+                            live.refresh_cached_bytes(&state);
+                        } else if let Some(buf) = state.build_buffer.as_mut() {
+                            buf.push((commit_ts, ops));
+                            state.build_buffer_bytes = new_bytes;
+                            live.dirty.store(true, Ordering::Release);
+                            live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                            live.apply_gen.fetch_add(1, Ordering::AcqRel);
+                            live.maybe_refresh_cached_bytes(&state);
+                        }
                     }
                     if saw_u64 {
                         state.has_u64_row_ids = true;
@@ -515,8 +545,9 @@ impl JsonBitmapStore {
         }
     }
 
-    /// Atomically persists a single [`LiveJsonBitmap`] to `jbm-{id:08}.jbm` via `vfs` outside the
-    /// index lock, after ensuring WAL durability up to the stamped timestamp.
+    /// Atomically persists a single [`LiveJsonBitmap`] to `jbm-{id:08}.jbm` via `vfs` using a
+    /// streaming single-pass write outside the index lock, after ensuring WAL durability up to
+    /// the stamped timestamp.
     pub(crate) fn persist_one(
         live: &LiveJsonBitmap,
         vfs: &dyn Vfs,
@@ -527,9 +558,9 @@ impl JsonBitmapStore {
         if live.dropped.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Snapshot the index and capture `(snap_ts, snap_gen)` under a brief read lock, then
-        // release the lock before WAL sync, serialization, and disk I/O so concurrent commits
-        // never stall.
+        // Snapshot the bounded index and capture `(snap_ts, snap_gen)` under a brief read lock,
+        // then release the lock before WAL sync, streaming serialization, and disk I/O so
+        // concurrent commits never stall.
         let (snap, snap_ts, snap_gen) = {
             let state = read(&live.inner);
             if state.uses_scan_fallback() {
@@ -547,16 +578,15 @@ impl JsonBitmapStore {
             return Ok(());
         }
 
-        let bytes = snap.encode_with_ts(ts)?;
-        drop(snap);
         let final_name = jbm_filename(live.id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = vfs.remove(&tmp_name);
         {
             let mut f = vfs.create(&tmp_name)?;
-            f.append(&bytes)?;
+            snap.write_with_ts(ts, |chunk| f.append(chunk))?;
             f.sync()?;
         }
+        drop(snap);
         if live.dropped.load(Ordering::Acquire) {
             let _ = vfs.remove(&tmp_name);
             return Ok(());
@@ -608,8 +638,9 @@ impl JsonBitmapStore {
 fn build_json_bitmap_from_groups(
     groups: &[(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)],
     slot_u16: u16,
+    max_index_bytes: usize,
 ) -> Result<JsonBitmapIndex> {
-    let mut idx = JsonBitmapIndex::new();
+    let mut idx = JsonBitmapIndex::new().with_max_bytes(max_index_bytes);
     let mut doc_ids: Vec<u32> = Vec::new();
     let mut non_null_buf: Vec<u32> = Vec::new();
     for (run, g_idx) in groups {
@@ -706,6 +737,7 @@ impl EngineInner {
         let reader = tbl.reader.clone();
         drop(cat);
 
+        let max_index_bytes = self.json_bitmaps.max_index_bytes();
         let slot = column.index();
         if let Some(lsm) = tbl.storage()
             && let Some(runs) = lsm.clean_column_runs_at(ts, &[slot])
@@ -730,21 +762,28 @@ impl EngineInner {
                     let start = (s * total) / num_shards;
                     let end = ((s + 1) * total) / num_shards;
                     let slice = all_groups[start..end].to_vec();
-                    tasks.push(move || build_json_bitmap_from_groups(&slice, slot_u16));
+                    tasks.push(move || {
+                        build_json_bitmap_from_groups(&slice, slot_u16, max_index_bytes)
+                    });
                 }
                 let shards =
                     crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks)?;
                 let mut iter = shards.into_iter();
-                let mut merged = iter.next().unwrap_or_default();
+                let mut merged = iter
+                    .next()
+                    .unwrap_or_else(|| JsonBitmapIndex::new().with_max_bytes(max_index_bytes));
                 for shard in iter {
                     merged.merge_disjoint(shard);
                 }
                 return Ok((merged, false));
             }
-            return Ok((build_json_bitmap_from_groups(&all_groups, slot_u16)?, false));
+            return Ok((
+                build_json_bitmap_from_groups(&all_groups, slot_u16, max_index_bytes)?,
+                false,
+            ));
         }
 
-        let mut idx = JsonBitmapIndex::new();
+        let mut idx = JsonBitmapIndex::new().with_max_bytes(max_index_bytes);
         let mut saw_u64 = false;
         let cols = [column];
         let mut cursor = reader.scan(
@@ -980,6 +1019,7 @@ impl EngineInner {
             Err(e) => {
                 let mut state = write(&live.inner);
                 state.build_buffer = None;
+                state.build_buffer_bytes = 0;
                 state.scan_fallback = true;
                 live.refresh_cached_bytes(&state);
                 drop(state);
@@ -990,12 +1030,13 @@ impl EngineInner {
 
         {
             let mut state = write(&live.inner);
-            if live.dropped.load(Ordering::Acquire) {
+            if live.dropped.load(Ordering::Acquire) || state.scan_fallback {
                 return Ok(());
             }
             state.index = idx;
             state.has_u64_row_ids |= saw_u64;
             let buffered = state.build_buffer.take().unwrap_or_default();
+            state.build_buffer_bytes = 0;
             for (op_ts, ops) in buffered {
                 if op_ts <= commit_ts.get() {
                     continue;

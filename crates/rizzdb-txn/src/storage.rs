@@ -811,11 +811,14 @@ impl EngineInner {
     }
 
     /// Whether more WAL bytes were appended since the last capture than
-    /// `checkpoint_wal_bytes` (the checkpoint task's volume rule; two atomic loads).
+    /// `checkpoint_wal_bytes`, or dirty FTS in-memory deltas exceed a quarter of
+    /// `write_buffer_bytes` (the checkpoint task's volume rule).
     pub(crate) fn checkpoint_volume_due(&self) -> bool {
         let appended = self.commit.wal_appended.load(RELAXED);
         let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
-        appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes
+        let fts_due = self.fts.has_dirty()
+            && self.fts.cached_memory_bytes() > self.config.lsm.write_buffer_bytes() / 4;
+        appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes || fts_due
     }
 
     /// When the table's storage task retries a failed flush or compaction (the earliest
@@ -842,16 +845,11 @@ impl EngineInner {
     /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018), or dirty FTS
     /// in-memory deltas exceeding a quarter of `write_buffer_bytes`.
     fn checkpoint_due(&self) -> bool {
-        let appended = self.commit.wal_appended.load(RELAXED);
-        let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
-        let fts_due = self.fts.has_dirty()
-            && self.fts.cached_memory_bytes() > self.config.lsm.write_buffer_bytes() / 4;
         self.lsm_env
             .counters
             .checkpoint_requested
             .load(std::sync::atomic::Ordering::Acquire)
-            || appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes
-            || fts_due
+            || self.checkpoint_volume_due()
     }
 
     /// One step of the checkpoint task: a checkpoint if one is due.

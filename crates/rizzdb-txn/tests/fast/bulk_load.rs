@@ -702,83 +702,99 @@ fn bulk_load_poison_and_post_install_wal_rollover_failure_stay_consistent() {
 /// so no later ordinary commit can reuse `load_ts` and be silently lost on recovery (`ADR-0051`).
 #[test]
 fn bulk_load_manifest_sync_survived_poisons_and_prevents_lost_commit() {
-    for (force_roll, close_cleanly) in [(false, false), (false, true), (true, false)] {
-        let vfs = SimVfs::new(0x5160 + u64::from(close_cleanly) + 2 * u64::from(force_roll));
-        let make_cfg = || EngineConfig {
-            row_storage: RowStorage::Lsm,
-            maintenance: rizzdb_txn::Maintenance::Manual,
-            wal_preallocation: rizzdb_txn::WalPreallocation::Off,
-            lsm: if force_roll {
-                LsmConfig::tiny()
-            } else {
-                LsmConfig::default()
-            },
-            ..EngineConfig::default()
-        };
-        let e = Engine::create(shared(&vfs), make_cfg()).unwrap();
-        let (t1, _) = e.create_table(kv_table("other_tbl")).unwrap();
-        let (t2, _) = e.create_table(kv_table("bulk_tbl")).unwrap();
-        {
-            let mut tx = e.begin();
-            tx.insert(t1, kv_row(1, 100)).unwrap();
-            tx.commit().unwrap();
-        }
-        e.checkpoint_flushing().unwrap();
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        for (force_roll, close_cleanly) in [(false, false), (false, true), (true, false)] {
+            let vfs = SimVfs::new(
+                0x5160
+                    + u64::from(close_cleanly)
+                    + 2 * u64::from(force_roll)
+                    + if storage == RowStorage::Column { 8 } else { 0 },
+            );
+            let make_cfg = || EngineConfig {
+                row_storage: storage,
+                maintenance: rizzdb_txn::Maintenance::Manual,
+                wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+                lsm: if force_roll {
+                    LsmConfig::tiny()
+                } else {
+                    LsmConfig::default()
+                },
+                ..EngineConfig::default()
+            };
+            let e = Engine::create(shared(&vfs), make_cfg()).unwrap();
+            let (t1, _) = e.create_table(kv_table("other_tbl")).unwrap();
+            let (t2, _) = e.create_table(kv_table("bulk_tbl")).unwrap();
+            {
+                let mut tx = e.begin();
+                tx.insert(t1, kv_row(1, 100)).unwrap();
+                tx.commit().unwrap();
+            }
+            e.checkpoint_flushing().unwrap();
 
-        // Inject "sync failed, data survived" on `MANIFEST-*` during the direct bulk_load edit
-        // (armed on the first yielded row, after `bulk_load`'s initial `checkpoint_flushing`).
-        // With an open manifest log (`force_roll == false`), `append_frame` writes the edit frame
-        // and persists it despite returning `Error::Io`. With a closed log (`force_roll == true`),
-        // `install_edit` takes the `roll` path and unlinks the failed new manifest.
-        let mut armed = false;
-        let err = e
-            .bulk_load(
-                t2,
-                (1..=100i64).map(|k| {
-                    if !armed {
-                        armed = true;
-                        if force_roll {
-                            e.close_manifest_log();
+            // Inject "sync failed, data survived" on `MANIFEST-*` during the direct bulk_load edit
+            // (armed on the first yielded row, after `bulk_load`'s initial `checkpoint_flushing`).
+            // With an open manifest log (`force_roll == false`), `append_frame` writes the edit
+            // frame and persists it despite returning `Error::Io`, so `bulk_load` must report
+            // `Error::CommitOutcomeUnknown` (`ADR-0003`). With a closed log (`force_roll == true`),
+            // `install_edit` takes the `roll` path and unlinks the failed new manifest, returning
+            // `Error::Io`.
+            let mut armed = false;
+            let err = e
+                .bulk_load(
+                    t2,
+                    (1..=100i64).map(|k| {
+                        if !armed {
+                            armed = true;
+                            if force_roll {
+                                e.close_manifest_log();
+                            }
+                            vfs.fail_syncs_survived_matching("MANIFEST-");
                         }
-                        vfs.fail_syncs_survived_matching("MANIFEST-");
-                    }
-                    kv_row(k, k * 10)
-                }),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Io { .. }),
-            "expected manifest sync Io error, got {err:?}"
-        );
-        assert!(
-            e.poisoned(),
-            "ambiguous non-replayable bulk_load manifest sync must poison engine"
-        );
+                        kv_row(k, k * 10)
+                    }),
+                )
+                .unwrap_err();
+            if force_roll {
+                assert!(
+                    matches!(err, Error::Io { .. }),
+                    "[{storage:?}] expected definite manifest roll Io error, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, Error::CommitOutcomeUnknown),
+                    "[{storage:?}] ambiguous manifest sync must return CommitOutcomeUnknown, got {err:?}"
+                );
+            }
+            assert!(
+                e.poisoned(),
+                "[{storage:?}] ambiguous non-replayable bulk_load manifest sync must poison engine"
+            );
 
-        // Clear faults: any subsequent commit must be rejected with `Poisoned` rather than
-        // reusing `load_ts` and being silently dropped after restart.
-        vfs.clear_faults();
-        let mut tx = e.begin();
-        tx.insert(t1, kv_row(2, 200)).unwrap();
-        assert!(
-            matches!(tx.commit(), Err(Error::Poisoned)),
-            "subsequent commit on poisoned engine must fail"
-        );
+            // Clear faults: any subsequent commit must be rejected with `Poisoned` rather than
+            // reusing `load_ts` and being silently dropped after restart.
+            vfs.clear_faults();
+            let mut tx = e.begin();
+            tx.insert(t1, kv_row(2, 200)).unwrap();
+            assert!(
+                matches!(tx.commit(), Err(Error::Poisoned)),
+                "[{storage:?}] subsequent commit on poisoned engine must fail"
+            );
 
-        let reopened_vfs = if close_cleanly {
-            let _ = e.close();
-            shared(&vfs)
-        } else {
-            drop(e);
-            shared(&vfs.crash(0x5161))
-        };
-        let reopened = Engine::open(reopened_vfs, make_cfg()).unwrap();
-        let ro = reopened.begin_read_only();
-        let t1_rows = ro.scan(t1).unwrap();
-        assert_eq!(t1_rows.len(), 1, "original committed row must survive");
-        assert_eq!(t1_rows[0].1.values()[0], Value::Int64(1));
-        let expected_t2 = if force_roll { 0 } else { 100 };
-        assert_eq!(ro.scan(t2).unwrap().len(), expected_t2);
+            let reopened_vfs = if close_cleanly {
+                let _ = e.close();
+                shared(&vfs)
+            } else {
+                drop(e);
+                shared(&vfs.crash(0x5161))
+            };
+            let reopened = Engine::open(reopened_vfs, make_cfg()).unwrap();
+            let ro = reopened.begin_read_only();
+            let t1_rows = ro.scan(t1).unwrap();
+            assert_eq!(t1_rows.len(), 1, "original committed row must survive");
+            assert_eq!(t1_rows[0].1.values()[0], Value::Int64(1));
+            let expected_t2 = if force_roll { 0 } else { 100 };
+            assert_eq!(ro.scan(t2).unwrap().len(), expected_t2);
+        }
     }
 }
 
