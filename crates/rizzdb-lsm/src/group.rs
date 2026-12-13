@@ -198,8 +198,20 @@ impl GroupMeta {
         let mut zones = Vec::new();
         for spec in &specs[..usize::from(slots)] {
             if zoned(spec.data_type) {
-                zones
-                    .push(Zone::decode(bytes, at, spec.data_type).map_err(|e| format!("G2: {e}"))?);
+                let z = Zone::decode(bytes, at, spec.data_type).map_err(|e| format!("G2: {e}"))?;
+                if z.nulls > puts {
+                    return Err(format!("G2: zone nulls {} above puts {puts}", z.nulls));
+                }
+                if (z.nulls == puts) != z.min.is_none() {
+                    return Err(format!(
+                        "G2: zone presence disagrees with nulls {} of {puts} puts",
+                        z.nulls
+                    ));
+                }
+                if !spec.nullable && z.nulls != 0 {
+                    return Err(format!("G2: non-nullable slot has {} zone nulls", z.nulls));
+                }
+                zones.push(z);
             }
         }
         let meta = GroupMeta {

@@ -325,8 +325,8 @@ impl RunHandle {
         }
         let f = footer;
         let layout_ok = f.index_offset >= RUN_HEADER_LEN as u64
-            && f.filter_offset == f.index_offset + u64::from(f.index_len)
-            && f.props_offset == f.filter_offset + u64::from(f.filter_len)
+            && f.index_offset.checked_add(u64::from(f.index_len)) == Some(f.filter_offset)
+            && f.filter_offset.checked_add(u64::from(f.filter_len)) == Some(f.props_offset)
             && f.props_offset
                 .checked_add(u64::from(f.props_len))
                 .and_then(|e| e.checked_add(u64::from(f.zones_len)))

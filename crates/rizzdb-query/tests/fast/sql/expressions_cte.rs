@@ -4778,3 +4778,187 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
         "ambiguous ORDER BY alias in grouped query must fail"
     );
 }
+
+#[test]
+fn round5_check_niladic_and_flatten_derived_hardening() {
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(0x5055_0001));
+        let engine = Engine::create(
+            vfs,
+            EngineConfig {
+                row_storage: storage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1a. Renaming a column named after a niladic SQL function must NOT rewrite the function
+        //     call inside a CHECK constraint.
+        execute_sql(
+            &engine,
+            r#"CREATE TABLE ck_niladic (
+                id INT PRIMARY KEY,
+                "current_date" DATE,
+                "current_user" TEXT,
+                "current_schema" TEXT,
+                created_at DATE,
+                owner TEXT,
+                sch TEXT,
+                CHECK (created_at <= CURRENT_DATE),
+                CHECK (owner = CURRENT_USER),
+                CHECK (sch = CURRENT_SCHEMA)
+            )"#,
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"ALTER TABLE ck_niladic RENAME COLUMN "current_date" TO cutoff_date"#,
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"ALTER TABLE ck_niladic RENAME COLUMN "current_user" TO other_user"#,
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"ALTER TABLE ck_niladic RENAME COLUMN "current_schema" TO other_schema"#,
+        )
+        .unwrap();
+        assert!(
+            execute_sql(
+                &engine,
+                "INSERT INTO ck_niladic VALUES (1, NULL, NULL, NULL, '2099-01-01', CURRENT_USER, 'public')"
+            )
+            .is_err(),
+            "{storage:?}: CURRENT_DATE CHECK must still reject 2099-01-01 after renaming column"
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "INSERT INTO ck_niladic VALUES (2, NULL, 'mallory', NULL, '2020-01-01', 'mallory', 'public')"
+            )
+            .is_err(),
+            "{storage:?}: CURRENT_USER CHECK must not be rewritten to other_user"
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "INSERT INTO ck_niladic VALUES (3, NULL, NULL, 'evil', '2020-01-01', CURRENT_USER, 'evil')"
+            )
+            .is_err(),
+            "{storage:?}: CURRENT_SCHEMA CHECK must not be rewritten to other_schema"
+        );
+        execute_sql(
+            &engine,
+            "INSERT INTO ck_niladic VALUES (4, NULL, NULL, NULL, '2020-01-01', CURRENT_USER, 'public')",
+        )
+        .unwrap();
+
+        // 1b. Renaming a CHECK-referenced column TO `"current_schema"` must quote it so the
+        //     rewritten CHECK still compares the column, not the niladic CURRENT_SCHEMA function.
+        execute_sql(
+            &engine,
+            "CREATE TABLE ck_to_sch (id INT PRIMARY KEY, s TEXT, CHECK (s = 'public'))",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"ALTER TABLE ck_to_sch RENAME COLUMN s TO "current_schema""#,
+        )
+        .unwrap();
+        assert!(
+            execute_sql(&engine, "INSERT INTO ck_to_sch VALUES (1, 'invalid_value')").is_err(),
+            "{storage:?}: renamed column \"current_schema\" must remain quoted in CHECK"
+        );
+        execute_sql(&engine, "INSERT INTO ck_to_sch VALUES (2, 'public')").unwrap();
+
+        // 1c. TRIM(LEADING/TRAILING/BOTH) keywords and 3-part schema.table.col in CHECK.
+        execute_sql(
+            &engine,
+            "CREATE TABLE ck_trim (id INT PRIMARY KEY, leading INT, s TEXT, CHECK (TRIM(LEADING ' ' FROM s) <> ''))",
+        )
+        .unwrap();
+        execute_sql(&engine, "ALTER TABLE ck_trim DROP COLUMN leading").unwrap();
+        assert!(execute_sql(&engine, "INSERT INTO ck_trim VALUES (1, '   ')").is_err());
+        execute_sql(&engine, "INSERT INTO ck_trim VALUES (2, ' ok ')").unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE ck_sch (id INT PRIMARY KEY, x INT, CHECK (public.ck_sch.x > 0))",
+        )
+        .unwrap();
+        execute_sql(&engine, "ALTER TABLE ck_sch RENAME COLUMN x TO y").unwrap();
+        assert!(execute_sql(&engine, "INSERT INTO ck_sch VALUES (1, -1)").is_err());
+        execute_sql(&engine, "INSERT INTO ck_sch VALUES (2, 5)").unwrap();
+        assert!(execute_sql(&engine, "ALTER TABLE ck_sch DROP COLUMN y").is_err());
+
+        // 2. Derived-table & CTE flattening must never let hidden or renamed inner base columns
+        //    hijack outer GROUP BY or HAVING aliases.
+        execute_sql(
+            &engine,
+            "CREATE TABLE flat_t (id INT PRIMARY KEY, x INT, b INT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO flat_t VALUES (1, 10, 100), (2, 10, 200)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT 1 AS b, COUNT(*) FROM (SELECT x AS a FROM flat_t) s GROUP BY b"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(2)]],
+            "{storage:?}: GROUP BY outer alias b must not be hijacked by hidden flat_t.b"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH s AS (SELECT x AS a, id AS c FROM flat_t) \
+                 SELECT a + 1 AS b, a, SUM(c) FROM s GROUP BY a, b"
+            ),
+            vec![vec![Value::Int64(11), Value::Int64(10), Value::Int64(3)]],
+            "{storage:?}: CTE GROUP BY outer alias b must not be hijacked by hidden flat_t.b"
+        );
+
+        execute_sql(&engine, "CREATE TABLE flat_h (id INT PRIMARY KEY, b INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO flat_h VALUES (1, 100), (2, 100)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT c, COUNT(*) AS b FROM (SELECT b AS c FROM flat_h) s GROUP BY c HAVING b = 2"
+            ),
+            vec![vec![Value::Int64(100), Value::Int64(2)]],
+            "{storage:?}: HAVING outer aggregate alias b must not be hijacked by renamed flat_h.b"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH s AS (SELECT b AS c FROM flat_h) \
+                 SELECT c, COUNT(*) AS b FROM s GROUP BY c HAVING b = 100"
+            ),
+            Vec::<Vec<Value>>::new(),
+            "{storage:?}: CTE HAVING b = 100 must return 0 rows when COUNT(*) = 2"
+        );
+
+        // 3. pass_through must reject ambiguous duplicate output aliases in ORDER BY.
+        execute_sql(
+            &engine,
+            "CREATE TABLE pt_amb (id INT PRIMARY KEY, x INT, y INT)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO pt_amb VALUES (1, 10, 20)").unwrap();
+        assert!(
+            execute_sql(
+                &engine,
+                "SELECT x AS y, y FROM (SELECT x, y FROM pt_amb) s ORDER BY y"
+            )
+            .is_err(),
+            "{storage:?}: ambiguous ORDER BY y on duplicate output names must fail"
+        );
+    }
+}

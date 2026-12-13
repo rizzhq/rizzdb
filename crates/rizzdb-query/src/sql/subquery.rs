@@ -1409,7 +1409,8 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
             .collect::<Option<_>>()?,
     };
     // An order key names one output column of the outer select (or an inner column): rewrite to
-    // the inner item's own name.
+    // the inner item's own name. Reject ambiguous duplicate output names so materialization
+    // reports the ambiguity error instead of silently falling back to an inner column.
     let outputs: Vec<Option<&str>> = columns.iter().map(|(_, n)| Some(n.as_str())).collect();
     query.order_by = select
         .order_by
@@ -1419,6 +1420,13 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
                 unreachable!("checked Col above");
             };
             let i = if col.table.is_none() {
+                let output_matches = outputs
+                    .iter()
+                    .filter(|n| n.is_some_and(|s| s.eq_ignore_ascii_case(&col.column)))
+                    .count();
+                if output_matches > 1 {
+                    return None;
+                }
                 match one(&outputs, &col.column) {
                     Some(out_i) => columns[out_i].0,
                     None => one(&named, &col.column)?,
@@ -1643,7 +1651,6 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
             .filter(|a| a.is_some_and(|s| s == name))
             .count()
     };
-    let is_unique_outer_alias = |name: &str| count_outer_alias(name) == 1;
     let inner_single_qual = if inner.joins.is_empty() {
         inner
             .from
@@ -1728,36 +1735,25 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         (None, None) => None,
     };
 
-    // Rewrite GROUP BY: inner columns rewrite to their expressions; unqualified outer aliases not
-    // in `inner` stay intact for `expand_group_by_aliases`.
-    let resolve_group_or_having = |col: &ColRef| -> Option<SqlExpr> {
-        if let Some(e) = resolve_inner(col) {
-            return Some(e);
-        }
-        if col.table.is_none() && is_unique_outer_alias(&col.column) {
-            return Some(SqlExpr::Column(col.clone()));
-        }
-        None
-    };
+    // Rewrite GROUP BY: only flatten when every identifier resolves to an exposed inner column.
+    // Leaving an outer SELECT alias unexpanded would expose hidden/unprojected base-table columns
+    // of the inner FROM/JOIN tables, which take precedence over output aliases in GROUP BY.
     let group_by = select
         .group_by
         .iter()
-        .map(|g| rewrite_outer_expr(g, &resolve_group_or_having, false))
+        .map(|g| rewrite_outer_expr(g, &resolve_inner, false))
         .collect::<Option<Vec<_>>>()?;
 
+    // Rewrite HAVING: likewise bail out to materialization if HAVING references an outer SELECT
+    // alias (or collides with one), because renamed base columns in GROUP BY take precedence over
+    // output aliases in HAVING.
     let having = match &select.having {
         Some(h) => {
-            // If an unqualified column in HAVING collides between an outer aggregate alias and an
-            // inner column, leave it to materialization so alias precedence stays exact.
             let resolve_having = |col: &ColRef| -> Option<SqlExpr> {
-                let in_inner = resolve_inner(col);
-                let in_outer = col.table.is_none() && is_unique_outer_alias(&col.column);
-                match (in_inner, in_outer) {
-                    (Some(_), true) => None,
-                    (Some(e), false) => Some(e),
-                    (None, true) => Some(SqlExpr::Column(col.clone())),
-                    (None, false) => None,
+                if col.table.is_none() && count_outer_alias(&col.column) > 0 {
+                    return None;
                 }
+                resolve_inner(col)
             };
             Some(rewrite_outer_expr(h, &resolve_having, true)?)
         }
