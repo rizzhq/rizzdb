@@ -2131,3 +2131,123 @@ fn sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest()
         reopened.close().unwrap();
     }
 }
+
+#[test]
+fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_explain() {
+    use rizzdb::{Error, FacetQuery, Value};
+
+    // 1. JSON '$.$.a' single-strip parity across scalar, row/column pushdown, shredded
+    // subcolumns, and JSON facets.
+    for storage in [StorageKind::Row, StorageKind::Column] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create_with(
+            dir.path(),
+            DatabaseConfig {
+                storage,
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute("CREATE TABLE docs (id INT PRIMARY KEY, doc JSON NOT NULL)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO docs VALUES \
+             (1, '{\"$\":{\"a\":\"nested_dollar\"},\"a\":\"top_a\"}'), \
+             (2, '{\"$\":{\"a\":\"other\"},\"a\":\"top_a\"}'), \
+             (3, '{\"a\":\"top_a\"}')",
+        )
+        .unwrap();
+        for i in 4..=20 {
+            db.execute(&format!(
+                "INSERT INTO docs VALUES ({i}, '{{\"$\":{{\"a\":\"pad_{i}\"}},\"a\":\"pad_top\"}}')"
+            ))
+            .unwrap();
+        }
+        // Flush to disk so column-primary storage exercises JsonShredded subcolumns + zone maps.
+        db.execute("CHECKPOINT").unwrap();
+
+        let filtered = db
+            .query(
+                "SELECT id, JSON_TEXT(doc, '$.$.a') FROM docs \
+                 WHERE JSON_TEXT(doc, '$.$.a') = 'nested_dollar'",
+            )
+            .unwrap()
+            .into_raw();
+        assert_eq!(
+            filtered,
+            vec![vec![Value::Int64(1), Value::text("nested_dollar")]],
+            "[{storage:?}] pushdown + shredded subcolumn must strip '$.' only once"
+        );
+
+        let top_a = db
+            .query("SELECT id FROM docs WHERE JSON_TEXT(doc, '$.a') = 'top_a' ORDER BY id")
+            .unwrap()
+            .into_raw();
+        assert_eq!(
+            top_a,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ],
+            "[{storage:?}] '$.a' must match top-level 'a' only"
+        );
+
+        let fq = FacetQuery::table("docs")
+            .select_json("doc", "$.$.a", vec![Value::text("nested_dollar")])
+            .count_json("doc", "$.$.a");
+        let (counts, _) = db.facets(&fq).unwrap();
+        assert_eq!(
+            counts.matched, 1,
+            "[{storage:?}] JSON facet path '$.$.a' must strip '$.' only once"
+        );
+
+        // Connection::query and query_prepared handle EXPLAIN cleanly.
+        let mut conn = db.connect();
+        let exp = conn
+            .query("EXPLAIN SELECT id FROM docs WHERE id = 1")
+            .unwrap();
+        assert_eq!(exp.columns()[0].0, "QUERY PLAN");
+        assert!(!exp.is_empty());
+        let prep = conn
+            .prepare("EXPLAIN SELECT id FROM docs WHERE id = 1")
+            .unwrap();
+        let exp2 = conn.query_prepared(&prep, &[]).unwrap();
+        assert_eq!(exp2.columns()[0].0, "QUERY PLAN");
+        assert!(!exp2.is_empty());
+
+        db.close().unwrap();
+    }
+
+    // 2. DML RETURNING buffers and expressions are metered against QueryMemoryPool.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            storage: StorageKind::Row,
+            workers: 0,
+            query_memory_limit: Some(1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.execute("CREATE TABLE big_ret (id INT PRIMARY KEY)")
+        .unwrap();
+    let ins_err = db.execute(
+        "INSERT INTO big_ret SELECT g FROM generate_series(1, 100) AS g \
+         RETURNING REPEAT('x', 50000)",
+    );
+    assert!(
+        matches!(ins_err, Err(Error::MemoryBudgetExceeded { .. })),
+        "expected MemoryBudgetExceeded on bloated INSERT..RETURNING, got {ins_err:?}"
+    );
+    db.execute("INSERT INTO big_ret SELECT g FROM generate_series(1, 60) AS g")
+        .unwrap();
+    let upd_err = db.execute("UPDATE big_ret SET id = id RETURNING REPEAT('y', 50000)");
+    assert!(
+        matches!(upd_err, Err(Error::MemoryBudgetExceeded { .. })),
+        "expected MemoryBudgetExceeded on bloated UPDATE..RETURNING, got {upd_err:?}"
+    );
+    db.close().unwrap();
+}

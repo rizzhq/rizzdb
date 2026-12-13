@@ -531,7 +531,7 @@ impl Server {
             metrics: ServerMetrics::default(),
         });
 
-        let (metrics_addr, metrics_thread) = if let Some(addr) = config.metrics_addr {
+        let (metrics_addr, mut metrics_thread) = if let Some(addr) = config.metrics_addr {
             let mlistener = TcpListener::bind(&addr).map_err(|e| io_err("metrics_bind", e))?;
             let maddr = mlistener
                 .local_addr()
@@ -550,7 +550,7 @@ impl Server {
         };
 
         let accept_runtime = Arc::clone(&runtime);
-        let accept_thread = thread::Builder::new()
+        let accept_thread = match thread::Builder::new()
             .name("rizzdb-accept".to_owned())
             .spawn(move || {
                 struct RejectGuard(Arc<AtomicUsize>);
@@ -644,8 +644,16 @@ impl Server {
                 for h in clients {
                     let _ = h.join();
                 }
-            })
-            .map_err(|e| io_err("spawn_accept", e))?;
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                shutdown.store(true, Ordering::Release);
+                if let Some(m) = metrics_thread.take() {
+                    let _ = m.join();
+                }
+                return Err(io_err("spawn_accept", e));
+            }
+        };
 
         Ok(ServerHandle {
             db: Some(db),

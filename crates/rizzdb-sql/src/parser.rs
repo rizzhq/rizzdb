@@ -709,10 +709,18 @@ impl InValueSet {
     }
 }
 
-/// Parses a single SQL statement (trailing `;` optional).
+/// Parses a single SQL statement (trailing `;` optional) with the default [`crate::MAX_TOKENS`]
+/// lexer token ceiling.
 pub fn parse_sql(sql: &str) -> Result<Statement> {
+    parse_sql_with_token_limit(sql, crate::lexer::MAX_TOKENS)
+}
+
+/// Parses a single SQL statement (trailing `;` optional), capping tokenization at
+/// `max_tokens.min(MAX_TOKENS)` to bound transient lexer memory before AST construction.
+pub fn parse_sql_with_token_limit(sql: &str, max_tokens: usize) -> Result<Statement> {
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Plan);
-    let spanned = tokenize_spanned(sql)?;
+    let spanned =
+        crate::lexer::tokenize_spanned_with_limit(sql, max_tokens.min(crate::lexer::MAX_TOKENS))?;
     let (tokens, spans): (Vec<_>, Vec<_>) =
         spanned.into_iter().map(|(tok, s, e)| (tok, (s, e))).unzip();
     let mut p = Parser {
@@ -4099,6 +4107,14 @@ mod tests {
         let err = parse_sql(&big_or).unwrap_err();
         assert!(
             err.to_string().contains("maximum complexity"),
+            "unexpected error: {err}"
+        );
+
+        // 5. Exceeding MAX_TOKENS is rejected cleanly in the lexer before allocating a huge Vec.
+        let too_many_tokens = "(".repeat(crate::MAX_TOKENS + 16);
+        let err = parse_sql(&too_many_tokens).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum token limit"),
             "unexpected error: {err}"
         );
     }

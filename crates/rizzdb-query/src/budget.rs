@@ -485,6 +485,20 @@ pub(crate) fn metered() -> bool {
     CURRENT.with(|c| c.borrow().is_some())
 }
 
+/// Remaining bytes available to the running metered query (its remaining `free` allowance plus
+/// remaining headroom in the shared pool), or `None` when running outside a [`QueryMemoryPool`].
+pub(crate) fn remaining_bytes() -> Option<usize> {
+    CURRENT.with(|c| {
+        c.borrow().as_ref().map(|m| {
+            let pool_rem = m
+                .pool
+                .limit
+                .saturating_sub(m.pool.used.load(Ordering::Relaxed));
+            m.free.saturating_add(pool_rem)
+        })
+    })
+}
+
 /// The heap bytes of one `Arc<str>` / `Arc<[u8]>` value beyond its length: the slice pointer
 /// in the column (16), the `Arc` header (16) and the allocator's rounding and header (~16).
 const VALUE_OVERHEAD: usize = 48;
@@ -498,6 +512,12 @@ pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
         _ => 0,
     };
     std::mem::size_of::<rizzdb_core::Value>() + heap
+}
+
+/// Approximate heap + inline bytes of a materialized row (`Vec<Value>` or [`rizzdb_core::Row`]).
+pub(crate) fn row_values_bytes(vals: &[rizzdb_core::Value]) -> usize {
+    std::mem::size_of::<Vec<rizzdb_core::Value>>()
+        .saturating_add(vals.iter().map(value_bytes).sum::<usize>())
 }
 
 /// Approximate bytes of materializing `rs` into `Vec<Vec<Value>>` rows.

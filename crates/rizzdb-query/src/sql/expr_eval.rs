@@ -3401,8 +3401,10 @@ fn exec_scan_with_json_pushdown(
                 let b = batch_opt.as_ref().expect("batch present for json_projs");
                 let ri = batch_ri.expect("batch row present for json_projs");
                 let val = match b.columns[json_proj_src[proj_idx]].get(ri) {
-                    Value::Json(j) => rizzdb_core::json_extract_typed(&j, &jp.path, jp.target_type)
-                        .unwrap_or(Value::Null),
+                    Value::Json(j) => {
+                        rizzdb_core::json_extract_normalized_typed(&j, &jp.path, jp.target_type)
+                            .unwrap_or(Value::Null)
+                    }
                     _ => Value::Null,
                 };
                 Some(val)

@@ -1808,3 +1808,111 @@ fn pgwire_pre_auth_isolation_and_prepared_statement_memory_bound() {
     authed3.terminate();
     handle.shutdown().expect("ok");
 }
+
+#[test]
+fn pgwire_rejects_simple_split_control_and_lexer_amplification_under_pool() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            query_memory_limit: Some(2 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut client = ExtClient::connect_plain(handle.local_addr(), "postgres", None).expect("conn");
+
+    // 1. Overly many semicolon-separated statements in one Simple Query rejected cleanly.
+    let many_stmts = "SELECT 1;".repeat(4_200);
+    let (msgs, status) = client.simple_query(&many_stmts);
+    assert_eq!(status, b'I');
+    let err_msg = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+        .expect("expected error for >4096 statements");
+    assert!(
+        err_msg.contains("maximum statement count"),
+        "unexpected error: {err_msg}"
+    );
+
+    // 2. Oversized control command rejected before uppercasing/splitting.
+    let big_ctrl = format!("BEGIN {}", "ISOLATION ".repeat(2_000));
+    let (msgs, status) = client.simple_query(&big_ctrl);
+    assert_eq!(status, b'I');
+    let err_msg = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+        .expect("expected error for oversized control command");
+    assert!(
+        err_msg.contains("control command exceeds maximum length"),
+        "unexpected error: {err_msg}"
+    );
+
+    // 3. Adversarial token-dense SQL exceeds the 2 MiB QueryMemoryPool token ceiling cleanly
+    // in both Simple Query and Extended Query Parse (SQLSTATE 53200).
+    let dense_tokens = "(".repeat(100_000);
+    let (msgs, status) = client.simple_query(&dense_tokens);
+    assert_eq!(status, b'I');
+    let err_msg = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+        .expect("expected error for dense-token Simple Query");
+    assert!(
+        err_msg.contains("53200"),
+        "expected SQLSTATE 53200 for dense-token Simple Query, got {err_msg}"
+    );
+
+    client.send_parse("dense_p", &dense_tokens, &[]);
+    client.send_sync();
+    let (msgs, status) = client.read_until_ready();
+    assert_eq!(status, b'I');
+    let err_msg = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+        .expect("expected error for dense-token Extended Parse");
+    assert!(
+        err_msg.contains("53200"),
+        "expected SQLSTATE 53200 for dense-token Extended Parse, got {err_msg}"
+    );
+
+    // 4. Legitimate 200 KiB string literal (only 2 tokens) under the same 2 MiB pool succeeds.
+    let big_valid = format!("SELECT '{}'", "a".repeat(200 * 1024));
+    let (msgs, status) = client.simple_query(&big_valid);
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().all(|m| m.tag != b'E'),
+        "legitimate 200 KiB literal should succeed under 2 MiB pool: {msgs:?}"
+    );
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+
+    client.terminate();
+    handle.shutdown().expect("shutdown");
+
+    // 5. CLI rejects missing values for --password and --password-file with exit code 2.
+    let bin = env!("CARGO_BIN_EXE_rizzdb-server");
+    for flag in ["--password", "--password-file"] {
+        let out = std::process::Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("spawn rizzdb-server");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for dangling {flag}, got {:?}",
+            out.status
+        );
+    }
+}

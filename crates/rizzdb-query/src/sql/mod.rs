@@ -112,7 +112,25 @@ struct PkRangeFastPath {
 
 /// Parses and validates a SQL statement for repeated parameterized execution.
 pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
-    let stmt = parse_sql(sql)?;
+    crate::budget::check_cancel()?;
+    let pool_max_tokens = crate::budget::remaining_bytes().map(|rem| {
+        // Each spanned token entry in the lexer + parser unzip costs ~64 bytes transiently.
+        (rem / 64).clamp(1_024, rizzdb_sql::MAX_TOKENS)
+    });
+    let max_tokens = pool_max_tokens.unwrap_or(rizzdb_sql::MAX_TOKENS);
+    let stmt = match rizzdb_sql::parse_sql_with_token_limit(sql, max_tokens) {
+        Ok(s) => s,
+        Err(Error::InvalidQuery { ref message })
+            if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::MAX_TOKENS)
+                && message.contains("maximum token limit") =>
+        {
+            crate::budget::charge_checked(max_tokens.saturating_mul(64).saturating_add(64))?;
+            return Err(Error::InvalidQuery {
+                message: message.clone(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let param_count = max_param_in_stmt(&stmt);
     let fast_path = match &stmt {
         Statement::Select(s)
@@ -129,11 +147,15 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         }
         _ => None,
     };
-    Ok(PreparedSql {
+    let prepared = PreparedSql {
         stmt,
         param_count,
         fast_path,
-    })
+    };
+    if crate::budget::metered() {
+        crate::budget::charge_checked(prepared.estimated_ast_bytes())?;
+    }
+    Ok(prepared)
 }
 
 impl PreparedSql {
@@ -2465,8 +2487,9 @@ fn project_returning_rows(
         return Ok(ResultSet::new(meta, Vec::new()));
     }
     let live_ids: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    let mut out_rows: Vec<Vec<Value>> = Vec::new();
     for row in rows {
+        crate::budget::check_cancel()?;
         let mut vals = Vec::with_capacity(meta.len());
         for item in &bound_items {
             match item {
@@ -2482,6 +2505,7 @@ fn project_returning_rows(
                 }
             }
         }
+        crate::budget::charge_checked(crate::budget::row_values_bytes(&vals))?;
         out_rows.push(vals);
     }
     expr_eval::reconcile_result_columns(&mut meta, &mut out_rows)?;
@@ -2542,6 +2566,7 @@ fn exec_insert(
         std::collections::HashSet::new();
 
     let mut insert_one = |txn: &mut Txn<'_>, proposed: Row| -> Result<()> {
+        crate::budget::check_cancel()?;
         // PostgreSQL validates NOT NULL (23502) and CHECK (23514) on every proposed row before
         // probing conflict arbiters, even for `DO NOTHING` or when `DO UPDATE SET` would rewrite
         // the offending column. Foreign-key checks remain deferred to rows actually written.
@@ -2600,15 +2625,26 @@ fn exec_insert(
                     def.check_row(&updated)?;
                     compiled.check_row(&def, &updated)?;
                     if collect_returning {
+                        crate::budget::charge_checked(crate::budget::row_values_bytes(
+                            updated.values(),
+                        ))?;
                         returned_rows.push(updated.clone());
                     }
                     if has_child_fks {
+                        crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
                         fk_row_ids_to_check.push(existing_rid);
                     }
                     if has_parent_refs {
+                        crate::budget::charge_checked(
+                            crate::budget::row_values_bytes(existing.values())
+                                .saturating_add(crate::budget::row_values_bytes(updated.values())),
+                        )?;
                         parent_updates.push((existing, updated.clone()));
                     }
                     txn.update(table_id, existing_rid, updated)?;
+                    crate::budget::charge_checked(
+                        std::mem::size_of::<rizzdb_core::RowId>().saturating_mul(2),
+                    )?;
                     affected_targets.insert(existing_rid);
                     affected += 1;
                     return Ok(());
@@ -2616,13 +2652,18 @@ fn exec_insert(
             }
         }
         if collect_returning {
+            crate::budget::charge_checked(crate::budget::row_values_bytes(proposed.values()))?;
             returned_rows.push(proposed.clone());
         }
         let inserted_rid = txn.insert(table_id, proposed)?;
         if has_child_fks {
+            crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
             fk_row_ids_to_check.push(inserted_rid);
         }
         if track_cardinality {
+            crate::budget::charge_checked(
+                std::mem::size_of::<rizzdb_core::RowId>().saturating_mul(2),
+            )?;
             affected_targets.insert(inserted_rid);
         }
         affected += 1;
@@ -2632,6 +2673,7 @@ fn exec_insert(
     match source {
         InsertSource::Values(rows) => {
             for row_vals in rows {
+                crate::budget::check_cancel()?;
                 if row_vals.len() > target_slots.len()
                     || (columns.is_some() && row_vals.len() != target_slots.len())
                 {
@@ -2680,8 +2722,10 @@ fn exec_insert(
             }
             // Materialize the source query before mutating the target table so self-insert
             // (`INSERT INTO t SELECT ... FROM t`) reads a stable snapshot.
+            crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
             let src_rows = rs.to_rows();
             for src_row in src_rows {
+                crate::budget::check_cancel()?;
                 let mut full = init_insert_row(&def, &compiled, &specified)?;
                 for (&slot, val) in target_slots.iter().zip(src_row) {
                     let v = check_finite_float(val)?;
@@ -2697,6 +2741,7 @@ fn exec_insert(
         fk::enforce_parent_update(txn, table_id, &def, &parent_updates, 0)?;
     }
     for rid in fk_row_ids_to_check {
+        crate::budget::check_cancel()?;
         if let Some(row) = txn.get(table_id, rid)? {
             fk::check_row_foreign_keys(txn, &def, &row)?;
         }
@@ -2854,7 +2899,9 @@ fn keys_matching(
         offset_expr: None,
         unions: Vec::new(),
     };
-    Ok(exec_select(txn, &select)?.to_rows())
+    let rs = exec_select(txn, &select)?;
+    crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
+    Ok(rs.to_rows())
 }
 
 fn row_ids_matching_keyless(
@@ -2864,11 +2911,17 @@ fn row_ids_matching_keyless(
     def: &rizzdb_core::TableDef,
     filter: Option<&SqlExpr>,
 ) -> Result<Vec<rizzdb_core::RowId>> {
+    crate::budget::check_cancel()?;
     let scanned = txn.scan(table_id)?;
     if scanned.is_empty() {
         return Ok(Vec::new());
     }
     if filter.is_none() {
+        crate::budget::charge_checked(
+            scanned
+                .len()
+                .saturating_mul(std::mem::size_of::<rizzdb_core::RowId>()),
+        )?;
         return Ok(scanned.into_iter().map(|(id, _)| id).collect());
     }
     let live: Vec<(ColumnId, String, rizzdb_core::DataType)> = def
@@ -2889,13 +2942,15 @@ fn row_ids_matching_keyless(
     for (_, name, dt) in &live {
         meta.push((name.clone(), *dt));
     }
-    let mut rows = Vec::with_capacity(scanned.len());
+    let mut rows = Vec::new();
     for (id, row) in scanned {
+        crate::budget::check_cancel()?;
         let mut vals = Vec::with_capacity(live.len() + 1);
         vals.push(Value::Int64(id.sequence.cast_signed()));
         for (cid, _, _) in &live {
             vals.push(row.slot(def, *cid).clone());
         }
+        crate::budget::charge_checked(crate::budget::row_values_bytes(&vals))?;
         rows.push(vals);
     }
     let vtable_name = format!("__rizzdb_dml_src_{}", table_id.get());
@@ -2936,6 +2991,7 @@ fn row_ids_matching_keyless(
     )?;
     let mut ids = Vec::new();
     for r in rs.to_rows() {
+        crate::budget::check_cancel()?;
         if let Some(Value::Int64(seq)) = r.first() {
             ids.push(rizzdb_core::RowId::new(seq.cast_unsigned()));
         }
@@ -3065,6 +3121,7 @@ fn plan_dml_target(
     let keys = keys_matching(txn, table, def, filter)?;
     let mut ids = Vec::with_capacity(keys.len());
     for key in keys {
+        crate::budget::check_cancel()?;
         if let Some(id) = txn.row_id_by_pk(table_id, &key)? {
             ids.push(id);
         }
@@ -3153,6 +3210,7 @@ fn exec_update(
         let collect_returning = returning.is_some();
         let returned_rows: std::cell::RefCell<Vec<Row>> = std::cell::RefCell::new(Vec::new());
         let eval_and_check = |row: &Row, out: &mut [Value]| -> Result<()> {
+            crate::budget::check_cancel()?;
             for ((id, expr), &pos) in updates.iter().zip(&slot_pos) {
                 let v = eval_bound_update_expr(expr, &def, &compiled, *id, row)?;
                 let coerced = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
@@ -3177,6 +3235,9 @@ fn exec_update(
                     compiled.check_row(&def, &candidate_row)?;
                 }
                 if collect_returning {
+                    crate::budget::charge_checked(crate::budget::row_values_bytes(
+                        candidate_row.values(),
+                    ))?;
                     returned_rows.borrow_mut().push(candidate_row);
                 }
             }
@@ -3216,7 +3277,16 @@ fn exec_update(
     let mut returned_rows = Vec::new();
     let mut fk_row_ids_to_check = Vec::new();
     let mut changed_pairs = Vec::new();
-    for (row_id, row) in txn.get_many(table_id, &ids)? {
+    let fetched = txn.get_many(table_id, &ids)?;
+    if crate::budget::metered() {
+        let fetched_bytes: usize = fetched
+            .iter()
+            .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
+            .sum();
+        crate::budget::charge_checked(fetched_bytes)?;
+    }
+    for (row_id, row) in fetched {
+        crate::budget::check_cancel()?;
         let mut values: Vec<Value> = (0..def.columns.len())
             .map(|i| {
                 row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
@@ -3231,12 +3301,18 @@ fn exec_update(
         let new_row = Row::new(values);
         compiled.check_row(&def, &new_row)?;
         if returning.is_some() {
+            crate::budget::charge_checked(crate::budget::row_values_bytes(new_row.values()))?;
             returned_rows.push(new_row.clone());
         }
         if has_child_fks {
+            crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
             fk_row_ids_to_check.push(row_id);
         }
         if has_parent_refs {
+            crate::budget::charge_checked(
+                crate::budget::row_values_bytes(row.values())
+                    .saturating_add(crate::budget::row_values_bytes(new_row.values())),
+            )?;
             changed_pairs.push((row, new_row.clone()));
         }
         txn.update(table_id, row_id, new_row)?;
@@ -3246,6 +3322,7 @@ fn exec_update(
         fk::enforce_parent_update(txn, table_id, &def, &changed_pairs, 0)?;
     }
     for rid in fk_row_ids_to_check {
+        crate::budget::check_cancel()?;
         if let Some(cur) = txn.get(table_id, rid)? {
             fk::check_row_foreign_keys(txn, &def, &cur)?;
         }
@@ -3286,6 +3363,13 @@ fn exec_delete(
             DmlTarget::Empty => Vec::new(),
             DmlTarget::RowIds(ids) => {
                 let fetched = txn.get_many(table_id, &ids)?;
+                if crate::budget::metered() {
+                    let fetched_bytes: usize = fetched
+                        .iter()
+                        .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
+                        .sum();
+                    crate::budget::charge_checked(fetched_bytes)?;
+                }
                 let del_ids: Vec<rizzdb_core::RowId> = fetched.iter().map(|(id, _)| *id).collect();
                 let deleted_rows: Vec<Row> = fetched.into_iter().map(|(_, r)| r).collect();
                 if del_ids.len() == 1 {

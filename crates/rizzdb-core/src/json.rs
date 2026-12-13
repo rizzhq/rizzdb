@@ -12,8 +12,31 @@ fn normalize_path(path: &str) -> Option<&str> {
     if p.is_empty() { None } else { Some(p) }
 }
 
+/// Walks an already-normalized dot-separated `path` (e.g. `"processor"`, `"gpu.vram"`, or
+/// `"$.a"` when the root object literally contains a `"$"` key) inside a parsed
+/// [`serde_json::Value`] object without stripping any `"$."` prefix.
+///
+/// Returns `None` if `path` is empty, if any intermediate value is not a JSON object, or if any
+/// segment is empty or missing.
+pub fn json_extract_normalized_path<'a>(
+    doc: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut cur = doc;
+    for seg in path.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
 /// Walks a dot-separated `path` (e.g. `"processor"`, `"gpu.vram"`, or `"$.gpu.vram"`) inside a
-/// parsed [`serde_json::Value`] object.
+/// parsed [`serde_json::Value`] object, stripping at most one leading `"$."` prefix.
 ///
 /// Returns `None` if `path` is empty, if any intermediate value is not a JSON object, or if any
 /// segment is missing.
@@ -22,14 +45,7 @@ pub fn json_extract_path<'a>(
     path: &str,
 ) -> Option<&'a serde_json::Value> {
     let p = normalize_path(path)?;
-    let mut cur = doc;
-    for seg in p.split('.') {
-        if seg.is_empty() {
-            return None;
-        }
-        cur = cur.as_object()?.get(seg)?;
-    }
-    Some(cur)
+    json_extract_normalized_path(doc, p)
 }
 
 fn parse_doc(json: &Json) -> Result<serde_json::Value> {
@@ -659,7 +675,8 @@ pub const MAX_SHREDDED_PATHS: usize = 128;
 /// Maximum UTF-8 byte length of a single shredded JSON dot-path (ADR-0049).
 pub const MAX_SHREDDED_PATH_LEN: usize = 256;
 
-/// Extracts a path from `json` typed as `target` (`Text`, `Int64`, `Float64`, `Bool`, or `Json`).
+/// Extracts `path` (stripping at most one leading `"$."` prefix) from `json` typed as `target`
+/// (`Text`, `Int64`, `Float64`, `Bool`, or `Json`).
 pub fn json_extract_typed(json: &Json, path: &str, target: crate::DataType) -> Result<Value> {
     match target {
         crate::DataType::Text => json_extract_text(json, path),
@@ -669,6 +686,48 @@ pub fn json_extract_typed(json: &Json, path: &str, target: crate::DataType) -> R
         crate::DataType::Json => json_extract_raw(json, path),
         _ => Ok(Value::Null),
     }
+}
+
+/// Extracts an already-normalized dot-separated `path` (without stripping any `"$."` prefix) from
+/// `json` directly into a typed scalar [`Value`] (`Bool`, `Int64`, `Float64`, or `Text`), returning
+/// `Ok(None)` if missing, JSON `null`, array, object, or non-canonical `-0.0`.
+pub fn json_extract_normalized_scalar(json: &Json, path: &str) -> Result<Option<Value>> {
+    let doc = parse_doc(json)?;
+    Ok(json_extract_normalized_path(&doc, path).and_then(json_scalar_value))
+}
+
+/// Extracts an already-normalized dot-separated `path` (without stripping any `"$."` prefix) from
+/// `json` typed as `target` (`Text`, `Int64`, `Float64`, `Bool`, or `Json`).
+pub fn json_extract_normalized_typed(
+    json: &Json,
+    path: &str,
+    target: crate::DataType,
+) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    let val = json_extract_normalized_path(&doc, path);
+    Ok(match target {
+        crate::DataType::Text => format_json_text_value(val),
+        crate::DataType::Int64 => match val {
+            Some(serde_json::Value::Number(n)) => n.as_i64().map_or(Value::Null, Value::Int64),
+            _ => Value::Null,
+        },
+        crate::DataType::Float64 => match val {
+            Some(serde_json::Value::Number(n)) => n
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map_or(Value::Null, Value::float),
+            _ => Value::Null,
+        },
+        crate::DataType::Bool => match val {
+            Some(serde_json::Value::Bool(b)) => Value::Bool(*b),
+            _ => Value::Null,
+        },
+        crate::DataType::Json => match val {
+            Some(v) => Value::Json(Json::from_value(v)),
+            None => Value::Null,
+        },
+        _ => Value::Null,
+    })
 }
 
 /// Converts a typed scalar stored in a shredded subcolumn into the SQL result type requested by a
@@ -724,9 +783,8 @@ impl JsonPathFilter {
     /// Evaluates this JSON path filter against a `Value::Json` (or `Value::Null`).
     pub fn matches(&self, val: &Value) -> bool {
         let extracted = match val {
-            Value::Json(j) => {
-                json_extract_typed(j, &self.path, self.target_type).unwrap_or(Value::Null)
-            }
+            Value::Json(j) => json_extract_normalized_typed(j, &self.path, self.target_type)
+                .unwrap_or(Value::Null),
             _ => Value::Null,
         };
         self.range.matches(&extracted)
@@ -748,7 +806,7 @@ impl JsonPathProj {
     /// Evaluates this projection on a `Value::Json` (or `Value::Null`).
     pub fn eval(&self, val: &Value) -> Result<Value> {
         match val {
-            Value::Json(j) => json_extract_typed(j, &self.path, self.target_type),
+            Value::Json(j) => json_extract_normalized_typed(j, &self.path, self.target_type),
             Value::Null => Ok(Value::Null),
             _ => Ok(Value::Null),
         }

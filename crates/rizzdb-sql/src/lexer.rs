@@ -80,8 +80,23 @@ fn lex_err(msg: impl Into<String>) -> Error {
     }
 }
 
-/// Tokenizes `sql` into a flat token stream with byte spans `(token, start, end)`.
+/// Hard upper bound on the number of lexical tokens produced from a single SQL statement
+/// (~24 MiB transient token vector even without a `QueryMemoryPool`; dynamically tightened by
+/// `prepare_sql` whenever a `QueryMemoryPool` is active).
+pub const MAX_TOKENS: usize = 524_288;
+
+/// Tokenizes `sql` into a flat token stream with byte spans `(token, start, end)`, capped at
+/// [`MAX_TOKENS`].
 pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> {
+    tokenize_spanned_with_limit(sql, MAX_TOKENS)
+}
+
+/// Tokenizes `sql` into a flat token stream with byte spans `(token, start, end)`, rejecting any
+/// statement that exceeds `max_tokens` tokens before allocating further token entries.
+pub(crate) fn tokenize_spanned_with_limit(
+    sql: &str,
+    max_tokens: usize,
+) -> Result<Vec<(Token, usize, usize)>> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -119,6 +134,11 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                 return Err(lex_err("unterminated block comment"));
             }
             continue;
+        }
+        if out.len() >= max_tokens {
+            return Err(lex_err(format!(
+                "SQL statement exceeds maximum token limit ({max_tokens})"
+            )));
         }
         let tok_start = i;
         let tok = match b {
