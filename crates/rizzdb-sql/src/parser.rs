@@ -2272,6 +2272,9 @@ impl<'a> Parser<'a> {
         let neg = self.consume_if(&Token::Minus);
         let mag = match self.bump() {
             Some(Token::Int(v)) => v,
+            Some(Token::Decimal(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                u64::MAX
+            }
             other => {
                 return Err(self.err(format!("expected type length integer, found {other:?}")));
             }
@@ -2288,11 +2291,23 @@ impl<'a> Parser<'a> {
             }
             return Ok(Some(mag as u32));
         }
-        if neg || mag == 0 || mag > u64::from(u32::MAX) {
+        let max_len = match type_label {
+            "character" => rizzdb_core::MAX_CHAR_LEN,
+            "character varying" => rizzdb_core::MAX_VARCHAR_LEN,
+            _ => rizzdb_core::MAX_VARCHAR_LEN,
+        };
+        if neg || mag == 0 {
             return Err(Error::InvalidParameterValue {
                 message: format!(
                     "length for type {type_label} must be at least 1 (got {}{mag})",
                     if neg { "-" } else { "" }
+                ),
+            });
+        }
+        if mag > u64::from(max_len) {
+            return Err(Error::InvalidParameterValue {
+                message: format!(
+                    "length for type {type_label} cannot exceed {max_len} (got {mag})"
                 ),
             });
         }
@@ -2973,6 +2988,37 @@ impl<'a> Parser<'a> {
         self.parse_postfix()
     }
 
+    fn is_bare_numeric_at(&self, pos: usize) -> Option<usize> {
+        let is_num_tok = |t: Option<&Token>| {
+            matches!(
+                t,
+                Some(Token::Ident(s))
+                    if s.eq_ignore_ascii_case("NUMERIC") || s.eq_ignore_ascii_case("DECIMAL")
+            )
+        };
+        if is_num_tok(self.tokens.get(pos))
+            && !matches!(
+                self.tokens.get(pos + 1),
+                Some(Token::LParen | Token::LBracket)
+            )
+        {
+            return Some(pos + 1);
+        }
+        if matches!(
+            self.tokens.get(pos),
+            Some(Token::Ident(s)) if s.eq_ignore_ascii_case("PG_CATALOG")
+        ) && self.tokens.get(pos + 1) == Some(&Token::Dot)
+            && is_num_tok(self.tokens.get(pos + 2))
+            && !matches!(
+                self.tokens.get(pos + 3),
+                Some(Token::LParen | Token::LBracket)
+            )
+        {
+            return Some(pos + 3);
+        }
+        None
+    }
+
     #[inline(never)]
     fn try_parse_decimal_postfix_cast(&mut self) -> Result<Option<SqlExpr>> {
         let start_pos = self.pos;
@@ -2996,7 +3042,17 @@ impl<'a> Parser<'a> {
         }
         let save = self.pos;
         self.pos += 1;
+        if let Some(after_num) = self.is_bare_numeric_at(self.pos) {
+            self.pos = after_num;
+            self.last_height = 1;
+            return Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)));
+        }
         let data_type = self.parse_data_type()?;
+        if self.peek() == Some(&Token::LBracket) {
+            self.pos = save;
+            self.last_height = 1;
+            return Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)));
+        }
         if let Some(val) = data_type.parse_decimal_literal(&dec)? {
             self.last_height = 1;
             Ok(Some(SqlExpr::Literal(val)))
@@ -3072,14 +3128,14 @@ impl<'a> Parser<'a> {
                 let key = self.parse_json_key()?;
                 lhs_h = lhs_h.max(self.last_height) + 1;
                 self.check_height(lhs_h)?;
-                lhs = fuse_json_step(lhs, key, "JSON_EXTRACT");
+                lhs = fuse_json_step(lhs, key, false);
             } else if self.consume_if(&Token::ArrowText) {
                 chain += 1;
                 self.enter_chain_step(chain)?;
                 let key = self.parse_json_key()?;
                 lhs_h = lhs_h.max(self.last_height) + 1;
                 self.check_height(lhs_h)?;
-                lhs = fuse_json_step(lhs, key, "JSON_TEXT");
+                lhs = fuse_json_step(lhs, key, true);
             } else if self.consume_if(&Token::DoubleColon) {
                 chain += 1;
                 self.enter_chain_step(chain)?;
@@ -3285,22 +3341,33 @@ impl<'a> Parser<'a> {
         if let Some(dec) = self.try_take_decimal_text()
             && self.eat_kw("AS")
         {
+            if let Some(after_num) = self.is_bare_numeric_at(self.pos)
+                && self.tokens.get(after_num) == Some(&Token::RParen)
+            {
+                self.pos = after_num + 1;
+                self.last_height = 1;
+                return Ok(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?));
+            }
             let (data_type, bound) = self.parse_data_type_with_bound()?;
-            self.expect(&Token::RParen)?;
-            if let Some(val) = data_type.parse_decimal_literal(&dec)? {
-                self.last_height = 1;
-                return Ok(SqlExpr::Literal(val));
+            if self.peek() == Some(&Token::LBracket) {
+                self.pos = save;
+            } else {
+                self.expect(&Token::RParen)?;
+                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                    self.last_height = 1;
+                    return Ok(SqlExpr::Literal(val));
+                }
+                if data_type == DataType::Float64 {
+                    self.last_height = 1;
+                    return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
+                }
+                self.last_height = 2;
+                return Ok(SqlExpr::Cast {
+                    expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
+                    data_type,
+                    bound,
+                });
             }
-            if data_type == DataType::Float64 {
-                self.last_height = 1;
-                return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
-            }
-            self.last_height = 2;
-            return Ok(SqlExpr::Cast {
-                expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
-                data_type,
-                bound,
-            });
         }
         self.pos = save;
         let expr = self.parse_expr()?;
@@ -3771,24 +3838,38 @@ fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
     }
 }
 
-fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, func_name: &str) -> SqlExpr {
-    if let SqlExpr::Func { name, args } = &mut lhs
-        && name == "JSON_EXTRACT"
-        && args.len() == 2
-        && let (SqlExpr::Literal(Value::Text(p1)), SqlExpr::Literal(Value::Text(p2))) =
-            (&args[1], &key)
-        && !p1.contains('.')
+fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> SqlExpr {
+    if let SqlExpr::Literal(Value::Text(p2)) = &key
+        && !p2.is_empty()
         && !p2.contains('.')
     {
-        let combined = format!("{p1}.{p2}");
-        let target = args.remove(0);
+        let path_func = if is_text { "JSON_TEXT" } else { "JSON_EXTRACT" };
+        if let SqlExpr::Func { name, args } = &mut lhs
+            && name == "JSON_EXTRACT"
+            && args.len() == 2
+            && let SqlExpr::Literal(Value::Text(p1)) = &args[1]
+            && !p1.is_empty()
+            && !p1.contains('.')
+        {
+            let combined = format!("{p1}.{p2}");
+            let target = args.remove(0);
+            return SqlExpr::Func {
+                name: path_func.to_owned(),
+                args: vec![target, SqlExpr::Literal(Value::text(&combined))],
+            };
+        }
         return SqlExpr::Func {
-            name: func_name.to_owned(),
-            args: vec![target, SqlExpr::Literal(Value::text(&combined))],
+            name: path_func.to_owned(),
+            args: vec![lhs, key],
         };
     }
+    let field_func = if is_text {
+        "JSON_FIELD_TEXT"
+    } else {
+        "JSON_FIELD"
+    };
     SqlExpr::Func {
-        name: func_name.to_owned(),
+        name: field_func.to_owned(),
         args: vec![lhs, key],
     }
 }

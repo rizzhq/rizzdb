@@ -29,17 +29,18 @@ pub use json::{
     coerce_shredded_scalar, json_extract_bool, json_extract_f64, json_extract_i64,
     json_extract_index_bool, json_extract_index_f64, json_extract_index_i64,
     json_extract_index_raw, json_extract_index_text, json_extract_path, json_extract_raw,
-    json_extract_scalar, json_extract_text, json_extract_typed, json_flatten_scalars,
-    json_for_each_indexable, json_for_each_scalar, json_from_flat_object, json_scalar_value,
-    reconstruct_json_row, shred_json_batch,
+    json_extract_scalar, json_extract_text, json_extract_typed, json_field_raw, json_field_text,
+    json_flatten_scalars, json_for_each_indexable, json_for_each_scalar, json_from_flat_object,
+    json_scalar_value, reconstruct_json_row, shred_json_batch,
 };
 pub use key::{IndexColumn, Key};
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, Evolution, ForeignKeyAction,
-    ForeignKeyConstraint, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_INDEX_COLUMNS,
-    MAX_KEY_COLUMNS, Row, SchemaChange, TableConstraints, TableDef, TableDefInput, TableStorage,
+    ForeignKeyConstraint, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_INDEX_COLUMNS,
+    MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, TableConstraints, TableDef, TableDefInput,
+    TableStorage,
 };
 pub use types::{
     AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,

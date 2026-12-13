@@ -48,18 +48,41 @@ pub fn json_extract_raw(json: &Json, path: &str) -> Result<Value> {
     })
 }
 
-/// Extracts `path` from `json` as `Value::Text`, or `Value::Null` if missing or JSON `null`.
-///
-/// JSON strings are unquoted; numbers, booleans, arrays, and objects are formatted as compact text.
-pub fn json_extract_text(json: &Json, path: &str) -> Result<Value> {
+/// Extracts exact single object key `key` from `json` as a raw `Value::Json` without splitting on
+/// `.` or stripping a `"$."` prefix (ADR-0049 `->` operator semantics).
+pub fn json_field_raw(json: &Json, key: &str) -> Result<Value> {
     let doc = parse_doc(json)?;
-    Ok(match json_extract_path(&doc, path) {
+    Ok(match doc.as_object().and_then(|o| o.get(key)) {
+        Some(v) => Value::Json(Json::from_value(v)),
+        None => Value::Null,
+    })
+}
+
+fn format_json_text_value(val: Option<&serde_json::Value>) -> Value {
+    match val {
         None | Some(serde_json::Value::Null) => Value::Null,
         Some(serde_json::Value::String(s)) => Value::text(s),
         Some(serde_json::Value::Bool(b)) => Value::text(if *b { "true" } else { "false" }),
         Some(serde_json::Value::Number(n)) => Value::text(&n.to_string()),
         Some(other) => Value::text(&other.to_string()),
-    })
+    }
+}
+
+/// Extracts `path` from `json` as `Value::Text`, or `Value::Null` if missing or JSON `null`.
+///
+/// JSON strings are unquoted; numbers, booleans, arrays, and objects are formatted as compact text.
+pub fn json_extract_text(json: &Json, path: &str) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(format_json_text_value(json_extract_path(&doc, path)))
+}
+
+/// Extracts exact single object key `key` from `json` as `Value::Text` without splitting on `.`
+/// or stripping a `"$."` prefix (ADR-0049 `->>` operator semantics).
+pub fn json_field_text(json: &Json, key: &str) -> Result<Value> {
+    let doc = parse_doc(json)?;
+    Ok(format_json_text_value(
+        doc.as_object().and_then(|o| o.get(key)),
+    ))
 }
 
 /// Extracts `path` from `json` as `Value::Int64`, or `Value::Null` if missing, JSON `null`, or not

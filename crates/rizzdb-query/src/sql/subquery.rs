@@ -1418,9 +1418,13 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
             let OrderTarget::Col(ref col) = o.target else {
                 unreachable!("checked Col above");
             };
-            let i = match one(&outputs, &col.column) {
-                Some(out_i) => columns[out_i].0,
-                None => one(&named, &col.column)?,
+            let i = if col.table.is_none() {
+                match one(&outputs, &col.column) {
+                    Some(out_i) => columns[out_i].0,
+                    None => one(&named, &col.column)?,
+                }
+            } else {
+                one(&named, &col.column)?
             };
             let name = own[i]?;
             one(&own, name)?;
@@ -1571,6 +1575,9 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         || !inner.order_by.is_empty()
         || inner.limit.is_some()
         || inner.offset.is_some()
+        || inner.limit_expr.is_some()
+        || inner.offset_expr.is_some()
+        || !inner.unions.is_empty()
         || inner.items.iter().any(item_has_agg)
         || select_has_subqueries(inner)
         || super::fts_pushdown::select_has_fts_expr(inner)
@@ -1630,12 +1637,20 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => None,
         })
         .collect();
-    let is_unique_outer_alias = |name: &str| {
+    let count_outer_alias = |name: &str| {
         outer_aliases
             .iter()
             .filter(|a| a.is_some_and(|s| s == name))
             .count()
-            == 1
+    };
+    let is_unique_outer_alias = |name: &str| count_outer_alias(name) == 1;
+    let inner_single_qual = if inner.joins.is_empty() {
+        inner
+            .from
+            .as_ref()
+            .map(|f| f.alias.clone().unwrap_or_else(|| f.name.clone()))
+    } else {
+        None
     };
 
     // Rewrite outer SELECT items while preserving output names.
@@ -1754,11 +1769,35 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         let target = match &o.target {
             OrderTarget::Ordinal(n) => OrderTarget::Ordinal(*n),
             OrderTarget::Col(c) => {
-                if c.table.is_none() && is_unique_outer_alias(&c.column) {
-                    OrderTarget::Col(c.clone())
+                if c.table.is_none() {
+                    let alias_hits = count_outer_alias(&c.column);
+                    if alias_hits > 1 {
+                        return None;
+                    }
+                    if alias_hits == 1 {
+                        OrderTarget::Col(c.clone())
+                    } else {
+                        match resolve_inner(c)? {
+                            SqlExpr::Column(mut inner_col) => {
+                                if inner_col.table.is_none()
+                                    && count_outer_alias(&inner_col.column) > 0
+                                {
+                                    inner_col.table = Some(inner_single_qual.clone()?);
+                                }
+                                OrderTarget::Col(inner_col)
+                            }
+                            other => OrderTarget::Expr(other),
+                        }
+                    }
                 } else {
                     match resolve_inner(c)? {
-                        SqlExpr::Column(inner_col) => OrderTarget::Col(inner_col),
+                        SqlExpr::Column(mut inner_col) => {
+                            if inner_col.table.is_none() && count_outer_alias(&inner_col.column) > 0
+                            {
+                                inner_col.table = Some(inner_single_qual.clone()?);
+                            }
+                            OrderTarget::Col(inner_col)
+                        }
                         other => OrderTarget::Expr(other),
                     }
                 }
@@ -2461,6 +2500,24 @@ fn expr_refs_outer<R: Reader>(
     }
 }
 
+fn select_alias_cols(sub: &SelectStmt, inner_cols: &[String]) -> Vec<String> {
+    let mut cols = inner_cols.to_vec();
+    for item in &sub.items {
+        let alias = match item {
+            SelectItem::Column { alias, .. }
+            | SelectItem::Agg { alias, .. }
+            | SelectItem::Expr { alias, .. } => alias.as_deref(),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => None,
+        };
+        if let Some(a) = alias
+            && !cols.iter().any(|c| c == a)
+        {
+            cols.push(a.to_owned());
+        }
+    }
+    cols
+}
+
 fn select_refs_outer<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     sub: &SelectStmt,
@@ -2469,6 +2526,7 @@ fn select_refs_outer<R: Reader>(
     parent_cols: &[String],
 ) -> bool {
     let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
+    let alias_cols = select_alias_cols(sub, &inner_cols);
     let tr_refs_outer = |tr: &TableRef| -> bool {
         tr.table_func.as_ref().is_some_and(|(_, args)| {
             args.iter()
@@ -2499,15 +2557,17 @@ fn select_refs_outer<R: Reader>(
         || sub
             .having
             .as_ref()
-            .is_some_and(|h| expr_refs_outer(vreader, h, outer_schema, &inner_quals, &inner_cols))
-        || sub
-            .group_by
-            .iter()
-            .any(|g| expr_refs_outer(vreader, g, outer_schema, &inner_quals, &inner_cols))
+            .is_some_and(|h| expr_refs_outer(vreader, h, outer_schema, &inner_quals, &alias_cols))
+        || sub.group_by.iter().any(|g| match g {
+            SqlExpr::Column(c) if c.table.is_none() => {
+                col_is_outer(c, outer_schema, &inner_quals, &alias_cols).is_some()
+            }
+            other => expr_refs_outer(vreader, other, outer_schema, &inner_quals, &inner_cols),
+        })
         || sub.order_by.iter().any(|o| match &o.target {
             OrderTarget::Ordinal(_) => false,
             OrderTarget::Col(c) => {
-                col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
+                col_is_outer(c, outer_schema, &inner_quals, &alias_cols).is_some()
             }
             OrderTarget::Agg { col, .. } => col.as_ref().is_some_and(|c| {
                 col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
@@ -3025,6 +3085,7 @@ fn subst_outer_in_select<R: Reader>(
             }),
         })
         .collect();
+    let alias_cols = select_alias_cols(sub, inner_cols);
     let order_by = sub
         .order_by
         .iter()
@@ -3032,7 +3093,7 @@ fn subst_outer_in_select<R: Reader>(
             let target = match &o.target {
                 OrderTarget::Ordinal(n) => OrderTarget::Ordinal(*n),
                 OrderTarget::Col(c) => {
-                    if let Some(idx) = col_is_outer(c, outer_schema, inner_quals, inner_cols) {
+                    if let Some(idx) = col_is_outer(c, outer_schema, inner_quals, &alias_cols) {
                         OrderTarget::Expr(SqlExpr::Literal(outer_row[idx].clone()))
                     } else {
                         OrderTarget::Col(c.clone())
@@ -3080,12 +3141,33 @@ fn subst_outer_in_select<R: Reader>(
         group_by: sub
             .group_by
             .iter()
-            .map(|g| {
-                subst_outer_in_expr(vreader, g, outer_schema, outer_row, inner_quals, inner_cols)
+            .map(|g| match g {
+                SqlExpr::Column(c) if c.table.is_none() => {
+                    if let Some(idx) = col_is_outer(c, outer_schema, inner_quals, &alias_cols) {
+                        SqlExpr::Literal(outer_row[idx].clone())
+                    } else {
+                        SqlExpr::Column(c.clone())
+                    }
+                }
+                other => subst_outer_in_expr(
+                    vreader,
+                    other,
+                    outer_schema,
+                    outer_row,
+                    inner_quals,
+                    inner_cols,
+                ),
             })
             .collect(),
         having: sub.having.as_ref().map(|h| {
-            subst_outer_in_expr(vreader, h, outer_schema, outer_row, inner_quals, inner_cols)
+            subst_outer_in_expr(
+                vreader,
+                h,
+                outer_schema,
+                outer_row,
+                inner_quals,
+                &alias_cols,
+            )
         }),
         order_by,
         limit: sub.limit,

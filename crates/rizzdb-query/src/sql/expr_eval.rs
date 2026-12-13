@@ -10,6 +10,7 @@ use rizzdb_core::{
     Column, DataType, Error, Json, Result, ResultBatch, Value, json_extract_bool, json_extract_f64,
     json_extract_i64, json_extract_index_bool, json_extract_index_f64, json_extract_index_i64,
     json_extract_index_raw, json_extract_index_text, json_extract_raw, json_extract_text,
+    json_field_raw, json_field_text,
 };
 
 use crate::reader::Reader;
@@ -1201,7 +1202,8 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             let out: String = slice.iter().collect();
             Ok(Value::text(&out))
         }
-        "JSON_EXTRACT" | "JSON_TEXT" | "JSON_INT" | "JSON_FLOAT" | "JSON_BOOL" => {
+        "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"
+        | "JSON_FLOAT" | "JSON_BOOL" => {
             if args.len() != 2 {
                 return Err(invalid(format!("{name} requires exactly 2 arguments")));
             }
@@ -1220,14 +1222,16 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 Value::Text(p) => match name {
                     "JSON_EXTRACT" => json_extract_raw(&j, &p),
                     "JSON_TEXT" => json_extract_text(&j, &p),
+                    "JSON_FIELD" => json_field_raw(&j, &p),
+                    "JSON_FIELD_TEXT" => json_field_text(&j, &p),
                     "JSON_INT" => json_extract_i64(&j, &p),
                     "JSON_FLOAT" => json_extract_f64(&j, &p),
                     "JSON_BOOL" => json_extract_bool(&j, &p),
                     _ => unreachable!(),
                 },
                 Value::Int64(idx) => match name {
-                    "JSON_EXTRACT" => json_extract_index_raw(&j, idx),
-                    "JSON_TEXT" => json_extract_index_text(&j, idx),
+                    "JSON_EXTRACT" | "JSON_FIELD" => json_extract_index_raw(&j, idx),
+                    "JSON_TEXT" | "JSON_FIELD_TEXT" => json_extract_index_text(&j, idx),
                     "JSON_INT" => json_extract_index_i64(&j, idx),
                     "JSON_FLOAT" => json_extract_index_f64(&j, idx),
                     "JSON_BOOL" => json_extract_index_bool(&j, idx),
@@ -2456,7 +2460,7 @@ fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<
         };
         let elem_val = match lhs_dt {
             Some(DataType::Text) | None => Value::text(&elem_str),
-            Some(dt) => dt.parse_assignment_value(&elem_str)?,
+            Some(dt) => dt.parse_comparison_value(&elem_str)?,
         };
         match safe_sql_cmp(&lhs, &elem_val)? {
             None => saw_null = true,
@@ -3883,7 +3887,7 @@ fn infer_agg_expr_dt(
             | "PG_REGEX_IMATCH"
             | "FTS_MATCH"
             | "FTS_MATCH_COLS" => Some(DataType::Bool),
-            "JSON_EXTRACT" => Some(DataType::Json),
+            "JSON_EXTRACT" | "JSON_FIELD" => Some(DataType::Json),
             "LOWER"
             | "UPPER"
             | "TRIM"
@@ -3900,6 +3904,7 @@ fn infer_agg_expr_dt(
             | "CONCAT_WS"
             | "CONCAT"
             | "JSON_TEXT"
+            | "JSON_FIELD_TEXT"
             | "STRING_AGG"
             | "STRING_AGG_DISTINCT" => Some(DataType::Text),
             "COALESCE" | "GREATEST" | "LEAST" => fold_common_dt(

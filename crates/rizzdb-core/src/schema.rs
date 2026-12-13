@@ -99,6 +99,12 @@ impl ForeignKeyConstraint {
     pub const SELF_TABLE_SENTINEL: TableId = TableId::new(u32::MAX);
 }
 
+/// Maximum declared character length for `VARCHAR(n)` / `CHARACTER VARYING(n)` (matches PostgreSQL).
+pub const MAX_VARCHAR_LEN: u32 = 10_485_760;
+
+/// Maximum declared fixed width for blank-padded `CHAR(n)` / `CHARACTER(n)` / `BPCHAR(n)`.
+pub const MAX_CHAR_LEN: u32 = 65_536;
+
 /// Persisted PostgreSQL-compatible column range or character-length modifier (ADR-0056 amendment).
 ///
 /// Underlying storage stays [`DataType::Int64`] (for `SmallInt`/`Int`) or [`DataType::Text`] (for
@@ -116,11 +122,12 @@ pub enum ColumnTypeBound {
 }
 
 impl ColumnTypeBound {
-    /// Whether this bound is structurally valid (positive character length for `Varchar`/`Char`).
+    /// Whether this bound is structurally valid (bounded positive length for `Varchar`/`Char`).
     pub const fn is_valid(self) -> bool {
         match self {
             Self::SmallInt | Self::Int => true,
-            Self::Varchar(n) | Self::Char(n) => n >= 1,
+            Self::Varchar(n) => n >= 1 && n <= MAX_VARCHAR_LEN,
+            Self::Char(n) => n >= 1 && n <= MAX_CHAR_LEN,
         }
     }
 
@@ -183,6 +190,13 @@ impl ColumnTypeBound {
                     }
                 }
                 (Self::Char(max), Value::Text(s)) => {
+                    if max > MAX_CHAR_LEN {
+                        return Err(Error::InvalidParameterValue {
+                            message: format!(
+                                "length for type character cannot exceed {MAX_CHAR_LEN} (got {max})"
+                            ),
+                        });
+                    }
                     let limit = max as usize;
                     let mut count = 0usize;
                     let mut cut = None;
@@ -203,7 +217,7 @@ impl ColumnTypeBound {
                         }
                     } else if count < limit {
                         let pad = limit - count;
-                        let mut out = String::with_capacity(s.len() + pad);
+                        let mut out = String::with_capacity(s.len().saturating_add(pad));
                         out.push_str(&s);
                         for _ in 0..pad {
                             out.push(' ');
@@ -238,6 +252,13 @@ impl ColumnTypeBound {
                     }
                 }
                 (Self::Char(max), Value::Text(s)) => {
+                    if max > MAX_CHAR_LEN {
+                        return Err(Error::InvalidParameterValue {
+                            message: format!(
+                                "length for type character cannot exceed {MAX_CHAR_LEN} (got {max})"
+                            ),
+                        });
+                    }
                     let limit = max as usize;
                     let mut count = 0usize;
                     let mut cut = None;
@@ -252,7 +273,7 @@ impl ColumnTypeBound {
                         Ok(Value::text(&s[..byte_cut]))
                     } else if count < limit {
                         let pad = limit - count;
-                        let mut out = String::with_capacity(s.len() + pad);
+                        let mut out = String::with_capacity(s.len().saturating_add(pad));
                         out.push_str(&s);
                         for _ in 0..pad {
                             out.push(' ');

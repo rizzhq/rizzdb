@@ -185,7 +185,9 @@ fn infer_expr_type(
             | "PG_LIKE_ESCAPE"
             | "PG_ILIKE_ESCAPE"
             | "PG_COLLATION_IS_VISIBLE" => Some(DataType::Bool),
-            "JSON_EXTRACT" | "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => Some(DataType::Json),
+            "JSON_EXTRACT" | "JSON_FIELD" | "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
+                Some(DataType::Json)
+            }
             "PG_REGCLASS" => {
                 if args.first().and_then(|a| infer_expr_type(a, scope, params))
                     == Some(DataType::Text)
@@ -210,6 +212,7 @@ fn infer_expr_type(
             | "REPLACE"
             | "CONCAT_WS"
             | "JSON_TEXT"
+            | "JSON_FIELD_TEXT"
             | "CONCAT_OP"
             | "CONCAT"
             | "VERSION"
@@ -445,7 +448,13 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
             }
             if matches!(
                 name.as_str(),
-                "JSON_EXTRACT" | "JSON_TEXT" | "JSON_INT" | "JSON_FLOAT" | "JSON_BOOL"
+                "JSON_EXTRACT"
+                    | "JSON_TEXT"
+                    | "JSON_FIELD"
+                    | "JSON_FIELD_TEXT"
+                    | "JSON_INT"
+                    | "JSON_FLOAT"
+                    | "JSON_BOOL"
             ) {
                 if let Some(SqlExpr::Param(idx)) = args.first() {
                     set_param(params, *idx, DataType::Json);

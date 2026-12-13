@@ -4422,3 +4422,183 @@ fn sql_round2_union_passthrough_corr_scope_agg_order_regex_colcap_and_i64_min() 
         "scientific decimal underflow must not panic: {sci:?}"
     );
 }
+
+#[test]
+fn sql_char_cap_bare_numeric_any_aliases_and_json_field_keys() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9876)), EngineConfig::default()).unwrap();
+
+    // 1. CHAR(n) / CHARACTER(n) / BPCHAR(n) and VARCHAR(n) reject excessive lengths cleanly.
+    for q in [
+        "SELECT ''::char(4294967295)",
+        "SELECT ''::character(65537)",
+        "SELECT ''::bpchar(65537)",
+        "CREATE TABLE bad_c (a CHAR(65537))",
+        "CREATE TABLE bad_v (a VARCHAR(10485761))",
+        "SELECT ''::char(99999999999999999999999999)",
+    ] {
+        let res = execute_sql(&engine, q);
+        assert!(
+            matches!(res, Err(Error::InvalidParameterValue { .. })),
+            "expected InvalidParameterValue for {q}, got {res:?}"
+        );
+    }
+    assert_eq!(
+        query_rows(&engine, "SELECT LENGTH('a'::char(64))"),
+        vec![vec![Value::Int64(64)]]
+    );
+
+    // 2. Bare ::numeric and CAST(<decimal> AS NUMERIC) preserve full untyped precision.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT 1.12345678::numeric, CAST(1.12345678 AS NUMERIC), \
+                    1000000000000.5::numeric, 1.12345678::pg_catalog.numeric"
+        ),
+        vec![vec![
+            Value::parse_decimal_untyped("1.12345678").unwrap(),
+            Value::parse_decimal_untyped("1.12345678").unwrap(),
+            Value::parse_decimal_untyped("1000000000000.5").unwrap(),
+            Value::parse_decimal_untyped("1.12345678").unwrap(),
+        ]]
+    );
+    // Explicit NUMERIC(p, s) still rounds/validates to declared scale.
+    assert_eq!(
+        query_rows(&engine, "SELECT 1.12345678::numeric(10, 2)"),
+        vec![vec![Value::decimal(112, 2).unwrap()]]
+    );
+
+    // 3. Decimal = ANY(array) / ALL(array) compares without rounding array elements to LHS scale.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT 1.00 = ANY('{1.004}'), 1.00 = ANY('{1.000}'), \
+                    1.00 < ALL('{1.004,1.005}'), 1.00 = ANY('{1.004,1.00}')"
+        ),
+        vec![vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+        ]]
+    );
+
+    // 4. Derived-table pass_through & flatten_derived_select preserve qualified/unqualified
+    //    ORDER BY alias precedence and inner limit_expr/union semantics.
+    execute_sql(&engine, "CREATE TABLE dt (a INT PRIMARY KEY, b INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO dt VALUES (1, 30), (2, 10), (3, 20)").unwrap();
+    // pass_through: ORDER BY sub.a must sort by inner `a` (1, 2, 3), NOT outer alias `sub.b AS a`.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sub.b AS a FROM (SELECT a, b FROM dt) sub ORDER BY sub.a ASC"
+        ),
+        vec![
+            vec![Value::Int64(30)],
+            vec![Value::Int64(10)],
+            vec![Value::Int64(20)],
+        ]
+    );
+    // flatten_derived_select: ORDER BY sub.a with colliding outer alias `sub.b AS a` (plus expr).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sub.b + 0 AS a FROM (SELECT a, b FROM dt) sub ORDER BY sub.a ASC"
+        ),
+        vec![
+            vec![Value::Int64(30)],
+            vec![Value::Int64(10)],
+            vec![Value::Int64(20)],
+        ]
+    );
+    // flatten_derived_select must NOT drop inner limit_expr or UNION.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a + 0 AS a FROM (SELECT a FROM dt ORDER BY a LIMIT 1 + 0) sub"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a + 0 AS a FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) sub ORDER BY a"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+
+    // 5. Correlated subquery inner SELECT alias must NOT be hijacked by outer column in
+    //    ORDER BY, GROUP BY, or HAVING.
+    execute_sql(&engine, "CREATE TABLE out_t (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO out_t VALUES (1, 999), (2, 1)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE in_t (id INT PRIMARY KEY, pid INT, v INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO in_t VALUES (1, 1, 30), (2, 1, 10), (3, 1, 20), (4, 2, 50), (5, 2, 5)",
+    )
+    .unwrap();
+    // Subquery aliases `v AS k` and orders by `k` (inner alias); outer also has `out_t.k`!
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT o.id, (SELECT i.v AS k FROM in_t i WHERE i.pid = o.id ORDER BY k ASC LIMIT 1) \
+             FROM out_t o ORDER BY o.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(10)],
+            vec![Value::Int64(2), Value::Int64(5)],
+        ]
+    );
+    // Correlated subquery with inner `AS k` used in HAVING (`HAVING k > 25`) must NOT substitute outer `o.k = 999`.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT o.id, (SELECT SUM(i.v) AS k FROM in_t i WHERE i.pid = o.id GROUP BY i.pid HAVING k > 55) \
+             FROM out_t o ORDER BY o.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(60)],
+            vec![Value::Int64(2), Value::Null],
+        ]
+    );
+
+    // 6. JSON `->` and `->>` perform exact single-key lookup (keys containing `.`, empty key `""`,
+    //    leading `"$."`, and nested chains) without splitting on `.` or stripping `"$."`.
+    let doc = r#"{"http.method":"GET","http":{"method":"POST"},"":"empty_val","$.a":42,"a":99,"nested":{"k.1":"ok"}}"#;
+    assert_eq!(
+        query_rows(
+            &engine,
+            &format!(
+                "SELECT '{doc}'::json ->> 'http.method', \
+                        '{doc}'::json -> 'http.method', \
+                        '{doc}'::json -> 'http' ->> 'method', \
+                        '{doc}'::json ->> '', \
+                        '{doc}'::json ->> '$.a', \
+                        '{doc}'::json -> 'nested' ->> 'k.1', \
+                        JSON_TEXT('{doc}'::json, 'http.method'), \
+                        JSON_TEXT('{doc}'::json, '$.a')"
+            )
+        ),
+        vec![vec![
+            Value::text("GET"),
+            Value::Json(rizzdb_core::Json::parse("\"GET\"").unwrap()),
+            Value::text("POST"),
+            Value::text("empty_val"),
+            Value::text("42"),
+            Value::text("ok"),
+            Value::text("POST"),
+            Value::text("99"),
+        ]]
+    );
+    // Dynamic key expression (non-literal) also uses exact single-key lookup.
+    assert_eq!(
+        query_rows(
+            &engine,
+            &format!("SELECT '{doc}'::json ->> ('http' || '.' || 'method')")
+        ),
+        vec![vec![Value::text("GET")]]
+    );
+}
