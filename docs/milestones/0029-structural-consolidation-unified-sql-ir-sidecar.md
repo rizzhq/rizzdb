@@ -59,8 +59,8 @@ serving, FTS, JSON, or OLAP performance and while preparing a clean foundation f
 
 ## Draft Exit Criteria (to finalize with the user before activation)
 
-1. All 7 issues (`ISS-eacx`, `ISS-17np`, `ISS-9b60`, `ISS-gkpt`, `ISS-7rva`, `ISS-k7nq`,
-   `ISS-8zvs`) are `done`, with ADRs documenting the unified SQL IR, `SidecarIndexStore`
+1. All 8 issues (`ISS-eacx`, `ISS-17np`, `ISS-9b60`, `ISS-gkpt`, `ISS-7rva`, `ISS-k7nq`,
+   `ISS-xctj`, `ISS-8zvs`) are `done`, with ADRs documenting the unified SQL IR, `SidecarIndexStore`
    lifecycle, and `CommitFence` contracts.
 2. Zero functional regressions across the full test suite, live PG 16 differential & ORM suites
    (`scripts/verify-pg-compat.py`, `scripts/verify-orm-compat.py`), SLT corpora, `loom`/`shuttle`,
