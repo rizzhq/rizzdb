@@ -1,11 +1,12 @@
 ---
 id: ISS-j1x4
 title: "Silent wrong results: PK-range fast path ignores ORDER BY alias, correlated subquery captures inner column, UNION dedups before type unification"
-status: planned
+status: done
 priority: P1
 milestone: MS-0028
 depends: []
 created: 2026-12-12
+closed: 2026-12-13
 ---
 
 # ISS-j1x4 — Silent wrong results: PK-range fast path ignores ORDER BY alias, correlated subquery captures inner column, UNION dedups before type unification
@@ -32,3 +33,36 @@ stored correctly, so literal and parameter writes of one value do not compare eq
 
 When this closes, all four match PostgreSQL and each has a regression case in the differential
 suites (`tests/pg_regress` or SLT) on row and column storage.
+
+## Outcome
+
+Fixed all four silent wrong-result shapes structurally across `rizzdb-core`, `rizzdb-sql`, and
+`rizzdb-query`:
+
+- **PK-range fast path & qualified `ORDER BY` alias resolution:** Updated `analyze_pk_range`
+  (`crates/rizzdb-query/src/sql/mod.rs`) to decline the PK-order fast path whenever an unqualified
+  `ORDER BY` column matches an output alias (unless it uniquely aliases the PK column itself). Also
+  fixed `crates/rizzdb-sql/src/binder.rs` so explicitly aliased `SELECT` items carry `qual = None`
+  in `output_meta`, preventing qualified `ORDER BY t.id` from being shadowed by `v AS id`.
+- **Correlated subquery inner scope resolution:** Added `select_output_column_names` and threaded
+  `VirtualReader` through `inner_scope_tables`, `expr_refs_outer`, `select_refs_outer`,
+  `subst_outer_in_expr`, and `subst_outer_in_select` (`crates/rizzdb-query/src/sql/subquery.rs`) so
+  inner derived tables (`FROM (SELECT ...) d`) and local CTEs accurately shadow outer columns of
+  the same name across nested subqueries and `UNION` branches.
+- **`UNION` / `DISTINCT` / `ORDER BY` type unification & scale-invariant `Decimal` equivalence:**
+  Added `Decimal::canonical_key()`, `Value::sql_order_cmp()`, `Value::sql_set_eq()`, and
+  `Value::sql_set_hash()` inside `crates/rizzdb-core/src/types.rs` (`ADR-0026` single dispatch
+  point), routed `Order::cmp_values`, `apply_distinct_and_offset`, and `exec_union_in_virtual`
+  through them, and updated `exec_union_in_virtual` to compute the unified schema and coerce every
+  branch before left-to-right `UNION` deduplication.
+- **PostgreSQL `bytea` hex & escape literal decoding:** Added `DataType::parse_pg_bytea`
+  (`crates/rizzdb-core/src/types.rs`) handling `\x<hex>` and escape (`\\`, `\OOO`, raw bytes)
+  formats with strict `22P02` rejection on invalid syntax, and wired it into `CAST(... AS bytea)`,
+  `parse_assignment_value`, `decode_pg_text_oid`, and `parse_pg_text_param`.
+
+Added unit tests in `crates/rizzdb-core/src/types.rs`, row+column integration tests in
+`crates/rizzdb-query/tests/fast/sql/expressions_cte.rs`, and differential regression cases in
+`tests/pg_regress/{select,subselect,union,expressions}.sql`. Verified with
+`scripts/check-closeout.py --pre-push`, `cargo doc --workspace --no-deps`, and
+`scripts/tests/verify_pg_compat_test.py`.
+

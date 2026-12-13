@@ -329,7 +329,7 @@ impl Order {
                 }
             }
             (x, y) => {
-                let ord = x.cmp(y);
+                let ord = x.sql_order_cmp(y);
                 if self.is_desc() { ord.reverse() } else { ord }
             }
         }

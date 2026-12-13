@@ -50,6 +50,11 @@ SELECT 'low' AS bucket, COUNT(*) AS cnt, SUM(unique1) AS s FROM onek WHERE uniqu
   SELECT 'high' AS bucket, COUNT(*) AS cnt, SUM(unique1) AS s FROM onek WHERE unique1 >= 16
   ORDER BY bucket;
 
+-- Type unification and mixed-scale numeric deduplication in UNION
+SELECT 1 AS n UNION SELECT 1.0;
+SELECT 1.0 AS n UNION SELECT 1.00;
+SELECT 1 AS n UNION ALL SELECT 1 UNION SELECT 1.0;
+
 -- Mismatched column counts in UNION must fail
 SELECT 1, 2 UNION SELECT 3;
 

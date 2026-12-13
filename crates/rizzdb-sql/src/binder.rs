@@ -510,9 +510,14 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                         )));
                     };
                     let out_name = alias.clone().unwrap_or_else(|| sc.name.clone());
+                    let qual = if alias.is_some() {
+                        None
+                    } else {
+                        Some(sc.qualifier.clone())
+                    };
                     proj_positions.push(pos);
                     proj_schema.push((out_name.clone(), sc.data_type));
-                    output_meta.push((out_name, Some(sc.qualifier.clone()), sc.data_type));
+                    output_meta.push((out_name, qual, sc.data_type));
                 }
                 SelectItem::Agg { func, col, alias } => {
                     let (bound_agg, default_name, out_type) =
@@ -768,9 +773,14 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
             SelectItem::Column { col, alias } => {
                 let sc = scope.resolve(col)?;
                 let out_name = alias.clone().unwrap_or_else(|| sc.name.clone());
+                let qual = if alias.is_some() {
+                    None
+                } else {
+                    Some(sc.qualifier.clone())
+                };
                 proj_cols.push(sc.col_id);
                 proj_schema.push((out_name.clone(), sc.data_type));
-                output_meta.push((out_name, Some(sc.qualifier.clone()), sc.data_type));
+                output_meta.push((out_name, qual, sc.data_type));
             }
             SelectItem::Agg { .. } => unreachable!("handled in is_agg branch"),
             SelectItem::Expr { .. } => {

@@ -3282,3 +3282,187 @@ fn order_by_duplicate_projected_column_not_ambiguous() {
         );
     }
 }
+
+#[test]
+fn pk_alias_order_correlated_derived_union_dedup_and_bytea_literals() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(0)), EngineConfig::default()).unwrap();
+
+        // 1. PK-range fast path must not bypass ORDER BY when the identifier names an output alias.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE t_alias (id BIGINT PRIMARY KEY, v BIGINT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO t_alias VALUES (1, 30), (2, 20), (3, 10)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT v AS id FROM t_alias WHERE id >= 1 ORDER BY id LIMIT 1"
+            ),
+            vec![vec![Value::Int64(10)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT v AS id FROM t_alias WHERE id >= 1 AND id < 3 ORDER BY id LIMIT 1 OFFSET 1"
+            ),
+            vec![vec![Value::Int64(30)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT v AS id FROM t_alias WHERE id >= 1 ORDER BY id DESC LIMIT 1"
+            ),
+            vec![vec![Value::Int64(30)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT v AS id FROM t_alias WHERE id >= 1 ORDER BY t_alias.id LIMIT 1"
+            ),
+            vec![vec![Value::Int64(30)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id AS id, v FROM t_alias WHERE id >= 1 ORDER BY id LIMIT 1"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(30)]],
+            "storage={storage}"
+        );
+
+        // 2. Correlated subquery scoping must not capture inner derived-table or local-CTE columns.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE co (id BIGINT PRIMARY KEY, k BIGINT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO co VALUES (5, 10), (6, 20)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT (SELECT count(*) FROM (SELECT 1 AS id) d WHERE id = 1) FROM co WHERE id = 5"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id, (SELECT count(*) FROM (SELECT 1 AS id, 10 AS m) d WHERE id = 1 AND m = co.k) \
+                 FROM co ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int64(5), Value::Int64(1)],
+                vec![Value::Int64(6), Value::Int64(0)],
+            ],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT (WITH d(id) AS (SELECT 1) SELECT count(*) FROM d WHERE id = 1) \
+                 FROM co WHERE id = 5"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "storage={storage}"
+        );
+
+        // 3. UNION deduplication after type unification, mixed-scale DISTINCT, and numeric ORDER BY.
+        let u1 = query_rows(&engine, "SELECT 1 UNION SELECT 1.0");
+        assert_eq!(u1.len(), 1, "storage={storage} rows={u1:?}");
+        assert_eq!(u1[0][0].format_text().as_deref(), Some("1.0"));
+
+        let u2 = query_rows(&engine, "SELECT 1.0 UNION SELECT 1.00");
+        assert_eq!(u2.len(), 1, "storage={storage} rows={u2:?}");
+
+        let u3 = query_rows(&engine, "SELECT 1 UNION ALL SELECT 1 UNION SELECT 1.0");
+        assert_eq!(u3.len(), 1, "storage={storage} rows={u3:?}");
+
+        let u4 = query_rows(&engine, "SELECT 1 UNION SELECT 1.0 UNION ALL SELECT 1");
+        assert_eq!(u4.len(), 2, "storage={storage} rows={u4:?}");
+
+        let dist = query_rows(
+            &engine,
+            "SELECT DISTINCT x FROM (SELECT 1.0 AS x UNION ALL SELECT 1.00 AS x) t",
+        );
+        assert_eq!(dist.len(), 1, "storage={storage} rows={dist:?}");
+
+        let ordered = query_rows(
+            &engine,
+            "SELECT x FROM (SELECT 2.0 AS x UNION ALL SELECT 1.00 AS x UNION ALL SELECT 1.500 AS x) t \
+             ORDER BY x ASC",
+        );
+        let ordered_txt: Vec<Option<String>> = ordered.iter().map(|r| r[0].format_text()).collect();
+        assert_eq!(
+            ordered_txt,
+            vec![
+                Some("1.000".into()),
+                Some("1.500".into()),
+                Some("2.000".into())
+            ],
+            "storage={storage}"
+        );
+
+        // 4. PostgreSQL bytea hex and escape literal decoding + equality with binary parameter.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE t_bytea (id BIGINT PRIMARY KEY, b BYTEA) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO t_bytea VALUES (1, '\\xdead00ff'::bytea), (2, 'a\\\\b\\000c'::bytea)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id, octet_length(b) FROM t_bytea ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(4)],
+                vec![Value::Int64(2), Value::Int64(5)],
+            ],
+            "storage={storage}"
+        );
+        let ro = engine.begin_read_only();
+        let stmt = rizzdb_query::prepare_sql("SELECT id FROM t_bytea WHERE b = $1").unwrap();
+        let matched = stmt
+            .query(&ro, &[Value::bytes(vec![0xde, 0xad, 0x00, 0xff])])
+            .unwrap()
+            .to_rows();
+        assert_eq!(matched, vec![vec![Value::Int64(1)]], "storage={storage}");
+        let escaped = stmt
+            .query(&ro, &[Value::bytes(vec![b'a', b'\\', b'b', 0, b'c'])])
+            .unwrap()
+            .to_rows();
+        assert_eq!(escaped, vec![vec![Value::Int64(2)]], "storage={storage}");
+
+        for bad in [
+            "SELECT '\\xzz'::bytea",
+            "SELECT '\\x1'::bytea",
+            "SELECT '\\q'::bytea",
+        ] {
+            assert!(
+                matches!(execute_sql(&engine, bad), Err(Error::InvalidValue { .. })),
+                "expected InvalidValue for {bad} on storage={storage}"
+            );
+        }
+    }
+}

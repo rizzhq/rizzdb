@@ -560,7 +560,7 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
         },
         DataType::Bytes => match v {
             Value::Bytes(b) => Ok(Value::Bytes(b)),
-            Value::Text(s) => Ok(Value::bytes(s.as_bytes())),
+            Value::Text(s) => DataType::parse_pg_bytea(&s),
             other => Err(invalid(format!(
                 "cannot CAST {:?} to BLOB",
                 value_data_type(&other)
