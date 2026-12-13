@@ -41,11 +41,15 @@ architecture ahead of `MS-0029`:
    `release-checked` builds across `full`/`lsm-tiny`/`storage-column` via `cargo nextest archive`
    and 3× duplicate `rizzdb-server` builds across `pg-drivers`/`pg-compat`/`orm-compat` via a
    shared binary artifact.
+8. **Target-scoped `[profile.ci]` and `nightly-smoke` builds (`ISS-5xaz`):** resolve active test
+   targets dynamically so `ci` and `release-checked` `nightly-smoke` runs stop compiling and
+   linking skipped `diff`, `slow`, and `column_scan` integration binaries.
 
 ## Exit criteria
 
-1. **All 7 issues `done` (`ISS-fs8r`, `ISS-mag3`, `ISS-3a3a`, `ISS-kfde`, `ISS-n7jd`, `ISS-j2c4`,
-   `ISS-d78s`)** with unit tests for every script change (`scripts/check-scripts.py` green).
+1. **All 8 issues `done` (`ISS-fs8r`, `ISS-mag3`, `ISS-3a3a`, `ISS-kfde`, `ISS-n7jd`, `ISS-j2c4`,
+   `ISS-d78s`, `ISS-5xaz`)** with unit tests for every script change (`scripts/check-scripts.py`
+   green).
 2. **Structural profiles & zero workflow duplication:** `.config/nextest.toml` uses structural
    filters with zero per-test name lists in `[profile.differentials]`, and no CI job runs the same
    suite redundantly across push and nightly without an explicit scope difference.
