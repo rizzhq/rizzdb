@@ -1,8 +1,9 @@
 ---
 id: MS-0030
 title: "Test architecture, deterministic reproduction, and CI consolidation"
-status: in-review
+status: done
 created: 2026-12-13
+closed: 2026-12-13
 ---
 
 # MS-0030 — Test architecture, deterministic reproduction, and CI consolidation

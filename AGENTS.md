@@ -81,7 +81,8 @@ RIZZDB_SEED=<seed> cargo nextest run <test>   # exact reproduction of randomized
   `cargo xtask count-lines`. Scripts are Python; **do not add shell scripts or awk/sed over source
   code** ([Tooling](docs/development-process.md#tooling)).
 - **After every push to `main`:** start `scripts/watch-ci.py` in the background (Antigravity:
-  `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1800`;
+  `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`
+  — hosted non-daemon commands cap at 600 s, so resume watching for >10 min `nightly.yml` runs;
   Claude Code: `Monitor` or background Bash). It watches all push workflows for `HEAD` plus
   downstream `Deploy demo` without polling in the model loop. In multi-issue sessions, continue
   optimistically with the next issue while `watch-ci.py` runs in the background; stop calling tools

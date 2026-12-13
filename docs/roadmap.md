@@ -13,14 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0030 — Test architecture, deterministic reproduction, and CI consolidation](milestones/0030-test-architecture-deterministic-reproduction-and.md):
-  structural `.config/nextest.toml` filters and deduplicated workflows (`ISS-fs8r`), 100%
-  deterministic `RIZZDB_SEED=` reproduction (`ISS-mag3`), scoped `nightly.yml` storage/LSM jobs
-  (`ISS-3a3a`), fast `[profile.ci]` tests under 1 s (`ISS-kfde`), radical simplification of
-  `check-closeout.py` and push `ci.yml` (`ISS-5xaz`), shared compiled artifacts across
-  `nightly.yml` jobs (`ISS-d78s`), and a complete system-first `docs/testing.md` rewrite with
-  deduplicated `AGENTS.md` / process docs (`ISS-j2c4`) — establishing a simple, fast, transparent
-  verification base before `MS-0029`.
+(no active milestone — `MS-0030` closed; `MS-0029` is next)
 
 ## Next
 - [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
@@ -183,6 +176,14 @@ scripts/records.py issue next                       # what to work on
   Red-Team rounds with Domain 4 at 0/0 and Domain 2 at 0 P0 / 1 P1, 17/17 `2026-12-12-claude`
   reproducers passing, 9/9 green `nightly.yml` `49148048245`, and 5 suggestion-box items triaged
   into `ISS-mag3`, `ISS-3a3a`, `ISS-kfde`, `ISS-j2c4`).
+- [MS-0030 — Test architecture, deterministic reproduction, and CI consolidation](milestones/0030-test-architecture-deterministic-reproduction-and.md):
+  closed on 2026-12-13; all 6/6 exit criteria met (7/7 issues done: structural `.config/nextest.toml`
+  filters and deduplicated workflows `ISS-fs8r`, deterministic `RIZZDB_SEED=` reproduction
+  `ISS-mag3`, scoped `nightly.yml` storage/LSM jobs `ISS-3a3a`, 0 slow `[profile.ci]` tests
+  `ISS-kfde`, radical `check-closeout.py` simplification `1,201 -> 316` lines and faster push
+  `ci.yml` `~6m -> 2m51s` `ISS-5xaz`, shared `release-checked` nextest archive and `rizzdb-server`
+  binary across 6 `nightly.yml` jobs `ISS-d78s`, and system-first `docs/testing.md` rewrite +
+  slimmed `AGENTS.md` `ISS-j2c4`; 10/10 green `nightly.yml` `49169387215`, 2 suggestions triaged).
 
 
 
