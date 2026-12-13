@@ -1698,6 +1698,8 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
             tx.commit().unwrap();
             id
         };
+        // Checkpoint before close to prove transactional unique provenance survives checkpoints too.
+        e1.checkpoint().unwrap();
         // Close before `IndexReady` (PausedExecutor keeps the index Building) and reopen.
         e1.close().unwrap();
 
@@ -1729,6 +1731,46 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
             "[{storage:?}] ready unique index must enforce uniqueness, got {res:?}"
         );
         e2.close().unwrap();
+
+        // Part C: Standalone online `create_ordered_index(..., unique = true)` (ADR-0030) must
+        // stay non-blocking for concurrent DML across crash/reopen (never fenced as transactional).
+        let vfs_o = Arc::new(SimVfs::new(65));
+        let o1 = Engine::create(vfs_o.clone(), manual_cfg()).unwrap();
+        let (o_tbl, _) = o1
+            .create_table(TableDefInput {
+                name: "o_tbl".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("code", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut s = o1.begin();
+            s.insert(o_tbl, Row::new(vec![Value::Int64(1), Value::Int64(10)]))
+                .unwrap();
+            s.commit().unwrap();
+        }
+        let (o_idx, _) = o1
+            .create_ordered_index("o_tbl_code", o_tbl, vec![ColumnId::new(1)], true)
+            .unwrap();
+        o1.close().unwrap();
+
+        let o2 = Engine::open(vfs_o, manual_cfg()).unwrap();
+        let mut w = o2.begin();
+        w.insert(o_tbl, Row::new(vec![Value::Int64(2), Value::Int64(20)]))
+            .unwrap();
+        w.commit().unwrap_or_else(|e| {
+            panic!("[{storage:?}] reopened online unique build must not fence DML, got {e:?}")
+        });
+        for _ in 0..1_000 {
+            if o2.build_step(o_idx) == Step::Done {
+                break;
+            }
+        }
+        assert_eq!(o2.begin_read_only().index("o_tbl_code"), Some(o_idx));
+        o2.close().unwrap();
     }
 }
 

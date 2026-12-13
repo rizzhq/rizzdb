@@ -89,7 +89,10 @@ impl EngineInner {
         );
         // The catalog in DDL order, with the versions and timestamps of the history.
         let mut store = CatalogSnapshot::default();
+        let mut transactional_unique_ids: std::collections::HashSet<rizzdb_core::IndexId> =
+            std::collections::HashSet::new();
         for r in history.records() {
+            let is_batch = matches!(r.change, CatalogChange::Batch(_));
             for op in r.change.ops() {
                 match op {
                     CatalogChange::CreateTable(def) => {
@@ -140,11 +143,16 @@ impl EngineInner {
                             }
                         }
                     }
-                    CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        def: def.clone(),
-                    }),
+                    CatalogChange::CreateIndex(def) => {
+                        if is_batch && def.is_ordered() && def.is_unique() {
+                            transactional_unique_ids.insert(def.id);
+                        }
+                        store.catalog.add_index(IndexEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            def: def.clone(),
+                        });
+                    }
                     // The table's definition from this record on.
                     CatalogChange::AlterTable { table, .. } => {
                         let (def, _) = history
@@ -283,6 +291,9 @@ impl EngineInner {
                     && !catalog.catalog.index_dropped(latest, def.id)
                     && catalog.catalog.index_ready(latest, def.id).is_none()
                     && catalog.catalog.index_failed(latest, def.id).is_none()
+                    && (transactional_unique_ids.contains(&def.id)
+                        || crate::ddl::unique_index_has_fk_dependent(&catalog.catalog, latest, def)
+                            .is_some())
                 {
                     staged_unique_building
                         .entry(def.table)
