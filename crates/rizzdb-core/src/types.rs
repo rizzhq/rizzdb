@@ -621,15 +621,21 @@ impl Decimal {
         self.scale
     }
 
-    /// Approximate conversion to `f64`, canonicalized by stripping trailing fractional zeros so
-    /// equal decimals of different scales convert identically.
+    /// Correctly-rounded conversion to `f64`, canonicalized by stripping trailing fractional zeros
+    /// so equal decimals of different scales convert identically and any decimal mathematically
+    /// equal to an IEEE-754 `f64` converts to that exact `f64` without double-rounding.
     #[allow(clippy::cast_precision_loss)]
     pub fn to_f64(self) -> f64 {
         let (scale, u) = self.canonical_key();
-        match POW10.get(usize::from(scale)) {
-            Some(&p) => u as f64 / p as f64,
-            None => u as f64 / 10_f64.powi(i32::from(scale)),
+        if scale == 0 {
+            return u as f64;
         }
+        if scale <= 22 && u.unsigned_abs() <= (1u128 << 53) {
+            return u as f64 / POW10[usize::from(scale)] as f64;
+        }
+        self.to_string()
+            .parse::<f64>()
+            .unwrap_or_else(|_| u as f64 / 10_f64.powi(i32::from(scale)))
     }
 
     /// Normalizes a scientific-notation decimal string (`[-+][digits][.digits][eE][+-]?digits`)
@@ -3243,8 +3249,8 @@ impl Value {
             (Value::Float64(f), Value::Int64(i)) => cmp_i64_f64(*i, f.get())
                 .map(std::cmp::Ordering::reverse)
                 .unwrap_or(std::cmp::Ordering::Equal),
-            (Value::Decimal(d), Value::Float64(f)) => F64::new(canonical_dec_to_f64(*d)).cmp(f),
-            (Value::Float64(f), Value::Decimal(d)) => f.cmp(&F64::new(canonical_dec_to_f64(*d))),
+            (Value::Decimal(d), Value::Float64(f)) => cmp_decimal_f64(*d, f.get()),
+            (Value::Float64(f), Value::Decimal(d)) => cmp_decimal_f64(*d, f.get()).reverse(),
             _ => self.cmp(other),
         }
     }
@@ -3252,6 +3258,9 @@ impl Value {
     /// Scale- and numeric-representation-invariant SQL set equality for `DISTINCT`, `GROUP BY`,
     /// `COUNT/SUM/AVG(DISTINCT)`, and `UNION` deduplication (`1 == 1.0 == 1.00`, `-0.0 == 0.0`,
     /// `NULL == NULL` in set semantics; `ADR-0026`).
+    ///
+    /// Uses exact mathematical comparison across `Int64`, `Decimal`, and `Float64` so equality is
+    /// reflexive, symmetric, transitive, and consistent with [`Self::sql_set_hash`].
     pub fn sql_set_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
@@ -3262,7 +3271,7 @@ impl Value {
                 cmp_i64_f64(*i, f.get()) == Some(std::cmp::Ordering::Equal)
             }
             (Value::Decimal(d), Value::Float64(f)) | (Value::Float64(f), Value::Decimal(d)) => {
-                !f.get().is_nan() && F64::new(canonical_dec_to_f64(*d)) == *f
+                !f.get().is_nan() && cmp_decimal_f64(*d, f.get()) == std::cmp::Ordering::Equal
             }
             _ => self == other,
         }
@@ -4239,6 +4248,137 @@ fn cmp_i64_f64(i: i64, f: f64) -> Option<std::cmp::Ordering> {
     } else {
         Some(std::cmp::Ordering::Greater)
     }
+}
+
+fn u384_from_u128(v: u128) -> [u64; 6] {
+    [v as u64, (v >> 64) as u64, 0, 0, 0, 0]
+}
+
+fn u384_mul_u64(v: &mut [u64; 6], factor: u64) {
+    let mut carry = 0u128;
+    let f = u128::from(factor);
+    for limb in v.iter_mut() {
+        let prod = u128::from(*limb) * f + carry;
+        *limb = prod as u64;
+        carry = prod >> 64;
+    }
+    debug_assert_eq!(carry, 0, "u384_mul_u64 overflow");
+}
+
+fn u384_mul_pow5(v: &mut [u64; 6], mut exp: u8) {
+    // 5^27 = 7_450_580_596_923_828_125 fits in u64; scale <= 38 needs at most two multiplies.
+    const POW5_27: u64 = 7_450_580_596_923_828_125;
+    while exp >= 27 {
+        u384_mul_u64(v, POW5_27);
+        exp -= 27;
+    }
+    if exp > 0 {
+        u384_mul_u64(v, 5u64.pow(u32::from(exp)));
+    }
+}
+
+fn u384_shl(v: &mut [u64; 6], bits: u32) {
+    let word_shift = (bits / 64) as usize;
+    let bit_shift = bits % 64;
+    if word_shift >= 6 {
+        *v = [0; 6];
+        return;
+    }
+    if word_shift > 0 {
+        for i in (word_shift..6).rev() {
+            v[i] = v[i - word_shift];
+        }
+        for limb in &mut v[..word_shift] {
+            *limb = 0;
+        }
+    }
+    if bit_shift > 0 {
+        let mut carry = 0u64;
+        for limb in v.iter_mut() {
+            let next = *limb >> (64 - bit_shift);
+            *limb = (*limb << bit_shift) | carry;
+            carry = next;
+        }
+        debug_assert_eq!(carry, 0, "u384_shl overflow");
+    }
+}
+
+fn u384_cmp(a: &[u64; 6], b: &[u64; 6]) -> std::cmp::Ordering {
+    for i in (0..6).rev() {
+        let ord = a[i].cmp(&b[i]);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Exact mathematical comparison between a 38-digit [`Decimal`] (`u / 10^s`) and an IEEE-754
+/// `f64` (`k * 2^p`), with `NaN` ordered greatest (matching [`cmp_i64_f64`] and [`F64::cmp`]).
+fn cmp_decimal_f64(d: Decimal, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let (scale, units) = d.canonical_key();
+    if f == 0.0 {
+        return units.cmp(&0);
+    }
+    if units == 0 {
+        return if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let d_neg = units < 0;
+    let f_neg = f < 0.0;
+    if d_neg != f_neg {
+        return if d_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    // Compare positive magnitudes `u / 10^scale` vs `k * 2^p`.
+    let bits = f.abs().to_bits();
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let raw_mant = bits & ((1u64 << 52) - 1);
+    let (mut k, mut p) = if raw_exp == 0 {
+        (raw_mant, -1074i32)
+    } else {
+        ((1u64 << 52) | raw_mant, raw_exp - 1075)
+    };
+    let tz = k.trailing_zeros() as i32;
+    k >>= tz;
+    p += tz;
+    // `floor(log2(|f|))`; every non-zero Decimal satisfies `2^-127 < 10^-38 <= |d| < 10^38 < 2^127`.
+    let f_msb = (63 - k.leading_zeros() as i32) + p;
+    let mag_ord = if f_msb >= 127 {
+        Ordering::Less
+    } else if f_msb < -127 {
+        Ordering::Greater
+    } else {
+        // Compare `u` vs `k * 5^scale * 2^(p + scale)`: both sides fit in <= 306 bits (< 384).
+        let exp2 = p + i32::from(scale);
+        let mut lhs = u384_from_u128(units.unsigned_abs());
+        let mut rhs = u384_from_u128(u128::from(k));
+        u384_mul_pow5(&mut rhs, scale);
+        if exp2 >= 0 {
+            u384_shl(&mut rhs, exp2.cast_unsigned());
+        } else {
+            u384_shl(&mut lhs, (-exp2).cast_unsigned());
+        }
+        u384_cmp(&lhs, &rhs)
+    };
+    if d_neg { mag_ord.reverse() } else { mag_ord }
 }
 
 #[cfg(test)]
@@ -5473,6 +5613,132 @@ mod tests {
                 ),
                 "expected InvalidValue for {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn decimal_f64_exact_set_eq_transitivity_and_hash_consistency() {
+        use std::cmp::Ordering;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+
+        let set_hash = |v: &Value| -> u64 {
+            let mut h = DefaultHasher::new();
+            v.sql_set_hash(&mut h);
+            h.finish()
+        };
+
+        // Concrete Round 13 non-transitivity triple: A = 2^53 + 1 (Int64), B = 2^53 + 1 (Decimal),
+        // C = 2^53 (Float64). Must satisfy A == B, B != C, A != C and A > C, B > C.
+        let a = Value::Int64(9_007_199_254_740_993);
+        let b = Value::decimal(9_007_199_254_740_993, 0).unwrap();
+        let c = Value::float(9_007_199_254_740_992.0);
+        assert!(a.sql_set_eq(&b));
+        assert!(!b.sql_set_eq(&c));
+        assert!(!a.sql_set_eq(&c));
+        assert_eq!(a.sql_order_cmp(&b), Ordering::Equal);
+        assert_eq!(b.sql_order_cmp(&c), Ordering::Greater);
+        assert_eq!(a.sql_order_cmp(&c), Ordering::Greater);
+
+        // Wide decimal equal to an exact dyadic binary fraction `(2^53 - 1) / 2^20`:
+        // 9007199254740991 / 1048576 = 8589934591.99999904632568359375 (exact f64!).
+        let exact_dyadic_f = 9_007_199_254_740_991.0_f64 / 1_048_576.0_f64;
+        let exact_dyadic_d =
+            Value::Decimal(Decimal::parse("8589934591.99999904632568359375", 20).unwrap());
+        let exact_dyadic_fv = Value::float(exact_dyadic_f);
+        assert!(exact_dyadic_d.sql_set_eq(&exact_dyadic_fv));
+        assert_eq!(set_hash(&exact_dyadic_d), set_hash(&exact_dyadic_fv));
+
+        let values = vec![
+            Value::float(f64::NEG_INFINITY),
+            Value::Decimal(Decimal::parse("-99999999999999999999999999999999999999", 0).unwrap()),
+            Value::Int64(i64::MIN),
+            Value::float(i64::MIN as f64),
+            Value::Int64(-9_007_199_254_740_993),
+            Value::decimal(-9_007_199_254_740_993, 0).unwrap(),
+            Value::float(-9_007_199_254_740_992.0),
+            Value::decimal(-50, 2).unwrap(),
+            Value::float(-0.5),
+            Value::float(-f64::from_bits(1)),
+            Value::float(-0.0),
+            Value::Int64(0),
+            Value::decimal(0, 4).unwrap(),
+            Value::float(0.0),
+            Value::float(f64::from_bits(1)),
+            Value::Decimal(Decimal::parse("0.00000000000000000000000000000000000001", 38).unwrap()),
+            Value::decimal(1, 1).unwrap(),
+            Value::float(0.1),
+            Value::decimal(5, 1).unwrap(),
+            Value::float(0.5),
+            Value::decimal(1010, 2).unwrap(),
+            Value::float(10.1),
+            exact_dyadic_d,
+            exact_dyadic_fv,
+            Value::Int64(9_007_199_254_740_992),
+            Value::decimal(900_719_925_474_099_200, 2).unwrap(),
+            c,
+            a,
+            b,
+            Value::Int64(i64::MAX),
+            Value::float(9_223_372_036_854_775_808.0),
+            Value::Decimal(Decimal::parse("99999999999999999999999999999999999999", 0).unwrap()),
+            Value::float(1e39),
+            Value::float(f64::INFINITY),
+            Value::float(f64::NAN),
+        ];
+
+        // Verify reflexivity, symmetry, hash/eq consistency, and total preorder transitivity on
+        // every triple.
+        for x in &values {
+            assert!(x.sql_set_eq(x), "reflexivity failed for {x:?}");
+            assert_eq!(x.sql_order_cmp(x), Ordering::Equal);
+            for y in &values {
+                let eq_xy = x.sql_set_eq(y);
+                assert_eq!(eq_xy, y.sql_set_eq(x), "symmetry failed for {x:?}, {y:?}");
+                if eq_xy {
+                    assert_eq!(
+                        set_hash(x),
+                        set_hash(y),
+                        "hash/eq mismatch for {x:?} and {y:?}"
+                    );
+                }
+                let ord_xy = x.sql_order_cmp(y);
+                assert_eq!(
+                    ord_xy,
+                    y.sql_order_cmp(x).reverse(),
+                    "antisymmetry failed for {x:?}, {y:?}"
+                );
+                assert_eq!(
+                    eq_xy,
+                    ord_xy == Ordering::Equal,
+                    "sql_set_eq / sql_order_cmp disagreement for {x:?}, {y:?}"
+                );
+                for z in &values {
+                    let ord_yz = y.sql_order_cmp(z);
+                    let ord_xz = x.sql_order_cmp(z);
+                    if ord_xy != Ordering::Greater && ord_yz != Ordering::Greater {
+                        assert_ne!(
+                            ord_xz,
+                            Ordering::Greater,
+                            "transitivity failed for {x:?} <= {y:?} <= {z:?}"
+                        );
+                    }
+                    if eq_xy && y.sql_set_eq(z) {
+                        assert!(
+                            x.sql_set_eq(z),
+                            "sql_set_eq transitivity failed for {x:?}, {y:?}, {z:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Sorting reversed slice with `sql_order_cmp` must never panic under total-order checks.
+        let mut sorted = values;
+        sorted.reverse();
+        sorted.sort_by(Value::sql_order_cmp);
+        for w in sorted.windows(2) {
+            assert_ne!(w[0].sql_order_cmp(&w[1]), Ordering::Greater);
         }
     }
 }

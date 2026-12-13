@@ -5831,3 +5831,346 @@ pub(super) fn rows_to_result_set(
     }
     Ok(ResultSet::new(meta, vec![ResultBatch::new(cols)]))
 }
+
+fn expr_has_branch_coercion_candidate(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Case { .. } => true,
+        SqlExpr::Func { name, args } => {
+            matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST")
+                || args.iter().any(expr_has_branch_coercion_candidate)
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            expr_has_branch_coercion_candidate(a) || expr_has_branch_coercion_candidate(b)
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_has_branch_coercion_candidate(a),
+        SqlExpr::Like { expr, pattern, .. } => {
+            expr_has_branch_coercion_candidate(expr) || expr_has_branch_coercion_candidate(pattern)
+        }
+        SqlExpr::Agg { arg, .. } => arg
+            .as_deref()
+            .is_some_and(expr_has_branch_coercion_candidate),
+        SqlExpr::InSubquery { expr, .. } => expr_has_branch_coercion_candidate(expr),
+        SqlExpr::Column(_)
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
+    }
+}
+
+fn select_has_branch_coercion_candidate(select: &SelectStmt) -> bool {
+    select.items.iter().any(|it| match it {
+        SelectItem::Expr { expr, .. } => expr_has_branch_coercion_candidate(expr),
+        _ => false,
+    }) || select
+        .filter
+        .as_ref()
+        .is_some_and(expr_has_branch_coercion_candidate)
+        || select
+            .group_by
+            .iter()
+            .any(expr_has_branch_coercion_candidate)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(expr_has_branch_coercion_candidate)
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Expr(e) => expr_has_branch_coercion_candidate(e),
+            _ => false,
+        })
+}
+
+fn infer_scan_expr_dt(
+    expr: &SqlExpr,
+    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
+) -> Option<DataType> {
+    match expr {
+        SqlExpr::Column(c) => col_dt(c),
+        SqlExpr::Literal(v) => value_data_type(v),
+        SqlExpr::Cast { data_type, .. } => Some(*data_type),
+        SqlExpr::Neg(a) => infer_scan_expr_dt(a, col_dt),
+        SqlExpr::BinOp(_, a, b) => {
+            fold_common_dt([infer_scan_expr_dt(a, col_dt), infer_scan_expr_dt(b, col_dt)])
+        }
+        SqlExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => fold_common_dt(
+            branches
+                .iter()
+                .map(|(_, t)| infer_scan_expr_dt(t, col_dt))
+                .chain(else_expr.as_deref().map(|e| infer_scan_expr_dt(e, col_dt))),
+        ),
+        SqlExpr::Func { name, args } => match name.as_str() {
+            "COALESCE" | "NULLIF" | "GREATEST" | "LEAST" | "ABS" | "ROUND" | "FLOOR" | "CEIL" => {
+                fold_common_dt(args.iter().map(|a| infer_scan_expr_dt(a, col_dt)))
+            }
+            "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
+                Some(DataType::Float64)
+            }
+            "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "POSITION"
+            | "STRPOS" | "JSON_INT" => Some(DataType::Int64),
+            _ => None,
+        },
+        SqlExpr::Cmp(..)
+        | SqlExpr::And(..)
+        | SqlExpr::Or(..)
+        | SqlExpr::Not(_)
+        | SqlExpr::IsNull(_)
+        | SqlExpr::Like { .. }
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::InSet { .. }
+        | SqlExpr::Exists { .. } => Some(DataType::Bool),
+        SqlExpr::Agg { func, arg } => match func {
+            AggFunc::Count | AggFunc::CountDistinct => Some(DataType::Int64),
+            AggFunc::Avg | AggFunc::AvgDistinct => arg
+                .as_deref()
+                .and_then(|a| infer_scan_expr_dt(a, col_dt))
+                .and_then(DataType::avg_type)
+                .or(Some(DataType::Float64)),
+            AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Min | AggFunc::Max => {
+                arg.as_deref().and_then(|a| infer_scan_expr_dt(a, col_dt))
+            }
+        },
+        SqlExpr::Param(_) | SqlExpr::ScalarSubquery(_) | SqlExpr::ArraySubquery(_) => None,
+    }
+}
+
+fn unify_float_branches_in_expr(
+    expr: &SqlExpr,
+    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
+    changed: &mut bool,
+) -> SqlExpr {
+    match expr {
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let new_op = operand
+                .as_deref()
+                .map(|e| Box::new(unify_float_branches_in_expr(e, col_dt, changed)));
+            let new_branches: Vec<(SqlExpr, SqlExpr)> = branches
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        unify_float_branches_in_expr(w, col_dt, changed),
+                        unify_float_branches_in_expr(t, col_dt, changed),
+                    )
+                })
+                .collect();
+            let new_else = else_expr
+                .as_deref()
+                .map(|e| Box::new(unify_float_branches_in_expr(e, col_dt, changed)));
+            let branch_dts: Vec<Option<DataType>> = new_branches
+                .iter()
+                .map(|(_, t)| infer_scan_expr_dt(t, col_dt))
+                .chain(new_else.as_deref().map(|e| infer_scan_expr_dt(e, col_dt)))
+                .collect();
+            let needs_float_cast = fold_common_dt(branch_dts.iter().copied())
+                == Some(DataType::Float64)
+                && branch_dts
+                    .iter()
+                    .flatten()
+                    .any(|dt| *dt != DataType::Float64);
+            let node = SqlExpr::Case {
+                operand: new_op,
+                branches: new_branches,
+                else_expr: new_else,
+            };
+            if needs_float_cast {
+                *changed = true;
+                SqlExpr::Cast {
+                    expr: Box::new(node),
+                    data_type: DataType::Float64,
+                    bound: None,
+                }
+            } else {
+                node
+            }
+        }
+        SqlExpr::Func { name, args } => {
+            let new_args: Vec<SqlExpr> = args
+                .iter()
+                .map(|a| unify_float_branches_in_expr(a, col_dt, changed))
+                .collect();
+            let needs_float_cast = matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST") && {
+                let arg_dts: Vec<Option<DataType>> = new_args
+                    .iter()
+                    .map(|a| infer_scan_expr_dt(a, col_dt))
+                    .collect();
+                fold_common_dt(arg_dts.iter().copied()) == Some(DataType::Float64)
+                    && arg_dts.iter().flatten().any(|dt| *dt != DataType::Float64)
+            };
+            let node = SqlExpr::Func {
+                name: name.clone(),
+                args: new_args,
+            };
+            if needs_float_cast {
+                *changed = true;
+                SqlExpr::Cast {
+                    expr: Box::new(node),
+                    data_type: DataType::Float64,
+                    bound: None,
+                }
+            } else {
+                node
+            }
+        }
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+            *op,
+            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
+            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
+        ),
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
+            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
+            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
+        ),
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            *op,
+            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
+            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(unify_float_branches_in_expr(a, col_dt, changed))),
+        SqlExpr::IsNull(a) => {
+            SqlExpr::IsNull(Box::new(unify_float_branches_in_expr(a, col_dt, changed)))
+        }
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(unify_float_branches_in_expr(a, col_dt, changed))),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlExpr::Like {
+            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
+            pattern: Box::new(unify_float_branches_in_expr(pattern, col_dt, changed)),
+            negated: *negated,
+        },
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
+            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
+            data_type: *data_type,
+            bound: *bound,
+        },
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::InSet {
+            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
+            values: std::sync::Arc::clone(values),
+            negated: *negated,
+        },
+        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
+            func: *func,
+            arg: arg
+                .as_deref()
+                .map(|a| Box::new(unify_float_branches_in_expr(a, col_dt, changed))),
+        },
+        SqlExpr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => SqlExpr::InSubquery {
+            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
+            subquery: subquery.clone(),
+            negated: *negated,
+        },
+        SqlExpr::Column(_)
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => expr.clone(),
+    }
+}
+
+/// Resolves mixed-numeric `CASE`/`COALESCE`/`GREATEST`/`LEAST` expressions whose SQL common type
+/// is `Float64` by wrapping them in an explicit `Float64` cast up front, so `GROUP BY`,
+/// `SELECT DISTINCT`, and `COUNT/SUM/AVG(DISTINCT)` operate on the unified SQL expression type
+/// rather than mixing `Int64`/`Decimal` and `Float64` before `reconcile_result_columns`.
+pub(super) fn unify_float_branch_exprs(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Option<SelectStmt> {
+    if !select_has_branch_coercion_candidate(select) {
+        return None;
+    }
+    let schema = if select.from.is_some() {
+        build_scan_schema(reader, select).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let quals: Vec<String> = schema.iter().map(|(q, _, _)| q.clone()).collect();
+    let meta: Vec<(String, DataType)> = schema.into_iter().map(|(_, n, dt)| (n, dt)).collect();
+    let col_dt = |c: &ColRef| -> Option<DataType> {
+        resolve_col_in_meta(c, &meta, &quals)
+            .ok()
+            .map(|idx| meta[idx].1)
+    };
+
+    let mut changed = false;
+    let items: Vec<SelectItem> = select
+        .items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                expr: unify_float_branches_in_expr(expr, &col_dt, &mut changed),
+                alias: alias.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let filter = select
+        .filter
+        .as_ref()
+        .map(|f| unify_float_branches_in_expr(f, &col_dt, &mut changed));
+    let group_by: Vec<SqlExpr> = select
+        .group_by
+        .iter()
+        .map(|g| unify_float_branches_in_expr(g, &col_dt, &mut changed))
+        .collect();
+    let having = select
+        .having
+        .as_ref()
+        .map(|h| unify_float_branches_in_expr(h, &col_dt, &mut changed));
+    let order_by: Vec<OrderItem> = select
+        .order_by
+        .iter()
+        .map(|o| OrderItem {
+            target: match &o.target {
+                OrderTarget::Expr(e) => {
+                    OrderTarget::Expr(unify_float_branches_in_expr(e, &col_dt, &mut changed))
+                }
+                other => other.clone(),
+            },
+            order: o.order,
+        })
+        .collect();
+
+    if !changed {
+        return None;
+    }
+    let mut out = select.clone();
+    out.items = items;
+    out.filter = filter;
+    out.group_by = group_by;
+    out.having = having;
+    out.order_by = order_by;
+    Some(out)
+}

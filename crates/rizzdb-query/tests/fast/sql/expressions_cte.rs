@@ -5689,3 +5689,156 @@ fn round_eleven_canonical_decimal_to_f64_cancellable_like_and_case_sensitive_pk(
         );
     }
 }
+
+/// Regression test for:
+/// 1. Row-order-invariant `COUNT/SUM/AVG(DISTINCT)` and single-type `GROUP BY` over mixed numeric
+///    `CASE` / `COALESCE` expressions near `2^53` (no duplicate identical `Float64` group keys).
+/// 2. Rejection (`Error::Unsupported`) of correlated subqueries whose aggregates reference outer
+///    columns and zero inner columns (in `SELECT`, `HAVING`, `ORDER BY`, `EXISTS`, `STRING_AGG`,
+///    and on empty outer tables), while preserving mixed inner+outer aggregates.
+#[test]
+fn numeric_set_transitivity_case_group_key_unification_and_correlated_outer_agg_guard() {
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(5199)),
+            EngineConfig {
+                row_storage: storage,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Mixed Int64 / Decimal / Float64 CASE & COALESCE expressions near 2^53.
+        execute_sql(&engine, "CREATE TABLE ord_a (id INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "INSERT INTO ord_a VALUES (1), (2), (3)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ord_b (id INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "INSERT INTO ord_b VALUES (3), (2), (1)").unwrap();
+
+        let case_expr = "CASE WHEN id = 1 THEN 9007199254740993 \
+                         WHEN id = 2 THEN CAST(9007199254740993 AS DECIMAL(20, 0)) \
+                         ELSE CAST(9007199254740992 AS DOUBLE PRECISION) END";
+
+        let qa_cnt = query_rows(
+            &engine,
+            &format!("SELECT COUNT(DISTINCT {case_expr}) FROM ord_a"),
+        );
+        let qb_cnt = query_rows(
+            &engine,
+            &format!("SELECT COUNT(DISTINCT {case_expr}) FROM ord_b"),
+        );
+        assert_eq!(qa_cnt, vec![vec![Value::Int64(1)]], "{storage:?}");
+        assert_eq!(
+            qb_cnt, qa_cnt,
+            "{storage:?}: COUNT(DISTINCT) must be row-order-invariant"
+        );
+
+        let qa_grp = query_rows(
+            &engine,
+            &format!("SELECT {case_expr} AS k, COUNT(*) FROM ord_a GROUP BY k"),
+        );
+        let qb_grp = query_rows(
+            &engine,
+            &format!("SELECT {case_expr} AS k, COUNT(*) FROM ord_b GROUP BY k"),
+        );
+        assert_eq!(
+            qa_grp,
+            vec![vec![Value::float(9_007_199_254_740_992.0), Value::Int64(3)]],
+            "{storage:?}: GROUP BY CASE must collapse into 1 unified Float64 group"
+        );
+        assert_eq!(qb_grp, qa_grp, "{storage:?}");
+
+        // COALESCE(int_col, float_col) in GROUP BY also unifies cleanly to 1 group.
+        execute_sql(
+            &engine,
+            "CREATE TABLE mix_col (id INT PRIMARY KEY, iv BIGINT, fv DOUBLE PRECISION)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO mix_col VALUES (1, 9007199254740993, NULL), (2, NULL, 9007199254740992.0), (3, NULL, 10.1)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT COALESCE(iv, fv) AS k, COUNT(*) FROM mix_col WHERE id IN (1, 2) GROUP BY COALESCE(iv, fv)"
+            ),
+            vec![vec![Value::float(9_007_199_254_740_992.0), Value::Int64(2)]],
+            "{storage:?}: GROUP BY COALESCE(BIGINT, DOUBLE) must produce 1 unified group"
+        );
+        // Binary predicate `double_col = 10.1` continues to match.
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM mix_col WHERE fv = 10.1"),
+            vec![vec![Value::Int64(3)]],
+            "{storage:?}: double_col = 10.1 must keep matching"
+        );
+
+        // 2. Correlated subqueries aggregating outer-only columns must fail with Error::Unsupported.
+        execute_sql(
+            &engine,
+            "CREATE TABLE a_outer (id INT PRIMARY KEY, v INT, name TEXT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO a_outer VALUES (1, 10, 'alpha'), (2, 20, 'beta')",
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE TABLE a_empty (id INT PRIMARY KEY, v INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE b_inner (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO b_inner VALUES (1, 5), (2, 7)").unwrap();
+
+        for bad_sql in [
+            "SELECT (SELECT SUM(a_outer.v) FROM b_inner WHERE b_inner.id = 1) FROM a_outer",
+            "SELECT (SELECT SUM(a_outer.v) FROM b_inner) FROM a_outer",
+            "SELECT (SELECT SUM(a_outer.v + 1) FROM b_inner) FROM a_outer",
+            "SELECT (SELECT COUNT(a_outer.v) FROM b_inner) FROM a_outer",
+            "SELECT (SELECT STRING_AGG(a_outer.name, ',') FROM b_inner) FROM a_outer",
+            "SELECT (SELECT 1 FROM b_inner HAVING SUM(a_outer.v) > 0) FROM a_outer",
+            "SELECT (SELECT b_inner.id FROM b_inner ORDER BY SUM(a_outer.v) LIMIT 1) FROM a_outer",
+            "SELECT id FROM a_outer WHERE EXISTS (SELECT 1 FROM b_inner HAVING MAX(a_outer.v) > 0)",
+            "SELECT (SELECT SUM(a_empty.v) FROM b_inner) FROM a_empty",
+        ] {
+            let err = execute_sql(&engine, bad_sql).unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported { .. }),
+                "{storage:?}: expected Unsupported for `{bad_sql}`, got {err:?}"
+            );
+        }
+
+        // 3. Mixed inner+outer and pure-inner aggregates inside correlated subqueries still work.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a_outer.id, (SELECT SUM(b_inner.x + a_outer.v) FROM b_inner) FROM a_outer ORDER BY a_outer.id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(32)],
+                vec![Value::Int64(2), Value::Int64(52)],
+            ],
+            "{storage:?}: mixed inner+outer aggregate SUM(b.x + a.v) must stay supported"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a_outer.id, (SELECT SUM(b_inner.x) FROM b_inner WHERE b_inner.id = a_outer.id) FROM a_outer ORDER BY a_outer.id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(5)],
+                vec![Value::Int64(2), Value::Int64(7)],
+            ],
+            "{storage:?}: inner aggregate correlated via WHERE must stay supported"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT a_outer.id, (SELECT COUNT(*) FROM b_inner WHERE b_inner.id = a_outer.id) FROM a_outer ORDER BY a_outer.id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(1)],
+                vec![Value::Int64(2), Value::Int64(1)],
+            ],
+            "{storage:?}: COUNT(*) in correlated subquery must stay supported"
+        );
+    }
+}
