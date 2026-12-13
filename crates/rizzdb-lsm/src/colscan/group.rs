@@ -1434,11 +1434,9 @@ impl LsmColumnScan {
             vc.decode_range(0..vc.len(), &mut col, None)
                 .map_err(|r| corrupt(h, g, &r))?;
             for j in 0..col.len() {
-                assert!(
-                    !range.matches(&col.get(j)),
-                    "a skipped group of {} holds a matching value",
-                    h.name()
-                );
+                if range.matches(&col.get(j)) {
+                    return Err(corrupt(h, g, "a skipped group holds a matching value"));
+                }
             }
             return Ok(());
         }
@@ -1458,11 +1456,9 @@ impl LsmColumnScan {
             vc.decode_range(0..vc.len(), &mut col, None)
                 .map_err(|r| corrupt(h, g, &r))?;
             for j in 0..col.len() {
-                assert!(
-                    !tf.matches(&col.get(j)),
-                    "a skipped group of {} holds a matching text value",
-                    h.name()
-                );
+                if tf.matches(&col.get(j)) {
+                    return Err(corrupt(h, g, "a skipped group holds a matching text value"));
+                }
             }
         }
         Ok(())

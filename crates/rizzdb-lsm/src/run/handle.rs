@@ -364,6 +364,20 @@ impl RunHandle {
                 "max_key is not the last key".into(),
             ));
         }
+        for b in 0..index.count {
+            let e = index.entry(b);
+            if e.last_ts < props.min_ts || e.last_ts > props.max_ts {
+                return Err(corrupt(
+                    f.index_offset,
+                    format!(
+                        "index block {b} last_ts {} outside properties [{}, {}]",
+                        e.last_ts.get(),
+                        props.min_ts.get(),
+                        props.max_ts.get()
+                    ),
+                ));
+            }
+        }
         // Tie the skipping properties to the data (review of 13b items 2–3): every block holds
         // 1 to `MAX_BLOCK_ENTRIES` entries, and the filter has at least a bit per distinct key
         // (else a lookup's "certainly not" could hide keys). `min_key` is checked against
@@ -442,6 +456,20 @@ impl RunHandle {
                 props.distinct_keys,
             )
             .map_err(|r| corrupt(dir_at, r))?;
+            for (g, m) in groups.iter().enumerate() {
+                if m.min_ts < props.min_ts || m.max_ts > props.max_ts {
+                    return Err(corrupt(
+                        dir_at,
+                        format!(
+                            "group {g}: G4: timestamps [{}, {}] outside properties [{}, {}]",
+                            m.min_ts.get(),
+                            m.max_ts.get(),
+                            props.min_ts.get(),
+                            props.max_ts.get()
+                        ),
+                    ));
+                }
+            }
         }
         let schema_columns = props.schema_columns as usize;
         let clusters = Clusters::of(&groups, |g| index.entry(g).offset);

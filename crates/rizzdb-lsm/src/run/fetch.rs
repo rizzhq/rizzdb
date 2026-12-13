@@ -957,7 +957,25 @@ impl RunHandle {
                 file: self.name.clone(),
                 offset: self.index.entry(i).offset,
                 reason: format!("G4: {r}"),
-            })
+            })?;
+        for &ts in &keys.ts {
+            self.check_ts_range(ts)
+                .map_err(|r| Error::StorageCorrupted {
+                    file: self.name.clone(),
+                    offset: self.index.entry(i).offset,
+                    reason: format!("G4: {r}"),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Checks that an entry timestamp falls within the run's declared `[min_ts, max_ts]` range.
+    #[inline]
+    fn check_ts_range(&self, ts: Timestamp) -> std::result::Result<(), &'static str> {
+        if ts < self.props.min_ts || ts > self.props.max_ts {
+            return Err("entry timestamp outside run [min_ts, max_ts]");
+        }
+        Ok(())
     }
 
     /// Checks block `i`'s first and last entries against the run (rule C4): the last is the
@@ -1148,6 +1166,10 @@ impl RunHandle {
         let last_key = crate::key::row_key(out.seqs[last]);
         self.check_bounds(i, (&first_key, out.ts(0)), (&last_key, out.ts(last)))
             .map_err(|r| corrupt(r.into()))?;
+        for j in 0..out.len() {
+            self.check_ts_range(out.ts(j))
+                .map_err(|r| corrupt(r.into()))?;
+        }
         Ok(())
     }
 
@@ -1241,6 +1263,10 @@ impl RunHandle {
             (block.key(last), block.ts(last)),
         )
         .map_err(|r| corrupt(r.into()))?;
+        for j in 0..block.len() {
+            self.check_ts_range(block.ts(j))
+                .map_err(|r| corrupt(r.into()))?;
+        }
         Ok(block)
     }
 

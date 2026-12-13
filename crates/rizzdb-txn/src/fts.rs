@@ -29,7 +29,7 @@ use crate::catalog::IndexEntry;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
 use crate::table::{Projection, RowIdRange};
 use crate::txn::WriteOp;
-use crate::{Engine, EngineInner, anatomy};
+use crate::{Engine, EngineInner};
 
 /// Maximum number of recent commit entries retained per [`LiveFts`] for MVCC overlay reads.
 /// Snapshots older than the oldest retained commit fall back to an exact snapshot scan.
@@ -154,6 +154,9 @@ struct LiveFtsState {
     recent_commits: BTreeMap<u64, Vec<u32>>,
     /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
     has_u64_row_ids: bool,
+    /// True if the initial backfill failed after catalog commit; commits are not buffered and
+    /// searches fall back to exact table scans until reopen rebuilds the index.
+    scan_fallback: bool,
 }
 
 impl LiveFtsState {
@@ -164,6 +167,7 @@ impl LiveFtsState {
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids,
+            scan_fallback: false,
         }
     }
 
@@ -174,11 +178,16 @@ impl LiveFtsState {
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids: false,
+            scan_fallback: false,
         }
     }
 
     fn is_building(&self) -> bool {
         self.build_buffer.is_some()
+    }
+
+    fn uses_scan_fallback(&self) -> bool {
+        self.is_building() || self.scan_fallback
     }
 
     fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
@@ -399,7 +408,7 @@ impl FtsStore {
         read(&self.by_index).get(&id).cloned()
     }
 
-    pub(crate) fn remove_index(&self, id: IndexId, vfs: &dyn Vfs) {
+    pub(crate) fn remove_index(&self, id: IndexId, vfs: Option<&dyn Vfs>) {
         let removed = {
             let mut map = write(&self.by_index);
             let r = map.remove(&id);
@@ -416,11 +425,13 @@ impl FtsStore {
                 }
             }
         }
-        let name = fts_filename(id);
-        let tmp_name = format!("{name}.tmp");
-        let _ = vfs.remove(&name);
-        let _ = vfs.remove(&tmp_name);
-        let _ = vfs.sync_dir();
+        if let Some(vfs) = vfs {
+            let name = fts_filename(id);
+            let tmp_name = format!("{name}.tmp");
+            let _ = vfs.remove(&name);
+            let _ = vfs.remove(&tmp_name);
+            let _ = vfs.sync_dir();
+        }
     }
 
     /// Applies committed row mutations to any fulltext indexes on the touched tables.
@@ -468,6 +479,9 @@ impl FtsStore {
                     continue;
                 }
                 let mut state = write(&live.inner);
+                if state.scan_fallback {
+                    continue;
+                }
                 if let Some(buf) = state.build_buffer.as_mut() {
                     let mut ops = Vec::new();
                     let mut saw_u64 = false;
@@ -600,7 +614,7 @@ impl FtsStore {
         // release the lock before WAL sync and disk streaming so concurrent commits never stall.
         let (snap, snap_ts, snap_gen) = {
             let state = read(&live.inner);
-            if state.is_building() {
+            if state.uses_scan_fallback() {
                 return Ok(());
             }
             (
@@ -631,7 +645,6 @@ impl FtsStore {
         }
         vfs.rename(&tmp_name, &final_name)?;
         vfs.sync_dir()?;
-
         // Swap the live in-memory build/delta to the freshly persisted lazy disk-backed segment
         // so heap memory is released immediately after CREATE FULLTEXT INDEX / checkpoint.
         if live.dropped.load(Ordering::Acquire) {
@@ -646,7 +659,7 @@ impl FtsStore {
             .map(|(_, idx)| idx);
         let mut state = write(&live.inner);
         if !live.dropped.load(Ordering::Acquire)
-            && !state.is_building()
+            && !state.uses_scan_fallback()
             && live.apply_gen.load(Ordering::Acquire) == snap_gen
         {
             if let Some(disk_fts) = disk_fts {
@@ -1133,6 +1146,26 @@ impl EngineInner {
         Ok(())
     }
 
+    /// In-memory fallback used only when persisting the freshly built `.fts` sidecar to disk
+    /// fails transiently after the catalog DDL has already committed.
+    fn build_fts_in_memory_from_table(
+        &self,
+        id: IndexId,
+        table: TableId,
+        columns: &[ColumnId],
+        ts: Timestamp,
+    ) -> Result<(FtsIndex, bool)> {
+        let (shards, saw_u64) = self.build_fts_shards_from_table(id, table, columns, ts)?;
+        let mut buf = Vec::new();
+        FtsBulkBuilder::write_merged_with_ts(shards, ts.get(), |chunk| {
+            buf.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        let final_name = fts_filename(id);
+        let (_, mem_fts) = FtsIndex::decode_with_ts(&final_name, &buf)?;
+        Ok((mem_fts, saw_u64))
+    }
+
     /// Commits `CREATE FULLTEXT INDEX`, pins `commit_ts` and registers a `Building` commit buffer
     /// *before* dropping `CommitSection`, builds the inverted roaring-bitmap index over existing
     /// rows at `commit_ts`, replays all concurrent commits that landed during the scan, and
@@ -1143,13 +1176,7 @@ impl EngineInner {
         table: TableId,
         columns: Vec<ColumnId>,
     ) -> Result<(IndexId, Timestamp)> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version) =
             {
@@ -1232,15 +1259,30 @@ impl EngineInner {
         commit_ts: Timestamp,
         live: &Arc<LiveFts>,
     ) -> Result<()> {
-        let built = self.build_and_persist_fts_from_table(index_id, table, columns, commit_ts);
-        let (disk_fts, saw_u64) = match built {
-            Ok(v) => v,
-            Err(e) => {
-                self.fts.remove_index(index_id, self.vfs.as_ref());
-                self.reconcile_memory_budget();
-                return Err(e);
-            }
+        let Ok(_gate) = self.close.enter() else {
+            return Ok(());
         };
+        let (disk_fts, saw_u64, persisted_base) =
+            match self.build_and_persist_fts_from_table(index_id, table, columns, commit_ts) {
+                Ok((idx, u64_seen)) => (idx, u64_seen, true),
+                Err(persist_err) => {
+                    // The catalog DDL is already durable in the WAL. Fall back to an in-memory FTS
+                    // build on transient disk-persist errors so the committed index remains live and
+                    // consistent; only degrade to scan-fallback if scanning the table itself fails.
+                    match self.build_fts_in_memory_from_table(index_id, table, columns, commit_ts) {
+                        Ok((idx, u64_seen)) => (idx, u64_seen, false),
+                        Err(_) => {
+                            let mut state = write(&live.inner);
+                            state.build_buffer = None;
+                            state.scan_fallback = true;
+                            live.refresh_cached_bytes(&state);
+                            drop(state);
+                            self.reconcile_memory_budget();
+                            return Err(persist_err);
+                        }
+                    }
+                }
+            };
 
         // Install the built base and catch up every concurrent commit buffered during the scan.
         let replayed = {
@@ -1288,13 +1330,14 @@ impl EngineInner {
                     replayed_count += 1;
                 }
             }
-            live.dirty.store(replayed_count > 0, Ordering::Release);
+            live.dirty
+                .store(!persisted_base || replayed_count > 0, Ordering::Release);
             live.apply_gen.fetch_add(1, Ordering::AcqRel);
             live.refresh_cached_bytes(&state);
             replayed_count
         };
 
-        if replayed > 0 && !live.dropped.load(Ordering::Acquire) {
+        if replayed > 0 && persisted_base && !live.dropped.load(Ordering::Acquire) {
             // The live index is already consistent in memory and the catalog DDL is durable in the
             // WAL; treat optional disk-cache refresh as best-effort so an I/O error leaves
             // `live.dirty = true` for the next checkpoint/close instead of evicting the live index.
@@ -1677,7 +1720,7 @@ impl crate::Txn<'_> {
         loop {
             let missing_dirty = {
                 let state = read(&live.inner);
-                if state.is_building() || state.has_u64_row_ids {
+                if state.uses_scan_fallback() || state.has_u64_row_ids {
                     drop(state);
                     return self.fts_scan_fallback(
                         table,

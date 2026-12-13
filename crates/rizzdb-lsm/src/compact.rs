@@ -860,6 +860,7 @@ pub struct Compaction {
     outputs: Vec<RunRef>,
     files: Vec<FileId>,
     key: Option<Box<[u8]>>,
+    last_written_ts: Option<Timestamp>,
     kept_at_or_below: bool,
     synced: bool,
     failed: bool,
@@ -940,6 +941,7 @@ impl Compaction {
             outputs: Vec::new(),
             files: Vec::new(),
             key: None,
+            last_written_ts: None,
             kept_at_or_below: false,
             synced,
             failed: false,
@@ -1067,6 +1069,7 @@ impl Compaction {
             work.entries_read += 1;
             if new_key {
                 self.key = Some(e.key.into());
+                self.last_written_ts = None;
                 self.kept_at_or_below = false;
             }
             let keep = if e.ts > h {
@@ -1086,6 +1089,21 @@ impl Compaction {
                 cursor.advance()?;
                 continue;
             }
+            if !new_key
+                && let Some(prev) = self.last_written_ts
+                && e.ts >= prev
+            {
+                return Err(rizzdb_core::Error::StorageCorrupted {
+                    file: "compaction".to_owned(),
+                    offset: 0,
+                    reason: format!(
+                        "non-descending timestamp {} after {} for the same key",
+                        e.ts.get(),
+                        prev.get()
+                    ),
+                });
+            }
+            let entry_ts = e.ts;
             if self.writer.is_none() {
                 let id = allocate()?;
                 self.files.push(id);
@@ -1143,6 +1161,7 @@ impl Compaction {
                 };
                 w.push_value(e.key, e.ts, nulled.as_ref().or(e.value()))?;
             }
+            self.last_written_ts = Some(entry_ts);
             self.stats.entries_written += 1;
             let wrote = w.blocks_written() > before;
             cursor.advance()?;

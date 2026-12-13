@@ -29,7 +29,7 @@ use crate::catalog::IndexEntry;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
 use crate::table::{Projection, RowIdRange};
 use crate::txn::WriteOp;
-use crate::{Engine, EngineInner, anatomy};
+use crate::{Engine, EngineInner};
 
 /// Maximum number of recent commit entries retained per [`LiveJsonBitmap`] for snapshot rechecks.
 /// Snapshots older than the oldest retained commit receive `Error::NotCovered` and fall back to
@@ -91,6 +91,9 @@ struct LiveJsonBitmapState {
     recent_commits: BTreeMap<u64, Vec<u32>>,
     /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
     has_u64_row_ids: bool,
+    /// True if the initial backfill failed after catalog commit; commits are not buffered and
+    /// lookups fall back to table scans until reopen rebuilds the index.
+    scan_fallback: bool,
 }
 
 impl LiveJsonBitmapState {
@@ -101,6 +104,7 @@ impl LiveJsonBitmapState {
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids,
+            scan_fallback: false,
         }
     }
 
@@ -111,11 +115,16 @@ impl LiveJsonBitmapState {
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids: false,
+            scan_fallback: false,
         }
     }
 
     fn is_building(&self) -> bool {
         self.build_buffer.is_some()
+    }
+
+    fn uses_scan_fallback(&self) -> bool {
+        self.is_building() || self.scan_fallback
     }
 
     fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
@@ -335,7 +344,7 @@ impl JsonBitmapStore {
         read(&self.by_index).get(&id).cloned()
     }
 
-    pub(crate) fn remove_index(&self, id: IndexId, vfs: &dyn Vfs) {
+    pub(crate) fn remove_index(&self, id: IndexId, vfs: Option<&dyn Vfs>) {
         let removed = {
             let mut map = write(&self.by_index);
             let r = map.remove(&id);
@@ -352,11 +361,13 @@ impl JsonBitmapStore {
                 }
             }
         }
-        let name = jbm_filename(id);
-        let tmp_name = format!("{name}.tmp");
-        let _ = vfs.remove(&name);
-        let _ = vfs.remove(&tmp_name);
-        let _ = vfs.sync_dir();
+        if let Some(vfs) = vfs {
+            let name = jbm_filename(id);
+            let tmp_name = format!("{name}.tmp");
+            let _ = vfs.remove(&name);
+            let _ = vfs.remove(&tmp_name);
+            let _ = vfs.sync_dir();
+        }
     }
 
     /// Applies committed row mutations to any JSON bitmap indexes on the touched tables.
@@ -400,6 +411,9 @@ impl JsonBitmapStore {
                     continue;
                 }
                 let mut state = write(&live.inner);
+                if state.scan_fallback {
+                    continue;
+                }
                 if let Some(buf) = state.build_buffer.as_mut() {
                     let mut ops = Vec::new();
                     let mut saw_u64 = false;
@@ -518,7 +532,7 @@ impl JsonBitmapStore {
         // never stall.
         let (snap, snap_ts, snap_gen) = {
             let state = read(&live.inner);
-            if state.is_building() {
+            if state.uses_scan_fallback() {
                 return Ok(());
             }
             (
@@ -556,7 +570,7 @@ impl JsonBitmapStore {
         }
         let state = write(&live.inner);
         if !live.dropped.load(Ordering::Acquire)
-            && !state.is_building()
+            && !state.uses_scan_fallback()
             && live.apply_gen.load(Ordering::Acquire) == snap_gen
         {
             live.dirty.store(false, Ordering::Release);
@@ -881,13 +895,7 @@ impl EngineInner {
         table: TableId,
         column: ColumnId,
     ) -> Result<(IndexId, Timestamp)> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version) =
             {
@@ -960,11 +968,18 @@ impl EngineInner {
         commit_ts: Timestamp,
         live: &Arc<LiveJsonBitmap>,
     ) -> Result<()> {
+        let Ok(_gate) = self.close.enter() else {
+            return Ok(());
+        };
         let built = self.build_json_bitmap_from_table(index_id, table, column, commit_ts);
         let (idx, saw_u64) = match built {
             Ok(v) => v,
             Err(e) => {
-                self.json_bitmaps.remove_index(index_id, self.vfs.as_ref());
+                let mut state = write(&live.inner);
+                state.build_buffer = None;
+                state.scan_fallback = true;
+                live.refresh_cached_bytes(&state);
+                drop(state);
                 self.reconcile_memory_budget();
                 return Err(e);
             }
@@ -1201,7 +1216,7 @@ impl crate::Txn<'_> {
             }
             let (mut hits, uncertain, dirty) = {
                 let state = read(&live.inner);
-                if state.is_building() || state.has_u64_row_ids {
+                if state.uses_scan_fallback() || state.has_u64_row_ids {
                     return Err(Error::NotCovered {
                         table,
                         requested: read_ts,
@@ -1362,7 +1377,7 @@ impl crate::Txn<'_> {
 
             let (mut matched, mut count_maps, recheck) = {
                 let state = read(&live.inner);
-                if state.is_building() || state.has_u64_row_ids {
+                if state.uses_scan_fallback() || state.has_u64_row_ids {
                     return Err(Error::NotCovered {
                         table,
                         requested: read_ts,

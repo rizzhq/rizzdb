@@ -1403,3 +1403,145 @@ fn row_id_by_unique_index_preserves_snapshot_after_concurrent_drop_and_truncate(
         "expected InvalidSchema for >u16::MAX inline unique indexes, got {err:?}"
     );
 }
+
+/// Transactional `CREATE INDEX` on an existing table's `TEXT` column must:
+/// 1. Register the table in FCW 2 so a concurrent transaction inserting an oversized (>16 KiB)
+///    string causes `WriteConflict` *before* WAL commit (never partially committing DML + DDL and
+///    returning a post-commit `IndexBuildFailed`).
+/// 2. Stream projected columns in $O(1)$ memory for non-unique variable-key checks (succeeding
+///    under a tight `memory_budget`) while rejecting a staged `CREATE UNIQUE INDEX` with
+///    `MemoryBudgetExceeded` once unique keys exceed the configured budget.
+#[test]
+fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(61);
+        let engine = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "notes".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("body", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut seed = engine.begin();
+            seed.insert(t, Row::new(vec![Value::Int64(1), Value::Text("ok".into())]))
+                .unwrap();
+            seed.commit().unwrap();
+        }
+
+        // T1 stages DML + non-unique TEXT ordered index over existing table `t`.
+        let mut t1 = engine.begin();
+        t1.insert(
+            t,
+            Row::new(vec![Value::Int64(2), Value::Text("from_t1".into())]),
+        )
+        .unwrap();
+        t1.create_index_def(
+            "idx_notes_body",
+            t,
+            IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: false,
+            },
+            false,
+        )
+        .unwrap();
+
+        // Concurrent T2 commits a >16 KiB TEXT row before T1 commits.
+        let mut t2 = engine.begin();
+        let huge = "x".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES + 256);
+        t2.insert(t, Row::new(vec![Value::Int64(3), Value::Text(huge.into())]))
+            .unwrap();
+        t2.commit().unwrap();
+
+        // T1 must abort cleanly with WriteConflict BEFORE committing to WAL.
+        let err = t1.commit().unwrap_err();
+        assert!(
+            matches!(err, Error::WriteConflict { table, .. } if table == t),
+            "[{storage:?}] expected WriteConflict before commit, got {err:?}"
+        );
+        // Neither T1's row (id=2) nor `idx_notes_body` may exist in the database.
+        let ro = engine.begin_read_only();
+        assert_eq!(ro.index("idx_notes_body"), None);
+        let ids: Vec<Value> = ro
+            .scan(t)
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r.values()[0].clone())
+            .collect();
+        assert_eq!(ids, vec![Value::Int64(1), Value::Int64(3)]);
+        drop(ro);
+        engine.close().unwrap();
+
+        // Part 2: tight `memory_budget` (64 KiB -> 16 KiB unique validation cap).
+        let vfs_tight = SimVfs::new(62);
+        let mut tight_cfg = config(storage);
+        tight_cfg.lsm.memory_budget = 64 << 10;
+        let engine_tight = Engine::create(Arc::new(vfs_tight), tight_cfg).unwrap();
+        let (t_tight, _) = engine_tight
+            .create_table(TableDefInput {
+                name: "tight_notes".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("tag", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut seed = engine_tight.begin();
+            for i in 0..40i64 {
+                let s = format!("k{i:04}-{}", "a".repeat(1024));
+                seed.insert(
+                    t_tight,
+                    Row::new(vec![Value::Int64(i), Value::Text(s.into())]),
+                )
+                .unwrap();
+            }
+            seed.commit().unwrap();
+        }
+
+        // Staged non-unique TEXT index streams in O(1) memory and succeeds under the tight budget.
+        let mut tx_non_unique = engine_tight.begin();
+        tx_non_unique
+            .create_index_def(
+                "idx_tight_non_unique",
+                t_tight,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    desc: vec![false],
+                    unique: false,
+                },
+                false,
+            )
+            .unwrap();
+        tx_non_unique.commit().unwrap();
+
+        // Staged UNIQUE TEXT index exceeds the 16 KiB unique validation budget and fails cleanly
+        // with `MemoryBudgetExceeded`.
+        let mut tx_unique = engine_tight.begin();
+        let err = tx_unique
+            .create_index_def(
+                "idx_tight_unique",
+                t_tight,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    desc: vec![false],
+                    unique: true,
+                },
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "[{storage:?}] expected MemoryBudgetExceeded under tight budget, got {err:?}"
+        );
+        drop(tx_unique);
+        engine_tight.close().unwrap();
+    }
+}
