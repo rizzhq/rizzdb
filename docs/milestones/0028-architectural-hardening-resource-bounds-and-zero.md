@@ -1,7 +1,7 @@
 ---
 id: MS-0028
 title: "Architectural hardening, resource bounds, and zero-P0 audit"
-status: active
+status: in-review
 created: 2026-12-12
 ---
 
@@ -92,3 +92,88 @@ case-folding, structured arrays, PG semantic parity), and iterative Red-Team aud
 
 **Out of scope:** New analytical scaling features (`MS-0010`), window functions / views /
 `WITH RECURSIVE` (`MS-0023`), GCP deployment ops (`MS-0024`), and replication/PITR (`MS-0025`).
+
+## Outcome
+
+All **50 / 50** `MS-0028` issues are **`done`** (all 13 initial architectural hardening waves,
+36 issues discovered and fixed across 17 fresh-agent Red-Team rounds, and `ISS-039y` for nightly
+closeout findings), backed by permanent regression and adversarial tests across both `Lsm` and
+`Column` storage layouts and 1 new + 7 amended ADRs (`ADR-0060`, plus amendments to `ADR-0012`,
+`ADR-0014`, `ADR-0025`, `ADR-0051`, `ADR-0055`, `ADR-0056`, `ADR-0058`):
+
+### Delivered architectural waves & hardening
+
+- **Atomic DDL & transactional DDL (`ISS-ef80`, `ISS-acg9`, `ISS-vaqg`, `ADR-0012`, `ADR-0060`):**
+  Single-frame `CatalogChange::Batch` WAL atomicity for `DROP TABLE`/`TRUNCATE`, synchronous
+  `CREATE UNIQUE INDEX` validation/publication (`23505` on conflict), and true transactional DDL
+  via staged catalog overlay + paired WAL framing (`commit_pair`), including reopened unique-index
+  fencing scoped cleanly to transactional/FK builds (`ISS-039y`).
+- **Systemic resource bounds, linear-time regex & server liveness (`ISS-htvw`, `ISS-x22a`, `ISS-1mns`, `ADR-0055`):**
+  Iterative linear-time Thompson NFA regex engine, non-cloning parser AST + AST node/depth/chain
+  budgets, end-to-end `QueryMemoryPool` + cooperative `statement_timeout` enforcement across joins,
+  expressions, codecs, and JSON/FTS/bitmap structures, plus resilient `rizzdb-server` accept loops
+  and safe default connection/pre-auth/idle-in-txn limits.
+- **Unified atomic `COPY`, incremental savepoints & LSM/column invariants (`ISS-xzwx`, `ISS-3y66`, `ISS-fb58`, `ADR-0014`, `ADR-0025`, `ADR-0051`):**
+  Always-atomic `COPY FROM STDIN` with bounded memory and full `CHECK`/`FK` parity, $O(1)$/$O(\Delta)$
+  undo-log savepoints, L1 non-overlapping run compaction invariants, tiled `JsonShredded` decoding
+  with `O(1)` tight-zone finiteness checks, bounded FTS/JSON-bitmap sidecar memory and delta-rebasing
+  persistence, and SWAR `find_bytes` borrow-verification fix (`ISS-039y`).
+- **SQL binding, type bounds & PostgreSQL semantic parity (`ISS-j1x4`, `ISS-6v2t`, `ISS-gann`, `ADR-0056`, `ADR-0058`):**
+  Structured `ARRAY` values, enforced PG type bounds (`SMALLINT`/`INT`/`VARCHAR(n)`/`CHAR(n)`),
+  unified identifier case-folding, exact `DECIMAL`/JSON numeric handling, `NaN`/`Infinity` parity,
+  aligned `SQLSTATE` codes (incl. `22023` for invalid `\x` bytea hex), and resolved correlated
+  subquery/fast-path/branch-coercion/FTS-alias bugs.
+
+### Exit criteria & verification evidence
+
+1. **All milestone issues `done`:** 50 / 50 `done` (`scripts/records.py check` clean).
+2. **All `docs/reviews/2026-12-12-claude/` reproducers pass (17 / 17 against release `rizzdb-server` + live PostgreSQL 16):**
+   - `unique_index_backfill.py` (0 dups), `ddl_crash.py` (`drop` & `truncate`, 0 torn),
+     `iso_constraints.py` (`row` & `column`, 34/34 each), `txn_scaling.py` (linear, `0.18 ms/update`
+     vs PG 16 `0.23 ms/update` at `n=8000`), `server_liveness.py all` (`FAILED: none`),
+     `wire_fuzz.py all --iters 100` (`failures: none`, 0 panics), `crash_bank.py` (`row` & `column`,
+     0 problems), `backup_probe.py` (0 problems), `index_fuzz.py --rounds 50` (`3000 queries, diffs=0`
+     vs PG 16), `storage_faults.py bitflip` (`silent/fatal: none`), and `sql_diff.py` (`semantics.sql`
+     `row`/`column`, `txn.sql`, `audit2.sql`: 0 P0/P1 findings).
+3. **Iterative fresh-agent Red-Team audit loop (`ISS-ppnd`):**
+   - Completed **17 consecutive rounds** across all 4 domains. Domain 4 (Server & pgwire) converged
+     to **0 P0 / 0 P1** in Round 15; Domain 2 (Txn & Indexes) reached **0 P0 / 1 P1** in Round 17
+     (tracked as `ISS-xctj` under `MS-0029`); all Round 17 findings in Domain 1 (`ISS-0b2s`) and
+     Domain 3 (`ISS-h5e5`) were fixed.
+   - **Scope adjustment (user-approved):** Stopped after Round 17 rather than launching Round 18 so
+     structural consolidation (`MS-0029`) can eliminate the remaining duplicated execution/sidecar/
+     budget paths before running a fresh post-consolidation 4-domain Red-Team verification milestone.
+4. **Push CI & full `nightly.yml` green on final code commit `91bf0d2`:**
+   - Push CI: 4 / 4 green (`CI`, `PG Drivers E2E`, `Deploy demo`, `Records`).
+   - Hosted `nightly.yml` ([run 49148048245](https://github.com/rizzhq/rizzdb/actions/runs/49148048245)):
+     **9 / 9 jobs green** — `full` (`14m59s`, incl. release-checked nextest, doctests,
+     `clippy --release`, `loom`, `shuttle`, rustdoc, `--no-default-features`, bench-plain),
+     `lsm-tiny` (`8m56s`), `storage-column` (`11m51s`), `differentials` (`4m30s`), `fuzz-smoke`
+     (`4m52s`), `pg-compat` (`1m13s`, 3,336/3,336 vs live PG 19), `orm-compat` (`1m45s`),
+     `pg-drivers` (`1m0s`), and `macos-smoke` (`57s`).
+5. **Suggestion box:** 1 open entry in [docs/suggestions.md](../suggestions.md) ready for triage at
+   milestone close sign-off.
+
+## Retrospective
+
+- **What worked well:**
+  - Running fresh-context, domain-partitioned Red-Team auditors (Storage & Durability, Txn & Indexes,
+    SQL & Semantics, Server & pgwire) without prior-review bias consistently uncovered deep edge
+    cases (codec bombs, reopen races, SWAR borrow bugs, SQL fast-path divergences) and converged
+    Domain 4 to zero findings and Domain 2 to zero P0s.
+  - Distilling that audit cadence into `docs/development-process.md` and enforcing the living-docs
+    rule (no historical clutter in active guides) improved process clarity for future milestones.
+  - Requiring a full 9-job `nightly.yml` run before closeout caught 3 real issues missed by fast
+    push CI (`like.rs` SWAR borrow false positive, re-entrant `gc()` inside `CloseState::gate`, and
+    reopened online-vs-transactional unique index fencing).
+- **What caused recurring friction & shaped `MS-0029`:**
+  - The SQL frontend's parallel execution paths (`vec_expr`, `expr_eval`, `subquery`, `fts_pushdown`,
+    `join`) and duplicated sidecar store logic (FTS vs `JsonBitmap`) were the single biggest source
+    of late-round Red-Team bugs — directly motivating structural consolidation in `MS-0029` before
+    running another Red-Team verification milestone.
+  - Unread `subprocess.PIPE` on `LivePostgres` in `scripts/verify-pg-compat.py` caused a silent 20-minute
+    deadlock in `nightly.yml` until redirected to a temp file (`stderr.log`).
+  - Fast release-checked runners in `storage-column` exposed wall-clock/memory-cap races in
+    `statement_timeout` tests whenever a non-streaming join allocated output rows before the timer
+    fired; using zero-output predicates inside the join loop made the test CPU-speed-independent.
+
