@@ -56,6 +56,10 @@ SELECT LN(CAST(0.0 AS DOUBLE PRECISION));
 -- @sqlstate
 SELECT LN(CAST(-2.0 AS DOUBLE PRECISION));
 
+-- Ties-to-even round(float8) and IEEE 754 NaN / Infinity total order
+SELECT ROUND(2.5::float8), ROUND(0.5::float8), ROUND(3.5::float8);
+SELECT 'NaN'::float8 = 'NaN'::float8, 'NaN'::float8 > 1e308, 'Infinity'::float8 > 1, '-Infinity'::float8 < -1e308;
+
 -- Aggregates on float8
 SELECT COUNT(*), MIN(f1), MAX(f1), SUM(f1) FROM pg_float8_tbl WHERE id IN (1, 2, 3, 6);
 

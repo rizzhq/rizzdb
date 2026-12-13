@@ -603,7 +603,14 @@ pub(super) fn try_plan_json_subcol_scan(
     if select
         .items
         .iter()
-        .any(|it| matches!(it, SelectItem::Wildcard))
+        .any(|it| matches!(it, SelectItem::QualifiedWildcard(q) if q != &qualifier))
+    {
+        return None;
+    }
+    if select
+        .items
+        .iter()
+        .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)))
     {
         for (id, _) in def.live_columns() {
             needed_cols.push(id);
@@ -612,7 +619,7 @@ pub(super) fn try_plan_json_subcol_scan(
     if is_non_agg {
         for item in &select.items {
             match item {
-                SelectItem::Wildcard => {}
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
                 SelectItem::Column { col, .. } => {
                     if let Some(cid) = resolve_table_col(col, &def, &qualifier)
                         && !needed_cols.contains(&cid)
@@ -983,6 +990,12 @@ fn resolve_plain_order_cols(
                     expanded.push((col.name.clone(), Some(cid)));
                 }
             }
+            SelectItem::QualifiedWildcard(q) if q == qualifier => {
+                for (cid, col) in def.live_columns() {
+                    expanded.push((col.name.clone(), Some(cid)));
+                }
+            }
+            SelectItem::QualifiedWildcard(_) => return None,
             SelectItem::Column { col, alias } => {
                 let cid = resolve_table_col(col, def, qualifier)?;
                 let name = alias.clone().unwrap_or_else(|| col.column.clone());

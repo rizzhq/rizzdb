@@ -349,6 +349,8 @@ pub struct ColRef {
 pub enum SelectItem {
     /// `*` (all columns from all tables in `FROM`/`JOIN`).
     Wildcard,
+    /// `table.*` / `alias.*` (all columns from one named/aliased relation in `FROM`/`JOIN`).
+    QualifiedWildcard(String),
     /// `[table.]col [AS alias]`
     Column {
         /// Column reference.
@@ -1311,6 +1313,14 @@ impl<'a> Parser<'a> {
     fn parse_select_item(&mut self) -> Result<SelectItem> {
         if self.consume_if(&Token::Star) {
             return Ok(SelectItem::Wildcard);
+        }
+        if matches!(self.peek(), Some(Token::Ident(_) | Token::QuotedIdent(_)))
+            && self.peek_next() == Some(&Token::Dot)
+            && self.tokens.get(self.pos + 2) == Some(&Token::Star)
+        {
+            let qual = self.parse_ident()?;
+            self.pos += 2; // consume `.` and `*`
+            return Ok(SelectItem::QualifiedWildcard(qual));
         }
         let expr = self.parse_expr()?;
         let alias = self.parse_optional_alias()?;
@@ -2484,8 +2494,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.pos += 1;
-            if (op == CmpOp::Eq || op == CmpOp::Ne)
-                && (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
+            if (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
                 && self.peek_next() == Some(&Token::LParen)
             {
                 let is_all = self.eat_kw("ALL");
@@ -2673,19 +2682,15 @@ impl<'a> Parser<'a> {
         }
         let rhs = self.parse_expr()?;
         self.expect(&Token::RParen)?;
-        if op == CmpOp::Eq && !is_all {
-            Ok(SqlExpr::Func {
-                name: "PG_ANY_EQ".to_owned(),
-                args: vec![lhs, rhs],
-            })
-        } else if op == CmpOp::Ne && is_all {
-            Ok(SqlExpr::Not(Box::new(SqlExpr::Func {
-                name: "PG_ANY_EQ".to_owned(),
-                args: vec![lhs, rhs],
-            })))
-        } else {
-            Err(self.err("only = ANY(...) and <> ALL(...) are supported"))
-        }
+        Ok(SqlExpr::Func {
+            name: if is_all {
+                "PG_CMP_ALL_ARRAY"
+            } else {
+                "PG_CMP_ANY_ARRAY"
+            }
+            .to_owned(),
+            args: vec![SqlExpr::Literal(Value::text(cmp_op_tag(op))), lhs, rhs],
+        })
     }
 
     fn parse_between(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
@@ -2944,10 +2949,30 @@ impl<'a> Parser<'a> {
                             Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
                         )
                         && self.tokens.get(self.pos + 3) != Some(&Token::LBracket));
+                let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
+                    && !matches!(self.peek_next(), Some(Token::LParen | Token::LBracket)))
+                    || (self.is_kw("PG_CATALOG")
+                        && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                        && matches!(
+                            self.tokens.get(self.pos + 2),
+                            Some(Token::Ident(s))
+                                if s.eq_ignore_ascii_case("NUMERIC")
+                                    || s.eq_ignore_ascii_case("DECIMAL")
+                        )
+                        && !matches!(
+                            self.tokens.get(self.pos + 3),
+                            Some(Token::LParen | Token::LBracket)
+                        ));
                 if is_regclass {
                     let _ = self.parse_data_type()?;
                     lhs = SqlExpr::Func {
                         name: "PG_REGCLASS".to_owned(),
+                        args: vec![lhs],
+                    };
+                } else if is_bare_numeric {
+                    let _ = self.parse_data_type()?;
+                    lhs = SqlExpr::Func {
+                        name: "PG_CAST_NUMERIC".to_owned(),
                         args: vec![lhs],
                     };
                 } else {
@@ -3123,11 +3148,27 @@ impl<'a> Parser<'a> {
                     self.tokens.get(self.pos + 2),
                     Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
                 ));
+        let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
+            && self.peek_next() != Some(&Token::LParen))
+            || (self.is_kw("PG_CATALOG")
+                && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                && matches!(
+                    self.tokens.get(self.pos + 2),
+                    Some(Token::Ident(s))
+                        if s.eq_ignore_ascii_case("NUMERIC") || s.eq_ignore_ascii_case("DECIMAL")
+                )
+                && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
         let (data_type, bound) = self.parse_data_type_with_bound()?;
         self.expect(&Token::RParen)?;
         if is_regclass {
             return Ok(SqlExpr::Func {
                 name: "PG_REGCLASS".to_owned(),
+                args: vec![expr],
+            });
+        }
+        if is_bare_numeric {
+            return Ok(SqlExpr::Func {
+                name: "PG_CAST_NUMERIC".to_owned(),
                 args: vec![expr],
             });
         }

@@ -733,6 +733,8 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidQuery { message } => {
             if message.contains("duplicate column") {
                 "42701"
+            } else if message.contains("for SELECT DISTINCT, ORDER BY") {
+                "42P10"
             } else {
                 "42601"
             }

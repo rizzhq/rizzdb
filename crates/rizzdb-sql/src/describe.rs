@@ -172,6 +172,8 @@ fn infer_expr_type(
             | "PG_IN_LIST"
             | "PG_CMP_ANY_LIST"
             | "PG_CMP_ALL_LIST"
+            | "PG_CMP_ANY_ARRAY"
+            | "PG_CMP_ALL_ARRAY"
             | "FTS_MATCH"
             | "FTS_MATCH_COLS"
             | "PG_TABLE_IS_VISIBLE"
@@ -253,6 +255,7 @@ fn infer_expr_type(
                 .first()
                 .and_then(|a| infer_expr_type(a, scope, params))
                 .and_then(|dt| dt.round_result(None)),
+            "PG_CAST_NUMERIC" => DataType::decimal(38, 0).ok(),
             "ABS" | "NULLIF" => args.first().and_then(|a| infer_expr_type(a, scope, params)),
             _ => None,
         },
@@ -599,6 +602,18 @@ fn describe_select(
                     out.push((sc.name.clone(), sc.data_type));
                 }
             }
+            SelectItem::QualifiedWildcard(qual) => {
+                let mut found = false;
+                for sc in &scope {
+                    if sc.qualifier.as_deref() == Some(qual.as_str()) {
+                        found = true;
+                        out.push((sc.name.clone(), sc.data_type));
+                    }
+                }
+                if !found {
+                    return Err(Error::UnknownTableName { name: qual.clone() });
+                }
+            }
             SelectItem::Column { col, alias } => {
                 let sc =
                     resolve_scope_col(&scope, col).ok_or_else(|| Error::UnknownColumnName {
@@ -691,6 +706,19 @@ pub fn describe_returning_items(
     for (i, item) in items.iter().enumerate() {
         match item {
             SelectItem::Wildcard => {
+                for sc in &scope {
+                    out.push((sc.name.clone(), sc.data_type));
+                }
+            }
+            SelectItem::QualifiedWildcard(qual) => {
+                if qual != &def.name {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "table qualifier {qual:?} does not match target table {:?} in RETURNING",
+                            def.name
+                        ),
+                    });
+                }
                 for sc in &scope {
                     out.push((sc.name.clone(), sc.data_type));
                 }

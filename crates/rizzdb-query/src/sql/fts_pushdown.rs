@@ -564,6 +564,12 @@ fn resolve_tie_keys(
                     expanded.push((col.name.clone(), SelectTarget::Col(cid)));
                 }
             }
+            SelectItem::QualifiedWildcard(q) if q == qualifier => {
+                for (cid, col) in def.live_columns() {
+                    expanded.push((col.name.clone(), SelectTarget::Col(cid)));
+                }
+            }
+            SelectItem::QualifiedWildcard(_) => return None,
             SelectItem::Column { col, alias } => {
                 let cid = resolve_table_col(col, def, qualifier)?;
                 let name = alias.clone().unwrap_or_else(|| col.column.clone());
@@ -827,10 +833,17 @@ fn plan_fts_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<F
             OrderTarget::Col(_) | OrderTarget::Ordinal(_) => false,
         });
 
+    if select
+        .items
+        .iter()
+        .any(|it| matches!(it, SelectItem::QualifiedWildcard(q) if q != &qualifier))
+    {
+        return Ok(None);
+    }
     let has_wildcard = select
         .items
         .iter()
-        .any(|it| matches!(it, SelectItem::Wildcard));
+        .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
     let mut needed_set: BTreeSet<ColumnId> = BTreeSet::new();
     if has_wildcard {
         for (cid, _) in def.live_columns() {
@@ -843,7 +856,9 @@ fn plan_fts_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<F
                 SelectItem::Column { col, .. } => refs.push(col.clone()),
                 SelectItem::Agg { col: Some(c), .. } => refs.push(c.clone()),
                 SelectItem::Expr { expr, .. } => collect_non_fts_cols(expr, &mut refs),
-                SelectItem::Wildcard | SelectItem::Agg { col: None, .. } => {}
+                SelectItem::Wildcard
+                | SelectItem::QualifiedWildcard(_)
+                | SelectItem::Agg { col: None, .. } => {}
             }
         }
         if let Some(pf) = &post_filter {
@@ -1435,7 +1450,7 @@ pub(super) fn try_exec_fts_select(
             let mut out_row = Vec::new();
             for item in &select.items {
                 match item {
-                    SelectItem::Wildcard => {
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                         for ci in 0..plan.needed_meta.len() {
                             out_row.push(batch.columns[ci].get(ri));
                         }
@@ -1602,7 +1617,7 @@ pub(super) fn try_exec_fts_select(
                 let mut out_row = Vec::new();
                 for item in &select.items {
                     match item {
-                        SelectItem::Wildcard => {
+                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                             for ci in 0..plan.needed_meta.len() {
                                 out_row.push(batch.columns[ci].get(ri));
                             }
@@ -1694,7 +1709,8 @@ fn exec_fts_agg_from_batches(
                 }
             }
             SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs)?,
-            SelectItem::Wildcard | SelectItem::Column { .. } => {}
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) | SelectItem::Column { .. } => {
+            }
         }
     }
     if let Some(h) = &select.having {

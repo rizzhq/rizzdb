@@ -1702,6 +1702,58 @@ impl TimestampMicros {
     }
 }
 
+impl TimestampMicros {
+    /// Parses a PostgreSQL timestamp string, accepting both full timestamps and date-only
+    /// `YYYY-MM-DD` strings (promoted to `00:00:00`).
+    pub fn parse_pg(text: &str) -> Result<TimestampMicros> {
+        let trimmed = text.trim();
+        if !trimmed.contains(['T', 't', ' '])
+            && let Ok(d) = Date::parse(trimmed)
+        {
+            return TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY);
+        }
+        Self::parse(trimmed)
+    }
+
+    /// Formats this timestamp in PostgreSQL text format (`YYYY-MM-DD HH:MM:SS[.ffffff]`).
+    pub fn format_pg(&self) -> String {
+        let days = self.0.div_euclid(MICROS_PER_DAY);
+        let of_day = self.0.rem_euclid(MICROS_PER_DAY);
+        let date = Date(i32::try_from(days).expect("in range"));
+        let (secs, us) = (of_day / 1_000_000, of_day % 1_000_000);
+        if us != 0 {
+            format!(
+                "{date} {:02}:{:02}:{:02}.{us:06}",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        } else {
+            format!(
+                "{date} {:02}:{:02}:{:02}",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        }
+    }
+}
+
+/// Formats an `f64` in PostgreSQL text format (`NaN`, `Infinity`, `-Infinity`, or decimal string).
+pub fn format_pg_f64(x: f64) -> String {
+    if x.is_nan() {
+        "NaN".to_owned()
+    } else if x.is_infinite() {
+        if x.is_sign_positive() {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        }
+    } else {
+        x.to_string()
+    }
+}
+
 impl fmt::Display for TimestampMicros {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let days = self.0.div_euclid(MICROS_PER_DAY);
@@ -2325,19 +2377,99 @@ impl DataType {
         Ok(Value::bytes(out))
     }
 
-    /// Parses `text` for SQL assignment, `COPY`, `DEFAULT`, or explicit `CAST` (`ADR-0026`).
-    /// For `Decimal(precision, scale)`, rounds excess fractional digits half away from zero and
+    /// Parses a PostgreSQL integer text literal (`int8in`): trimmed, optional sign, decimal or
+    /// `0x`/`0o`/`0b` radix prefix, distinguishing overflow (`NumericOverflow` / `22003`) from
+    /// syntax errors (`InvalidValue` / `22P02`).
+    pub fn parse_pg_int(text: &str) -> Result<i64> {
+        let s = text.trim();
+        let (neg, rest) = match s.as_bytes().first() {
+            Some(b'-') => (true, &s[1..]),
+            Some(b'+') => (false, &s[1..]),
+            _ => (false, s),
+        };
+        let radix_pair = rest
+            .strip_prefix("0x")
+            .or_else(|| rest.strip_prefix("0X"))
+            .map(|d| (16u32, d))
+            .or_else(|| {
+                rest.strip_prefix("0o")
+                    .or_else(|| rest.strip_prefix("0O"))
+                    .map(|d| (8u32, d))
+            })
+            .or_else(|| {
+                rest.strip_prefix("0b")
+                    .or_else(|| rest.strip_prefix("0B"))
+                    .map(|d| (2u32, d))
+            });
+        if let Some((radix, digits)) = radix_pair {
+            if digits.is_empty() || digits.starts_with(['+', '-']) {
+                return Err(invalid_value(format!("invalid integer in CAST: {text:?}")));
+            }
+            let mag = u64::from_str_radix(digits, radix).map_err(|e| {
+                if matches!(e.kind(), std::num::IntErrorKind::PosOverflow) {
+                    Error::NumericOverflow
+                } else {
+                    invalid_value(format!("invalid integer in CAST: {text:?}"))
+                }
+            })?;
+            if neg {
+                if mag == (i64::MIN as u64) {
+                    return Ok(i64::MIN);
+                }
+                let signed = i64::try_from(mag).map_err(|_| Error::NumericOverflow)?;
+                return Ok(-signed);
+            }
+            return i64::try_from(mag).map_err(|_| Error::NumericOverflow);
+        }
+        s.parse::<i64>().map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+            ) {
+                Error::NumericOverflow
+            } else {
+                invalid_value(format!("invalid integer in CAST: {text:?}"))
+            }
+        })
+    }
+
+    /// Parses a PostgreSQL `float8` text literal (`float8in`): trimmed decimal/scientific float
+    /// plus `NaN`, `Infinity`, `-Infinity`, `+Infinity`, `inf`, `-inf`, `+inf` (case-insensitive).
+    pub fn parse_pg_float(text: &str) -> Result<f64> {
+        let s = text.trim();
+        let f = s.parse::<f64>().map_err(|_| {
+            invalid_value(format!(
+                "invalid input syntax for type double precision: {text:?}"
+            ))
+        })?;
+        // Reject finite decimal overflow to infinity (e.g. "1e400") while allowing explicit
+        // `Infinity`/`-Infinity`/`NaN` text literals (PostgreSQL `float8in` semantics).
+        if f.is_infinite() {
+            let bare = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if !bare.eq_ignore_ascii_case("infinity") && !bare.eq_ignore_ascii_case("inf") {
+                return Err(Error::NumericOverflow);
+            }
+        }
+        Ok(f)
+    }
+
+    /// Parses `text` as a SQL assignment/cast value of this type: for `Decimal(p, s)`, rounds
+    /// excess fractional digits half away from zero per SQL / PostgreSQL (`ADR-0026`) and
     /// rejects integer overflow with [`Error::NumericOverflow`]; for `Bool`, accepts PostgreSQL
     /// boolean text literals via [`Self::parse_pg_bool`]; for `Bytes`, parses PostgreSQL `bytea`
-    /// hex/escape syntax via [`Self::parse_pg_bytea`]; delegates to [`Self::parse_value`] for
+    /// hex/escape syntax via [`Self::parse_pg_bytea`]; for `Int64`/`Float64`, accepts trimmed PG
+    /// literals including `NaN`/`Infinity`/`-Infinity`; delegates to [`Self::parse_value`] for
     /// all other types.
     pub fn parse_assignment_value(self, text: &str) -> Result<Value> {
         match self {
+            DataType::Int64 => Self::parse_pg_int(text).map(Value::Int64),
+            DataType::Float64 => Self::parse_pg_float(text).map(Value::float),
             DataType::Decimal { precision, scale } => {
                 Decimal::parse_rounded(text, precision, scale).map(Value::Decimal)
             }
             DataType::Bool => Self::parse_pg_bool(text).map(Value::Bool),
             DataType::Bytes => Self::parse_pg_bytea(text),
+            DataType::Timestamp => TimestampMicros::parse_pg(text).map(Value::Timestamp),
             _ => self.parse_value(text),
         }
     }
@@ -2814,7 +2946,7 @@ impl Value {
                 let _ = write!(out, "{n}");
             }
             Value::Float64(f) => {
-                let _ = write!(out, "{}", f.get());
+                out.extend_from_slice(format_pg_f64(f.get()).as_bytes());
             }
             Value::Text(s) => out.extend_from_slice(s.as_bytes()),
             Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
@@ -2825,7 +2957,7 @@ impl Value {
                 let _ = write!(out, "{d}");
             }
             Value::Timestamp(t) => {
-                let _ = write!(out, "{t}");
+                out.extend_from_slice(t.format_pg().as_bytes());
             }
             Value::Bytes(b) => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -3053,6 +3185,14 @@ impl Value {
             }
             (Value::Float64(f), Value::Decimal(d)) => {
                 return Ok(Some(f.cmp(&F64::new(d.to_f64()))));
+            }
+            (Value::Date(d), Value::Timestamp(t)) => {
+                let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
+                return Ok(Some(dt.cmp(t)));
+            }
+            (Value::Timestamp(t), Value::Date(d)) => {
+                let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
+                return Ok(Some(t.cmp(&dt)));
             }
             _ => {}
         }
@@ -3307,10 +3447,8 @@ impl Value {
                         a % b
                     }
                 };
-                if !res.is_finite() {
-                    return Err(Error::InvalidValue {
-                        message: "non-finite float arithmetic result".to_owned(),
-                    });
+                if a.is_finite() && b.is_finite() && !res.is_finite() {
+                    return Err(Error::NumericOverflow);
                 }
                 Ok(Value::float(res))
             }
@@ -3322,8 +3460,9 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `ROUND(self, digits)` (half away from zero) on `Int64`, `Float64`, and
-    /// `Decimal` (`ADR-0026`).
+    /// Evaluates SQL `ROUND(self, digits)` on `Int64`, `Float64` (IEEE-754 ties-to-even,
+    /// matching PostgreSQL `round(double precision)`), and `Decimal` (half away from zero,
+    /// matching PostgreSQL `round(numeric)`) (`ADR-0026`).
     ///
     /// # Errors
     ///
@@ -3350,14 +3489,17 @@ impl Value {
             }
             Value::Float64(f) => {
                 let x = f.get();
+                if !x.is_finite() {
+                    return Ok(Value::float(x));
+                }
                 let res = if digits == 0 {
-                    x.round()
+                    x.round_ties_even()
                 } else if digits > 0 {
                     let pow = i32::try_from(digits.min(308)).unwrap_or(308);
                     let factor = 10_f64.powi(pow);
                     let scaled = x * factor;
                     if scaled.is_finite() {
-                        scaled.round() / factor
+                        scaled.round_ties_even() / factor
                     } else {
                         x
                     }
@@ -3365,13 +3507,13 @@ impl Value {
                     let pow = i32::try_from((-digits).min(308)).unwrap_or(308);
                     let factor = 10_f64.powi(pow);
                     if factor.is_finite() {
-                        (x / factor).round() * factor
+                        (x / factor).round_ties_even() * factor
                     } else {
                         0.0
                     }
                 };
                 if !res.is_finite() {
-                    return Err(invalid_value("non-finite ROUND result"));
+                    return Err(Error::NumericOverflow);
                 }
                 Ok(Value::float(res))
             }
@@ -3470,6 +3612,37 @@ impl Value {
         Date::from_days(days).map(Value::Date)
     }
 
+    /// Casts `self` to an unconstrained PostgreSQL `NUMERIC` (bare `::numeric` / `CAST(x AS NUMERIC)`
+    /// without `(precision, scale)`), preserving the input's exact natural scale (`ADR-0026`).
+    pub fn cast_unbounded_numeric(&self) -> Result<Value> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Decimal(d) => Ok(Value::Decimal(*d)),
+            Value::Int64(n) => Decimal::new(i128::from(*n), 0).map(Value::Decimal),
+            Value::Float64(f) => {
+                if !f.get().is_finite() {
+                    return Err(invalid_value(format!(
+                        "cannot cast non-finite float {} to NUMERIC",
+                        f.get()
+                    )));
+                }
+                Decimal::parse_untyped(&f.get().to_string()).map(Value::Decimal)
+            }
+            Value::Text(s) => Decimal::parse_untyped(s.trim()).map(Value::Decimal),
+            Value::Json(j) => match crate::json::json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(other) => other.cast_unbounded_numeric(),
+                None => Err(invalid_value(format!(
+                    "cannot cast JSON {} to NUMERIC",
+                    j.as_str()
+                ))),
+            },
+            other => Err(Error::InvalidQuery {
+                message: format!("cannot CAST {:?} to NUMERIC", DataType::of_literal(other)),
+            }),
+        }
+    }
+
     /// Handles `CAST` conversions involving `Decimal`, `Date`, or `Timestamp` (ADR-0026 type
     /// dispatch). Returns `None` when neither source nor target is one of those types.
     pub fn try_cast_special(&self, target: DataType) -> Option<Result<Value>> {
@@ -3544,10 +3717,12 @@ impl Value {
         let err = |msg: String| Error::InvalidQuery { message: msg };
         match (acc, val) {
             (None, Value::Int64(x)) => Ok(Value::Int64(*x)),
-            (Some(Value::Int64(a)), Value::Int64(x)) => a
-                .checked_add(*x)
-                .map(Value::Int64)
-                .ok_or(Error::NumericOverflow),
+            (Some(Value::Int64(a)), Value::Int64(x)) => match a.checked_add(*x) {
+                Some(sum) => Ok(Value::Int64(sum)),
+                None => Decimal::new(i128::from(a) + i128::from(*x), 0)
+                    .map(Value::Decimal)
+                    .map_err(|_| Error::NumericOverflow),
+            },
             (None, Value::Float64(f)) => Ok(Value::float(f.get())),
             (Some(Value::Float64(a)), Value::Float64(f)) => Ok(Value::float(a.get() + f.get())),
             (None, Value::Decimal(d)) => Ok(Value::Decimal(*d)),
@@ -3980,7 +4155,7 @@ fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal) -> Result<Value> {
 
 fn cmp_i64_f64(i: i64, f: f64) -> Option<std::cmp::Ordering> {
     if f.is_nan() {
-        return None;
+        return Some(std::cmp::Ordering::Less);
     }
     // `-2^63` and `+2^63` are both exact in IEEE-754 f64.
     const MIN_F: f64 = -9_223_372_036_854_775_808.0;

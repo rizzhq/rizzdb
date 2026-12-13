@@ -485,7 +485,42 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                     "expression GROUP BY must run via expression evaluator",
                 ));
             };
-            let sc = scope.resolve(col_ref)?;
+            let sc = match scope.resolve(col_ref) {
+                Ok(sc) => sc,
+                Err(Error::UnknownColumnName { .. }) if col_ref.table.is_none() => {
+                    // PostgreSQL: an unqualified GROUP BY identifier that does not match an input
+                    // column may reference a SELECT output alias.
+                    let alias_matches: Vec<&SelectItem> = stmt
+                        .items
+                        .iter()
+                        .filter(|it| match it {
+                            SelectItem::Column { alias: Some(a), .. }
+                            | SelectItem::Expr { alias: Some(a), .. } => a == &col_ref.column,
+                            _ => false,
+                        })
+                        .collect();
+                    match alias_matches.as_slice() {
+                        [SelectItem::Column { col, .. }] => scope.resolve(col)?,
+                        [SelectItem::Expr { .. }] => {
+                            return Err(invalid(
+                                "expression GROUP BY must run via expression evaluator",
+                            ));
+                        }
+                        [_, _, ..] => {
+                            return Err(invalid(format!(
+                                "GROUP BY {:?} is ambiguous",
+                                col_ref.column
+                            )));
+                        }
+                        _ => {
+                            return Err(Error::UnknownColumnName {
+                                name: col_ref.column.clone(),
+                            });
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             if sc.data_type == DataType::Json {
                 return Err(invalid("GROUP BY on Json"));
             }
@@ -508,7 +543,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
 
         for item in &stmt.items {
             match item {
-                SelectItem::Wildcard => {
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                     return Err(invalid("SELECT * cannot be used with aggregates"));
                 }
                 SelectItem::Column { col, alias } => {
@@ -665,6 +700,11 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
         }
 
         let has_unprojected_order = agg_order_keys.iter().any(|(_, out, _)| out.is_none());
+        if stmt.distinct && has_unprojected_order {
+            return Err(invalid(
+                "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+            ));
+        }
         let identity_proj = proj_positions.len() == agg_schema.len()
             && proj_positions.iter().enumerate().all(|(i, &p)| i == p);
 
@@ -782,6 +822,24 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                     output_meta.push((sc.name.clone(), Some(sc.qualifier.clone()), sc.data_type));
                 }
             }
+            SelectItem::QualifiedWildcard(qual) => {
+                let mut found = false;
+                for sc in &scope.cols {
+                    if sc.qualifier == *qual {
+                        found = true;
+                        proj_cols.push(sc.col_id);
+                        proj_schema.push((sc.name.clone(), sc.data_type));
+                        output_meta.push((
+                            sc.name.clone(),
+                            Some(sc.qualifier.clone()),
+                            sc.data_type,
+                        ));
+                    }
+                }
+                if !found {
+                    return Err(Error::UnknownTableName { name: qual.clone() });
+                }
+            }
             SelectItem::Column { col, alias } => {
                 let sc = scope.resolve(col)?;
                 let out_name = alias.clone().unwrap_or_else(|| sc.name.clone());
@@ -879,6 +937,11 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
     }
 
     let has_extra_order_cols = pre_sort_cols.len() > out_len;
+    if stmt.distinct && has_extra_order_cols {
+        return Err(invalid(
+            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ));
+    }
     plan = LogicalPlan::Project {
         columns: pre_sort_cols,
         schema: pre_sort_schema,

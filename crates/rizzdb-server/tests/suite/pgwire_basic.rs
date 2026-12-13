@@ -3071,6 +3071,39 @@ fn pgwire_type_bounds_case_folding_copy_and_sqlstates() {
     assert_eq!(bad_int.errors.len(), 1, "{bad_int:?}");
     assert_eq!(bad_int.errors[0].0, "22003", "{bad_int:?}");
 
+    let bad_distinct = c.query("SELECT DISTINCT n FROM bounded ORDER BY id");
+    assert_eq!(bad_distinct.errors.len(), 1, "{bad_distinct:?}");
+    assert_eq!(bad_distinct.errors[0].0, "42P10", "{bad_distinct:?}");
+
+    // 4. Special float8 COPY + wire text formatting + PG space-separated timestamp wire text.
+    assert!(
+        c.query("CREATE TABLE spf (id INT PRIMARY KEY, f DOUBLE)")
+            .errors
+            .is_empty()
+    );
+    let sp_copy = c.copy_in(
+        "COPY spf FROM STDIN",
+        &[b"1\tNaN\n2\tInfinity\n3\t-Infinity\n"],
+        None,
+    );
+    assert!(sp_copy.errors.is_empty(), "{sp_copy:?}");
+    let sp_rows = c.query("SELECT id, f FROM spf ORDER BY f ASC");
+    assert!(sp_rows.errors.is_empty(), "{sp_rows:?}");
+    assert_eq!(
+        sp_rows.rows,
+        vec![
+            vec![Some("3".to_owned()), Some("-Infinity".to_owned())],
+            vec![Some("2".to_owned()), Some("Infinity".to_owned())],
+            vec![Some("1".to_owned()), Some("NaN".to_owned())],
+        ]
+    );
+    let ts_wire = c.query("SELECT '2024-01-01 10:00:00'::timestamp");
+    assert!(ts_wire.errors.is_empty(), "{ts_wire:?}");
+    assert_eq!(
+        ts_wire.rows,
+        vec![vec![Some("2024-01-01 10:00:00".to_owned())]]
+    );
+
     c.terminate();
     handle.shutdown().unwrap();
 }
