@@ -1491,8 +1491,13 @@ pub(super) fn try_exec_fts_select(
         }
 
         let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
+        let metered = crate::budget::metered();
+        let mut pending_bytes = 0usize;
         let mut out_rows = Vec::with_capacity(page.len());
-        for &(row_id, _) in &page {
+        for (row_idx, &(row_id, _)) in page.iter().enumerate() {
+            if row_idx & 0x3f == 0 {
+                crate::budget::check_cancel()?;
+            }
             let Some(&ri) = id_to_row.get(&row_id) else {
                 continue;
             };
@@ -1523,7 +1528,21 @@ pub(super) fn try_exec_fts_select(
                     }
                 }
             }
+            if metered {
+                pending_bytes += std::mem::size_of::<Vec<Value>>()
+                    + out_row
+                        .iter()
+                        .map(crate::budget::value_bytes)
+                        .sum::<usize>();
+                if pending_bytes >= 64 * 1024 {
+                    crate::budget::charge_checked(pending_bytes)?;
+                    pending_bytes = 0;
+                }
+            }
             out_rows.push(out_row);
+        }
+        if metered && pending_bytes > 0 {
+            crate::budget::charge_checked(pending_bytes)?;
         }
 
         return Ok(Some(rows_to_result_set(meta, out_rows)?));

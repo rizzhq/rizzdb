@@ -3103,18 +3103,23 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_position(&mut self) -> Result<SqlExpr> {
-        self.pos += 2; // consume POSITION and '('
-        let sub = self.parse_concat()?;
-        let sub_h = self.last_height;
-        self.expect_kw("IN")?;
-        let haystack = self.parse_expr()?;
-        let h = sub_h.max(self.last_height) + 1;
-        self.expect(&Token::RParen)?;
-        self.check_height(h)?;
-        Ok(SqlExpr::Func {
-            name: "POSITION".to_owned(),
-            args: vec![sub, haystack],
-        })
+        self.enter_depth()?;
+        let res = (|| {
+            self.pos += 2; // consume POSITION and '('
+            let sub = self.parse_concat()?;
+            let sub_h = self.last_height;
+            self.expect_kw("IN")?;
+            let haystack = self.parse_expr()?;
+            let h = sub_h.max(self.last_height) + 1;
+            self.expect(&Token::RParen)?;
+            self.check_height(h)?;
+            Ok(SqlExpr::Func {
+                name: "POSITION".to_owned(),
+                args: vec![sub, haystack],
+            })
+        })();
+        self.depth -= 1;
+        res
     }
 
     #[inline(never)]

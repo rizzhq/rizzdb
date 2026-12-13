@@ -2222,11 +2222,26 @@ fn build_direct_agg_projection(
                 *positions.get(idx)?
             }
             OrderTarget::Col(c) => {
-                // Match output alias first, then GROUP BY column.
-                if c.table.is_none()
-                    && let Some(out_i) = out_meta.iter().position(|(name, _)| *name == c.column)
-                {
-                    positions[out_i]
+                // Match output alias first (must be unique), then GROUP BY column.
+                if c.table.is_none() {
+                    let mut hit = None;
+                    let mut count = 0usize;
+                    for (idx, (name, _)) in out_meta.iter().enumerate() {
+                        if *name == c.column {
+                            hit = Some(idx);
+                            count += 1;
+                        }
+                    }
+                    if count > 1 {
+                        return None;
+                    }
+                    if let Some(out_i) = hit {
+                        positions[out_i]
+                    } else {
+                        effective_group_by.iter().position(
+                            |g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(c, gc)),
+                        )?
+                    }
                 } else {
                     effective_group_by
                         .iter()

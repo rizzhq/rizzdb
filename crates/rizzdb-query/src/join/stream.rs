@@ -162,38 +162,60 @@ pub(super) fn stream_join(
     let mut build_guard = crate::budget::BudgetGuard::new();
     build_guard.reserve(estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24)?;
 
+    const MAX_PROBE_CHUNK: usize = 4_096;
     let mut probe_batch = |cols: &[Column], len: usize, probe_map: &[usize]| -> Result<()> {
         crate::budget::check_cancel()?;
         let _t = profile::timer(Phase::JoinProbe);
         profile::count(Counter::JoinProbeRows, len as u64);
         let keys: Vec<&Column> = probe_keys.iter().map(|&p| &cols[probe_map[p]]).collect();
-        let (p_idx, b_idx, matched) = match table.probe_dense(kind, &keys, len) {
-            Some((p_idx, matched)) => (p_idx, Vec::new(), Some(matched)),
-            None => {
-                let (p_idx, b_idx) = table.probe(kind, &keys, len)?;
-                (p_idx, b_idx, None)
+        if let Some((p_idx, matched)) = table.probe_dense(kind, &keys, len) {
+            if p_idx.is_empty() {
+                return Ok(());
             }
-        };
-        if p_idx.is_empty() {
-            return Ok(());
+            let whole = p_idx.len() == len && p_idx.iter().enumerate().all(|(i, p)| i == *p);
+            let mut out = Vec::with_capacity(sources.len());
+            let mut chunk_guard = crate::budget::BudgetGuard::new();
+            for (from_probe, p) in sources.iter().copied() {
+                crate::budget::check_cancel_now()?;
+                let col = if from_probe && whole {
+                    cols[probe_map[p]].clone()
+                } else if from_probe {
+                    cols[probe_map[p]].gather(&p_idx)
+                } else {
+                    build_cols[build_map[p]].gather(&matched)
+                };
+                chunk_guard.reserve(crate::budget::columns_bytes(
+                    std::slice::from_ref(&col),
+                    p_idx.len(),
+                ))?;
+                out.push(col);
+            }
+            return sink(out, p_idx.len());
         }
-        // Every probe row once, in order (a join that drops and repeats none): its columns
-        // as they are.
-        let whole = p_idx.len() == len && p_idx.iter().enumerate().all(|(i, p)| i == *p);
-        let mut out = Vec::with_capacity(sources.len());
-        for (from_probe, p) in sources.iter().copied() {
-            crate::budget::check_cancel_now()?;
-            out.push(if from_probe && whole {
-                cols[probe_map[p]].clone()
-            } else if from_probe {
-                cols[probe_map[p]].gather(&p_idx)
-            } else if let Some(rows) = &matched {
-                build_cols[build_map[p]].gather(rows)
-            } else {
-                gather_build(&build_cols[build_map[p]], &b_idx)
-            });
-        }
-        sink(out, p_idx.len())
+        table.probe_chunked(kind, &keys, len, MAX_PROBE_CHUNK, |p_idx, b_idx| {
+            let whole = p_idx.len() == len && p_idx.iter().enumerate().all(|(i, p)| i == *p);
+            let mut out = Vec::with_capacity(sources.len());
+            let mut chunk_guard = crate::budget::BudgetGuard::new();
+            chunk_guard.reserve(p_idx.len().saturating_mul(
+                std::mem::size_of::<usize>() + std::mem::size_of::<Option<usize>>(),
+            ))?;
+            for (from_probe, p) in sources.iter().copied() {
+                crate::budget::check_cancel_now()?;
+                let col = if from_probe && whole {
+                    cols[probe_map[p]].clone()
+                } else if from_probe {
+                    cols[probe_map[p]].gather(p_idx)
+                } else {
+                    gather_build(&build_cols[build_map[p]], b_idx)
+                };
+                chunk_guard.reserve(crate::budget::columns_bytes(
+                    std::slice::from_ref(&col),
+                    p_idx.len(),
+                ))?;
+                out.push(col);
+            }
+            sink(out, p_idx.len())
+        })
     };
 
     if let Some((rs, map)) = lookup {
@@ -451,17 +473,19 @@ impl BuildTable {
         Some((p_idx, b_idx))
     }
 
-    /// The joined pairs of `len` probe rows, in probe order: probe row indexes and their build
-    /// rows (`None` for an unmatched `LEFT JOIN` row and for `Semi` / `Anti` rows, which emit no
-    /// build column).
-    fn probe(
+    /// Streams joined pairs of `len` probe rows in probe order, calling `emit` whenever
+    /// `chunk_limit` pairs have been collected (and once at the end for any remainder).
+    fn probe_chunked(
         &self,
         kind: JoinKind,
         keys: &[&Column],
         len: usize,
-    ) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
-        let mut p_idx = Vec::new();
-        let mut b_idx = Vec::new();
+        chunk_limit: usize,
+        mut emit: impl FnMut(&[usize], &[Option<usize>]) -> Result<()>,
+    ) -> Result<()> {
+        let cap = chunk_limit.max(1);
+        let mut p_idx = Vec::with_capacity(cap.min(len.max(1)));
+        let mut b_idx = Vec::with_capacity(cap.min(len.max(1)));
         let mut one = [0usize; 1];
         let mut ops = 0usize;
         for i in 0..len {
@@ -478,20 +502,58 @@ impl BuildTable {
                         }
                         p_idx.push(i);
                         b_idx.push(Some(b));
+                        if p_idx.len() >= cap {
+                            emit(&p_idx, &b_idx)?;
+                            p_idx.clear();
+                            b_idx.clear();
+                        }
                     }
                     if kind == JoinKind::Left && matches.is_empty() {
                         p_idx.push(i);
                         b_idx.push(None);
+                        if p_idx.len() >= cap {
+                            emit(&p_idx, &b_idx)?;
+                            p_idx.clear();
+                            b_idx.clear();
+                        }
                     }
                 }
                 JoinKind::Semi | JoinKind::Anti => {
                     if matches.is_empty() == (kind == JoinKind::Anti) {
                         p_idx.push(i);
                         b_idx.push(None);
+                        if p_idx.len() >= cap {
+                            emit(&p_idx, &b_idx)?;
+                            p_idx.clear();
+                            b_idx.clear();
+                        }
                     }
                 }
             }
         }
+        if !p_idx.is_empty() {
+            emit(&p_idx, &b_idx)?;
+        }
+        Ok(())
+    }
+
+    /// The joined pairs of `len` probe rows, in probe order: probe row indexes and their build
+    /// rows (`None` for an unmatched `LEFT JOIN` row and for `Semi` / `Anti` rows, which emit no
+    /// build column).
+    #[cfg(test)]
+    fn probe(
+        &self,
+        kind: JoinKind,
+        keys: &[&Column],
+        len: usize,
+    ) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
+        let mut p_idx = Vec::new();
+        let mut b_idx = Vec::new();
+        self.probe_chunked(kind, keys, len, usize::MAX, |p, b| {
+            p_idx.extend_from_slice(p);
+            b_idx.extend_from_slice(b);
+            Ok(())
+        })?;
         Ok((p_idx, b_idx))
     }
 }

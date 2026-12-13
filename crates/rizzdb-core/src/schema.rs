@@ -601,9 +601,15 @@ impl TableDef {
                     return invalid(format!("column name {name:?} empty or taken"));
                 }
                 let old_name = next.columns[column.index()].name.clone();
+                let live_cols: Vec<(&str, DataType)> = self
+                    .live_columns()
+                    .map(|(_, c)| (c.name.as_str(), c.data_type))
+                    .collect();
                 next.columns[column.index()].name.clone_from(name);
                 for ck in &mut next.constraints.checks {
-                    ck.expr = rewrite_check_column_ident(&ck.expr, &self.name, &old_name, name);
+                    ck.expr = rewrite_check_column_ident(
+                        &ck.expr, &self.name, &live_cols, &old_name, name,
+                    );
                 }
             }
             SchemaChange::DropColumn { column } => {
@@ -614,12 +620,13 @@ impl TableDef {
                     return invalid("a primary key column cannot be dropped".into());
                 }
                 let col_name = &self.columns[column.index()].name;
-                if self
-                    .constraints
-                    .checks
-                    .iter()
-                    .any(|ck| check_expr_references_column(&ck.expr, &self.name, col_name))
-                {
+                let live_cols: Vec<(&str, DataType)> = self
+                    .live_columns()
+                    .map(|(_, c)| (c.name.as_str(), c.data_type))
+                    .collect();
+                if self.constraints.checks.iter().any(|ck| {
+                    check_expr_references_column(&ck.expr, &self.name, &live_cols, col_name)
+                }) {
                     return invalid(format!(
                         "cannot drop column {col_name:?} because a CHECK constraint depends on it"
                     ));
@@ -1190,6 +1197,7 @@ impl Row {
 enum CheckTokKind {
     Ident(String),
     QuotedIdent(String),
+    StringLit,
     LParen,
     Dot,
     DoubleColon,
@@ -1265,7 +1273,7 @@ fn scan_check_tokens(sql: &str) -> Vec<CheckTok> {
                         i += sql[i..].chars().next().map_or(1, char::len_utf8);
                     }
                 }
-                CheckTokKind::Other
+                CheckTokKind::StringLit
             }
             b'"' => {
                 i += 1;
@@ -1500,95 +1508,234 @@ fn format_check_ident(name: &str) -> String {
     }
 }
 
-fn check_column_token_spans(expr: &str, table_name: &str, target_col: &str) -> Vec<(usize, usize)> {
+/// Keywords that `rizzdb-sql` cannot parse as a bare (unqualified, unquoted) column identifier
+/// inside a `CHECK` expression. Non-reserved SQL keywords like `key`, `date`, `time`, `text`,
+/// `json`, `position`, `user`, `row`, `filter`, `first`, `last`, etc. ARE valid bare column names
+/// and must be rewritten/detected when they match a live column of the table.
+fn is_reserved_non_column_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "ALL"
+            | "AND"
+            | "ANY"
+            | "AS"
+            | "ASC"
+            | "BETWEEN"
+            | "BY"
+            | "CASE"
+            | "CAST"
+            | "COLLATE"
+            | "DESC"
+            | "DISTINCT"
+            | "ELSE"
+            | "END"
+            | "ESCAPE"
+            | "EXCEPT"
+            | "EXISTS"
+            | "FALSE"
+            | "FOR"
+            | "FROM"
+            | "GROUP"
+            | "HAVING"
+            | "ILIKE"
+            | "IN"
+            | "INTERSECT"
+            | "IS"
+            | "LIKE"
+            | "LIMIT"
+            | "NOT"
+            | "NULL"
+            | "NULLS"
+            | "OFFSET"
+            | "OR"
+            | "ORDER"
+            | "SELECT"
+            | "SIMILAR"
+            | "SOME"
+            | "THEN"
+            | "TO"
+            | "TRUE"
+            | "UNION"
+            | "WHEN"
+            | "WHERE"
+    )
+}
+
+fn check_tok_ident(tok: &CheckTok) -> Option<(&str, bool)> {
+    match &tok.kind {
+        CheckTokKind::Ident(s) => Some((s.as_str(), false)),
+        CheckTokKind::QuotedIdent(s) => Some((s.as_str(), true)),
+        _ => None,
+    }
+}
+
+fn check_tok_matches_name(tok: &CheckTok, name: &str) -> bool {
+    match check_tok_ident(tok) {
+        Some((s, true)) => s == name,
+        Some((s, false)) => s.to_ascii_lowercase() == name,
+        None => false,
+    }
+}
+
+fn check_column_token_spans(
+    expr: &str,
+    table_name: &str,
+    live_cols: &[(&str, DataType)],
+    target_col: &str,
+) -> Vec<(usize, usize)> {
     let toks = scan_check_tokens(expr);
     let mut spans = Vec::new();
     let mut in_type_spec = false;
+    let mut idx = 0usize;
 
-    for idx in 0..toks.len() {
+    while idx < toks.len() {
         let tok = &toks[idx];
         let prev = idx.checked_sub(1).map(|p| &toks[p].kind);
         let prev2 = idx.checked_sub(2).map(|p| &toks[p].kind);
-        let next = toks.get(idx + 1).map(|n| &n.kind);
 
         // Track type names immediately following `::` or `CAST(... AS <type>)` (including
         // multi-word SQL types such as `DOUBLE PRECISION`, `CHARACTER VARYING`,
-        // `TIMESTAMP WITHOUT TIME ZONE`).
+        // `TIMESTAMP WITHOUT TIME ZONE`, and schema-qualified `pg_catalog.<type>`).
         if matches!(prev, Some(CheckTokKind::DoubleColon))
             || matches!(prev, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("AS"))
         {
             in_type_spec = true;
         } else if in_type_spec {
-            let is_type_cont = matches!(
-                &tok.kind,
-                CheckTokKind::Ident(w)
-                    if matches!(
-                        w.to_ascii_uppercase().as_str(),
-                        "PRECISION" | "VARYING" | "WITH" | "WITHOUT" | "TIME" | "ZONE"
-                    )
-            );
+            let is_type_cont = matches!(tok.kind, CheckTokKind::Dot)
+                || matches!(prev, Some(CheckTokKind::Dot))
+                || matches!(
+                    &tok.kind,
+                    CheckTokKind::Ident(w)
+                        if matches!(
+                            w.to_ascii_uppercase().as_str(),
+                            "PRECISION" | "VARYING" | "WITH" | "WITHOUT" | "TIME" | "ZONE"
+                        )
+                );
             if !is_type_cont {
                 in_type_spec = false;
             }
         }
         if in_type_spec {
+            idx += 1;
             continue;
         }
 
-        let (ident, quoted) = match &tok.kind {
-            CheckTokKind::Ident(s) => (s.as_str(), false),
-            CheckTokKind::QuotedIdent(s) => (s.as_str(), true),
-            _ => continue,
-        };
-        let matches_col = if quoted {
-            ident == target_col
-        } else {
-            ident.to_ascii_lowercase() == target_col
-        };
-        if !matches_col {
+        if check_tok_ident(tok).is_none() {
+            idx += 1;
             continue;
         }
-        if !quoted && is_check_sql_keyword(ident) {
-            continue;
-        }
-        // Skip function call names (`ident(`) and table qualifiers (`ident.`).
-        if matches!(next, Some(CheckTokKind::LParen | CheckTokKind::Dot)) {
-            continue;
-        }
-        // Skip `EXTRACT(<field> FROM ...)`.
-        if matches!(prev2, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("EXTRACT"))
-            && matches!(prev, Some(CheckTokKind::LParen))
-            && matches!(next, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("FROM"))
+
+        // Consume a full dot-separated identifier chain: `seg[0] . seg[1] . ... . seg[k-1]`.
+        let mut chain_indices = vec![idx];
+        let mut cur = idx;
+        while matches!(toks.get(cur + 1).map(|t| &t.kind), Some(CheckTokKind::Dot))
+            && toks.get(cur + 2).and_then(check_tok_ident).is_some()
         {
-            continue;
+            cur += 2;
+            chain_indices.push(cur);
         }
-        // For qualified references (`qual.col`), only match when `qual` is this table.
-        if matches!(prev, Some(CheckTokKind::Dot)) {
-            let matches_table = match prev2 {
-                Some(CheckTokKind::Ident(t)) => t.to_ascii_lowercase() == table_name,
-                Some(CheckTokKind::QuotedIdent(t)) => t == table_name,
-                _ => false,
-            };
-            if !matches_table {
-                continue;
+        let next_after_chain = toks.get(cur + 1).map(|n| &n.kind);
+
+        match chain_indices.as_slice() {
+            &[t0_idx] => {
+                let t0 = &toks[t0_idx];
+                let (ident, quoted) = check_tok_ident(t0).expect("ident");
+                let is_call = matches!(next_after_chain, Some(CheckTokKind::LParen));
+                let is_typed_lit =
+                    !quoted && matches!(next_after_chain, Some(CheckTokKind::StringLit));
+                let is_extract_field = matches!(prev2, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("EXTRACT"))
+                    && matches!(prev, Some(CheckTokKind::LParen))
+                    && matches!(next_after_chain, Some(CheckTokKind::Ident(w)) if w.eq_ignore_ascii_case("FROM"));
+                let is_reserved = !quoted && is_reserved_non_column_keyword(ident);
+                if !is_call
+                    && !is_typed_lit
+                    && !is_extract_field
+                    && !is_reserved
+                    && check_tok_matches_name(t0, target_col)
+                {
+                    spans.push((t0.start, t0.end));
+                }
             }
+            &[t0_idx, t1_idx] => {
+                // Skip schema-qualified function calls (`pg_catalog.foo(...)`).
+                if !matches!(next_after_chain, Some(CheckTokKind::LParen)) {
+                    let t0 = &toks[t0_idx];
+                    let t1 = &toks[t1_idx];
+                    let t0_is_table = check_tok_matches_name(t0, table_name);
+                    let t1_is_live_col = live_cols
+                        .iter()
+                        .any(|(name, _)| check_tok_matches_name(t1, name));
+                    let t0_is_json_col = live_cols.iter().any(|(name, dt)| {
+                        *dt == DataType::Json && check_tok_matches_name(t0, name)
+                    });
+                    // Table-qualified `t.col` takes precedence when `t == table_name` and `col`
+                    // is a live column; otherwise a JSON column `doc.field` resolves `doc` as the
+                    // column and `field` as the JSON key.
+                    let col_tok = if t0_is_table && t1_is_live_col {
+                        Some(t1)
+                    } else if t0_is_json_col {
+                        Some(t0)
+                    } else if t0_is_table {
+                        Some(t1)
+                    } else {
+                        None
+                    };
+                    if let Some(ct) = col_tok
+                        && check_tok_matches_name(ct, target_col)
+                    {
+                        spans.push((ct.start, ct.end));
+                    }
+                }
+            }
+            chain
+                if chain.len() >= 3 && !matches!(next_after_chain, Some(CheckTokKind::LParen)) =>
+            {
+                // 3+-part dot-path: `table.json_col.field...` (t0 == table_name -> t1 is column)
+                // or `json_col.a.b...` (t0 is JSON column -> t0 is column); trailing segments are
+                // JSON field keys and never table column references.
+                let t0 = &toks[chain[0]];
+                let t1 = &toks[chain[1]];
+                let col_tok = if check_tok_matches_name(t0, table_name) {
+                    Some(t1)
+                } else if live_cols
+                    .iter()
+                    .any(|(name, dt)| *dt == DataType::Json && check_tok_matches_name(t0, name))
+                {
+                    Some(t0)
+                } else {
+                    None
+                };
+                if let Some(ct) = col_tok
+                    && check_tok_matches_name(ct, target_col)
+                {
+                    spans.push((ct.start, ct.end));
+                }
+            }
+            _ => {}
         }
-        spans.push((tok.start, tok.end));
+
+        idx = cur + 1;
     }
     spans
 }
 
-fn check_expr_references_column(expr: &str, table_name: &str, col_name: &str) -> bool {
-    !check_column_token_spans(expr, table_name, col_name).is_empty()
+fn check_expr_references_column(
+    expr: &str,
+    table_name: &str,
+    live_cols: &[(&str, DataType)],
+    col_name: &str,
+) -> bool {
+    !check_column_token_spans(expr, table_name, live_cols, col_name).is_empty()
 }
 
 fn rewrite_check_column_ident(
     expr: &str,
     table_name: &str,
+    live_cols: &[(&str, DataType)],
     old_name: &str,
     new_name: &str,
 ) -> String {
-    let spans = check_column_token_spans(expr, table_name, old_name);
+    let spans = check_column_token_spans(expr, table_name, live_cols, old_name);
     if spans.is_empty() {
         return expr.to_owned();
     }
