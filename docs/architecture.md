@@ -240,6 +240,38 @@ memtables awaiting flush, and 7 on-disk levels (`L0`–`L6`):
 On-disk reads share a bounded `BlockCache` and a bounded open-file descriptor cache (`RunFiles`,
 [ADR-0043](adr/0043-bounded-open-run-files.md)).
 
+### Read Path & MVCC Visibility
+
+Every read pins a snapshot `read_ts` and clones immutable `Arc`-backed roots from root cells
+without blocking writers or compaction. Lookups and scans resolve the latest version with
+`commit_ts ≤ read_ts` by layering uncommitted transaction writes on top of source-ordered storage:
+
+```mermaid
+flowchart TD
+    req["Read / Scan at snapshot read_ts"] --> overlay{"Uncommitted write in Txn buffer?"}
+    overlay -->|"hit (insert/update/delete)"| own["Return Txn own write or tombstone"]
+    overlay -->|"miss"| path{"Access Path"}
+
+    path -->|"PK / Ordered Index"| keyResolve["Tree::Keys or Tree::Index — resolve RowId at commit_ts ≤ read_ts"]
+    path -->|"Bitmap / FTS / JSON Bitmap"| idxResolve["RoaringBitmap candidates + MVCC commit overlay"]
+    path -->|"Table Scan"| rowScan["Scan Tree::Rows (overlap-only merge for Column runs)"]
+
+    keyResolve --> rowLookup["Lookup RowId in Tree::Rows"]
+    idxResolve --> rowLookup
+
+    subgraph StorageRead["Source-Ordered MVCC Resolution (newest → oldest, first commit_ts ≤ read_ts)"]
+        rowLookup --> memR["1. Active & Frozen Memtables"]
+        memR -->|"miss / patch"| l0R["2. L0 Runs (newest → oldest, Bloom filter + BlockCache)"]
+        l0R -->|"miss / patch"| l16R["3. L1..L6 Runs (binary search key range + BlockCache)"]
+    end
+
+    rowScan --> StorageRead
+    l16R --> result["Visible row image (or absent if tombstoned)"]
+```
+
+Partial-column patches ([ADR-0027](adr/0027-partial-column-update-records.md)) stop descending as
+soon as all requested projected columns are resolved against a base row version.
+
 ### Row Runs vs. Column-Primary Runs
 
 - **Row, Key, and Ordered-Index Runs ([ADR-0014](adr/0014-lsm-row-store.md)):**

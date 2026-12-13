@@ -26,8 +26,10 @@ scripts/records.py issue next                       # what to work on
   of `MS-0023`.
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
-  (`ISS-g798`), parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto
-  standalone `rizzdb-server` over `pgwire` (`ISS-gax7`), and production GCP deployment (`ISS-c30j`).
+  (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),
+  parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto standalone
+  `rizzdb-server` over `pgwire` (`ISS-gax7`), production GCP deployment (`ISS-c30j`), and
+  operational `docs/server.md`.
 - [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
   whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`), flat join hash
