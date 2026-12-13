@@ -1,6 +1,6 @@
 # RizzDB
 
-**An experimental, single-node-first, PostgreSQL-compatible HTAP + Search database in Rust.**
+**One database for OLTP, analytics, and search — PostgreSQL wire-compatible.**
 
 > **Status: experimental, not production-ready.** There is no stable on-disk format or API yet
 > (older database directories are refused at open). See [docs/roadmap.md](docs/roadmap.md) for
