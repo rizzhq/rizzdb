@@ -3285,6 +3285,475 @@ fn expect_bool_or_null(v: Value, ctx: &str) -> Result<Option<bool>> {
     }
 }
 
+fn agg_arg_outer_inner_refs(
+    expr: &SqlExpr,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    inner_quals: &[String],
+    inner_cols: &[String],
+) -> (bool, bool) {
+    match expr {
+        SqlExpr::Column(c) => {
+            if col_is_outer(c, outer_schema, inner_quals, inner_cols).is_some() {
+                (true, false)
+            } else {
+                (false, true)
+            }
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            let (oa, ia) = agg_arg_outer_inner_refs(a, outer_schema, inner_quals, inner_cols);
+            let (ob, ib) = agg_arg_outer_inner_refs(b, outer_schema, inner_quals, inner_cols);
+            (oa || ob, ia || ib)
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. }
+        | SqlExpr::InSubquery { expr: a, .. } => {
+            agg_arg_outer_inner_refs(a, outer_schema, inner_quals, inner_cols)
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            let (oe, ie) = agg_arg_outer_inner_refs(expr, outer_schema, inner_quals, inner_cols);
+            let (op, ip) = agg_arg_outer_inner_refs(pattern, outer_schema, inner_quals, inner_cols);
+            (oe || op, ie || ip)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let (mut ho, mut hi) = (false, false);
+            if let Some(op) = operand {
+                let (o, i) = agg_arg_outer_inner_refs(op, outer_schema, inner_quals, inner_cols);
+                ho |= o;
+                hi |= i;
+            }
+            for (w, t) in branches {
+                let (ow, iw) = agg_arg_outer_inner_refs(w, outer_schema, inner_quals, inner_cols);
+                let (ot, it) = agg_arg_outer_inner_refs(t, outer_schema, inner_quals, inner_cols);
+                ho |= ow || ot;
+                hi |= iw || it;
+            }
+            if let Some(el) = else_expr {
+                let (o, i) = agg_arg_outer_inner_refs(el, outer_schema, inner_quals, inner_cols);
+                ho |= o;
+                hi |= i;
+            }
+            (ho, hi)
+        }
+        SqlExpr::Func { args, .. } => {
+            let (mut ho, mut hi) = (false, false);
+            for a in args {
+                let (o, i) = agg_arg_outer_inner_refs(a, outer_schema, inner_quals, inner_cols);
+                ho |= o;
+                hi |= i;
+            }
+            (ho, hi)
+        }
+        SqlExpr::Agg { arg, .. } => arg.as_deref().map_or((false, false), |a| {
+            agg_arg_outer_inner_refs(a, outer_schema, inner_quals, inner_cols)
+        }),
+        SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => (false, false),
+    }
+}
+
+fn outer_agg_unsupported() -> Error {
+    Error::Unsupported {
+        message:
+            "aggregate function over outer query columns in correlated subquery is not supported"
+                .to_owned(),
+    }
+}
+
+fn validate_correlated_outer_aggs_in_expr<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    expr: &SqlExpr,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    inner_quals: &[String],
+    inner_cols: &[String],
+) -> Result<()> {
+    match expr {
+        SqlExpr::Agg { arg, .. } => {
+            if let Some(a) = arg {
+                let (has_outer, has_inner) =
+                    agg_arg_outer_inner_refs(a, outer_schema, inner_quals, inner_cols);
+                if has_outer && !has_inner {
+                    return Err(outer_agg_unsupported());
+                }
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    a,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                )?;
+            }
+            Ok(())
+        }
+        SqlExpr::Func { name, args } => {
+            if matches!(name.as_str(), "STRING_AGG" | "STRING_AGG_DISTINCT")
+                && let Some(first) = args.first()
+            {
+                let (has_outer, has_inner) =
+                    agg_arg_outer_inner_refs(first, outer_schema, inner_quals, inner_cols);
+                if has_outer && !has_inner {
+                    return Err(outer_agg_unsupported());
+                }
+            }
+            for a in args {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    a,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                )?;
+            }
+            Ok(())
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            validate_correlated_outer_aggs_in_expr(
+                vreader,
+                a,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+            )?;
+            validate_correlated_outer_aggs_in_expr(
+                vreader,
+                b,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+            )
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => validate_correlated_outer_aggs_in_expr(
+            vreader,
+            a,
+            outer_schema,
+            inner_quals,
+            inner_cols,
+        ),
+        SqlExpr::Like { expr, pattern, .. } => {
+            validate_correlated_outer_aggs_in_expr(
+                vreader,
+                expr,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+            )?;
+            validate_correlated_outer_aggs_in_expr(
+                vreader,
+                pattern,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+            )
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    op,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                )?;
+            }
+            for (w, t) in branches {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    w,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                )?;
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    t,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    el,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                )?;
+            }
+            Ok(())
+        }
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            validate_correlated_outer_aggs_in_expr(
+                vreader,
+                expr,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+            )?;
+            validate_correlated_outer_aggs_in_select(
+                vreader,
+                subquery,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+            )
+        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => validate_correlated_outer_aggs_in_select(
+            vreader,
+            subquery,
+            outer_schema,
+            inner_quals,
+            inner_cols,
+        ),
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => Ok(()),
+    }
+}
+
+fn validate_correlated_outer_aggs_in_select<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    sub: &SelectStmt,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    parent_quals: &[String],
+    parent_cols: &[String],
+) -> Result<()> {
+    let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
+    let alias_cols = select_alias_cols(sub, &inner_cols);
+    for cte in &sub.ctes {
+        validate_correlated_outer_aggs_in_select(
+            vreader,
+            &cte.query,
+            outer_schema,
+            parent_quals,
+            parent_cols,
+        )?;
+    }
+    for it in &sub.items {
+        match it {
+            SelectItem::Agg { col: Some(c), .. }
+                if col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some() =>
+            {
+                return Err(outer_agg_unsupported());
+            }
+            SelectItem::Expr { expr, .. } => {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    expr,
+                    outer_schema,
+                    &inner_quals,
+                    &inner_cols,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    let check_tr = |tr: &TableRef| -> Result<()> {
+        if let Some(derived) = &tr.subquery {
+            validate_correlated_outer_aggs_in_select(
+                vreader,
+                derived,
+                outer_schema,
+                parent_quals,
+                parent_cols,
+            )?;
+        }
+        if let Some((_, args)) = &tr.table_func {
+            for a in args {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    a,
+                    outer_schema,
+                    &inner_quals,
+                    &inner_cols,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    if let Some(from) = &sub.from {
+        check_tr(from)?;
+    }
+    for j in &sub.joins {
+        check_tr(&j.table)?;
+        if let Some(on) = &j.on {
+            validate_correlated_outer_aggs_in_expr(
+                vreader,
+                on,
+                outer_schema,
+                &inner_quals,
+                &inner_cols,
+            )?;
+        }
+    }
+    if let Some(f) = &sub.filter {
+        validate_correlated_outer_aggs_in_expr(
+            vreader,
+            f,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+        )?;
+    }
+    for g in &sub.group_by {
+        validate_correlated_outer_aggs_in_expr(
+            vreader,
+            g,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+        )?;
+    }
+    if let Some(h) = &sub.having {
+        validate_correlated_outer_aggs_in_expr(
+            vreader,
+            h,
+            outer_schema,
+            &inner_quals,
+            &alias_cols,
+        )?;
+    }
+    for o in &sub.order_by {
+        match &o.target {
+            OrderTarget::Agg { col: Some(c), .. }
+                if col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some() =>
+            {
+                return Err(outer_agg_unsupported());
+            }
+            OrderTarget::Expr(e) => {
+                validate_correlated_outer_aggs_in_expr(
+                    vreader,
+                    e,
+                    outer_schema,
+                    &inner_quals,
+                    &inner_cols,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(le) = &sub.limit_expr {
+        validate_correlated_outer_aggs_in_expr(
+            vreader,
+            le,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+        )?;
+    }
+    if let Some(oe) = &sub.offset_expr {
+        validate_correlated_outer_aggs_in_expr(
+            vreader,
+            oe,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+        )?;
+    }
+    for (_, branch) in &sub.unions {
+        validate_correlated_outer_aggs_in_select(
+            vreader,
+            branch,
+            outer_schema,
+            parent_quals,
+            parent_cols,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validates any correlated subqueries nested inside an outer-query expression `expr` (outer
+/// aggregates themselves are valid; only aggregates *inside* a correlated subquery that reference
+/// solely outer columns are rejected).
+fn validate_outer_expr_correlated_aggs<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    expr: &SqlExpr,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+) -> Result<()> {
+    match expr {
+        SqlExpr::ScalarSubquery(sub)
+        | SqlExpr::ArraySubquery(sub)
+        | SqlExpr::Exists { subquery: sub, .. } => {
+            validate_correlated_outer_aggs_in_select(vreader, sub, outer_schema, &[], &[])
+        }
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            validate_outer_expr_correlated_aggs(vreader, expr, outer_schema)?;
+            validate_correlated_outer_aggs_in_select(vreader, subquery, outer_schema, &[], &[])
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            validate_outer_expr_correlated_aggs(vreader, a, outer_schema)?;
+            validate_outer_expr_correlated_aggs(vreader, b, outer_schema)
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => {
+            validate_outer_expr_correlated_aggs(vreader, a, outer_schema)
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            validate_outer_expr_correlated_aggs(vreader, expr, outer_schema)?;
+            validate_outer_expr_correlated_aggs(vreader, pattern, outer_schema)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_outer_expr_correlated_aggs(vreader, op, outer_schema)?;
+            }
+            for (w, t) in branches {
+                validate_outer_expr_correlated_aggs(vreader, w, outer_schema)?;
+                validate_outer_expr_correlated_aggs(vreader, t, outer_schema)?;
+            }
+            if let Some(el) = else_expr {
+                validate_outer_expr_correlated_aggs(vreader, el, outer_schema)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Func { args, .. } => {
+            for a in args {
+                validate_outer_expr_correlated_aggs(vreader, a, outer_schema)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Agg { arg, .. } => {
+            if let Some(a) = arg {
+                validate_outer_expr_correlated_aggs(vreader, a, outer_schema)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => Ok(()),
+    }
+}
+
 /// Lazily evaluates an outer-row expression containing correlated subqueries with full SQL
 /// short-circuiting for `CASE`, `AND`, `OR`, and `COALESCE` so untaken branches never execute
 /// failing or multi-row correlated subqueries.
@@ -3333,6 +3802,7 @@ fn eval_corr_expr_lazy<R: Reader>(
 
     match expr {
         SqlExpr::ScalarSubquery(sub) => {
+            validate_correlated_outer_aggs_in_select(vreader, sub, outer_schema, &[], &[])?;
             let bound = subst_outer_in_select(vreader, sub, outer_schema, outer_row, &[], &[]);
             let rs = exec_in_virtual(vreader, &bound)?;
             if rs.columns().len() != 1 {
@@ -3361,6 +3831,7 @@ fn eval_corr_expr_lazy<R: Reader>(
             }
         }
         SqlExpr::ArraySubquery(sub) => {
+            validate_correlated_outer_aggs_in_select(vreader, sub, outer_schema, &[], &[])?;
             let bound = subst_outer_in_select(vreader, sub, outer_schema, outer_row, &[], &[]);
             let rs = exec_in_virtual(vreader, &bound)?;
             if rs.columns().len() != 1 {
@@ -3384,6 +3855,7 @@ fn eval_corr_expr_lazy<R: Reader>(
             super::expr_eval::format_pg_array_values(&vals)
         }
         SqlExpr::Exists { subquery, negated } => {
+            validate_correlated_outer_aggs_in_select(vreader, subquery, outer_schema, &[], &[])?;
             let mut bound =
                 subst_outer_in_select(vreader, subquery, outer_schema, outer_row, &[], &[]);
             if bound.limit.is_none()
@@ -3404,6 +3876,7 @@ fn eval_corr_expr_lazy<R: Reader>(
         } => {
             let mut ign = None;
             let lhs_val = eval_corr_expr_lazy(vreader, lhs, outer_schema, outer_row, &mut ign)?;
+            validate_correlated_outer_aggs_in_select(vreader, subquery, outer_schema, &[], &[])?;
             let bound = subst_outer_in_select(vreader, subquery, outer_schema, outer_row, &[], &[]);
             let rs = exec_in_virtual(vreader, &bound)?;
             if rs.columns().len() != 1 {
@@ -3660,6 +4133,28 @@ fn try_exec_correlated<R: Reader>(
     });
     if !filter_corr && !items_corr && !group_corr && !having_corr && !order_corr {
         return Ok(None);
+    }
+
+    // Reject correlated subqueries containing outer-level aggregates (whose argument references
+    // outer columns and zero inner columns) up front before scanning outer rows.
+    if let Some(ref f) = select.filter {
+        validate_outer_expr_correlated_aggs(vreader, f, &outer_schema)?;
+    }
+    for it in &select.items {
+        if let SelectItem::Expr { expr, .. } = it {
+            validate_outer_expr_correlated_aggs(vreader, expr, &outer_schema)?;
+        }
+    }
+    for g in &select.group_by {
+        validate_outer_expr_correlated_aggs(vreader, g, &outer_schema)?;
+    }
+    if let Some(ref h) = select.having {
+        validate_outer_expr_correlated_aggs(vreader, h, &outer_schema)?;
+    }
+    for o in &select.order_by {
+        if let OrderTarget::Expr(e) = &o.target {
+            validate_outer_expr_correlated_aggs(vreader, e, &outer_schema)?;
+        }
     }
 
     // 1. Split WHERE into pushable uncorrelated AND conjuncts (run in base scan) and correlated
