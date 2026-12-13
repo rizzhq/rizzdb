@@ -445,6 +445,11 @@ impl<'a> CopySqlParser<'a> {
                         self.pos += 1;
                         out.push('"');
                     } else {
+                        if out.is_empty() {
+                            return Err(Error::InvalidQuery {
+                                message: "zero-length delimited identifier in COPY".to_owned(),
+                            });
+                        }
                         return Ok(out);
                     }
                 } else {
@@ -457,7 +462,7 @@ impl<'a> CopySqlParser<'a> {
                 message: "unterminated quoted identifier in COPY".to_owned(),
             });
         }
-        Ok(self.parse_word()?.to_owned())
+        Ok(self.parse_word()?.to_ascii_lowercase())
     }
 
     fn parse_string(&mut self) -> Result<String> {
@@ -560,9 +565,7 @@ fn resolve_copy_target(
             let mut ids = Vec::with_capacity(names.len());
             for name in names {
                 let id = def
-                    .live_columns()
-                    .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
-                    .map(|(id, _)| id)
+                    .live_column_named(name)
                     .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                 if ids.contains(&id) {
                     return Err(Error::InvalidQuery {
@@ -1135,6 +1138,7 @@ impl CopyRecordParser {
                     ),
                 });
             }
+            target.def.apply_type_bounds(&mut full)?;
             return Ok(Some(Row::new(full)));
         }
     }
@@ -1350,6 +1354,7 @@ impl CopyRecordParser {
                     ),
                 });
             }
+            target.def.apply_type_bounds(&mut full)?;
             return Ok(Some(Row::new(full)));
         }
     }

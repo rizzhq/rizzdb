@@ -2,7 +2,8 @@
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{
-    CheckConstraint, ColumnDef, DataType, Error, ForeignKeyAction, Json, Result, Value,
+    CheckConstraint, ColumnDef, ColumnTypeBound, DataType, Error, ForeignKeyAction, Json, Result,
+    Value,
 };
 
 use crate::lexer::{Token, tokenize_spanned};
@@ -117,6 +118,8 @@ pub enum Statement {
         unique_constraints: Vec<(Option<String>, Vec<String>)>,
         /// Table-level and column-level `FOREIGN KEY (...) REFERENCES ...` constraints (ADR-0056).
         foreign_keys: Vec<ParsedForeignKey>,
+        /// Per-column persisted range or length bounds (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`).
+        type_bounds: Vec<(String, ColumnTypeBound)>,
     },
     /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING ORDERED|BITMAP|FULLTEXT] (cols)`
     /// (also accepts the shorthand `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (cols)`);
@@ -204,6 +207,8 @@ pub enum AlterTableOp {
         column: ColumnDef,
         /// Default value for existing rows (`Value::Null` when omitted).
         default: Value,
+        /// Optional persisted range or character-length bound.
+        type_bound: Option<ColumnTypeBound>,
     },
     /// `DROP [COLUMN] name`
     DropColumn {
@@ -514,6 +519,8 @@ pub enum SqlExpr {
         expr: Box<SqlExpr>,
         /// Target SQL type.
         data_type: DataType,
+        /// Optional PostgreSQL type bound (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`).
+        bound: Option<ColumnTypeBound>,
     },
     /// `expr [NOT] IN (SELECT ...)`.
     InSubquery {
@@ -819,27 +826,33 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a SQL identifier using PostgreSQL case-folding rules (ADR-0058 amendment):
+    /// unquoted identifiers fold ASCII uppercase to lowercase, while double-quoted identifiers
+    /// preserve exact case and reject empty names.
     fn parse_ident(&mut self) -> Result<String> {
         match self.bump() {
-            Some(Token::Ident(s) | Token::QuotedIdent(s)) => Ok(s),
+            Some(Token::Ident(s)) => Ok(s.to_ascii_lowercase()),
+            Some(Token::QuotedIdent(s)) => {
+                if s.is_empty() {
+                    Err(self.err("zero-length delimited identifier"))
+                } else {
+                    Ok(s)
+                }
+            }
             other => Err(self.err(format!("expected identifier, found {other:?}"))),
         }
     }
 
-    /// Parses `[schema.]table`, normalizing `public.<table>` to `<table>` and lowercasing
-    /// system schema prefixes (`pg_catalog.*`, `information_schema.*`; ADR-0057).
+    /// Parses `[schema.]table`, normalizing `public.<table>` to `<table>` while preserving the
+    /// exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
     fn parse_table_name(&mut self) -> Result<String> {
         let first = self.parse_ident()?;
         if self.consume_if(&Token::Dot) {
             let second = self.parse_ident()?;
-            if first.eq_ignore_ascii_case("public") {
+            if first == "public" {
                 Ok(second)
             } else {
-                Ok(format!(
-                    "{}.{}",
-                    first.to_ascii_lowercase(),
-                    second.to_ascii_lowercase()
-                ))
+                Ok(format!("{first}.{second}"))
             }
         } else {
             Ok(first)
@@ -1626,6 +1639,7 @@ impl<'a> Parser<'a> {
             let mut checks: Vec<CheckConstraint> = Vec::new();
             let mut unique_constraints: Vec<(Option<String>, Vec<String>)> = Vec::new();
             let mut foreign_keys: Vec<ParsedForeignKey> = Vec::new();
+            let mut type_bounds: Vec<(String, ColumnTypeBound)> = Vec::new();
             loop {
                 let constraint_name = if self.eat_kw("CONSTRAINT") {
                     Some(self.parse_ident()?)
@@ -1688,13 +1702,13 @@ impl<'a> Parser<'a> {
                     )));
                 } else {
                     let col_name = self.parse_ident()?;
-                    if columns
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(&col_name))
-                    {
+                    if columns.iter().any(|c| c.name == col_name) {
                         return Err(self.err(format!("duplicate column name {col_name:?}")));
                     }
-                    let data_type = self.parse_data_type()?;
+                    let (data_type, bound) = self.parse_data_type_with_bound()?;
+                    if let Some(b) = bound {
+                        type_bounds.push((col_name.clone(), b));
+                    }
                     let mut nullable = true;
                     let mut has_default = false;
                     loop {
@@ -1818,6 +1832,7 @@ impl<'a> Parser<'a> {
                 checks,
                 unique_constraints,
                 foreign_keys,
+                type_bounds,
             });
         }
         let unique = self.eat_kw("UNIQUE");
@@ -2022,7 +2037,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("ADD") {
             let _ = self.eat_kw("COLUMN");
             let name = self.parse_ident()?;
-            let data_type = self.parse_data_type()?;
+            let (data_type, type_bound) = self.parse_data_type_with_bound()?;
             let mut nullable = true;
             let mut default = Value::Null;
             loop {
@@ -2053,6 +2068,7 @@ impl<'a> Parser<'a> {
                         nullable,
                     },
                     default,
+                    type_bound,
                 },
             });
         }
@@ -2093,6 +2109,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_data_type(&mut self) -> Result<DataType> {
+        self.parse_data_type_with_bound().map(|(dt, _)| dt)
+    }
+
+    fn parse_data_type_with_bound(&mut self) -> Result<(DataType, Option<ColumnTypeBound>)> {
         // Accept optional `pg_catalog.` schema qualifier before built-in type names (ADR-0057).
         if self.is_kw("PG_CATALOG") && self.peek_next() == Some(&Token::Dot) {
             self.pos += 2;
@@ -2101,35 +2121,58 @@ impl<'a> Parser<'a> {
         // Multi-word standard PostgreSQL type spellings.
         if name.eq_ignore_ascii_case("DOUBLE") {
             let _ = self.eat_kw("PRECISION");
-            return Ok(DataType::Float64);
+            return Ok((DataType::Float64, None));
         }
         if name.eq_ignore_ascii_case("CHARACTER") {
-            let _ = self.eat_kw("VARYING");
-            self.eat_optional_type_len()?;
-            return Ok(DataType::Text);
+            let varying = self.eat_kw("VARYING");
+            let len = self.parse_optional_type_len(if varying {
+                "character varying"
+            } else {
+                "character"
+            })?;
+            let bound = if varying {
+                len.map(ColumnTypeBound::Varchar)
+            } else {
+                Some(ColumnTypeBound::Char(len.unwrap_or(1)))
+            };
+            return Ok((DataType::Text, bound));
         }
-        if name.eq_ignore_ascii_case("VARCHAR")
-            || name.eq_ignore_ascii_case("CHAR")
-            || name.eq_ignore_ascii_case("BPCHAR")
-        {
-            self.eat_optional_type_len()?;
-            return Ok(DataType::Text);
+        if name.eq_ignore_ascii_case("VARCHAR") {
+            let len = self.parse_optional_type_len("character varying")?;
+            return Ok((DataType::Text, len.map(ColumnTypeBound::Varchar)));
+        }
+        if name.eq_ignore_ascii_case("CHAR") {
+            let len = self.parse_optional_type_len("character")?;
+            return Ok((
+                DataType::Text,
+                Some(ColumnTypeBound::Char(len.unwrap_or(1))),
+            ));
+        }
+        if name.eq_ignore_ascii_case("BPCHAR") {
+            let len = self.parse_optional_type_len("character")?;
+            return Ok((DataType::Text, len.map(ColumnTypeBound::Char)));
         }
         if name.eq_ignore_ascii_case("TIMESTAMP") {
-            self.eat_optional_type_len()?;
+            let _ = self.parse_optional_type_len("timestamp")?;
             if self.eat_kw("WITHOUT") || self.eat_kw("WITH") {
                 self.expect_kw("TIME")?;
                 self.expect_kw("ZONE")?;
             }
             return DataType::from_sql_name("TIMESTAMP")
+                .map(|dt| (dt, None))
                 .ok_or_else(|| self.err("TIMESTAMP type unavailable"));
         }
+        let int_bound = match name.to_ascii_uppercase().as_str() {
+            "SMALLINT" | "INT2" | "SMALLSERIAL" => Some(ColumnTypeBound::SmallInt),
+            "INT" | "INTEGER" | "INT4" | "SERIAL" => Some(ColumnTypeBound::Int),
+            _ => None,
+        };
         if let Some(dt) = DataType::from_sql_name(&name) {
-            return Ok(dt);
+            return Ok((dt, int_bound));
         }
         if name.eq_ignore_ascii_case("DECIMAL") || name.eq_ignore_ascii_case("NUMERIC") {
             if !self.consume_if(&Token::LParen) {
-                return DataType::decimal(18, 6);
+                return DataType::decimal(18, 6).map(|dt| (dt, None));
             }
             let parse_mod_int = |p: &mut Self, label: &str| -> Result<(bool, u64)> {
                 let neg = p.consume_if(&Token::Minus);
@@ -2163,22 +2206,43 @@ impl<'a> Parser<'a> {
             }
             let precision = u8::try_from(p_mag).map_err(|_| bad_param())?;
             let scale = u8::try_from(s_mag).map_err(|_| bad_param())?;
-            return DataType::decimal(precision, scale);
+            return DataType::decimal(precision, scale).map(|dt| (dt, None));
         }
         Err(self.err(format!("unknown data type {name:?}")))
     }
 
-    fn eat_optional_type_len(&mut self) -> Result<()> {
-        if self.consume_if(&Token::LParen) {
-            match self.bump() {
-                Some(Token::Int(_)) => {}
-                other => {
-                    return Err(self.err(format!("expected type length integer, found {other:?}")));
-                }
-            }
-            self.expect(&Token::RParen)?;
+    fn parse_optional_type_len(&mut self, type_label: &str) -> Result<Option<u32>> {
+        if !self.consume_if(&Token::LParen) {
+            return Ok(None);
         }
-        Ok(())
+        let neg = self.consume_if(&Token::Minus);
+        let mag = match self.bump() {
+            Some(Token::Int(v)) => v,
+            other => {
+                return Err(self.err(format!("expected type length integer, found {other:?}")));
+            }
+        };
+        self.expect(&Token::RParen)?;
+        if type_label == "timestamp" {
+            if neg || mag > 6 {
+                return Err(Error::InvalidParameterValue {
+                    message: format!(
+                        "TIMESTAMP({}{mag}): precision must be 0..=6",
+                        if neg { "-" } else { "" }
+                    ),
+                });
+            }
+            return Ok(Some(mag as u32));
+        }
+        if neg || mag == 0 || mag > u64::from(u32::MAX) {
+            return Err(Error::InvalidParameterValue {
+                message: format!(
+                    "length for type {type_label} must be at least 1 (got {}{mag})",
+                    if neg { "-" } else { "" }
+                ),
+            });
+        }
+        Ok(Some(mag as u32))
     }
 
     fn parse_expr(&mut self) -> Result<SqlExpr> {
@@ -2887,7 +2951,7 @@ impl<'a> Parser<'a> {
                         args: vec![lhs],
                     };
                 } else {
-                    let data_type = self.parse_data_type()?;
+                    let (data_type, bound) = self.parse_data_type_with_bound()?;
                     let is_array = if self.consume_if(&Token::LBracket) {
                         self.expect(&Token::RBracket)?;
                         true
@@ -2897,6 +2961,7 @@ impl<'a> Parser<'a> {
                     lhs = SqlExpr::Cast {
                         expr: Box::new(lhs),
                         data_type: if is_array { DataType::Text } else { data_type },
+                        bound: if is_array { None } else { bound },
                     };
                 }
             } else if self.consume_if(&Token::LBracket) {
@@ -3034,7 +3099,7 @@ impl<'a> Parser<'a> {
         if let Some(dec) = self.try_take_decimal_text()
             && self.eat_kw("AS")
         {
-            let data_type = self.parse_data_type()?;
+            let (data_type, bound) = self.parse_data_type_with_bound()?;
             self.expect(&Token::RParen)?;
             if let Some(val) = data_type.parse_decimal_literal(&dec)? {
                 return Ok(SqlExpr::Literal(val));
@@ -3045,6 +3110,7 @@ impl<'a> Parser<'a> {
             return Ok(SqlExpr::Cast {
                 expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
                 data_type,
+                bound,
             });
         }
         self.pos = save;
@@ -3057,7 +3123,7 @@ impl<'a> Parser<'a> {
                     self.tokens.get(self.pos + 2),
                     Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
                 ));
-        let data_type = self.parse_data_type()?;
+        let (data_type, bound) = self.parse_data_type_with_bound()?;
         self.expect(&Token::RParen)?;
         if is_regclass {
             return Ok(SqlExpr::Func {
@@ -3068,6 +3134,7 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Cast {
             expr: Box::new(expr),
             data_type,
+            bound,
         })
     }
 

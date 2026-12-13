@@ -229,7 +229,7 @@ fn phase44_update_arithmetic_expressions() {
         &engine,
         "CREATE TABLE accounts (
             id INT PRIMARY KEY,
-            balance INT,
+            balance BIGINT,
             bonus INT,
             rate DOUBLE
         )",
@@ -4000,4 +4000,348 @@ fn wide_decimal_128bit_precision_across_storage_indexes_aggregates_and_reopen() 
         fmt_dec(&grouped[1][2]),
         "40000000000000000000000000000000000000"
     );
+}
+
+#[test]
+fn type_bounds_enforced_across_dml_ddl_truncate_and_reopen() {
+    use rizzdb_txn::RowStorage;
+
+    for (idx, storage) in [RowStorage::Lsm, RowStorage::Column]
+        .into_iter()
+        .enumerate()
+    {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(6200 + idx as u64));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+
+        // Invalid type lengths and out-of-range defaults fail at CREATE TABLE time.
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad1 (id INT PRIMARY KEY, s VARCHAR(0))"
+            ),
+            Err(Error::InvalidParameterValue { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "CREATE TABLE bad2 (id INT PRIMARY KEY, s CHAR(0))"),
+            Err(Error::InvalidParameterValue { .. })
+        ));
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad3 (id INT PRIMARY KEY, s SMALLINT DEFAULT 40000)"
+            ),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad4 (id INT PRIMARY KEY, s VARCHAR(3) DEFAULT 'abcd')"
+            ),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE tb (
+                id SMALLINT PRIMARY KEY,
+                n INT DEFAULT 42,
+                vc VARCHAR(5) DEFAULT 'abc',
+                ch CHAR(3) DEFAULT 'x'
+            )",
+        )
+        .unwrap();
+
+        // Valid boundaries, trailing ASCII space trimming, and CHAR(3) blank-padding.
+        execute_sql(
+            &engine,
+            "INSERT INTO tb (id, n, vc, ch) VALUES
+                (-32768, -2147483648, 'hello   ', 'a'),
+                (32767, 2147483647, 'ééééé', 'ab   ')",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO tb (id) VALUES (1)").unwrap();
+
+        assert_eq!(
+            query_rows(&engine, "SELECT id, n, vc, ch FROM tb ORDER BY id"),
+            vec![
+                vec![
+                    Value::Int64(-32768),
+                    Value::Int64(-2_147_483_648),
+                    Value::text("hello"),
+                    Value::text("a  "),
+                ],
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(42),
+                    Value::text("abc"),
+                    Value::text("x  "),
+                ],
+                vec![
+                    Value::Int64(32767),
+                    Value::Int64(2_147_483_647),
+                    Value::text("ééééé"),
+                    Value::text("ab "),
+                ],
+            ]
+        );
+
+        // Out-of-range / too-long INSERTs fail cleanly.
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id) VALUES (32768)"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id) VALUES (-32769)"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id, n) VALUES (2, 2147483648)"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id, n) VALUES (2, -2147483649)"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id, vc) VALUES (2, 'abcdef')"),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id, vc) VALUES (2, 'éééééé')"),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "INSERT INTO tb (id, ch) VALUES (2, 'abcd')"),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+
+        // UPDATE enforces bounds and pads CHAR(3).
+        assert!(matches!(
+            execute_sql(&engine, "UPDATE tb SET n = 3000000000 WHERE id = 1"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "UPDATE tb SET vc = 'toolong' WHERE id = 1"),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "UPDATE tb SET ch = 'toolong' WHERE id = 1"),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+        execute_sql(&engine, "UPDATE tb SET ch = 'z' WHERE id = 1").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT ch FROM tb WHERE id = 1"),
+            vec![vec![Value::text("z  ")]]
+        );
+
+        // Explicit CAST truncates VARCHAR/CHAR, pads CHAR, and checks SMALLINT/INT range.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT 'abcdef'::varchar(3), 'a'::char(4), 'abcdef'::char(4), 32767::smallint"
+            ),
+            vec![vec![
+                Value::text("abc"),
+                Value::text("a   "),
+                Value::text("abcd"),
+                Value::Int64(32767),
+            ]]
+        );
+        assert!(matches!(
+            execute_sql(&engine, "SELECT 40000::smallint"),
+            Err(Error::NumericOverflow)
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "SELECT 3000000000::int"),
+            Err(Error::NumericOverflow)
+        ));
+
+        // ALTER TABLE ADD COLUMN with bounds rejects bad defaults and enforces bounds.
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "ALTER TABLE tb ADD COLUMN bad SMALLINT DEFAULT 40000"
+            ),
+            Err(Error::NumericOverflow)
+        ));
+        execute_sql(&engine, "ALTER TABLE tb ADD COLUMN tag CHAR(2) DEFAULT 'q'").unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT tag FROM tb WHERE id = 1"),
+            vec![vec![Value::text("q ")]]
+        );
+        assert!(matches!(
+            execute_sql(&engine, "UPDATE tb SET tag = 'xyz' WHERE id = 1"),
+            Err(Error::StringDataRightTruncation { .. })
+        ));
+
+        // information_schema.columns reflects declared SQL types & character_maximum_length.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT column_name, data_type, character_maximum_length, numeric_precision
+                 FROM information_schema.columns
+                 WHERE table_name = 'tb'
+                 ORDER BY ordinal_position"
+            ),
+            vec![
+                vec![
+                    Value::text("id"),
+                    Value::text("smallint"),
+                    Value::Null,
+                    Value::Int64(16),
+                ],
+                vec![
+                    Value::text("n"),
+                    Value::text("integer"),
+                    Value::Null,
+                    Value::Int64(32),
+                ],
+                vec![
+                    Value::text("vc"),
+                    Value::text("character varying"),
+                    Value::Int64(5),
+                    Value::Null,
+                ],
+                vec![
+                    Value::text("ch"),
+                    Value::text("character"),
+                    Value::Int64(3),
+                    Value::Null,
+                ],
+                vec![
+                    Value::text("tag"),
+                    Value::text("character"),
+                    Value::Int64(2),
+                    Value::Null,
+                ],
+            ]
+        );
+
+        let verify_bounds = |eng: &Engine, stage: &str| {
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO tb (id) VALUES (32768)"),
+                    Err(Error::NumericOverflow)
+                ),
+                "[{storage:?} {stage}] SMALLINT bound lost"
+            );
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO tb (id, n) VALUES (9, 3000000000)"),
+                    Err(Error::NumericOverflow)
+                ),
+                "[{storage:?} {stage}] INT bound lost"
+            );
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO tb (id, vc) VALUES (9, 'abcdef')"),
+                    Err(Error::StringDataRightTruncation { .. })
+                ),
+                "[{storage:?} {stage}] VARCHAR bound lost"
+            );
+            assert!(
+                matches!(
+                    execute_sql(eng, "INSERT INTO tb (id, tag) VALUES (9, 'xyz')"),
+                    Err(Error::StringDataRightTruncation { .. })
+                ),
+                "[{storage:?} {stage}] ALTER ADD COLUMN CHAR bound lost"
+            );
+        };
+
+        // Bounds survive WAL reopen, checkpoint reopen, and TRUNCATE + reopen.
+        drop(engine);
+        let wal_reopen = Engine::open(Arc::clone(&vfs), cfg.clone()).unwrap();
+        verify_bounds(&wal_reopen, "wal-reopen");
+
+        wal_reopen.checkpoint_flushing().unwrap();
+        drop(wal_reopen);
+        let ckpt_reopen = Engine::open(Arc::clone(&vfs), cfg.clone()).unwrap();
+        verify_bounds(&ckpt_reopen, "ckpt-reopen");
+
+        execute_sql(&ckpt_reopen, "TRUNCATE TABLE tb").unwrap();
+        verify_bounds(&ckpt_reopen, "post-truncate");
+        drop(ckpt_reopen);
+        let trunc_reopen = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        verify_bounds(&trunc_reopen, "post-truncate-reopen");
+    }
+}
+
+#[test]
+fn identifier_case_folding_matches_postgresql() {
+    let vfs = Arc::new(SimVfs::new(6210));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // Unquoted identifiers fold to lowercase across DDL, DML, indexes, and aliases.
+    execute_sql(
+        &engine,
+        "CREATE TABLE Foo (ID INT PRIMARY KEY, Val TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO FOO (id, VAL) VALUES (1, 'one')").unwrap();
+    execute_sql(&engine, "INSERT INTO foo (ID, val) VALUES (2, 'two')").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, val FROM Foo ORDER BY ID"),
+        vec![
+            vec![Value::Int64(1), Value::text("one")],
+            vec![Value::Int64(2), Value::text("two")],
+        ]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT F.ID, f.VAL FROM FOO AS F ORDER BY f.id"),
+        vec![
+            vec![Value::Int64(1), Value::text("one")],
+            vec![Value::Int64(2), Value::text("two")],
+        ]
+    );
+
+    // Double-quoted uppercase identifiers do NOT match folded lowercase catalog names.
+    assert!(matches!(
+        execute_sql(&engine, r#"SELECT * FROM "Foo""#),
+        Err(Error::UnknownTableName { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, r#"SELECT "ID" FROM foo"#),
+        Err(Error::UnknownColumnName { .. })
+    ));
+
+    // Double-quoted mixed-case tables and columns preserve exact case and coexist with lowercase.
+    execute_sql(
+        &engine,
+        r#"CREATE TABLE "Mixed" ("Col" INT PRIMARY KEY, col INT, "Val" TEXT)"#,
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        r#"INSERT INTO "Mixed" ("Col", col, "Val") VALUES (10, 20, 'hi')"#,
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, r#"SELECT "Col", col, COL, "Val" FROM "Mixed""#),
+        vec![vec![
+            Value::Int64(10),
+            Value::Int64(20),
+            Value::Int64(20),
+            Value::text("hi"),
+        ]]
+    );
+    assert!(matches!(
+        execute_sql(&engine, r#"SELECT * FROM mixed"#),
+        Err(Error::UnknownTableName { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, r#"SELECT val FROM "Mixed""#),
+        Err(Error::UnknownColumnName { .. })
+    ));
+
+    // Index names follow the exact same folding rules.
+    execute_sql(&engine, "CREATE INDEX Idx_Foo_Val ON Foo (Val)").unwrap();
+    assert!(matches!(
+        execute_sql(&engine, r#"DROP INDEX "Idx_Foo_Val""#),
+        Err(Error::UnknownIndex { .. } | Error::InvalidQuery { .. })
+    ));
+    execute_sql(&engine, "DROP INDEX idx_foo_val").unwrap();
 }

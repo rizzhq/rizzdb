@@ -31,16 +31,11 @@ fn value_type(v: &Value) -> Option<DataType> {
 
 fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeCol> {
     if let Some(q) = &r.table {
-        return scope.iter().find(|c| {
-            c.qualifier
-                .as_deref()
-                .is_some_and(|cq| cq.eq_ignore_ascii_case(q))
-                && c.name.eq_ignore_ascii_case(&r.column)
-        });
+        return scope
+            .iter()
+            .find(|c| c.qualifier.as_deref() == Some(q.as_str()) && c.name == r.column);
     }
-    scope
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(&r.column))
+    scope.iter().find(|c| c.name == r.column)
 }
 
 fn table_scope_cols(
@@ -516,11 +511,7 @@ fn describe_table_ref(
             })
             .collect());
     }
-    if let Some((_, cte_cols)) = ctes
-        .iter()
-        .rev()
-        .find(|(n, _)| n.eq_ignore_ascii_case(&tref.name))
-    {
+    if let Some((_, cte_cols)) = ctes.iter().rev().find(|(n, _)| *n == tref.name) {
         return Ok(cte_cols
             .iter()
             .map(|(name, data_type)| ScopeCol {
@@ -560,10 +551,7 @@ fn describe_select(
         let right = describe_table_ref(reader, &j.table, &ctes, params)?;
         if j.natural {
             for rc in right {
-                if !scope
-                    .iter()
-                    .any(|lc| lc.name.eq_ignore_ascii_case(&rc.name))
-                {
+                if !scope.iter().any(|lc| lc.name == rc.name) {
                     scope.push(rc);
                 }
             }
@@ -674,11 +662,9 @@ fn agg_fn_name(func: AggFunc) -> &'static str {
     }
 }
 
-/// Resolves a live column name ASCII case-insensitively on `def`.
+/// Resolves a live column name on `def` using exact post-folding PostgreSQL identity.
 fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::ColumnId> {
-    def.live_columns()
-        .find(|(_, col)| col.name.eq_ignore_ascii_case(name))
-        .map(|(id, _)| id)
+    def.live_column_named(name)
 }
 
 /// Describes the output column names and types for a DML `RETURNING <items>` clause against `def`,
@@ -819,7 +805,7 @@ pub fn describe_stmt_with_hints(
             {
                 let mut scope = table_scope_cols(reader, table, Some(table.clone()))?;
                 scope.extend(def.live_columns().map(|(_, col)| ScopeCol {
-                    qualifier: Some("EXCLUDED".to_owned()),
+                    qualifier: Some("excluded".to_owned()),
                     name: col.name.clone(),
                     data_type: col.data_type,
                 }));
@@ -951,14 +937,10 @@ pub fn rewrite_json_dot_paths(
         let Some(prefix) = &c.table else {
             return false;
         };
-        if qualifiers.iter().any(|q| q.eq_ignore_ascii_case(prefix)) {
+        if qualifiers.iter().any(|q| q == prefix) {
             return false;
         }
-        json_cols
-            .iter()
-            .filter(|jc| jc.eq_ignore_ascii_case(prefix))
-            .count()
-            == 1
+        json_cols.iter().filter(|jc| *jc == prefix).count() == 1
     };
 
     let mut changed = false;
@@ -1075,9 +1057,14 @@ pub fn rewrite_json_dot_paths(
                         .collect(),
                 }
             }
-            SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+            SqlExpr::Cast {
+                expr,
+                data_type,
+                bound,
+            } => SqlExpr::Cast {
                 expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
                 data_type: *data_type,
+                bound: *bound,
             },
             SqlExpr::InSet {
                 expr,

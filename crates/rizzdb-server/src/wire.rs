@@ -726,10 +726,20 @@ pub(crate) fn write_row_view(
 
 pub(crate) fn sqlstate(err: &Error) -> &'static str {
     match err {
-        Error::UnknownTableName { .. } => "42P01",
+        Error::UnknownTableName { .. } | Error::UnknownTable { .. } => "42P01",
         Error::UnknownColumnName { .. } => "42703",
+        Error::UnknownIndex { .. } => "42704",
         Error::TableExists { .. } => "42P07",
-        Error::InvalidQuery { .. } => "42601",
+        Error::InvalidQuery { message } => {
+            if message.contains("duplicate column") {
+                "42701"
+            } else {
+                "42601"
+            }
+        }
+        Error::ArityMismatch { .. } => "42601",
+        Error::TypeMismatch { .. } => "42804",
+        Error::StringDataRightTruncation { .. } => "22001",
         Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
         Error::NumericOverflow => "22003",
         Error::InvalidDatetimeFormat { .. } => "22007",
@@ -747,11 +757,28 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::CardinalityViolation { .. } => "21000",
         Error::InvalidSavepoint { .. } => "3B001",
         Error::NoActiveTransaction => "25P01",
+        Error::ReadOnlyTransaction => "25006",
+        Error::ColumnInUse { .. } => "2BP01",
+        Error::InvalidSchema { message } => {
+            if message.contains("CHECK constraint")
+                || message.contains("depends on")
+                || message.contains("references")
+                || message.contains("referenced")
+            {
+                "2BP01"
+            } else if message.contains("duplicate column") || message.contains("empty or taken") {
+                "42701"
+            } else {
+                "42P16"
+            }
+        }
+        Error::PrimaryKeyChanged { .. } | Error::Unsupported { .. } => "0A000",
         Error::WriteConflict { .. } | Error::SchemaChanged { .. } => "40001",
         Error::MemoryBudgetExceeded { .. } => "53200",
+        Error::TransactionTooLarge { .. } => "54000",
+        Error::WriteStalled { .. } => "53000",
         Error::QueryCancelled { .. } => "57014",
         Error::PermissionDenied { .. } => "42501",
-        Error::Unsupported { .. } => "0A000",
         _ => "XX000",
     }
 }
@@ -812,6 +839,76 @@ mod tests {
                 message: "sqrt(-1)".to_owned()
             }),
             "2201F"
+        );
+        assert_eq!(
+            sqlstate(&Error::StringDataRightTruncation {
+                message: "value too long for type character varying(3)".to_owned()
+            }),
+            "22001"
+        );
+        assert_eq!(
+            sqlstate(&Error::UnknownTable {
+                table: rizzdb_core::TableId::new(1),
+            }),
+            "42P01"
+        );
+        assert_eq!(
+            sqlstate(&Error::UnknownIndex {
+                index: rizzdb_core::IndexId::new(1),
+            }),
+            "42704"
+        );
+        assert_eq!(
+            sqlstate(&Error::ArityMismatch {
+                expected: 2,
+                actual: 3,
+            }),
+            "42601"
+        );
+        assert_eq!(
+            sqlstate(&Error::TypeMismatch {
+                column: rizzdb_core::ColumnId::new(0),
+            }),
+            "42804"
+        );
+        assert_eq!(sqlstate(&Error::ReadOnlyTransaction), "25006");
+        assert_eq!(
+            sqlstate(&Error::ColumnInUse {
+                table: rizzdb_core::TableId::new(1),
+                column: rizzdb_core::ColumnId::new(1),
+            }),
+            "2BP01"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidSchema {
+                message: "duplicate column 'a'".to_owned(),
+            }),
+            "42701"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidSchema {
+                message: "column referenced by CHECK constraint".to_owned(),
+            }),
+            "2BP01"
+        );
+        assert_eq!(
+            sqlstate(&Error::PrimaryKeyChanged {
+                table: rizzdb_core::TableId::new(1),
+                row: rizzdb_core::RowId::new(1),
+            }),
+            "0A000"
+        );
+        assert_eq!(
+            sqlstate(&Error::TransactionTooLarge { size: 20_000_000 }),
+            "54000"
+        );
+        assert_eq!(
+            sqlstate(&Error::WriteStalled {
+                table: rizzdb_core::TableId::new(1),
+                reason: "l0".to_owned(),
+                cause: None,
+            }),
+            "53000"
         );
     }
 }

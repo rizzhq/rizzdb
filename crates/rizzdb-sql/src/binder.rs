@@ -55,9 +55,9 @@ impl BindScope {
             .cols
             .iter()
             .filter(|c| {
-                c.name.eq_ignore_ascii_case(&r.column)
+                c.name == r.column
                     && match &r.table {
-                        Some(t) => c.qualifier.eq_ignore_ascii_case(t),
+                        Some(t) => c.qualifier == *t,
                         None => !c.natural_shadow,
                     }
             })
@@ -122,7 +122,7 @@ fn bind_having_expr(
                 let matches: Vec<usize> = output_meta
                     .iter()
                     .enumerate()
-                    .filter(|(_, (name, _, _))| name.eq_ignore_ascii_case(&r.column))
+                    .filter(|(_, (name, _, _))| *name == r.column)
                     .map(|(i, _)| i)
                     .collect();
                 if let [idx] = matches.as_slice() {
@@ -291,21 +291,31 @@ where
                 il
             }
         }
-        SqlExpr::Cast { expr, data_type } => {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => {
             if let SqlExpr::Literal(v) = expr.as_ref() {
-                if *v == Value::Null {
-                    BoundExpr::Literal(Value::Null)
+                let casted = if *v == Value::Null {
+                    Value::Null
                 } else if data_type.admits(v) {
-                    BoundExpr::Literal(v.clone())
+                    v.clone()
                 } else if let Value::Text(s) = v {
-                    BoundExpr::Literal(data_type.parse_assignment_value(s.trim())?)
+                    data_type.parse_assignment_value(s.trim())?
                 } else if let Some(res) = v.try_cast_special(*data_type) {
-                    BoundExpr::Literal(res?)
+                    res?
                 } else if let Ok(casted) = v.clone().coerce_to_type(*data_type) {
-                    BoundExpr::Literal(casted)
+                    casted
                 } else {
                     return Err(invalid(format!("cannot cast {v:?} to {data_type:?}")));
-                }
+                };
+                let bounded = if let Some(b) = bound {
+                    b.enforce_cast(casted)?
+                } else {
+                    casted
+                };
+                BoundExpr::Literal(bounded)
             } else {
                 return Err(invalid(
                     "arithmetic, CASE, scalar functions, CAST, and subqueries are not supported in this clause",
@@ -366,7 +376,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                 let left_matches: Vec<&ScopeCol> = scope
                     .cols
                     .iter()
-                    .filter(|lc| !lc.natural_shadow && lc.name.eq_ignore_ascii_case(&rc.name))
+                    .filter(|lc| !lc.natural_shadow && lc.name == rc.name)
                     .collect();
                 match left_matches.as_slice() {
                     [] => {}
@@ -565,10 +575,11 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                         .iter()
                         .enumerate()
                         .filter(|(_, (name, qual, _))| {
-                            name.eq_ignore_ascii_case(&col.column)
-                                && col.table.as_ref().is_none_or(|t| {
-                                    qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
-                                })
+                            *name == col.column
+                                && col
+                                    .table
+                                    .as_ref()
+                                    .is_none_or(|t| qual.as_deref() == Some(t.as_str()))
                         })
                         .map(|(i, _)| i)
                         .collect();
@@ -579,10 +590,11 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, (_, name, qual, _))| {
-                                    name.eq_ignore_ascii_case(&col.column)
-                                        && col.table.as_ref().is_none_or(|t| {
-                                            qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
-                                        })
+                                    *name == col.column
+                                        && col
+                                            .table
+                                            .as_ref()
+                                            .is_none_or(|t| qual.as_deref() == Some(t.as_str()))
                                 })
                                 .map(|(i, _)| i)
                                 .collect();
@@ -803,10 +815,11 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                     .iter()
                     .enumerate()
                     .filter(|(_, (name, qual, _))| {
-                        name.eq_ignore_ascii_case(&col.column)
-                            && col.table.as_ref().is_none_or(|t| {
-                                qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
-                            })
+                        *name == col.column
+                            && col
+                                .table
+                                .as_ref()
+                                .is_none_or(|t| qual.as_deref() == Some(t.as_str()))
                     })
                     .map(|(i, _)| i)
                     .collect();

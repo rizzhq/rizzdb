@@ -129,15 +129,12 @@ fn resolve_named_fts_index<'a>(
     indexes: &'a [IndexDef],
     name: &str,
 ) -> Result<&'a IndexDef> {
-    let idx = indexes
-        .iter()
-        .find(|i| i.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| {
-            invalid(format!(
-                "unknown FULLTEXT index {name:?} on table {:?}",
-                def.name
-            ))
-        })?;
+    let idx = indexes.iter().find(|i| i.name == name).ok_or_else(|| {
+        invalid(format!(
+            "unknown FULLTEXT index {name:?} on table {:?}",
+            def.name
+        ))
+    })?;
     if !idx.is_fulltext() {
         return Err(invalid(format!(
             "index {:?} on table {:?} is not a FULLTEXT index",
@@ -520,8 +517,7 @@ impl FtsSelectPlan {
 
 fn resolve_table_col(col: &ColRef, def: &TableDef, qualifier: &str) -> Option<ColumnId> {
     if let Some(t) = &col.table
-        && !t.eq_ignore_ascii_case(qualifier)
-        && !t.eq_ignore_ascii_case(&def.name)
+        && t != qualifier
     {
         return None;
     }
@@ -600,7 +596,7 @@ fn resolve_tie_keys(
                     let matches: Vec<usize> = expanded
                         .iter()
                         .enumerate()
-                        .filter(|(_, (n, _))| n.eq_ignore_ascii_case(&col.column))
+                        .filter(|(_, (n, _))| *n == col.column)
                         .map(|(i, _)| i)
                         .collect();
                     match matches.as_slice() {
@@ -692,7 +688,7 @@ fn order_matches_bm25_desc(
         OrderTarget::Expr(e) => check_expr(e),
         OrderTarget::Col(c) if c.table.is_none() => {
             select.items.iter().enumerate().any(|(i, item)| {
-                select_item_name(item, i).eq_ignore_ascii_case(&c.column)
+                select_item_name(item, i) == c.column
                     && matches!(item, SelectItem::Expr { expr, .. } if check_expr(expr))
             })
         }
@@ -874,8 +870,7 @@ fn plan_fts_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<F
         }
         for c in &refs {
             if let Some(t) = &c.table
-                && !t.eq_ignore_ascii_case(&qualifier)
-                && !t.eq_ignore_ascii_case(&def.name)
+                && t != &qualifier
             {
                 return Err(invalid(format!("unknown table qualifier {t:?}")));
             }

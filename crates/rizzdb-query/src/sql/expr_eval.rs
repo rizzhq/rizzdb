@@ -417,9 +417,18 @@ pub(super) fn eval_sql_expr_with(
         SqlExpr::Func { name, args } => {
             eval_scalar_func(name, args, resolve_col, resolve_agg, resolve_group)
         }
-        SqlExpr::Cast { expr, data_type } => {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => {
             let v = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
-            eval_cast(v, *data_type)
+            let casted = eval_cast(v, *data_type)?;
+            if let Some(b) = bound {
+                b.enforce_cast(casted)
+            } else {
+                Ok(casted)
+            }
         }
         SqlExpr::InSet {
             expr,
@@ -2739,7 +2748,7 @@ fn exec_agg_with_exprs(
     let all_plain_group_by = select.group_by.iter().all(|g| {
         matches!(g, SqlExpr::Column(c) if !(c.table.is_none() && select.items.iter().any(|it| matches!(
             it,
-            SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(&c.column)
+            SelectItem::Expr { alias: Some(a), .. } if *a == c.column
         ))))
     });
     if !all_plain_aggs
@@ -2824,9 +2833,7 @@ pub(super) fn expand_group_by_aliases(
                     .iter()
                     .filter(|it| match it {
                         SelectItem::Column { alias: Some(a), .. }
-                        | SelectItem::Expr { alias: Some(a), .. } => {
-                            a.eq_ignore_ascii_case(&col.column)
-                        }
+                        | SelectItem::Expr { alias: Some(a), .. } => *a == col.column,
                         _ => false,
                     })
                     .collect();
@@ -3653,7 +3660,7 @@ fn validate_grouped_expr(
                     let alias_hit = select_items
                         .iter()
                         .enumerate()
-                        .any(|(i, it)| select_item_name(it, i).eq_ignore_ascii_case(&c.column));
+                        .any(|(i, it)| select_item_name(it, i) == c.column);
                     if alias_hit {
                         return Ok(());
                     }
@@ -3664,7 +3671,7 @@ fn validate_grouped_expr(
                             SelectItem::Expr {
                                 expr,
                                 alias: Some(a)
-                            } if a.eq_ignore_ascii_case(&c.column)
+                            } if *a == c.column
                                 && effective_group_by
                                     .iter()
                                     .any(|g| group_expr_matches(expr, g))
@@ -3804,9 +3811,7 @@ pub(super) fn finish_agg_rows(
                     .iter()
                     .filter(|it| match it {
                         SelectItem::Column { alias: Some(a), .. }
-                        | SelectItem::Expr { alias: Some(a), .. } => {
-                            a.eq_ignore_ascii_case(&c.column)
-                        }
+                        | SelectItem::Expr { alias: Some(a), .. } => *a == c.column,
                         _ => false,
                     })
                     .collect();
@@ -3841,9 +3846,7 @@ pub(super) fn finish_agg_rows(
                         .filter(|it| match it {
                             SelectItem::Column { alias: Some(a), .. }
                             | SelectItem::Agg { alias: Some(a), .. }
-                            | SelectItem::Expr { alias: Some(a), .. } => {
-                                a.eq_ignore_ascii_case(&c.column)
-                            }
+                            | SelectItem::Expr { alias: Some(a), .. } => *a == c.column,
                             _ => false,
                         })
                         .collect();
@@ -4151,8 +4154,7 @@ fn collect_order_by_cols(select: &SelectStmt, out: &mut Vec<ColRef>) {
             OrderTarget::Col(col) => {
                 let matches_output = col.table.is_none()
                     && select.items.iter().any(|it| {
-                        select_item_output_name(it)
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&col.column))
+                        select_item_output_name(it).is_some_and(|name| name == col.column)
                     });
                 if !matches_output {
                     out.push(col.clone());
@@ -4194,11 +4196,7 @@ pub(super) fn build_scan_schema(
                     .map_or_else(|| jc.table.name.clone(), |(_, tbl)| tbl.to_owned())
             });
             for (_, col) in rdef.live_columns() {
-                if jc.natural
-                    && schema
-                        .iter()
-                        .any(|(_, name, _)| name.eq_ignore_ascii_case(&col.name))
-                {
+                if jc.natural && schema.iter().any(|(_, name, _)| *name == col.name) {
                     continue;
                 }
                 schema.push((rq.clone(), col.name.clone(), col.data_type));
@@ -4211,11 +4209,7 @@ pub(super) fn build_scan_schema(
 fn resolve_col_in_schema(c: &ColRef, schema: &[(String, String, DataType)]) -> Option<usize> {
     let mut found = None;
     for (i, (qual, name, _)) in schema.iter().enumerate() {
-        if name.eq_ignore_ascii_case(&c.column)
-            && c.table
-                .as_ref()
-                .is_none_or(|t| qual.eq_ignore_ascii_case(t))
-        {
+        if *name == c.column && c.table.as_ref().is_none_or(|t| qual == t) {
             if found.is_some() {
                 return None;
             }
@@ -4342,8 +4336,7 @@ fn try_push_order_limit(
                         .items
                         .iter()
                         .filter(|it| {
-                            select_item_output_name(it)
-                                .is_some_and(|name| name.eq_ignore_ascii_case(&col.column))
+                            select_item_output_name(it).is_some_and(|name| name == col.column)
                         })
                         .collect();
                     match matches.as_slice() {
@@ -4382,9 +4375,9 @@ pub(super) fn resolve_col_in_meta(
 ) -> Result<usize> {
     let mut found: Option<usize> = None;
     for (i, (name, _)) in cols.iter().enumerate() {
-        if name.eq_ignore_ascii_case(&c.column)
+        if *name == c.column
             && match &c.table {
-                Some(t) => quals.get(i).is_some_and(|q| q.eq_ignore_ascii_case(t)),
+                Some(t) => quals.get(i).is_some_and(|q| q == t),
                 None => true,
             }
         {
@@ -4400,11 +4393,11 @@ pub(super) fn resolve_col_in_meta(
 }
 
 pub(super) fn col_ref_matches(a: &ColRef, b: &ColRef) -> bool {
-    if !a.column.eq_ignore_ascii_case(&b.column) {
+    if a.column != b.column {
         return false;
     }
     match (&a.table, &b.table) {
-        (Some(ta), Some(tb)) => ta.eq_ignore_ascii_case(tb),
+        (Some(ta), Some(tb)) => ta == tb,
         _ => true,
     }
 }
@@ -4475,7 +4468,7 @@ pub(super) fn eval_row_order_keys(
                     let matches: Vec<usize> = meta
                         .iter()
                         .enumerate()
-                        .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&col.column))
+                        .filter(|(_, (name, _))| *name == col.column)
                         .map(|(i, _)| i)
                         .collect();
                     match matches.as_slice() {
@@ -4672,7 +4665,7 @@ pub(super) fn apply_post_ops_with_keys(
                         let matches: Vec<usize> = meta
                             .iter()
                             .enumerate()
-                            .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&col.column))
+                            .filter(|(_, (name, _))| *name == col.column)
                             .map(|(i, _)| i)
                             .collect();
                         match matches.as_slice() {

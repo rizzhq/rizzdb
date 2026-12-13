@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use rizzdb_core::{
-    CatalogVersion, CheckConstraint, Column, ColumnDef, ColumnId, DataType, Date, Decimal, F64,
-    IndexDef, IndexId, IndexKind, Json, MAX_KEY_COLUMNS, Physical, Row, RowId, SchemaChange,
-    TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp, TimestampMicros,
-    TxnId, Value, ValueRange,
+    CatalogVersion, CheckConstraint, Column, ColumnDef, ColumnId, ColumnTypeBound, DataType, Date,
+    Decimal, F64, IndexDef, IndexId, IndexKind, Json, MAX_KEY_COLUMNS, Physical, Row, RowId,
+    SchemaChange, TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp,
+    TimestampMicros, TxnId, Value, ValueRange,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -51,6 +51,11 @@ pub const CATALOG_KIND_VERSION_6: u8 = 6;
 /// (such as `DROP TABLE` with indexes, `TRUNCATE`, or transactional DDL) in one WAL frame.
 /// Written only for `Batch`, keeping v1–v6 records byte-identical.
 pub const CATALOG_KIND_VERSION_7: u8 = 7;
+/// Version 8 of the catalog record kind (ADR-0056 amendment): extends `TableConstraints` with
+/// persisted [`ColumnTypeBound`] entries (`type_bounds`) and adds change tag 13
+/// (`SchemaChange::AddColumnBounded`). Written only when a record carries column type bounds,
+/// keeping v1–v7 records byte-identical.
+pub const CATALOG_KIND_VERSION_8: u8 = 8;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -72,6 +77,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_5
                     | CATALOG_KIND_VERSION_6
                     | CATALOG_KIND_VERSION_7
+                    | CATALOG_KIND_VERSION_8
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }
@@ -1268,6 +1274,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let has_type_bounds = catalog_change_has_type_bounds(&c.change);
             let is_batch = matches!(&c.change, CatalogChange::Batch(_));
             let with_indexes = matches!(&c.change, CatalogChange::CreateTableWithIndexes { .. });
             let keyless = matches!(
@@ -1281,7 +1288,9 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            let kind_version = if is_batch {
+            let kind_version = if has_type_bounds {
+                CATALOG_KIND_VERSION_8
+            } else if is_batch {
                 CATALOG_KIND_VERSION_7
             } else if with_indexes {
                 CATALOG_KIND_VERSION_6
@@ -1304,7 +1313,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                     w.u8(12);
                     w.len(ops.len());
                     for op in ops {
-                        put_single_catalog_change(&mut w, op, CATALOG_KIND_VERSION_7);
+                        put_single_catalog_change(&mut w, op, kind_version);
                     }
                 }
                 single => put_single_catalog_change(&mut w, single, kind_version),
@@ -1314,17 +1323,65 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
     w.into_bytes()
 }
 
+fn catalog_change_has_type_bounds(change: &CatalogChange) -> bool {
+    match change {
+        CatalogChange::CreateTable(d) => !d.constraints.type_bounds.is_empty(),
+        CatalogChange::CreateTableWithIndexes { table, .. } => {
+            !table.constraints.type_bounds.is_empty()
+        }
+        CatalogChange::AlterTable {
+            change: SchemaChange::AddColumnBounded { .. },
+            ..
+        } => true,
+        CatalogChange::Batch(ops) => ops.iter().any(catalog_change_has_type_bounds),
+        _ => false,
+    }
+}
+
+fn put_column_type_bound(w: &mut Writer, bound: ColumnTypeBound) {
+    w.u8(bound.tag());
+    match bound {
+        ColumnTypeBound::SmallInt | ColumnTypeBound::Int => {}
+        ColumnTypeBound::Varchar(n) | ColumnTypeBound::Char(n) => w.u32(n),
+    }
+}
+
+fn get_column_type_bound(r: &mut Reader<'_>) -> DecodeResult<ColumnTypeBound> {
+    match r.u8()? {
+        1 => Ok(ColumnTypeBound::SmallInt),
+        2 => Ok(ColumnTypeBound::Int),
+        3 => {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err("varchar type bound length must be >= 1".to_owned());
+            }
+            Ok(ColumnTypeBound::Varchar(n))
+        }
+        4 => {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err("char type bound length must be >= 1".to_owned());
+            }
+            Ok(ColumnTypeBound::Char(n))
+        }
+        t => Err(format!("invalid column type bound tag {t}")),
+    }
+}
+
 fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_version: u8) {
     match change {
         CatalogChange::CreateTable(def) => {
             w.u8(0);
             put_table_def(w, def);
-            if kind_version >= CATALOG_KIND_VERSION_4 {
+            if kind_version >= CATALOG_KIND_VERSION_8 {
                 w.u8(storage_tag(def.storage));
-                put_table_constraints(w, &def.constraints, true);
+                put_table_constraints(w, &def.constraints, true, true);
+            } else if kind_version >= CATALOG_KIND_VERSION_4 {
+                w.u8(storage_tag(def.storage));
+                put_table_constraints(w, &def.constraints, true, false);
             } else if kind_version >= CATALOG_KIND_VERSION_3 {
                 w.u8(storage_tag(def.storage));
-                put_table_constraints(w, &def.constraints, false);
+                put_table_constraints(w, &def.constraints, false, false);
             } else if kind_version >= CATALOG_KIND_VERSION_2 {
                 w.u8(storage_tag(def.storage));
             }
@@ -1333,7 +1390,12 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
             w.u8(11);
             put_table_def(w, table);
             w.u8(storage_tag(table.storage));
-            put_table_constraints(w, &table.constraints, true);
+            put_table_constraints(
+                w,
+                &table.constraints,
+                true,
+                kind_version >= CATALOG_KIND_VERSION_8,
+            );
             w.len(indexes.len());
             for idx in indexes {
                 put_index_def(w, idx);
@@ -1351,6 +1413,19 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
                 put_data_type(w, column.data_type);
                 w.u8(u8::from(column.nullable));
                 put_value(w, default);
+            }
+            SchemaChange::AddColumnBounded {
+                column,
+                default,
+                type_bound,
+            } => {
+                w.u8(13);
+                w.u32(table.get());
+                w.str(&column.name);
+                put_data_type(w, column.data_type);
+                w.u8(u8::from(column.nullable));
+                put_value(w, default);
+                put_column_type_bound(w, *type_bound);
             }
             SchemaChange::RenameColumn { column, name } => {
                 w.u8(4);
@@ -1409,7 +1484,11 @@ fn get_single_catalog_change(
                 };
             }
             if kind_version >= CATALOG_KIND_VERSION_3 {
-                def.constraints = get_table_constraints(r, kind_version >= CATALOG_KIND_VERSION_4)?;
+                def.constraints = get_table_constraints(
+                    r,
+                    kind_version >= CATALOG_KIND_VERSION_4,
+                    kind_version >= CATALOG_KIND_VERSION_8,
+                )?;
             }
             Ok(CatalogChange::CreateTable(def))
         }
@@ -1474,7 +1553,8 @@ fn get_single_catalog_change(
                 3 => TableStorage::Column,
                 t => return Err(format!("invalid storage kind {t}")),
             };
-            table.constraints = get_table_constraints(r, true)?;
+            table.constraints =
+                get_table_constraints(r, true, kind_version >= CATALOG_KIND_VERSION_8)?;
             let n_idx = r.count(12)?;
             if n_idx == 0 {
                 return Err("CreateTableWithIndexes must include at least one index".to_owned());
@@ -1505,6 +1585,31 @@ fn get_single_catalog_change(
             }
             Ok(CatalogChange::Batch(ops))
         }
+        13 => {
+            if kind_version < CATALOG_KIND_VERSION_8 {
+                return Err(format!(
+                    "AddColumnBounded requires catalog record version {CATALOG_KIND_VERSION_8}"
+                ));
+            }
+            let table = TableId::new(r.u32()?);
+            let name = r.str()?;
+            let data_type = get_data_type(r)?;
+            let nullable = r.bool()?;
+            let default = get_value(r)?;
+            let type_bound = get_column_type_bound(r)?;
+            Ok(CatalogChange::AlterTable {
+                table,
+                change: SchemaChange::AddColumnBounded {
+                    column: ColumnDef {
+                        name,
+                        data_type,
+                        nullable,
+                    },
+                    default,
+                    type_bound,
+                },
+            })
+        }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.
         t @ (1 | 7) => Err(format!(
@@ -1514,7 +1619,12 @@ fn get_single_catalog_change(
     }
 }
 
-fn put_table_constraints(w: &mut Writer, c: &TableConstraints, include_fks: bool) {
+fn put_table_constraints(
+    w: &mut Writer,
+    c: &TableConstraints,
+    include_fks: bool,
+    include_type_bounds: bool,
+) {
     w.len(c.default_exprs.len());
     for (col, expr) in &c.default_exprs {
         w.u16(col.get());
@@ -1554,9 +1664,20 @@ fn put_table_constraints(w: &mut Writer, c: &TableConstraints, include_fks: bool
             }
         }
     }
+    if include_type_bounds {
+        w.len(c.type_bounds.len());
+        for (&col, &bound) in &c.type_bounds {
+            w.u16(col.get());
+            put_column_type_bound(w, bound);
+        }
+    }
 }
 
-fn get_table_constraints(r: &mut Reader<'_>, include_fks: bool) -> DecodeResult<TableConstraints> {
+fn get_table_constraints(
+    r: &mut Reader<'_>,
+    include_fks: bool,
+    include_type_bounds: bool,
+) -> DecodeResult<TableConstraints> {
     let n_defaults = r.count(6)?;
     let mut default_exprs = std::collections::BTreeMap::new();
     let mut prev_col: Option<ColumnId> = None;
@@ -1617,10 +1738,25 @@ fn get_table_constraints(r: &mut Reader<'_>, include_fks: bool) -> DecodeResult<
             });
         }
     }
+    let mut type_bounds = std::collections::BTreeMap::new();
+    if include_type_bounds {
+        let n_bounds = r.count(3)?;
+        let mut prev_bcol: Option<ColumnId> = None;
+        for _ in 0..n_bounds {
+            let col = ColumnId::new(r.u16()?);
+            if prev_bcol.is_some_and(|p| col <= p) {
+                return Err("type_bounds column ids not strictly ascending".to_owned());
+            }
+            prev_bcol = Some(col);
+            let bound = get_column_type_bound(r)?;
+            type_bounds.insert(col, bound);
+        }
+    }
     Ok(TableConstraints {
         default_exprs,
         checks,
         foreign_keys,
+        type_bounds,
     })
 }
 
@@ -2599,12 +2735,12 @@ mod tests {
         expected.extend_from_slice(&[3, 0, 0, 0, b'b', b'a', b'd']);
         assert_eq!(encode_record(&idx_failed), expected);
         assert_eq!(decode_record(&expected), Ok(idx_failed));
-        let mut unknown = head(13);
+        let mut unknown = head(14);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 13")
+                .contains("invalid catalog change tag 14")
         );
     }
 
@@ -3384,6 +3520,137 @@ mod tests {
         let bad_bytes = bad.into_bytes();
         assert!(get_value(&mut Reader::new(&bad_bytes)).is_err());
         assert!(skip_value(&mut Reader::new(&bad_bytes)).is_err());
+    }
+
+    #[test]
+    fn catalog_v8_type_bounds_and_add_column_bounded_roundtrip() {
+        use rizzdb_core::{ColumnTypeBound, TableConstraints};
+        use std::collections::BTreeMap;
+
+        let mut type_bounds = BTreeMap::new();
+        type_bounds.insert(ColumnId::new(0), ColumnTypeBound::SmallInt);
+        type_bounds.insert(ColumnId::new(1), ColumnTypeBound::Int);
+        type_bounds.insert(ColumnId::new(2), ColumnTypeBound::Varchar(16));
+        type_bounds.insert(ColumnId::new(3), ColumnTypeBound::Char(4));
+
+        let table = TableDef {
+            id: TableId::new(5),
+            name: "bounded".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "s".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "i".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "vc".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "ch".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: TableConstraints {
+                default_exprs: BTreeMap::new(),
+                checks: Vec::new(),
+                foreign_keys: Vec::new(),
+                type_bounds,
+            },
+        };
+
+        // CreateTable with type_bounds emits CATALOG_KIND_VERSION_8 and round-trips.
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(10),
+            catalog_version: CatalogVersion::new(2),
+            change: CatalogChange::CreateTable(table.clone()),
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_8);
+        assert_eq!(decode_record(&bytes), Ok(rec));
+
+        // CreateTable without type_bounds stays below v8 for backward compatibility.
+        let mut plain_table = table.clone();
+        plain_table.constraints.type_bounds.clear();
+        let plain_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(11),
+            catalog_version: CatalogVersion::new(3),
+            change: CatalogChange::CreateTable(plain_table),
+        });
+        let plain_bytes = encode_record(&plain_rec);
+        assert!(plain_bytes[2] < CATALOG_KIND_VERSION_8);
+        assert_eq!(decode_record(&plain_bytes), Ok(plain_rec));
+
+        // CreateTableWithIndexes + Batch carrying type_bounds also round-trip on v8.
+        let batch_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(12),
+            catalog_version: CatalogVersion::new(4),
+            change: CatalogChange::Batch(vec![
+                CatalogChange::CreateTableWithIndexes {
+                    table: table.clone(),
+                    indexes: vec![IndexDef {
+                        id: IndexId::new(1),
+                        name: "idx_bounded_i".to_owned(),
+                        table: TableId::new(5),
+                        kind: IndexKind::Ordered {
+                            columns: vec![ColumnId::new(1)],
+                            desc: vec![false],
+                            unique: true,
+                        },
+                    }],
+                },
+                CatalogChange::AlterTable {
+                    table: TableId::new(5),
+                    change: SchemaChange::AddColumnBounded {
+                        column: ColumnDef {
+                            name: "extra".to_owned(),
+                            data_type: DataType::Text,
+                            nullable: true,
+                        },
+                        default: Value::text("ok"),
+                        type_bound: ColumnTypeBound::Char(2),
+                    },
+                },
+            ]),
+        });
+        let batch_bytes = encode_record(&batch_rec);
+        assert_eq!(batch_bytes[2], CATALOG_KIND_VERSION_8);
+        assert_eq!(decode_record(&batch_bytes), Ok(batch_rec));
+
+        // Standalone AlterTable(AddColumnBounded) emits v8 and rejects truncated payloads.
+        let alter_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(13),
+            catalog_version: CatalogVersion::new(5),
+            change: CatalogChange::AlterTable {
+                table: TableId::new(5),
+                change: SchemaChange::AddColumnBounded {
+                    column: ColumnDef {
+                        name: "code".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                    },
+                    default: Value::Int64(7),
+                    type_bound: ColumnTypeBound::SmallInt,
+                },
+            },
+        });
+        let alter_bytes = encode_record(&alter_rec);
+        assert_eq!(alter_bytes[2], CATALOG_KIND_VERSION_8);
+        assert_eq!(decode_record(&alter_bytes), Ok(alter_rec));
+
+        let mut truncated = alter_bytes;
+        truncated.pop();
+        assert!(decode_record(&truncated).is_err());
     }
 
     proptest! {

@@ -3,7 +3,7 @@ id: ADR-0056
 title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
 status: accepted
 created: 2026-12-11
-issues: [ISS-fwmy, ISS-47m6, ISS-xymt, ISS-hdcn]
+issues: [ISS-fwmy, ISS-47m6, ISS-xymt, ISS-hdcn, ISS-6v2t]
 ---
 
 # ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
@@ -88,4 +88,15 @@ and explicit `NO ACTION` to `ForeignKeyAction::NoAction` (reporting `Error::Fore
 `23503`, `pg_constraint` code `'a'`), while explicit `RESTRICT` maps to
 `ForeignKeyAction::Restrict` (reporting `Error::RestrictViolation` / `23001`, `pg_constraint` code
 `'r'`). Existing v4–v6 catalog records remain readable without migration.
+
+### 2026-12-13, ISS-6v2t
+
+Extended `TableConstraints` with `type_bounds: BTreeMap<ColumnId, ColumnTypeBound>` (`SmallInt`,
+`Int`, `Varchar(u32)`, `Char(u32)`), added `SchemaChange::AddColumnBounded` (catalog change tag
+`13`), and added additive `CATALOG_KIND_VERSION_8 = 8` in `crates/rizzdb-log/src/codec.rs` while
+keeping `ColumnDef` and physical `DataType::Int64`/`DataType::Text` unchanged (records without
+type bounds remain byte-identical on `v1`–`v7`). Bounds are enforced across `INSERT`, `UPDATE`,
+`ON CONFLICT DO UPDATE`, `COPY FROM STDIN`, `DEFAULT` validation, `ALTER TABLE ADD COLUMN`,
+`CAST`, `Database::bulk_load`/`insert_rows`, `TRUNCATE TABLE`, WAL replay, and checkpoints,
+failing with `Error::NumericOverflow` (`22003`) or `Error::StringDataRightTruncation` (`22001`).
 

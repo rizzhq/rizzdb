@@ -127,8 +127,8 @@ fn joins_by_an_integer_key_equal_the_pairs_by_hand() {
     for (variant, keys) in build_keys.iter().enumerate() {
         let vfs = Arc::new(SimVfs::new(4405 + variant as u64));
         let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
-        execute_sql(&engine, "CREATE TABLE d (id INT PRIMARY KEY, k INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE d (id INT PRIMARY KEY, k BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k BIGINT)").unwrap();
         let d: Vec<(i64, Option<i64>)> = (0i64..).zip(keys.iter().copied()).collect();
         let scale = if variant == 1 { 1_000_003 } else { 1 };
         let f: Vec<(i64, Option<i64>)> = (0..400i64)

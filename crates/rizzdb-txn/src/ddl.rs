@@ -359,7 +359,26 @@ impl EngineInner {
         column: ColumnDef,
         default: Value,
     ) -> Result<(ColumnId, Timestamp)> {
-        let change = rizzdb_core::SchemaChange::AddColumn { column, default };
+        self.add_column_with_bound(table, column, default, None)
+    }
+
+    /// Adds a column to `table` with an optional persisted [`rizzdb_core::ColumnTypeBound`]
+    /// (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`; `ADR-0056` amendment).
+    pub fn add_column_with_bound(
+        &self,
+        table: TableId,
+        column: ColumnDef,
+        default: Value,
+        type_bound: Option<rizzdb_core::ColumnTypeBound>,
+    ) -> Result<(ColumnId, Timestamp)> {
+        let change = match type_bound {
+            Some(type_bound) => rizzdb_core::SchemaChange::AddColumnBounded {
+                column,
+                default,
+                type_bound,
+            },
+            None => rizzdb_core::SchemaChange::AddColumn { column, default },
+        };
         let (def, ts) = self.alter_table(table, change)?;
         let c = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("slot count fits u16"));
         Ok((c, ts))
@@ -1495,10 +1514,17 @@ impl EngineInner {
                     }
                 })
                 .collect();
+            let mut new_type_bounds = std::collections::BTreeMap::new();
+            for (&old_cid, &bound) in &old_def.constraints.type_bounds {
+                if let Some(&new_cid) = slot_map.get(&old_cid) {
+                    new_type_bounds.insert(new_cid, bound);
+                }
+            }
             let new_constraints = rizzdb_core::TableConstraints {
                 default_exprs: new_default_exprs,
                 checks: old_def.constraints.checks.clone(),
                 foreign_keys: new_foreign_keys,
+                type_bounds: new_type_bounds,
             };
 
             let new_def = TableDef {

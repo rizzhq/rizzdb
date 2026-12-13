@@ -6,7 +6,7 @@ use std::time::Duration;
 use rizzdb_core::{Error, Result, Timestamp};
 
 #[cfg(test)]
-use crate::codec::{CATALOG_KIND_VERSION_7, KIND_VERSION, decode_record};
+use crate::codec::{CATALOG_KIND_VERSION_8, KIND_VERSION, decode_record};
 use crate::codec::{
     FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, WalFrame, decode_wal_frame,
     encode_catalog_and_commit, encode_record, is_known_kind_version,
@@ -4171,7 +4171,7 @@ mod review_b4_tests {
         for (kind, kv) in [
             (3u8, 1u8),
             (1, 9),
-            (KIND_CATALOG, CATALOG_KIND_VERSION_7 + 1),
+            (KIND_CATALOG, CATALOG_KIND_VERSION_8 + 1),
         ] {
             let mut b = seg(&h, 1, 2);
             let mut p = vec![FORMAT_VERSION, kind, kv];
