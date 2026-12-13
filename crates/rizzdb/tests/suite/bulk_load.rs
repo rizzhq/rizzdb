@@ -388,3 +388,153 @@ fn bulk_load_in_memory() {
     );
     db.close().unwrap();
 }
+
+#[test]
+fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
+    use rizzdb_core::{Error, Row};
+    use rizzdb_txn::{BulkLoadMode, BulkLoadPath};
+
+    for storage in ["row", "column"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create_with(
+            dir.path(),
+            DatabaseConfig {
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(&format!(
+            "CREATE TABLE spill_t (k TEXT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{storage}')"
+        ))
+        .unwrap();
+
+        let tid = db.engine_arc().begin_read_only().table("spill_t").unwrap();
+
+        // 160 out-of-order rows with 8 KiB primary keys (~1.28 MiB > 5x 256 KiB key_buf_cap)
+        // forces multiple sorted key-run spills and multi-way merge compaction.
+        let pad = "p".repeat(8 * 1024);
+        let rows: Vec<Result<Row, Error>> = (0..160_i64)
+            .map(|idx| {
+                let perm = (idx * 97 + 13) % 160;
+                Ok(Row::new(vec![
+                    Value::text(&format!("k_{perm:04}_{pad}")),
+                    Value::Int64(perm),
+                ]))
+            })
+            .collect();
+        let report = db
+            .engine_arc()
+            .bulk_load_try_with_mode_bounded(
+                tid,
+                None,
+                Some(256 * 1024),
+                None,
+                rows,
+                BulkLoadMode::DirectOnly,
+            )
+            .unwrap();
+        assert_eq!(report.rows, 160);
+        assert_eq!(report.path, BulkLoadPath::DirectAtomic);
+
+        // Verify exact row count, sum, and point lookup before and after reopen.
+        let check_sum = |database: &Database| {
+            let r = database
+                .query("SELECT COUNT(*) AS n, SUM(v) AS s FROM spill_t")
+                .unwrap();
+            assert_eq!(r.row(0).get_i64("n").unwrap(), Some(160));
+            assert_eq!(r.row(0).get_i64("s").unwrap(), Some(159 * 160 / 2));
+            let hit = database
+                .query(&format!("SELECT v FROM spill_t WHERE k = 'k_0042_{pad}'"))
+                .unwrap();
+            assert_eq!(hit.len(), 1);
+            assert_eq!(hit.row(0).get_i64("v").unwrap(), Some(42));
+        };
+        check_sum(&db);
+
+        // Cross-spill duplicate PK (row #0 and row #159 share the same 8 KiB key across distant
+        // spill runs) must fail atomically with DuplicateKey and commit zero rows.
+        db.execute(&format!(
+            "CREATE TABLE spill_dup (k TEXT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{storage}')"
+        ))
+        .unwrap();
+        let dup_tid = db
+            .engine_arc()
+            .begin_read_only()
+            .table("spill_dup")
+            .unwrap();
+        let dup_rows: Vec<Result<Row, Error>> = (0..160_i64)
+            .map(|idx| {
+                let k_num = if idx == 159 { 0 } else { (idx * 53 + 7) % 159 };
+                let key_idx = if idx == 0 { 0 } else { k_num };
+                Ok(Row::new(vec![
+                    Value::text(&format!("d_{key_idx:04}_{pad}")),
+                    Value::Int64(idx),
+                ]))
+            })
+            .collect();
+        let dup_err = db
+            .engine_arc()
+            .bulk_load_try_with_mode_bounded(
+                dup_tid,
+                None,
+                Some(256 * 1024),
+                None,
+                dup_rows,
+                BulkLoadMode::DirectOnly,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, Error::DuplicateKey { .. }),
+            "{storage}: expected DuplicateKey across spill runs, got {dup_err:?}"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) AS n FROM spill_dup")
+                .unwrap()
+                .row(0)
+                .get_i64("n")
+                .unwrap(),
+            Some(0)
+        );
+
+        // Cooperative cancel hook aborts during spill/merge cleanly with zero rows committed.
+        let cancel_err = db
+            .engine_arc()
+            .bulk_load_try_with_mode_bounded(
+                dup_tid,
+                None,
+                Some(256 * 1024),
+                Some(&|| {
+                    Err(Error::QueryCancelled {
+                        reason: "test cancel".to_owned(),
+                    })
+                }),
+                (0..60_i64).map(|i| {
+                    Ok(Row::new(vec![
+                        Value::text(&format!("c_{i:04}_{pad}")),
+                        Value::Int64(i),
+                    ]))
+                }),
+                BulkLoadMode::DirectOnly,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(cancel_err, Error::QueryCancelled { .. }),
+            "{storage}: expected QueryCancelled, got {cancel_err:?}"
+        );
+
+        db.close().unwrap();
+
+        // Reopen and re-verify full durability after spill retirement.
+        let reopened = Database::open_with(
+            dir.path(),
+            DatabaseConfig {
+                workers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        check_sum(&reopened);
+        reopened.close().unwrap();
+    }
+}

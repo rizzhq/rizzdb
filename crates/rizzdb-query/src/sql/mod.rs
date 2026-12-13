@@ -142,6 +142,86 @@ impl PreparedSql {
         self.param_count
     }
 
+    /// Returns `true` if executing this statement yields a [`SqlResult::Query`] row set
+    /// (`SELECT`, `EXPLAIN`, or DML with a `RETURNING` clause).
+    pub fn returns_rows(&self) -> bool {
+        match &self.stmt {
+            Statement::Select(_) | Statement::Explain { .. } => true,
+            Statement::Insert { returning, .. }
+            | Statement::Update { returning, .. }
+            | Statement::Delete { returning, .. } => returning.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Conservative lower-bound estimate of heap bytes retained by this parsed statement's AST
+    /// (used by pgwire to account prepared statements and bound portals accurately against
+    /// per-connection and `QueryMemoryPool` ceilings).
+    pub fn estimated_ast_bytes(&self) -> usize {
+        let base = std::mem::size_of::<Self>().saturating_add(self.param_count.saturating_mul(24));
+        let stmt_extra = match &self.stmt {
+            Statement::Insert {
+                table,
+                columns,
+                source,
+                on_conflict,
+                returning,
+            } => {
+                let mut bytes = table.len();
+                if let Some(cols) = columns {
+                    bytes = bytes.saturating_add(
+                        cols.iter()
+                            .map(|c| c.len().saturating_add(std::mem::size_of::<String>()))
+                            .sum(),
+                    );
+                }
+                if let rizzdb_sql::InsertSource::Values(rows) = source {
+                    bytes = bytes.saturating_add(
+                        rows.len()
+                            .saturating_mul(std::mem::size_of::<Vec<rizzdb_sql::InsertValue>>()),
+                    );
+                    for row in rows {
+                        bytes = bytes.saturating_add(
+                            row.len()
+                                .saturating_mul(std::mem::size_of::<rizzdb_sql::InsertValue>()),
+                        );
+                        for v in row {
+                            match v {
+                                rizzdb_sql::InsertValue::DecimalText(s) => {
+                                    bytes = bytes.saturating_add(s.len().saturating_add(32));
+                                }
+                                rizzdb_sql::InsertValue::Expr(_) => {
+                                    bytes = bytes.saturating_add(64);
+                                }
+                                rizzdb_sql::InsertValue::Default => {}
+                            }
+                        }
+                    }
+                }
+                if let Some(oc) = on_conflict
+                    && let rizzdb_sql::ConflictAction::DoUpdate { assignments, .. } = &oc.action
+                {
+                    bytes = bytes.saturating_add(assignments.len().saturating_mul(128));
+                }
+                if let Some(ret) = returning {
+                    bytes = bytes.saturating_add(ret.len().saturating_mul(96));
+                }
+                bytes
+            }
+            Statement::Update {
+                table,
+                assignments,
+                returning,
+                ..
+            } => table
+                .len()
+                .saturating_add(assignments.len().saturating_mul(128))
+                .saturating_add(returning.as_ref().map_or(0, |r| r.len().saturating_mul(96))),
+            _ => 0,
+        };
+        base.saturating_add(stmt_extra)
+    }
+
     /// Executes a prepared `SELECT` against `reader` with `params`.
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         self.check_params(params)?;

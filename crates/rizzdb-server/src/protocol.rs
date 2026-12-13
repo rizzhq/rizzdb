@@ -2288,7 +2288,19 @@ fn execute_simple_statement(
             .map_err(|e| crate::io_err("pgwire_write", e));
     }
     check_not_aborted(state, false)?;
+    let pre_parse_bytes = trimmed.len().saturating_mul(4);
+    let _pre_parse_mem = match &state.query_pool {
+        Some(pool) if pre_parse_bytes > 0 => Some(pool.reserve(pre_parse_bytes)?),
+        _ => None,
+    };
     let prepared = rizzdb_query::prepare_sql(trimmed)?;
+    let ast_extra_bytes = prepared
+        .estimated_ast_bytes()
+        .saturating_sub(pre_parse_bytes);
+    let _ast_mem = match &state.query_pool {
+        Some(pool) if ast_extra_bytes > 0 => Some(pool.reserve(ast_extra_bytes)?),
+        _ => None,
+    };
     if prepared.is_select() {
         return stream_prepared_select(stream, state, &prepared, &[], &[], true);
     }
@@ -2587,7 +2599,9 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         let param_bytes = prepared
             .param_count()
             .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
-        approx_bytes = approx_bytes.saturating_add(param_bytes);
+        approx_bytes = approx_bytes
+            .max(prepared.estimated_ast_bytes())
+            .saturating_add(param_bytes);
         let next_bytes = state
             .statements_bytes
             .saturating_sub(old_bytes)
@@ -2956,11 +2970,14 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     }
 
-    let bound_stmt = BoundStatement::from_kind(&state.statements[&stmt_name].kind);
+    let stored_stmt = &state.statements[&stmt_name];
+    let bound_stmt = BoundStatement::from_kind(&stored_stmt.kind);
+    let stmt_bytes = stored_stmt.approx_bytes;
     let params_bytes: usize = params
         .iter()
         .map(crate::copy::estimate_value_bytes)
         .sum::<usize>()
+        .saturating_add(stmt_bytes)
         .saturating_add(portal_name.len())
         .saturating_add(stmt_name.len())
         .saturating_add(result_formats.len() * std::mem::size_of::<i16>());

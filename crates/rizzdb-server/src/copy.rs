@@ -781,34 +781,77 @@ pub(crate) fn handle_copy_from_stdin(
                 }
             }
         } else {
-            let chained = prefix.into_iter().map(Ok).chain(&mut wire_iter);
-            let res = engine
-                .bulk_load_try_with_mode_checked(
-                    target.table_id,
-                    Some(target.catalog_version),
-                    chained,
-                    BulkLoadMode::Atomic,
-                )
-                .map(|r| r.rows);
+            // Meter the bounded primary-key sort buffer under QueryMemoryPool and pass a
+            // cooperative cancel/timeout hook into external key sorting and merging.
+            let (key_buf_cap, key_buf_res) = match query_pool {
+                Some(pool) => {
+                    let cap = (pool.limit() / 4).clamp(256 * 1024, 16 * 1024 * 1024);
+                    match pool.reserve(cap) {
+                        Ok(res) => (Some(cap), Ok(Some(res))),
+                        Err(err) => (None, Err(err)),
+                    }
+                }
+                None => (None, Ok(None)),
+            };
+            let res = match key_buf_res {
+                Err(err) => Err(err),
+                Ok(_key_buf_guard) => {
+                    let check_cancel = || -> Result<()> {
+                        if shutdown.load(Ordering::Acquire) {
+                            return Err(Error::QueryCancelled {
+                                reason: "server shutting down".to_owned(),
+                            });
+                        }
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Err(Error::QueryCancelled {
+                                reason: "canceling statement due to user request".to_owned(),
+                            });
+                        }
+                        if let Some(dl) = deadline
+                            && Instant::now() >= dl
+                        {
+                            return Err(Error::QueryCancelled {
+                                reason: "canceling statement due to statement timeout".to_owned(),
+                            });
+                        }
+                        Ok(())
+                    };
+                    let chained = prefix.into_iter().map(Ok).chain(&mut wire_iter);
+                    engine
+                        .bulk_load_try_with_mode_bounded(
+                            target.table_id,
+                            Some(target.catalog_version),
+                            key_buf_cap,
+                            Some(&check_cancel),
+                            chained,
+                            BulkLoadMode::Atomic,
+                        )
+                        .map(|r| r.rows)
+                }
+            };
             drop(prefix_res);
             res
         }
     } else {
-        let mut tx = session.begin()?;
-        if tx.snapshot().catalog_version != target.catalog_version {
-            drop(tx);
-            Err(Error::SchemaChanged {
-                table: target.table_id,
-            })
-        } else {
-            match insert_with_fks(&mut tx, &mut wire_iter) {
-                Ok(count) => {
-                    tx.commit()?;
-                    Ok(count)
-                }
-                Err(err) => {
+        match session.begin() {
+            Err(err) => Err(err),
+            Ok(mut tx) => {
+                if tx.snapshot().catalog_version != target.catalog_version {
                     drop(tx);
-                    Err(err)
+                    Err(Error::SchemaChanged {
+                        table: target.table_id,
+                    })
+                } else {
+                    match insert_with_fks(&mut tx, &mut wire_iter) {
+                        Ok(count) => {
+                            tx.commit()?;
+                            Ok(count)
+                        }
+                        Err(err) => {
+                            drop(tx);
+                            Err(err)
+                        }
+                    }
                 }
             }
         }
