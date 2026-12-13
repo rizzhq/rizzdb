@@ -49,9 +49,9 @@ pub fn charge(block: &Block) -> u64 {
 
 /// `(file id, block or group offset, part)`: part 0 is an entries block, `1 + c` chunk `c` of a
 /// group.
-type Key = (FileId, u64, u16);
+type Key = (FileId, u64, u32);
 
-/// Fast non-cryptographic hasher for internal `(FileId, u64, u16)` cache keys (not attacker-facing).
+/// Fast non-cryptographic hasher for internal `(FileId, u64, u32)` cache keys (not attacker-facing).
 #[derive(Default)]
 struct KeyHasher(u64);
 
@@ -74,7 +74,7 @@ impl Hasher for KeyHasher {
     }
 
     #[inline]
-    fn write_u16(&mut self, i: u16) {
+    fn write_u32(&mut self, i: u32) {
         self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 }
@@ -420,7 +420,7 @@ impl BlockCache {
 
     /// Chunk `part − 1` of the group at `offset` of `file`, if cached (it becomes the most
     /// recently used; a hit or a miss is counted).
-    pub fn get_chunk(&self, file: FileId, offset: u64, part: u16) -> Option<Arc<CheckedChunk>> {
+    pub fn get_chunk(&self, file: FileId, offset: u64, part: u32) -> Option<Arc<CheckedChunk>> {
         match self.get_entry((file, offset, part)) {
             Some(Entry::Chunk(c)) => Some(c),
             _ => None,
@@ -469,7 +469,7 @@ impl BlockCache {
 
     /// [`BlockCache::peek`] for a chunk (scans and run cursors: no promotion, no hit or miss
     /// counted).
-    pub fn peek_chunk(&self, file: FileId, offset: u64, part: u16) -> Option<Arc<CheckedChunk>> {
+    pub fn peek_chunk(&self, file: FileId, offset: u64, part: u32) -> Option<Arc<CheckedChunk>> {
         match self.peek_entry((file, offset, part)) {
             Some(Entry::Chunk(c)) => Some(c),
             _ => None,
@@ -490,7 +490,7 @@ impl BlockCache {
 
     /// Caches a checked chunk as part `part` of the group at `offset`, as [`BlockCache::insert`]
     /// does a block.
-    pub fn insert_chunk(&self, file: FileId, offset: u64, part: u16, chunk: Arc<CheckedChunk>) {
+    pub fn insert_chunk(&self, file: FileId, offset: u64, part: u32, chunk: Arc<CheckedChunk>) {
         self.insert_entry((file, offset, part), Entry::Chunk(chunk));
     }
 
@@ -518,7 +518,7 @@ impl BlockCache {
 
     /// Evicts the entries of `file` at `keys`, `(offset, part)` pairs (a run handle's blocks or
     /// chunks, when it drops); one shard hold per entry.
-    pub fn evict_file(&self, file: FileId, keys: impl IntoIterator<Item = (u64, u16)>) {
+    pub fn evict_file(&self, file: FileId, keys: impl IntoIterator<Item = (u64, u32)>) {
         for (offset, part) in keys {
             let key = (file, offset, part);
             // Dropped after the shard lock is released.

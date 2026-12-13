@@ -1891,7 +1891,13 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
             cat.commit_ts
         ));
     }
-    if commit.commit_ts != cat.commit_ts.next() {
+    let Some(expected_commit_ts) = cat.commit_ts.checked_next() else {
+        return Err(format!(
+            "mixed frame catalog ts {} overflows u64::MAX",
+            cat.commit_ts
+        ));
+    };
+    if commit.commit_ts != expected_commit_ts {
         return Err(format!(
             "mixed frame commit ts {} does not follow catalog ts {}",
             commit.commit_ts, cat.commit_ts

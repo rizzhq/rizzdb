@@ -758,7 +758,7 @@ impl Drop for RunHandle {
                 // Evict each group's chunks (parts 1 through 3 + slots).
                 let keys = self.groups.iter().enumerate().flat_map(|(g, m)| {
                     let offset = index.entry(g).offset;
-                    (1..=3 + m.slots).map(move |part| (offset, part))
+                    (1..=3 + u32::from(m.slots)).map(move |part| (offset, part))
                 });
                 cache.evict_file(self.id(), keys);
             }

@@ -418,6 +418,9 @@ impl ManifestV2 {
         if self.checkpoint_ts.get() == u64::MAX {
             return Err("checkpoint_ts at u64::MAX cannot advance".to_owned());
         }
+        if self.next_file_id.0 == u64::MAX {
+            return Err("next_file_id at u64::MAX cannot advance".to_owned());
+        }
         if self.system.replay_from != self.checkpoint_ts {
             return Err(format!(
                 "system replay_from {} differs from checkpoint_ts {}",

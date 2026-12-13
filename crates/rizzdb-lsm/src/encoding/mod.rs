@@ -1121,6 +1121,18 @@ impl ValueChunk {
             Data::JsonShredded { subcols, residual } => {
                 for sc in subcols.iter() {
                     sc.chunk.check_all(Some(&sc.zone), true)?;
+                    if sc.chunk.spec().data_type == DataType::Float64 {
+                        for j in 0..self.q {
+                            if let Value::Float64(f) = sc.chunk.get(j)?
+                                && !f.get().is_finite()
+                            {
+                                return Err(format!(
+                                    "G12: JsonShredded float subcolumn {:?} row {j} is non-finite",
+                                    sc.path
+                                ));
+                            }
+                        }
+                    }
                 }
                 if let Some(res) = residual {
                     res.check_all(None, false)?;

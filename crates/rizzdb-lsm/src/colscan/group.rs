@@ -1385,7 +1385,7 @@ impl LsmColumnScan {
 
     /// Step 3: whether source `i`, at a boundary, skips its next group whole (isolated below
     /// `b`, no continuation, the filter excluded). Counts the skip.
-    pub(super) fn try_skip(&mut self, i: usize, b: u64) -> Result<bool> {
+    pub(super) fn try_skip(&mut self, i: usize, b: Option<u64>) -> Result<bool> {
         let Source::Groups(g) = &self.sources[i] else {
             return Ok(false);
         };
@@ -1395,7 +1395,7 @@ impl LsmColumnScan {
         // A `continues` group is never at its boundary: the merge of the previous group's
         // continued last sequence crosses into it and loads it.
         debug_assert!(!meta.continues, "a continues group at its boundary");
-        if meta.last_seq >= b || meta.continued || !self.excludes(meta) {
+        if b.is_some_and(|bound| meta.last_seq >= bound) || meta.continued || !self.excludes(meta) {
             return Ok(false);
         }
         #[cfg(debug_assertions)]
@@ -1474,7 +1474,7 @@ impl LsmColumnScan {
     pub(super) fn slice(
         &mut self,
         i: usize,
-        b: u64,
+        b: Option<u64>,
         units: usize,
         out: &mut Out,
     ) -> Result<(usize, u64)> {
@@ -1487,7 +1487,10 @@ impl LsmColumnScan {
         };
         let meta = &meta.0.groups()[meta.1];
         let n = meta.entries as usize;
-        let mut q = self.position(i, p, b)?.min(n);
+        let mut q = match b {
+            Some(bound) => self.position(i, p, bound)?.min(n),
+            None => n,
+        };
         if meta.continued {
             // The last sequence is resolved by the merge across the boundary.
             let last_start = self.last_start(i)?;
@@ -1500,7 +1503,7 @@ impl LsmColumnScan {
             let q = p + units.min(q.saturating_sub(p));
             debug_assert!(
                 q > p,
-                "a slice holds a sequence: p {p} q {q} b {b} {meta:?}"
+                "a slice holds a sequence: p {p} q {q} b {b:?} {meta:?}"
             );
             (q, q - p, self.seq(i, q - 1)?)
         } else {
@@ -1518,7 +1521,7 @@ impl LsmColumnScan {
             }
             debug_assert!(
                 end > p && !seqs.is_empty(),
-                "a slice holds a sequence: p {p} q {end} b {b} units {units} {meta:?}"
+                "a slice holds a sequence: p {p} q {end} b {b:?} units {units} {meta:?}"
             );
             (end, seqs.len(), *seqs.last().expect("a sequence"))
         };
