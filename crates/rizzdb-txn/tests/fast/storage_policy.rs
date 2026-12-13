@@ -928,7 +928,7 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     let pin = e.begin_read_only();
     {
         let mut tx = e.begin();
-        for i in 0..360i64 {
+        for i in 0..240i64 {
             let terms = format!("u{i} v{i} w{i} x{i} y{i} z{i} p{i} q{i}");
             tx.insert(
                 fts_tbl,

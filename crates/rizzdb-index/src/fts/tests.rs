@@ -1513,3 +1513,109 @@ fn prefix_expansion_merges_base_and_delta_in_sorted_order_before_cap() {
         "merged prefix expansion must still respect the 64-term cap"
     );
 }
+
+#[test]
+fn query_filtered_bounded_insert_matches_full_index_bm25_and_caps_memory() {
+    let docs: Vec<(u32, String, String)> = vec![
+        (
+            1,
+            "Quantum Laptop Pro".into(),
+            "fast quantum processor".into(),
+        ),
+        (2, "Budget Notebook".into(), "everyday office tasks".into()),
+        (
+            3,
+            "Quantum Physics Guide".into(),
+            "entanglement and quantum mechanics".into(),
+        ),
+        (
+            4,
+            "Photographic Telescope".into(),
+            "deep space optics lens".into(),
+        ),
+        (
+            5,
+            "Noise Document".into(),
+            "alpha beta gamma delta epsilon zeta eta theta".into(),
+        ),
+    ];
+
+    let mut full = FtsIndex::new();
+    for (id, t, b) in &docs {
+        full.insert_doc(*id, t, b);
+    }
+
+    for q in [
+        "quantum",
+        "\"quantum mechanics\"",
+        "teles*",
+        "quamtum", // 1-edit typo fallback
+    ] {
+        let filter = FtsQueryFilter::from_query(q);
+        let mut filtered = FtsIndex::new();
+        let mut scratch = FtsInsertScratch::default();
+        let mut approx = 0usize;
+        for (id, t, b) in &docs {
+            filtered
+                .insert_doc_for_query_bounded(
+                    *id,
+                    t,
+                    b,
+                    &filter,
+                    &mut scratch,
+                    &mut approx,
+                    1024 * 1024,
+                )
+                .unwrap();
+        }
+        assert!(
+            filtered.vocab_size() < full.vocab_size(),
+            "query {q:?} must prune unrelated terms"
+        );
+        let r_full = full.search(q, None, 10).unwrap();
+        let r_filt = filtered.search(q, None, 10).unwrap();
+        assert_eq!(r_filt.total_hits, r_full.total_hits, "query {q:?}");
+        assert_eq!(r_filt.matched, r_full.matched, "query {q:?}");
+        assert_eq!(
+            r_filt.used_typo_fallback, r_full.used_typo_fallback,
+            "query {q:?}"
+        );
+        assert_eq!(r_filt.top_docs.len(), r_full.top_docs.len(), "query {q:?}");
+        for ((d1, s1), (d2, s2)) in r_filt.top_docs.iter().zip(r_full.top_docs.iter()) {
+            assert_eq!(d1, d2, "query {q:?}");
+            assert!(
+                (s1 - s2).abs() < 1e-6,
+                "BM25 mismatch for {q:?} doc {d1}: {s1} vs {s2}"
+            );
+        }
+    }
+
+    // Tight budget must reject high-frequency matching queries cleanly instead of OOMing.
+    let filter = FtsQueryFilter::from_query("common");
+    let mut bounded = FtsIndex::new();
+    let mut scratch = FtsInsertScratch::default();
+    let mut approx = 0usize;
+    let mut hit_cap = false;
+    for id in 0..500u32 {
+        match bounded.insert_doc_for_query_bounded(
+            id,
+            "common common",
+            "common common common",
+            &filter,
+            &mut scratch,
+            &mut approx,
+            1024,
+        ) {
+            Ok(_) => {}
+            Err(Error::MemoryBudgetExceeded { .. }) => {
+                hit_cap = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(
+        hit_cap,
+        "tight fallback budget must return MemoryBudgetExceeded"
+    );
+}

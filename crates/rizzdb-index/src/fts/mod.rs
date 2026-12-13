@@ -115,7 +115,7 @@ use disk::{
     SliceReadFile, SparseBlockRef, StreamWriter, flush_dict_block, write_term_blobs_buf,
     write_v5_header_and_doc_lengths, write_v5_sparse_and_footer,
 };
-use tokenize::{FIELD_POS_GAP, TokenizeScratch, parse_query};
+use tokenize::{FIELD_POS_GAP, ParsedQuery, TokenizeScratch, parse_query};
 use wand::{
     ResolvedToken, TokenBitmap, WAND_BLOCK_SHIFT, rebuild_block_min_dl, recompute_global_min,
     recompute_single_block_min, score_top_k, score_top_k_with_dl_fn, score_top_k_with_ties,
@@ -493,6 +493,51 @@ pub struct FtsIndex {
     total_doc_len: u64,
 }
 
+/// Pre-parsed query term filter used by bounded snapshot-scan FTS fallbacks to retain only
+/// terms that can affect the query's result or BM25 score (exact, prefix, phrase, and 1-edit
+/// typo candidates).
+pub struct FtsQueryFilter {
+    parsed: ParsedQuery,
+}
+
+impl FtsQueryFilter {
+    /// Parses `query` using the same tokenizer/stemmer rules as [`FtsIndex::search`].
+    pub fn from_query(query: &str) -> Self {
+        Self {
+            parsed: parse_query(query),
+        }
+    }
+
+    /// Returns `true` when the query contains no searchable terms or phrases.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.parsed.is_empty()
+    }
+
+    /// Returns `true` if normalized token `cand` can match any free token (exact, prefix, or
+    /// 1-edit typo fallback) or phrase clause in the query.
+    #[inline]
+    pub fn matches_term(&self, cand: &str) -> bool {
+        for phrase in &self.parsed.phrases {
+            if phrase.iter().any(|t| t == cand) {
+                return true;
+            }
+        }
+        for (tok, _explicit_prefix, exact_only) in &self.parsed.free_tokens {
+            if cand == tok {
+                return true;
+            }
+            if !*exact_only
+                && (cand.starts_with(tok.as_str())
+                    || (tok.len() >= 4 && within_edit_distance_one(tok.as_str(), cand)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Reusable scratch buffers for [`FtsIndex::insert_doc_with_scratch`], amortizing tokenization
 /// and term-list allocations across batched commits.
 #[derive(Default)]
@@ -520,7 +565,7 @@ impl FtsIndex {
         let idx = doc_id as usize;
         if idx < self.doc_lengths.len() {
             self.doc_lengths[idx]
-        } else if idx >= MAX_DENSE_DOC_LENGTHS {
+        } else if !self.sparse_doc_lengths.is_empty() {
             self.sparse_doc_lengths.get(&doc_id).copied().unwrap_or(0)
         } else {
             0
@@ -691,6 +736,136 @@ impl FtsIndex {
         }
         self.doc_count += 1;
         self.total_doc_len += u64::from(dl);
+    }
+
+    /// Inserts `doc_id` into an ephemeral query-evaluation index, retaining only terms relevant
+    /// to `filter` (exact, prefix, phrase, and 1-edit typo candidates) while always accumulating
+    /// exact corpus statistics (`doc_count`, `total_doc_len`) for BM25 parity.
+    ///
+    /// Returns `Ok(true)` if the document contained at least one term matching `filter` (and was
+    /// therefore recorded in `postings` and `sparse_doc_lengths`), `Ok(false)` if skipped with
+    /// zero retained heap allocation, or `Err(Error::MemoryBudgetExceeded)` if `*approx_bytes`
+    /// exceeds `max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_doc_for_query_bounded(
+        &mut self,
+        doc_id: u32,
+        title: &str,
+        body: &str,
+        filter: &FtsQueryFilter,
+        scratch: &mut FtsInsertScratch,
+        approx_bytes: &mut usize,
+        max_bytes: usize,
+    ) -> Result<bool> {
+        scratch.tok.clear();
+        let title_slots = scratch.tok.tokenize_field(title, true, 0);
+        let body_base = if title_slots > 0 {
+            title_slots.saturating_add(FIELD_POS_GAP)
+        } else {
+            0
+        };
+        let body_slots = scratch.tok.tokenize_field(body, false, body_base);
+        let total_slots = title_slots.saturating_add(body_slots);
+        let dl = total_slots.max(1).min(u32::from(u16::MAX)) as u16;
+        self.doc_count += 1;
+        self.total_doc_len += u64::from(dl);
+
+        if scratch.tok.doc_tokens.is_empty() || filter.is_empty() {
+            return Ok(false);
+        }
+
+        let tok_buf = scratch.tok.tok_buf.as_str();
+        scratch.tok.doc_tokens.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    tok_buf[a.1 as usize..a.2 as usize].cmp(&tok_buf[b.1 as usize..b.2 as usize])
+                })
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| b.4.cmp(&a.4))
+        });
+        scratch.tok.doc_tokens.dedup_by(|later, earlier| {
+            later.0 == earlier.0
+                && later.3 == earlier.3
+                && tok_buf[later.1 as usize..later.2 as usize]
+                    == tok_buf[earlier.1 as usize..earlier.2 as usize]
+        });
+
+        let mut matched_any = false;
+        let mut i = 0usize;
+        while i < scratch.tok.doc_tokens.len() {
+            let (h, s, e, _, _) = scratch.tok.doc_tokens[i];
+            let tok = &scratch.tok.tok_buf[s as usize..e as usize];
+            if !filter.matches_term(tok) {
+                while i < scratch.tok.doc_tokens.len() {
+                    let (h2, s2, e2, _, _) = scratch.tok.doc_tokens[i];
+                    if h2 != h || &scratch.tok.tok_buf[s2 as usize..e2 as usize] != tok {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            scratch.pos_buf.clear();
+            let mut tf_title: u32 = 0;
+            while i < scratch.tok.doc_tokens.len() {
+                let (h2, s2, e2, pos, is_title) = scratch.tok.doc_tokens[i];
+                if h2 != h || &scratch.tok.tok_buf[s2 as usize..e2 as usize] != tok {
+                    break;
+                }
+                scratch.pos_buf.push(pos);
+                if is_title {
+                    tf_title = tf_title.saturating_add(1);
+                }
+                i += 1;
+            }
+            let new_term = !self.postings.contains_key(tok);
+            let posting_delta = (if new_term { tok.len() + 64 } else { 0 })
+                .saturating_add(24 + scratch.pos_buf.len().saturating_mul(4));
+            *approx_bytes = approx_bytes.saturating_add(posting_delta);
+            if *approx_bytes > max_bytes {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: *approx_bytes,
+                    budget: max_bytes,
+                });
+            }
+            let key = self.insert_delta_posting(tok, doc_id, &scratch.pos_buf);
+            if tf_title > 0 {
+                let new_title_term = !self.title_postings.contains_key(tok);
+                let title_delta = if new_title_term { tok.len() + 64 } else { 16 };
+                *approx_bytes = approx_bytes.saturating_add(title_delta);
+                if *approx_bytes > max_bytes {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: *approx_bytes,
+                        budget: max_bytes,
+                    });
+                }
+                let tf_t = tf_title.min(u32::from(u16::MAX)) as u16;
+                if let Some(tp) = self.title_postings.get_mut(tok) {
+                    tp.insert(doc_id, tf_t);
+                } else {
+                    self.title_postings.insert(
+                        StdArc::clone(&key),
+                        DeltaTitlePosting::singleton(doc_id, tf_t),
+                    );
+                }
+            }
+            matched_any = true;
+        }
+
+        if matched_any {
+            *approx_bytes = approx_bytes.saturating_add(16);
+            if *approx_bytes > max_bytes {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: *approx_bytes,
+                    budget: max_bytes,
+                });
+            }
+            self.sparse_doc_lengths.insert(doc_id, dl);
+            if self.global_min_dl == 0 || dl < self.global_min_dl {
+                self.global_min_dl = dl;
+            }
+        }
+        Ok(matched_any)
     }
 
     /// Removes `doc_id` from the index (if present) in $O(\text{terms in doc})$ time for

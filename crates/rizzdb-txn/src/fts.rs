@@ -236,6 +236,20 @@ impl LiveFtsState {
         self.is_building() || self.scan_fallback
     }
 
+    /// Drops resident in-memory FTS state and transitions the index to bounded snapshot-scan
+    /// fallback so live delta growth cannot exceed `max_build_bytes`.
+    fn enter_scan_fallback(&mut self, ts: u64) {
+        self.index = FtsIndex::new();
+        self.build_buffer = None;
+        self.build_buffer_bytes = 0;
+        self.persist_buffer = None;
+        self.persist_buffer_bytes = 0;
+        self.persist_overflow = false;
+        self.recent_commits.clear();
+        self.min_covered_ts = self.min_covered_ts.max(ts);
+        self.scan_fallback = true;
+    }
+
     fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
         if read_ts < self.min_covered_ts {
             return None;
@@ -294,6 +308,7 @@ pub(crate) struct LiveFts {
     apply_gen: AtomicU64,
     cached_bytes: AtomicU64,
     updates: AtomicU64,
+    max_build_bytes: usize,
     pub(crate) persist_lock: Mutex<()>,
 }
 
@@ -369,6 +384,7 @@ impl FtsStore {
             apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(0),
             updates: AtomicU64::new(0),
+            max_build_bytes: self.max_build_bytes,
             persist_lock: Mutex::new(()),
         });
         self.insert_live(live)
@@ -456,6 +472,7 @@ impl FtsStore {
             apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(init_bytes),
             updates: AtomicU64::new(0),
+            max_build_bytes: self.max_build_bytes,
             persist_lock: Mutex::new(()),
         });
         self.insert_live(live)
@@ -482,6 +499,7 @@ impl FtsStore {
             apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(0),
             updates: AtomicU64::new(0),
+            max_build_bytes: self.max_build_bytes,
             persist_lock: Mutex::new(()),
         });
         self.insert_live(live)
@@ -724,6 +742,13 @@ impl FtsStore {
                     live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
                     live.apply_gen.fetch_add(1, Ordering::AcqRel);
                     live.maybe_refresh_cached_bytes(&state, n_touched);
+                    if live.cached_bytes.load(Ordering::Relaxed) as usize > self.max_build_bytes
+                        && live.refresh_cached_bytes(&state) > self.max_build_bytes
+                    {
+                        state.enter_scan_fallback(commit_ts);
+                        live.dirty.store(false, Ordering::Release);
+                        live.refresh_cached_bytes(&state);
+                    }
                 }
             }
         }
@@ -824,9 +849,16 @@ impl FtsStore {
                 || live.apply_gen.load(Ordering::Acquire) != snap_gen;
             if overflowed {
                 // `persist_buffer` exceeded budget during I/O, so `disk_fts` is missing some
-                // concurrent commits; retain the live in-memory index and leave `dirty = true`
-                // so a later checkpoint retries once writes subside.
-                live.dirty.store(true, Ordering::Release);
+                // concurrent commits. If resident delta memory already exceeds `max_build_bytes`,
+                // degrade cleanly to bounded `scan_fallback` to break any persist-overflow
+                // feedback loop; otherwise keep `dirty = true` for the next checkpoint retry.
+                if live.refresh_cached_bytes(&state) > live.max_build_bytes {
+                    state.enter_scan_fallback(live.last_ts.load(Ordering::Acquire));
+                    live.dirty.store(false, Ordering::Release);
+                    live.refresh_cached_bytes(&state);
+                } else {
+                    live.dirty.store(true, Ordering::Release);
+                }
             } else if let Some(mut disk_fts) = disk_fts {
                 if !buffered.is_empty() {
                     let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
@@ -1683,8 +1715,9 @@ impl crate::Txn<'_> {
     }
 
     /// Evaluates an FTS query by scanning `table` at `self.snapshot.read_ts` with `self.writes`
-    /// overlaid into an ephemeral [`FtsIndex`]. Used while an index build is in progress, for
-    /// snapshots older than `LiveFts`'s commit history, or when rows exceed `u32::MAX`.
+    /// overlaid into a query-filtered, memory-bounded ephemeral [`FtsIndex`]. Used while an index
+    /// build is in progress, when an index degraded to `scan_fallback`, for snapshots older than
+    /// `LiveFts`'s commit history, or when rows exceed `u32::MAX`.
     #[allow(clippy::too_many_arguments)]
     fn fts_scan_fallback(
         &self,
@@ -1697,10 +1730,16 @@ impl crate::Txn<'_> {
         need_matched: bool,
         include_ties: bool,
     ) -> Result<FtsExecOutput> {
+        let filter = rizzdb_index::fts::FtsQueryFilter::from_query(query);
+        if filter.is_empty() {
+            return Ok((0, RoaringBitmap::new(), Vec::new(), false));
+        }
+        let max_bytes = self.engine.fts.max_build_bytes();
         let read_ts = self.snapshot.read_ts;
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
         let mut eph = FtsIndex::new();
         let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+        let mut approx_bytes: usize = 0;
         let mut title = String::new();
         let mut body = String::new();
 
@@ -1743,7 +1782,15 @@ impl crate::Txn<'_> {
                 for &col_idx in pos_to_col.iter().skip(1) {
                     append_column_text(&batch.columns[col_idx], j, &mut body);
                 }
-                eph.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+                eph.insert_doc_for_query_bounded(
+                    doc_id,
+                    &title,
+                    &body,
+                    &filter,
+                    &mut scratch,
+                    &mut approx_bytes,
+                    max_bytes,
+                )?;
             }
             if !chunk.more {
                 break;
@@ -1770,7 +1817,15 @@ impl crate::Txn<'_> {
                 );
             };
             extract_title_body_into(row, columns, &mut title, &mut body);
-            eph.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
+            eph.insert_doc_for_query_bounded(
+                doc_id,
+                &title,
+                &body,
+                &filter,
+                &mut scratch,
+                &mut approx_bytes,
+                max_bytes,
+            )?;
         }
 
         if need_matched {
@@ -1796,7 +1851,7 @@ impl crate::Txn<'_> {
     }
 
     /// Snapshot-scan fallback supporting arbitrary 64-bit [`RowId`] sequences (`> u32::MAX`) via
-    /// dense local document IDs.
+    /// dense local document IDs assigned only to query-matching documents under `max_build_bytes`.
     #[allow(clippy::too_many_arguments)]
     fn fts_scan_fallback_u64(
         &self,
@@ -1808,10 +1863,16 @@ impl crate::Txn<'_> {
         limit: usize,
         include_ties: bool,
     ) -> Result<FtsExecOutput> {
+        let filter = rizzdb_index::fts::FtsQueryFilter::from_query(query);
+        if filter.is_empty() {
+            return Ok((0, RoaringBitmap::new(), Vec::new(), false));
+        }
+        let max_bytes = self.engine.fts.max_build_bytes();
         let read_ts = self.snapshot.read_ts;
         let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
         let mut eph = FtsIndex::new();
         let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+        let mut approx_bytes: usize = 0;
         let mut title = String::new();
         let mut body = String::new();
         let mut local_to_row: Vec<RowId> = Vec::new();
@@ -1821,13 +1882,30 @@ impl crate::Txn<'_> {
             let local_id = u32::try_from(local_to_row.len()).map_err(|_| Error::InvalidQuery {
                 message: "snapshot FTS scan exceeded u32::MAX rows".to_owned(),
             })?;
-            local_to_row.push(row_id);
-            eph.insert_doc_with_scratch(local_id, t, b, &mut scratch);
-            if let (Some(orig_within), Some(lf)) = (within, local_filter.as_mut())
-                && let Ok(seq32) = u32::try_from(row_id.sequence)
-                && orig_within.contains(seq32)
-            {
-                lf.insert(local_id);
+            let matched = eph.insert_doc_for_query_bounded(
+                local_id,
+                t,
+                b,
+                &filter,
+                &mut scratch,
+                &mut approx_bytes,
+                max_bytes,
+            )?;
+            if matched {
+                approx_bytes = approx_bytes.saturating_add(std::mem::size_of::<RowId>() + 8);
+                if approx_bytes > max_bytes {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: approx_bytes,
+                        budget: max_bytes,
+                    });
+                }
+                local_to_row.push(row_id);
+                if let (Some(orig_within), Some(lf)) = (within, local_filter.as_mut())
+                    && let Ok(seq32) = u32::try_from(row_id.sequence)
+                    && orig_within.contains(seq32)
+                {
+                    lf.insert(local_id);
+                }
             }
             Ok(())
         };
