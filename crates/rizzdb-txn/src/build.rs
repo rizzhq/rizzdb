@@ -830,9 +830,36 @@ impl EngineInner {
     pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
         let deadline = self.clock().now().saturating_add(timeout);
         loop {
+            if let Some(e) = self
+                .builds
+                .build_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&i)
+            {
+                return Err(e.clone());
+            }
             let store = self.catalog_snapshot();
             let version = store.catalog.latest_catalog_version();
-            let def = store.catalog.index_def(version, i)?;
+            let def = match store.catalog.index_def(version, i) {
+                Ok(def) => def,
+                Err(err @ Error::UnknownIndex { .. }) => {
+                    // Re-check `build_failures` in case the background builder recorded a
+                    // failure (such as `UniqueViolation`) and dropped the index between our
+                    // initial check and taking `catalog_snapshot()`.
+                    if let Some(e) = self
+                        .builds
+                        .build_failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&i)
+                    {
+                        return Err(e.clone());
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             if !def.is_ordered() {
                 return Err(Error::Unsupported {
                     message: format!("index {:?} is not an ordered index", def.name),

@@ -216,28 +216,11 @@ impl EngineInner {
             };
         }
 
-        // Bring all existing tables and manifest entries up to a clean checkpoint before
-        // installing direct runs at `t0 + 1`.
-        self.checkpoint_flushing()?;
-
-        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
-        let _run = self
-            .checkpoint
-            .checkpoint_run
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let (
-            t0,
-            load_ts,
-            history,
-            next_txn_id,
-            still_ok,
-            has_index,
-            table_dropped,
-            cur_def_matches,
-            can_bulk,
-        ) = {
+        // Pre-check table eligibility and capture target `t0` without holding `checkpoint_run`
+        // or forcing a checkpoint before streaming input rows. This ensures slow wire `COPY`
+        // streams never hold `checkpoint_run` across network I/O and empty streams perform zero
+        // checkpoints or manifest writes (ADR-0051).
+        let (t0, load_ts, pre_ok, has_index, table_dropped, cur_def_matches, can_bulk) = {
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
             };
@@ -251,40 +234,12 @@ impl EngineInner {
             let cur_def_matches =
                 !table_dropped && meta.tables.get(&table).is_some_and(|m| m.def == def);
             let t0 = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
-            let live_other_tables: Vec<TableId> = meta
-                .tables
-                .keys()
-                .copied()
-                .filter(|&id| id != table)
-                .collect();
-            let history = section.history.clone();
-            let next_txn_id = meta.next_txn_id;
-            // Release `COMMIT` (rank 5) before acquiring `MANIFEST` (rank 6).
             drop(section);
-            let manifest_ok = {
-                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
-                let cur = m.current();
-                cur.checkpoint_ts == t0
-                    && cur.derived.is_empty()
-                    && !m.has_active_holds()
-                    && cur
-                        .tables
-                        .iter()
-                        .all(|(&id, comp)| id == table || comp.replay_from() == t0)
-                    && live_other_tables
-                        .iter()
-                        .all(|id| cur.tables.contains_key(id))
-            };
-            // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
-            // manifest or any other table lags `t0` in the manifest (raising its `replay_from`
-            // would skip WAL-only commits); fall back to WAL-logged `bulk_load_batched` instead.
             let can_bulk = lsm.can_bulk_load();
-            let ok = manifest_ok && !has_index && cur_def_matches && can_bulk;
+            let ok = !has_index && cur_def_matches && can_bulk;
             (
                 t0,
                 t0.next(),
-                history,
-                next_txn_id,
                 ok,
                 has_index,
                 table_dropped,
@@ -292,9 +247,7 @@ impl EngineInner {
                 can_bulk,
             )
         };
-        if !still_ok {
-            drop(_run);
-            drop(_rank);
+        if !pre_ok {
             drop(gate);
             if mode == BulkLoadMode::DirectOnly {
                 if table_dropped {
@@ -359,6 +312,134 @@ impl EngineInner {
                 rows: 0,
                 path: BulkLoadPath::DirectAtomic,
             });
+        }
+
+        // All input rows are now staged on disk (network I/O is finished). If no concurrent commit
+        // advanced `assigned_ts` while streaming, bring existing tables/manifest entries up to `t0`
+        // only when needed before acquiring `checkpoint_run` for installation.
+        if self.commit.assigned_ts.load(Ordering::Acquire) == t0.get() {
+            let needs_checkpoint = {
+                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                let cur = m.current();
+                cur.checkpoint_ts != t0
+                    || !cur.derived.is_empty()
+                    || cur
+                        .tables
+                        .iter()
+                        .any(|(&id, comp)| id != table && comp.replay_from() != t0)
+            };
+            if needs_checkpoint {
+                self.checkpoint_flushing()?;
+            }
+        }
+
+        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
+        let _run = self
+            .checkpoint
+            .checkpoint_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let (history, next_txn_id, still_ok, has_index, table_dropped, cur_def_matches, can_bulk) = {
+            let Some(section) = self.commit_section() else {
+                return Err(Error::Poisoned);
+            };
+            if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+                return Err(Error::Poisoned);
+            }
+            let meta = section.durable.meta();
+            let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
+            let table_dropped = meta.lifecycle.table_dropped.contains_key(&table)
+                || !meta.tables.contains_key(&table);
+            let cur_def_matches =
+                !table_dropped && meta.tables.get(&table).is_some_and(|m| m.def == def);
+            let ts_unchanged = self.commit.assigned_ts.load(Ordering::Acquire) == t0.get()
+                && self.commit.visible_ts.load(Ordering::Acquire) == t0.get();
+            let live_other_tables: Vec<TableId> = meta
+                .tables
+                .keys()
+                .copied()
+                .filter(|&id| id != table)
+                .collect();
+            let history = section.history.clone();
+            let next_txn_id = meta.next_txn_id;
+            // Release `COMMIT` (rank 5) before acquiring `MANIFEST` (rank 6).
+            drop(section);
+            let manifest_ok = if ts_unchanged {
+                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                let cur = m.current();
+                cur.checkpoint_ts == t0
+                    && cur.derived.is_empty()
+                    && !m.has_active_holds()
+                    && cur
+                        .tables
+                        .iter()
+                        .all(|(&id, comp)| id == table || comp.replay_from() == t0)
+                    && live_other_tables
+                        .iter()
+                        .all(|id| cur.tables.contains_key(id))
+            } else {
+                false
+            };
+            // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
+            // manifest or any other table lags `t0` in the manifest (raising its `replay_from`
+            // would skip WAL-only commits); fall back to WAL-logged replay instead.
+            let can_bulk = lsm.can_bulk_load();
+            let ok = ts_unchanged && manifest_ok && !has_index && cur_def_matches && can_bulk;
+            (
+                history,
+                next_txn_id,
+                ok,
+                has_index,
+                table_dropped,
+                cur_def_matches,
+                can_bulk,
+            )
+        };
+        if !still_ok {
+            drop(_run);
+            drop(_rank);
+            if table_dropped {
+                drop(guard);
+                drop(gate);
+                return Err(Error::UnknownTable { table });
+            }
+            if mode == BulkLoadMode::DirectOnly {
+                drop(guard);
+                drop(gate);
+                if !cur_def_matches {
+                    return Err(Error::WriteConflict {
+                        table,
+                        target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
+                    });
+                }
+                if has_index || !can_bulk {
+                    return Err(Error::Unsupported {
+                        message: "direct atomic bulk_load requires an empty unindexed LSM table"
+                            .to_owned(),
+                    });
+                }
+                return Err(Error::WriteConflict {
+                    table,
+                    target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
+                });
+            }
+            let (_, version) = lsm.open_bulk_runs(load_ts, &built)?;
+            let (loaded, path) = if mode == BulkLoadMode::Atomic {
+                (
+                    self.bulk_load_single_txn_from_version(table, &version, load_ts),
+                    BulkLoadPath::SingleTxnAtomic,
+                )
+            } else {
+                (
+                    self.bulk_load_batched_from_version(table, &version, load_ts),
+                    BulkLoadPath::BatchedNonAtomic,
+                )
+            };
+            drop(version);
+            drop(guard);
+            drop(gate);
+            return loaded.map(|rows| BulkLoadReport { rows, path });
         }
 
         const MAX_DIRECT_PUBLISH_ROWS: u64 = 5_000;

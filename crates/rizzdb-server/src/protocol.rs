@@ -35,6 +35,14 @@ const MAX_STATEMENTS_PER_CONN: usize = 256;
 /// Maximum estimated memory retained by cached prepared statements per connection (4 MiB).
 const MAX_PREPARED_BYTES_PER_CONN: usize = 4 * 1024 * 1024;
 const MAX_PORTALS_PER_CONN: usize = 64;
+/// Maximum total decoded parameter bytes retained across all open portals on a single connection.
+const MAX_PORTAL_PARAMS_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
+/// Maximum length in bytes of any string session GUC value.
+const MAX_GUC_VALUE_BYTES: usize = 4 * 1024;
+/// Maximum number of active savepoints in a single explicit transaction.
+const MAX_SAVEPOINTS_PER_TXN: usize = 256;
+/// Maximum byte length of a savepoint identifier.
+const MAX_SAVEPOINT_NAME_BYTES: usize = 256;
 const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +139,15 @@ impl SessionGucs {
         raw_param: &str,
         value: Option<&str>,
     ) -> Result<Option<(&'static str, String)>> {
+        if let Some(v) = value
+            && v.len() > MAX_GUC_VALUE_BYTES
+        {
+            return Err(Error::InvalidValue {
+                message: format!(
+                    "configuration parameter {raw_param:?} value exceeds maximum length ({MAX_GUC_VALUE_BYTES} bytes)"
+                ),
+            });
+        }
         let def = &self.defaults;
         let key = raw_param.to_ascii_lowercase();
         match key.as_str() {
@@ -484,11 +501,14 @@ impl PortalResult {
 struct StoredPortal {
     stmt_name: String,
     params: Vec<Value>,
+    params_bytes: usize,
     result_formats: Vec<i16>,
     /// Populated lazily on first `Execute` (or resumed across `PortalSuspended` batches).
     executed: Option<PortalResult>,
-    /// Memory reservation held against `QueryMemoryPool` while this portal is suspended.
-    _mem: Option<MemoryReservation>,
+    /// Memory reservation held against `QueryMemoryPool` for decoded `params` from `Bind` until drop.
+    _param_mem: Option<MemoryReservation>,
+    /// Memory reservation held against `QueryMemoryPool` while this portal is suspended with rows.
+    result_mem: Option<MemoryReservation>,
 }
 
 /// Transaction ownership mode of a pgwire connection.
@@ -677,6 +697,7 @@ pub(crate) fn handle_client(
 
     let mut stream = ClientStream::plain(tcp);
     let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
+    stream.set_write_control(Arc::clone(&runtime.shutdown), None, auth_timeout);
     let startup_deadline = Some(Instant::now() + auth_timeout);
 
     // 1. Startup & optional TLS upgrade.
@@ -687,7 +708,12 @@ pub(crate) fn handle_client(
                 if let Some(tls_cfg) = &runtime.tls_config {
                     stream.write_all(b"S")?;
                     stream.flush()?;
-                    stream = stream.upgrade_tls(Arc::clone(tls_cfg), auth_timeout)?;
+                    stream = stream.upgrade_tls(
+                        Arc::clone(tls_cfg),
+                        &runtime.shutdown,
+                        startup_deadline,
+                        auth_timeout,
+                    )?;
                 } else {
                     stream.write_all(b"N")?;
                     stream.flush()?;
@@ -718,6 +744,7 @@ pub(crate) fn handle_client(
         }
     };
 
+    stream.set_write_control(Arc::clone(&runtime.shutdown), None, frame_timeout);
     handle_post_startup(
         &mut stream,
         startup_params,
@@ -779,7 +806,7 @@ pub(crate) fn handle_client_stream(
     )
 }
 
-fn handle_cancel_request(
+pub(crate) fn handle_cancel_request(
     stream: &ClientStream,
     runtime: &ServerRuntime,
     target_pid: u32,
@@ -1920,6 +1947,20 @@ fn execute_control(
             if !state.in_explicit_transaction() {
                 return Err(Error::NoActiveTransaction);
             }
+            if name.len() > MAX_SAVEPOINT_NAME_BYTES {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "savepoint name exceeds maximum length ({MAX_SAVEPOINT_NAME_BYTES} bytes)"
+                    ),
+                });
+            }
+            if state.savepoints.len() >= MAX_SAVEPOINTS_PER_TXN {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "too many active savepoints in transaction (limit {MAX_SAVEPOINTS_PER_TXN})"
+                    ),
+                });
+            }
             let Some(tx) = state.txn.as_mut() else {
                 return Err(Error::NoActiveTransaction);
             };
@@ -2203,40 +2244,44 @@ fn stream_prepared_select(
     } = state;
 
     let mut formats: Vec<i16> = Vec::new();
-    let run = || {
-        let mut exec = || {
-            let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
-                match item {
-                    rizzdb_query::StreamItem::Columns(cols) => {
-                        formats = resolve_result_formats(cols, result_formats);
-                        if send_row_description {
-                            write_row_description(stream, cols, &formats)
-                                .map_err(|e| crate::io_err("pgwire_write", e))?;
+    stream.set_cancel_flag(Some(Arc::clone(&cancel_flag)));
+    let run_res = {
+        let run = || {
+            let mut exec = || {
+                let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
+                    match item {
+                        rizzdb_query::StreamItem::Columns(cols) => {
+                            formats = resolve_result_formats(cols, result_formats);
+                            if send_row_description {
+                                write_row_description(stream, cols, &formats)
+                                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+                            }
+                        }
+                        rizzdb_query::StreamItem::Batch(batch) => {
+                            for row in batch.rows() {
+                                write_row_view(stream, row, &formats, row_scratch)
+                                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+                            }
                         }
                     }
-                    rizzdb_query::StreamItem::Batch(batch) => {
-                        for row in batch.rows() {
-                            write_row_view(stream, row, &formats, row_scratch)
-                                .map_err(|e| crate::io_err("pgwire_write", e))?;
-                        }
-                    }
+                    Ok(())
+                };
+                if let Some(tx) = txn.as_ref() {
+                    prepared.stream_query(tx, params, sink)
+                } else {
+                    let ro = engine.begin_read_only();
+                    prepared.stream_query(&ro, params, sink)
                 }
-                Ok(())
             };
-            if let Some(tx) = txn.as_ref() {
-                prepared.stream_query(tx, params, sink)
-            } else {
-                let ro = engine.begin_read_only();
-                prepared.stream_query(&ro, params, sink)
+            match &pool {
+                Some(p) => p.run(exec),
+                None => exec(),
             }
         };
-        match &pool {
-            Some(p) => p.run(exec),
-            None => exec(),
-        }
+        rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)
     };
-    let row_count =
-        rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)?;
+    stream.set_cancel_flag(None);
+    let row_count = run_res?;
     write_command_complete(stream, &prepared.command_tag(Some(row_count)))
         .map_err(|e| crate::io_err("pgwire_write", e))
 }
@@ -2661,14 +2706,44 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     }
 
+    let params_bytes: usize = params
+        .iter()
+        .map(crate::copy::estimate_value_bytes)
+        .sum::<usize>()
+        .saturating_add(portal_name.len())
+        .saturating_add(stmt_name.len())
+        .saturating_add(result_formats.len() * std::mem::size_of::<i16>());
+    let existing_params_bytes: usize = state
+        .portals
+        .iter()
+        .filter(|(k, _)| k.as_str() != portal_name.as_str())
+        .map(|(_, p)| p.params_bytes)
+        .sum();
+    let total_params_bytes = existing_params_bytes.saturating_add(params_bytes);
+    if total_params_bytes > MAX_PORTAL_PARAMS_BYTES_PER_CONN {
+        return Err(Error::MemoryBudgetExceeded {
+            used: total_params_bytes,
+            budget: MAX_PORTAL_PARAMS_BYTES_PER_CONN,
+        });
+    }
+    // Drop any previous portal with the same name before reserving for the replacement so
+    // replacing the unnamed portal does not temporarily double-charge the pool.
+    state.portals.remove(&portal_name);
+    let param_mem = match &state.query_pool {
+        Some(pool) if params_bytes > 0 => Some(pool.reserve(params_bytes)?),
+        _ => None,
+    };
+
     state.portals.insert(
         portal_name,
         StoredPortal {
             stmt_name,
             params,
+            params_bytes,
             result_formats,
             executed: None,
-            _mem: None,
+            _param_mem: param_mem,
+            result_mem: None,
         },
     );
     Ok(())
@@ -2896,10 +2971,16 @@ fn handle_execute(
             let total = rs.row_count();
             let remaining = total.saturating_sub(*cursor);
             let take = remaining.min(max_rows);
-            for row in rs.rows().skip(*cursor).take(take) {
-                write_row_view(stream, row, formats, &mut state.row_scratch)
-                    .map_err(|e| crate::io_err("pgwire_write", e))?;
-            }
+            stream.set_cancel_flag(Some(Arc::clone(&state.cancel_flag)));
+            let write_res = (|| -> Result<()> {
+                for row in rs.rows().skip(*cursor).take(take) {
+                    write_row_view(stream, row, formats, &mut state.row_scratch)
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
+                }
+                Ok(())
+            })();
+            stream.set_cancel_flag(None);
+            write_res?;
             *cursor += take;
             if *cursor < total {
                 suspended_bytes = estimate_result_set_bytes(rs);
@@ -2913,10 +2994,10 @@ fn handle_execute(
 
     if !done {
         // Reserve retained portal memory under QueryMemoryPool before parking it across Execute calls.
-        if portal._mem.is_none()
+        if portal.result_mem.is_none()
             && let Some(pool) = &state.query_pool
         {
-            portal._mem = Some(pool.reserve(suspended_bytes)?);
+            portal.result_mem = Some(pool.reserve(suspended_bytes)?);
         }
         write_portal_suspended(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
         state.portals.insert(portal_name, portal);

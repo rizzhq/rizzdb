@@ -661,7 +661,7 @@ pub(crate) fn handle_copy_from_stdin(
                     rizzdb_query::check_row_foreign_keys(tx, &target.def, &row)?;
                 } else if has_self_ref_fk {
                     if let Some(pool) = query_pool {
-                        let est = std::mem::size_of::<Row>() + row.values().len() * 64;
+                        let est = estimate_row_bytes(&row);
                         deferred_bytes = deferred_bytes.saturating_add(est);
                         if deferred_bytes >= 64 * 1024 {
                             deferred_reservations.push(pool.reserve(deferred_bytes)?);
@@ -672,6 +672,11 @@ pub(crate) fn handle_copy_from_stdin(
                 }
                 tx.insert(target.table_id, row)?;
                 count += 1;
+            }
+            if let Some(pool) = query_pool
+                && deferred_bytes > 0
+            {
+                deferred_reservations.push(pool.reserve(deferred_bytes)?);
             }
             for row in &deferred_rows {
                 rizzdb_query::check_row_foreign_keys(tx, &target.def, row)?;
@@ -692,9 +697,78 @@ pub(crate) fn handle_copy_from_stdin(
             }
         }
     } else if !has_fks && engine.can_direct_bulk_load(target.table_id) {
-        engine
-            .bulk_load_try_with_mode(target.table_id, &mut wire_iter, BulkLoadMode::Atomic)
-            .map(|r| r.rows)
+        // Buffer a small prefix first so empty or small unprivileged `COPY` streams commit
+        // via a normal transaction without triggering a flushing checkpoint or manifest rewrite.
+        // Only streams exceeding the threshold enter direct-run bulk load (whose staging now runs
+        // without holding `checkpoint_run` across client TCP I/O).
+        const DIRECT_BULK_MIN_ROWS: usize = 4_096;
+        const DIRECT_BULK_MIN_BYTES: usize = 1024 * 1024;
+        let mut prefix: Vec<Row> = Vec::new();
+        let mut prefix_bytes = 0usize;
+        let mut prefix_res: Option<MemoryReservation> = None;
+        let mut hit_threshold = false;
+        let mut prefix_err: Option<Error> = None;
+        for row_res in &mut wire_iter {
+            match row_res {
+                Ok(row) => {
+                    prefix_bytes = prefix_bytes.saturating_add(estimate_row_bytes(&row));
+                    if let Some(pool) = query_pool {
+                        let r = match prefix_res.as_mut() {
+                            Some(res) => res.resize(prefix_bytes),
+                            None => pool.reserve(prefix_bytes).map(|res| {
+                                prefix_res = Some(res);
+                            }),
+                        };
+                        if let Err(err) = r {
+                            prefix_err = Some(err);
+                            break;
+                        }
+                    }
+                    prefix.push(row);
+                    if prefix.len() >= DIRECT_BULK_MIN_ROWS || prefix_bytes >= DIRECT_BULK_MIN_BYTES
+                    {
+                        hit_threshold = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    prefix_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = prefix_err {
+            Err(err)
+        } else if !hit_threshold {
+            if prefix.is_empty() {
+                Ok(0)
+            } else {
+                let mut tx = session.begin()?;
+                let count = prefix.len();
+                let mut insert_err = None;
+                for row in prefix {
+                    if let Err(err) = tx.insert(target.table_id, row) {
+                        insert_err = Some(err);
+                        break;
+                    }
+                }
+                drop(prefix_res);
+                if let Some(err) = insert_err {
+                    drop(tx);
+                    Err(err)
+                } else {
+                    tx.commit()?;
+                    Ok(count)
+                }
+            }
+        } else {
+            let chained = prefix.into_iter().map(Ok).chain(&mut wire_iter);
+            let res = engine
+                .bulk_load_try_with_mode(target.table_id, chained, BulkLoadMode::Atomic)
+                .map(|r| r.rows);
+            drop(prefix_res);
+            res
+        }
     } else {
         let mut tx = session.begin()?;
         match insert_with_fks(&mut tx, &mut wire_iter) {
@@ -946,6 +1020,20 @@ impl Iterator for CopyWireIter<'_> {
     }
 }
 
+pub(crate) fn estimate_value_bytes(val: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match val {
+            Value::Text(s) => s.len(),
+            Value::Bytes(b) => b.len(),
+            Value::Json(j) => j.as_str().len(),
+            _ => 0,
+        }
+}
+
+fn estimate_row_bytes(row: &Row) -> usize {
+    std::mem::size_of::<Row>() + row.values().iter().map(estimate_value_bytes).sum::<usize>()
+}
+
 struct CopyRecordParser {
     format: CopyFormat,
     delimiter: u8,
@@ -955,6 +1043,10 @@ struct CopyRecordParser {
     escape: u8,
     buf: Vec<u8>,
     pos: usize,
+    /// Bytes past `pos` already scanned without finding a complete record terminator.
+    scan_offset: usize,
+    /// Persisted CSV quote state at `pos + scan_offset` so multi-chunk records parse in O(N).
+    csv_in_quotes: bool,
     saw_eof_marker: bool,
     scratch: Vec<u8>,
     line_num: usize,
@@ -972,6 +1064,8 @@ impl CopyRecordParser {
             escape: spec.escape,
             buf: Vec::with_capacity(64 * 1024),
             pos: 0,
+            scan_offset: 0,
+            csv_in_quotes: false,
             saw_eof_marker: false,
             scratch: Vec::with_capacity(256),
             line_num: 0,
@@ -985,6 +1079,8 @@ impl CopyRecordParser {
         self.scratch.clear();
         self.scratch.shrink_to(0);
         self.pos = 0;
+        self.scan_offset = 0;
+        self.csv_in_quotes = false;
         self.buf_reservation = None;
     }
 
@@ -997,6 +1093,8 @@ impl CopyRecordParser {
         if unread == 0 {
             self.buf.clear();
             self.pos = 0;
+            self.scan_offset = 0;
+            self.csv_in_quotes = false;
             if self.buf.capacity() > 1024 * 1024 {
                 self.buf.shrink_to(64 * 1024);
             }
@@ -1057,16 +1155,23 @@ impl CopyRecordParser {
     fn next_text_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
         loop {
             let rem = &self.buf[self.pos..];
-            let (line_len, advance) = match rem.iter().position(|&b| b == b'\n') {
-                Some(nl) => (nl, nl + 1),
+            let scan_start = self.scan_offset.min(rem.len());
+            let (line_len, advance) = match rem[scan_start..].iter().position(|&b| b == b'\n') {
+                Some(rel) => {
+                    let nl = scan_start + rel;
+                    self.scan_offset = 0;
+                    (nl, nl + 1)
+                }
                 None => {
                     if !eof || rem.is_empty() {
+                        self.scan_offset = rem.len();
                         if self.pos > 0 {
                             self.buf.drain(..self.pos);
                             self.pos = 0;
                         }
                         return Ok(None);
                     }
+                    self.scan_offset = 0;
                     (rem.len(), rem.len())
                 }
             };
@@ -1150,12 +1255,15 @@ impl CopyRecordParser {
                     self.buf.clear();
                     self.pos = 0;
                 }
+                self.scan_offset = 0;
+                self.csv_in_quotes = false;
                 return Ok(None);
             }
-            // Locate complete CSV record respecting quotes and escapes.
+            // Locate complete CSV record respecting quotes and escapes, resuming from
+            // `scan_offset` / `csv_in_quotes` across chunks for strictly O(N) scanning.
             let rec_start = self.pos;
-            let mut i = rec_start;
-            let mut in_quotes = false;
+            let mut i = (rec_start + self.scan_offset).min(self.buf.len());
+            let mut in_quotes = self.csv_in_quotes;
             let mut rec_end: Option<(usize, usize)> = None;
             while i < self.buf.len() {
                 let b = self.buf[i];
@@ -1212,15 +1320,23 @@ impl CopyRecordParser {
             }
 
             let (end, next_pos) = match rec_end {
-                Some(pair) => pair,
+                Some(pair) => {
+                    self.scan_offset = 0;
+                    self.csv_in_quotes = false;
+                    pair
+                }
                 None => {
                     if !eof {
+                        self.scan_offset = i - rec_start;
+                        self.csv_in_quotes = in_quotes;
                         if self.pos > 0 {
                             self.buf.drain(..self.pos);
                             self.pos = 0;
                         }
                         return Ok(None);
                     }
+                    self.scan_offset = 0;
+                    self.csv_in_quotes = false;
                     if in_quotes {
                         return Err(Error::InvalidValue {
                             message: format!(
