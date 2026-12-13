@@ -144,6 +144,14 @@ impl Txn<'_> {
     /// when the engine closes during the wait.
     pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let ts = self.snapshot.read_ts;
+        // Staged indexes have virtual IndexIds and no engine-level IndexShared yet.
+        if self.is_staged_index(def.id) {
+            return Err(Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage: None,
+            });
+        }
         // ADR-0030 decision 7: a dropped index (committed or staged in this txn) is `NotCovered`.
         if self
             .catalog_view()

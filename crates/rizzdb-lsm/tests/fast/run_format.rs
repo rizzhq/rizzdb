@@ -997,3 +997,30 @@ fn format_3_decoders_are_total_on_corrupt_blocks() {
         let _ = scratch.decode_into_v3(&buf);
     }
 }
+
+/// Crafted `.run` footers with `u64::MAX` offset + nonzero length must return `StorageCorrupted`
+/// cleanly without arithmetic overflow panic.
+#[test]
+fn footer_offset_overflow_is_rejected_without_panic() {
+    for (idx_off, idx_len, flt_off, flt_len) in [
+        (u64::MAX, 1u32, 0u64, 0u32),
+        (u64::MAX, 0u32, u64::MAX, 1u32),
+    ] {
+        let (_, mut data, mut run) = fixture();
+        let n = data.len();
+        let footer_at = n - 64;
+        data[footer_at..footer_at + 8].copy_from_slice(&idx_off.to_le_bytes());
+        data[footer_at + 8..footer_at + 12].copy_from_slice(&idx_len.to_le_bytes());
+        data[footer_at + 12..footer_at + 20].copy_from_slice(&flt_off.to_le_bytes());
+        data[footer_at + 20..footer_at + 24].copy_from_slice(&flt_len.to_le_bytes());
+        let crc = rizzdb_log::crc32c(&data[footer_at..n - 4]);
+        data[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        run.file.footer_crc = crc;
+        let vfs = with_content(&data);
+        let err = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap_err();
+        assert!(
+            reason(&err).contains("meta region layout"),
+            "expected meta region layout corruption, got {err:?}"
+        );
+    }
+}

@@ -1370,6 +1370,7 @@ fn is_check_sql_keyword(word: &str) -> bool {
             | "CREATE"
             | "CROSS"
             | "CURRENT_DATE"
+            | "CURRENT_SCHEMA"
             | "CURRENT_TIME"
             | "CURRENT_TIMESTAMP"
             | "CURRENT_USER"
@@ -1521,10 +1522,15 @@ fn is_reserved_non_column_keyword(word: &str) -> bool {
             | "AS"
             | "ASC"
             | "BETWEEN"
+            | "BOTH"
             | "BY"
             | "CASE"
             | "CAST"
             | "COLLATE"
+            | "CURRENT_DATE"
+            | "CURRENT_SCHEMA"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_USER"
             | "DESC"
             | "DISTINCT"
             | "ELSE"
@@ -1541,6 +1547,7 @@ fn is_reserved_non_column_keyword(word: &str) -> bool {
             | "IN"
             | "INTERSECT"
             | "IS"
+            | "LEADING"
             | "LIKE"
             | "LIMIT"
             | "NOT"
@@ -1550,12 +1557,15 @@ fn is_reserved_non_column_keyword(word: &str) -> bool {
             | "OR"
             | "ORDER"
             | "SELECT"
+            | "SESSION_USER"
             | "SIMILAR"
             | "SOME"
             | "THEN"
             | "TO"
+            | "TRAILING"
             | "TRUE"
             | "UNION"
+            | "UNKNOWN"
             | "WHEN"
             | "WHERE"
     )
@@ -1690,12 +1700,23 @@ fn check_column_token_spans(
             chain
                 if chain.len() >= 3 && !matches!(next_after_chain, Some(CheckTokKind::LParen)) =>
             {
-                // 3+-part dot-path: `table.json_col.field...` (t0 == table_name -> t1 is column)
-                // or `json_col.a.b...` (t0 is JSON column -> t0 is column); trailing segments are
-                // JSON field keys and never table column references.
+                // 3+-part dot-path matching `rizzdb-sql`:
+                // - `schema.table.col[.json_key...]` (t0 in public/pg_catalog/information_schema
+                //   and t1 == table_name -> t2 is column)
+                // - `table.json_col.field...` (t0 == table_name -> t1 is column)
+                // - `json_col.a.b...` (t0 is JSON column -> t0 is column)
+                // Trailing segments are JSON field keys and never table column references.
                 let t0 = &toks[chain[0]];
                 let t1 = &toks[chain[1]];
-                let col_tok = if check_tok_matches_name(t0, table_name) {
+                let t2 = &toks[chain[2]];
+                let t0_is_schema = check_tok_ident(t0).is_some_and(|(s, _)| {
+                    s.eq_ignore_ascii_case("public")
+                        || s.eq_ignore_ascii_case("pg_catalog")
+                        || s.eq_ignore_ascii_case("information_schema")
+                });
+                let col_tok = if t0_is_schema && check_tok_matches_name(t1, table_name) {
+                    Some(t2)
+                } else if check_tok_matches_name(t0, table_name) {
                     Some(t1)
                 } else if live_cols
                     .iter()

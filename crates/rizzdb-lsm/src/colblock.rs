@@ -644,6 +644,19 @@ impl Zone {
         } else {
             None
         };
+        if let Some(ref max) = max {
+            let inverted = match (&min, max) {
+                (ZoneValue::Int(a), ZoneValue::Int(b)) => a > b,
+                (ZoneValue::Int128(a), ZoneValue::Int128(b)) => a > b,
+                (ZoneValue::Float(a), ZoneValue::Float(b)) => a > b,
+                (ZoneValue::Bool(a), ZoneValue::Bool(b)) => a > b,
+                (ZoneValue::Bytes(a), ZoneValue::Bytes(b)) => a > b,
+                _ => true,
+            };
+            if inverted {
+                return Err("C11: zone min above max".to_owned());
+            }
+        }
         Ok(Zone {
             nulls,
             min: Some(min),
