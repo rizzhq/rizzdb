@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import json
 import os
 import platform
@@ -208,11 +209,40 @@ def detect_fast_linker_env(
     return {}, None
 
 
-def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str], bool, list[str]]:
+@functools.lru_cache(maxsize=4)
+def _workspace_test_targets_cached(root: Path) -> tuple[tuple[str, str], ...]:
+    raw = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=root,
+        text=True,
+    )
+    meta = json.loads(raw)
+    out: list[tuple[str, str]] = []
+    for pkg in meta["packages"]:
+        pkg_name = pkg["name"]
+        for target in pkg.get("targets", []):
+            if "test" in target.get("kind", []):
+                out.append((pkg_name, target["name"]))
+    return tuple(sorted(out))
+
+
+def workspace_test_targets(root: Path = ROOT) -> list[tuple[str, str]]:
+    """Return sorted `(package_name, test_binary_name)` pairs for all workspace integration tests."""
+    return list(_workspace_test_targets_cached(root.resolve()))
+
+
+def differentials_targets(
+    config_path: Path = NEXTEST_CONFIG,
+    *,
+    root: Path = ROOT,
+    test_targets: Iterable[tuple[str, str]] | None = None,
+) -> tuple[list[str], bool, list[str]]:
     """Parse `[profile.differentials]` from `.config/nextest.toml`.
 
-    Returns `(packages, include_lib, test_targets)`, sorted and deduplicated, so `cargo nextest`
-    compiles only the exact test binaries selected by the `differentials` profile.
+    Supports both literal `binary_id(pkg)` / `binary_id(pkg::target)` and regex `binary_id(/.../)`
+    filters (resolved against workspace integration test targets from `cargo metadata`). Returns
+    `(packages, include_lib, test_targets)`, sorted and deduplicated, so `cargo nextest` compiles
+    only the exact test binaries selected by the `differentials` profile.
     """
     text = config_path.read_text(encoding="utf-8")
     marker = "[profile.differentials]"
@@ -223,12 +253,21 @@ def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str]
     if next_header is not None:
         section = section[: next_header.start()]
 
+    cached_targets: list[tuple[str, str]] | None = list(test_targets) if test_targets is not None else None
     packages: set[str] = set()
     include_lib = False
     tests: set[str] = set()
     for match in re.finditer(r"binary_id\(([^)]+)\)", section):
         bid = match.group(1).strip()
-        if "::" in bid:
+        if len(bid) >= 2 and bid.startswith("/") and bid.endswith("/"):
+            pattern = re.compile(bid[1:-1])
+            if cached_targets is None:
+                cached_targets = workspace_test_targets(root)
+            for pkg, test_name in cached_targets:
+                if pattern.search(f"{pkg}::{test_name}"):
+                    packages.add(pkg)
+                    tests.add(test_name)
+        elif "::" in bid:
             pkg, test_name = bid.split("::", 1)
             packages.add(pkg)
             tests.add(test_name)
@@ -240,9 +279,9 @@ def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str]
     return sorted(packages), include_lib, sorted(tests)
 
 
-def differentials_cmd(config_path: Path = NEXTEST_CONFIG) -> list[str]:
+def differentials_cmd(config_path: Path = NEXTEST_CONFIG, *, root: Path = ROOT) -> list[str]:
     """Build the scoped `cargo nextest run --release --profile differentials` command."""
-    packages, include_lib, tests = differentials_targets(config_path)
+    packages, include_lib, tests = differentials_targets(config_path, root=root)
     cmd = ["cargo", "nextest", "run"]
     for pkg in packages:
         cmd.extend(["-p", pkg])

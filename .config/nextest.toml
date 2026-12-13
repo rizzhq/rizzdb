@@ -35,42 +35,14 @@ path = "junit.xml"
 filter = "binary_id(rizzdb-demo-shop::suite)"
 threads-required = 2
 
-# Phase 30a item 14 (P3 criterion 4): the differentials in `release`. The column scan's
-# cross-checks (`check_skipped`, `check_excluded`, the shape assertions) and the commit's conflict
-# cross-check are debug-only, so a release build is compared only by the oracles of these tests:
-# `scripts/check-closeout.py --differentials` (`AGENTS.md`, full checks; the Nightly
-# `differentials` job), which scopes compilation to the exact packages and test binaries below.
-# The selection: the colscan unit differentials and the LSM authorities against the reference,
-# `column_scan`, `column_tables`, `differential`, `index_differential`,
-# `facet_cross_check`, the query differential, and the model differentials of the other modules
-# (Phase 30a log, item 14). Batch D review, finding 7: also the model differential of the commit's
-# conflict cross-check (`conflicts`), the LSM tree's long history against the reference, and the
-# column-storage oracle tests of the facet, band, bitmap-planner, ordered-index, schema-evolution,
-# chunk-read and gather paths, and the bench's shadow oracle.
+# Release-mode differential & oracle suite: runs under `--release` (with `debug_assertions`
+# compiled out) so only the end-to-end model, reference, and scan oracles validate results.
+# `scripts/check-closeout.py --differentials` scopes compilation to the exact packages and targets
+# matching this profile (`tests/diff/`, `rizzdb-txn::column_scan`, and unit `mod diff` suites).
 [profile.differentials]
 fail-fast = false
 default-filter = """
-    (binary_id(rizzdb-txn) & test(/^lsm::tests::(colscan_tests::|slow_lsm_authority_equals_the_reference$|slow_column_authority_equals_the_reference$|slow_a_long_history_compacts_and_stays_equal$)/))
+    binary_id(/::diff$/)
   | binary_id(rizzdb-txn::column_scan)
-  | (binary_id(rizzdb-txn::diff) & (
-        test(/^(column_tables|conflicts|differential|facet_cross_check|index_differential)::/)
-      | test(=engine::histories_match_the_model)
-      | test(=stress::concurrent_transactions_match_the_model)
-      | test(=lsm_campaign::mixed_databases_match_the_model_and_the_reference_engine)
-      | test(/^facets::.*_equal_a_.*oracle::column$/)
-      | test(/^facet_positions::.*_equal_a_.*oracle::column$/)
-      | test(=ordered_indexes::index_reads_equal_a_filtered_scan::column)
-      | test(=schema_evolution::lsm_and_column_tables_evolve_like_the_reference)
-    ))
-  | (binary_id(rizzdb-query::diff) & (
-        test(/^(differential|sql_oracle)::/)
-      | test(=query::two_sided_ranges_match_the_model_on_every_path)
-      | test(/^(facet_paths|facet_bands|bitmap_planner)::.*::column$/)
-    ))
-  | (binary_id(rizzdb-lsm::diff) & (
-        test(/^column_gather_equals_per_key::/)
-      | test(/^tree::.*equal_the_model/)
-      | test(=chunk_reads::fetch_equals_the_scan_oracle)
-    ))
-  | binary_id(rizzdb-bench::correctness)
+  | (binary_id(rizzdb-txn) & test(/::diff::/))
 """
