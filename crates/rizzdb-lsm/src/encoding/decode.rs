@@ -10,7 +10,9 @@ use crate::colblock::packed_len;
 
 use super::for_pack::{ForHdr, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, i64_ok, rle_run_of, slice_at, text_value};
-use super::{Checked, ChunkDict, Data, DictEntries, FusedCheck, ValueChunk};
+use super::{
+    Checked, ChunkDict, Data, DictEntries, FusedCheck, ValueChunk, shredded_leaf_key_min_bytes,
+};
 
 /// Per-call memo table for `Data::DictText` decoding and predicate evaluation.
 /// Uses an inline zero-allocation slot when `expected_slots <= 1`, a flat `Vec` when
@@ -448,128 +450,165 @@ impl ValueChunk {
             return result;
         }
         if let Data::JsonShredded { subcols, residual } = &self.data {
-            let j_start = if r.start < self.puts {
+            const TILE: usize = 1_024;
+            let all_j_start = if r.start < self.puts {
                 self.data_index(r.start)
             } else {
                 self.q
             };
-            let j_end = if r.end < self.puts {
+            let all_j_end = if r.end < self.puts {
                 self.data_index(r.end)
             } else {
                 self.q
             };
-            let dense_len = j_end - j_start;
-            let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
+            let mut lower = (all_j_end - all_j_start).saturating_mul(2);
+            for sc in subcols.iter() {
+                let sc_non_nulls =
+                    sc.chunk.data_index(all_j_end) - sc.chunk.data_index(all_j_start);
+                let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                lower = lower.saturating_add(sc_non_nulls.saturating_mul(key_min));
+            }
+            if lower > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                return Err(format!(
+                    "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                ));
+            }
+            let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
+            let mut min_total: usize = 0;
+            let mut reconstructed_bytes: usize = 0;
             let mut result = Ok(());
-            if dense_len > 0 {
-                for sc in subcols.iter() {
-                    let mut c = Column::with_capacity(sc.data_type, dense_len);
-                    if let Err(e) = sc.chunk.decode_range(j_start..j_end, &mut c, None) {
-                        result = Err(e);
-                        break;
-                    }
-                    decoded_subs.push(c);
-                }
-            }
-            let decoded_res = if result.is_ok() && dense_len > 0 {
-                match residual {
-                    Some(res_chunk) => {
-                        let mut c = Column::with_capacity(DataType::Json, dense_len);
-                        match res_chunk.decode_range(j_start..j_end, &mut c, None) {
-                            Ok(()) => Some(c),
-                            Err(e) => {
-                                result = Err(e);
-                                None
-                            }
-                        }
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
-            if result.is_ok() {
-                // Fast O(rows) lower-bound pre-check before reconstructing any JSON string:
-                // rejects amplification bombs in microseconds with zero reconstructed allocation.
-                let mut min_total: usize = 0;
-                for col in &decoded_subs {
-                    let val_bytes: usize = match col.data() {
-                        ColumnVec::Text(v) => v
-                            .iter()
-                            .zip(col.validity().iter())
-                            .filter(|&(_, valid)| *valid)
-                            .map(|(s, _)| s.len())
-                            .sum(),
-                        _ => 0,
-                    };
-                    min_total = min_total.saturating_add(val_bytes);
-                }
-                if let Some(rc) = &decoded_res
-                    && let ColumnVec::Json(v) = rc.data()
-                {
-                    let res_bytes: usize = v
-                        .iter()
-                        .zip(rc.validity().iter())
-                        .filter(|&(_, valid)| *valid)
-                        .map(|(j, _)| j.as_str().len().saturating_sub(2))
-                        .sum();
-                    min_total = min_total.saturating_add(res_bytes);
-                }
-                if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                    result = Err(format!(
-                        "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
-                        crate::lz4::MAX_DECOMPRESSED_BYTES
-                    ));
-                }
-            }
-            if result.is_ok() {
-                let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
-                let mut local_j = 0usize;
-                let mut reconstructed_bytes: usize = 0;
-                for i in r {
-                    if !self.is_valid(i) {
-                        if folding && let Some(f) = fused.as_deref_mut() {
-                            f.nulls += 1;
-                        }
-                        validity.push(data.push_value(&Value::Null));
-                        continue;
-                    }
-                    sub_vals.clear();
-                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
-                        if col.validity()[local_j] {
-                            sub_vals.push((sc.path.as_ref(), col.get(local_j)));
-                        }
-                    }
-                    let res_v = decoded_res
-                        .as_ref()
-                        .filter(|c| c.validity()[local_j])
-                        .map(|c| c.get(local_j));
-                    let res_ref = match &res_v {
-                        Some(Value::Json(rj)) => Some(rj),
-                        _ => None,
-                    };
-                    match reconstruct_json_row(&sub_vals, res_ref)
-                        .map_err(|e| format!("G12: JsonShredded: {e}"))
-                    {
-                        Ok(json) => {
-                            reconstructed_bytes =
-                                reconstructed_bytes.saturating_add(json.as_str().len().max(1));
-                            if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                                result = Err(format!(
-                                    "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
-                                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                                ));
-                                break;
-                            }
-                            validity.push(data.push_value(&Value::Json(json)));
-                            local_j += 1;
-                        }
-                        Err(e) => {
+            let mut tile_r_start = r.start;
+            while tile_r_start < r.end && result.is_ok() {
+                let tile_r_end = (tile_r_start + TILE).min(r.end);
+                let j_start = if tile_r_start < self.puts {
+                    self.data_index(tile_r_start)
+                } else {
+                    self.q
+                };
+                let j_end = if tile_r_end < self.puts {
+                    self.data_index(tile_r_end)
+                } else {
+                    self.q
+                };
+                let dense_len = j_end - j_start;
+                let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
+                if dense_len > 0 {
+                    for sc in subcols.iter() {
+                        let mut c = Column::with_capacity(sc.data_type, dense_len);
+                        if let Err(e) = sc.chunk.decode_range(j_start..j_end, &mut c, None) {
                             result = Err(e);
                             break;
                         }
+                        decoded_subs.push(c);
                     }
                 }
+                let decoded_res = if result.is_ok() && dense_len > 0 {
+                    match residual {
+                        Some(res_chunk) => {
+                            let mut c = Column::with_capacity(DataType::Json, dense_len);
+                            match res_chunk.decode_range(j_start..j_end, &mut c, None) {
+                                Ok(()) => Some(c),
+                                Err(e) => {
+                                    result = Err(e);
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if result.is_ok() && dense_len > 0 {
+                    // O(tile * subs) lower-bound pre-check before reconstructing JSON strings in
+                    // this tile: accounts for leaf key names, punctuation, and empty `{}` rows so
+                    // amplification bombs fail fast with bounded intermediate memory.
+                    min_total = min_total.saturating_add(dense_len.saturating_mul(2));
+                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                        let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                        let val_bytes: usize = match col.data() {
+                            ColumnVec::Text(v) => v
+                                .iter()
+                                .zip(col.validity().iter())
+                                .filter(|&(_, valid)| *valid)
+                                .map(|(s, _)| key_min + s.len())
+                                .sum(),
+                            _ => col
+                                .validity()
+                                .iter()
+                                .filter(|&&valid| valid)
+                                .count()
+                                .saturating_mul(key_min),
+                        };
+                        min_total = min_total.saturating_add(val_bytes);
+                    }
+                    if let Some(rc) = &decoded_res
+                        && let ColumnVec::Json(v) = rc.data()
+                    {
+                        let res_bytes: usize = v
+                            .iter()
+                            .zip(rc.validity().iter())
+                            .filter(|&(_, valid)| *valid)
+                            .map(|(j, _)| j.as_str().len().saturating_sub(2))
+                            .sum();
+                        min_total = min_total.saturating_add(res_bytes);
+                    }
+                    if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                        result = Err(format!(
+                            "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                        ));
+                    }
+                }
+                if result.is_ok() {
+                    let mut local_j = 0usize;
+                    for i in tile_r_start..tile_r_end {
+                        if !self.is_valid(i) {
+                            if folding && let Some(f) = fused.as_deref_mut() {
+                                f.nulls += 1;
+                            }
+                            validity.push(data.push_value(&Value::Null));
+                            continue;
+                        }
+                        sub_vals.clear();
+                        for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                            if col.validity()[local_j] {
+                                sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+                            }
+                        }
+                        let res_v = decoded_res
+                            .as_ref()
+                            .filter(|c| c.validity()[local_j])
+                            .map(|c| c.get(local_j));
+                        let res_ref = match &res_v {
+                            Some(Value::Json(rj)) => Some(rj),
+                            _ => None,
+                        };
+                        match reconstruct_json_row(&sub_vals, res_ref)
+                            .map_err(|e| format!("G12: JsonShredded: {e}"))
+                        {
+                            Ok(json) => {
+                                reconstructed_bytes =
+                                    reconstructed_bytes.saturating_add(json.as_str().len().max(1));
+                                if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                    result = Err(format!(
+                                        "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                        crate::lz4::MAX_DECOMPRESSED_BYTES
+                                    ));
+                                    break;
+                                }
+                                validity.push(data.push_value(&Value::Json(json)));
+                                local_j += 1;
+                            }
+                            Err(e) => {
+                                result = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                tile_r_start = tile_r_end;
             }
             if folding && let Some(f) = fused {
                 f.folded(end, result.is_ok());
@@ -855,108 +894,159 @@ impl ValueChunk {
             return self.gather_for(h, sel, out);
         }
         if let Data::JsonShredded { subcols, residual } = &self.data {
-            let mut data_sel = Vec::with_capacity(sel.len());
-            for &slot in sel {
-                let i = slot as usize;
-                if self.is_valid(i) {
-                    data_sel.push(u32::try_from(self.data_index(i)).expect("fits u32"));
-                }
-            }
-            let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
-            if !data_sel.is_empty() {
-                for sc in subcols.iter() {
-                    let mut c = Column::with_capacity(sc.data_type, data_sel.len());
-                    sc.chunk.gather(&data_sel, &mut c)?;
-                    decoded_subs.push(c);
-                }
-            }
-            let decoded_res = if !data_sel.is_empty() {
-                match residual {
-                    Some(res_chunk) => {
-                        let mut c = Column::with_capacity(DataType::Json, data_sel.len());
-                        res_chunk.gather(&data_sel, &mut c)?;
-                        Some(c)
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
-            let mut min_total: usize = 0;
-            for col in &decoded_subs {
-                let val_bytes: usize = match col.data() {
-                    ColumnVec::Text(v) => v
-                        .iter()
-                        .zip(col.validity().iter())
-                        .filter(|&(_, valid)| *valid)
-                        .map(|(s, _)| s.len())
-                        .sum(),
-                    _ => 0,
+            const TILE: usize = 1_024;
+            let dense_key_sum: usize = subcols
+                .iter()
+                .filter(|sc| sc.chunk.validity.is_none())
+                .map(|sc| shredded_leaf_key_min_bytes(sc.path.as_ref()))
+                .fold(2usize, usize::saturating_add);
+            if sel.len().saturating_mul(dense_key_sum) > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                let non_null_sel = if self.validity.is_none() {
+                    sel.len()
+                } else {
+                    sel.iter()
+                        .filter(|&&slot| self.is_valid(slot as usize))
+                        .count()
                 };
-                min_total = min_total.saturating_add(val_bytes);
-            }
-            if let Some(rc) = &decoded_res
-                && let ColumnVec::Json(v) = rc.data()
-            {
-                let res_bytes: usize = v
-                    .iter()
-                    .zip(rc.validity().iter())
-                    .filter(|&(_, valid)| *valid)
-                    .map(|(j, _)| j.as_str().len().saturating_sub(2))
-                    .sum();
-                min_total = min_total.saturating_add(res_bytes);
-            }
-            if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                return Err(format!(
-                    "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
-                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                ));
+                if non_null_sel.saturating_mul(dense_key_sum) > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                    return Err(format!(
+                        "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                        crate::lz4::MAX_DECOMPRESSED_BYTES
+                    ));
+                }
             }
             let (data, validity) = out.raw_parts_mut();
+            let mut data_sel = Vec::with_capacity(sel.len().min(TILE));
             let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
-            let mut local_j = 0usize;
+            let mut min_total: usize = 0;
             let mut reconstructed_bytes: usize = 0;
             let mut result = Ok(());
-            for &slot in sel {
-                let i = slot as usize;
-                if !self.is_valid(i) {
-                    validity.push(data.push_value(&Value::Null));
-                    continue;
-                }
-                sub_vals.clear();
-                for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
-                    if col.validity()[local_j] {
-                        sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+            for sel_tile in sel.chunks(TILE) {
+                data_sel.clear();
+                for &slot in sel_tile {
+                    let i = slot as usize;
+                    if self.is_valid(i) {
+                        data_sel.push(u32::try_from(self.data_index(i)).expect("fits u32"));
                     }
                 }
-                let res_v = decoded_res
-                    .as_ref()
-                    .filter(|c| c.validity()[local_j])
-                    .map(|c| c.get(local_j));
-                let res_ref = match &res_v {
-                    Some(Value::Json(rj)) => Some(rj),
-                    _ => None,
-                };
-                match reconstruct_json_row(&sub_vals, res_ref)
-                    .map_err(|e| format!("G12: JsonShredded: {e}"))
-                {
-                    Ok(json) => {
-                        reconstructed_bytes =
-                            reconstructed_bytes.saturating_add(json.as_str().len().max(1));
-                        if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                            result = Err(format!(
-                                "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
-                                crate::lz4::MAX_DECOMPRESSED_BYTES
-                            ));
+                let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
+                if !data_sel.is_empty() {
+                    for sc in subcols.iter() {
+                        let mut c = Column::with_capacity(sc.data_type, data_sel.len());
+                        if let Err(e) = sc.chunk.gather(&data_sel, &mut c) {
+                            result = Err(e);
                             break;
                         }
-                        validity.push(data.push_value(&Value::Json(json)));
-                        local_j += 1;
+                        decoded_subs.push(c);
                     }
-                    Err(e) => {
-                        result = Err(e);
+                }
+                if result.is_err() {
+                    break;
+                }
+                let decoded_res = if !data_sel.is_empty() {
+                    match residual {
+                        Some(res_chunk) => {
+                            let mut c = Column::with_capacity(DataType::Json, data_sel.len());
+                            match res_chunk.gather(&data_sel, &mut c) {
+                                Ok(()) => Some(c),
+                                Err(e) => {
+                                    result = Err(e);
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if result.is_err() {
+                    break;
+                }
+                if !data_sel.is_empty() {
+                    min_total = min_total.saturating_add(data_sel.len().saturating_mul(2));
+                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                        let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                        let val_bytes: usize = match col.data() {
+                            ColumnVec::Text(v) => v
+                                .iter()
+                                .zip(col.validity().iter())
+                                .filter(|&(_, valid)| *valid)
+                                .map(|(s, _)| key_min + s.len())
+                                .sum(),
+                            _ => col
+                                .validity()
+                                .iter()
+                                .filter(|&&valid| valid)
+                                .count()
+                                .saturating_mul(key_min),
+                        };
+                        min_total = min_total.saturating_add(val_bytes);
+                    }
+                    if let Some(rc) = &decoded_res
+                        && let ColumnVec::Json(v) = rc.data()
+                    {
+                        let res_bytes: usize = v
+                            .iter()
+                            .zip(rc.validity().iter())
+                            .filter(|&(_, valid)| *valid)
+                            .map(|(j, _)| j.as_str().len().saturating_sub(2))
+                            .sum();
+                        min_total = min_total.saturating_add(res_bytes);
+                    }
+                    if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                        result = Err(format!(
+                            "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                        ));
                         break;
                     }
+                }
+                let mut local_j = 0usize;
+                for &slot in sel_tile {
+                    let i = slot as usize;
+                    if !self.is_valid(i) {
+                        validity.push(data.push_value(&Value::Null));
+                        continue;
+                    }
+                    sub_vals.clear();
+                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                        if col.validity()[local_j] {
+                            sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+                        }
+                    }
+                    let res_v = decoded_res
+                        .as_ref()
+                        .filter(|c| c.validity()[local_j])
+                        .map(|c| c.get(local_j));
+                    let res_ref = match &res_v {
+                        Some(Value::Json(rj)) => Some(rj),
+                        _ => None,
+                    };
+                    match reconstruct_json_row(&sub_vals, res_ref)
+                        .map_err(|e| format!("G12: JsonShredded: {e}"))
+                    {
+                        Ok(json) => {
+                            reconstructed_bytes =
+                                reconstructed_bytes.saturating_add(json.as_str().len().max(1));
+                            if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                result = Err(format!(
+                                    "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                                break;
+                            }
+                            validity.push(data.push_value(&Value::Json(json)));
+                            local_j += 1;
+                        }
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if result.is_err() {
+                    break;
                 }
             }
             out.debug_assert_parts();
