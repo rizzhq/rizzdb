@@ -1,15 +1,16 @@
-//! DDL: tables, indexes and schema changes.
+//! DDL: autocommit wrappers over the unified transactional DDL engine (`txn/ddl.rs`, `ADR-0060`)
+//! plus engine-level index-build lifecycle transitions and dropped-table reclamation.
 
 use rizzdb_core::{
-    BitmapColumn, ColumnDef, ColumnId, Error, IndexDef, IndexId, Result, TableDef, TableDefInput,
-    TableId, Timestamp, Value,
+    BitmapColumn, ColumnDef, ColumnId, Error, IndexDef, IndexId, IndexKind, Result, TableDef,
+    TableDefInput, TableId, Timestamp, Value,
 };
 use rizzdb_log::{CatalogChange, CatalogRecord, Record};
 
-use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry};
-use crate::open::lsm_unsupported;
-use crate::{EngineInner, RepId, RowStorage, anatomy, index};
-use rizzdb_base::sync::{Arc, Ordering, write};
+use crate::EngineInner;
+use crate::catalog::{CatalogSnapshot, IndexEntry};
+use crate::commit_fence::CommitFence;
+use rizzdb_base::sync::{Arc, Ordering};
 
 impl EngineInner {
     /// Publishes a DDL commit in its drained section: the next snapshot is the section's with
@@ -36,18 +37,10 @@ impl EngineInner {
         previous
     }
 
-    /// Enters the drained DDL commit section, rejecting poisoned or closed engines inside the
-    /// section so no DDL record can append to a sealed WAL (`ADR-0039`).
+    /// Enters the drained DDL commit section via [`CommitFence::enter_ddl`], rejecting poisoned or
+    /// closed engines inside the section so no DDL record can append to a sealed WAL (`ADR-0039`).
     pub(crate) fn ddl_section(&self) -> Result<crate::CommitGuard<'_>> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
-        self.close.check()?;
-        Ok(section)
+        CommitFence::enter_ddl(self)
     }
 
     /// Removes a dropped FTS index from memory and, while the engine is open, deletes its sidecar
@@ -68,31 +61,58 @@ impl EngineInner {
             .remove_index(id, gate.as_ref().map(|_| self.vfs.as_ref()));
     }
 
-    /// Appends a DDL record durably in a drained section (append and sync: DDL drains, ADR
-    /// 0023 scope), then lets the watermarks follow the WAL. An unknown outcome poisons.
+    /// Appends a DDL record durably in a drained section via [`CommitFence::durable_commit`],
+    /// advancing durable watermarks on success and poisoning on ambiguous sync (`ADR-0003`).
     pub(crate) fn ddl_append(
         &self,
         section: &mut crate::CommitGuard<'_>,
         record: &Record,
         what: &str,
     ) -> Result<()> {
-        self.close.check()?;
-        match section.durable.commit(record) {
-            Ok(()) => {
-                self.note_durable_append(section, record.commit_ts());
-                Ok(())
+        CommitFence::durable_commit(self, section, record, what)
+    }
+
+    /// Executes a synchronous autocommit DDL operation through the unified transactional DDL
+    /// engine (`txn/ddl.rs`, `ADR-0060`), retrying transparently if a concurrent DDL advanced
+    /// `catalog_version` or GC moved the snapshot horizon between `Txn::begin` and
+    /// `CommitFence::enter_ddl`.
+    fn run_autocommit_ddl<T>(
+        &self,
+        mut stage: impl FnMut(&mut crate::Txn<'_>) -> Result<Option<T>>,
+    ) -> Result<Option<(T, Timestamp)>> {
+        const MAX_SNAPSHOT_RETRIES: usize = 8;
+        let mut snapshot_retries = 0usize;
+        loop {
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(Error::Poisoned);
             }
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poison();
-                Err(Error::CommitOutcomeUnknown)
+            self.close.check()?;
+            let mut tx = self.begin();
+            let val = match stage(&mut tx) {
+                Ok(Some(v)) => v,
+                Ok(None) => return Ok(None),
+                Err(e @ Error::SnapshotTooOld { .. }) => {
+                    snapshot_retries += 1;
+                    if snapshot_retries > MAX_SNAPSHOT_RETRIES {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match tx.commit() {
+                Ok(Some(ts)) => return Ok(Some((val, ts))),
+                Ok(None) => return Ok(None),
+                Err(Error::WriteConflict { .. }) => continue,
+                Err(e @ Error::SnapshotTooOld { .. }) => {
+                    snapshot_retries += 1;
+                    if snapshot_retries > MAX_SNAPSHOT_RETRIES {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-            // A sync failure of a leader that has not poisoned the engine yet.
-            Err(Error::Poisoned) => {
-                self.poison();
-                Err(Error::Poisoned)
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
-            Err(e) => panic!("engine bug: durable layer rejected a validated {what}: {e}"),
         }
     }
 
@@ -139,11 +159,6 @@ impl EngineInner {
     /// `unique_indexes` is empty, `CatalogChange::CreateTableWithIndexes` otherwise, ADR-0056
     /// amendment), single fsync, and single `catalog.swap`.
     ///
-    /// When `if_not_exists` is `true` and a live table with `input.name` already exists, returns
-    /// `Ok(None)` without modifying the catalog. Index-name collisions on a newly created table
-    /// always return `Err(Error::TableExists { .. })` (even when `if_not_exists` is `true`),
-    /// leaving neither a visible table nor any stray indexes.
-    ///
     /// # Errors
     ///
     /// `TableExists` (table name taken when `!if_not_exists`, or any unique index name collides
@@ -158,228 +173,15 @@ impl EngineInner {
         unique_indexes: Vec<(String, Vec<ColumnId>)>,
         if_not_exists: bool,
     ) -> Result<Option<(TableId, Timestamp)>> {
-        let mut section = self.ddl_section()?;
-        let mut constraints = constraints;
-        // The section's snapshot for the id, version and name checks (stable: DDL drains).
-        let (def, index_defs, version) = {
-            let store = section.catalog.clone();
-            let latest = store.catalog.latest_catalog_version();
-            let id = TableId::new(u32::try_from(store.catalog.table_count()).map_err(|_| {
-                Error::InvalidSchema {
-                    message: "too many tables".to_owned(),
-                }
-            })?);
-            for fk in &mut constraints.foreign_keys {
-                if fk.parent_table == rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL {
-                    fk.parent_table = id;
-                }
-            }
-            // Chosen at creation from explicit DDL override or engine configuration.
-            let storage = if let Some(explicit) = storage_override {
-                explicit
-            } else if self.config.row_storage == RowStorage::Column
-                || self.config.column_primary_tables.contains(&input.name)
-            {
-                rizzdb_core::TableStorage::Column
-            } else if self.config.row_storage == RowStorage::Lsm {
-                rizzdb_core::TableStorage::Lsm
-            } else {
-                rizzdb_core::TableStorage::Reference
-            };
-            let def = TableDef {
-                id,
-                name: input.name,
-                columns: input.columns,
-                primary_key: input.primary_key,
-                storage,
-                evolution: Default::default(),
-                constraints,
-            };
-            def.validate()?;
-            if store.catalog.table_by_name(latest, &def.name).is_ok() {
-                if if_not_exists {
-                    return Ok(None);
-                }
-                return Err(Error::TableExists { name: def.name });
-            }
-            // A column-primary name under a reference engine, checked after schema and name
-            // validation.
-            if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
-                return Err(lsm_unsupported(&def.name));
-            }
-            // Validate all inline unique indexes and reserve their IDs/names atomically before
-            // touching the WAL so any collision or schema error leaves nothing behind.
-            if unique_indexes.len() > usize::from(u16::MAX) {
-                return Err(Error::InvalidSchema {
-                    message: format!(
-                        "table {:?} exceeds maximum of {} ordered indexes",
-                        def.name,
-                        u16::MAX
-                    ),
-                });
-            }
-            let base_idx = store.catalog.indexes.len();
-            let mut index_defs: Vec<IndexDef> = Vec::with_capacity(unique_indexes.len());
-            let mut seen_names = std::collections::BTreeSet::new();
-            for (offset, (idx_name, cols)) in unique_indexes.into_iter().enumerate() {
-                let idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
-                    Error::InvalidSchema {
-                        message: "too many indexes".to_owned(),
-                    }
-                })?);
-                let desc = vec![false; cols.len()];
-                let idx_def = IndexDef {
-                    id: idx_id,
-                    name: idx_name,
-                    table: id,
-                    kind: rizzdb_core::IndexKind::Ordered {
-                        columns: cols,
-                        desc,
-                        unique: true,
-                    },
-                };
-                idx_def.validate(&def)?;
-                if !seen_names.insert(idx_def.name.clone())
-                    || store.catalog.indexes.iter().any(|e| {
-                        e.def.name == idx_def.name && !store.catalog.index_dropped(latest, e.def.id)
-                    })
-                {
-                    return Err(Error::TableExists { name: idx_def.name });
-                }
-                index_defs.push(idx_def);
-            }
-            // Re-validate foreign keys atomically inside `committer_section` against `latest`
-            // (and against `index_defs` for self-references) so concurrent `DROP TABLE` /
-            // `TRUNCATE` / `DROP INDEX` cannot leave a newly created table pointing at a dropped
-            // parent or unindexed column (ADR-0017).
-            for fk in &def.constraints.foreign_keys {
-                let mut target_sorted = fk.parent_columns.clone();
-                target_sorted.sort();
-                if fk.parent_table == id {
-                    let mut pk_sorted = def.primary_key.clone();
-                    pk_sorted.sort();
-                    let matches_pk = def.has_primary_key() && pk_sorted == target_sorted;
-                    let matches_unique = !matches_pk
-                        && index_defs.iter().any(|ix| {
-                            let mut cols = ix.columns().to_vec();
-                            cols.sort();
-                            cols == target_sorted
-                        });
-                    if !matches_pk && !matches_unique {
-                        return Err(Error::InvalidSchema {
-                            message: format!(
-                                "foreign key on {:?} requires a primary key or unique index on referenced columns",
-                                def.name
-                            ),
-                        });
-                    }
-                    continue;
-                }
-                let parent_def = store.catalog.table_def(latest, fk.parent_table)?;
-                let mut pk_sorted = parent_def.primary_key.clone();
-                pk_sorted.sort();
-                let matches_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
-                let matches_ready_unique = !matches_pk
-                    && store
-                        .catalog
-                        .ordered_indexes_of(latest, fk.parent_table)
-                        .into_iter()
-                        .any(|ix| {
-                            if !ix.is_unique() || store.catalog.index_ready(latest, ix.id).is_none()
-                            {
-                                return false;
-                            }
-                            let mut cols = ix.columns().to_vec();
-                            cols.sort();
-                            cols == target_sorted
-                        });
-                if !matches_pk && !matches_ready_unique {
-                    return Err(Error::InvalidSchema {
-                        message: format!(
-                            "foreign key on {:?} requires a primary key or ready unique index on referenced table {:?}",
-                            def.name, parent_def.name
-                        ),
-                    });
-                }
-            }
-            (def, index_defs, latest.next())
-        };
-        let id = def.id;
-        let commit_ts = section.durable.meta().visible_ts.next();
-        let change = if index_defs.is_empty() {
-            CatalogChange::CreateTable(def.clone())
-        } else {
-            CatalogChange::CreateTableWithIndexes {
-                table: def.clone(),
-                indexes: index_defs.clone(),
-            }
-        };
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change,
-        });
-        self.ddl_append(&mut section, &record, "create_table")?;
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        section.push_history(&record);
-        let table = Self::new_authority(
-            &self.config,
-            &self.locks,
-            &self.lsm_env,
-            &def,
-            commit_ts,
-            0,
-            None,
-        )
-        .expect("the configuration chose the table's storage kind");
-        let is_lsm = table.storage().is_some();
-        if let Some(storage) = table.storage() {
-            storage.start_storage();
-        }
-        for idx in &index_defs {
-            if let Err(e) = table.sink.index_added(idx, &def, commit_ts) {
-                self.poison();
-                return Err(e);
-            }
-            table.sink.index_backfilled(idx.id);
-            table.sink.set_index_complete(idx.id);
-        }
-        let previous = self.publish_ddl(
-            &mut section,
-            commit_ts,
-            |next| {
-                next.add_table(
-                    CatalogEntry {
-                        commit_ts,
-                        version,
-                        def,
-                    },
-                    table,
-                );
-                for idx in index_defs {
-                    let idx_id = idx.id;
-                    next.catalog.add_index(IndexEntry {
-                        commit_ts,
-                        version,
-                        def: idx,
-                    });
-                    next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                        commit_ts,
-                        version,
-                        change: crate::catalog::Lifecycle::IndexReady(idx_id),
-                    });
-                }
-            },
-            |section| {
-                section.publish(&record, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        if is_lsm {
-            self.spawn_storage_task(id);
-        }
-        Ok(Some((id, commit_ts)))
+        self.run_autocommit_ddl(|tx| {
+            tx.create_table_with_unique_indexes(
+                input.clone(),
+                storage_override,
+                constraints.clone(),
+                unique_indexes.clone(),
+                if_not_exists,
+            )
+        })
     }
 
     /// Adds a column with a default (auto-commit DDL, ADR-0020): rows stored before read
@@ -407,17 +209,11 @@ impl EngineInner {
         default: Value,
         type_bound: Option<rizzdb_core::ColumnTypeBound>,
     ) -> Result<(ColumnId, Timestamp)> {
-        let change = match type_bound {
-            Some(type_bound) => rizzdb_core::SchemaChange::AddColumnBounded {
-                column,
-                default,
-                type_bound,
-            },
-            None => rizzdb_core::SchemaChange::AddColumn { column, default },
-        };
-        let (def, ts) = self.alter_table(table, change)?;
-        let c = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("slot count fits u16"));
-        Ok((c, ts))
+        self.run_autocommit_ddl(|tx| {
+            tx.add_column_with_bound(table, column.clone(), default.clone(), type_bound)
+                .map(Some)
+        })
+        .map(|opt| opt.expect("add_column always commits or errors"))
     }
 
     /// Renames a live column (auto-commit DDL; running writers are not affected).
@@ -426,11 +222,8 @@ impl EngineInner {
     ///
     /// As [`Self::add_column`]; `InvalidSchema` for a dropped or unknown slot.
     pub fn rename_column(&self, table: TableId, column: ColumnId, name: &str) -> Result<Timestamp> {
-        let change = rizzdb_core::SchemaChange::RenameColumn {
-            column,
-            name: name.to_owned(),
-        };
-        self.alter_table(table, change).map(|(_, ts)| ts)
+        self.run_autocommit_ddl(|tx| tx.rename_column(table, column, name).map(|()| Some(())))
+            .map(|opt| opt.expect("rename_column always commits or errors").1)
     }
 
     /// Drops a live column other than the primary key (auto-commit DDL): it reads `Null` and
@@ -441,111 +234,8 @@ impl EngineInner {
     ///
     /// As [`Self::rename_column`]; `ColumnInUse` if an index references it.
     pub fn drop_column(&self, table: TableId, column: ColumnId) -> Result<Timestamp> {
-        self.alter_table(table, rizzdb_core::SchemaChange::DropColumn { column })
-            .map(|(_, ts)| ts)
-    }
-
-    /// Shared implementation of `add_column`, `rename_column`, and `drop_column`: validates
-    /// against the latest catalog, commits the `AlterTable` record and publishes the new
-    /// definition, with the table's `schema_changed` before the commit timestamp becomes
-    /// visible.
-    fn alter_table(
-        &self,
-        table: TableId,
-        change: rizzdb_core::SchemaChange,
-    ) -> Result<(TableDef, Timestamp)> {
-        let altered = self.alter_table_in_section(table, change);
-        // A shape change froze the table's memtable in the section; its storage task is woken
-        // with the section released.
-        self.wake_storage_news();
-        altered
-    }
-
-    fn alter_table_in_section(
-        &self,
-        table: TableId,
-        change: rizzdb_core::SchemaChange,
-    ) -> Result<(TableDef, Timestamp)> {
-        let mut section = self.ddl_section()?;
-        let commit_ts = section.durable.meta().visible_ts.next();
-        let (def, version, table_handle) =
-            {
-                let store = section.catalog.clone();
-                let latest = store.catalog.latest_catalog_version();
-                let current = store.catalog.table_def(latest, table)?;
-                if let rizzdb_core::SchemaChange::DropColumn { column } = &change {
-                    // Dropped indexes no longer reference the column.
-                    let indexed = store.catalog.indexes.iter().any(|e| {
-                        e.def.table == table
-                            && e.def.columns().contains(column)
-                            && !store.catalog.index_dropped(latest, e.def.id)
-                    });
-                    if indexed {
-                        return Err(Error::ColumnInUse {
-                            table,
-                            column: *column,
-                        });
-                    }
-                    if let Some(fk) = current.constraints.foreign_keys.iter().find(|fk| {
-                        fk.columns.contains(column)
-                            || (fk.parent_table == table && fk.parent_columns.contains(column))
-                    }) {
-                        return Err(Error::ForeignKeyViolation {
-                            table: current.name.clone(),
-                            constraint: fk
-                                .name
-                                .clone()
-                                .unwrap_or_else(|| format!("{}_fkey", current.name)),
-                        });
-                    }
-                    for other in store.catalog.live_tables(latest) {
-                        if other.id == table {
-                            continue;
-                        }
-                        if let Some(fk) = other.constraints.foreign_keys.iter().find(|fk| {
-                            fk.parent_table == table && fk.parent_columns.contains(column)
-                        }) {
-                            return Err(Error::ForeignKeyViolation {
-                                table: other.name.clone(),
-                                constraint: fk
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{}_fkey", other.name)),
-                            });
-                        }
-                    }
-                }
-                let version = latest.next();
-                let def = current.evolve(&change, commit_ts, version.get())?;
-                (def, version, store.table(table).clone())
-            };
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change: CatalogChange::AlterTable { table, change },
-        });
-        self.ddl_append(&mut section, &record, "alter_table")?;
-        section.push_history(&record);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        let published = def.clone();
-        let previous = self.publish_ddl(
-            &mut section,
-            commit_ts,
-            |next| {
-                next.catalog.add_table(CatalogEntry {
-                    commit_ts,
-                    version,
-                    def: published,
-                });
-            },
-            |section| {
-                table_handle.sink.schema_changed(&def, commit_ts);
-                section.publish(&record, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        Ok((def, commit_ts))
+        self.run_autocommit_ddl(|tx| tx.drop_column(table, column).map(|()| Some(())))
+            .map(|opt| opt.expect("drop_column always commits or errors").1)
     }
 
     /// Creates a bitmap index on one column (auto-commit DDL, ADR-0008/ADR-0012): one unbanded
@@ -571,82 +261,17 @@ impl EngineInner {
         table: TableId,
         columns: &[BitmapColumn],
     ) -> Result<(IndexId, Timestamp)> {
-        self.bitmap_index_section(name, table, columns)
-    }
-
-    /// The drained section of a bitmap `CreateIndex`.
-    fn bitmap_index_section(
-        &self,
-        name: &str,
-        table: TableId,
-        columns: &[BitmapColumn],
-    ) -> Result<(IndexId, Timestamp)> {
-        let mut section = self.ddl_section()?;
-        let (def, version, default) =
-            {
-                let store = section.catalog.clone();
-                let latest = store.catalog.latest_catalog_version();
-                let table_def = store.catalog.table_def(latest, table)?;
-                let id =
-                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
-                        Error::InvalidSchema {
-                            message: "too many indexes".to_owned(),
-                        }
-                    })?);
-                let def = IndexDef {
-                    id,
-                    name: name.to_owned(),
-                    table,
-                    kind: rizzdb_core::IndexKind::Bitmap {
-                        columns: columns.to_vec(),
-                    },
-                };
-                def.validate(table_def)?;
-                // A dropped index's name is free again.
-                if store.catalog.indexes.iter().any(|e| {
-                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
-                }) {
-                    return Err(Error::TableExists { name: def.name });
-                }
-                let default: Vec<Value> = def
-                    .bitmap_positions()
-                    .iter()
-                    .map(|p| table_def.default_of(p.column).clone())
-                    .collect();
-                (def, latest.next(), default)
-            };
-        let commit_ts = section.durable.meta().visible_ts.next();
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change: CatalogChange::CreateIndex(def.clone()),
-        });
-        self.ddl_append(&mut section, &record, "create_index")?;
-        section.push_history(&record);
-        let id = def.id;
-        let shared = index::IndexShared::new(def.clone(), default);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        let previous = self.publish_ddl(
-            &mut section,
-            commit_ts,
-            |next| {
-                next.catalog.add_index(IndexEntry {
-                    commit_ts,
-                    version,
-                    def,
-                });
-            },
-            |section| {
-                // Inserted before publication, so a snapshot that sees the index finds it.
-                write(&self.reps.indexes).insert(id, Arc::new(shared));
-                section.publish(&record, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        self.add_rep(RepId::Index(id));
-        self.spawn_task(RepId::Index(id));
-        Ok((id, commit_ts))
+        self.run_autocommit_ddl(|tx| {
+            tx.create_index_def(
+                name,
+                table,
+                IndexKind::Bitmap {
+                    columns: columns.to_vec(),
+                },
+                false,
+            )
+        })
+        .map(|opt| opt.expect("create_bitmap_index always commits or errors"))
     }
 
     /// Creates ordered index `name` on `columns` of `table` (ADR-0030 decisions 1–2) and
@@ -739,9 +364,9 @@ impl EngineInner {
         self.create_ordered_index_on_empty_table(name, table, columns, desc, unique)
     }
 
-    /// The drained section of an ordered `CreateIndex` (`empty`: requires a table that never
-    /// allocated a row sequence and attaches the index complete). Returns the index, the table's
-    /// definition at `T0` and `T0`.
+    /// The drained section of an online ordered `CreateIndex` (`empty`: requires a table that
+    /// never allocated a row sequence and attaches the index complete). Returns the index, the
+    /// table's definition at `T0`, and `T0`.
     fn ordered_index_section(
         &self,
         name: &str,
@@ -777,7 +402,7 @@ impl EngineInner {
                     id,
                     name: name.to_owned(),
                     table,
-                    kind: rizzdb_core::IndexKind::Ordered {
+                    kind: IndexKind::Ordered {
                         columns,
                         desc,
                         unique,
@@ -811,10 +436,6 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateIndex(def.clone()),
         });
-        // The index joins the table's storage only after its `CreateIndex` is appended (the
-        // section is drained: no commit lands in between), so no flush can install a tree of a
-        // create whose append failed (a refused or unknown append leaves no trace of the id
-        // outside the log; ids stay dense, per the meta rules).
         #[cfg(feature = "testing")]
         {
             let hook = self
@@ -831,14 +452,9 @@ impl EngineInner {
         section.push_history(&create);
         let _poison = crate::PoisonOnUnwind(&self.poisoned);
         if let Err(e) = handle.sink.index_added(&def, &table_def, commit_ts) {
-            // Unreachable for a storage that supports ordered indexes; the record is in the
-            // log, so the engine cannot go on without the index.
             self.poisoned.store(true, Ordering::Release);
             return Err(e);
         }
-        // The empty create's index is marked complete only once its `CreateIndex` is durable,
-        // so a flush cannot persist `(id, Backfilled)` for an undone create whose id would be
-        // reused by the next create.
         if empty {
             handle.sink.index_backfilled(def.id);
             handle.sink.set_index_complete(def.id);
@@ -914,7 +530,6 @@ impl EngineInner {
         );
         drop(section);
         drop(previous);
-        // `wait_index_ready` sleeps on the progress generation.
         self.lsm_env.progress.bump();
         Ok(ready_ts)
     }
@@ -944,8 +559,6 @@ impl EngineInner {
             if def.is_unique()
                 && unique_index_has_fk_dependent(&store.catalog, latest, def).is_some()
             {
-                // Never commit `IndexFailed` for a unique index that is the sole backing index of
-                // a live FOREIGN KEY constraint; poison rather than leaving an orphaned FK.
                 self.poisoned.store(true, Ordering::Release);
                 return Err(Error::Poisoned);
             }
@@ -996,18 +609,13 @@ impl EngineInner {
         Ok(Some(fail_ts))
     }
 
-    /// Drops index `i`, bitmap or ordered, in a drained section (ADR-0030 decision 7):
-    /// `DropIndex` at `ts`, after which every read of it answers `NotCovered` (older snapshots
-    /// included) and the automatic planner falls back. A bitmap index's writer leaves the
-    /// commit section and its task stops; an ordered index leaves its table's storage
-    /// (`ApplySink::index_dropped`; its tree leaves the next manifest edit) and its build, if
-    /// any, ends. A drop of an ordered index moves its table's `index_version`, so in-flight
-    /// writers of the table retry with `SchemaChanged`. Its files go through the retirement
-    /// path once no root holds them. Returns `ts`.
+    /// Drops index `i`, bitmap, ordered, fulltext, or JSON-bitmap, via the unified DDL engine
+    /// (`ADR-0030` decision 7, `ADR-0060`).
     ///
     /// # Errors
     ///
-    /// `UnknownIndex` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
+    /// `UnknownIndex` (also for one dropped already), `ForeignKeyViolation`, `Poisoned`,
+    /// `CommitOutcomeUnknown`.
     pub fn drop_index(&self, i: IndexId) -> Result<Timestamp> {
         self.drop_index_with_failure(i, None)
     }
@@ -1020,255 +628,23 @@ impl EngineInner {
         i: IndexId,
         auto_failure: Option<Error>,
     ) -> Result<Timestamp> {
-        let rep = RepId::Index(i);
-        let mut section = self.ddl_section()?;
-        let (version, table_id, change, ordered) = {
-            let store = &section.catalog;
-            let latest = store.catalog.latest_catalog_version();
-            let def = store.catalog.index_def(latest, i)?;
-            if store.catalog.index_dropped(latest, i) {
-                return Err(Error::UnknownIndex { index: i });
-            }
-            if def.is_unique()
-                && let Some((table, constraint)) =
-                    unique_index_has_fk_dependent(&store.catalog, latest, def)
-            {
-                return Err(Error::ForeignKeyViolation { table, constraint });
-            }
-            let ordered = def.is_ordered().then(|| store.table(def.table).clone());
-            (
-                latest.next(),
-                def.table,
-                CatalogChange::DropIndex { index: i },
-                ordered,
-            )
-        };
-        let commit_ts = section.durable.meta().visible_ts.next();
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change,
-        });
-        self.ddl_append(&mut section, &record, "drop")?;
-        section.push_history(&record);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        if let Some(table) = &ordered {
-            // Drained: no commit applies between the record and the detach.
-            table.sink.index_dropped(i, commit_ts);
-        }
-        let lifecycle = crate::catalog::Lifecycle::DropIndex(i);
-        let locks = self.locks.clone();
-        let previous = self.publish_ddl(
-            &mut section,
-            commit_ts,
-            |next| {
-                next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                    commit_ts,
-                    version,
-                    change: lifecycle,
-                });
-            },
-            |section| {
-                section.unfence_unique_build(table_id, i);
-                // A representation's writer leaves the commit section with the drop; its root
-                // empties and its epoch moves, so a build in progress cannot attach.
-                section.sync.retire(rep);
-                if let Some(s) = self.index_state(i) {
-                    s.clear_cached_bytes();
-                    section.sync.retired.push(s.rep.reset(&locks));
-                }
-                {
-                    let mut failures = self
-                        .builds
-                        .build_failures
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match auto_failure {
-                        Some(err) => {
-                            failures.insert(i, err);
-                        }
-                        None => {
-                            failures.remove(&i);
-                        }
-                    }
-                }
-                section.publish(&record, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        #[cfg(feature = "testing")]
-        {
-            let hook = self
-                .hooks
-                .drop_index_hook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-        // Outside the section: the maps, the task and the build. The removal notifies the
-        // index's waits (`wait_for_index` answers `false` for an index no longer in the map).
-        let removed = write(&self.reps.indexes).remove(&i);
-        if let Some(shared) = removed {
-            shared.rep.control().notify();
-        }
-        self.remove_rep(rep);
-        self.end_dropped_build(i);
-        self.remove_fts_index(i);
-        self.remove_jbm_index(i);
-        self.reconcile_memory_budget();
-        self.lsm_env.progress.bump();
-        Ok(commit_ts)
+        self.run_autocommit_ddl(|tx| {
+            tx.drop_index_with_failure(i, auto_failure.clone())
+                .map(|()| Some(()))
+        })
+        .map(|opt| opt.expect("drop_index always commits or errors").1)
     }
 
-    /// Drops a live table and all of its live indexes atomically in one drained `CommitSection`
-    /// and one WAL sync (auto-commit DDL). Older snapshots that began before the drop continue to
-    /// read the table; newer transactions see `UnknownTable` and may reuse the table name. Once
-    /// the version horizon advances past the drop commit, the table authority, memtables,
-    /// storage task, and on-disk files are reclaimed.
+    /// Drops a live table and all of its live indexes atomically via the unified DDL engine
+    /// (`ADR-0060`).
     ///
     /// # Errors
     ///
-    /// `UnknownTable` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
+    /// `UnknownTable` (also for one dropped already), `ForeignKeyViolation`, `Poisoned`,
+    /// `CommitOutcomeUnknown`.
     pub fn drop_table(&self, table: TableId) -> Result<Timestamp> {
-        let mut section = self.ddl_section()?;
-        let (old_table_handle, old_indexes) = {
-            let store = &section.catalog;
-            let latest = store.catalog.latest_catalog_version();
-            store.catalog.table_def(latest, table)?;
-            for other in store.catalog.live_tables(latest) {
-                if other.id == table {
-                    continue;
-                }
-                if let Some(fk) = other
-                    .constraints
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| fk.parent_table == table)
-                {
-                    return Err(Error::ForeignKeyViolation {
-                        table: other.name.clone(),
-                        constraint: fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_fkey", other.name)),
-                    });
-                }
-            }
-            let old_handle = store.table(table).clone();
-            let old_idx_ids = store.catalog.live_indexes_of(latest, table);
-            let old_idx_defs: Vec<IndexDef> = old_idx_ids
-                .iter()
-                .map(|&id| {
-                    store
-                        .catalog
-                        .index_def(latest, id)
-                        .expect("live index exists")
-                        .clone()
-                })
-                .collect();
-            (old_handle, old_idx_defs)
-        };
-
-        // Emit a single atomic WAL catalog record (`DropTable` when the table has no live
-        // indexes, `CatalogChange::Batch([DropIndex..., DropTable])` otherwise; ADR-0012
-        // amendment) so no crash, `SIGKILL`, WAL rollover, or `TransactionTooLarge` can leave a
-        // half-dropped table.
-        let mut ops: Vec<CatalogChange> = Vec::with_capacity(old_indexes.len() + 1);
-        for old_idx in &old_indexes {
-            ops.push(CatalogChange::DropIndex { index: old_idx.id });
-        }
-        ops.push(CatalogChange::DropTable { table });
-        let change = if ops.len() == 1 {
-            ops.pop().expect("drop_table emits DropTable")
-        } else {
-            CatalogChange::Batch(ops)
-        };
-        let final_ts = section.durable.meta().visible_ts.next();
-        let version = section.catalog.catalog.latest_catalog_version().next();
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts: final_ts,
-            catalog_version: version,
-            change,
-        });
-        self.ddl_append(&mut section, &record, "drop_table")?;
-        section.push_history(&record);
-
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
-        for old_idx in &old_indexes {
-            if old_idx.is_ordered() {
-                old_table_handle.sink.index_dropped(old_idx.id, final_ts);
-            }
-        }
-        let locks = self.locks.clone();
-        let previous = self.publish_ddl(
-            &mut section,
-            final_ts,
-            |next| {
-                let Record::Catalog(cat) = &record else {
-                    unreachable!("drop_table builds a catalog record");
-                };
-                for op in cat.change.ops() {
-                    match op {
-                        CatalogChange::DropIndex { index } => {
-                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: final_ts,
-                                version,
-                                change: crate::catalog::Lifecycle::DropIndex(*index),
-                            });
-                        }
-                        CatalogChange::DropTable { table } => {
-                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: final_ts,
-                                version,
-                                change: crate::catalog::Lifecycle::DropTable(*table),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            },
-            |section| {
-                section.unfence_table_unique_builds(table);
-                let mut failures = self
-                    .builds
-                    .build_failures
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for old_idx in &old_indexes {
-                    failures.remove(&old_idx.id);
-                    let rep = RepId::Index(old_idx.id);
-                    section.sync.retire(rep);
-                    if let Some(s) = self.index_state(old_idx.id) {
-                        s.clear_cached_bytes();
-                        section.sync.retired.push(s.rep.reset(&locks));
-                    }
-                }
-                drop(failures);
-                section.publish(&record, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        drop(old_table_handle);
-
-        for old_idx in &old_indexes {
-            let removed = write(&self.reps.indexes).remove(&old_idx.id);
-            if let Some(shared) = removed {
-                shared.rep.control().notify();
-            }
-            self.remove_rep(RepId::Index(old_idx.id));
-            self.end_dropped_build(old_idx.id);
-            self.remove_fts_index(old_idx.id);
-            self.remove_jbm_index(old_idx.id);
-        }
-        self.lsm_env.progress.bump();
-        self.reap_dropped_tables();
-        self.reconcile_memory_budget();
-        Ok(final_ts)
+        self.run_autocommit_ddl(|tx| tx.drop_table(table).map(|()| Some(())))
+            .map(|opt| opt.expect("drop_table always commits or errors").1)
     }
 
     /// Reclaims table authorities, memtables, and storage tasks for dropped tables whose
@@ -1296,7 +672,6 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) || self.close.is_closed() {
             return;
         }
-        // Re-read the version horizon inside the drained section after `visible_ts` is stable.
         let horizon = self.horizons().version;
         let reap: Vec<TableId> = section
             .catalog
@@ -1331,19 +706,21 @@ impl EngineInner {
         self.reconcile_memory_budget();
     }
 
-    /// Truncates a live table at the metadata level (auto-commit DDL): drops the old table
-    /// (and its live indexes) and creates an empty replacement table with the same name, live
-    /// schema, storage kind, and indexes in a single drained `CommitSection` and single WAL sync.
+    /// Truncates a live table at the metadata level via the unified DDL engine (`ADR-0060`):
+    /// drops the old table (and its live indexes) and creates an empty replacement table with the
+    /// same name, live schema, storage kind, and indexes in a single atomic commit.
     ///
-    /// Older snapshots continue reading the previous table incarnation undisturbed; truncating a
-    /// large table is $O(1)$ in row count and never buffers per-row tombstones or fails with
-    /// `TransactionTooLarge`. Returns `(new_table_id, approx_removed_rows, commit_ts)`.
+    /// Returns `(new_table_id, approx_removed_rows, commit_ts)`.
     ///
     /// # Errors
     ///
     /// `UnknownTable` (also if dropped), `ForeignKeyViolation` (if another live table holds a
     /// foreign key referencing `table`), `InvalidSchema`, `Poisoned`, `CommitOutcomeUnknown`.
     pub fn truncate_table(&self, table: TableId) -> Result<(TableId, u64, Timestamp)> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        self.close.check()?;
         // Estimate pre-truncate row count outside `CommitSection`: exact for small tables
         // (<= 4096 rows), O(1) metadata estimate for large tables.
         let approx_rows = {
@@ -1387,410 +764,10 @@ impl EngineInner {
             }
         };
 
-        let mut section = self.ddl_section()?;
-
-        // Snapshot old table, old live indexes, and build remapped new table + new indexes.
-        let (old_table_handle, old_indexes, new_def, new_indexes) = {
-            let store = &section.catalog;
-            let latest = store.catalog.latest_catalog_version();
-            let old_def = store.catalog.table_def(latest, table)?.clone();
-            // Reject truncating a table referenced by any other live table's foreign key
-            // atomically inside `committer_section` (self-references are allowed and remapped
-            // below).
-            for other in store.catalog.live_tables(latest) {
-                if other.id == table {
-                    continue;
-                }
-                if let Some(fk) = other
-                    .constraints
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| fk.parent_table == table)
-                {
-                    return Err(Error::ForeignKeyViolation {
-                        table: other.name.clone(),
-                        constraint: fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_fkey", other.name)),
-                    });
-                }
-            }
-            let old_handle = store.table(table).clone();
-            let old_idx_ids = store.catalog.live_indexes_of(latest, table);
-            let old_idx_defs: Vec<IndexDef> = old_idx_ids
-                .iter()
-                .map(|&id| {
-                    store
-                        .catalog
-                        .index_def(latest, id)
-                        .expect("live index exists")
-                        .clone()
-                })
-                .collect();
-
-            // Remap live columns of `old_def` into compact slots `0..live_len`.
-            let mut slot_map: std::collections::HashMap<ColumnId, ColumnId> =
-                std::collections::HashMap::new();
-            let mut new_columns: Vec<ColumnDef> = Vec::new();
-            for (old_cid, col_def) in old_def.live_columns() {
-                let new_cid = ColumnId::new(u16::try_from(new_columns.len()).map_err(|_| {
-                    Error::InvalidSchema {
-                        message: "too many columns".to_owned(),
-                    }
-                })?);
-                slot_map.insert(old_cid, new_cid);
-                new_columns.push(col_def.clone());
-            }
-            let remap = |c: ColumnId| -> ColumnId {
-                *slot_map
-                    .get(&c)
-                    .expect("live table key/index references live column")
-            };
-            let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|&c| remap(c)).collect();
-            let new_table_id =
-                TableId::new(u32::try_from(store.catalog.table_count()).map_err(|_| {
-                    Error::InvalidSchema {
-                        message: "too many tables".to_owned(),
-                    }
-                })?);
-
-            // Preserve and remap defaults (including non-NULL `ALTER TABLE ADD COLUMN` defaults
-            // stored in `evolution.defaults`), `CHECK` constraints, and outgoing/self-referencing
-            // foreign keys (ADR-0056).
-            let mut new_default_exprs = std::collections::BTreeMap::new();
-            for (&old_cid, expr_sql) in &old_def.constraints.default_exprs {
-                if let Some(&new_cid) = slot_map.get(&old_cid) {
-                    new_default_exprs.insert(new_cid, expr_sql.clone());
-                }
-            }
-            for (&old_cid, default_val) in &old_def.evolution.defaults {
-                if *default_val != Value::Null
-                    && let Some(&new_cid) = slot_map.get(&old_cid)
-                {
-                    new_default_exprs
-                        .entry(new_cid)
-                        .or_insert_with(|| default_val.to_sql_literal());
-                }
-            }
-            let new_foreign_keys = old_def
-                .constraints
-                .foreign_keys
-                .iter()
-                .map(|fk| {
-                    let columns = fk.columns.iter().map(|&c| remap(c)).collect();
-                    let (parent_table, parent_columns) = if fk.parent_table == table {
-                        (
-                            new_table_id,
-                            fk.parent_columns.iter().map(|&c| remap(c)).collect(),
-                        )
-                    } else {
-                        (fk.parent_table, fk.parent_columns.clone())
-                    };
-                    rizzdb_core::ForeignKeyConstraint {
-                        name: fk.name.clone(),
-                        columns,
-                        parent_table,
-                        parent_columns,
-                        on_delete: fk.on_delete,
-                        on_update: fk.on_update,
-                    }
-                })
-                .collect();
-            let mut new_type_bounds = std::collections::BTreeMap::new();
-            for (&old_cid, &bound) in &old_def.constraints.type_bounds {
-                if let Some(&new_cid) = slot_map.get(&old_cid) {
-                    new_type_bounds.insert(new_cid, bound);
-                }
-            }
-            let new_constraints = rizzdb_core::TableConstraints {
-                default_exprs: new_default_exprs,
-                checks: old_def.constraints.checks.clone(),
-                foreign_keys: new_foreign_keys,
-                type_bounds: new_type_bounds,
-            };
-
-            let new_def = TableDef {
-                id: new_table_id,
-                name: old_def.name.clone(),
-                columns: new_columns,
-                primary_key: new_pk,
-                storage: old_def.storage,
-                evolution: Default::default(),
-                constraints: new_constraints,
-            };
-            new_def.validate()?;
-
-            let base_idx = store.catalog.indexes.len();
-            let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(old_idx_defs.len());
-            for old_idx in old_idx_defs
-                .iter()
-                .filter(|idx| store.catalog.index_failed(latest, idx.id).is_none())
-            {
-                let offset = new_idx_defs.len();
-                let new_idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
-                    Error::InvalidSchema {
-                        message: "too many indexes".to_owned(),
-                    }
-                })?);
-                let kind = match &old_idx.kind {
-                    rizzdb_core::IndexKind::Bitmap { columns } => rizzdb_core::IndexKind::Bitmap {
-                        columns: columns
-                            .iter()
-                            .map(|bc| BitmapColumn {
-                                column: remap(bc.column),
-                                bands: bc.bands.clone(),
-                            })
-                            .collect(),
-                    },
-                    rizzdb_core::IndexKind::Ordered {
-                        columns,
-                        desc,
-                        unique,
-                    } => rizzdb_core::IndexKind::Ordered {
-                        columns: columns.iter().map(|&c| remap(c)).collect(),
-                        desc: desc.clone(),
-                        unique: *unique,
-                    },
-                    rizzdb_core::IndexKind::Fulltext { columns } => {
-                        rizzdb_core::IndexKind::Fulltext {
-                            columns: columns.iter().map(|&c| remap(c)).collect(),
-                        }
-                    }
-                    rizzdb_core::IndexKind::JsonBitmap { column } => {
-                        rizzdb_core::IndexKind::JsonBitmap {
-                            column: remap(*column),
-                        }
-                    }
-                };
-                let new_idx = IndexDef {
-                    id: new_idx_id,
-                    name: old_idx.name.clone(),
-                    table: new_table_id,
-                    kind,
-                };
-                new_idx.validate(&new_def)?;
-                new_idx_defs.push(new_idx);
-            }
-            (old_handle, old_idx_defs, new_def, new_idx_defs)
-        };
-
-        // Emit a single atomic WAL catalog batch record (ADR-0012 amendment) so no crash,
-        // `SIGKILL`, WAL rollover, or `TransactionTooLarge` can leave a half-truncated table or
-        // missing `UNIQUE` indexes.
-        let mut ops: Vec<CatalogChange> =
-            Vec::with_capacity(old_indexes.len() + 2 + new_indexes.len() * 2);
-        for old_idx in &old_indexes {
-            ops.push(CatalogChange::DropIndex { index: old_idx.id });
-        }
-        ops.push(CatalogChange::DropTable { table });
-        ops.push(CatalogChange::CreateTable(new_def.clone()));
-        for new_idx in &new_indexes {
-            ops.push(CatalogChange::CreateIndex(new_idx.clone()));
-            if new_idx.is_ordered() {
-                ops.push(CatalogChange::IndexReady { index: new_idx.id });
-            }
-        }
-        let final_ts = section.durable.meta().visible_ts.next();
-        let version = section.catalog.catalog.latest_catalog_version().next();
-        let record = Record::Catalog(CatalogRecord {
-            commit_ts: final_ts,
-            catalog_version: version,
-            change: CatalogChange::Batch(ops),
-        });
-        self.ddl_append(&mut section, &record, "truncate_table")?;
-        section.push_history(&record);
-
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
-
-        // Detach old ordered indexes from the old table's sink.
-        for old_idx in &old_indexes {
-            if old_idx.is_ordered() {
-                old_table_handle.sink.index_dropped(old_idx.id, final_ts);
-            }
-        }
-
-        // Build empty replacement table authority and attach empty ordered indexes immediately.
-        let new_table = Self::new_authority(
-            &self.config,
-            &self.locks,
-            &self.lsm_env,
-            &new_def,
-            final_ts,
-            0,
-            None,
-        )
-        .expect("the configuration chose the table's storage kind");
-        let is_lsm = new_table.storage().is_some();
-        if let Some(storage) = new_table.storage() {
-            storage.start_storage();
-        }
-        for new_idx in &new_indexes {
-            if new_idx.is_ordered() {
-                if let Err(e) = new_table.sink.index_added(new_idx, &new_def, final_ts) {
-                    self.poisoned.store(true, Ordering::Release);
-                    return Err(e);
-                }
-                new_table.sink.index_backfilled(new_idx.id);
-                new_table.sink.set_index_complete(new_idx.id);
-            }
-        }
-
-        // Prepare empty bitmap index representations for recreated bitmap indexes.
-        let mut new_bitmap_reps: Vec<(IndexId, Arc<index::IndexShared>)> = Vec::new();
-        for new_idx in &new_indexes {
-            if !new_idx.bitmap_positions().is_empty() {
-                let defaults: Vec<Value> = new_idx
-                    .bitmap_positions()
-                    .iter()
-                    .map(|p| new_def.default_of(p.column).clone())
-                    .collect();
-                new_bitmap_reps.push((
-                    new_idx.id,
-                    Arc::new(index::IndexShared::new(new_idx.clone(), defaults)),
-                ));
-            }
-        }
-
-        // Register empty FTS and JSON-bitmap sidecars for recreated indexes before publishing.
-        for new_idx in &new_indexes {
-            match &new_idx.kind {
-                rizzdb_core::IndexKind::Fulltext { columns } => {
-                    self.fts.register(
-                        new_idx.id,
-                        new_def.id,
-                        columns.clone(),
-                        rizzdb_index::fts::FtsIndex::new(),
-                        true,
-                        final_ts,
-                        final_ts,
-                        false,
-                    );
-                }
-                rizzdb_core::IndexKind::JsonBitmap { column } => {
-                    self.json_bitmaps.register(
-                        new_idx,
-                        *column,
-                        rizzdb_index::json_bitmap::JsonBitmapIndex::new(),
-                        true,
-                        final_ts,
-                        final_ts,
-                        false,
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        let locks = self.locks.clone();
-        let new_table_id = new_def.id;
-        let previous = self.publish_ddl(
-            &mut section,
-            final_ts,
-            |next| {
-                let Record::Catalog(cat) = &record else {
-                    unreachable!("truncate_table builds a catalog record");
-                };
-                for op in cat.change.ops() {
-                    match op {
-                        CatalogChange::DropIndex { index } => {
-                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: final_ts,
-                                version,
-                                change: crate::catalog::Lifecycle::DropIndex(*index),
-                            });
-                        }
-                        CatalogChange::DropTable { table } => {
-                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: final_ts,
-                                version,
-                                change: crate::catalog::Lifecycle::DropTable(*table),
-                            });
-                        }
-                        CatalogChange::CreateTable(def) => {
-                            next.add_table(
-                                CatalogEntry {
-                                    commit_ts: final_ts,
-                                    version,
-                                    def: def.clone(),
-                                },
-                                std::sync::Arc::clone(&new_table),
-                            );
-                        }
-                        CatalogChange::CreateIndex(def) => {
-                            next.catalog.add_index(IndexEntry {
-                                commit_ts: final_ts,
-                                version,
-                                def: def.clone(),
-                            });
-                        }
-                        CatalogChange::IndexReady { index } => {
-                            next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
-                                commit_ts: final_ts,
-                                version,
-                                change: crate::catalog::Lifecycle::IndexReady(*index),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            },
-            |section| {
-                section.unfence_table_unique_builds(table);
-                {
-                    let mut failures = self
-                        .builds
-                        .build_failures
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for old_idx in &old_indexes {
-                        failures.remove(&old_idx.id);
-                    }
-                }
-                for old_idx in &old_indexes {
-                    let rep = RepId::Index(old_idx.id);
-                    section.sync.retire(rep);
-                    if let Some(s) = self.index_state(old_idx.id) {
-                        s.clear_cached_bytes();
-                        section.sync.retired.push(s.rep.reset(&locks));
-                    }
-                }
-                {
-                    let mut idx_map = write(&self.reps.indexes);
-                    for (id, shared) in &new_bitmap_reps {
-                        idx_map.insert(*id, Arc::clone(shared));
-                    }
-                }
-                section.publish(&record, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        drop(old_table_handle);
-
-        // Clean up dropped index tasks/builds/sidecars outside CommitSection.
-        for old_idx in &old_indexes {
-            let removed = write(&self.reps.indexes).remove(&old_idx.id);
-            if let Some(shared) = removed {
-                shared.rep.control().notify();
-            }
-            self.remove_rep(RepId::Index(old_idx.id));
-            self.end_dropped_build(old_idx.id);
-            self.remove_fts_index(old_idx.id);
-            self.remove_jbm_index(old_idx.id);
-        }
-        // Start background tasks for recreated bitmap indexes and new LSM table.
-        for (id, _) in &new_bitmap_reps {
-            self.add_rep(RepId::Index(*id));
-            self.spawn_task(RepId::Index(*id));
-        }
-        if is_lsm {
-            self.spawn_storage_task(new_table_id);
-        }
-        self.lsm_env.progress.bump();
-        self.reap_dropped_tables();
-        self.reconcile_memory_budget();
-        Ok((new_table_id, approx_rows, final_ts))
+        let (new_table_id, commit_ts) = self
+            .run_autocommit_ddl(|tx| tx.truncate_table(table).map(Some))?
+            .expect("truncate_table always commits or errors");
+        Ok((new_table_id, approx_rows, commit_ts))
     }
 }
 

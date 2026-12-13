@@ -308,15 +308,6 @@ impl Catalog {
         latest.into_values().collect()
     }
 
-    /// The number of tables (entries are per definition, ids are dense).
-    pub fn table_count(&self) -> usize {
-        self.tables
-            .iter()
-            .map(|e| e.def.id.get() as usize + 1)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Table `table`'s newest definition.
     #[cfg(all(test, loom))]
     pub fn latest_table_def(&self, table: TableId) -> Result<&TableDef> {
