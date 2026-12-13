@@ -827,6 +827,15 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
 
     let mut proj_cols = Vec::new();
     let mut proj_schema: Schema = Vec::new();
+    let check_col_cap = |len: usize| -> Result<()> {
+        if len >= crate::parser::MAX_COLUMNS {
+            return Err(invalid(format!(
+                "SELECT projection exceeds maximum column limit ({})",
+                crate::parser::MAX_COLUMNS
+            )));
+        }
+        Ok(())
+    };
     for item in &stmt.items {
         match item {
             SelectItem::Wildcard => {
@@ -834,6 +843,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                     if sc.natural_shadow {
                         continue;
                     }
+                    check_col_cap(proj_cols.len())?;
                     proj_cols.push(sc.col_id);
                     proj_schema.push((sc.name.clone(), sc.data_type));
                     output_meta.push((sc.name.clone(), Some(sc.qualifier.clone()), sc.data_type));
@@ -844,6 +854,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                 for sc in &scope.cols {
                     if sc.qualifier == *qual {
                         found = true;
+                        check_col_cap(proj_cols.len())?;
                         proj_cols.push(sc.col_id);
                         proj_schema.push((sc.name.clone(), sc.data_type));
                         output_meta.push((
@@ -858,6 +869,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
                 }
             }
             SelectItem::Column { col, alias } => {
+                check_col_cap(proj_cols.len())?;
                 let sc = scope.resolve(col)?;
                 let out_name = alias.clone().unwrap_or_else(|| sc.name.clone());
                 let qual = if alias.is_some() {

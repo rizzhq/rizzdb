@@ -1248,8 +1248,11 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         _ => return None,
     };
     if !inner.order_by.is_empty()
+        || !inner.unions.is_empty()
         || inner.limit.is_some()
         || inner.offset.is_some()
+        || inner.limit_expr.is_some()
+        || inner.offset_expr.is_some()
         || super::fts_pushdown::select_has_fts_expr(inner)
         || super::fts_pushdown::select_has_fts_expr(select)
     {
@@ -2448,14 +2451,12 @@ fn expr_refs_outer<R: Reader>(
             if expr_refs_outer(vreader, expr, outer_schema, inner_quals, inner_cols) {
                 return true;
             }
-            let (nq, nc) = extend_inner_scope(vreader, subquery, inner_quals, inner_cols);
-            select_refs_outer(vreader, subquery, outer_schema, &nq, &nc)
+            select_refs_outer(vreader, subquery, outer_schema, inner_quals, inner_cols)
         }
         SqlExpr::Exists { subquery, .. }
         | SqlExpr::ScalarSubquery(subquery)
         | SqlExpr::ArraySubquery(subquery) => {
-            let (nq, nc) = extend_inner_scope(vreader, subquery, inner_quals, inner_cols);
-            select_refs_outer(vreader, subquery, outer_schema, &nq, &nc)
+            select_refs_outer(vreader, subquery, outer_schema, inner_quals, inner_cols)
         }
     }
 }
@@ -2464,73 +2465,76 @@ fn select_refs_outer<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     sub: &SelectStmt,
     outer_schema: &[(String, String, rizzdb_core::DataType)],
-    inner_quals: &[String],
-    inner_cols: &[String],
+    parent_quals: &[String],
+    parent_cols: &[String],
 ) -> bool {
+    let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
     let tr_refs_outer = |tr: &TableRef| -> bool {
         tr.table_func.as_ref().is_some_and(|(_, args)| {
             args.iter()
-                .any(|a| expr_refs_outer(vreader, a, outer_schema, inner_quals, inner_cols))
+                .any(|a| expr_refs_outer(vreader, a, outer_schema, &inner_quals, &inner_cols))
         }) || tr.subquery.as_ref().is_some_and(|derived| {
-            let (dq, dc) = extend_inner_scope(vreader, derived, inner_quals, inner_cols);
-            select_refs_outer(vreader, derived, outer_schema, &dq, &dc)
+            select_refs_outer(vreader, derived, outer_schema, parent_quals, parent_cols)
         })
     };
-    sub.ctes.iter().any(|cte| {
-        let (cq, cc) = extend_inner_scope(vreader, &cte.query, inner_quals, inner_cols);
-        select_refs_outer(vreader, &cte.query, outer_schema, &cq, &cc)
-    }) || sub.items.iter().any(|it| match it {
-        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
-        SelectItem::Column { col, .. } => {
-            col_is_outer(col, outer_schema, inner_quals, inner_cols).is_some()
-        }
-        SelectItem::Agg { col, .. } => col
+    sub.ctes
+        .iter()
+        .any(|cte| select_refs_outer(vreader, &cte.query, outer_schema, parent_quals, parent_cols))
+        || sub.items.iter().any(|it| match it {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
+            SelectItem::Column { col, .. } => {
+                col_is_outer(col, outer_schema, &inner_quals, &inner_cols).is_some()
+            }
+            SelectItem::Agg { col, .. } => col.as_ref().is_some_and(|c| {
+                col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
+            }),
+            SelectItem::Expr { expr, .. } => {
+                expr_refs_outer(vreader, expr, outer_schema, &inner_quals, &inner_cols)
+            }
+        })
+        || sub
+            .filter
             .as_ref()
-            .is_some_and(|c| col_is_outer(c, outer_schema, inner_quals, inner_cols).is_some()),
-        SelectItem::Expr { expr, .. } => {
-            expr_refs_outer(vreader, expr, outer_schema, inner_quals, inner_cols)
-        }
-    }) || sub
-        .filter
-        .as_ref()
-        .is_some_and(|f| expr_refs_outer(vreader, f, outer_schema, inner_quals, inner_cols))
+            .is_some_and(|f| expr_refs_outer(vreader, f, outer_schema, &inner_quals, &inner_cols))
         || sub
             .having
             .as_ref()
-            .is_some_and(|h| expr_refs_outer(vreader, h, outer_schema, inner_quals, inner_cols))
+            .is_some_and(|h| expr_refs_outer(vreader, h, outer_schema, &inner_quals, &inner_cols))
         || sub
             .group_by
             .iter()
-            .any(|g| expr_refs_outer(vreader, g, outer_schema, inner_quals, inner_cols))
+            .any(|g| expr_refs_outer(vreader, g, outer_schema, &inner_quals, &inner_cols))
         || sub.order_by.iter().any(|o| match &o.target {
             OrderTarget::Ordinal(_) => false,
-            OrderTarget::Col(c) => col_is_outer(c, outer_schema, inner_quals, inner_cols).is_some(),
-            OrderTarget::Agg { col, .. } => col
-                .as_ref()
-                .is_some_and(|c| col_is_outer(c, outer_schema, inner_quals, inner_cols).is_some()),
+            OrderTarget::Col(c) => {
+                col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
+            }
+            OrderTarget::Agg { col, .. } => col.as_ref().is_some_and(|c| {
+                col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
+            }),
             OrderTarget::Expr(e) => {
-                expr_refs_outer(vreader, e, outer_schema, inner_quals, inner_cols)
+                expr_refs_outer(vreader, e, outer_schema, &inner_quals, &inner_cols)
             }
         })
         || sub
             .limit_expr
             .as_ref()
-            .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, inner_quals, inner_cols))
+            .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, &inner_quals, &inner_cols))
         || sub
             .offset_expr
             .as_ref()
-            .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, inner_quals, inner_cols))
+            .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, &inner_quals, &inner_cols))
         || sub.from.as_ref().is_some_and(tr_refs_outer)
         || sub.joins.iter().any(|j| {
             tr_refs_outer(&j.table)
                 || j.on.as_ref().is_some_and(|o| {
-                    expr_refs_outer(vreader, o, outer_schema, inner_quals, inner_cols)
+                    expr_refs_outer(vreader, o, outer_schema, &inner_quals, &inner_cols)
                 })
         })
-        || sub.unions.iter().any(|(_, b)| {
-            let (bq, bc) = inner_scope_tables(vreader, b);
-            select_refs_outer(vreader, b, outer_schema, &bq, &bc)
-        })
+        || sub
+            .unions
+            .iter()
+            .any(|(_, b)| select_refs_outer(vreader, b, outer_schema, parent_quals, parent_cols))
 }
 
 fn expr_has_correlated<R: Reader>(
@@ -2542,13 +2546,11 @@ fn expr_has_correlated<R: Reader>(
         SqlExpr::ScalarSubquery(sub)
         | SqlExpr::ArraySubquery(sub)
         | SqlExpr::Exists { subquery: sub, .. } => {
-            let (iq, ic) = inner_scope_tables(vreader, sub);
-            select_refs_outer(vreader, sub, outer_schema, &iq, &ic)
+            select_refs_outer(vreader, sub, outer_schema, &[], &[])
         }
         SqlExpr::InSubquery { expr, subquery, .. } => {
-            let (iq, ic) = inner_scope_tables(vreader, subquery);
             expr_has_correlated(vreader, expr, outer_schema)
-                || select_refs_outer(vreader, subquery, outer_schema, &iq, &ic)
+                || select_refs_outer(vreader, subquery, outer_schema, &[], &[])
         }
         SqlExpr::Agg { arg, .. } => arg
             .as_deref()
@@ -2844,62 +2846,54 @@ fn subst_outer_in_expr<R: Reader>(
             expr,
             subquery,
             negated,
-        } => {
-            let (nq, nc) = extend_inner_scope(vreader, subquery, inner_quals, inner_cols);
-            SqlExpr::InSubquery {
-                expr: Box::new(subst_outer_in_expr(
-                    vreader,
-                    expr,
-                    outer_schema,
-                    outer_row,
-                    inner_quals,
-                    inner_cols,
-                )),
-                subquery: Box::new(subst_outer_in_select(
-                    vreader,
-                    subquery,
-                    outer_schema,
-                    outer_row,
-                    &nq,
-                    &nc,
-                )),
-                negated: *negated,
-            }
-        }
-        SqlExpr::Exists { subquery, negated } => {
-            let (nq, nc) = extend_inner_scope(vreader, subquery, inner_quals, inner_cols);
-            SqlExpr::Exists {
-                subquery: Box::new(subst_outer_in_select(
-                    vreader,
-                    subquery,
-                    outer_schema,
-                    outer_row,
-                    &nq,
-                    &nc,
-                )),
-                negated: *negated,
-            }
-        }
+        } => SqlExpr::InSubquery {
+            expr: Box::new(subst_outer_in_expr(
+                vreader,
+                expr,
+                outer_schema,
+                outer_row,
+                inner_quals,
+                inner_cols,
+            )),
+            subquery: Box::new(subst_outer_in_select(
+                vreader,
+                subquery,
+                outer_schema,
+                outer_row,
+                inner_quals,
+                inner_cols,
+            )),
+            negated: *negated,
+        },
+        SqlExpr::Exists { subquery, negated } => SqlExpr::Exists {
+            subquery: Box::new(subst_outer_in_select(
+                vreader,
+                subquery,
+                outer_schema,
+                outer_row,
+                inner_quals,
+                inner_cols,
+            )),
+            negated: *negated,
+        },
         SqlExpr::ScalarSubquery(subquery) => {
-            let (nq, nc) = extend_inner_scope(vreader, subquery, inner_quals, inner_cols);
             SqlExpr::ScalarSubquery(Box::new(subst_outer_in_select(
                 vreader,
                 subquery,
                 outer_schema,
                 outer_row,
-                &nq,
-                &nc,
+                inner_quals,
+                inner_cols,
             )))
         }
         SqlExpr::ArraySubquery(subquery) => {
-            let (nq, nc) = extend_inner_scope(vreader, subquery, inner_quals, inner_cols);
             SqlExpr::ArraySubquery(Box::new(subst_outer_in_select(
                 vreader,
                 subquery,
                 outer_schema,
                 outer_row,
-                &nq,
-                &nc,
+                inner_quals,
+                inner_cols,
             )))
         }
     }
@@ -2910,26 +2904,27 @@ fn subst_outer_in_select<R: Reader>(
     sub: &SelectStmt,
     outer_schema: &[(String, String, rizzdb_core::DataType)],
     outer_row: &[Value],
-    inner_quals: &[String],
-    inner_cols: &[String],
+    parent_quals: &[String],
+    parent_cols: &[String],
 ) -> SelectStmt {
+    let (inner_quals_vec, inner_cols_vec) =
+        extend_inner_scope(vreader, sub, parent_quals, parent_cols);
+    let inner_quals: &[String] = &inner_quals_vec;
+    let inner_cols: &[String] = &inner_cols_vec;
     let ctes = sub
         .ctes
         .iter()
-        .map(|cte| {
-            let (cq, cc) = extend_inner_scope(vreader, &cte.query, inner_quals, inner_cols);
-            super::parser::CteDef {
-                name: cte.name.clone(),
-                columns: cte.columns.clone(),
-                query: subst_outer_in_select(
-                    vreader,
-                    &cte.query,
-                    outer_schema,
-                    outer_row,
-                    &cq,
-                    &cc,
-                ),
-            }
+        .map(|cte| super::parser::CteDef {
+            name: cte.name.clone(),
+            columns: cte.columns.clone(),
+            query: subst_outer_in_select(
+                vreader,
+                &cte.query,
+                outer_schema,
+                outer_row,
+                parent_quals,
+                parent_cols,
+            ),
         })
         .collect();
     let items = sub
@@ -2989,14 +2984,13 @@ fn subst_outer_in_select<R: Reader>(
         name: tr.name.clone(),
         alias: tr.alias.clone(),
         subquery: tr.subquery.as_ref().map(|derived| {
-            let (dq, dc) = extend_inner_scope(vreader, derived, inner_quals, inner_cols);
             Box::new(subst_outer_in_select(
                 vreader,
                 derived,
                 outer_schema,
                 outer_row,
-                &dq,
-                &dc,
+                parent_quals,
+                parent_cols,
             ))
         }),
         table_func: tr.table_func.as_ref().map(|(f, args)| {
@@ -3120,10 +3114,16 @@ fn subst_outer_in_select<R: Reader>(
             .unions
             .iter()
             .map(|(all, b)| {
-                let (bq, bc) = inner_scope_tables(vreader, b);
                 (
                     *all,
-                    subst_outer_in_select(vreader, b, outer_schema, outer_row, &bq, &bc),
+                    subst_outer_in_select(
+                        vreader,
+                        b,
+                        outer_schema,
+                        outer_row,
+                        parent_quals,
+                        parent_cols,
+                    ),
                 )
             })
             .collect(),
@@ -3207,8 +3207,7 @@ fn eval_corr_expr_lazy<R: Reader>(
 
     match expr {
         SqlExpr::ScalarSubquery(sub) => {
-            let (iq, ic) = inner_scope_tables(vreader, sub);
-            let bound = subst_outer_in_select(vreader, sub, outer_schema, outer_row, &iq, &ic);
+            let bound = subst_outer_in_select(vreader, sub, outer_schema, outer_row, &[], &[]);
             let rs = exec_in_virtual(vreader, &bound)?;
             if rs.columns().len() != 1 {
                 return Err(invalid(format!(
@@ -3236,8 +3235,7 @@ fn eval_corr_expr_lazy<R: Reader>(
             }
         }
         SqlExpr::ArraySubquery(sub) => {
-            let (iq, ic) = inner_scope_tables(vreader, sub);
-            let bound = subst_outer_in_select(vreader, sub, outer_schema, outer_row, &iq, &ic);
+            let bound = subst_outer_in_select(vreader, sub, outer_schema, outer_row, &[], &[]);
             let rs = exec_in_virtual(vreader, &bound)?;
             if rs.columns().len() != 1 {
                 return Err(invalid(format!(
@@ -3260,9 +3258,8 @@ fn eval_corr_expr_lazy<R: Reader>(
             super::expr_eval::format_pg_array_values(&vals)
         }
         SqlExpr::Exists { subquery, negated } => {
-            let (iq, ic) = inner_scope_tables(vreader, subquery);
             let mut bound =
-                subst_outer_in_select(vreader, subquery, outer_schema, outer_row, &iq, &ic);
+                subst_outer_in_select(vreader, subquery, outer_schema, outer_row, &[], &[]);
             if bound.limit.is_none()
                 && bound.offset.is_none()
                 && bound.limit_expr.is_none()
@@ -3281,8 +3278,7 @@ fn eval_corr_expr_lazy<R: Reader>(
         } => {
             let mut ign = None;
             let lhs_val = eval_corr_expr_lazy(vreader, lhs, outer_schema, outer_row, &mut ign)?;
-            let (iq, ic) = inner_scope_tables(vreader, subquery);
-            let bound = subst_outer_in_select(vreader, subquery, outer_schema, outer_row, &iq, &ic);
+            let bound = subst_outer_in_select(vreader, subquery, outer_schema, outer_row, &[], &[]);
             let rs = exec_in_virtual(vreader, &bound)?;
             if rs.columns().len() != 1 {
                 return Err(invalid(format!(
@@ -3636,8 +3632,7 @@ fn try_exec_correlated<R: Reader>(
             }),
             SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
             SqlExpr::ScalarSubquery(sub) => {
-                let (iq, ic) = inner_scope_tables(vreader, sub);
-                if select_refs_outer(vreader, sub, outer_schema, &iq, &ic) {
+                if select_refs_outer(vreader, sub, outer_schema, &[], &[]) {
                     let k = corr_nodes.len();
                     corr_nodes.push(CorrelatedNode {
                         expr: expr.clone(),
@@ -3652,8 +3647,7 @@ fn try_exec_correlated<R: Reader>(
                 }
             }
             SqlExpr::ArraySubquery(sub) => {
-                let (iq, ic) = inner_scope_tables(vreader, sub);
-                if select_refs_outer(vreader, sub, outer_schema, &iq, &ic) {
+                if select_refs_outer(vreader, sub, outer_schema, &[], &[]) {
                     let k = corr_nodes.len();
                     corr_nodes.push(CorrelatedNode {
                         expr: expr.clone(),
@@ -3668,8 +3662,7 @@ fn try_exec_correlated<R: Reader>(
                 }
             }
             SqlExpr::Exists { subquery, .. } => {
-                let (iq, ic) = inner_scope_tables(vreader, subquery);
-                if select_refs_outer(vreader, subquery, outer_schema, &iq, &ic) {
+                if select_refs_outer(vreader, subquery, outer_schema, &[], &[]) {
                     let k = corr_nodes.len();
                     corr_nodes.push(CorrelatedNode {
                         expr: expr.clone(),
@@ -3688,8 +3681,7 @@ fn try_exec_correlated<R: Reader>(
                 subquery,
                 negated,
             } => {
-                let (iq, ic) = inner_scope_tables(vreader, subquery);
-                if select_refs_outer(vreader, subquery, outer_schema, &iq, &ic) {
+                if select_refs_outer(vreader, subquery, outer_schema, &[], &[]) {
                     let k = corr_nodes.len();
                     corr_nodes.push(CorrelatedNode {
                         expr: expr.clone(),
@@ -3958,6 +3950,12 @@ fn try_exec_correlated<R: Reader>(
     for item in &select.items {
         match item {
             SelectItem::Wildcard => {
+                if new_items.len().saturating_add(outer_schema.len()) > rizzdb_sql::MAX_COLUMNS {
+                    return Err(invalid(format!(
+                        "SELECT projection exceeds maximum column limit ({})",
+                        rizzdb_sql::MAX_COLUMNS
+                    )));
+                }
                 for (i, (_, cname, _)) in outer_schema.iter().enumerate() {
                     new_items.push(SelectItem::Column {
                         col: ColRef {
@@ -3973,6 +3971,12 @@ fn try_exec_correlated<R: Reader>(
                 for (i, (q, cname, _)) in outer_schema.iter().enumerate() {
                     if q == qual {
                         found = true;
+                        if new_items.len() >= rizzdb_sql::MAX_COLUMNS {
+                            return Err(invalid(format!(
+                                "SELECT projection exceeds maximum column limit ({})",
+                                rizzdb_sql::MAX_COLUMNS
+                            )));
+                        }
                         new_items.push(SelectItem::Column {
                             col: ColRef {
                                 table: None,

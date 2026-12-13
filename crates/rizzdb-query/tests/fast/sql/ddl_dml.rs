@@ -4398,3 +4398,192 @@ fn identifier_case_folding_matches_postgresql() {
     ));
     execute_sql(&engine, "DROP INDEX idx_foo_val").unwrap();
 }
+
+#[test]
+fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
+    let vfs = Arc::new(SimVfs::new(6298));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // 1. Mixed-type RETURNING must return InvalidQuery (no panic) and widen compatible numerics.
+    execute_sql(&engine, "CREATE TABLE rt (id INT PRIMARY KEY)").unwrap();
+    assert!(
+        matches!(
+            execute_sql(
+                &engine,
+                "INSERT INTO rt VALUES (1), (2) RETURNING CASE WHEN id = 1 THEN 1 ELSE 'abc' END"
+            ),
+            Err(Error::InvalidQuery { .. })
+        ),
+        "incompatible RETURNING column types must return InvalidQuery instead of panicking"
+    );
+    let widened = execute_sql(
+        &engine,
+        "INSERT INTO rt VALUES (1), (2) RETURNING CASE WHEN id = 1 THEN 1 ELSE 2.5 END",
+    )
+    .unwrap();
+    let SqlResult::Query(rs) = widened else {
+        panic!("expected query result");
+    };
+    assert_eq!(
+        rs.to_rows(),
+        vec![
+            vec![Value::Decimal(rizzdb_core::Decimal::new(10, 1).unwrap())],
+            vec![Value::Decimal(rizzdb_core::Decimal::new(25, 1).unwrap())],
+        ]
+    );
+
+    // 2. Multi-row FK key shift (`1 -> 3, 2 -> 1`) must cascade all children cleanly.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p_cas (pk INT PRIMARY KEY, k INT UNIQUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c_cas (id INT PRIMARY KEY, pid INT REFERENCES p_cas(k) ON UPDATE CASCADE)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p_cas VALUES (1, 1), (2, 2)").unwrap();
+    execute_sql(&engine, "INSERT INTO c_cas VALUES (10, 1), (20, 2)").unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE p_cas SET k = CASE WHEN k = 1 THEN 3 WHEN k = 2 THEN 1 END",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, pid FROM c_cas ORDER BY id"),
+        vec![
+            vec![Value::Int64(10), Value::Int64(3)],
+            vec![Value::Int64(20), Value::Int64(1)],
+        ]
+    );
+
+    // ON UPDATE RESTRICT must reject a key shift touching a referenced key; NO ACTION allows a
+    // shift where the old key (`1`) is still owned by a surviving parent row at statement end.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p_res (pk INT PRIMARY KEY, k INT UNIQUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c_res (id INT PRIMARY KEY, pid INT REFERENCES p_res(k) ON UPDATE RESTRICT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p_res VALUES (1, 1), (2, 2)").unwrap();
+    execute_sql(&engine, "INSERT INTO c_res VALUES (10, 1)").unwrap();
+    assert!(
+        matches!(
+            execute_sql(
+                &engine,
+                "UPDATE p_res SET k = CASE WHEN k = 1 THEN 3 WHEN k = 2 THEN 1 END"
+            ),
+            Err(Error::RestrictViolation { .. })
+        ),
+        "RESTRICT must reject multi-row shift of referenced key 1"
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE p_na (pk INT PRIMARY KEY, k INT UNIQUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c_na (id INT PRIMARY KEY, pid INT REFERENCES p_na(k) ON UPDATE NO ACTION)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p_na VALUES (1, 1), (2, 2)").unwrap();
+    execute_sql(&engine, "INSERT INTO c_na VALUES (10, 1)").unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE p_na SET k = CASE WHEN k = 1 THEN 3 WHEN k = 2 THEN 1 END",
+    )
+    .unwrap();
+
+    // 3. FK ON UPDATE CASCADE must enforce child SMALLINT and VARCHAR(n) bounds.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p_big (pk INT PRIMARY KEY, k BIGINT UNIQUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c_small (id INT PRIMARY KEY, pid SMALLINT REFERENCES p_big(k) ON UPDATE CASCADE)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p_big VALUES (1, 1)").unwrap();
+    execute_sql(&engine, "INSERT INTO c_small VALUES (1, 1)").unwrap();
+    assert!(
+        matches!(
+            execute_sql(&engine, "UPDATE p_big SET k = 40000 WHERE pk = 1"),
+            Err(Error::NumericOverflow)
+        ),
+        "CASCADE into SMALLINT child must reject overflow"
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE p_txt (pk INT PRIMARY KEY, code TEXT UNIQUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c_vc (id INT PRIMARY KEY, pcode VARCHAR(3) REFERENCES p_txt(code) ON UPDATE CASCADE)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p_txt VALUES (1, 'ab')").unwrap();
+    execute_sql(&engine, "INSERT INTO c_vc VALUES (1, 'ab')").unwrap();
+    assert!(
+        matches!(
+            execute_sql(&engine, "UPDATE p_txt SET code = 'abcdef' WHERE pk = 1"),
+            Err(Error::StringDataRightTruncation { .. })
+        ),
+        "CASCADE into VARCHAR(3) child must reject truncation"
+    );
+
+    // 4. Two sibling FKs on the same child table referencing the same parent must cascade and
+    //    SET NULL together without spuriously failing mid-cascade.
+    execute_sql(
+        &engine,
+        "CREATE TABLE p_sib (pk INT PRIMARY KEY, k INT UNIQUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c_sib ( \
+             id INT PRIMARY KEY, \
+             p1 INT REFERENCES p_sib(k) ON UPDATE CASCADE ON DELETE SET NULL, \
+             p2 INT REFERENCES p_sib(k) ON UPDATE CASCADE ON DELETE SET NULL \
+         )",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p_sib VALUES (1, 1)").unwrap();
+    execute_sql(&engine, "INSERT INTO c_sib VALUES (10, 1, 1)").unwrap();
+    execute_sql(&engine, "UPDATE p_sib SET k = 2 WHERE pk = 1").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, p1, p2 FROM c_sib"),
+        vec![vec![Value::Int64(10), Value::Int64(2), Value::Int64(2)]]
+    );
+    execute_sql(&engine, "DELETE FROM p_sib WHERE pk = 1").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, p1, p2 FROM c_sib"),
+        vec![vec![Value::Int64(10), Value::Null, Value::Null]]
+    );
+
+    // 5. Self-referencing ON UPDATE CASCADE on a row pointing to itself must succeed.
+    execute_sql(
+        &engine,
+        "CREATE TABLE emp (pk INT PRIMARY KEY, code INT UNIQUE, mgr INT REFERENCES emp(code) ON UPDATE CASCADE)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO emp VALUES (1, 1, 1), (2, 2, 1)").unwrap();
+    execute_sql(&engine, "UPDATE emp SET code = 10 WHERE pk = 1").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT pk, code, mgr FROM emp ORDER BY pk"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(10), Value::Int64(10)],
+            vec![Value::Int64(2), Value::Int64(2), Value::Int64(10)],
+        ]
+    );
+}

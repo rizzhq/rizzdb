@@ -1014,6 +1014,9 @@ fn resolve_plain_order_cols(
             }
             SelectItem::Agg { .. } => return None,
         }
+        if expanded.len() > rizzdb_sql::MAX_COLUMNS {
+            return None;
+        }
     }
 
     let mut out = Vec::with_capacity(order_by.len());

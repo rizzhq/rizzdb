@@ -505,6 +505,7 @@ pub(super) fn enforce_parent_delete(
         return Ok(());
     }
 
+    let mut deferred_fk_checks: Vec<(TableDef, Vec<RowId>)> = Vec::new();
     for (child_def, fk) in refs {
         let mut deleted_keys: Vec<Vec<Value>> = Vec::new();
         for prow in deleted_rows {
@@ -547,6 +548,7 @@ pub(super) fn enforce_parent_delete(
             ForeignKeyAction::SetNull => {
                 let child_compiled = CompiledTableConstraints::compile(&child_def)?;
                 let mut changed_pairs: Vec<(Row, Row)> = Vec::with_capacity(matching.len());
+                let mut updated_rids: Vec<RowId> = Vec::with_capacity(matching.len());
                 for (rid, old_row, _) in matching {
                     let mut values: Vec<Value> = (0..child_def.columns.len())
                         .map(|i| {
@@ -558,15 +560,22 @@ pub(super) fn enforce_parent_delete(
                     for &ccid in &fk.columns {
                         values[ccid.index()] = Value::Null;
                     }
+                    child_def.apply_type_bounds(&mut values)?;
                     let new_row = Row::new(values);
                     child_compiled.check_row(&child_def, &new_row)?;
                     txn.update(child_def.id, rid, new_row.clone())?;
+                    updated_rids.push(rid);
                     changed_pairs.push((old_row, new_row));
                 }
-                for (_, new_row) in &changed_pairs {
-                    check_row_foreign_keys(txn, &child_def, new_row)?;
-                }
                 enforce_parent_update(txn, child_def.id, &child_def, &changed_pairs, depth + 1)?;
+                deferred_fk_checks.push((child_def, updated_rids));
+            }
+        }
+    }
+    for (child_def, rids) in deferred_fk_checks {
+        for rid in rids {
+            if let Some(cur) = txn.get(child_def.id, rid)? {
+                check_row_foreign_keys(txn, &child_def, &cur)?;
             }
         }
     }
@@ -595,6 +604,7 @@ pub(super) fn enforce_parent_update(
         return Ok(());
     }
 
+    let mut deferred_fk_checks: Vec<(TableDef, Vec<RowId>)> = Vec::new();
     for (child_def, fk) in refs {
         let mut key_changes: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
         for (old_row, new_row) in changed_rows {
@@ -607,10 +617,16 @@ pub(super) fn enforce_parent_update(
                 .map(|&pcid| new_row.slot(parent_def, pcid).clone())
                 .collect();
             if old_vals != new_vals {
-                // Skip if another surviving row in parent still owns `old_vals` (e.g., key swap).
-                if !parent_key_exists(txn, parent_table, &fk.parent_columns, &old_vals)? {
-                    key_changes.push((old_vals, new_vals));
+                // `NO ACTION` is checked against statement-end parent keys, so a key swap that
+                // leaves `old_vals` owned by another surviving parent row is permitted. By
+                // contrast `RESTRICT`, `CASCADE`, and `SET NULL` apply to every changed parent
+                // key even when another row simultaneously takes over `old_vals`.
+                if fk.on_update == ForeignKeyAction::NoAction
+                    && parent_key_exists(txn, parent_table, &fk.parent_columns, &old_vals)?
+                {
+                    continue;
                 }
+                key_changes.push((old_vals, new_vals));
             }
         }
         if key_changes.is_empty() {
@@ -637,6 +653,7 @@ pub(super) fn enforce_parent_update(
             ForeignKeyAction::Cascade | ForeignKeyAction::SetNull => {
                 let child_compiled = CompiledTableConstraints::compile(&child_def)?;
                 let mut child_changes: Vec<(Row, Row)> = Vec::with_capacity(matching.len());
+                let mut updated_rids: Vec<RowId> = Vec::with_capacity(matching.len());
                 for (rid, old_child, key_idx) in matching {
                     let mut values: Vec<Value> = (0..child_def.columns.len())
                         .map(|i| {
@@ -648,22 +665,30 @@ pub(super) fn enforce_parent_update(
                     if fk.on_update == ForeignKeyAction::Cascade {
                         let new_parent_vals = &key_changes[key_idx].1;
                         for (&ccid, v) in fk.columns.iter().zip(new_parent_vals) {
-                            values[ccid.index()] = v.clone();
+                            let target_dt = child_def.columns[ccid.index()].data_type;
+                            values[ccid.index()] = v.clone().coerce_numeric_literal(target_dt)?;
                         }
                     } else {
                         for &ccid in &fk.columns {
                             values[ccid.index()] = Value::Null;
                         }
                     }
+                    child_def.apply_type_bounds(&mut values)?;
                     let new_child = Row::new(values);
                     child_compiled.check_row(&child_def, &new_child)?;
                     txn.update(child_def.id, rid, new_child.clone())?;
+                    updated_rids.push(rid);
                     child_changes.push((old_child, new_child));
                 }
-                for (_, new_child) in &child_changes {
-                    check_row_foreign_keys(txn, &child_def, new_child)?;
-                }
                 enforce_parent_update(txn, child_def.id, &child_def, &child_changes, depth + 1)?;
+                deferred_fk_checks.push((child_def, updated_rids));
+            }
+        }
+    }
+    for (child_def, rids) in deferred_fk_checks {
+        for rid in rids {
+            if let Some(cur) = txn.get(child_def.id, rid)? {
+                check_row_foreign_keys(txn, &child_def, &cur)?;
             }
         }
     }

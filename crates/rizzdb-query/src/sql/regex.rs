@@ -580,12 +580,7 @@ impl<'a> Parser<'a> {
                 }
                 other => {
                     self.pos += 1;
-                    let ch = if self.case_insensitive && other.is_ascii() {
-                        other.to_ascii_lowercase()
-                    } else {
-                        other
-                    };
-                    let node = self.push_node(AstNode::Literal(ch))?;
+                    let node = self.push_literal(other)?;
                     let frame = stack.last_mut().expect("non-empty frame stack");
                     frame.seq.push(node);
                     frame.last_quantifiable = true;
@@ -597,6 +592,20 @@ impl<'a> Parser<'a> {
         }
         let root = stack.pop().expect("len == 1");
         self.fold_frame(root)
+    }
+
+    fn push_literal(&mut self, ch: char) -> Result<u32> {
+        if !self.case_insensitive {
+            return self.push_node(AstNode::Literal(ch));
+        }
+        if ch.is_ascii() {
+            return self.push_node(AstNode::Literal(ch.to_ascii_lowercase()));
+        }
+        let mut seq = Vec::new();
+        for lc in ch.to_lowercase() {
+            seq.push(self.push_node(AstNode::Literal(lc))?);
+        }
+        self.fold_seq(seq)
     }
 
     fn parse_escape(&mut self, esc: char) -> Result<u32> {
@@ -643,14 +652,7 @@ impl<'a> Parser<'a> {
             'n' => self.push_node(AstNode::Literal('\n')),
             'r' => self.push_node(AstNode::Literal('\r')),
             '1'..='9' => Err(regex_err("backreferences are not supported")),
-            other => {
-                let ch = if self.case_insensitive && other.is_ascii() {
-                    other.to_ascii_lowercase()
-                } else {
-                    other
-                };
-                self.push_node(AstNode::Literal(ch))
-            }
+            other => self.push_literal(other),
         }
     }
 
@@ -844,12 +846,7 @@ fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<CompiledRegex>
             "regular expression exceeds maximum length ({MAX_REGEX_PATTERN_BYTES} bytes)"
         )));
     }
-    let pat_str = if case_insensitive && !pattern.is_ascii() {
-        pattern.to_lowercase()
-    } else {
-        pattern.to_owned()
-    };
-    let pat_chars: Vec<char> = pat_str.chars().collect();
+    let pat_chars: Vec<char> = pattern.chars().collect();
     let mut parser = Parser {
         pat: &pat_chars,
         pos: 0,

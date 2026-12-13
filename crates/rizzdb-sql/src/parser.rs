@@ -1210,6 +1210,11 @@ impl<'a> Parser<'a> {
         let distinct = self.eat_kw("DISTINCT");
         let mut items = Vec::new();
         loop {
+            if items.len() >= MAX_COLUMNS {
+                return Err(self.err(format!(
+                    "SELECT list exceeds maximum column limit ({MAX_COLUMNS})"
+                )));
+            }
             items.push(self.parse_select_item()?);
             if !self.consume_if(&Token::Comma) {
                 break;
@@ -1575,6 +1580,11 @@ impl<'a> Parser<'a> {
     fn parse_returning_list(&mut self) -> Result<Vec<SelectItem>> {
         let mut items = Vec::new();
         loop {
+            if items.len() >= MAX_COLUMNS {
+                return Err(self.err(format!(
+                    "RETURNING list exceeds maximum column limit ({MAX_COLUMNS})"
+                )));
+            }
             items.push(self.parse_select_item()?);
             if !self.consume_if(&Token::Comma) {
                 break;

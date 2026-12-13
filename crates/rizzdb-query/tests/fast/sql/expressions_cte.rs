@@ -4255,3 +4255,170 @@ fn sql_semantics_hardening_regression() {
         "unexposed inner column must not resolve via pass_through ORDER BY"
     );
 }
+
+#[test]
+fn sql_round2_union_passthrough_corr_scope_agg_order_regex_colcap_and_i64_min() {
+    let vfs = Arc::new(SimVfs::new(6299));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // 1. Derived table & CTE with UNION ALL must filter ALL branches, never just branch 1.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT * FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) u WHERE a = 1"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH u AS (SELECT 1 AS a UNION ALL SELECT 2 AS a) SELECT * FROM u WHERE a = 1"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT * FROM (SELECT 1 AS a UNION SELECT 2 AS a) u WHERE a = 2"
+        ),
+        vec![vec![Value::Int64(2)]]
+    );
+
+    // 2. Correlated nested subquery containing UNION must keep enclosing inner scope AND isolate
+    //    sibling UNION branch aliases from each other.
+    execute_sql(&engine, "CREATE TABLE co (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE cm (id INT PRIMARY KEY, oid INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE cu1 (k INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE cu2 (k INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO co VALUES (1, 100), (2, 200)").unwrap();
+    execute_sql(&engine, "INSERT INTO cm VALUES (10, 1), (20, 2)").unwrap();
+    execute_sql(&engine, "INSERT INTO cu1 VALUES (999)").unwrap();
+    execute_sql(&engine, "INSERT INTO cu2 VALUES (10)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT co.id, ( \
+                 SELECT COUNT(*) FROM cm \
+                 WHERE cm.oid = co.id AND EXISTS ( \
+                     SELECT 1 FROM cu1 WHERE cu1.k = cm.id \
+                     UNION \
+                     SELECT 1 FROM cu2 WHERE cu2.k = cm.id \
+                 ) \
+             ) AS hits FROM co ORDER BY co.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Int64(2), Value::Int64(0)],
+        ]
+    );
+    // Sibling UNION branch 1 aliases cu1 as `a` (same alias as outer `co AS a`); branch 2 does
+    // not declare `a`, so `a.id` in branch 2 must still bind to outer `co AS a`.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a.id FROM co AS a WHERE EXISTS ( \
+                 SELECT 1 FROM cu1 AS a WHERE a.k = 0 \
+                 UNION \
+                 SELECT 1 FROM cu2 WHERE cu2.k = a.id * 10 \
+             ) ORDER BY a.id"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+
+    // 3. Grouped ORDER BY with qualified table column vs colliding alias and unprojected GROUP BY.
+    execute_sql(&engine, "CREATE TABLE gr (a INT, b INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO gr VALUES (1, 10), (1, 20), (2, 30)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a AS b, COUNT(*) AS a FROM gr GROUP BY a ORDER BY gr.a DESC"
+        ),
+        vec![
+            vec![Value::Int64(2), Value::Int64(1)],
+            vec![Value::Int64(1), Value::Int64(2)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) AS cnt FROM gr GROUP BY a ORDER BY a DESC"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT a, COUNT(*) FROM gr GROUP BY a ORDER BY bogus.a"
+        )
+        .is_err(),
+        "unknown qualifier in grouped ORDER BY must fail"
+    );
+
+    // 4. MAX_COLUMNS enforced on SELECT list, wildcard amplification, and RETURNING wildcards.
+    execute_sql(
+        &engine,
+        "CREATE TABLE wide (c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO wide VALUES (0,1,2,3,4,5,6,7,8,9)").unwrap();
+    let stars_200 = vec!["*"; 200].join(", ");
+    assert!(
+        execute_sql(&engine, &format!("SELECT {stars_200} FROM wide")).is_err(),
+        "wildcard amplification > MAX_COLUMNS must be rejected"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            &format!("SELECT {stars_200} FROM wide WHERE c0 + 0 = 0")
+        )
+        .is_err(),
+        "expr_eval wildcard amplification > MAX_COLUMNS must be rejected"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            &format!("UPDATE wide SET c0 = 1 RETURNING {stars_200}")
+        )
+        .is_err(),
+        "RETURNING wildcard amplification > MAX_COLUMNS must be rejected"
+    );
+    let ones_1601 = vec!["1"; 1601].join(", ");
+    assert!(
+        execute_sql(&engine, &format!("SELECT {ones_1601}")).is_err(),
+        "SELECT with > 1600 items must be rejected by parser"
+    );
+
+    // 5. Case-insensitive regex `~*` with non-ASCII literals must NOT invert \D/\W/\S.
+    assert_eq!(
+        query_rows(
+            &engine,
+            r"SELECT 'é5' ~* 'É\D', 'éx' ~* 'É\D', 'é!' ~* 'É\W', 'éa' ~* 'É\W', 'éx' ~* 'É\S', 'é ' ~* 'É\S'"
+        ),
+        vec![vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+        ]]
+    );
+
+    // 6. -i64::MIN in float ROUND and scientific decimal parsing must never panic.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT ROUND(123.45::DOUBLE PRECISION, -9223372036854775808)"
+        ),
+        vec![vec![Value::float(0.0)]]
+    );
+    let sci = execute_sql(&engine, "SELECT CAST('1e-9223372036854775808' AS NUMERIC)");
+    assert!(
+        sci.is_ok()
+            || matches!(
+                sci,
+                Err(Error::InvalidValue { .. } | Error::NumericOverflow)
+            ),
+        "scientific decimal underflow must not panic: {sci:?}"
+    );
+}
