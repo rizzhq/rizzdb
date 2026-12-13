@@ -1920,3 +1920,118 @@ fn jbm_and_fts_memory_budget_bounds_and_streaming_persist() {
         reopened.close().unwrap();
     }
 }
+
+#[test]
+fn fts_manual_delta_cap_and_bounded_scan_fallback() {
+    use rizzdb_txn::{LsmConfig, Maintenance};
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(
+            0x6200 + if storage == RowStorage::Column { 1 } else { 0 },
+        ));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            maintenance: Maintenance::Manual,
+            wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+            lsm: LsmConfig {
+                // `max_build_bytes` clamps to 256 KiB floor; live delta under Maintenance::Manual
+                // must degrade cleanly to `scan_fallback` rather than growing unboundedly.
+                memory_budget: 512 * 1024,
+                ..LsmConfig::tiny()
+            },
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::clone(&vfs), cfg).unwrap();
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "ft_live_cap".into(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("title", DataType::Text, false),
+                    col("body", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        // Create FULLTEXT index on an empty table so it starts Live (not scan_fallback).
+        let (_idx, _) = e
+            .create_fulltext_index("ft_live_idx", t, vec![ColumnId::new(1), ColumnId::new(2)])
+            .unwrap();
+
+        // Commit batches of distinct terms under Maintenance::Manual (no checkpoints) until the
+        // live delta exceeds `max_build_bytes` (256 KiB), plus a ubiquitous term `ubiquitous`
+        // repeated across all rows to test fallback MemoryBudgetExceeded enforcement.
+        let mut common_chunk = String::new();
+        for _ in 0..30 {
+            common_chunk.push_str("ubiquitous ");
+        }
+        for batch in 0..4i64 {
+            let mut tx = e.begin();
+            for j in 0..60i64 {
+                let id = batch * 60 + j;
+                let mut body = String::with_capacity(900);
+                body.push_str(&common_chunk);
+                for k in 0..35 {
+                    use std::fmt::Write;
+                    let _ = write!(&mut body, "u{id}z{k} ");
+                }
+                if id == 133 {
+                    body.push_str("rarefinding");
+                }
+                tx.insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text(&format!("row{id}")),
+                        Value::text(&body),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(
+            e.representation_bytes().fts <= 64,
+            "[{storage:?}] live FTS delta under Maintenance::Manual must degrade to scan_fallback past max_build_bytes, got {} bytes",
+            e.representation_bytes().fts
+        );
+
+        // Selective query over the >256 KiB corpus still succeeds with exact match via
+        // query-filtered `fts_scan_fallback`.
+        let hits = e.fts_search("ft_live_idx", "rarefinding", 10).unwrap();
+        assert_eq!(
+            hits.total_hits, 1,
+            "[{storage:?}] selective fallback search"
+        );
+        assert_eq!(hits.rows[0].1.values()[0], Value::Int64(133));
+
+        // Add enough repeated occurrences of `ubiquitous` to exceed the 256 KiB fallback query cap
+        // (240 rows * 30 occurrences * 4 B + overhead -> push past 256 KiB with another 1,700 rows
+        // of compact repeated `ubiquitous`).
+        {
+            let mut tx = e.begin();
+            let mut dense = String::with_capacity(600);
+            for _ in 0..50 {
+                dense.push_str("ubiquitous ");
+            }
+            for id in 240..1_700i64 {
+                tx.insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text("h"),
+                        Value::text(&dense),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let err = e.fts_search("ft_live_idx", "ubiquitous", 10).unwrap_err();
+        assert!(
+            matches!(err, Error::MemoryBudgetExceeded { .. }),
+            "[{storage:?}] high-volume fallback query must return MemoryBudgetExceeded, got {err:?}"
+        );
+        e.close().unwrap();
+    }
+}
