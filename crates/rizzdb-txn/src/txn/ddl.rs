@@ -314,6 +314,15 @@ impl<'e> Txn<'e> {
                 },
                 |s| s.next_index_id as usize,
             );
+            if unique_indexes.len() > usize::from(u16::MAX) {
+                return Err(Error::InvalidSchema {
+                    message: format!(
+                        "table {:?} exceeds maximum of {} ordered indexes",
+                        def.name,
+                        u16::MAX
+                    ),
+                });
+            }
             let mut index_defs: Vec<IndexDef> = Vec::with_capacity(unique_indexes.len());
             let mut seen_names = BTreeSet::new();
             for (offset, (idx_name, cols)) in unique_indexes.into_iter().enumerate() {

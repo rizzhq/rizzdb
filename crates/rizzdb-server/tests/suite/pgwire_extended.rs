@@ -1916,3 +1916,114 @@ fn pgwire_rejects_simple_split_control_and_lexer_amplification_under_pool() {
         );
     }
 }
+
+#[test]
+fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_ast() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            query_memory_limit: Some(1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+    let mut c1 = ExtClient::connect_plain(addr, "postgres", None).expect("c1");
+    let mut c2 = ExtClient::connect_plain(addr, "postgres", None).expect("c2");
+
+    // 1. Compact `SELECT 1 UNION ALL VALUES (1),(2),...` expands to thousands of `SelectStmt` AST
+    // nodes and must be metered by `PreparedSql::estimated_ast_bytes()` and rejected under 1 MiB.
+    let mut union_values = String::from("SELECT 1 UNION ALL VALUES ");
+    for i in 0..2_000 {
+        if i > 0 {
+            union_values.push(',');
+        }
+        union_values.push_str("(1)");
+    }
+    c1.send_parse("ast_bomb", &union_values, &[]);
+    c1.send_sync();
+    let (msgs, status) = c1.read_until_ready();
+    assert_eq!(status, b'I');
+    let err_msg = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+        .expect("expected 53200 for UNION ALL VALUES AST expansion under 1 MiB pool");
+    assert!(
+        err_msg.contains("53200"),
+        "expected SQLSTATE 53200, got {err_msg}"
+    );
+
+    // 2. Prepared statements across multiple connections share the global QueryMemoryPool.
+    // Fill ~768 KiB accounted on c1 (3 * 32 KiB * 8); a ~384 KiB statement on c2 must fail 53200.
+    let lit_32k = format!("SELECT '{}'", "x".repeat(32 * 1024));
+    for i in 0..3 {
+        c1.send_parse(&format!("hold_{i}"), &lit_32k, &[]);
+        c1.send_sync();
+        let (msgs, status) = c1.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(
+            msgs.iter().all(|m| m.tag != b'E'),
+            "hold_{i} should fit in 1 MiB pool: {msgs:?}"
+        );
+    }
+
+    let lit_48k = format!("SELECT '{}'", "y".repeat(48 * 1024));
+    c2.send_parse("overflow_c2", &lit_48k, &[]);
+    c2.send_sync();
+    let (msgs, status) = c2.read_until_ready();
+    assert_eq!(status, b'I');
+    let err_msg = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+        .expect("expected 53200 when c1+c2 prepared statements exceed global QueryMemoryPool");
+    assert!(
+        err_msg.contains("53200"),
+        "expected SQLSTATE 53200 across connections, got {err_msg}"
+    );
+
+    // Disconnecting c1 releases its StoredStatement reservations so c2 can parse the 48 KiB query.
+    c1.terminate();
+    std::thread::sleep(Duration::from_millis(80));
+    c2.send_parse("now_fits_c2", &lit_48k, &[]);
+    c2.send_sync();
+    let (msgs, status) = c2.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().all(|m| m.tag != b'E'),
+        "c2 Parse must succeed after c1 disconnects and releases pool bytes: {msgs:?}"
+    );
+
+    // 3. Parser rejects duplicate LIMIT / OFFSET and VALUES tuples wider than MAX_COLUMNS (1600).
+    for bad_sql in [
+        "SELECT 1 LIMIT 1 LIMIT 2".to_owned(),
+        "SELECT 1 OFFSET 1 OFFSET 2".to_owned(),
+        format!(
+            "VALUES ({})",
+            std::iter::repeat_n("1", 1_601)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        let (msgs, status) = c2.simple_query(&bad_sql);
+        assert_eq!(status, b'I');
+        assert!(
+            msgs.iter().any(|m| m.tag == b'E'),
+            "expected parser error for {bad_sql:.60}"
+        );
+    }
+
+    c2.terminate();
+    handle.shutdown().expect("shutdown");
+}

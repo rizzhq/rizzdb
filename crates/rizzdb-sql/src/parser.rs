@@ -1117,8 +1117,14 @@ impl<'a> Parser<'a> {
         let mut limit_expr = None;
         let mut offset = None;
         let mut offset_expr = None;
+        let mut seen_limit = false;
+        let mut seen_offset = false;
         loop {
             if self.eat_kw("LIMIT") {
+                if seen_limit {
+                    return Err(self.err("multiple LIMIT clauses are not allowed"));
+                }
+                seen_limit = true;
                 if self.eat_kw("ALL") {
                     limit = None;
                     limit_expr = None;
@@ -1139,6 +1145,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if self.eat_kw("OFFSET") {
+                if seen_offset {
+                    return Err(self.err("multiple OFFSET clauses are not allowed"));
+                }
+                seen_offset = true;
                 let e = self.parse_expr()?;
                 match e {
                     SqlExpr::Literal(Value::Int64(n)) => {
@@ -1173,6 +1183,11 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::LParen)?;
                 let mut row = Vec::new();
                 loop {
+                    if row.len() >= MAX_COLUMNS {
+                        return Err(self.err(format!(
+                            "VALUES tuple exceeds maximum column limit of {MAX_COLUMNS}"
+                        )));
+                    }
                     row.push(self.parse_expr()?);
                     if !self.consume_if(&Token::Comma) {
                         break;

@@ -559,6 +559,11 @@ fn pgwire_extended_query_25p02_across_parse_bind_describe_and_portal_memory_clea
     c.stream.flush().unwrap();
     let r = c.read_until_ready();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let stmt_mem = handle.database_metrics().query_memory_used_bytes;
+    assert!(
+        stmt_mem > 0,
+        "prepared statement must hold a live QueryMemoryPool reservation"
+    );
 
     // Start txn, suspend portal p1 (max_rows=1) -> pool accounts for retained portal memory.
     assert_eq!(c.query("BEGIN").ready_status, b'T');
@@ -577,17 +582,19 @@ fn pgwire_extended_query_25p02_across_parse_bind_describe_and_portal_memory_clea
     let r = c.read_until_ready();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(r.rows.len(), 1);
+    let with_portal_mem = handle.database_metrics().query_memory_used_bytes;
     assert!(
-        handle.database_metrics().query_memory_used_bytes > 0,
-        "suspended portal must hold a live QueryMemoryPool reservation"
+        with_portal_mem > stmt_mem,
+        "suspended portal must hold additional QueryMemoryPool reservation"
     );
 
-    // ROLLBACK destroys suspended portals and releases their QueryMemoryPool reservation.
+    // ROLLBACK destroys suspended portals and releases their QueryMemoryPool reservation
+    // (leaving only the prepared statement's own reservation).
     assert_eq!(c.query("ROLLBACK").ready_status, b'I');
-    assert_eq!(
-        handle.database_metrics().query_memory_used_bytes,
-        0,
-        "ROLLBACK must release suspended portal memory"
+    let after_rollback_mem = handle.database_metrics().query_memory_used_bytes;
+    assert!(
+        after_rollback_mem < with_portal_mem && after_rollback_mem >= stmt_mem,
+        "ROLLBACK must release suspended portal memory while keeping s1 reserved: before={with_portal_mem}, after={after_rollback_mem}, stmt={stmt_mem}"
     );
     // Executing the old portal name now fails because ROLLBACK destroyed it.
     c.send_msg(b'E', &exec);
@@ -651,6 +658,13 @@ fn pgwire_extended_query_25p02_across_parse_bind_describe_and_portal_memory_clea
     let r = c.read_until_ready();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(r.ready_status, b'I');
+
+    assert_eq!(c.query("DEALLOCATE ALL").ready_status, b'I');
+    assert_eq!(
+        handle.database_metrics().query_memory_used_bytes,
+        0,
+        "DEALLOCATE ALL must release all prepared statement reservations"
+    );
 
     c.terminate();
     handle.shutdown().unwrap();

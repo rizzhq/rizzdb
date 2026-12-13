@@ -600,12 +600,50 @@ impl JsonBitmapIndex {
             match v {
                 Value::Float64(f) if (pb.type_mask & TYPE_INT64) != 0 => {
                     let fv = f.get();
-                    if fv.fract() == 0.0 && fv >= i64::MIN as f64 && fv < (i64::MAX as f64) {
-                        let iv = fv as i64;
-                        if (iv as f64) == fv
-                            && let Some(bm) = pb.values.get(&Value::Int64(iv))
-                        {
-                            hits |= bm;
+                    const TWO_53: f64 = (1u64 << 53) as f64;
+                    const TWO_63: f64 = (1u64 << 63) as f64;
+                    if fv.is_finite() && fv.fract() == 0.0 && fv >= i64::MIN as f64 && fv <= TWO_63
+                    {
+                        if fv.abs() < TWO_53 {
+                            let iv = fv as i64;
+                            if Value::float(iv as f64) == *v
+                                && let Some(bm) = pb.values.get(&Value::Int64(iv))
+                            {
+                                hits |= bm;
+                            }
+                        } else {
+                            // Above 2^53, multiple distinct `i64` values round to the same `f64`
+                            // (including `[i64::MAX - 511, i64::MAX]` rounding to `2^63`). Bracket
+                            // the exact neighborhood with `next_down`/`next_up` and check equality.
+                            let lo = if fv <= i64::MIN as f64 {
+                                i64::MIN
+                            } else if fv >= TWO_63 {
+                                i64::MAX - 2048
+                            } else {
+                                let prev = fv.next_down();
+                                if prev <= i64::MIN as f64 {
+                                    i64::MIN
+                                } else {
+                                    prev as i64
+                                }
+                            };
+                            let hi = if fv >= TWO_63 {
+                                i64::MAX
+                            } else {
+                                let next = fv.next_up();
+                                if next >= TWO_63 {
+                                    i64::MAX
+                                } else {
+                                    next as i64
+                                }
+                            };
+                            for (k, bm) in pb.values.range(Value::Int64(lo)..=Value::Int64(hi)) {
+                                if let Value::Int64(iv) = k
+                                    && Value::float(*iv as f64) == *v
+                                {
+                                    hits |= bm;
+                                }
+                            }
                         }
                     }
                 }
@@ -1174,5 +1212,65 @@ mod tests {
             inc.encode_with_ts(77).unwrap(),
             "merged disjoint JsonBitmapIndex shards must be byte-identical to single build"
         );
+    }
+
+    #[test]
+    fn match_values_float64_matches_large_int64_keys_above_2_pow_53() {
+        let mut idx = JsonBitmapIndex::new();
+        let docs: &[(u32, Value)] = &[
+            (1, Value::Int64(9_007_199_254_740_992)), // 2^53
+            (2, Value::Int64(9_007_199_254_740_993)), // 2^53 + 1 -> rounds to 2^53
+            (3, Value::Int64(9_007_199_254_740_994)), // 2^53 + 2 -> exact float
+            (4, Value::Int64(i64::MAX)),              // rounds to 2^63
+            (5, Value::Int64(i64::MAX - 2048)),       // rounds below 2^63
+            (6, Value::Int64(i64::MIN)),              // exact -2^63
+            (7, Value::Int64(i64::MIN + 1)),          // rounds to -2^63
+            (8, Value::float(9_007_199_254_740_992.0)),
+        ];
+        for (doc_id, v) in docs {
+            idx.insert_doc_pairs(*doc_id, vec![("x".to_owned(), v.clone())]);
+        }
+
+        let probes = [
+            Value::float(9_007_199_254_740_992.0),
+            Value::float(9_007_199_254_740_994.0),
+            Value::float(9_223_372_036_854_775_808.0), // 2^63
+            Value::float(-9_223_372_036_854_775_808.0), // -2^63
+            Value::Int64(9_007_199_254_740_993),
+            Value::Int64(i64::MAX),
+            Value::Int64(i64::MIN),
+        ];
+        for probe in &probes {
+            let (hits, unc) = idx.match_values("x", std::slice::from_ref(probe));
+            assert!(unc.is_empty());
+            let got: Vec<u32> = hits.iter().collect();
+            let expected: Vec<u32> = docs
+                .iter()
+                .filter(|(_, v)| {
+                    *v == *probe
+                        || (matches!(probe, Value::Float64(_))
+                            && coerce_shredded_scalar(v, DataType::Float64) == *probe)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(
+                got, expected,
+                "match_values({probe:?}) must match row coercion semantics"
+            );
+            if matches!(probe, Value::Float64(_)) {
+                let range = ValueRange {
+                    column: rizzdb_core::ColumnId::ZERO,
+                    lower: Bound::Included(probe.clone()),
+                    upper: Bound::Included(probe.clone()),
+                };
+                let (range_hits, range_unc) = idx.match_range("x", DataType::Float64, &range);
+                assert!(range_unc.is_empty());
+                assert_eq!(
+                    got,
+                    range_hits.iter().collect::<Vec<u32>>(),
+                    "match_values({probe:?}) must match match_range(Float64, [v, v])"
+                );
+            }
+        }
     }
 }
