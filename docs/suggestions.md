@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 ## Open
 
 - 2026-12-13 (ISS-7rva): xtask ADR-0041 hidden-method lint matches bare token '.cancel' in rizzdb-query, causing false positives on local ExecCtx/BudgetGuard fields and methods unrelated to rizzdb-txn.
+- 2026-12-13 (MS-0029): Missing ADRs/amendments slipped past the non-blocking issue-close reminder: ISS-7rva introduced BoundedDecodeSink, ExecCtx, CancelToken, and EnsureCooperative across rizzdb-lsm and rizzdb-query with no ADR (and earlier MS-0028 issues ISS-acg9, ISS-d4xj, and ISS-htvw lack ADR-0030/ADR-0046/regex entries). Backfill ADR for ISS-7rva (and ADR-0030 amendment for ISS-acg9) and tighten issue-close ADR enforcement so agents cannot silently skip the ADR check.
