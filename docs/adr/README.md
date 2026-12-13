@@ -16,18 +16,13 @@ is marked superseded; anything smaller, including a cut, is a dated entry added 
 `scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX` in the same commit as the change. List
 them with `scripts/records.py adr list` (`--all` for superseded ones).
 
-**Audit of 2026-11-26:** all 40 ADRs were checked against the code and later ADRs (P2 decision log
-row 72). Three are current as written (ADR-0021, ADR-0028, ADR-0036), two were already
-superseded (ADR-0001, ADR-0007) and 35 got an `Amendments (ADR audit, 2026-11-26)` section.
-"Superseded in part" means a decision of the ADR was replaced or cut while the rest stands. Two
-ADRs differ from the code with no later decision behind the difference: ADR-0009 (validity
-bitmap, Arrow conversion) and ADR-0011 (a seeded deterministic executor).
+**Superseded in part** means a decision of an ADR was replaced or cut while the rest stands.
+Two ADRs still differ from the code with no later decision behind the difference: ADR-0009
+(validity bitmap, Arrow conversion) and ADR-0011 (a seeded deterministic executor).
 
-**Lint tooling (2026-11-30, decision log row 136):** where an ADR says a rule is enforced by
-`scripts/check-disallowed.sh`, `scripts/check_foundation_names.py` or
-`scripts/check_index_gates.py`, the rule is now part of `cargo xtask check-disallowed`
-(`tools/xtask`), which reads Rust tokens instead of lines. The rules are unchanged except that
-test code is recognised by its `cfg` at any depth and code inside a macro's input is checked.
+**Lint tooling:** where an older ADR says a rule is enforced by `scripts/check-disallowed.sh`,
+`scripts/check_foundation_names.py` or `scripts/check_index_gates.py`, the rule is part of
+`cargo xtask check-disallowed` (`tools/xtask`), which reads Rust tokens instead of lines.
 
 ## Reviews
 
