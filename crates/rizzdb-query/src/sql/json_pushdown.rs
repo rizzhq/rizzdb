@@ -927,8 +927,19 @@ pub(super) fn try_plan_json_subcol_scan(
                     is_facet_fetch: false,
                 });
             if selective {
-                let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
-                Some((idx_name, ids))
+                let cand_usize = usize::try_from(cand_len).unwrap_or(usize::MAX);
+                if crate::budget::charge_checked(
+                    cand_usize.saturating_mul(std::mem::size_of::<RowId>()),
+                )
+                .is_err()
+                {
+                    // Fall back to streaming scan rather than materializing an over-budget RowId Vec.
+                    json_bitmap_covered_cols.clear();
+                    None
+                } else {
+                    let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
+                    Some((idx_name, ids))
+                }
             } else {
                 json_bitmap_covered_cols.clear();
                 None

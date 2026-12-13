@@ -660,6 +660,69 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// Streams the overlaid rows of table `t` in bounded chunks, invoking `on_chunk` per batch
+    /// and stopping early as soon as `on_chunk` returns `Ok(false)` or `Err(_)`.
+    ///
+    /// Unlike [`Self::scan`], this never materializes the whole table in memory at once.
+    pub fn scan_chunks<F>(&self, t: TableId, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    {
+        self.guarded(Some(t), || {
+            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+            let mut own_touched = std::collections::HashSet::new();
+            let mut own_live = Vec::new();
+            for ((_, id), op) in self
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+            {
+                own_touched.insert(*id);
+                match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        own_live.push((*id, row.clone()));
+                    }
+                    WriteOp::Delete(..) => {}
+                }
+            }
+            let work_batch = self.engine.work_batch().max(1);
+            let mut ask = 64usize.min(work_batch);
+            let mut cursor = authority.reader.scan(
+                self.snapshot.read_ts,
+                crate::table::RowIdRange::all(),
+                crate::table::Projection::Rows,
+                &[],
+            )?;
+            loop {
+                let chunk = cursor.next_chunk(ask)?;
+                self.pin.check_live()?;
+                let raw_rows = chunk.fetched.into_rows();
+                let mut rows = Vec::with_capacity(raw_rows.len());
+                for (id, _, raw) in raw_rows {
+                    if own_touched.contains(&id) {
+                        continue;
+                    }
+                    rows.push((id, conform.row(raw)));
+                }
+                if !rows.is_empty() && !on_chunk(rows)? {
+                    return Ok(());
+                }
+                if !chunk.more {
+                    break;
+                }
+                ask = ask.saturating_mul(2).min(work_batch);
+            }
+            drop(cursor);
+            for part in own_live.chunks(work_batch) {
+                self.pin.check_live()?;
+                if !on_chunk(part.to_vec())? {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The overlaid rows with key in `range`, in key order (ADR-0025: `range` is a
     /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
     /// [`KeyRange::prefix`], which check its bounds).
@@ -667,6 +730,119 @@ impl<'e> Txn<'e> {
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         self.guarded(Some(t), || self.scan_range_unguarded(t, range))
+    }
+
+    /// Streams the overlaid rows with key in `range` in ascending primary-key order in bounded
+    /// chunks, invoking `on_chunk` per batch and stopping early as soon as `on_chunk` returns
+    /// `Ok(false)` or `Err(_)`.
+    ///
+    /// Unlike [`Self::scan_range`], this never materializes the entire key range in memory at once
+    /// and merges any uncommitted writes to `t` on the fly in primary-key order. When `limit_hint`
+    /// is `Some(n)`, the initial storage fetch is capped at `n` rows so `LIMIT`/`OFFSET` queries
+    /// avoid reading excess unprojected rows.
+    pub fn scan_range_chunks<F>(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        limit_hint: Option<usize>,
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    {
+        self.guarded(Some(t), || {
+            let store = self.catalog_view();
+            let def = store
+                .catalog
+                .table_def(self.effective_catalog_version(), t)?;
+            require_pk(def)?;
+            if range.is_empty() {
+                return Ok(());
+            }
+            let conform = Conformer::of(def);
+            let mut own_touched = std::collections::HashSet::new();
+            let mut own_puts: Vec<(Key, RowId, Row)> = Vec::new();
+            for ((_, id), op) in self
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+            {
+                own_touched.insert(*id);
+                match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        if let Some(k) = def.key_of(row)
+                            && range.contains(&k)
+                        {
+                            own_puts.push((k, *id, row.clone()));
+                        }
+                    }
+                    WriteOp::Delete(..) => {}
+                }
+            }
+            if !own_puts.is_empty() {
+                own_puts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            let work_batch = self.engine.work_batch().max(1);
+            let max_chunk = work_batch.min(256);
+            let mut ask = match limit_hint {
+                Some(hint) => hint.clamp(1, max_chunk),
+                None => 64usize.min(max_chunk),
+            };
+            let reader = &*store.table(t).reader;
+            let mut cursor =
+                reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
+            let mut own_pos = 0usize;
+            loop {
+                let chunk = cursor.next_chunk(ask)?;
+                self.pin.check_live()?;
+                let raw_rows = chunk.fetched.into_rows();
+                let out = if own_touched.is_empty() {
+                    let mut rows = Vec::with_capacity(raw_rows.len());
+                    for (id, _, raw) in raw_rows {
+                        rows.push((id, conform.row(raw)));
+                    }
+                    rows
+                } else {
+                    let mut merged = Vec::with_capacity(raw_rows.len());
+                    for (id, _, raw) in raw_rows {
+                        if own_touched.contains(&id) {
+                            continue;
+                        }
+                        let row = conform.row(raw);
+                        if let Some(ckey) = def.key_of(&row) {
+                            while own_pos < own_puts.len() && own_puts[own_pos].0 <= ckey {
+                                let (_, oid, ref orow) = own_puts[own_pos];
+                                merged.push((oid, orow.clone()));
+                                own_pos += 1;
+                            }
+                        }
+                        merged.push((id, row));
+                    }
+                    merged
+                };
+                if !out.is_empty() && !on_chunk(out)? {
+                    return Ok(());
+                }
+                if !chunk.more {
+                    break;
+                }
+                ask = ask.saturating_mul(2).min(max_chunk);
+            }
+            drop(cursor);
+            while own_pos < own_puts.len() {
+                self.pin.check_live()?;
+                let end = (own_pos + max_chunk).min(own_puts.len());
+                let part: Vec<(RowId, Row)> = own_puts[own_pos..end]
+                    .iter()
+                    .map(|(_, oid, orow)| (*oid, orow.clone()))
+                    .collect();
+                own_pos = end;
+                if !on_chunk(part)? {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The smallest (`!max`) or largest (`max`) visible primary-key tuple of table `t` in

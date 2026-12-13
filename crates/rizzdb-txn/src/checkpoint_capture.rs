@@ -67,6 +67,9 @@ impl EngineInner {
     /// [`Self::checkpoint`]; `flushing` forces a write of every changed attached
     /// representation ([`Self::checkpoint_flushing`]).
     fn checkpoint_run_with(&self, flushing: bool) -> Result<()> {
+        // Reap dropped tables before holding `checkpoint_run` so `remove_storage_task -> stop()`
+        // never waits on a storage worker blocked on `checkpoint_run`.
+        self.reap_dropped_tables();
         let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint
@@ -244,7 +247,6 @@ impl EngineInner {
     /// and last-mutation loads).
     fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
         let flushing = kind == CheckpointKind::Flushing;
-        self.reap_dropped_tables();
         #[cfg(feature = "testing")]
         let probe = self.hooks.capture_probe.get(); // its mutex is never taken under the section
         let Some(mut section) = self.commit_section() else {

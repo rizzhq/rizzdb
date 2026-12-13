@@ -746,7 +746,7 @@ impl EngineInner {
             .checkpoint_task_dead
             .load(std::sync::atomic::Ordering::Acquire)
             && self.tasks.executor.is_some()
-            && self.checkpoint_step() == Step::Progress
+            && self.checkpoint_step_inner(false) == Step::Progress
         {
             self.lsm_env
                 .counters
@@ -831,6 +831,10 @@ impl EngineInner {
     /// After a failure it backs off `rebuild_backoff × 2^(k−1)` (clock seam), keeping a request
     /// pending. A checkpoint entry point (`crate::close`): `Done` after the close.
     pub(crate) fn checkpoint_step(&self) -> Step {
+        self.checkpoint_step_inner(true)
+    }
+
+    fn checkpoint_step_inner(&self, blocking: bool) -> Step {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
@@ -853,16 +857,38 @@ impl EngineInner {
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(feature = "testing")]
         self.run_checkpoint_step_probe();
+        // Reap dropped tables before acquiring `checkpoint_run` so `remove_storage_task -> stop()`
+        // can never deadlock with another worker contending on `checkpoint_run`.
+        if blocking {
+            self.reap_dropped_tables();
+        }
         // The checkpoint runs, and a failed run restores the WAL mark
         // (`checkpoint_holding_run`), under the checkpoint-run mutex, so a checkpoint that ran
         // before this step took it is never undone by the restore (the rank `checkpoint()`
         // takes it at, inside the close gate as before).
-        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
-        let _run = self
-            .checkpoint
-            .checkpoint_run
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_rank, _run) = if blocking {
+            let rank = ranked(locks::rank::CHECKPOINT_RUN);
+            let run = self
+                .checkpoint
+                .checkpoint_run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (rank, run)
+        } else {
+            let run = match self.checkpoint.checkpoint_run.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if requested {
+                        counters
+                            .checkpoint_requested
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return Step::Idle;
+                }
+            };
+            (ranked(locks::rank::CHECKPOINT_RUN), run)
+        };
         // A checkpoint that ran before this step took the mutex moved the WAL mark; the volume
         // rule is evaluated again under it.
         if !requested && !self.checkpoint_due() {

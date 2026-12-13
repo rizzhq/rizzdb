@@ -232,6 +232,8 @@ impl Operator for TopKOp<'_> {
         let dirs: Vec<Order> = sort_cols.iter().map(|&(_, d)| d).collect();
 
         let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(self.k + 1);
+        let mut heap_bytes: usize = 0;
+        let mut heap_guard = crate::budget::BudgetGuard::new();
         // The worst kept row's first key, when the heap is full and the key is an integer.
         let mut bound: Option<i64> = None;
 
@@ -265,8 +267,10 @@ impl Operator for TopKOp<'_> {
                 }
                 _ => sel,
             };
+            let metered = crate::budget::metered();
             for &r in &sel {
                 let row_id = batch.row_ids[r];
+                let mut evicted_bytes = 0usize;
                 if heap.len() == self.k {
                     // A row whose first key is beyond the worst kept one is rejected by one
                     // comparison of integers (most rows of a long input).
@@ -292,13 +296,33 @@ impl Operator for TopKOp<'_> {
                     if ord != Ordering::Less {
                         continue;
                     }
-                    heap.pop();
+                    if let Some(old) = heap.pop()
+                        && metered
+                    {
+                        evicted_bytes = crate::budget::row_values_bytes(&old.values)
+                            .saturating_add(crate::budget::row_values_bytes(&old.sort_keys));
+                    }
                 }
-                let sort_keys = sort_cols
+                let sort_keys: Vec<Value> = sort_cols
                     .iter()
                     .map(|&(col_pos, _)| batch.columns[col_pos].get(r))
                     .collect();
-                let values = positions.iter().map(|&p| batch.columns[p].get(r)).collect();
+                let values: Vec<Value> =
+                    positions.iter().map(|&p| batch.columns[p].get(r)).collect();
+                if metered {
+                    let entry_bytes = crate::budget::row_values_bytes(&values)
+                        .saturating_add(crate::budget::row_values_bytes(&sort_keys));
+                    if entry_bytes >= evicted_bytes {
+                        let delta = entry_bytes - evicted_bytes;
+                        heap_guard.reserve(delta)?;
+                        heap_bytes = heap_bytes.saturating_add(delta);
+                    } else {
+                        let freed = evicted_bytes - entry_bytes;
+                        heap_bytes = heap_bytes.saturating_sub(freed);
+                        // Refund net shrinkage via budget::release without disturbing guard cap.
+                        crate::budget::release(freed);
+                    }
+                }
                 heap.push(TopKEntry {
                     sort_keys,
                     dirs: dirs.clone(),
@@ -314,6 +338,7 @@ impl Operator for TopKOp<'_> {
                 }
             }
         }
+        let _ = heap_bytes;
 
         if heap.is_empty() {
             return Ok(None);
@@ -330,6 +355,8 @@ impl Operator for TopKOp<'_> {
                 col.push(val);
             }
         }
+        drop(sorted);
+        drop(heap_guard);
         let n = u32::try_from(columns.len()).expect("output columns fit in u32");
         self.moves = Moves {
             moved: 0,

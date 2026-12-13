@@ -3860,6 +3860,7 @@ fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> SqlExpr {
     if let SqlExpr::Literal(Value::Text(p2)) = &key
         && !p2.is_empty()
         && !p2.contains('.')
+        && p2.as_ref() != "$"
     {
         let path_func = if is_text { "JSON_TEXT" } else { "JSON_EXTRACT" };
         if let SqlExpr::Func { name, args } = &mut lhs
@@ -3868,6 +3869,7 @@ fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> SqlExpr {
             && let SqlExpr::Literal(Value::Text(p1)) = &args[1]
             && !p1.is_empty()
             && !p1.contains('.')
+            && p1.as_ref() != "$"
         {
             let combined = format!("{p1}.{p2}");
             let target = args.remove(0);

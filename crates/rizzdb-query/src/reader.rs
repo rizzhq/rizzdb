@@ -87,6 +87,22 @@ pub trait Reader {
     }
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
+    /// Streams rows with key in `range` in ascending key order in bounded chunks, stopping early
+    /// as soon as `on_chunk` returns `Ok(false)` or `Err(_)`.
+    fn scan_range_chunks(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        limit_hint: Option<usize>,
+        on_chunk: &mut dyn FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    ) -> Result<()> {
+        let _ = limit_hint;
+        let rows = self.scan_range(t, range)?;
+        if !rows.is_empty() {
+            let _ = on_chunk(rows)?;
+        }
+        Ok(())
+    }
     /// [`Reader::scan_range`] as one batch of `columns` in key order, where the reader has
     /// one (`Txn::scan_range_batch`); `None`: read the rows. Default: `None`.
     ///
@@ -875,6 +891,20 @@ impl Reader for Txn<'_> {
         let rows = profile::timed(Phase::Scan, || Txn::scan_range(self, t, range))?;
         profile::count(Counter::ScanRows, rows.len() as u64);
         Ok(rows)
+    }
+    fn scan_range_chunks(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        limit_hint: Option<usize>,
+        on_chunk: &mut dyn FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    ) -> Result<()> {
+        profile::timed(Phase::Scan, || {
+            Txn::scan_range_chunks(self, t, range, limit_hint, |chunk| {
+                profile::count(Counter::ScanRows, chunk.len() as u64);
+                on_chunk(chunk)
+            })
+        })
     }
     fn scan_range_columns(
         &self,

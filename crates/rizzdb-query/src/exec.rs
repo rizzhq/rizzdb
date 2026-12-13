@@ -809,16 +809,28 @@ pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<
         if batch.row_ids.is_empty() {
             return Ok(());
         }
-        if plan.residual.is_some() {
+        let added = if plan.residual.is_some() {
             let sel = select(plan.residual.as_ref(), &batch, &layout);
-            out.reserve(sel.len());
+            let n = sel.len();
+            crate::budget::charge_checked(n.saturating_mul(std::mem::size_of::<RowId>()))?;
+            out.reserve(n);
             for i in sel {
                 out.push(batch.row_ids[i]);
             }
+            n
         } else {
+            crate::budget::charge_checked(
+                batch
+                    .row_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RowId>()),
+            )?;
             out.extend_from_slice(&batch.row_ids);
+            batch.row_ids.len()
+        };
+        if added == 0 {
+            crate::budget::check()?;
         }
-        crate::budget::check()?;
         Ok(())
     };
     match scan(reader, plan)? {

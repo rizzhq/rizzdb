@@ -2035,6 +2035,19 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.scan_range(t, range)
     }
 
+    fn scan_range_chunks(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        limit_hint: Option<usize>,
+        on_chunk: &mut dyn FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    ) -> Result<()> {
+        if CatalogView::from_table_id(t).is_some() {
+            return Ok(());
+        }
+        self.inner.scan_range_chunks(t, range, limit_hint, on_chunk)
+    }
+
     fn scan_range_columns(
         &self,
         t: TableId,
