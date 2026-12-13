@@ -684,62 +684,6 @@ fn run_equivalence_on(
     kinds
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 24,
-        ..rizzdb_seed::proptest_config()
-    })]
-
-    /// Exit criterion 2 (authority equivalence), through the authority's test hooks.
-    #[test]
-    fn slow_lsm_authority_equals_the_reference(seed in any::<u64>()) {
-        run_equivalence(seed, 100);
-    }
-
-    /// Authority equivalence with column-format row runs.
-    #[test]
-    fn slow_column_authority_equals_the_reference(seed in any::<u64>()) {
-        run_equivalence_on(seed, 100, TableStorage::Column);
-    }
-}
-
-/// A seeded long run in which compactions do happen (the proptest's runs may be too short).
-#[test]
-fn slow_a_long_history_compacts_and_stays_equal() {
-    let mut compactions = 0;
-    for seed in 0..2 {
-        compactions += run_equivalence(seed, 300)
-            .get("compaction")
-            .copied()
-            .unwrap_or(0);
-    }
-    assert!(compactions > 0, "the long runs compact");
-    // Compactions occur at these settings: drive one deterministically.
-    let f = Fixture::new(tiny());
-    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
-    f.checkpoint(0); // the creating entry
-    for t in 1..=40u64 {
-        let s = reference.allocate_sequence();
-        f.lsm.allocate_sequence();
-        commit(
-            &[&f.lsm, &reference],
-            &reference,
-            ts(t),
-            &[put(s, row(i64::try_from(t).unwrap(), t))],
-        );
-        if t % 10 == 0 {
-            f.lsm.freeze();
-            f.lsm.flush_oldest(&f.manifest).unwrap();
-        }
-    }
-    assert!(f.lsm.compact(Tree::Rows, &f.manifest).unwrap());
-    assert_eq!(f.lsm.status().compactions, 1);
-    assert_reads_equal(&f.lsm, &reference, ts(40), 41);
-    // The compaction's install edited the durable entry: the inputs are gone from level 0.
-    let entry = f.entry().unwrap();
-    assert!(entry.rows.levels.len() > 1);
-}
-
 /// Spec "Read paths", review 13b-6/13b-2.7: a reader whose pin was excluded (below the
 /// horizon) and whose row version a flush dropped gets `SnapshotTooOld`, never corruption; a
 /// key-tree entry without its row at or above the horizon is `StorageCorrupted`.
@@ -1703,6 +1647,69 @@ fn a_backfill_install_after_the_drop_installs_nothing() {
     );
 }
 
-/// Columnar scan tests over run format 2 (`colscan_tests.rs`).
-#[path = "colscan_tests.rs"]
-mod colscan_tests;
+/// Unit-level differential & column-scan oracle tests selected structurally by
+/// `[profile.differentials]` (`test(/::diff::/)`).
+#[path = "."]
+mod diff {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 24,
+            ..rizzdb_seed::proptest_config()
+        })]
+
+        /// Authority equivalence against the reference authority through test hooks.
+        #[test]
+        fn slow_lsm_authority_equals_the_reference(seed in any::<u64>()) {
+            run_equivalence(seed, 100);
+        }
+
+        /// Authority equivalence with column-format row runs.
+        #[test]
+        fn slow_column_authority_equals_the_reference(seed in any::<u64>()) {
+            run_equivalence_on(seed, 100, TableStorage::Column);
+        }
+    }
+
+    /// A seeded long run in which compactions do happen (the proptest's runs may be too short).
+    #[test]
+    fn slow_a_long_history_compacts_and_stays_equal() {
+        let mut compactions = 0;
+        for seed in 0..2 {
+            compactions += run_equivalence(seed, 300)
+                .get("compaction")
+                .copied()
+                .unwrap_or(0);
+        }
+        assert!(compactions > 0, "the long runs compact");
+        // Compactions occur at these settings: drive one deterministically.
+        let f = Fixture::new(tiny());
+        let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+        f.checkpoint(0); // the creating entry
+        for t in 1..=40u64 {
+            let s = reference.allocate_sequence();
+            f.lsm.allocate_sequence();
+            commit(
+                &[&f.lsm, &reference],
+                &reference,
+                ts(t),
+                &[put(s, row(i64::try_from(t).unwrap(), t))],
+            );
+            if t % 10 == 0 {
+                f.lsm.freeze();
+                f.lsm.flush_oldest(&f.manifest).unwrap();
+            }
+        }
+        assert!(f.lsm.compact(Tree::Rows, &f.manifest).unwrap());
+        assert_eq!(f.lsm.status().compactions, 1);
+        assert_reads_equal(&f.lsm, &reference, ts(40), 41);
+        // The compaction's install edited the durable entry: the inputs are gone from level 0.
+        let entry = f.entry().unwrap();
+        assert!(entry.rows.levels.len() > 1);
+    }
+
+    /// Columnar scan tests over run format 2 (`colscan_tests.rs`).
+    #[path = "colscan_tests.rs"]
+    mod colscan_tests;
+}

@@ -242,7 +242,13 @@ class CloseoutPlanTest(unittest.TestCase):
         packages, include_lib, tests = mod.differentials_targets()
         self.assertEqual(packages, ["rizzdb-bench", "rizzdb-lsm", "rizzdb-query", "rizzdb-txn"])
         self.assertTrue(include_lib)
-        self.assertEqual(tests, ["column_scan", "correctness", "diff"])
+        self.assertEqual(tests, ["column_scan", "diff"])
+
+        # Structural `[profile.differentials]` uses `binary_id(/::diff$/)`, zero per-test name lists.
+        nextest_toml = (ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
+        diff_section = nextest_toml.split("[profile.differentials]", 1)[1]
+        self.assertIn("binary_id(/::diff$/)", diff_section)
+        self.assertNotIn("test(=", diff_section)
 
     def test_affected_packages_and_changed_steps(self) -> None:
         pkg_dirs = {
@@ -397,11 +403,17 @@ class CloseoutPlanTest(unittest.TestCase):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/check-closeout.py --differentials", nightly)
         self.assertNotIn("cargo nextest run --workspace --release --profile differentials", nightly)
+        self.assertIn("pg-drivers:", nightly)
+        self.assertFalse((ROOT / ".github/workflows/pg-drivers.yml").exists())
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("--exclude rizzdb-bench --profile ci", ci)
         self.assertIn('PROPTEST_CASES: "32"', ci)
         self.assertIn('RIZZDB_SEED_CAP: "1"', ci)
         self.assertIn("scripts/check-closeout.py --check-junit", ci)
+        for path in [ROOT / ".config/nextest.toml", *(ROOT / ".github/workflows").glob("*.yml")]:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("Phase ", text, f"legacy phase comment in {path}")
+            self.assertNotIn("decision log", text, f"legacy decision log comment in {path}")
 
 
     def test_fast_plan_adds_loom_and_shuttle_compile_checks_when_storage_crates_change(self) -> None:

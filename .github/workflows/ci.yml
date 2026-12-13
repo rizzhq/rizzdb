@@ -1,7 +1,7 @@
 name: CI
 
-# Continuous integration, the fast tier (P2 decision log row 67): on every push to `main` that
-# changes code (a newer push cancels an older run) and by hand. The full matrix is `nightly.yml`.
+# Continuous integration, the fast tier: on every push to `main` that changes code
+# (a newer push cancels an older run) and by hand. The full matrix is `nightly.yml`.
 on:
   push:
     branches: [main]
@@ -69,7 +69,7 @@ jobs:
           tool: cargo-nextest, mold
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Phase 29a: builds no dev-dependency, so no `testing` feature.
+      # Library/binary check builds no dev-dependencies, catching accidental `testing`-feature coupling.
       - run: cargo clippy --workspace --lib --bins -- -D warnings
       - run: cargo xtask check-disallowed
         env:
