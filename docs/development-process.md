@@ -140,6 +140,27 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   has no review.
 - **Commits** go directly to `main`.
 
+### Hardening & red-team loop (lean)
+
+Distilled from `MS-0028`, keep hardening lightweight and high-signal:
+
+- **Sweep the whole class before patching:** when a P0 defect surfaces (e.g., an unchecked
+  decoder allocation, an ambiguous sync path, or a typing/scoping bug), spend two minutes
+  grepping all sibling paths in the same subsystem and fix the entire class in one commit,
+  accompanied by a fast (< 1 s) permanent regression test covering both `Lsm` and `Column`
+  storage where applicable.
+- **Scoped blind Red-Team before milestone close:** on milestones that change storage,
+  transactions, SQL semantics, or server/pgwire, run fresh read-only agents split across the
+  affected domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics, Server/pgwire)
+  with no access to `docs/reviews/`, `docs/issues/`, `docs/milestones/`, or `git log`, asked to
+  report only verifiable P0/P1 defects with a concrete trigger path. If a follow-up round is
+  needed, **re-audit only domains that changed or had P0s** — skip domains that already passed
+  cleanly and were untouched.
+- **Rule of 3 (refactor instead of patching):** when P0 defects return to the same module or
+  invariant three or more times across 1–2 milestones, stop point-patching and schedule a
+  structural consolidation issue that enforces the invariant by construction (typed IR, shared
+  state machine, or checked wrapper) rather than opt-in checks.
+
 ## Definition of done
 
 - **Before every push** (fast local gate via `scripts/check-closeout.py --pre-push`): format,

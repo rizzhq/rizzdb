@@ -25,6 +25,14 @@ scripts/records.py issue next                       # what to work on
   fresh-agent Red-Team audit rounds (`ISS-ppnd`).
 
 ## Next
+- [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
+  centralize canonical value/coercion/cast semantics (`ISS-eacx`), unified SQL `Binder` (`SlotId`)
+  and single `TypeCoercion` analyzer pass (`ISS-17np`), IR-level subquery decorrelation & SQL
+  execution monolith split (`ISS-9b60`), physical-plan fast-path rules with sanity checker
+  (`ISS-gkpt`), by-construction resource/cancel bounds (`BoundedDecodeSink`, `ExecCtx`,
+  `EnsureCooperative`, `ISS-7rva`), generic `SidecarIndexStore` lifecycle (`ISS-k7nq`), and
+  unified transactional DDL + shared `CommitFence` (`ISS-8zvs`) — laying a clean foundation ahead
+  of `MS-0023`.
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
   (`ISS-g798`), parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto
