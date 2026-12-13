@@ -835,6 +835,16 @@ impl EngineInner {
     }
 
     fn checkpoint_step_inner(&self, blocking: bool) -> Step {
+        // Reap dropped tables before entering `CloseState::gate` (and before acquiring
+        // `checkpoint_run`) so `remove_storage_task -> task.stop()` can never deadlock with
+        // `Engine::close()` or another worker contending on `checkpoint_run`.
+        if blocking
+            && !self.close.is_held_here()
+            && !self.close.is_closed()
+            && self.checkpoint_due()
+        {
+            self.reap_dropped_tables();
+        }
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
@@ -857,11 +867,6 @@ impl EngineInner {
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(feature = "testing")]
         self.run_checkpoint_step_probe();
-        // Reap dropped tables before acquiring `checkpoint_run` so `remove_storage_task -> stop()`
-        // can never deadlock with another worker contending on `checkpoint_run`.
-        if blocking {
-            self.reap_dropped_tables();
-        }
         // The checkpoint runs, and a failed run restores the WAL mark
         // (`checkpoint_holding_run`), under the checkpoint-run mutex, so a checkpoint that ran
         // before this step took it is never undone by the restore (the rank `checkpoint()`
@@ -940,26 +945,36 @@ impl EngineInner {
     /// Without an executor: storage steps of every LSM table, and checkpoint steps, until none
     /// has work. Returns whether any did. A maintenance entry point: `false` after the close.
     pub fn maintain_storage(&self) -> bool {
-        let Ok(_gate) = self.close.enter() else {
-            return false;
-        };
-        // Preallocate the next WAL segment, as the background task would.
-        let mut any = self.wal_spare_step();
-        loop {
-            let mut progress = false;
-            for lsm in self.storage_tables() {
-                while self.storage_step(&lsm) == Step::Progress {
+        if !self.close.is_held_here() && !self.close.is_closed() {
+            self.reap_dropped_tables();
+        }
+        let any = {
+            let Ok(_gate) = self.close.enter() else {
+                return false;
+            };
+            // Preallocate the next WAL segment, as the background task would.
+            let mut any = self.wal_spare_step();
+            loop {
+                let mut progress = false;
+                for lsm in self.storage_tables() {
+                    while self.storage_step(&lsm) == Step::Progress {
+                        progress = true;
+                    }
+                }
+                if self.has_storage_tables() && self.checkpoint_step() == Step::Progress {
                     progress = true;
                 }
+                if !progress {
+                    break;
+                }
+                any = true;
             }
-            if self.has_storage_tables() && self.checkpoint_step() == Step::Progress {
-                progress = true;
-            }
-            if !progress {
-                return any;
-            }
-            any = true;
+            any
+        };
+        if !self.close.is_held_here() && !self.close.is_closed() {
+            self.reap_dropped_tables();
         }
+        any
     }
 
     /// Storage steps of `table` until none has work. Returns whether any did (`false` after

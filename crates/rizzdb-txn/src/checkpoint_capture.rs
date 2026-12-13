@@ -57,6 +57,13 @@ impl EngineInner {
     /// (`crate::close`): `Closed` after the close, and one in flight at the close finishes
     /// before the WAL is sealed.
     pub fn checkpoint(&self) -> Result<()> {
+        self.close.check()?;
+        // Reap dropped tables only at the outermost entry point (before entering `CloseState::gate`
+        // and `checkpoint_run`) so `remove_storage_task -> task.stop()` can never deadlock with
+        // `Engine::close()` or a storage worker waiting on `CloseState::gate` / `checkpoint_run`.
+        if !self.close.is_held_here() {
+            self.reap_dropped_tables();
+        }
         let _gate = self.close.enter()?;
         let done = self.checkpoint_run_with(false);
         // Wake storage tasks for what the checkpoint froze or installed.
@@ -67,9 +74,6 @@ impl EngineInner {
     /// [`Self::checkpoint`]; `flushing` forces a write of every changed attached
     /// representation ([`Self::checkpoint_flushing`]).
     fn checkpoint_run_with(&self, flushing: bool) -> Result<()> {
-        // Reap dropped tables before holding `checkpoint_run` so `remove_storage_task -> stop()`
-        // never waits on a storage worker blocked on `checkpoint_run`.
-        self.reap_dropped_tables();
         let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint
@@ -116,6 +120,10 @@ impl EngineInner {
     /// `Poisoned` if the engine is poisoned; `Closed` after the engine's close (a checkpoint
     /// entry point); the checkpoint's errors.
     pub fn checkpoint_flushing(&self) -> Result<()> {
+        self.close.check()?;
+        if !self.close.is_held_here() {
+            self.reap_dropped_tables();
+        }
         let _gate = self.close.enter()?;
         for lsm in self.storage_tables() {
             let Some(section) = self.maintenance_section() else {

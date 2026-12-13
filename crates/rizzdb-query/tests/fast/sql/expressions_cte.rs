@@ -5444,3 +5444,126 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
         );
     }
 }
+
+#[test]
+fn round_nine_trim_array_json_budget_and_like_escape() {
+    use rizzdb_query::QueryMemoryPool;
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(9901)),
+            EngineConfig {
+                row_storage: storage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. O(N + M) LTRIM/RTRIM/BTRIM: 50k × 50k multibyte chars completes instantaneously and
+        //    honors cooperative cancellation.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT LTRIM(REPEAT('é', 50000), REPEAT('à', 50000) || 'é'), \
+                 RTRIM('xxéé', 'éà'), BTRIM('éàhelloàé', 'éà')"
+            ),
+            vec![vec![
+                Value::text(""),
+                Value::text("xx"),
+                Value::text("hello"),
+            ]],
+            "{storage:?}: O(N+M) LTRIM/RTRIM/BTRIM must finish fast with exact results"
+        );
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
+            let ro = engine.begin_read_only();
+            rizzdb_query::execute_sql_query(
+                &ro,
+                "SELECT LTRIM(REPEAT('é', 2000), REPEAT('à', 2000))",
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+            "{storage:?}: LTRIM must honor cancellation, got {err:?}"
+        );
+
+        // 2. parse_pg_array and JSON_BUILD_OBJECT meter amplification against QueryMemoryPool,
+        //    and SUBSTR slices UTF-8 directly without Vec<char>.
+        let pool_512k = QueryMemoryPool::new(512 * 1024);
+        for sql in [
+            "SELECT ARRAY_UPPER(REPEAT('a ', 100000), 1)",
+            "SELECT ARRAY_UPPER('{' || REPEAT('a,', 100000) || 'a}', 1)",
+            "SELECT JSON_BUILD_OBJECT('k', REPEAT('\x01', 300000))",
+        ] {
+            let err = pool_512k
+                .run(|| {
+                    let ro = engine.begin_read_only();
+                    rizzdb_query::execute_sql_query(&ro, sql)
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+                "{storage:?}: expected MemoryBudgetExceeded for {sql}, got {err:?}"
+            );
+            assert_eq!(pool_512k.used(), 0);
+        }
+        let err = rizzdb_query::with_query_control(None, Some(cancelled), || {
+            let ro = engine.begin_read_only();
+            rizzdb_query::execute_sql_query(&ro, "SELECT ARRAY_UPPER(REPEAT('a ', 1000), 1)")
+        })
+        .unwrap_err();
+        assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
+
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT SUBSTR('český jazyk', 2, 4), SUBSTR('český', 5), SUBSTR('hello', 0, 2), SUBSTR('hello', -1, 4), SUBSTR('hello', 10, 3)"
+            ),
+            vec![vec![
+                Value::text("eský"),
+                Value::text("ý"),
+                Value::text("h"),
+                Value::text("he"),
+                Value::text(""),
+            ]],
+            "{storage:?}: char_indices SUBSTR must match SQL 1-based UTF-8 indexing"
+        );
+
+        // 3. LIKE / ILIKE ESCAPE '%': escaped '%%' is a literal '%', never a trailing wildcard,
+        //    and a dangling trailing escape character is rejected.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT '' LIKE '%%' ESCAPE '%', \
+                        'abc' LIKE 'abc%%' ESCAPE '%', \
+                        'abc' ILIKE 'ABC%%' ESCAPE '%', \
+                        'abc%' LIKE 'abc%%' ESCAPE '%', \
+                        'abc%' ILIKE 'ABC%%' ESCAPE '%', \
+                        '%' LIKE '%%' ESCAPE '%', \
+                        'a%b' LIKE 'a%%b' ESCAPE '%'"
+            ),
+            vec![vec![
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+            ]],
+            "{storage:?}: LIKE/ILIKE ESCAPE '%' must treat '%%' as literal '%'"
+        );
+        for bad_sql in [
+            "SELECT 'anything' LIKE '%' ESCAPE '%'",
+            "SELECT 'ab' LIKE 'a_' ESCAPE '_'",
+            "SELECT 'abc' ILIKE 'abc\\' ESCAPE '\\'",
+        ] {
+            assert!(
+                execute_sql(&engine, bad_sql).is_err(),
+                "{storage:?}: dangling escape char must error for {bad_sql}"
+            );
+        }
+    }
+}
