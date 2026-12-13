@@ -2925,7 +2925,10 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RBracket)?;
             // Apply optional `::type[]` cast(s) on the ARRAY literal to every element so
             // element coercion and validation match PostgreSQL (`1 = ANY(ARRAY[1.4, 2.6]::int[])`).
+            let mut cast_chain = 0usize;
             while self.consume_if(&Token::DoubleColon) {
+                cast_chain += 1;
+                self.enter_chain_step(cast_chain)?;
                 let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
                     && self.peek_next() != Some(&Token::LParen))
                     || (self.is_kw("PG_CATALOG")
@@ -2945,17 +2948,31 @@ impl<'a> Parser<'a> {
                         self.err("ANY/ALL array cast requires an array target type (`type[]`)")
                     );
                 }
+                max_h += 1;
+                self.check_height(max_h)?;
                 self.bump_nodes(elems.len())?;
                 elems = elems
                     .into_iter()
                     .map(|e| cast_array_element(e, elem_dt, elem_bound, is_bare_numeric))
                     .collect();
-                max_h += 1;
             }
             self.expect(&Token::RParen)?;
             if elems.is_empty() {
-                self.last_height = 1;
-                return Ok(SqlExpr::Literal(Value::Bool(is_all)));
+                self.bump_nodes(2)?;
+                self.check_height(lhs_h + 1)?;
+                return Ok(SqlExpr::Func {
+                    name: if is_all {
+                        "PG_CMP_ALL_ARRAY"
+                    } else {
+                        "PG_CMP_ANY_ARRAY"
+                    }
+                    .to_owned(),
+                    args: vec![
+                        SqlExpr::Literal(Value::text(cmp_op_tag(op))),
+                        lhs,
+                        SqlExpr::Literal(Value::text("{}")),
+                    ],
+                });
             }
             if is_leaf_expr(&lhs) {
                 self.bump_nodes(elems.len())?;
