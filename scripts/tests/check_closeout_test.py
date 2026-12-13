@@ -402,6 +402,8 @@ class CloseoutPlanTest(unittest.TestCase):
     def test_workflows_stay_aligned_with_closeout_script(self) -> None:
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/check-closeout.py --differentials", nightly)
+        self.assertIn("scripts/check-closeout.py --lsm-tiny --cargo-profile release-checked", nightly)
+        self.assertIn("scripts/check-closeout.py --storage-column --cargo-profile release-checked", nightly)
         self.assertNotIn("cargo nextest run --workspace --release --profile differentials", nightly)
         self.assertIn("pg-drivers:", nightly)
         self.assertFalse((ROOT / ".github/workflows/pg-drivers.yml").exists())
@@ -410,10 +412,52 @@ class CloseoutPlanTest(unittest.TestCase):
         self.assertIn('PROPTEST_CASES: "32"', ci)
         self.assertIn('RIZZDB_SEED_CAP: "1"', ci)
         self.assertIn("scripts/check-closeout.py --check-junit", ci)
+        self.assertIn("scripts/check-closeout.py --nightly-smoke", ci)
         for path in [ROOT / ".config/nextest.toml", *(ROOT / ".github/workflows").glob("*.yml")]:
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("Phase ", text, f"legacy phase comment in {path}")
             self.assertNotIn("decision log", text, f"legacy decision log comment in {path}")
+
+    def test_storage_scoped_modes_and_nightly_smoke(self) -> None:
+        pkgs = mod.storage_dependent_packages()
+        self.assertEqual(
+            pkgs,
+            ["rizzdb", "rizzdb-bench", "rizzdb-demo-shop", "rizzdb-query", "rizzdb-server", "rizzdb-txn"],
+        )
+        for skipped in ("rizzdb-core", "rizzdb-sql", "rizzdb-log", "rizzdb-lsm", "rizzdb-index", "xtask"):
+            self.assertNotIn(skipped, pkgs)
+
+        lsm_plan = mod.steps(fast=False, lsm_tiny_only=True, cargo_profile="release-checked")
+        self.assertEqual(len(lsm_plan), 1)
+        label, cmd, env = lsm_plan[0]
+        self.assertEqual(label, "nextest (RIZZDB_LSM_TINY=1)")
+        self.assertEqual(env, {"RIZZDB_LSM_TINY": "1"})
+        self.assertNotIn("--workspace", cmd)
+        self.assertIn("--cargo-profile", cmd)
+        self.assertIn("release-checked", cmd)
+        for pkg in pkgs:
+            self.assertIn(pkg, cmd)
+
+        col_plan = mod.steps(fast=False, storage_column_only=True, cargo_profile="release-checked")
+        self.assertEqual(len(col_plan), 1)
+        self.assertEqual(col_plan[0][0], "nextest (RIZZDB_STORAGE=column)")
+        self.assertEqual(col_plan[0][2], {"RIZZDB_STORAGE": "column"})
+        self.assertNotIn("--workspace", col_plan[0][1])
+
+        smoke = mod.steps(fast=False, nightly_smoke=True, base_env={})
+        self.assertEqual(
+            [lbl for lbl, _, _ in smoke],
+            [
+                "nextest (release-checked column smoke)",
+                "nextest (release-checked lsm-tiny smoke)",
+                "nextest (release-checked crash_loop smoke)",
+            ],
+        )
+        self.assertEqual(smoke[0][2]["RIZZDB_STORAGE"], "column")
+        self.assertIn("release-checked", smoke[0][1])
+        self.assertEqual(smoke[1][2]["RIZZDB_LSM_TINY"], "1")
+        self.assertEqual(smoke[2][2], {"RIZZDB_SEED_CAP": "1", "RIZZDB_CRASH_SEEDS": "2"})
+        self.assertIn("rizzdb-bench", smoke[2][1])
 
 
     def test_fast_plan_adds_loom_and_shuttle_compile_checks_when_storage_crates_change(self) -> None:

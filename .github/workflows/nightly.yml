@@ -81,7 +81,7 @@ jobs:
           done
 
   # Tiny LSM configuration (`LsmConfig::default()` -> memtable 4 KiB, run target 16 KiB,
-  # L0 trigger 2) across the suite, including threaded stress tests.
+  # L0 trigger 2) scoped to storage/LSM-dependent crates via `scripts/check-closeout.py --lsm-tiny`.
   lsm-tiny:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -93,9 +93,7 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest, mold
-      - run: cargo nextest run --workspace --cargo-profile release-checked
-        env:
-          RIZZDB_LSM_TINY: "1"
+      - run: scripts/check-closeout.py --lsm-tiny --cargo-profile release-checked
 
   # Release-mode differentials (`debug_assertions` compiled out so only the end-to-end oracles
   # validate results), scoped to `[profile.differentials]` via `scripts/check-closeout.py --differentials`.
@@ -112,7 +110,8 @@ jobs:
           tool: cargo-nextest, mold
       - run: scripts/check-closeout.py --differentials
 
-  # Column-primary default storage (`RIZZDB_STORAGE=column`, read by `testing`-feature builds).
+  # Column-primary default storage (`RIZZDB_STORAGE=column`, read by `testing`-feature builds),
+  # scoped to storage-dependent crates via `scripts/check-closeout.py --storage-column`.
   storage-column:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -124,9 +123,7 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest, mold
-      - run: cargo nextest run --workspace --cargo-profile release-checked
-        env:
-          RIZZDB_STORAGE: "column"
+      - run: scripts/check-closeout.py --storage-column --cargo-profile release-checked
 
   # Time-bounded `--profile release-checked` fuzz smoke across all 9 wire and on-disk decoders
   # plus `fuzz/Cargo.toml` target type-checking.

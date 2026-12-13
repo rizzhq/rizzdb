@@ -293,6 +293,123 @@ def differentials_cmd(config_path: Path = NEXTEST_CONFIG, *, root: Path = ROOT) 
     return cmd
 
 
+# `rizzdb-txn` is the sole crate reading `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY`.
+STORAGE_CONFIG_ROOT = "rizzdb-txn"
+
+NIGHTLY_SMOKE_COLUMN_CRATES = (
+    "rizzdb-txn",
+    "rizzdb-query",
+    "rizzdb",
+    "rizzdb-server",
+)
+
+NIGHTLY_SMOKE_CRASH_FILTER = (
+    "test(/^crash_loop::("
+    "crash_loop_recovers_every_time_with_lsm|"
+    "crash_loop_recovers_every_time_with_column_tables|"
+    "async_crash_loops_recover_a_prefix_on_lsm_storage|"
+    "async_crash_loops_env_seed_reproduces_both_targeted_and_untargeted_branches|"
+    "multi_writer_crash_loop_recovers_every_time"
+    ")$/)"
+)
+
+
+def storage_dependent_packages(
+    root: Path = ROOT,
+    *,
+    normal_rdeps: Mapping[str, set[str]] | None = None,
+    dev_rdeps: Mapping[str, set[str]] | None = None,
+) -> list[str]:
+    """Return sorted workspace crates depending (directly or transitively) on `rizzdb-txn`."""
+    if normal_rdeps is None or dev_rdeps is None:
+        _, normal_rdeps, dev_rdeps = load_workspace_graph(root)
+    closure: set[str] = {STORAGE_CONFIG_ROOT}
+    queue = collections.deque([STORAGE_CONFIG_ROOT])
+    while queue:
+        cur = queue.popleft()
+        for nxt in normal_rdeps.get(cur, ()):
+            if nxt not in closure:
+                closure.add(nxt)
+                queue.append(nxt)
+    dev_users = {dev_user for pkg in closure for dev_user in dev_rdeps.get(pkg, ())}
+    closure.update(dev_users)
+    return sorted(closure)
+
+
+def scoped_nextest_cmd(
+    packages: Iterable[str],
+    *,
+    cargo_profile: str | None = None,
+    profile: str | None = None,
+    extra_args: Iterable[str] = (),
+) -> list[str]:
+    """Build a `cargo nextest run -p ...` command with optional Cargo/nextest profiles."""
+    cmd = ["cargo", "nextest", "run"]
+    for pkg in packages:
+        cmd.extend(["-p", pkg])
+    if cargo_profile:
+        cmd.extend(["--cargo-profile", cargo_profile])
+    if profile:
+        cmd.extend(["--profile", profile])
+    cmd.extend(extra_args)
+    return cmd
+
+
+def lsm_tiny_step(cargo_profile: str | None = None, *, root: Path = ROOT) -> Step:
+    """Return the scoped `RIZZDB_LSM_TINY=1` nextest step over storage-dependent crates."""
+    pkgs = storage_dependent_packages(root)
+    cmd = scoped_nextest_cmd(pkgs, cargo_profile=cargo_profile)
+    return ("nextest (RIZZDB_LSM_TINY=1)", cmd, {"RIZZDB_LSM_TINY": "1"})
+
+
+def storage_column_step(cargo_profile: str | None = None, *, root: Path = ROOT) -> Step:
+    """Return the scoped `RIZZDB_STORAGE=column` nextest step over storage-dependent crates."""
+    pkgs = storage_dependent_packages(root)
+    cmd = scoped_nextest_cmd(pkgs, cargo_profile=cargo_profile)
+    return ("nextest (RIZZDB_STORAGE=column)", cmd, {"RIZZDB_STORAGE": "column"})
+
+
+def nightly_smoke_steps(base_env: Mapping[str, str] | None = None) -> list[Step]:
+    """Return fast `release-checked` cross-mode smoke steps (column, lsm-tiny, crash_loop)."""
+    caller_env: Mapping[str, str] = {} if base_env is None else base_env
+    ci_defaults = ci_nextest_env(caller_env)
+    crash_env: dict[str, str] = {}
+    if "RIZZDB_SEED_CAP" not in caller_env:
+        crash_env["RIZZDB_SEED_CAP"] = "1"
+    if "RIZZDB_CRASH_SEEDS" not in caller_env:
+        crash_env["RIZZDB_CRASH_SEEDS"] = "2"
+    return [
+        (
+            "nextest (release-checked column smoke)",
+            scoped_nextest_cmd(
+                NIGHTLY_SMOKE_COLUMN_CRATES,
+                cargo_profile="release-checked",
+                profile="ci",
+            ),
+            {**ci_defaults, "RIZZDB_STORAGE": "column"},
+        ),
+        (
+            "nextest (release-checked lsm-tiny smoke)",
+            scoped_nextest_cmd(
+                ("rizzdb-txn",),
+                cargo_profile="release-checked",
+                profile="ci",
+                extra_args=("--test", "fast"),
+            ),
+            {**ci_defaults, "RIZZDB_LSM_TINY": "1"},
+        ),
+        (
+            "nextest (release-checked crash_loop smoke)",
+            scoped_nextest_cmd(
+                ("rizzdb-bench",),
+                cargo_profile="release-checked",
+                extra_args=("--test", "slow", "-E", NIGHTLY_SMOKE_CRASH_FILTER),
+            ),
+            crash_env,
+        ),
+    ]
+
+
 def concurrency_check_steps(affected: Iterable[str] | None) -> list[Step]:
     """Return fast `cargo check` steps for `--cfg loom` / `--cfg shuttle` when relevant crates change."""
     if affected is None:
@@ -337,6 +454,11 @@ def steps(
     pre_push: bool = False,
     base_env: Mapping[str, str] | None = None,
     fast_affected: Iterable[str] | None = (),
+    *,
+    lsm_tiny_only: bool = False,
+    storage_column_only: bool = False,
+    nightly_smoke: bool = False,
+    cargo_profile: str | None = None,
 ) -> list[Step]:
     """Return `(label, argv, extra_env)` tuples ordered fail-fast for the chosen mode."""
     caller_env: Mapping[str, str] = {} if base_env is None else base_env
@@ -352,6 +474,13 @@ def steps(
             ),
             ("nextest (ci)", list(CI_NEXTEST_CMD), ci_nextest_env(caller_env)),
         ]
+
+    if nightly_smoke:
+        return nightly_smoke_steps(caller_env)
+    if lsm_tiny_only:
+        return [lsm_tiny_step(cargo_profile=cargo_profile)]
+    if storage_column_only:
+        return [storage_column_step(cargo_profile=cargo_profile)]
 
     diff_step: Step = ("nextest (release differentials)", differentials_cmd(), {})
     if differentials_only:
@@ -449,12 +578,8 @@ def steps(
             ),
             ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
             diff_step,
-            ("nextest (RIZZDB_LSM_TINY=1)", ["cargo", "nextest", "run", "--workspace"], {"RIZZDB_LSM_TINY": "1"}),
-            (
-                "nextest (RIZZDB_STORAGE=column)",
-                ["cargo", "nextest", "run", "--workspace"],
-                {"RIZZDB_STORAGE": "column"},
-            ),
+            lsm_tiny_step(),
+            storage_column_step(),
         ]
     )
     return plan
@@ -472,17 +597,20 @@ def slice_from_step(plan: list[Step], from_step: str | None) -> list[Step]:
     raise ValueError(f"--from {from_step!r} did not match any step (available: {available})")
 
 
-def load_workspace_graph(
-    root: Path = ROOT,
-) -> tuple[dict[str, Path], dict[str, set[str]], dict[str, set[str]]]:
-    """Return `(pkg_dirs, normal_rdeps, dev_rdeps)` from `cargo metadata --no-deps`."""
+@functools.lru_cache(maxsize=4)
+def _load_workspace_graph_cached(
+    root: Path,
+) -> tuple[
+    tuple[tuple[str, Path], ...],
+    tuple[tuple[str, frozenset[str]], ...],
+    tuple[tuple[str, frozenset[str]], ...],
+]:
     raw = subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=root,
         text=True,
     )
     meta = json.loads(raw)
-    root_resolved = root.resolve()
     ws_names = {pkg["name"] for pkg in meta["packages"]}
     pkg_dirs: dict[str, Path] = {}
     normal_rdeps: dict[str, set[str]] = collections.defaultdict(set)
@@ -491,7 +619,7 @@ def load_workspace_graph(
     for pkg in meta["packages"]:
         name = pkg["name"]
         manifest_dir = Path(pkg["manifest_path"]).resolve().parent
-        pkg_dirs[name] = manifest_dir.relative_to(root_resolved)
+        pkg_dirs[name] = manifest_dir.relative_to(root)
         for dep in pkg["dependencies"]:
             dep_name = dep["name"]
             if dep_name not in ws_names or dep_name == name:
@@ -501,7 +629,23 @@ def load_workspace_graph(
             else:
                 normal_rdeps[dep_name].add(name)
 
-    return pkg_dirs, dict(normal_rdeps), dict(dev_rdeps)
+    return (
+        tuple(pkg_dirs.items()),
+        tuple((k, frozenset(v)) for k, v in normal_rdeps.items()),
+        tuple((k, frozenset(v)) for k, v in dev_rdeps.items()),
+    )
+
+
+def load_workspace_graph(
+    root: Path = ROOT,
+) -> tuple[dict[str, Path], dict[str, set[str]], dict[str, set[str]]]:
+    """Return `(pkg_dirs, normal_rdeps, dev_rdeps)` from `cargo metadata --no-deps`."""
+    dirs, normal, dev = _load_workspace_graph_cached(root.resolve())
+    return (
+        dict(dirs),
+        {k: set(v) for k, v in normal},
+        {k: set(v) for k, v in dev},
+    )
 
 
 def affected_packages(
@@ -795,9 +939,29 @@ def main(argv: list[str]) -> int:
         help="run only the scoped release differentials step",
     )
     mode.add_argument(
+        "--lsm-tiny",
+        action="store_true",
+        help="run RIZZDB_LSM_TINY=1 scoped to storage/LSM-dependent crates",
+    )
+    mode.add_argument(
+        "--storage-column",
+        action="store_true",
+        help="run RIZZDB_STORAGE=column scoped to storage-dependent crates",
+    )
+    mode.add_argument(
+        "--nightly-smoke",
+        action="store_true",
+        help="run fast release-checked column, lsm-tiny, and single-seed crash_loop smoke checks",
+    )
+    mode.add_argument(
         "--check-junit",
         action="store_true",
         help="inspect target/nextest/ci/junit.xml, report tests >= --warn-seconds, and enforce --hard-cpu-seconds",
+    )
+    parser.add_argument(
+        "--cargo-profile",
+        metavar="PROFILE",
+        help="Cargo build profile passed to nextest in --lsm-tiny or --storage-column mode (e.g. release-checked)",
     )
     parser.add_argument(
         "--base",
@@ -835,6 +999,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.base and not args.changed:
         parser.error("--base requires --changed")
+    if args.cargo_profile and not (args.lsm_tiny or args.storage_column):
+        parser.error("--cargo-profile requires --lsm-tiny or --storage-column")
 
     if args.check_junit:
         jpath = args.junit if args.junit is not None else ci_junit_path(os.environ)
@@ -881,6 +1047,10 @@ def main(argv: list[str]) -> int:
             pre_push=args.pre_push,
             base_env=os.environ,
             fast_affected=fast_affected,
+            lsm_tiny_only=args.lsm_tiny,
+            storage_column_only=args.storage_column,
+            nightly_smoke=args.nightly_smoke,
+            cargo_profile=args.cargo_profile,
         )
     try:
         plan = slice_from_step(plan, args.from_step)
