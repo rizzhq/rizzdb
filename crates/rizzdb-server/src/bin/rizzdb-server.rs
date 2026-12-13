@@ -153,6 +153,11 @@ fn main() {
         env::var("RIZZDB_PASSWORD").ok().filter(|s| !s.is_empty())
     };
 
+    if user.is_some() && resolved_password.is_none() {
+        eprintln!("--user requires --password, --password-file, or RIZZDB_PASSWORD");
+        process::exit(2);
+    }
+
     server_cfg.auth = resolved_password.map(|pw| AuthConfig {
         user,
         password: pw,

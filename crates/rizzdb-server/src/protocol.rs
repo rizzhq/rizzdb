@@ -466,6 +466,7 @@ impl StatementKind {
 struct StoredStatement {
     kind: StatementKind,
     approx_bytes: usize,
+    cached_desc_bytes: usize,
 }
 
 type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
@@ -2449,7 +2450,7 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         });
     }
 
-    let approx_bytes = stmt_name
+    let base_approx_bytes = stmt_name
         .len()
         .saturating_add(trimmed.len().saturating_mul(8))
         .saturating_add(declared_param_oids.len().saturating_mul(4))
@@ -2458,23 +2459,38 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         .statements
         .get(&stmt_name)
         .map_or(0, |s| s.approx_bytes);
-    let next_bytes = state
+    let pre_next_bytes = state
         .statements_bytes
         .saturating_sub(old_bytes)
-        .saturating_add(approx_bytes);
-    if next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+        .saturating_add(base_approx_bytes);
+    if pre_next_bytes > MAX_PREPARED_BYTES_PER_CONN {
         return Err(Error::MemoryBudgetExceeded {
-            used: next_bytes,
+            used: pre_next_bytes,
             budget: MAX_PREPARED_BYTES_PER_CONN,
         });
     }
 
+    let mut approx_bytes = base_approx_bytes;
     let kind = if trimmed.is_empty() {
         StatementKind::Empty
     } else if let Some(cmd) = parse_control_command(trimmed)? {
         StatementKind::Control(cmd)
     } else {
         let prepared = rizzdb_query::prepare_sql(trimmed)?;
+        let param_bytes = prepared
+            .param_count()
+            .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
+        approx_bytes = approx_bytes.saturating_add(param_bytes);
+        let next_bytes = state
+            .statements_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(approx_bytes);
+        if next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+            return Err(Error::MemoryBudgetExceeded {
+                used: next_bytes,
+                budget: MAX_PREPARED_BYTES_PER_CONN,
+            });
+        }
         StatementKind::Sql {
             prepared: Arc::new(prepared),
             declared_param_oids,
@@ -2482,7 +2498,14 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     };
 
-    state.insert_statement(stmt_name, StoredStatement { kind, approx_bytes });
+    state.insert_statement(
+        stmt_name,
+        StoredStatement {
+            kind,
+            approx_bytes,
+            cached_desc_bytes: 0,
+        },
+    );
     Ok(())
 }
 
@@ -2559,6 +2582,19 @@ fn describe_statement_with_params(
         _ => unreachable!("handled above"),
     };
 
+    let pre_desc_bytes = prepared
+        .param_count()
+        .max(declared_param_oids.len())
+        .saturating_mul(
+            std::mem::size_of::<Option<DataType>>()
+                .saturating_mul(2)
+                .saturating_add(std::mem::size_of::<u32>()),
+        );
+    let _pre_desc_mem = match &state.query_pool {
+        Some(pool) if pre_desc_bytes > 0 => Some(pool.reserve(pre_desc_bytes)?),
+        _ => None,
+    };
+
     let param_hints: Vec<Option<DataType>> = declared_param_oids
         .iter()
         .map(|&oid| {
@@ -2591,13 +2627,54 @@ fn describe_statement_with_params(
         oids.push(oid);
     }
     let result: StatementDesc = (oids, desc.columns);
-    if !staged_ddl
-        && let Some(StoredStatement {
-            kind: StatementKind::Sql { cached_desc, .. },
-            ..
-        }) = state.statements.get_mut(stmt_name)
-    {
-        *cached_desc = Some((cat_ver, desc.param_types.clone(), result.clone()));
+    let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
+        cols.iter()
+            .map(|(name, _)| {
+                name.len()
+                    .saturating_add(std::mem::size_of::<(String, DataType)>())
+            })
+            .sum()
+    });
+    let desc_bytes = result
+        .0
+        .len()
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_add(
+            desc.param_types
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<DataType>>()),
+        )
+        .saturating_add(col_bytes);
+    let _post_desc_mem = match &state.query_pool {
+        Some(pool) if desc_bytes > pre_desc_bytes => {
+            Some(pool.reserve(desc_bytes - pre_desc_bytes)?)
+        }
+        _ => None,
+    };
+
+    if !staged_ddl && let Some(stmt) = state.statements.get_mut(stmt_name) {
+        let next_total = state
+            .statements_bytes
+            .saturating_sub(stmt.cached_desc_bytes)
+            .saturating_add(desc_bytes);
+        if let StatementKind::Sql { cached_desc, .. } = &mut stmt.kind {
+            if next_total <= MAX_PREPARED_BYTES_PER_CONN {
+                *cached_desc = Some((cat_ver, desc.param_types.clone(), result.clone()));
+                stmt.approx_bytes = stmt
+                    .approx_bytes
+                    .saturating_sub(stmt.cached_desc_bytes)
+                    .saturating_add(desc_bytes);
+                stmt.cached_desc_bytes = desc_bytes;
+                state.statements_bytes = next_total;
+            } else if stmt.cached_desc_bytes > 0 {
+                *cached_desc = None;
+                stmt.approx_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
+                state.statements_bytes = state
+                    .statements_bytes
+                    .saturating_sub(stmt.cached_desc_bytes);
+                stmt.cached_desc_bytes = 0;
+            }
+        }
     }
     Ok((result, desc.param_types))
 }
