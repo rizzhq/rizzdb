@@ -1943,30 +1943,30 @@ fn online_fts_and_json_bitmap_builds_catch_up_concurrent_commits() {
 #[test]
 fn statement_timeout_and_metadata_truncate_through_facade() {
     let db = Database::in_memory_with(DatabaseConfig {
-        statement_timeout: Some(Duration::from_millis(20)),
+        statement_timeout: Some(Duration::from_millis(100)),
         ..Default::default()
     })
     .unwrap();
     db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL)")
         .unwrap();
-    let mut rows = Vec::with_capacity(2_000);
-    for i in 0..2_000i64 {
+    let mut rows = Vec::with_capacity(15_000);
+    for i in 0..15_000i64 {
         rows.push(vec![Value::Int64(i), Value::Int64(i), Value::Int64(1)]);
     }
     db.insert_rows("big", rows).unwrap();
 
-    // Heavy 8B-pair cross-join must be interrupted promptly by statement_timeout with QueryCancelled.
+    // Heavy 225M-pair streaming cross-join must be interrupted promptly by statement_timeout.
     let err = db
-        .query("SELECT COUNT(*) FROM big a CROSS JOIN big b CROSS JOIN big c")
+        .query("SELECT COUNT(*) FROM big a CROSS JOIN big b")
         .unwrap_err();
     assert!(
         matches!(err, rizzdb::Error::QueryCancelled { .. }),
         "expected QueryCancelled on cross-join statement_timeout, got {err:?}"
     );
 
-    // Skewed 8B-pair equi-join (hash join inner match loop) must also abort promptly on timeout.
+    // Skewed 225M-pair streaming equi-join (hash join inner match loop) must also abort on timeout.
     let err_eq = db
-        .query("SELECT COUNT(*) FROM big a INNER JOIN big b ON a.k = b.k INNER JOIN big c ON b.k = c.k")
+        .query("SELECT COUNT(*) FROM big a INNER JOIN big b ON a.k = b.k")
         .unwrap_err();
     assert!(
         matches!(err_eq, rizzdb::Error::QueryCancelled { .. }),

@@ -2364,18 +2364,22 @@ impl DataType {
     }
 
     /// Parses a PostgreSQL `bytea` text literal (`byteain`): `\x<hex>` hex format or escape format
-    /// (`\\`, `\OOO` octal, and raw bytes). Rejects odd-length hex, invalid hex digits, or invalid
-    /// backslash escapes with [`Error::InvalidValue`] (`SQLSTATE 22P02`).
+    /// (`\\`, `\OOO` octal, and raw bytes). Rejects odd-length hex or invalid hex digits with
+    /// [`Error::InvalidParameterValue`] (`SQLSTATE 22023`, matching PostgreSQL `hex_decode_safe`)
+    /// and invalid backslash escapes with [`Error::InvalidValue`] (`SQLSTATE 22P02`).
     pub fn parse_pg_bytea(text: &str) -> Result<Value> {
         let bad = || invalid_value(format!("invalid input syntax for type bytea: {text:?}"));
         if let Some(hex) = text.strip_prefix("\\x") {
+            let bad_hex = || Error::InvalidParameterValue {
+                message: format!("invalid input syntax for type bytea: {text:?}"),
+            };
             if !hex.len().is_multiple_of(2) {
-                return Err(bad());
+                return Err(bad_hex());
             }
             let mut out = Vec::with_capacity(hex.len() / 2);
             for pair in hex.as_bytes().as_chunks::<2>().0 {
-                let hi = hex_nibble(pair[0]).ok_or_else(bad)?;
-                let lo = hex_nibble(pair[1]).ok_or_else(bad)?;
+                let hi = hex_nibble(pair[0]).ok_or_else(bad_hex)?;
+                let lo = hex_nibble(pair[1]).ok_or_else(bad_hex)?;
                 out.push((hi << 4) | lo);
             }
             return Ok(Value::bytes(out));
@@ -5671,13 +5675,22 @@ mod tests {
             DataType::parse_pg_bytea("hello").unwrap(),
             Value::bytes(b"hello".to_vec())
         );
-        for bad in ["\\x1", "\\xzz", "\\xde ad", "\\", "\\q", "\\400", "\\00"] {
+        for bad in ["\\x1", "\\xzz", "\\xde ad"] {
+            assert!(
+                matches!(
+                    DataType::parse_pg_bytea(bad),
+                    Err(Error::InvalidParameterValue { .. })
+                ),
+                "expected InvalidParameterValue (22023) for {bad:?}"
+            );
+        }
+        for bad in ["\\", "\\q", "\\400", "\\00"] {
             assert!(
                 matches!(
                     DataType::parse_pg_bytea(bad),
                     Err(Error::InvalidValue { .. })
                 ),
-                "expected InvalidValue for {bad:?}"
+                "expected InvalidValue (22P02) for {bad:?}"
             );
         }
     }

@@ -3454,16 +3454,22 @@ fn pk_alias_order_correlated_derived_union_dedup_and_bytea_literals() {
             .to_rows();
         assert_eq!(escaped, vec![vec![Value::Int64(2)]], "storage={storage}");
 
-        for bad in [
-            "SELECT '\\xzz'::bytea",
-            "SELECT '\\x1'::bytea",
-            "SELECT '\\q'::bytea",
-        ] {
+        for bad in ["SELECT '\\xzz'::bytea", "SELECT '\\x1'::bytea"] {
             assert!(
-                matches!(execute_sql(&engine, bad), Err(Error::InvalidValue { .. })),
-                "expected InvalidValue for {bad} on storage={storage}"
+                matches!(
+                    execute_sql(&engine, bad),
+                    Err(Error::InvalidParameterValue { .. })
+                ),
+                "expected InvalidParameterValue (22023) for {bad} on storage={storage}"
             );
         }
+        assert!(
+            matches!(
+                execute_sql(&engine, "SELECT '\\q'::bytea"),
+                Err(Error::InvalidValue { .. })
+            ),
+            "expected InvalidValue (22P02) for escape error on storage={storage}"
+        );
     }
 }
 
