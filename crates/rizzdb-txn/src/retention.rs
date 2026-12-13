@@ -141,7 +141,12 @@ impl EngineInner {
     /// reclaims versions below the version horizon (ADR-0017).
     pub fn gc(&self) -> GcStats {
         let stats = self.gc_inner();
-        self.reap_dropped_tables();
+        // Defer dropped-table reaping (which calls `TaskHandle::stop()`) if the caller is
+        // re-entering `gc()` from inside a `CloseState::gate`-held entry point; the next
+        // top-level `gc()`, DDL, or maintenance tick reaps it outside the gate.
+        if !self.close.is_held_here() {
+            self.reap_dropped_tables();
+        }
         stats
     }
 

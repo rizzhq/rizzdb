@@ -604,7 +604,12 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         while hits != 0 {
             let lane = hits.trailing_zeros() as usize >> 3;
             let at = i + lane;
-            if mid.is_empty() || haystack[at + 1..at + last_off] == *mid {
+            // `has_zero_byte` can borrow across an adjacent `0x00, 0x01` lane pair, producing a
+            // spurious bit on the `0x01` lane; always confirm the endpoint bytes on candidate hits.
+            if haystack[at] == first
+                && haystack[at + last_off] == last
+                && (mid.is_empty() || haystack[at + 1..at + last_off] == *mid)
+            {
                 return Some(at);
             }
             if mid.len() >= verify_budget {
@@ -694,5 +699,39 @@ mod tests {
             Ok(())
         });
         assert!(matches!(res, Err(Error::QueryCancelled { .. })));
+    }
+
+    #[test]
+    fn find_bytes_swar_borrow_false_positives_rejected() {
+        // Classic SWAR borrow case: `b'4' ^ b'4' == 0x00` followed by `b'5' ^ b'4' == 0x01`
+        // causes `has_zero_byte(w1 ^ '4')` to set bit 7 on the `'5'` lane too.
+        assert_eq!(find_bytes(b"lpha_4501", b"40"), None);
+        assert!(!LikePattern::new("%_40%").matches("alpha_4501"));
+        assert!(LikePattern::new("%_40%").matches("alpha_0040"));
+
+        for pad in 0..16usize {
+            let prefix = "z".repeat(pad);
+            // 2-byte needle `[a, b]` against `[a, a^1, b]` at every 8-byte lane alignment.
+            let hay2 = format!("{prefix}450123456789");
+            assert_eq!(
+                find_bytes(hay2.as_bytes(), b"40"),
+                None,
+                "pad={pad}: 2-byte SWAR borrow false positive on {hay2:?}"
+            );
+            // 3-byte needle `[a, m, b]` against `[a, a^1, m, b]` at every alignment.
+            let hay3 = format!("{prefix}45x012345678");
+            assert_eq!(
+                find_bytes(hay3.as_bytes(), b"4x0"),
+                None,
+                "pad={pad}: 3-byte SWAR borrow false positive on {hay3:?}"
+            );
+            // True hit after a borrow decoy must still be found at the exact offset.
+            let hay_after = format!("{prefix}450xyz40");
+            assert_eq!(
+                find_bytes(hay_after.as_bytes(), b"40"),
+                Some(pad + 6),
+                "pad={pad}: true hit after decoy"
+            );
+        }
     }
 }

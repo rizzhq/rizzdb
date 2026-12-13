@@ -132,6 +132,7 @@ class LivePostgres:
         self.pg_bin = pg_bin
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_f: Any = None
         self.port: int = 0
 
     def __enter__(self) -> Self:
@@ -159,6 +160,7 @@ class LivePostgres:
             stderr=subprocess.PIPE,
             text=True,
         )
+        self._stderr_f = (root / "stderr.log").open("w", encoding="utf-8")
         self._proc = subprocess.Popen(
             [
                 str(self.pg_bin / "postgres"),
@@ -179,7 +181,7 @@ class LivePostgres:
                 "log_min_messages=ERROR",
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_f,
             text=True,
         )
         wait_port("127.0.0.1", self.port, "PostgreSQL")
@@ -196,6 +198,8 @@ class LivePostgres:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait(timeout=5)
+        if self._stderr_f is not None:
+            self._stderr_f.close()
         if self._tmp is not None:
             self._tmp.cleanup()
 
@@ -1342,7 +1346,9 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
                     f"PG={pg_tx[case]} vs RizzDB={rz_tx[case]}",
                 )
 
-        # Mixed/failed DDL inside explicit BEGIN must never silently commit prior DML.
+        # Transactional DDL inside explicit BEGIN must roll back atomically alongside prior DML
+        # (ADR-0060): a fresh CREATE TABLE succeeds inside BEGIN and disappears on ROLLBACK,
+        # while a duplicate CREATE TABLE fails with 42P07 and still rolls back prior DML.
         with (
             psycopg_mod.connect(
                 rizz_dsn, autocommit=True, prepare_threshold=None, row_factory=tuple_row
@@ -1370,7 +1376,8 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
                     if kind == "fresh"
                     else "42P01"
                 )
-                if code == "25001" and committed == [] and fresh_err == "42P01":
+                expected_code = "OK" if kind == "fresh" else "42P07"
+                if code == expected_code and committed == [] and fresh_err == "42P01":
                     res.ok()
                 else:
                     res.fail(
