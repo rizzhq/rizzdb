@@ -1119,7 +1119,17 @@ fn exec_select_with_reader(reader: &impl Reader, select: &SelectStmt) -> Result<
     exec_select_core(reader, select)
 }
 
+pub(super) fn lower_limit_offset(select: &SelectStmt) -> Result<Option<SelectStmt>> {
+    if select_has_limit_offset_expr(select) {
+        Ok(Some(subst_select(select, &[])?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    let lowered = lower_limit_offset(select)?;
+    let select = lowered.as_ref().unwrap_or(select);
     let _cat_fn = pg_catalog::CatalogFnGuard::enter_if_needed(reader, select);
     if pg_catalog::select_references_catalog(select) {
         let coerced = pg_catalog::coerce_catalog_oid_literals(select);
@@ -1639,7 +1649,10 @@ fn validate_expr_restrictions(
                 message: format!("aggregate functions are not allowed in {ctx}"),
             });
         }
-        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+        SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {
             return Err(Error::InvalidQuery {
                 message: format!("subqueries are not allowed in {ctx}"),
             });
@@ -1712,7 +1725,10 @@ fn validate_live_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Result<(
                 message: format!("aggregate functions are not allowed in {ctx}"),
             });
         }
-        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+        SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {
             return Err(Error::InvalidQuery {
                 message: format!("subqueries are not allowed in {ctx}"),
             });
@@ -1769,7 +1785,8 @@ fn expr_references_col(expr: &SqlExpr, col_name: &str) -> bool {
         | SqlExpr::Agg { .. }
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => false,
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -1998,7 +2015,10 @@ fn validate_conflict_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Resu
                 message: format!("aggregate functions are not allowed in {ctx}"),
             });
         }
-        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+        SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {
             return Err(Error::InvalidQuery {
                 message: format!("subqueries are not allowed in {ctx}"),
             });
@@ -2719,6 +2739,8 @@ fn keys_matching(
             alias: None,
             subquery: None,
             table_func: None,
+            with_ordinality: false,
+            column_aliases: Vec::new(),
         }),
         joins: Vec::new(),
         filter: filter.cloned(),
@@ -2791,6 +2813,8 @@ fn row_ids_matching_keyless(
             alias: Some(table.to_owned()),
             subquery: None,
             table_func: None,
+            with_ordinality: false,
+            column_aliases: Vec::new(),
         }),
         joins: Vec::new(),
         filter: filter.cloned(),
@@ -2874,6 +2898,8 @@ fn plan_dml_target(
             alias: None,
             subquery: None,
             table_func: None,
+            with_ordinality: false,
+            column_aliases: Vec::new(),
         }),
         joins: Vec::new(),
         filter: filter.cloned(),
@@ -3224,7 +3250,7 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
         };
     if let Some(t) = &col_ref.table {
         let alias = from.alias.as_deref().unwrap_or(&from.name);
-        if t != alias && t != &from.name {
+        if t != alias {
             return None;
         }
     }
@@ -3237,7 +3263,7 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
                 SelectItem::Column { col, alias } => {
                     if let Some(t) = &col.table {
                         let table_alias = from.alias.as_deref().unwrap_or(&from.name);
-                        if t != table_alias && t != &from.name {
+                        if t != table_alias {
                             return None;
                         }
                     }
@@ -3808,9 +3834,9 @@ fn max_param_in_expr(expr: &SqlExpr) -> usize {
             max_param_in_expr(expr).max(max_param_in_select(subquery))
         }
         SqlExpr::InSet { expr, .. } => max_param_in_expr(expr),
-        SqlExpr::Exists { subquery, .. } | SqlExpr::ScalarSubquery(subquery) => {
-            max_param_in_select(subquery)
-        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => max_param_in_select(subquery),
     }
 }
 
@@ -4066,6 +4092,9 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
         SqlExpr::ScalarSubquery(subquery) => {
             SqlExpr::ScalarSubquery(Box::new(subst_select(subquery, params)?))
         }
+        SqlExpr::ArraySubquery(subquery) => {
+            SqlExpr::ArraySubquery(Box::new(subst_select(subquery, params)?))
+        }
     })
 }
 
@@ -4089,7 +4118,46 @@ fn subst_table_ref(tr: &TableRef, params: &[Value]) -> Result<TableRef> {
                 Ok::<_, Error>((f.clone(), bound_args))
             })
             .transpose()?,
+        with_ordinality: tr.with_ordinality,
+        column_aliases: tr.column_aliases.clone(),
     })
+}
+
+fn expr_has_limit_offset_expr(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(expr_has_limit_offset_expr),
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => expr_has_limit_offset_expr(a) || expr_has_limit_offset_expr(b),
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_has_limit_offset_expr(a),
+        SqlExpr::Like { expr, pattern, .. } => {
+            expr_has_limit_offset_expr(expr) || expr_has_limit_offset_expr(pattern)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_limit_offset_expr)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_limit_offset_expr(w) || expr_has_limit_offset_expr(t))
+                || else_expr.as_deref().is_some_and(expr_has_limit_offset_expr)
+        }
+        SqlExpr::Func { args, .. } => args.iter().any(expr_has_limit_offset_expr),
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            expr_has_limit_offset_expr(expr) || select_has_limit_offset_expr(subquery)
+        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => select_has_limit_offset_expr(subquery),
+    }
 }
 
 fn select_has_limit_offset_expr(select: &SelectStmt) -> bool {
@@ -4103,16 +4171,41 @@ fn select_has_limit_offset_expr(select: &SelectStmt) -> bool {
             .unions
             .iter()
             .any(|(_, b)| select_has_limit_offset_expr(b))
+        || select.items.iter().any(|it| match it {
+            SelectItem::Expr { expr, .. } => expr_has_limit_offset_expr(expr),
+            _ => false,
+        })
         || select
-            .from
+            .filter
             .as_ref()
-            .and_then(|t| t.subquery.as_deref())
-            .is_some_and(select_has_limit_offset_expr)
+            .is_some_and(expr_has_limit_offset_expr)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(expr_has_limit_offset_expr)
+        || select.group_by.iter().any(expr_has_limit_offset_expr)
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Expr(e) => expr_has_limit_offset_expr(e),
+            _ => false,
+        })
+        || select.from.as_ref().is_some_and(|t| {
+            t.subquery
+                .as_deref()
+                .is_some_and(select_has_limit_offset_expr)
+                || t.table_func
+                    .as_ref()
+                    .is_some_and(|(_, args)| args.iter().any(expr_has_limit_offset_expr))
+        })
         || select.joins.iter().any(|j| {
             j.table
                 .subquery
                 .as_deref()
                 .is_some_and(select_has_limit_offset_expr)
+                || j.table
+                    .table_func
+                    .as_ref()
+                    .is_some_and(|(_, args)| args.iter().any(expr_has_limit_offset_expr))
+                || j.on.as_ref().is_some_and(expr_has_limit_offset_expr)
         })
 }
 

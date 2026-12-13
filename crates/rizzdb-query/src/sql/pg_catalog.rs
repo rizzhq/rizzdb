@@ -940,9 +940,9 @@ fn expr_calls_catalog_def_fn(expr: &SqlExpr) -> bool {
         SqlExpr::InSubquery { expr, subquery, .. } => {
             expr_calls_catalog_def_fn(expr) || select_needs_catalog_fn_ctx(subquery)
         }
-        SqlExpr::Exists { subquery, .. } | SqlExpr::ScalarSubquery(subquery) => {
-            select_needs_catalog_fn_ctx(subquery)
-        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => select_needs_catalog_fn_ctx(subquery),
         SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(expr_calls_catalog_def_fn),
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
@@ -2513,9 +2513,9 @@ fn expr_references_catalog(expr: &SqlExpr) -> bool {
         SqlExpr::InSubquery { expr, subquery, .. } => {
             expr_references_catalog(expr) || select_references_catalog(subquery)
         }
-        SqlExpr::Exists { subquery, .. } | SqlExpr::ScalarSubquery(subquery) => {
-            select_references_catalog(subquery)
-        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => select_references_catalog(subquery),
         SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(expr_references_catalog),
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
@@ -2753,6 +2753,9 @@ fn coerce_oid_expr(expr: &SqlExpr) -> SqlExpr {
         },
         SqlExpr::ScalarSubquery(subquery) => {
             SqlExpr::ScalarSubquery(Box::new(coerce_catalog_oid_literals(subquery)))
+        }
+        SqlExpr::ArraySubquery(subquery) => {
+            SqlExpr::ArraySubquery(Box::new(coerce_catalog_oid_literals(subquery)))
         }
         SqlExpr::InSet {
             expr,

@@ -29,6 +29,57 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
+/// Wrapper around [`Value`] providing canonical SQL set equality and hashing (`1 == 1.0 == 1.00`,
+/// `-0.0 == 0.0`, `NULL == NULL` in set semantics; ADR-0026) for `GROUP BY` and `DISTINCT`
+/// aggregate hash tables.
+#[derive(Clone, Debug)]
+pub(super) struct SqlSetValue(pub(super) Value);
+
+impl PartialEq for SqlSetValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.sql_set_eq(&other.0)
+    }
+}
+
+impl Eq for SqlSetValue {}
+
+impl std::hash::Hash for SqlSetValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.sql_set_hash(state);
+    }
+}
+
+/// One aggregate call collected for evaluation by `expr_eval` / `fts_pushdown`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AggSpec {
+    Std(AggFunc, Option<SqlExpr>),
+    StringAgg {
+        expr: SqlExpr,
+        delim: SqlExpr,
+        distinct: bool,
+    },
+}
+
+impl AggSpec {
+    pub(super) fn matches_string_agg(&self, name: &str, args: &[SqlExpr]) -> bool {
+        match self {
+            Self::StringAgg {
+                expr,
+                delim,
+                distinct,
+            } => {
+                let want_name = if *distinct {
+                    "STRING_AGG_DISTINCT"
+                } else {
+                    "STRING_AGG"
+                };
+                name == want_name && args.len() == 2 && args[0] == *expr && args[1] == *delim
+            }
+            Self::Std(..) => false,
+        }
+    }
+}
+
 /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
 /// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
 /// compare exactly via 128-bit rescaling; ADR-0026).
@@ -54,7 +105,8 @@ pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => false,
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
         SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
             expr_needs_row_eval(a) || expr_needs_row_eval(b)
         }
@@ -73,7 +125,8 @@ pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => false,
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -97,7 +150,11 @@ pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
                     .any(|(w, t)| expr_contains_agg(w) || expr_contains_agg(t))
                 || else_expr.as_deref().is_some_and(expr_contains_agg)
         }
-        SqlExpr::Func { args, .. } => args.iter().any(expr_contains_agg),
+        SqlExpr::Func { name, args } => {
+            name == "STRING_AGG"
+                || name == "STRING_AGG_DISTINCT"
+                || args.iter().any(expr_contains_agg)
+        }
     }
 }
 
@@ -115,25 +172,39 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
             .any(|g| !matches!(g, SqlExpr::Column(_)))
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
         || select.having.as_ref().is_some_and(expr_needs_row_eval)
-        || select.joins.iter().any(|j| {
-            j.kind == crate::JoinKind::Inner && j.on.as_ref().is_some_and(expr_needs_row_eval)
-        })
+        || select
+            .joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(expr_needs_row_eval))
         || select
             .order_by
             .iter()
             .any(|o| matches!(o.target, OrderTarget::Expr(_)))
 }
 
-pub(super) fn collect_aggs(
-    expr: &SqlExpr,
-    out: &mut Vec<(AggFunc, Option<SqlExpr>)>,
-) -> Result<()> {
+pub(super) fn collect_aggs(expr: &SqlExpr, out: &mut Vec<AggSpec>) -> Result<()> {
     match expr {
         SqlExpr::Agg { func, arg } => {
             if arg.as_deref().is_some_and(expr_contains_agg) {
                 return Err(invalid("nested aggregate functions are not allowed"));
             }
-            let key = (*func, arg.as_deref().cloned());
+            let key = AggSpec::Std(*func, arg.as_deref().cloned());
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        SqlExpr::Func { name, args } if name == "STRING_AGG" || name == "STRING_AGG_DISTINCT" => {
+            if args.len() != 2 {
+                return Err(invalid("STRING_AGG requires 2 arguments"));
+            }
+            if args.iter().any(expr_contains_agg) {
+                return Err(invalid("nested aggregate functions are not allowed"));
+            }
+            let key = AggSpec::StringAgg {
+                expr: args[0].clone(),
+                delim: args[1].clone(),
+                distinct: name == "STRING_AGG_DISTINCT",
+            };
             if !out.contains(&key) {
                 out.push(key);
             }
@@ -143,7 +214,8 @@ pub(super) fn collect_aggs(
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => {}
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -445,7 +517,10 @@ pub(super) fn eval_sql_expr_with(
             let lv = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
             values.eval(&lv, *negated)
         }
-        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+        SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {
             Err(invalid("unmaterialized subquery in expression evaluation"))
         }
     }
@@ -2019,10 +2094,13 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 return Err(invalid("ARRAY_UPPER requires 2 arguments"));
             }
             let arr = eval(&args[0])?;
-            let _dim = eval(&args[1])?;
-            let Value::Text(raw) = arr else {
+            let dim = eval(&args[1])?;
+            let (Value::Text(raw), Value::Int64(d)) = (arr, dim) else {
                 return Ok(Value::Null);
             };
+            if d != 1 {
+                return Ok(Value::Null);
+            }
             let elems = parse_pg_array(&raw)?;
             if elems.is_empty() {
                 Ok(Value::Null)
@@ -2048,18 +2126,9 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 _ => Value::Null,
             })
         }
-        "STRING_AGG" => {
-            if args.len() != 2 {
-                return Err(invalid("STRING_AGG requires 2 arguments"));
-            }
-            let v = eval(&args[0])?;
-            let _delim = eval(&args[1])?;
-            match v {
-                Value::Null => Ok(Value::Null),
-                Value::Text(s) => Ok(Value::Text(s)),
-                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
-            }
-        }
+        "STRING_AGG" | "STRING_AGG_DISTINCT" => Err(invalid(
+            "aggregate function STRING_AGG is not allowed in this clause",
+        )),
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
 }
@@ -2081,6 +2150,37 @@ fn reserve_scalar_bytes(bytes: usize) -> Result<crate::budget::BudgetGuard> {
         });
     }
     Ok(guard)
+}
+
+/// Formats a sequence of SQL values into PostgreSQL text-array literal syntax (`{1,2,NULL}`)
+/// with cooperative cancellation and `QueryMemoryPool` + `MAX_SCALAR_STRING_BYTES` enforcement.
+pub(super) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
+    let mut out = String::from("{");
+    let mut guard = crate::budget::BudgetGuard::new();
+    for (idx, val) in values.iter().enumerate() {
+        if (idx & 255) == 0 {
+            crate::budget::check_cancel()?;
+        }
+        let piece = match val {
+            Value::Null => "NULL".to_owned(),
+            Value::Text(s) => format_pg_array_element(Some(s)),
+            other => format_pg_array_element(Some(&other.format_text().unwrap_or_default())),
+        };
+        let added = piece.len().saturating_add(usize::from(idx > 0));
+        let projected = out.len().saturating_add(added).saturating_add(1);
+        if projected > MAX_SCALAR_STRING_BYTES {
+            return Err(invalid(format!(
+                "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+            )));
+        }
+        guard.reserve(added)?;
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&piece);
+    }
+    out.push('}');
+    Ok(Value::text(&out))
 }
 
 /// Performs `REPLACE(s, from, to)` while computing and charging the exact output size before
@@ -2471,6 +2571,9 @@ pub(crate) fn try_stream_select_with_exprs(
     let Ok(scan_schema) = build_scan_schema(reader, select) else {
         return Ok(None);
     };
+    if has_complex_outer_join(&select.joins, &scan_schema) {
+        return Ok(None);
+    }
     let (pushable_filter, post_filter) =
         split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
     let Ok((base_items, col_qualifiers, kept, schema)) =
@@ -2597,55 +2700,66 @@ fn exec_scan_with_exprs(
     }
 
     let scan_schema = build_scan_schema(reader, select)?;
-    let (pushable_filter, where_post) =
-        split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-    let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
-    let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
-
-    let mut extra_cols = Vec::new();
-    collect_order_by_cols(select, &mut extra_cols);
-    let (base_items, col_qualifiers, kept, schema) =
-        build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, true)?;
-
-    let pushed_order = try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
-    let pushed_order_limit = pushed_order.is_some();
-
-    let base_stmt = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items: base_items,
-        from: select.from.clone(),
-        joins: base_joins,
-        filter: pushable_filter,
-        group_by: Vec::new(),
-        having: None,
-        order_by: pushed_order.unwrap_or_default(),
-        limit: if pushed_order_limit {
-            select.limit
+    let (base_rs, col_qualifiers, post_filter, pushed_order_limit) =
+        if has_complex_outer_join(&select.joins, &scan_schema) {
+            let (rs, quals) = exec_joins_with_expr_on(reader, select, exec_plain)?;
+            (rs, quals, select.filter.clone(), false)
         } else {
-            None
-        },
-        offset: if pushed_order_limit {
-            select.offset
-        } else {
-            None
-        },
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    if let Some(rs) = super::vec_expr::try_exec_scan_vectorized(
-        reader,
-        select,
-        &base_stmt,
-        post_filter.as_ref(),
-        &col_qualifiers,
-        pushed_order_limit,
-    )? {
-        return Ok(rs);
-    }
+            let (pushable_filter, where_post) =
+                split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
+            let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
+            let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
-    let base_rs = exec_plain(&base_stmt)?;
+            let mut extra_cols = Vec::new();
+            collect_order_by_cols(select, &mut extra_cols);
+            let (base_items, col_qualifiers, kept, schema) =
+                build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, true)?;
+
+            let pushed_order =
+                try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
+            let pushed_order_limit = pushed_order.is_some();
+
+            let base_stmt = SelectStmt {
+                ctes: Vec::new(),
+                distinct: false,
+                items: base_items,
+                from: select.from.clone(),
+                joins: base_joins,
+                filter: pushable_filter,
+                group_by: Vec::new(),
+                having: None,
+                order_by: pushed_order.unwrap_or_default(),
+                limit: if pushed_order_limit {
+                    select.limit
+                } else {
+                    None
+                },
+                offset: if pushed_order_limit {
+                    select.offset
+                } else {
+                    None
+                },
+                limit_expr: None,
+                offset_expr: None,
+                unions: Vec::new(),
+            };
+            if let Some(rs) = super::vec_expr::try_exec_scan_vectorized(
+                reader,
+                select,
+                &base_stmt,
+                post_filter.as_ref(),
+                &col_qualifiers,
+                pushed_order_limit,
+            )? {
+                return Ok(rs);
+            }
+            (
+                exec_plain(&base_stmt)?,
+                col_qualifiers,
+                post_filter,
+                pushed_order_limit,
+            )
+        };
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::FilterProject);
     let base_cols = base_rs.columns().to_vec();
     if crate::budget::metered() {
@@ -2748,49 +2862,57 @@ fn exec_scan_with_exprs(
 
 pub(super) enum ExprAggState {
     Count(i64),
-    CountDistinct(HashSet<Value>),
+    CountDistinct(HashSet<SqlSetValue>),
     Sum {
-        distinct: Option<HashSet<Value>>,
+        distinct: Option<HashSet<SqlSetValue>>,
         acc: Option<Value>,
     },
     Avg {
-        distinct: Option<HashSet<Value>>,
+        distinct: Option<HashSet<SqlSetValue>>,
         acc: rizzdb_core::AvgAcc,
     },
     Extreme {
         is_min: bool,
         best: Option<Value>,
     },
+    StringAgg {
+        distinct: Option<HashSet<String>>,
+        buf: Option<String>,
+    },
 }
 
 impl ExprAggState {
-    pub(super) fn new(func: AggFunc) -> Self {
-        match func {
-            AggFunc::Count => Self::Count(0),
-            AggFunc::CountDistinct => Self::CountDistinct(HashSet::new()),
-            AggFunc::Sum => Self::Sum {
+    pub(super) fn new(spec: &AggSpec) -> Self {
+        match spec {
+            AggSpec::Std(AggFunc::Count, _) => Self::Count(0),
+            AggSpec::Std(AggFunc::CountDistinct, _) => Self::CountDistinct(HashSet::new()),
+            AggSpec::Std(AggFunc::Sum, _) => Self::Sum {
                 distinct: None,
                 acc: None,
             },
-            AggFunc::SumDistinct => Self::Sum {
+            AggSpec::Std(AggFunc::SumDistinct, _) => Self::Sum {
                 distinct: Some(HashSet::new()),
                 acc: None,
             },
-            AggFunc::Avg => Self::Avg {
+            AggSpec::Std(AggFunc::Avg, _) => Self::Avg {
                 distinct: None,
                 acc: rizzdb_core::AvgAcc::default(),
             },
-            AggFunc::AvgDistinct => Self::Avg {
+            AggSpec::Std(AggFunc::AvgDistinct, _) => Self::Avg {
                 distinct: Some(HashSet::new()),
                 acc: rizzdb_core::AvgAcc::default(),
             },
-            AggFunc::Min => Self::Extreme {
+            AggSpec::Std(AggFunc::Min, _) => Self::Extreme {
                 is_min: true,
                 best: None,
             },
-            AggFunc::Max => Self::Extreme {
+            AggSpec::Std(AggFunc::Max, _) => Self::Extreme {
                 is_min: false,
                 best: None,
+            },
+            AggSpec::StringAgg { distinct, .. } => Self::StringAgg {
+                distinct: distinct.then(HashSet::new),
+                buf: None,
             },
         }
     }
@@ -2815,7 +2937,7 @@ impl ExprAggState {
                 } else {
                     0
                 };
-                if set.insert(val) && bytes > 0 {
+                if set.insert(SqlSetValue(val)) && bytes > 0 {
                     crate::budget::charge_checked(bytes)?;
                 }
             }
@@ -2826,7 +2948,7 @@ impl ExprAggState {
                     } else {
                         0
                     };
-                    if !set.insert(val.clone()) {
+                    if !set.insert(SqlSetValue(val.clone())) {
                         return Ok(());
                     }
                     if bytes > 0 {
@@ -2842,7 +2964,7 @@ impl ExprAggState {
                     } else {
                         0
                     };
-                    if !set.insert(val.clone()) {
+                    if !set.insert(SqlSetValue(val.clone())) {
                         return Ok(());
                     }
                     if bytes > 0 {
@@ -2867,6 +2989,79 @@ impl ExprAggState {
                     }
                 }
             },
+            Self::StringAgg { .. } => {
+                return Err(invalid("STRING_AGG requires value and delimiter arguments"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_string_agg(&mut self, val: Value, delim: Value) -> Result<()> {
+        let Self::StringAgg { distinct, buf } = self else {
+            return Err(invalid("push_string_agg called on non-STRING_AGG state"));
+        };
+        if val == Value::Null {
+            return Ok(());
+        }
+        let s = match val {
+            Value::Text(t) => t.to_string(),
+            other => other.format_text().ok_or_else(|| {
+                invalid(format!(
+                    "STRING_AGG cannot convert {:?} to Text",
+                    value_data_type(&other)
+                ))
+            })?,
+        };
+        let d = match delim {
+            Value::Null => None,
+            Value::Text(t) => Some(t.to_string()),
+            other => Some(other.format_text().ok_or_else(|| {
+                invalid(format!(
+                    "STRING_AGG delimiter cannot convert {:?} to Text",
+                    value_data_type(&other)
+                ))
+            })?),
+        };
+        let metered = crate::budget::metered();
+        if let Some(set) = distinct {
+            if !set.insert(s.clone()) {
+                return Ok(());
+            }
+            if metered {
+                crate::budget::charge_checked(s.len() + 40)?;
+            }
+        }
+        match buf {
+            None => {
+                if s.len() > MAX_SCALAR_STRING_BYTES {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: s.len(),
+                        budget: MAX_SCALAR_STRING_BYTES,
+                    });
+                }
+                if metered {
+                    crate::budget::charge_checked(s.len())?;
+                }
+                *buf = Some(s);
+            }
+            Some(out) => {
+                let d_len = d.as_deref().map_or(0, str::len);
+                let added = d_len.saturating_add(s.len());
+                let projected = out.len().saturating_add(added);
+                if projected > MAX_SCALAR_STRING_BYTES {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: projected,
+                        budget: MAX_SCALAR_STRING_BYTES,
+                    });
+                }
+                if metered && added > 0 {
+                    crate::budget::charge_checked(added)?;
+                }
+                if let Some(dl) = d {
+                    out.push_str(&dl);
+                }
+                out.push_str(&s);
+            }
         }
         Ok(())
     }
@@ -2880,6 +3075,7 @@ impl ExprAggState {
             Self::Sum { acc, .. } => Ok(acc.unwrap_or(Value::Null)),
             Self::Avg { acc, .. } => acc.finish(),
             Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
+            Self::StringAgg { buf, .. } => Ok(buf.map_or(Value::Null, |s| Value::text(&s))),
         }
     }
 }
@@ -2892,13 +3088,13 @@ pub(super) fn default_agg_type(func: AggFunc) -> DataType {
     }
 }
 
-fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<(AggFunc, Option<SqlExpr>)>> {
+fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<AggSpec>> {
     // Collect every aggregate call referenced in SELECT items, HAVING, and ORDER BY.
-    let mut aggs: Vec<(AggFunc, Option<SqlExpr>)> = Vec::new();
+    let mut aggs: Vec<AggSpec> = Vec::new();
     for item in &select.items {
         match item {
             SelectItem::Agg { func, col, .. } => {
-                let k = (*func, col.clone().map(SqlExpr::Column));
+                let k = AggSpec::Std(*func, col.clone().map(SqlExpr::Column));
                 if !aggs.contains(&k) {
                     aggs.push(k);
                 }
@@ -2947,9 +3143,12 @@ fn exec_agg_with_exprs(
 ) -> Result<ResultSet> {
     let aggs = collect_select_aggs(select)?;
 
-    let all_plain_aggs = aggs
-        .iter()
-        .all(|(_, arg)| arg.is_none() || matches!(arg.as_ref(), Some(SqlExpr::Column(_))));
+    let all_plain_aggs = aggs.iter().all(|spec| {
+        matches!(
+            spec,
+            AggSpec::Std(_, None) | AggSpec::Std(_, Some(SqlExpr::Column(_)))
+        )
+    });
     let all_plain_group_by = select.group_by.iter().all(|g| {
         matches!(g, SqlExpr::Column(c) if !(c.table.is_none() && select.items.iter().any(|it| matches!(
             it,
@@ -2959,9 +3158,10 @@ fn exec_agg_with_exprs(
     if !all_plain_aggs
         || !all_plain_group_by
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
-        || select.joins.iter().any(|j| {
-            j.kind == crate::JoinKind::Inner && j.on.as_ref().is_some_and(expr_needs_row_eval)
-        })
+        || select
+            .joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(expr_needs_row_eval))
         || select_has_non_coercible_mixed_cmp(reader, select)
     {
         return exec_agg_from_rows(reader, select, &aggs, exec_plain);
@@ -2977,7 +3177,10 @@ fn exec_agg_with_exprs(
             alias: None,
         });
     }
-    for (func, arg) in &aggs {
+    for spec in &aggs {
+        let AggSpec::Std(func, arg) = spec else {
+            unreachable!("checked all_plain_aggs");
+        };
         let col = match arg {
             None => None,
             Some(SqlExpr::Column(c)) => Some(c.clone()),
@@ -3018,7 +3221,7 @@ fn exec_agg_with_exprs(
         Err(Error::NumericOverflow)
             if aggs
                 .iter()
-                .any(|(f, _)| matches!(f, AggFunc::Sum | AggFunc::SumDistinct)) =>
+                .any(|s| matches!(s, AggSpec::Std(AggFunc::Sum | AggFunc::SumDistinct, _))) =>
         {
             return exec_agg_from_rows(reader, select, &aggs, exec_plain);
         }
@@ -3335,10 +3538,19 @@ fn exec_scan_with_json_pushdown(
 fn exec_agg_from_rows(
     reader: &impl Reader,
     select: &SelectStmt,
-    aggs: &[(AggFunc, Option<SqlExpr>)],
+    aggs: &[AggSpec],
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
+    let std_aggs: Option<Vec<(AggFunc, Option<SqlExpr>)>> = aggs
+        .iter()
+        .map(|s| match s {
+            AggSpec::Std(f, a) => Some((*f, a.clone())),
+            AggSpec::StringAgg { .. } => None,
+        })
+        .collect();
+
     if select.joins.is_empty()
+        && let Some(ref std) = std_aggs
         && let Some(from) = &select.from
         && from.subquery.is_none()
         && let Ok(tid) = reader.table_id(&from.name)
@@ -3356,7 +3568,7 @@ fn exec_agg_from_rows(
         if let Some(plan) = super::json_pushdown::try_plan_json_subcol_scan(
             reader,
             select,
-            aggs,
+            std,
             &effective_group_by,
         ) {
             return exec_agg_with_json_pushdown(reader, select, aggs, &effective_group_by, &plan);
@@ -3364,57 +3576,69 @@ fn exec_agg_from_rows(
     }
 
     let scan_schema = build_scan_schema(reader, select)?;
-    let (pushable_filter, where_post) =
-        split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-    let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
-    let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
+    let (base_rs, col_qualifiers, post_filter) =
+        if has_complex_outer_join(&select.joins, &scan_schema) {
+            let (rs, quals) = exec_joins_with_expr_on(reader, select, exec_plain)?;
+            (rs, quals, select.filter.clone())
+        } else {
+            let (pushable_filter, where_post) =
+                split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
+            let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
+            let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
-    let mut extra_cols: Vec<ColRef> = Vec::new();
-    for expr in &select.group_by {
-        collect_expr_cols(expr, &mut extra_cols);
-    }
-    for (_, arg) in aggs {
-        if let Some(expr) = arg {
-            collect_expr_cols(expr, &mut extra_cols);
-        }
-    }
-    let (base_items, col_qualifiers, _, _) =
-        build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, false)?;
+            let mut extra_cols: Vec<ColRef> = Vec::new();
+            for expr in &select.group_by {
+                collect_expr_cols(expr, &mut extra_cols);
+            }
+            for spec in aggs {
+                match spec {
+                    AggSpec::Std(_, Some(expr)) => collect_expr_cols(expr, &mut extra_cols),
+                    AggSpec::Std(_, None) => {}
+                    AggSpec::StringAgg { expr, delim, .. } => {
+                        collect_expr_cols(expr, &mut extra_cols);
+                        collect_expr_cols(delim, &mut extra_cols);
+                    }
+                }
+            }
+            let (base_items, col_qualifiers, _, _) =
+                build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, false)?;
 
-    let base_stmt = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items: base_items,
-        from: select.from.clone(),
-        joins: base_joins,
-        filter: pushable_filter,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    match super::vec_expr::try_exec_agg_vectorized(
-        reader,
-        select,
-        &base_stmt,
-        post_filter.as_ref(),
-        aggs,
-        &col_qualifiers,
-    ) {
-        Ok(Some(rs)) => return Ok(rs),
-        Ok(None) => {}
-        Err(Error::NumericOverflow)
-            if aggs
-                .iter()
-                .any(|(f, _)| matches!(f, AggFunc::Sum | AggFunc::SumDistinct)) => {}
-        Err(e) => return Err(e),
-    }
-
-    let base_rs = exec_plain(&base_stmt)?;
+            let base_stmt = SelectStmt {
+                ctes: Vec::new(),
+                distinct: false,
+                items: base_items,
+                from: select.from.clone(),
+                joins: base_joins,
+                filter: pushable_filter,
+                group_by: Vec::new(),
+                having: None,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                limit_expr: None,
+                offset_expr: None,
+                unions: Vec::new(),
+            };
+            if let Some(ref std) = std_aggs {
+                match super::vec_expr::try_exec_agg_vectorized(
+                    reader,
+                    select,
+                    &base_stmt,
+                    post_filter.as_ref(),
+                    std,
+                    &col_qualifiers,
+                ) {
+                    Ok(Some(rs)) => return Ok(rs),
+                    Ok(None) => {}
+                    Err(Error::NumericOverflow)
+                        if std
+                            .iter()
+                            .any(|(f, _)| matches!(f, AggFunc::Sum | AggFunc::SumDistinct)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            (exec_plain(&base_stmt)?, col_qualifiers, post_filter)
+        };
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Aggregate);
     let scan_cols = base_rs.columns().to_vec();
     if crate::budget::metered() {
@@ -3428,7 +3652,7 @@ fn exec_agg_from_rows(
         Err(invalid("nested aggregate functions are not allowed"))
     };
 
-    let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
+    let mut group_map: HashMap<Vec<SqlSetValue>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
     let metered = crate::budget::metered();
     let mut agg_guard = crate::budget::BudgetGuard::new();
@@ -3446,18 +3670,20 @@ fn exec_agg_from_rows(
             continue;
         }
         let mut key = Vec::with_capacity(effective_group_by.len());
+        let mut key_set = Vec::with_capacity(effective_group_by.len());
         for g in &effective_group_by {
             let v = eval_sql_expr(g, &resolve_col, &no_agg)?;
             if matches!(v, Value::Json(_)) {
                 return Err(invalid("GROUP BY on Json"));
             }
+            key_set.push(SqlSetValue(v.clone()));
             key.push(v);
         }
-        let gid = match group_map.get(&key) {
+        let gid = match group_map.get(&key_set) {
             Some(&id) => id,
             None => {
                 let id = groups.len();
-                let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+                let states = aggs.iter().map(ExprAggState::new).collect();
                 if metered {
                     let kb: usize = key.iter().map(crate::budget::value_bytes).sum();
                     pending_bytes += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
@@ -3466,18 +3692,23 @@ fn exec_agg_from_rows(
                         pending_bytes = 0;
                     }
                 }
-                group_map.insert(key.clone(), id);
+                group_map.insert(key_set, id);
                 groups.push((key, states));
                 id
             }
         };
         let states = &mut groups[gid].1;
-        for (state, (_, arg)) in states.iter_mut().zip(aggs.iter()) {
-            match arg {
-                None => state.push_star(),
-                Some(expr) => {
+        for (state, spec) in states.iter_mut().zip(aggs.iter()) {
+            match spec {
+                AggSpec::Std(_, None) => state.push_star(),
+                AggSpec::Std(_, Some(expr)) => {
                     let v = eval_sql_expr(expr, &resolve_col, &no_agg)?;
                     state.push(v)?;
+                }
+                AggSpec::StringAgg { expr, delim, .. } => {
+                    let v = eval_sql_expr(expr, &resolve_col, &no_agg)?;
+                    let d = eval_sql_expr(delim, &resolve_col, &no_agg)?;
+                    state.push_string_agg(v, d)?;
                 }
             }
         }
@@ -3487,7 +3718,7 @@ fn exec_agg_from_rows(
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {
-        let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+        let states = aggs.iter().map(ExprAggState::new).collect();
         groups.push((Vec::new(), states));
     }
 
@@ -3512,7 +3743,7 @@ fn exec_agg_from_rows(
 
 pub(super) fn build_agg_base_cols(
     effective_group_by: &[SqlExpr],
-    aggs: &[(AggFunc, Option<SqlExpr>)],
+    aggs: &[AggSpec],
     scan_cols: &[(String, DataType)],
     col_qualifiers: &[String],
     agg_rows: &[Vec<Value>],
@@ -3530,14 +3761,17 @@ pub(super) fn build_agg_base_cols(
             agg_cols.push((format!("group_{gi}"), dt));
         }
     }
-    for (i, (func, arg)) in aggs.iter().enumerate() {
-        let input_dt = arg
-            .as_ref()
-            .and_then(|e| super::describe::infer_expr_type_in_meta(e, scan_cols, col_qualifiers));
-        agg_cols.push((
-            format!("agg_{i}"),
-            super::describe::agg_output_type(*func, input_dt),
-        ));
+    for (i, spec) in aggs.iter().enumerate() {
+        let out_dt = match spec {
+            AggSpec::Std(func, arg) => {
+                let input_dt = arg.as_ref().and_then(|e| {
+                    super::describe::infer_expr_type_in_meta(e, scan_cols, col_qualifiers)
+                });
+                super::describe::agg_output_type(*func, input_dt)
+            }
+            AggSpec::StringAgg { .. } => DataType::Text,
+        };
+        agg_cols.push((format!("agg_{i}"), out_dt));
     }
     for (ci, (_, dt)) in agg_cols.iter_mut().enumerate() {
         let mut obs: Option<DataType> = None;
@@ -3574,7 +3808,7 @@ fn fold_common_dt(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<Da
 fn infer_agg_expr_dt(
     expr: &SqlExpr,
     effective_group_by: &[SqlExpr],
-    aggs: &[(AggFunc, Option<SqlExpr>)],
+    aggs: &[AggSpec],
     base_cols: &[(String, DataType)],
 ) -> Option<DataType> {
     let gb_len = effective_group_by.len();
@@ -3593,7 +3827,7 @@ fn infer_agg_expr_dt(
         SqlExpr::Agg { func, arg } => {
             let arg_expr = arg.as_deref().cloned();
             aggs.iter()
-                .position(|(f, a)| f == func && a == &arg_expr)
+                .position(|s| matches!(s, AggSpec::Std(f, a) if f == func && a == &arg_expr))
                 .map(|p| base_cols[gb_len + p].1)
                 .or_else(|| Some(default_agg_type(*func)))
         }
@@ -3650,9 +3884,24 @@ fn infer_agg_expr_dt(
             | "FTS_MATCH"
             | "FTS_MATCH_COLS" => Some(DataType::Bool),
             "JSON_EXTRACT" => Some(DataType::Json),
-            "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "SUBSTR" | "SUBSTRING"
-            | "REPEAT" | "LEFT" | "RIGHT" | "REVERSE" | "REPLACE" | "CONCAT_WS" | "CONCAT"
-            | "JSON_TEXT" => Some(DataType::Text),
+            "LOWER"
+            | "UPPER"
+            | "TRIM"
+            | "LTRIM"
+            | "RTRIM"
+            | "BTRIM"
+            | "SUBSTR"
+            | "SUBSTRING"
+            | "REPEAT"
+            | "LEFT"
+            | "RIGHT"
+            | "REVERSE"
+            | "REPLACE"
+            | "CONCAT_WS"
+            | "CONCAT"
+            | "JSON_TEXT"
+            | "STRING_AGG"
+            | "STRING_AGG_DISTINCT" => Some(DataType::Text),
             "COALESCE" | "GREATEST" | "LEAST" => fold_common_dt(
                 args.iter()
                     .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
@@ -3664,6 +3913,7 @@ fn infer_agg_expr_dt(
             _ => None,
         },
         SqlExpr::Cast { data_type, .. } => Some(*data_type),
+        SqlExpr::ArraySubquery(_) => Some(DataType::Text),
         SqlExpr::Param(_) | SqlExpr::ScalarSubquery(_) => None,
     }
 }
@@ -3671,7 +3921,7 @@ fn infer_agg_expr_dt(
 fn infer_agg_select_meta(
     items: &[SelectItem],
     effective_group_by: &[SqlExpr],
-    aggs: &[(AggFunc, Option<SqlExpr>)],
+    aggs: &[AggSpec],
     base_cols: &[(String, DataType)],
 ) -> Vec<(String, DataType)> {
     let gb_len = effective_group_by.len();
@@ -3687,7 +3937,7 @@ fn infer_agg_select_meta(
                 SelectItem::Agg { func, col, .. } => {
                     let arg = col.clone().map(SqlExpr::Column);
                     aggs.iter()
-                        .position(|(f, a)| f == func && a == &arg)
+                        .position(|s| matches!(s, AggSpec::Std(f, a) if f == func && a == &arg))
                         .map_or_else(|| default_agg_type(*func), |p| base_cols[gb_len + p].1)
                 }
                 SelectItem::Expr { expr, .. } => {
@@ -3704,7 +3954,7 @@ fn infer_agg_select_meta(
 fn exec_agg_with_json_pushdown(
     reader: &impl Reader,
     select: &SelectStmt,
-    aggs: &[(AggFunc, Option<SqlExpr>)],
+    aggs: &[AggSpec],
     effective_group_by: &[SqlExpr],
     plan: &super::json_pushdown::JsonSubcolPlan,
 ) -> Result<ResultSet> {
@@ -3739,12 +3989,16 @@ fn exec_agg_with_json_pushdown(
         .collect();
     let agg_slots: Vec<Option<DirectSlot<'_>>> = aggs
         .iter()
-        .map(|(_, arg)| arg.as_ref().map(|e| resolve_direct(plan, e)))
+        .map(|spec| match spec {
+            AggSpec::Std(_, arg) => arg.as_ref().map(|e| resolve_direct(plan, e)),
+            AggSpec::StringAgg { .. } => unreachable!("json_pushdown only handles AggSpec::Std"),
+        })
         .collect();
 
-    let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
+    let mut group_map: HashMap<Vec<SqlSetValue>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
     let mut key_buf: Vec<Value> = Vec::with_capacity(effective_group_by.len());
+    let mut key_set_buf: Vec<SqlSetValue> = Vec::with_capacity(effective_group_by.len());
     let metered = crate::budget::metered();
     let mut agg_guard = crate::budget::BudgetGuard::new();
     let mut pending_bytes = 0usize;
@@ -3774,6 +4028,7 @@ fn exec_agg_with_json_pushdown(
                 continue;
             }
             key_buf.clear();
+            key_set_buf.clear();
             for slot in &group_slots {
                 let v = match slot {
                     DirectSlot::BatchCol(idx) => batch.columns[*idx].get(ri),
@@ -3784,13 +4039,14 @@ fn exec_agg_with_json_pushdown(
                 if matches!(v, Value::Json(_)) {
                     return Err(invalid("GROUP BY on Json"));
                 }
+                key_set_buf.push(SqlSetValue(v.clone()));
                 key_buf.push(v);
             }
-            let gid = match group_map.get(&key_buf) {
+            let gid = match group_map.get(&key_set_buf) {
                 Some(&id) => id,
                 None => {
                     let id = groups.len();
-                    let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+                    let states = aggs.iter().map(ExprAggState::new).collect();
                     let owned = key_buf.clone();
                     if metered {
                         let kb: usize = owned.iter().map(crate::budget::value_bytes).sum();
@@ -3800,7 +4056,7 @@ fn exec_agg_with_json_pushdown(
                             pending_bytes = 0;
                         }
                     }
-                    group_map.insert(owned.clone(), id);
+                    group_map.insert(key_set_buf.clone(), id);
                     groups.push((owned, states));
                     id
                 }
@@ -3823,7 +4079,7 @@ fn exec_agg_with_json_pushdown(
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {
-        let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+        let states = aggs.iter().map(ExprAggState::new).collect();
         groups.push((Vec::new(), states));
     }
 
@@ -3873,7 +4129,8 @@ fn validate_grouped_expr(
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => Ok(()),
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => Ok(()),
         SqlExpr::Column(c) => {
             if effective_group_by
                 .iter()
@@ -3948,7 +4205,10 @@ fn validate_grouped_expr(
             }
             Ok(())
         }
-        SqlExpr::Func { args, .. } => {
+        SqlExpr::Func { name, args } => {
+            if name == "STRING_AGG" || name == "STRING_AGG_DISTINCT" {
+                return Ok(());
+            }
             for a in args {
                 validate_grouped_expr(a, effective_group_by, select_items, allow_all_aliases)?;
             }
@@ -3959,7 +4219,7 @@ fn validate_grouped_expr(
 
 pub(super) fn finish_agg_rows(
     select: &SelectStmt,
-    aggs: &[(AggFunc, Option<SqlExpr>)],
+    aggs: &[AggSpec],
     base_cols: &[(String, DataType)],
     base_rows: &[Vec<Value>],
     effective_group_by: &[SqlExpr],
@@ -4021,6 +4281,12 @@ pub(super) fn finish_agg_rows(
                     return Some(row[i].clone());
                 }
             }
+            if let SqlExpr::Func { name, args } = expr
+                && (name == "STRING_AGG" || name == "STRING_AGG_DISTINCT")
+                && let Some(pos) = aggs.iter().position(|s| s.matches_string_agg(name, args))
+            {
+                return Some(row[gb_len + pos].clone());
+            }
             None
         };
         let resolve_col = |c: &ColRef| -> Result<Value> {
@@ -4055,7 +4321,7 @@ pub(super) fn finish_agg_rows(
         let resolve_agg = |func: AggFunc, arg: Option<&SqlExpr>| -> Result<Value> {
             let pos = aggs
                 .iter()
-                .position(|(f, a)| *f == func && a.as_ref() == arg)
+                .position(|s| matches!(s, AggSpec::Std(f, a) if *f == func && a.as_ref() == arg))
                 .ok_or_else(|| invalid(format!("aggregate {func:?} not found")))?;
             Ok(row[gb_len + pos].clone())
         };
@@ -4222,11 +4488,11 @@ pub(crate) fn expr_has_non_coercible_mixed_cmp(
                 && let Some(set_dt) = values.data_type()
             {
                 let col_dt = schema[idx].2;
-                if col_dt.is_numeric() && set_dt.is_numeric() {
-                    return values
-                        .values()
-                        .iter()
-                        .any(|v| *v != Value::Null && v.try_coerce_cmp_literal(col_dt).is_none());
+                if col_dt.is_numeric()
+                    && set_dt.is_numeric()
+                    && !DataType::comparable(col_dt, set_dt)
+                {
+                    return true;
                 }
             }
             expr_has_non_coercible_mixed_cmp(expr, schema)
@@ -4235,14 +4501,17 @@ pub(crate) fn expr_has_non_coercible_mixed_cmp(
     }
 }
 
-/// Returns `true` if `select`'s `WHERE` or `HAVING` predicate contains a cross-numeric comparison
-/// that must run via `expr_eval`'s `sql_cmp_mixed` instead of the strict same-type `BoundExpr`
-/// planner.
+/// Returns `true` if `select`'s `WHERE`, `HAVING`, or `JOIN ON` predicate contains a
+/// cross-numeric comparison that must run via `expr_eval`'s `sql_cmp_mixed` instead of the
+/// strict same-type `BoundExpr` planner.
 pub(crate) fn select_has_non_coercible_mixed_cmp(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> bool {
-    if select.filter.is_none() && select.having.is_none() {
+    if select.filter.is_none()
+        && select.having.is_none()
+        && select.joins.iter().all(|j| j.on.is_none())
+    {
         return false;
     }
     let Ok(schema) = build_scan_schema(reader, select) else {
@@ -4256,6 +4525,10 @@ pub(crate) fn select_has_non_coercible_mixed_cmp(
             .having
             .as_ref()
             .is_some_and(|h| expr_has_non_coercible_mixed_cmp(h, &schema))
+        || select.joins.iter().any(|j| {
+            j.on.as_ref()
+                .is_some_and(|on| expr_has_non_coercible_mixed_cmp(on, &schema))
+        })
 }
 
 /// Splits top-level `AND` conjuncts of `filter` into plain predicates (pushable into the base
@@ -4285,6 +4558,193 @@ pub(super) fn split_pushable_filter_with_schema(
         }
     }
     (combine_sql_and(plain), combine_sql_and(post))
+}
+
+fn has_complex_outer_join(joins: &[JoinClause], schema: &[(String, String, DataType)]) -> bool {
+    joins.iter().any(|jc| {
+        jc.kind != crate::JoinKind::Inner
+            && jc.on.as_ref().is_some_and(|on| {
+                expr_needs_row_eval(on) || expr_has_non_coercible_mixed_cmp(on, schema)
+            })
+    })
+}
+
+fn exec_joins_with_expr_on(
+    _reader: &impl Reader,
+    select: &SelectStmt,
+    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
+) -> Result<(ResultSet, Vec<String>)> {
+    let Some(from) = &select.from else {
+        return Err(invalid("JOIN requires a FROM clause"));
+    };
+    let metered = crate::budget::metered();
+    type ScannedTable = (Vec<(String, DataType)>, Vec<String>, Vec<Vec<Value>>);
+    let scan_table = |table: &super::parser::TableRef| -> Result<ScannedTable> {
+        let stmt = SelectStmt {
+            ctes: Vec::new(),
+            distinct: false,
+            items: vec![SelectItem::Wildcard],
+            from: Some(table.clone()),
+            joins: Vec::new(),
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_expr: None,
+            offset_expr: None,
+            unions: Vec::new(),
+        };
+        let rs = exec_plain(&stmt)?;
+        if metered {
+            crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
+        }
+        let cols = rs.columns().to_vec();
+        let qual = table.alias.clone().unwrap_or_else(|| {
+            table
+                .name
+                .rsplit_once('.')
+                .map_or_else(|| table.name.clone(), |(_, tbl)| tbl.to_owned())
+        });
+        let quals = vec![qual; cols.len()];
+        Ok((cols, quals, rs.to_rows()))
+    };
+
+    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
+        Err(invalid("aggregate functions are not allowed in JOIN ON"))
+    };
+
+    let (mut cur_cols, mut cur_quals, mut cur_rows) = scan_table(from)?;
+    let mut join_guard = crate::budget::BudgetGuard::new();
+
+    for jc in &select.joins {
+        let (r_cols, r_quals, r_rows) = scan_table(&jc.table)?;
+        let mut natural_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut r_keep: Vec<usize> = Vec::with_capacity(r_cols.len());
+        if jc.natural {
+            for (ri, (rname, _)) in r_cols.iter().enumerate() {
+                if let Some(li) = cur_cols.iter().position(|(lname, _)| lname == rname) {
+                    natural_pairs.push((li, ri));
+                } else {
+                    r_keep.push(ri);
+                }
+            }
+        } else {
+            r_keep.extend(0..r_cols.len());
+        }
+
+        let left_len = cur_cols.len();
+        let mut eval_cols = Vec::with_capacity(left_len + r_cols.len());
+        eval_cols.extend_from_slice(&cur_cols);
+        eval_cols.extend_from_slice(&r_cols);
+        let mut eval_quals = Vec::with_capacity(left_len + r_quals.len());
+        eval_quals.extend_from_slice(&cur_quals);
+        eval_quals.extend_from_slice(&r_quals);
+
+        let mut next_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pending_bytes = 0usize;
+        let charge_row = |row: &[Value],
+                          pending: &mut usize,
+                          guard: &mut crate::budget::BudgetGuard|
+         -> Result<()> {
+            if metered {
+                *pending += std::mem::size_of::<Vec<Value>>()
+                    + row.iter().map(crate::budget::value_bytes).sum::<usize>();
+                if *pending >= 64 * 1024 {
+                    guard.reserve(*pending)?;
+                    *pending = 0;
+                }
+            }
+            Ok(())
+        };
+
+        for l_row in &cur_rows {
+            crate::budget::check_cancel()?;
+            let mut matched = false;
+            for (ri_idx, r_row) in r_rows.iter().enumerate() {
+                if ri_idx & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
+                let mut ok = true;
+                for &(li, ri) in &natural_pairs {
+                    if !matches!(safe_sql_cmp(&l_row[li], &r_row[ri])?, Some(Ordering::Equal)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                if let Some(on_expr) = jc.on.as_ref() {
+                    let resolve_col = |c: &ColRef| -> Result<Value> {
+                        let idx = resolve_col_in_meta(c, &eval_cols, &eval_quals)?;
+                        if idx < left_len {
+                            Ok(l_row[idx].clone())
+                        } else {
+                            Ok(r_row[idx - left_len].clone())
+                        }
+                    };
+                    if !expect_bool_condition(
+                        eval_sql_expr(on_expr, &resolve_col, &no_agg)?,
+                        "JOIN ON",
+                    )? {
+                        continue;
+                    }
+                }
+                match jc.kind {
+                    crate::JoinKind::Inner | crate::JoinKind::Left => {
+                        matched = true;
+                        let mut combined = Vec::with_capacity(l_row.len() + r_keep.len());
+                        combined.extend_from_slice(l_row);
+                        for &ri in &r_keep {
+                            combined.push(r_row[ri].clone());
+                        }
+                        charge_row(&combined, &mut pending_bytes, &mut join_guard)?;
+                        next_rows.push(combined);
+                    }
+                    crate::JoinKind::Semi => {
+                        matched = true;
+                        charge_row(l_row, &mut pending_bytes, &mut join_guard)?;
+                        next_rows.push(l_row.clone());
+                        break;
+                    }
+                    crate::JoinKind::Anti => {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                match jc.kind {
+                    crate::JoinKind::Left => {
+                        let mut padded = Vec::with_capacity(l_row.len() + r_keep.len());
+                        padded.extend_from_slice(l_row);
+                        padded.resize(l_row.len() + r_keep.len(), Value::Null);
+                        charge_row(&padded, &mut pending_bytes, &mut join_guard)?;
+                        next_rows.push(padded);
+                    }
+                    crate::JoinKind::Anti => {
+                        charge_row(l_row, &mut pending_bytes, &mut join_guard)?;
+                        next_rows.push(l_row.clone());
+                    }
+                    crate::JoinKind::Inner | crate::JoinKind::Semi => {}
+                }
+            }
+        }
+        if metered && pending_bytes > 0 {
+            join_guard.reserve(pending_bytes)?;
+        }
+        cur_rows = next_rows;
+        if matches!(jc.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
+            for &ri in &r_keep {
+                cur_cols.push(r_cols[ri].clone());
+                cur_quals.push(r_quals[ri].clone());
+            }
+        }
+    }
+
+    Ok((rows_to_result_set(cur_cols, cur_rows)?, cur_quals))
 }
 
 fn split_complex_inner_join_on(
@@ -4321,7 +4781,8 @@ fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => {}
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -4768,10 +5229,8 @@ pub(super) fn eval_row_order_keys(
     for item in order_by {
         let v = match &item.target {
             OrderTarget::Col(col) => {
-                if col.table.is_some()
-                    && let Ok(v) = resolve_col(col)
-                {
-                    v
+                if col.table.is_some() {
+                    resolve_col(col)?
                 } else {
                     let matches: Vec<usize> = meta
                         .iter()
@@ -5020,8 +5479,10 @@ pub(super) fn apply_post_ops_with_keys(
         }
     }
     if distinct {
-        let mut seen: HashSet<Vec<Value>, std::hash::BuildHasherDefault<crate::kernels::FxHasher>> =
-            HashSet::with_capacity_and_hasher(rows.len(), Default::default());
+        let mut seen: HashSet<
+            Vec<SqlSetValue>,
+            std::hash::BuildHasherDefault<crate::kernels::FxHasher>,
+        > = HashSet::with_capacity_and_hasher(rows.len(), Default::default());
         let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         let mut guard = crate::budget::BudgetGuard::new();
         let metered = crate::budget::metered();
@@ -5030,7 +5491,8 @@ pub(super) fn apply_post_ops_with_keys(
             if i & 0x3ff == 0 {
                 crate::budget::check_cancel()?;
             }
-            if seen.insert(row.clone()) {
+            let key: Vec<SqlSetValue> = row.iter().cloned().map(SqlSetValue).collect();
+            if seen.insert(key) {
                 if metered {
                     pending_bytes += std::mem::size_of::<Vec<Value>>()
                         + row.iter().map(crate::budget::value_bytes).sum::<usize>();

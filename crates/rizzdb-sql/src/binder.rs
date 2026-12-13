@@ -340,7 +340,8 @@ where
         | SqlExpr::Func { .. }
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => {
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {
             return Err(invalid(
                 "arithmetic, CASE, scalar functions, CAST, and subqueries are not supported in this clause",
             ));

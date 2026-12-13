@@ -537,7 +537,10 @@ fn collect_refs(
         SqlExpr::InSet { expr, .. } => {
             collect_refs(expr, def, qualifier, needed_cols, json_projs);
         }
-        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {}
+        SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
     }
 }
 

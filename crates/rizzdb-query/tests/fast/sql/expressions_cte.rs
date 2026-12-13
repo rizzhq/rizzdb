@@ -3860,3 +3860,398 @@ fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
     union_sql.push_str(" UNION ALL SELECT 1");
     assert_eq!(query_rows(&engine, &union_sql).len(), 61);
 }
+
+#[test]
+fn sql_semantics_hardening_regression() {
+    use rizzdb_query::{QueryMemoryPool, execute_sql, execute_sql_query};
+
+    let engine = Engine::create(Arc::new(SimVfs::new(0x9938)), EngineConfig::default()).unwrap();
+
+    // 1. Canonical LIMIT/OFFSET expression lowering across embedded query(), subqueries, and DML.
+    execute_sql(
+        &engine,
+        "CREATE TABLE nums (id INT PRIMARY KEY, v INT, d DECIMAL(10, 2), s TEXT)",
+    )
+    .unwrap();
+    for i in 1..=5 {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO nums VALUES ({i}, {i}, {i}.00, 'n{i}')"),
+        )
+        .unwrap();
+    }
+    {
+        let r = engine.begin_read_only();
+        let rs = execute_sql_query(
+            &r,
+            "SELECT id FROM nums ORDER BY id LIMIT 1 + 1 OFFSET 1 + 0",
+        )
+        .unwrap();
+        assert_eq!(
+            rs.to_rows(),
+            vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]
+        );
+    }
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM nums WHERE id IN (SELECT id FROM nums ORDER BY id LIMIT 1 + 1) ORDER BY id"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT EXISTS (SELECT 1 FROM nums OFFSET 10 + 1)"),
+        vec![vec![Value::Bool(false)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT id FROM nums ORDER BY id DESC LIMIT 1 + 0)"
+        ),
+        vec![vec![Value::Int64(5)]]
+    );
+    execute_sql(&engine, "CREATE TABLE del_t (id INT PRIMARY KEY)").unwrap();
+    for i in 1..=4 {
+        execute_sql(&engine, &format!("INSERT INTO del_t VALUES ({i})")).unwrap();
+    }
+    execute_sql(
+        &engine,
+        "DELETE FROM del_t WHERE id IN (SELECT id FROM del_t ORDER BY id LIMIT 1 + 1)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM del_t ORDER BY id"),
+        vec![vec![Value::Int64(3)], vec![Value::Int64(4)]]
+    );
+
+    // 2. Correlated subquery & UNION type reconciliation (no panic on mixed/incompatible types).
+    let mixed_corr = query_rows(
+        &engine,
+        "SELECT id, (SELECT CASE WHEN nums.id = 1 THEN 1 ELSE 1.50 END) AS val \
+         FROM nums WHERE id <= 2 ORDER BY id",
+    );
+    assert_eq!(mixed_corr.len(), 2);
+    assert_eq!(mixed_corr[0][1].format_text().as_deref(), Some("1.00"));
+    assert_eq!(mixed_corr[1][1].format_text().as_deref(), Some("1.50"));
+
+    let incompat_corr = execute_sql(
+        &engine,
+        "SELECT id, (SELECT CASE WHEN nums.id = 1 THEN 1 ELSE 'abc' END) FROM nums WHERE id <= 2",
+    );
+    assert!(
+        incompat_corr.is_err(),
+        "incompatible correlated output types must error, not panic"
+    );
+
+    let big_union = query_rows(
+        &engine,
+        "SELECT 9223372036854775807 AS v UNION ALL SELECT 0.01 ORDER BY v",
+    );
+    assert_eq!(big_union.len(), 2);
+    assert_eq!(big_union[0][0].format_text().as_deref(), Some("0.01"));
+    assert_eq!(
+        big_union[1][0].format_text().as_deref(),
+        Some("9223372036854775807.00")
+    );
+
+    let overflow_union = execute_sql(
+        &engine,
+        "SELECT 9223372036854775807 AS v UNION ALL SELECT 0.000000000000000000001",
+    );
+    assert!(
+        matches!(
+            overflow_union,
+            Err(Error::NumericOverflow | Error::InvalidValue { .. })
+        ),
+        "expected overflow error on impossible UNION decimal scale, got {overflow_union:?}"
+    );
+
+    // 3. Canonical numeric equivalence in GROUP BY, DISTINCT, COUNT/SUM/AVG(DISTINCT), and IN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT CASE WHEN id = 1 THEN 1 ELSE 1.00 END AS k, COUNT(*) \
+             FROM nums WHERE id <= 2 GROUP BY k"
+        )
+        .len(),
+        1
+    );
+    let agg_distinct = query_rows(
+        &engine,
+        "SELECT COUNT(DISTINCT CASE WHEN id = 1 THEN 1 ELSE 1.00 END), \
+                SUM(DISTINCT CASE WHEN id = 1 THEN 1 ELSE 1.00 END), \
+                AVG(DISTINCT CASE WHEN id = 1 THEN 1 ELSE 1.00 END) \
+         FROM nums WHERE id <= 2",
+    );
+    assert_eq!(agg_distinct[0][0], Value::Int64(1));
+    assert_eq!(agg_distinct[0][1].format_text().as_deref(), Some("1.00"));
+    assert_eq!(
+        agg_distinct[0][2],
+        Value::Float64(rizzdb_core::F64::new(1.0))
+    );
+
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT DISTINCT CASE WHEN id = 1 THEN 1 ELSE 1.0 END FROM nums WHERE id <= 2"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM nums WHERE d IN (SELECT v FROM nums WHERE id IN (2, 4)) ORDER BY id"
+        ),
+        vec![vec![Value::Int64(2)], vec![Value::Int64(4)]]
+    );
+
+    // 4. Real STRING_AGG and STRING_AGG(DISTINCT ...), plus clause rejection and budget check.
+    execute_sql(
+        &engine,
+        "CREATE TABLE tags (id INT PRIMARY KEY, grp INT, tag TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO tags VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 1, 'a'), (4, 1, NULL), \
+         (5, 2, NULL), (6, 3, 'x')",
+    )
+    .unwrap();
+    let sa_rows = query_rows(
+        &engine,
+        "SELECT grp, STRING_AGG(tag, ','), STRING_AGG(DISTINCT tag, '|') \
+         FROM tags GROUP BY grp ORDER BY grp",
+    );
+    assert_eq!(sa_rows.len(), 3);
+    assert_eq!(sa_rows[0][1], Value::text("a,b,a"));
+    assert_eq!(sa_rows[0][2], Value::text("a|b"));
+    assert_eq!(sa_rows[1][1], Value::Null);
+    assert_eq!(sa_rows[1][2], Value::Null);
+    assert_eq!(sa_rows[2][1], Value::text("x"));
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT STRING_AGG(tag, NULL) FROM tags WHERE grp = 1"
+        ),
+        vec![vec![Value::text("aba")]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT STRING_AGG(tag, ',') FROM tags WHERE grp = 999"
+        ),
+        vec![vec![Value::Null]]
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT id FROM tags WHERE STRING_AGG(tag, ',') = 'a'"
+        )
+        .is_err(),
+        "STRING_AGG must be rejected in WHERE"
+    );
+    let pool = QueryMemoryPool::new(256 * 1024);
+    assert!(matches!(
+        pool.run(|| execute_sql(
+            &engine,
+            "SELECT STRING_AGG(REPEAT('z', 50000), ',') FROM generate_series(1, 20)"
+        )),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+
+    // 5. ARRAY(SELECT ...) and ARRAY_UPPER.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT ARRAY(SELECT id FROM nums ORDER BY id LIMIT 1 + 2)"
+        ),
+        vec![vec![Value::text("{1,2,3}")]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT ARRAY(SELECT tag FROM tags WHERE grp = 1 ORDER BY id)"
+        ),
+        vec![vec![Value::text("{a,b,a,NULL}")]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT ARRAY(SELECT id FROM nums WHERE id < 0)"),
+        vec![vec![Value::text("{}")]]
+    );
+    assert!(execute_sql(&engine, "SELECT ARRAY(SELECT id, v FROM nums)").is_err());
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT ARRAY_UPPER('{}', 1), ARRAY_UPPER('{1,2,3}', 1), \
+                    ARRAY_UPPER('{1,2,3}', 2), ARRAY_UPPER('{1,2,3}', 0)"
+        ),
+        vec![vec![Value::Null, Value::Int64(3), Value::Null, Value::Null]]
+    );
+
+    // 6. WITH ORDINALITY and column aliases on table functions and derived tables.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT val, ord FROM generate_series(10, 30, 10) WITH ORDINALITY AS g(val, ord) ORDER BY ord"
+        ),
+        vec![
+            vec![Value::Int64(10), Value::Int64(1)],
+            vec![Value::Int64(20), Value::Int64(2)],
+            vec![Value::Int64(30), Value::Int64(3)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g.val, g.ordinality FROM generate_series(5, 6) WITH ORDINALITY AS g(val) ORDER BY g.ordinality"
+        ),
+        vec![
+            vec![Value::Int64(5), Value::Int64(1)],
+            vec![Value::Int64(6), Value::Int64(2)],
+        ]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT a, b FROM (SELECT 10, 20) AS d(a, b)"),
+        vec![vec![Value::Int64(10), Value::Int64(20)]]
+    );
+    assert!(execute_sql(&engine, "SELECT * FROM generate_series(1, 2) AS g(a, b)").is_err());
+
+    // 7. Correlated subqueries: WHERE-first & CASE short-circuiting, correlated IN/ARRAY,
+    //    ORDER BY alias precedence, and full clause outer substitution.
+    execute_sql(
+        &engine,
+        "CREATE TABLE parents (id INT PRIMARY KEY, val INT, active BOOL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO parents VALUES (1, 100, TRUE), (2, 10, FALSE), (3, 50, TRUE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE children (cid INT PRIMARY KEY, pid INT, x INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO children VALUES (1, 1, 100), (2, 2, 1), (3, 2, 2), (4, 3, 50), (5, 3, 60)",
+    )
+    .unwrap();
+    // Row 2 has 2 matching children, but WHERE filters it out (both uncorrelated and correlated).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id, (SELECT c.x FROM children c WHERE c.pid = p.id) \
+             FROM parents p WHERE p.id = 1 AND EXISTS (SELECT 1 FROM children c WHERE c.pid = p.id)"
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(100)]]
+    );
+    // CASE short-circuits on row 2 (active = FALSE) and row 3 (id = 3) so multi-row subquery never runs.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id, \
+                    CASE WHEN p.id = 1 THEN (SELECT c.x FROM children c WHERE c.pid = p.id) ELSE -1 END \
+             FROM parents p ORDER BY p.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(2), Value::Int64(-1)],
+            vec![Value::Int64(3), Value::Int64(-1)],
+        ]
+    );
+    // Correlated IN (SELECT ...) + uncorrelated IN alongside correlated EXISTS.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id FROM parents p \
+             WHERE p.val IN (SELECT c.x FROM children c WHERE c.pid = p.id) ORDER BY p.id"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id FROM parents p \
+             WHERE p.id IN (SELECT id FROM nums WHERE id <= 2) \
+               AND EXISTS (SELECT 1 FROM children c WHERE c.pid = p.id) ORDER BY p.id"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    // Correlated ARRAY(SELECT ...).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id, ARRAY(SELECT c.x FROM children c WHERE c.pid = p.id ORDER BY c.x) \
+             FROM parents p ORDER BY p.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::text("{100}")],
+            vec![Value::Int64(2), Value::text("{1,2}")],
+            vec![Value::Int64(3), Value::text("{50,60}")],
+        ]
+    );
+    // ORDER BY explicit SELECT alias (`AS val`) takes precedence over outer column `p.val`.
+    // Counts are: id=1 -> 1 (p.val=100), id=2 -> 2 (p.val=10), id=3 -> 2 (p.val=50).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id, (SELECT COUNT(*) FROM children c WHERE c.pid = p.id) AS val \
+             FROM parents p ORDER BY val DESC, p.id ASC"
+        ),
+        vec![
+            vec![Value::Int64(2), Value::Int64(2)],
+            vec![Value::Int64(3), Value::Int64(2)],
+            vec![Value::Int64(1), Value::Int64(1)],
+        ]
+    );
+
+    // 8. Computed LEFT JOIN ON preserves unmatched left rows (both scan and aggregate paths).
+    execute_sql(&engine, "CREATE TABLE jl (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE jr (id INT PRIMARY KEY, label TEXT)").unwrap();
+    execute_sql(&engine, "INSERT INTO jl VALUES (1), (2), (3)").unwrap();
+    execute_sql(&engine, "INSERT INTO jr VALUES (2, 'two'), (4, 'four')").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT jl.id, jr.label FROM jl LEFT JOIN jr ON jl.id + 1 = jr.id ORDER BY jl.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::text("two")],
+            vec![Value::Int64(2), Value::Null],
+            vec![Value::Int64(3), Value::text("four")],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT jl.id, COUNT(jr.id) FROM jl LEFT JOIN jr ON jl.id + 1 = jr.id \
+             GROUP BY jl.id ORDER BY jl.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Int64(2), Value::Int64(0)],
+            vec![Value::Int64(3), Value::Int64(1)],
+        ]
+    );
+
+    // 9. Strict qualifier checks across PK fast-path, ORDER BY, and derived pass_through.
+    assert!(
+        execute_sql(&engine, "SELECT * FROM nums AS x WHERE nums.id = 1").is_err(),
+        "hidden table name must not resolve via PK fast path"
+    );
+    assert!(
+        execute_sql(&engine, "SELECT id FROM nums AS x ORDER BY nums.id").is_err(),
+        "hidden table name must not resolve in ORDER BY"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT * FROM (SELECT id FROM nums) AS sub ORDER BY sub.v"
+        )
+        .is_err(),
+        "unexposed inner column must not resolve via pass_through ORDER BY"
+    );
+}

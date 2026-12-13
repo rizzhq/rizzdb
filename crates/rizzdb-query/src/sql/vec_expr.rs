@@ -421,7 +421,8 @@ fn compile_expr_hint(
         | SqlExpr::InSubquery { .. }
         | SqlExpr::InSet { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => Err(CompileSkip::Unsupported),
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => Err(CompileSkip::Unsupported),
     }
 }
 
@@ -2142,8 +2143,18 @@ pub(super) fn try_exec_agg_vectorized(
     let _t = profile::timer(Phase::Aggregate);
     let agg_rs = ResultSet::new(agg_output.clone(), finished.into_iter().collect());
     let agg_rows = agg_rs.to_rows();
-    super::expr_eval::finish_agg_rows(select, aggs, &agg_output, &agg_rows, &effective_group_by)
-        .map(Some)
+    let agg_specs: Vec<super::expr_eval::AggSpec> = aggs
+        .iter()
+        .map(|(f, a)| super::expr_eval::AggSpec::Std(*f, a.clone()))
+        .collect();
+    super::expr_eval::finish_agg_rows(
+        select,
+        &agg_specs,
+        &agg_output,
+        &agg_rows,
+        &effective_group_by,
+    )
+    .map(Some)
 }
 
 struct DirectAggProjection {

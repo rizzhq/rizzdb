@@ -1993,8 +1993,10 @@ impl DataType {
             }
             (DataType::Int64, DataType::Decimal { precision, scale })
             | (DataType::Decimal { precision, scale }, DataType::Int64) => {
+                let int_digits = precision.saturating_sub(scale).max(19);
+                let needed = int_digits.saturating_add(scale).min(MAX_DECIMAL_PRECISION);
                 Some(DataType::Decimal {
-                    precision: widened_decimal_precision(precision),
+                    precision: widened_decimal_precision(needed),
                     scale,
                 })
             }
@@ -3207,33 +3209,68 @@ impl Value {
         Ok(self.sql_cmp(other))
     }
 
-    /// Total ordering for `ORDER BY` over non-NULL values, comparing mixed-scale `Decimal`s
-    /// numerically (`1.00 < 1.5 < 2.0`) while falling back to `Ord::cmp` for all other variants
+    /// Total ordering for `ORDER BY` over non-NULL values, comparing mixed-scale `Decimal`s and
+    /// cross-numeric values numerically while falling back to `Ord::cmp` for all other variants
     /// (`ADR-0026`).
     pub fn sql_order_cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
             (Value::Decimal(dx), Value::Decimal(dy)) => dx.cmp_mixed(*dy),
+            (Value::Int64(i), Value::Decimal(d)) => {
+                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
+                id.cmp_mixed(*d)
+            }
+            (Value::Decimal(d), Value::Int64(i)) => {
+                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
+                d.cmp_mixed(id)
+            }
+            (Value::Int64(i), Value::Float64(f)) => {
+                cmp_i64_f64(*i, f.get()).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            (Value::Float64(f), Value::Int64(i)) => cmp_i64_f64(*i, f.get())
+                .map(std::cmp::Ordering::reverse)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            (Value::Decimal(d), Value::Float64(f)) => F64::new(canonical_dec_to_f64(*d)).cmp(f),
+            (Value::Float64(f), Value::Decimal(d)) => f.cmp(&F64::new(canonical_dec_to_f64(*d))),
             _ => self.cmp(other),
         }
     }
 
-    /// Scale-invariant SQL set equality for `DISTINCT` and `UNION` deduplication (`1.0 == 1.00`,
+    /// Scale- and numeric-representation-invariant SQL set equality for `DISTINCT`, `GROUP BY`,
+    /// `COUNT/SUM/AVG(DISTINCT)`, and `UNION` deduplication (`1 == 1.0 == 1.00`, `-0.0 == 0.0`,
     /// `NULL == NULL` in set semantics; `ADR-0026`).
     pub fn sql_set_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
+            (Value::Int64(i), Value::Decimal(d)) | (Value::Decimal(d), Value::Int64(i)) => {
+                d.canonical_key() == (0, i128::from(*i))
+            }
+            (Value::Int64(i), Value::Float64(f)) | (Value::Float64(f), Value::Int64(i)) => {
+                cmp_i64_f64(*i, f.get()) == Some(std::cmp::Ordering::Equal)
+            }
+            (Value::Decimal(d), Value::Float64(f)) | (Value::Float64(f), Value::Decimal(d)) => {
+                !f.get().is_nan() && F64::new(canonical_dec_to_f64(*d)) == *f
+            }
             _ => self == other,
         }
     }
 
-    /// Scale-invariant hash consistent with [`Self::sql_set_eq`] for `DISTINCT` / `UNION` hash
-    /// tables (`ADR-0026`).
+    /// Scale- and numeric-representation-invariant hash consistent with [`Self::sql_set_eq`] for
+    /// `DISTINCT` / `GROUP BY` / `UNION` hash tables (`ADR-0026`).
+    #[allow(clippy::cast_precision_loss)]
     pub fn sql_set_hash<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::hash::Hash;
         match self {
+            Value::Int64(i) => {
+                0xDE_u8.hash(state);
+                F64::new(*i as f64).hash(state);
+            }
             Value::Decimal(d) => {
                 0xDE_u8.hash(state);
-                d.canonical_key().hash(state);
+                F64::new(canonical_dec_to_f64(*d)).hash(state);
+            }
+            Value::Float64(f) => {
+                0xDE_u8.hash(state);
+                f.hash(state);
             }
             other => other.hash(state),
         }
@@ -4153,6 +4190,15 @@ fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal) -> Result<Value> {
     .map(Value::Decimal)
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn canonical_dec_to_f64(d: Decimal) -> f64 {
+    let (scale, units) = d.canonical_key();
+    match POW10.get(usize::from(scale)) {
+        Some(&p) => units as f64 / p as f64,
+        None => units as f64 / 10_f64.powi(i32::from(scale)),
+    }
+}
+
 fn cmp_i64_f64(i: i64, f: f64) -> Option<std::cmp::Ordering> {
     if f.is_nan() {
         return Some(std::cmp::Ordering::Less);
@@ -5012,7 +5058,8 @@ mod tests {
             Some(Ordering::Equal)
         );
         // Numeric promotion lattice in common_type and coerce_to_type.
-        assert_eq!(DataType::Int64.common_type(dec(10, 2)), Some(dec(18, 2)));
+        assert_eq!(DataType::Int64.common_type(dec(10, 2)), Some(dec(38, 2)));
+        assert!(Value::Int64(i64::MAX).coerce_to_type(dec(38, 2)).is_ok());
         assert_eq!(DataType::Int64.common_type(dec(25, 5)), Some(dec(38, 5)));
         assert_eq!(dec(18, 2).common_type(dec(18, 10)), Some(dec(38, 10)));
         assert_eq!(
