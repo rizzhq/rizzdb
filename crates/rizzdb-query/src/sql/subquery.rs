@@ -125,6 +125,12 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         rs: ResultSet,
     ) -> Result<()> {
         let meta = rs.columns();
+        if meta.len() > rizzdb_sql::MAX_COLUMNS {
+            return Err(invalid(format!(
+                "query exceeds maximum column limit of {}",
+                rizzdb_sql::MAX_COLUMNS
+            )));
+        }
         if let Some(cols) = rename_cols
             && cols.len() != meta.len()
         {
@@ -914,12 +920,18 @@ fn exec_union_in_virtual<R: Reader>(
         offset_expr: None,
         unions: Vec::new(),
     };
+    let metered = crate::budget::metered();
+    let mut union_guard = crate::budget::BudgetGuard::new();
     let first_rs = exec_in_virtual(vreader, &first_branch)?;
+    if metered {
+        union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
+    }
     let mut schema = first_rs.columns().to_vec();
     let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
     branches.push((true, first_rs.to_rows()));
 
     for (all, branch) in &select.unions {
+        crate::budget::check_cancel()?;
         let br_rs = exec_in_virtual(vreader, branch)?;
         if br_rs.columns().len() != schema.len() {
             return Err(invalid(format!(
@@ -927,6 +939,9 @@ fn exec_union_in_virtual<R: Reader>(
                 schema.len(),
                 br_rs.columns().len()
             )));
+        }
+        if metered {
+            union_guard.reserve(crate::budget::result_rows_bytes(&br_rs))?;
         }
         for (dst, (_, src_ty)) in schema.iter_mut().zip(br_rs.columns()) {
             if dst.1 != *src_ty {
@@ -942,7 +957,10 @@ fn exec_union_in_virtual<R: Reader>(
     // Coerce values in every branch to the unified column types BEFORE deduplication so
     // `SELECT 1 UNION SELECT 1.0` and `SELECT 1.0 UNION SELECT 1.00` collapse equal values.
     for (_, br_rows) in &mut branches {
-        for row in br_rows {
+        for (row_idx, row) in br_rows.iter_mut().enumerate() {
+            if (row_idx & 1023) == 0 {
+                crate::budget::check_cancel()?;
+            }
             for (val, (_, ty)) in row.iter_mut().zip(&schema) {
                 if !matches!(val, Value::Null) && !ty.admits(val) {
                     if let Ok(coerced) = val.clone().coerce_numeric_literal(*ty)
@@ -957,24 +975,31 @@ fn exec_union_in_virtual<R: Reader>(
         }
     }
 
+    // Find the last non-ALL `UNION` boundary: every row at or before that branch must be
+    // deduplicated once into a single `GroupTable`, while trailing `UNION ALL` branches append
+    // directly (matching SQL left-associative `UNION` / `UNION ALL` precedence in O(total rows)).
+    let last_distinct_idx = branches.iter().rposition(|(all, _)| !*all);
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    for (all, br_rows) in branches {
-        rows.extend(br_rows);
-        if !all {
-            let mut table = crate::kernels::GroupTable::default();
-            let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-            for row in rows {
+    let mut table = crate::kernels::GroupTable::default();
+    for (b_idx, (_, br_rows)) in branches.into_iter().enumerate() {
+        let dedup_this = last_distinct_idx.is_some_and(|last| b_idx <= last);
+        if dedup_this {
+            for (r_idx, row) in br_rows.into_iter().enumerate() {
+                if (r_idx & 1023) == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 let h = super::sql_row_hash(&row);
                 if table
-                    .find(h, |i| super::sql_row_eq(&unique[i], &row))
+                    .find(h, |i| super::sql_row_eq(&rows[i], &row))
                     .is_none()
                 {
                     let idx = table.insert(h) as usize;
-                    debug_assert_eq!(idx, unique.len());
-                    unique.push(row);
+                    debug_assert_eq!(idx, rows.len());
+                    rows.push(row);
                 }
             }
-            rows = unique;
+        } else {
+            rows.extend(br_rows);
         }
     }
 
@@ -1831,15 +1856,31 @@ fn eval_table_func<R: Reader>(
             let mut rows = Vec::new();
             let mut cur = start;
             let max_rows = 1_000_000usize;
+            let metered = crate::budget::metered();
+            let mut gen_guard = crate::budget::BudgetGuard::new();
+            let mut pending_bytes = 0usize;
             while (step > 0 && cur <= stop) || (step < 0 && cur >= stop) {
+                if (rows.len() & 1023) == 0 {
+                    crate::budget::check_cancel()?;
+                    if metered && pending_bytes > 0 {
+                        gen_guard.reserve(pending_bytes)?;
+                        pending_bytes = 0;
+                    }
+                }
                 if rows.len() >= max_rows {
                     return Err(invalid("generate_series exceeded row limit"));
                 }
                 rows.push(vec![Value::Int64(cur)]);
+                if metered {
+                    pending_bytes = pending_bytes.saturating_add(64);
+                }
                 let Some(next) = cur.checked_add(step) else {
                     break;
                 };
                 cur = next;
+            }
+            if metered && pending_bytes > 0 {
+                gen_guard.reserve(pending_bytes)?;
             }
             Ok(ResultSet::from_rows(
                 vec![(col_name.to_owned(), rizzdb_core::DataType::Int64)],
@@ -2082,23 +2123,39 @@ fn select_output_column_names<R: Reader>(
             .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &ctes));
         ctes.push((cte.name.clone(), cols));
     }
+    let cap = rizzdb_sql::MAX_COLUMNS + 1;
     let mut out = Vec::new();
     for (i, item) in select.items.iter().enumerate() {
+        if out.len() >= cap {
+            break;
+        }
         match item {
             SelectItem::Wildcard => {
                 let mut expand_tr = |tr: &TableRef| {
+                    if out.len() >= cap {
+                        return;
+                    }
                     if tr.table_func.is_some() {
                         out.push(table_ref_qualifier(tr));
                     } else if let Some(sub) = &tr.subquery {
-                        out.extend(select_output_column_names(vreader, sub, &ctes));
+                        let rem = cap - out.len();
+                        out.extend(
+                            select_output_column_names(vreader, sub, &ctes)
+                                .into_iter()
+                                .take(rem),
+                        );
                     } else if let Some((_, cte_cols)) =
                         ctes.iter().rev().find(|(n, _)| *n == tr.name)
                     {
-                        out.extend(cte_cols.iter().cloned());
+                        let rem = cap - out.len();
+                        out.extend(cte_cols.iter().take(rem).cloned());
                     } else if let Ok(tid) = vreader.table_id(&tr.name)
                         && let Ok(def) = vreader.table_def(tid)
                     {
                         for (_, col) in def.live_columns() {
+                            if out.len() >= cap {
+                                break;
+                            }
                             out.push(col.name.clone());
                         }
                     }
@@ -2112,21 +2169,30 @@ fn select_output_column_names<R: Reader>(
             }
             SelectItem::QualifiedWildcard(qual) => {
                 let mut expand_tr = |tr: &TableRef| {
-                    if table_ref_qualifier(tr) != *qual {
+                    if out.len() >= cap || table_ref_qualifier(tr) != *qual {
                         return;
                     }
                     if tr.table_func.is_some() {
                         out.push(table_ref_qualifier(tr));
                     } else if let Some(sub) = &tr.subquery {
-                        out.extend(select_output_column_names(vreader, sub, &ctes));
+                        let rem = cap - out.len();
+                        out.extend(
+                            select_output_column_names(vreader, sub, &ctes)
+                                .into_iter()
+                                .take(rem),
+                        );
                     } else if let Some((_, cte_cols)) =
                         ctes.iter().rev().find(|(n, _)| *n == tr.name)
                     {
-                        out.extend(cte_cols.iter().cloned());
+                        let rem = cap - out.len();
+                        out.extend(cte_cols.iter().take(rem).cloned());
                     } else if let Ok(tid) = vreader.table_id(&tr.name)
                         && let Ok(def) = vreader.table_def(tid)
                     {
                         for (_, col) in def.live_columns() {
+                            if out.len() >= cap {
+                                break;
+                            }
                             out.push(col.name.clone());
                         }
                     }
@@ -3313,9 +3379,13 @@ fn try_exec_correlated<R: Reader>(
     }
 
     // 3. Evaluate each correlated subquery once per outer row.
+    let metered = crate::budget::metered();
+    let mut corr_guard = crate::budget::BudgetGuard::new();
+    let mut pending_bytes = 0usize;
     let mut corr_types: Vec<Option<rizzdb_core::DataType>> = vec![None; corr_nodes.len()];
     let mut enriched_rows: Vec<Vec<Value>> = Vec::with_capacity(base_rows.len());
-    for mut row in base_rows {
+    for (row_idx, mut row) in base_rows.into_iter().enumerate() {
+        crate::budget::check_cancel()?;
         for (k, node) in corr_nodes.iter().enumerate() {
             match node {
                 CorrelatedNode::Scalar(sub) => {
@@ -3364,7 +3434,18 @@ fn try_exec_correlated<R: Reader>(
                 }
             }
         }
+        if metered {
+            let rb: usize = row.iter().map(crate::budget::value_bytes).sum();
+            pending_bytes = pending_bytes.saturating_add(rb);
+            if pending_bytes >= 65_536 || (row_idx & 63) == 63 {
+                corr_guard.reserve(pending_bytes)?;
+                pending_bytes = 0;
+            }
+        }
         enriched_rows.push(row);
+    }
+    if metered && pending_bytes > 0 {
+        corr_guard.reserve(pending_bytes)?;
     }
 
     // 4. Register enriched rows as a temporary virtual table and run the outer SELECT over it.

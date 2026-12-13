@@ -408,7 +408,19 @@ impl<'a> Parser<'a> {
         self.push_node(AstNode::Class(id))
     }
 
+    fn is_empty(&self, id: u32) -> bool {
+        matches!(self.nodes[id as usize], AstNode::Empty)
+    }
+
+    fn push_repeat(&mut self, inner: u32, min: usize, max: Option<usize>) -> Result<u32> {
+        if self.is_empty(inner) || (min == 0 && max == Some(0)) {
+            return self.push_node(AstNode::Empty);
+        }
+        self.push_node(AstNode::Repeat { inner, min, max })
+    }
+
     fn fold_seq(&mut self, mut seq: Vec<u32>) -> Result<u32> {
+        seq.retain(|&id| !self.is_empty(id));
         match seq.len() {
             0 => self.push_node(AstNode::Empty),
             1 => Ok(seq.pop().expect("len 1")),
@@ -421,6 +433,8 @@ impl<'a> Parser<'a> {
         frame.branches.push(last);
         if frame.branches.len() == 1 {
             Ok(frame.branches.pop().expect("len 1"))
+        } else if frame.branches.iter().all(|&id| self.is_empty(id)) {
+            self.push_node(AstNode::Empty)
         } else {
             self.push_node(AstNode::Alt(frame.branches))
         }
@@ -491,7 +505,7 @@ impl<'a> Parser<'a> {
                         '?' => (0, Some(1)),
                         _ => unreachable!(),
                     };
-                    let rep = self.push_node(AstNode::Repeat { inner, min, max })?;
+                    let rep = self.push_repeat(inner, min, max)?;
                     stack
                         .last_mut()
                         .expect("non-empty frame stack")
@@ -510,7 +524,7 @@ impl<'a> Parser<'a> {
                         if self.pos < self.pat.len() && self.pat[self.pos] == '?' {
                             self.pos += 1;
                         }
-                        let rep = self.push_node(AstNode::Repeat { inner, min, max })?;
+                        let rep = self.push_repeat(inner, min, max)?;
                         stack
                             .last_mut()
                             .expect("non-empty frame stack")
@@ -864,7 +878,19 @@ fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<CompiledRegex>
         Ok(pc)
     };
 
+    const MAX_COMPILE_STEPS: usize = 65_536;
+    let mut compile_steps = 0usize;
+
     while let Some(task) = tasks.pop() {
+        compile_steps += 1;
+        if compile_steps > MAX_COMPILE_STEPS {
+            return Err(regex_err(format!(
+                "regular expression exceeds maximum compile step limit ({MAX_COMPILE_STEPS})"
+            )));
+        }
+        if (compile_steps & 255) == 0 {
+            crate::budget::check_cancel()?;
+        }
         match task {
             CompileTask::Emit(node_id) => match &parser.nodes[node_id as usize] {
                 AstNode::Empty => {}
@@ -907,6 +933,9 @@ fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<CompiledRegex>
                     let inner = *inner;
                     let min = *min;
                     let max = *max;
+                    if matches!(parser.nodes[inner as usize], AstNode::Empty) {
+                        continue;
+                    }
                     match (min, max) {
                         (0, Some(0)) => {}
                         (0, Some(1)) => {

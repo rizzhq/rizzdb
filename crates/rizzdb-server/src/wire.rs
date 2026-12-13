@@ -678,7 +678,12 @@ pub(crate) fn write_row_description(
     formats: &[i16],
 ) -> io::Result<()> {
     let mut buf = Vec::new();
-    let count = i16::try_from(cols.len()).expect("column count fits in i16");
+    let count = i16::try_from(cols.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("column count {} exceeds pgwire i16 limit", cols.len()),
+        )
+    })?;
     buf.extend_from_slice(&count.to_be_bytes());
     for (idx, (name, dt)) in cols.iter().enumerate() {
         let fmt = formats.get(idx).copied().unwrap_or(0);
@@ -702,7 +707,12 @@ pub(crate) fn write_row_view(
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     scratch.clear();
-    let count = i16::try_from(row.len()).expect("column count fits in i16");
+    let count = i16::try_from(row.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("column count {} exceeds pgwire i16 limit", row.len()),
+        )
+    })?;
     scratch.extend_from_slice(&count.to_be_bytes());
     for idx in 0..row.len() {
         let fmt = formats.get(idx).copied().unwrap_or(0);
@@ -715,7 +725,12 @@ pub(crate) fn write_row_view(
             val.write_pg_binary(scratch)
         };
         if present {
-            let cell_len = i32::try_from(scratch.len() - (len_at + 4)).expect("cell fits in i32");
+            let cell_len = i32::try_from(scratch.len() - (len_at + 4)).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "wire cell length exceeds pgwire i32 limit",
+                )
+            })?;
             scratch[len_at..len_at + 4].copy_from_slice(&cell_len.to_be_bytes());
         } else {
             scratch[len_at..len_at + 4].copy_from_slice(&(-1_i32).to_be_bytes());

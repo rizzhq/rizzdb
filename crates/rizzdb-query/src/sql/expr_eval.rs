@@ -372,7 +372,14 @@ pub(super) fn eval_sql_expr_with(
                     return Err(invalid(format!("{side} requires Text, found {dt:?}")));
                 }
             }
-            Ok(crate::ast::eval_like(&s, &p, *negated))
+            match (&s, &p) {
+                (Value::Text(s), Value::Text(p)) => {
+                    let pat = rizzdb_core::LikePattern::new(p);
+                    let m = pat.matches_with_cancel(s, &mut crate::budget::check_cancel)?;
+                    Ok(Value::Bool(m ^ *negated))
+                }
+                _ => Ok(Value::Null),
+            }
         }
         SqlExpr::Case {
             operand,
@@ -997,21 +1004,34 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             }
             let sep_str = format_pg_concat_arg(&sep)?;
-            let mut parts = Vec::with_capacity(args.len().saturating_sub(1));
-            let mut total_bytes = 0usize;
+            let mut out = String::new();
+            let mut guard = crate::budget::BudgetGuard::new();
+            let mut has_any = false;
             for arg in &args[1..] {
+                crate::budget::check_cancel()?;
                 let v = eval(arg)?;
                 if v != Value::Null {
                     let piece = format_pg_concat_arg(&v)?;
-                    if !parts.is_empty() {
-                        total_bytes = total_bytes.saturating_add(sep_str.len());
+                    let added = if has_any {
+                        sep_str.len().saturating_add(piece.len())
+                    } else {
+                        piece.len()
+                    };
+                    let new_len = out.len().saturating_add(added);
+                    if new_len > MAX_SCALAR_STRING_BYTES {
+                        return Err(invalid(format!(
+                            "CONCAT_WS result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+                        )));
                     }
-                    total_bytes = total_bytes.saturating_add(piece.len());
-                    parts.push(piece);
+                    guard.reserve(added)?;
+                    if has_any {
+                        out.push_str(&sep_str);
+                    }
+                    out.push_str(&piece);
+                    has_any = true;
                 }
             }
-            let _guard = reserve_scalar_bytes(total_bytes)?;
-            Ok(Value::text(&parts.join(&sep_str)))
+            Ok(Value::text(&out))
         }
         "GREATEST" | "LEAST" => {
             if args.is_empty() {
@@ -1614,9 +1634,11 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             }
         }
         "PG_ARRAY" => {
-            let mut parts = Vec::with_capacity(args.len());
-            let mut total_bytes = 2usize;
+            let mut out = String::from("{");
+            let mut guard = crate::budget::BudgetGuard::new();
+            let mut first = true;
             for a in args {
+                crate::budget::check_cancel()?;
                 let piece = match eval(a)? {
                     Value::Null => "NULL".to_owned(),
                     Value::Text(s) => format_pg_array_element(Some(&s)),
@@ -1624,14 +1646,22 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                         format_pg_array_element(Some(&other.format_text().unwrap_or_default()))
                     }
                 };
-                if !parts.is_empty() {
-                    total_bytes = total_bytes.saturating_add(1);
+                let added = piece.len().saturating_add(usize::from(!first));
+                let projected = out.len().saturating_add(added).saturating_add(1);
+                if projected > MAX_SCALAR_STRING_BYTES {
+                    return Err(invalid(format!(
+                        "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+                    )));
                 }
-                total_bytes = total_bytes.saturating_add(piece.len());
-                parts.push(piece);
+                guard.reserve(added)?;
+                if !first {
+                    out.push(',');
+                }
+                out.push_str(&piece);
+                first = false;
             }
-            let _guard = reserve_scalar_bytes(total_bytes)?;
-            Ok(Value::text(&format!("{{{}}}", parts.join(","))))
+            out.push('}');
+            Ok(Value::text(&out))
         }
         "PG_ARRAY_SUBQUERY" => {
             if args.len() != 1 {
@@ -2506,8 +2536,11 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
         return Ok(ResultSet::new(meta, Vec::new()));
     }
     let mut meta = infer_empty_meta(&select.items, &[], &[])?;
+    let metered = crate::budget::metered();
+    let mut row_guard = crate::budget::BudgetGuard::new();
     let mut row = Vec::with_capacity(select.items.len());
     for item in &select.items {
+        crate::budget::check_cancel()?;
         let val = match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 return Err(invalid("SELECT * requires a FROM clause"));
@@ -2519,6 +2552,9 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
             }
             SelectItem::Expr { expr, .. } => eval_sql_expr(expr, &no_col, &no_agg)?,
         };
+        if metered {
+            row_guard.reserve(crate::budget::value_bytes(&val))?;
+        }
         row.push(val);
     }
     let no_group = |_: &SqlExpr| -> Option<Value> { None };
