@@ -953,9 +953,12 @@ impl EngineInner {
         drop(section);
         drop(previous);
 
-        let res = self.finish_staged_jbm_build(def.id, table, column, commit_ts, &live);
+        // Catalog DDL is already durably committed in WAL and published at `commit_ts`;
+        // post-commit backfill degrades to `scan_fallback` on transient read error rather than
+        // returning a definite error to the caller.
+        let _ = self.finish_staged_jbm_build(def.id, table, column, commit_ts, &live);
         drop(pin);
-        res.map(|()| (def.id, commit_ts))
+        Ok((def.id, commit_ts))
     }
 
     /// Runs the post-section JSON-bitmap backfill, buffered-commit catch-up, and persistence for a
@@ -1449,7 +1452,7 @@ impl crate::Txn<'_> {
                             path_base &= sbm;
                         }
                     }
-                    let (entries, _) = state.index.count_path(norm, &path_base);
+                    let (entries, _) = state.index.count_path(path, &path_base);
                     let mut m = BTreeMap::new();
                     for (v, n) in entries {
                         m.insert(v, n);
@@ -1480,7 +1483,7 @@ impl crate::Txn<'_> {
                             .iter()
                             .zip(&meets)
                             .all(|((sp, _), &m)| m || sp.strip_prefix("$.").unwrap_or(sp) == norm);
-                        if meets_others && let Some(sv) = eval_json_scalar(val, norm) {
+                        if meets_others && let Some(sv) = eval_json_scalar(val, path) {
                             *map.entry(sv).or_default() += 1;
                         }
                     }

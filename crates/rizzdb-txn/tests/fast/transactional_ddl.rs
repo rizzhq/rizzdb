@@ -1545,3 +1545,189 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
         engine_tight.close().unwrap();
     }
 }
+
+#[test]
+fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
+    use rizzdb_txn::testing::ReadFaults;
+    use rizzdb_txn::{Executor, Step, TaskHandle, TaskName, TestHooks};
+
+    struct PausedExecutor;
+    impl Executor for PausedExecutor {
+        fn spawn(&self, _name: TaskName, _task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+            TaskHandle::new(|| {})
+        }
+        fn shutdown(&self) {}
+    }
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        // Part A: Auto-commit `create_fulltext_index` and `create_json_bitmap_index` must return
+        // `Ok((id, commit_ts))` once the catalog DDL is durably committed in WAL, even if a
+        // transient table read fault fails the post-commit backfill (degrading to scan fallback
+        // and rebuilding cleanly on reopen).
+        let vfs = Arc::new(SimVfs::new(63));
+        let faults = ReadFaults::new("docs");
+        let mut cfg = config(storage);
+        cfg.test = TestHooks {
+            read_faults: Some(faults.clone()),
+            ..TestHooks::default()
+        };
+        let engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+        let (docs, _) = engine
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("body", DataType::Text, false),
+                    col("meta", DataType::Json, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut seed = engine.begin();
+            seed.insert(
+                docs,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::text("quantum entanglement"),
+                    Value::Json(rizzdb_core::Json::parse(r#"{"$":{"x":"alpha"}}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+            seed.commit().unwrap();
+        }
+
+        // Inject read fault on `docs` before creating FTS and JBM indexes.
+        faults.fail_reads(true);
+        let (fts_id, _) = engine
+            .create_fulltext_index("docs_fts", docs, vec![ColumnId::new(1)])
+            .expect(
+                "committed auto-commit FTS DDL must not return Err on post-commit backfill I/O",
+            );
+        let (jbm_id, _) = engine
+            .create_json_bitmap_index("docs_jbm", docs, ColumnId::new(2))
+            .expect(
+                "committed auto-commit JBM DDL must not return Err on post-commit backfill I/O",
+            );
+        {
+            let ro = engine.begin_read_only();
+            assert_eq!(ro.index("docs_fts"), Some(fts_id));
+            assert_eq!(ro.index("docs_jbm"), Some(jbm_id));
+        }
+
+        // Clear fault: FTS scan fallback answers accurately immediately, JBM signals NotCovered
+        // cleanly until reopen rebuilds both sidecars.
+        faults.fail_reads(false);
+        let hits = engine.fts_search("docs_fts", "quantum", 10).unwrap();
+        assert_eq!(hits.total_hits, 1, "[{storage:?}] scan-fallback FTS search");
+        {
+            let ro = engine.begin_read_only();
+            assert!(matches!(
+                ro.json_bitmap_facet_counts(jbm_id, None, None, &[], &[], &["$.$.x".to_owned()]),
+                Err(Error::NotCovered { .. })
+            ));
+        }
+
+        engine.close().unwrap();
+        let reopened = Engine::open(vfs.clone(), config(storage)).unwrap();
+        assert_eq!(
+            reopened
+                .fts_search("docs_fts", "quantum", 10)
+                .unwrap()
+                .total_hits,
+            1,
+            "[{storage:?}] rebuilt FTS after reopen"
+        );
+        // Part C: `json_bitmap_facet_counts` with literal `$` key (`"$.$.x"`) must strip `"$."`
+        // only once.
+        {
+            let ro = reopened.begin_read_only();
+            let facets = ro
+                .json_bitmap_facet_counts(jbm_id, None, None, &[], &[], &["$.$.x".to_owned()])
+                .unwrap();
+            assert_eq!(
+                facets.columns,
+                vec![vec![(Value::text("alpha"), 1)]],
+                "[{storage:?}] live json_bitmap_facet_counts must preserve literal `$` key"
+            );
+        }
+        reopened.close().unwrap();
+
+        // Part B: Non-FK transactional `CREATE UNIQUE INDEX` that closes/crashes before
+        // `IndexReady` must retain its `staged_unique_building` write fence across reopen so a
+        // concurrent writer cannot commit a duplicate and cause `build_step` to drop the index.
+        let vfs_u = Arc::new(SimVfs::new(64));
+        let manual_cfg = || EngineConfig {
+            row_storage: storage,
+            lsm: LsmConfig::tiny(),
+            maintenance: rizzdb_txn::Maintenance::Executor(Arc::new(PausedExecutor)),
+            ..EngineConfig::default()
+        };
+        let e1 = Engine::create(vfs_u.clone(), manual_cfg()).unwrap();
+        let (u_tbl, _) = e1
+            .create_table(TableDefInput {
+                name: "u_tbl".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("code", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut s = e1.begin();
+            s.insert(u_tbl, Row::new(vec![Value::Int64(1), Value::Int64(42)]))
+                .unwrap();
+            s.commit().unwrap();
+        }
+        let u_idx = {
+            let mut tx = e1.begin();
+            let id = tx
+                .create_index_def(
+                    "u_tbl_code",
+                    u_tbl,
+                    IndexKind::Ordered {
+                        columns: vec![ColumnId::new(1)],
+                        desc: vec![false],
+                        unique: true,
+                    },
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            id
+        };
+        // Close before `IndexReady` (PausedExecutor keeps the index Building) and reopen.
+        e1.close().unwrap();
+
+        let e2 = Engine::open(vfs_u, manual_cfg()).unwrap();
+        let mut dup = e2.begin();
+        dup.insert(u_tbl, Row::new(vec![Value::Int64(2), Value::Int64(42)]))
+            .unwrap();
+        assert_eq!(
+            dup.commit().unwrap_err(),
+            Error::SchemaChanged { table: u_tbl },
+            "[{storage:?}] reopened building unique index must fence concurrent writers"
+        );
+        for _ in 0..1_000 {
+            if e2.build_step(u_idx) == Step::Done {
+                break;
+            }
+        }
+        assert_eq!(
+            e2.begin_read_only().index("u_tbl_code"),
+            Some(u_idx),
+            "[{storage:?}] committed unique index must finish Ready and survive reopen"
+        );
+        let mut dup2 = e2.begin();
+        let res = dup2
+            .insert(u_tbl, Row::new(vec![Value::Int64(3), Value::Int64(42)]))
+            .and_then(|_| dup2.commit());
+        assert!(
+            matches!(res, Err(Error::UniqueViolation { .. })),
+            "[{storage:?}] ready unique index must enforce uniqueness, got {res:?}"
+        );
+        e2.close().unwrap();
+    }
+}

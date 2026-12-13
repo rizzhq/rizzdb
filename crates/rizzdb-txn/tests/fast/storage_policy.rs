@@ -783,13 +783,16 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
         .unwrap();
 
     let held_pin = e.begin_read_only();
-    for batch in 0..8i64 {
+    for batch in 0..16i64 {
         let mut tx = e.begin();
-        for i in 0..60i64 {
-            let id = batch * 60 + i;
-            let body = format!("term{id} alpha{id} beta{id} gamma{id} delta{id}");
-            let meta =
-                rizzdb_core::Json::parse(&format!(r#"{{"tag":"val_{id}","b":{batch}}}"#)).unwrap();
+        for i in 0..150i64 {
+            let id = batch * 150 + i;
+            let body = format!("term{id} alpha{id} beta{id}");
+            let v = id % 48;
+            let meta = rizzdb_core::Json::parse(&format!(
+                r#"{{"f0":"v{v}","f1":"v{v}","f2":"v{v}","f3":"v{v}","f4":"v{v}","f5":"v{v}","b":{batch}}}"#
+            ))
+            .unwrap();
             tx.insert(
                 docs,
                 Row::new(vec![
@@ -955,4 +958,143 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     assert_eq!(e.lsm_stats().stall_timeouts, 0);
     drop(pin);
     e.close().unwrap();
+}
+
+#[test]
+fn background_maintenance_compacts_dirty_fts_deltas_and_persist_rebases_concurrent_writes() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        // Part A: `maintain_storage()` triggers `checkpoint_step` when dirty FTS memory exceeds
+        // `write_buffer_bytes / 4` (even when `checkpoint_wal_bytes` is huge), swapping the FTS
+        // delta to a lazy disk-backed segment and dropping resident `rep.fts` sharply.
+        let lsm = LsmConfig {
+            memory_budget: 256 << 10,
+            block_bytes: 512,
+            run_target_bytes: 64 << 10,
+            level_base_bytes: 256 << 10,
+            checkpoint_wal_bytes: 64 << 20, // huge so WAL size alone never triggers checkpoint
+            ..LsmConfig::standard()
+        }
+        .with_memtable_bytes(16 << 10);
+        let vfs = SimVfs::new(4305);
+        let e = Arc::new(Engine::create(shared(&vfs), config(storage, lsm)).unwrap());
+        let (docs, _) = e
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "body".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        e.create_fulltext_index("docs_fts", docs, vec![ColumnId::new(1)])
+            .unwrap();
+
+        // Populate enough distinct FTS terms to push dirty delta well above write_buffer_bytes / 4.
+        for batch in 0..8i64 {
+            let mut tx = e.begin();
+            for i in 0..40i64 {
+                let id = batch * 40 + i;
+                let body = format!("alpha{id} beta{id} gamma{id} delta{id} eps{id}");
+                tx.insert(docs, Row::new(vec![Value::Int64(id), Value::text(&body)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let fts_before = e.representation_bytes().fts;
+        assert!(
+            fts_before > (lsm.write_buffer_bytes() / 4) as usize,
+            "[{storage:?}] expected dirty FTS delta > write_buffer_bytes/4, got {fts_before}"
+        );
+
+        let mut steps = 0usize;
+        while e.maintain_storage() {
+            steps += 1;
+            assert!(
+                steps < 64,
+                "[{storage:?}] maintain_storage did not converge"
+            );
+        }
+        let fts_after = e.representation_bytes().fts;
+        assert!(
+            fts_after < fts_before / 2,
+            "[{storage:?}] background maintenance must compact dirty FTS delta to disk ({fts_before} -> {fts_after})"
+        );
+
+        // Part B: Continuous concurrent FTS commits during repeated `checkpoint()` calls must
+        // rebase onto the newly persisted lazy disk-backed segment without losing any commit or
+        // letting FTS heap memory grow unboundedly.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_e = Arc::clone(&e);
+        let writer_stop = Arc::clone(&stop);
+        let written = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let writer_count = Arc::clone(&written);
+        #[allow(clippy::disallowed_methods)]
+        let writer = std::thread::spawn(move || {
+            let mut next_id = 1_000i64;
+            while !writer_stop.load(std::sync::atomic::Ordering::Acquire) && next_id < 1_160 {
+                let mut tx = writer_e.begin();
+                let body = format!("concurrent{next_id} stream{next_id} token{next_id}");
+                tx.insert(
+                    docs,
+                    Row::new(vec![Value::Int64(next_id), Value::text(&body)]),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                next_id += 1;
+                writer_count.store(next_id - 1_000, std::sync::atomic::Ordering::Release);
+            }
+        });
+
+        let mut ckpts = 0usize;
+        while written.load(std::sync::atomic::Ordering::Acquire) < 40 && ckpts < 64 {
+            e.checkpoint().unwrap();
+            ckpts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        writer.join().unwrap();
+
+        let total_concurrent = written.load(std::sync::atomic::Ordering::Acquire);
+        assert!(
+            total_concurrent > 0,
+            "[{storage:?}] writer must commit rows"
+        );
+        for id in [0i64, 319, 1_000, 1_000 + total_concurrent - 1] {
+            let term = if id < 1_000 {
+                format!("alpha{id}")
+            } else {
+                format!("concurrent{id}")
+            };
+            let hits = e.fts_search("docs_fts", &term, 10).unwrap();
+            assert_eq!(
+                hits.total_hits, 1,
+                "[{storage:?}] live FTS missing committed doc {id} ({term}) after concurrent checkpoint"
+            );
+        }
+
+        e.close_shared().unwrap();
+        drop(e);
+        let reopened = Engine::open(shared(&vfs), config(storage, lsm)).unwrap();
+        for id in [0i64, 319, 1_000, 1_000 + total_concurrent - 1] {
+            let term = if id < 1_000 {
+                format!("alpha{id}")
+            } else {
+                format!("concurrent{id}")
+            };
+            let hits = reopened.fts_search("docs_fts", &term, 10).unwrap();
+            assert_eq!(
+                hits.total_hits, 1,
+                "[{storage:?}] reopened FTS missing committed doc {id} ({term})"
+            );
+        }
+    }
 }

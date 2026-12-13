@@ -283,8 +283,6 @@ impl EngineInner {
                     && !catalog.catalog.index_dropped(latest, def.id)
                     && catalog.catalog.index_ready(latest, def.id).is_none()
                     && catalog.catalog.index_failed(latest, def.id).is_none()
-                    && crate::ddl::unique_index_has_fk_dependent(&catalog.catalog, latest, def)
-                        .is_some()
                 {
                     staged_unique_building
                         .entry(def.table)

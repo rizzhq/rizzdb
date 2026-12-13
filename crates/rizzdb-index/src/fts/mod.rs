@@ -1453,7 +1453,10 @@ impl FtsIndex {
                         if let Some(filtered) = subtract_opt_docs(pair, exclude) {
                             out.push((e.term.clone(), filtered));
                             if out.len() >= max {
-                                return Ok(out);
+                                if !has_delta {
+                                    return Ok(out);
+                                }
+                                break 'blocks;
                             }
                         }
                     }
@@ -1463,6 +1466,7 @@ impl FtsIndex {
         }
 
         if has_delta {
+            let mut delta_added = 0usize;
             for (term, dp) in self.postings.range::<str, _>((
                 std::ops::Bound::Included(prefix),
                 std::ops::Bound::Unbounded,
@@ -1485,10 +1489,15 @@ impl FtsIndex {
                     && let Some(filtered) = subtract_opt_docs(pair, exclude)
                 {
                     out.push((Box::from(term.as_ref()), filtered));
-                    if out.len() >= max {
+                    delta_added += 1;
+                    if delta_added >= max {
                         break;
                     }
                 }
+            }
+            if delta_added > 0 {
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                out.truncate(max);
             }
         }
 
