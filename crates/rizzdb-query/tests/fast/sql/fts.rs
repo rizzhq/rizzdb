@@ -775,3 +775,69 @@ fn sql_fts_top_k_bm25_pushdown_with_tie_breakers_parity() {
     let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
     run_checks(&reopened, "reopened-v5");
 }
+
+#[test]
+fn fts_order_by_ordinal_with_wildcard_and_ambiguous_alias() {
+    use rizzdb_query::execute_sql_query;
+    let engine = Engine::create(Arc::new(SimVfs::new(4299)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE docs (id INT PRIMARY KEY, rank INT, body TEXT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE FULLTEXT INDEX ft_body ON docs (body)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO docs VALUES \
+            (1, 10, 'rust rust rust'), \
+            (2, 30, 'rust alpha beta gamma'), \
+            (3, 20, 'rust rust alpha beta')",
+    )
+    .unwrap();
+
+    // `SELECT *, bm25() AS score` expands to 4 columns: (1:id, 2:rank, 3:body, 4:score).
+    // `ORDER BY 2 DESC` must sort by `rank DESC` (id=2, 3, 1), NOT by `bm25() DESC` (id=1, 3, 2)!
+    let by_rank = execute_sql_query(
+        &engine.begin_read_only(),
+        "SELECT *, bm25() AS score FROM docs WHERE fts_match('rust') ORDER BY 2 DESC LIMIT 3",
+    )
+    .unwrap()
+    .to_rows();
+    let ids_by_rank: Vec<Value> = by_rank.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        ids_by_rank,
+        vec![Value::Int64(2), Value::Int64(3), Value::Int64(1)],
+        "ORDER BY 2 DESC with SELECT *, bm25() must sort by rank, not bm25"
+    );
+
+    // `ORDER BY 4 DESC` targets `bm25() AS score` and must match `ORDER BY bm25() DESC` (id=1, 3, 2).
+    let by_score = execute_sql_query(
+        &engine.begin_read_only(),
+        "SELECT *, bm25() AS score FROM docs WHERE fts_match('rust') ORDER BY 4 DESC LIMIT 3",
+    )
+    .unwrap()
+    .to_rows();
+    let by_bm25 = execute_sql_query(
+        &engine.begin_read_only(),
+        "SELECT *, bm25() AS score FROM docs WHERE fts_match('rust') ORDER BY bm25() DESC LIMIT 3",
+    )
+    .unwrap()
+    .to_rows();
+    assert_eq!(by_score, by_bm25);
+    let ids_by_score: Vec<Value> = by_score.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        ids_by_score,
+        vec![Value::Int64(1), Value::Int64(3), Value::Int64(2)],
+        "ORDER BY 4 DESC with SELECT *, bm25() must sort by bm25"
+    );
+
+    // Duplicate alias `score` must NOT silently trigger BM25 top-K fast path; it must error as ambiguous.
+    let amb = execute_sql_query(
+        &engine.begin_read_only(),
+        "SELECT rank AS score, bm25() AS score FROM docs WHERE fts_match('rust') ORDER BY score DESC LIMIT 3",
+    );
+    assert!(
+        amb.is_err(),
+        "ambiguous duplicate alias in FTS ORDER BY must fail instead of picking bm25(): {amb:?}"
+    );
+}

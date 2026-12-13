@@ -2477,6 +2477,16 @@ impl DataType {
         }
     }
 
+    /// Parses a SQL text literal for comparison against a value of this type (e.g. `= ANY(array)`),
+    /// preserving full untyped decimal scale for `Decimal` instead of rounding to the LHS scale
+    /// (`ADR-0026`).
+    pub fn parse_comparison_value(self, text: &str) -> Result<Value> {
+        match self {
+            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
+            other => other.parse_assignment_value(text),
+        }
+    }
+
     /// Parses a SQL fixed-point decimal literal (e.g. `12345678901234.5678`) directly into this
     /// type when it is a `DECIMAL` type, rounding excess fractional digits half away from zero
     /// (`ADR-0026`), and returning `Ok(None)` for non-decimal types.

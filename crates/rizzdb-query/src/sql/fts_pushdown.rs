@@ -696,18 +696,67 @@ fn order_matches_bm25_desc(
             Ok(Some(Some(ref s))) if s == spec
         )
     };
+    let live_cols: Vec<&str> = def.live_columns().map(|(_, c)| c.name.as_str()).collect();
     match &order.target {
         OrderTarget::Expr(e) => check_expr(e),
         OrderTarget::Col(c) if c.table.is_none() => {
-            select.items.iter().enumerate().any(|(i, item)| {
-                select_item_name(item, i) == c.column
-                    && matches!(item, SelectItem::Expr { expr, .. } if check_expr(expr))
-            })
+            let mut match_count = 0usize;
+            let mut matched_bm25 = false;
+            for (i, item) in select.items.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                        for &col_name in &live_cols {
+                            if col_name == c.column {
+                                match_count += 1;
+                                matched_bm25 = false;
+                            }
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        if select_item_name(item, i) == c.column {
+                            match_count += 1;
+                            matched_bm25 = check_expr(expr);
+                        }
+                    }
+                    _ => {
+                        if select_item_name(item, i) == c.column {
+                            match_count += 1;
+                            matched_bm25 = false;
+                        }
+                    }
+                }
+            }
+            match_count == 1 && matched_bm25
         }
-        OrderTarget::Ordinal(ord) => ord
-            .checked_sub(1)
-            .and_then(|i| select.items.get(i))
-            .is_some_and(|item| matches!(item, SelectItem::Expr { expr, .. } if check_expr(expr))),
+        OrderTarget::Ordinal(ord) => {
+            let Some(target_idx) = ord.checked_sub(1) else {
+                return false;
+            };
+            let mut expanded_idx = 0usize;
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                        expanded_idx += live_cols.len();
+                        if target_idx < expanded_idx {
+                            return false;
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        if expanded_idx == target_idx {
+                            return check_expr(expr);
+                        }
+                        expanded_idx += 1;
+                    }
+                    _ => {
+                        if expanded_idx == target_idx {
+                            return false;
+                        }
+                        expanded_idx += 1;
+                    }
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
