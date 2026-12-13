@@ -3,7 +3,6 @@ id: ISS-n7jd
 title: "Integrate adversarial black-box regression checks and eliminate CPU-speed-sensitive test flakes"
 status: planned
 priority: P2
-milestone: MS-0030
 depends: []
 created: 2026-12-13
 ---

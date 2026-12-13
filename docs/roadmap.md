@@ -14,12 +14,13 @@ scripts/records.py issue next                       # what to work on
 ## Now
 
 - [MS-0030 — Test architecture, deterministic reproduction, and CI consolidation](milestones/0030-test-architecture-deterministic-reproduction-and.md):
-  replace manual differential regexes and deduplicate CI workflows (`ISS-fs8r`), audit and fix all
-  `RIZZDB_SEED=` reproduction paths (`ISS-mag3`), scope `nightly.yml` `storage-column`/`lsm-tiny`
-  and add a fast cross-mode smoke target (`ISS-3a3a`), trim slow `[profile.ci]` tests under 65 s
-  warm `--pre-push` (`ISS-kfde`), promote black-box adversarial checks and remove CPU-speed test
-  flakes (`ISS-n7jd`), and unify test/CI CLI tooling, docs, and agent instructions (`ISS-j2c4`) —
-  establishing a fast, reliable verification base before `MS-0029`.
+  structural `.config/nextest.toml` filters and deduplicated workflows (`ISS-fs8r`), 100%
+  deterministic `RIZZDB_SEED=` reproduction (`ISS-mag3`), scoped `nightly.yml` storage/LSM jobs
+  (`ISS-3a3a`), fast `[profile.ci]` tests under 1 s (`ISS-kfde`), radical simplification of
+  `check-closeout.py` and push `ci.yml` (`ISS-5xaz`), shared compiled artifacts across
+  `nightly.yml` jobs (`ISS-d78s`), and a complete system-first `docs/testing.md` rewrite with
+  deduplicated `AGENTS.md` / process docs (`ISS-j2c4`) — establishing a simple, fast, transparent
+  verification base before `MS-0029`.
 
 ## Next
 - [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):

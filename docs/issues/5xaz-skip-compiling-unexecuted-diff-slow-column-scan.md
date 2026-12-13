@@ -1,47 +1,57 @@
 ---
 id: ISS-5xaz
-title: "Skip compiling unexecuted diff/slow/column_scan test binaries in ci and nightly-smoke nextest runs"
+title: "Radically simplify check-closeout.py, push ci.yml, and fast-tier test execution"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0030
 depends: [ISS-3a3a]
 created: 2026-12-13
 ---
 
-# ISS-5xaz — Skip compiling unexecuted diff/slow/column_scan test binaries in ci and nightly-smoke nextest runs
+# ISS-5xaz — Radically simplify check-closeout.py, push ci.yml, and fast-tier test execution
 
 ## Goal
 
-`default-filter` in `.config/nextest.toml` filters tests at runtime, not at Cargo build time. As a
-result, both `[profile.ci]` and `--nightly-smoke` compile and link integration test binaries from
-which zero tests are executed:
+The test runner and push CI have accumulated substantial accidental complexity:
 
-1. **`nightly-smoke` (`scripts/check-closeout.py --nightly-smoke`, running on every push in
-   `ci.yml`):** Step 1 runs `cargo nextest run -p rizzdb-txn -p rizzdb-query -p rizzdb
-   -p rizzdb-server --cargo-profile release-checked --profile ci` without target scoping, so Cargo
-   compiles and optimizes 4 large integration test binaries in `release-checked` (`opt-level = 3`)
-   that `[profile.ci]` skips completely: `rizzdb-query::diff`, `rizzdb-txn::diff`,
-   `rizzdb-txn::slow`, and `rizzdb-txn::column_scan`.
-2. **Fast push gate (`CI_NEXTEST_CMD` in `scripts/check-closeout.py` and `ci.yml` `fast` job):**
-   `cargo nextest run --workspace --exclude rizzdb-bench --profile ci` compiles and links 5
-   integration test binaries that `[profile.ci]` skips completely: `rizzdb-query::diff` (15.0 s
-   CPU in `dev`), `rizzdb-txn::diff` (9.6 s), `rizzdb-txn::slow` (4.2 s), `rizzdb-lsm::diff`
-   (4.1 s), and `rizzdb-txn::column_scan` (2.5 s) — **35.3 s CPU** of wasted compilation in `dev`
-   and repeated rebuilds whenever `rizzdb-txn` or `rizzdb-query` changes.
+- `scripts/check-closeout.py` has grown to **1,200 lines** (+ 528 lines of unit tests) with 9+
+  overlapping CLI modes, a custom Python parallel lane scheduler (`split_parallel_static_prefix` /
+  `run_parallel_static_lanes`), a custom JUnit XML parser and cold/warm wall-time budget engine
+  (`check_junit`, `is_cold_run`, `budget_warning`), a `cargo metadata` reverse-dependency solver
+  (`--changed`), a `--from STEP` slicer, and a custom regex parser over `.config/nextest.toml`
+  (`differentials_targets`).
+- `.github/workflows/ci.yml` duplicates the fast gate logic, runs a `Check CI test timing budgets`
+  JUnit wrapper on top of `cargo-nextest`'s native `slow-timeout`, builds a heavy `release-checked`
+  `nightly-smoke` job on every push (including 4 skipped `diff`/`slow`/`column_scan` binaries in
+  `opt-level = 3`), and compiles 5 skipped integration binaries (`rizzdb-query::diff`,
+  `rizzdb-txn::diff`, `rizzdb-txn::slow`, `rizzdb-lsm::diff`, `rizzdb-txn::column_scan` — 35.3 s
+  CPU in `dev`) during `nextest --profile ci`.
+- Several verification scripts (`scripts/verify-pg-compat.py`, `scripts/crash-campaign.py`,
+  `scripts/check-bench-plain.py`) retain stale `Phase N` / `PostgreSQL 16` header docstrings.
 
-Eliminate compilation of unexecuted test binaries in both paths:
+Strip this accidental complexity down to a minimal, transparent setup with 1:1 parity between
+local pre-push and push CI:
 
-1. Resolve the active `ci`-profile test targets dynamically from `cargo metadata` (analogous to
-   `differentials_targets()` in `scripts/check-closeout.py`) — keeping `--lib` and all non-`diff` /
-   non-`slow` / non-`column_scan` integration test binaries (and `--bins` if any bin has unit tests)
-   while excluding `diff`, `slow`, and `column_scan` binaries from the `cargo nextest` build
-   invocation.
-2. Apply the scoped target list to both `nightly_smoke_steps()` step 1 (`release-checked` column
-   smoke) and `ci_nextest_cmd()` (used by `--pre-push`, `--fast`, `--changed`, and `.github/workflows/ci.yml`
-   via `scripts/check-closeout.py` or equivalent explicit target helper), while preserving
-   workspace feature unification (`--workspace --exclude rizzdb-bench`) so `testing` features stay
-   unified and `cargo clippy --workspace --all-targets` continues checking `diff`/`slow`/`column_scan`.
-3. Add unit tests in `scripts/tests/check_closeout_test.py` asserting that neither `nightly-smoke`
-   step 1 nor `ci` nextest compiles `diff`, `slow`, or `column_scan`, and verify that the exact
-   same set of tests executes in `[profile.ci]` before and after (zero dropped tests).
+1. **Trim `scripts/check-closeout.py` to `<= 350` lines:**
+   - Keep a small, clear CLI: `--pre-push` (1:1 parity with `ci.yml` `fast`), `--differentials`,
+     `--lsm-tiny`, `--storage-column`, and default full closeout (plus `--dry-run` and automatic
+     `mold`/`lld` detection).
+   - Remove the custom Python parallel lane scheduler, JUnit XML/budget parser and cold-run
+     heuristics (rely directly on `.config/nextest.toml` `slow-timeout`), `--changed` affected-crate
+     graph solver, `--nightly-smoke` mode, `--from STEP` slicer, and the `.config/nextest.toml`
+     regex parser (`differentials_targets` — pass simple explicit `--test diff --test column_scan`
+     / `--lib` flags for the few known differential crates instead).
+2. **Simplify `.github/workflows/ci.yml`:**
+   - Remove the `nightly-smoke` job from push CI (keep push CI fast and cheap in `dev`;
+     `nightly.yml` already runs `release-checked`, `column`, `lsm-tiny`, and `crash_loop`).
+   - Remove the `Check CI test timing budgets` (`--check-junit`) step (native `nextest`
+     `slow-timeout` already warns at `1 s` and terminates at `5 s`).
+   - Avoid compiling the 5 skipped `diff`/`slow`/`column_scan` integration binaries in
+     `[profile.ci]` using simple explicit test target flags (e.g. `--lib --bins --test fast --test
+     suite --test sim_pages --test block_charge`) without a `cargo metadata` parser — and verify
+     the exact same `[profile.ci]` test count runs before and after (zero dropped tests).
+3. **Clean stale docstrings & tests:** remove stale `Phase N` / `PostgreSQL 16` references from
+   `scripts/{verify-pg-compat,crash-campaign,check-bench-plain}.py` and trim
+   `scripts/tests/check_closeout_test.py` to match the simplified runner (`scripts/check-scripts.py`
+   green).
 

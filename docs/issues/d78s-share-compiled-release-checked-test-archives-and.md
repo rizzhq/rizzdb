@@ -2,9 +2,9 @@
 id: ISS-d78s
 title: "Share compiled release-checked test archives and rizzdb-server binary across nightly.yml jobs"
 status: planned
-priority: P2
+priority: P1
 milestone: MS-0030
-depends: [ISS-3a3a]
+depends: [ISS-5xaz]
 created: 2026-12-13
 ---
 
