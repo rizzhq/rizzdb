@@ -204,9 +204,6 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ## Tooling
 
-Decided on 2026-11-30 (decision log row 136), after lints written in bash and awk were evaded
-twice and one refused to run at a milestone close.
-
 - **No new shell scripts, and no awk, sed or grep over source code.** `scripts/check-scripts.py`
   fails on a tracked `*.sh` file that is not a listed entry shim.
 - **A check that reads Rust sources is Rust:** a rule in `tools/xtask`, over tokens

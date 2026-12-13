@@ -78,5 +78,4 @@ Candidates for later, not cloned yet: FoundationDB (simulation testing at scale)
 and Pebble (distributed MVCC, a Go LSM; M8), Lance (versioned columnar format).
 
 In cloud sessions the environment's setup script runs `scripts/fetch-refs.py`, so `refs/` is
-present when a session starts (P2 decision log row 68). Until then P2's specs cited several of
-these from memory; a citation is checked against `refs/` before it goes into a spec.
+present when a session starts. Check every citation against `refs/` before putting it into a spec.

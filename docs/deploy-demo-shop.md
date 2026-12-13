@@ -130,7 +130,7 @@ and `GCP_PROJECT`.
   `traceparent` / `X-Cloud-Trace-Context`. The app continues that trace.
 - **The app** sends a server span plus one child span per RizzDB operation (`rizzdb.sql`,
   `rizzdb.facets`, ...: statement, plan, rows, `rows_fetched`; start and duration as measured;
-  since Phase 67 the operation's profile as `db.rizzdb.count.<counter>` and
+  the operation's profile as `db.rizzdb.count.<counter>` and
   `db.rizzdb.phase_ms.<phase>`, and for an operation of 50 ms or more a child span per phase of
   1 ms or more, `rizzdb.phase.<name>`, laid out one after another: where the time went, not
   when) as OTLP/HTTP JSON to the Telemetry
@@ -141,11 +141,10 @@ and `GCP_PROJECT`.
 - **The export runs in the background, after the response.** Requests go into a bounded queue
   (1024; when full, spans are dropped rather than block a request), and one thread sends them in
   batches of up to 64 over a kept-alive connection. A request does not wait for it; the Telemetry
-  API takes ~100 ms per call (measured 2026-12-02, almost all of it the API's response time).
+  API takes ~100 ms per call (almost all of it the API's response time).
 - **That needs instance-based billing** (`--no-cpu-throttling`, set by the workflow). With
   request-based billing, Cloud Run throttles the CPU once a response is sent, so the exporter's
-  connections time out. Until 2026-12-02 the demo exported synchronously within each request
-  instead, which added ~100 ms to every API request. Instance-based billing bills the instance for
+  connections time out. Instance-based billing bills the instance for
   its whole lifetime, also while it idles after the last request (up to ~15 minutes before it scales
   to zero); with `--min-instances=0` it still costs nothing while nobody uses the demo.
   Cloudflare Containers would avoid this trade-off (CPU stays available between requests, idle CPU
