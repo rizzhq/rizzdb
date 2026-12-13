@@ -292,6 +292,19 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.scan_range(t, range)
     }
 
+    fn scan_range_chunks(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        limit_hint: Option<usize>,
+        on_chunk: &mut dyn FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    ) -> Result<()> {
+        if self.by_id.contains_key(&t) {
+            return Ok(());
+        }
+        self.inner.scan_range_chunks(t, range, limit_hint, on_chunk)
+    }
+
     fn supports_index_extremes(&self, t: TableId) -> bool {
         if self.by_id.contains_key(&t) {
             return false;

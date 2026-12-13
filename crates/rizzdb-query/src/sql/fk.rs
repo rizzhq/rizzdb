@@ -462,6 +462,7 @@ fn find_matching_children(
     child_def: &TableDef,
     fk: &ForeignKeyConstraint,
     parent_keys: &[Vec<Value>],
+    stop_after_first: bool,
 ) -> Result<Vec<(RowId, Row, usize)>> {
     if parent_keys.is_empty() {
         return Ok(Vec::new());
@@ -472,22 +473,25 @@ fn find_matching_children(
         .map(|(idx, pk)| (pk.as_slice(), idx))
         .collect();
     let mut matches = Vec::new();
-    for (rid, row) in txn.scan(child_def.id)? {
-        crate::budget::check_cancel()?;
-        let Some(child_vals) = extract_tuple(child_def, &row, &fk.columns) else {
-            continue;
-        };
-        if let Some(&key_idx) = key_lookup.get(child_vals.as_slice()) {
-            crate::budget::charge_checked(
-                crate::budget::row_values_bytes(row.values()).saturating_add(std::mem::size_of::<(
-                    RowId,
-                    Row,
-                    usize,
-                )>()),
-            )?;
-            matches.push((rid, row, key_idx));
+    txn.scan_chunks(child_def.id, |chunk| {
+        for (rid, row) in chunk {
+            crate::budget::check_cancel()?;
+            let Some(child_vals) = extract_tuple(child_def, &row, &fk.columns) else {
+                continue;
+            };
+            if let Some(&key_idx) = key_lookup.get(child_vals.as_slice()) {
+                crate::budget::charge_checked(
+                    crate::budget::row_values_bytes(row.values())
+                        .saturating_add(std::mem::size_of::<(RowId, Row, usize)>()),
+                )?;
+                matches.push((rid, row, key_idx));
+                if stop_after_first {
+                    return Ok(false);
+                }
+            }
         }
-    }
+        Ok(true)
+    })?;
     Ok(matches)
 }
 
@@ -532,7 +536,12 @@ pub(super) fn enforce_parent_delete(
         if deleted_keys.is_empty() {
             continue;
         }
-        let matching = find_matching_children(txn, &child_def, &fk, &deleted_keys)?;
+        let stop_after_first = matches!(
+            fk.on_delete,
+            ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
+        );
+        let matching =
+            find_matching_children(txn, &child_def, &fk, &deleted_keys, stop_after_first)?;
         if matching.is_empty() {
             continue;
         }
@@ -657,7 +666,11 @@ pub(super) fn enforce_parent_update(
             continue;
         }
         let old_keys: Vec<Vec<Value>> = key_changes.iter().map(|(o, _)| o.clone()).collect();
-        let matching = find_matching_children(txn, &child_def, &fk, &old_keys)?;
+        let stop_after_first = matches!(
+            fk.on_update,
+            ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
+        );
+        let matching = find_matching_children(txn, &child_def, &fk, &old_keys, stop_after_first)?;
         if matching.is_empty() {
             continue;
         }

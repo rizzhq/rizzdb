@@ -412,12 +412,12 @@ fn x5_values_ascending_and_typed() {
     let mut c = valid();
     c.values.insert(0, (Value::Null, bitmap(&[(0, &[2])])));
     load_craft(&c).unwrap();
-    // An undecodable value.
+    // An undecodable value (tags 0..=10 are valid value tags).
     let mut c = valid();
     c.values.clear();
     c.value_count = Some(1);
-    c.dirty = vec![9];
-    rejects(load_craft(&c), "X5: value 0: invalid value tag 9");
+    c.dirty = vec![11];
+    rejects(load_craft(&c), "X5: value 0: invalid value tag 11");
 }
 
 #[test]
@@ -1112,5 +1112,69 @@ fn two_position_files_and_their_rules() {
             Err(e) => assert!(e.starts_with(reason), "{e}"),
             Ok(_) => panic!("expected {reason}"),
         }
+    }
+}
+
+#[test]
+fn wide_decimal_and_bytes_bitmap_index_file_round_trips() {
+    let files = SimVfs::new(77);
+    let idx_id = IndexId::new(1);
+    let dec_ty = DataType::Decimal {
+        precision: 38,
+        scale: 2,
+    };
+    let dec_values = [
+        Value::decimal(-100_000_000_000_000_000_000_000_i128, 2).unwrap(),
+        Value::decimal(0, 2).unwrap(),
+        Value::decimal(100_000_000_000_000_000_000_000_i128, 2).unwrap(),
+    ];
+    let root = exact_root(
+        Timestamp::new(5),
+        dec_values
+            .iter()
+            .enumerate()
+            .map(|(seq, v)| (seq as u64, v)),
+    );
+    let hdr = IndexFileHeader {
+        written_at: Timestamp::new(6),
+        ..header(idx_id, dec_ty, dec_values.len() as u64)
+    };
+    let file = write_index_file(&files, FileId(41), &hdr, &root).unwrap();
+    let (w, _) = load(&files, idx_id, dec_ty, &file, Timestamp::new(6)).unwrap();
+    let img = w.image(dec_values.len() as u64);
+    assert_eq!(img.bitmaps.len(), dec_values.len());
+    for (seq, v) in dec_values.iter().enumerate() {
+        assert_eq!(img.bitmaps.get(v), Some(&vec![seq as u64]));
+    }
+
+    let bytes_values = [
+        Value::bytes(b"".as_slice()),
+        Value::bytes(b"\x00\xff".as_slice()),
+        Value::bytes(b"abc".as_slice()),
+    ];
+    let bytes_root = exact_root(
+        Timestamp::new(5),
+        bytes_values
+            .iter()
+            .enumerate()
+            .map(|(seq, v)| (seq as u64, v)),
+    );
+    let bytes_hdr = IndexFileHeader {
+        written_at: Timestamp::new(6),
+        ..header(idx_id, DataType::Bytes, bytes_values.len() as u64)
+    };
+    let bytes_file = write_index_file(&files, FileId(42), &bytes_hdr, &bytes_root).unwrap();
+    let (bw, _) = load(
+        &files,
+        idx_id,
+        DataType::Bytes,
+        &bytes_file,
+        Timestamp::new(6),
+    )
+    .unwrap();
+    let bimg = bw.image(bytes_values.len() as u64);
+    assert_eq!(bimg.bitmaps.len(), bytes_values.len());
+    for (seq, v) in bytes_values.iter().enumerate() {
+        assert_eq!(bimg.bitmaps.get(v), Some(&vec![seq as u64]));
     }
 }

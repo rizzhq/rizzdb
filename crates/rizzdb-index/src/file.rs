@@ -366,11 +366,12 @@ impl Body {
             0 => 1,
             1 => 2,
             2 | 3 | 8 => 9,
-            // A decimal (scale and units) and a date (days), as bounds of a banded position
-            // or values of an unbanded one.
+            // A decimal (scale and 64-bit or 128-bit units) and a date (days), as bounds of a
+            // banded position or values of an unbanded one.
             6 => 10,
+            10 => 18,
             7 => 5,
-            4 | 5 => {
+            4 | 5 | 9 => {
                 self.fill(5, &what)?;
                 let n = u32::from_le_bytes(
                     self.buf[self.pos + 1..self.pos + 5]

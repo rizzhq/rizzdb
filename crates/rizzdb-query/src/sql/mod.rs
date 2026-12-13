@@ -323,18 +323,37 @@ impl PreparedSql {
         mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
     ) -> Result<usize> {
         self.check_params(params)?;
-        if let Some(fp) = &self.fast_path
-            && let Some(rs) = try_exec_fast_path(reader, fp, params)?
-        {
-            sink(StreamItem::Columns(rs.columns()))?;
-            let mut total = 0usize;
-            for rb in rs.into_batches() {
-                if !rb.is_empty() {
-                    total += rb.len();
-                    sink(StreamItem::Batch(rb))?;
+        if let Some(fp) = &self.fast_path {
+            if let SelectFastPath::Range(range_fp) = fp {
+                if let Some(total) =
+                    try_stream_pk_range(reader, range_fp, params, |item| match item {
+                        StreamItem::Columns(cols) => sink(StreamItem::Columns(cols)),
+                        StreamItem::Batch(rb) => {
+                            crate::budget::check_cancel()?;
+                            let mut guard = crate::budget::BudgetGuard::new();
+                            if crate::budget::metered() {
+                                guard.reserve(crate::budget::columns_bytes(
+                                    rb.columns(),
+                                    rb.len(),
+                                ))?;
+                            }
+                            sink(StreamItem::Batch(rb))
+                        }
+                    })?
+                {
+                    return Ok(total);
                 }
+            } else if let Some(rs) = try_exec_fast_path(reader, fp, params)? {
+                sink(StreamItem::Columns(rs.columns()))?;
+                let mut total = 0usize;
+                for rb in rs.into_batches() {
+                    if !rb.is_empty() {
+                        total += rb.len();
+                        sink(StreamItem::Batch(rb))?;
+                    }
+                }
+                return Ok(total);
             }
-            return Ok(total);
         }
         let Statement::Select(select) = &self.stmt else {
             return Err(Error::InvalidQuery {
@@ -2912,17 +2931,21 @@ fn row_ids_matching_keyless(
     filter: Option<&SqlExpr>,
 ) -> Result<Vec<rizzdb_core::RowId>> {
     crate::budget::check_cancel()?;
-    let scanned = txn.scan(table_id)?;
-    if scanned.is_empty() {
-        return Ok(Vec::new());
-    }
     if filter.is_none() {
-        crate::budget::charge_checked(
-            scanned
-                .len()
-                .saturating_mul(std::mem::size_of::<rizzdb_core::RowId>()),
-        )?;
-        return Ok(scanned.into_iter().map(|(id, _)| id).collect());
+        let mut ids = Vec::new();
+        txn.scan_chunks(table_id, |chunk| {
+            crate::budget::check_cancel()?;
+            if !chunk.is_empty() {
+                crate::budget::charge_checked(
+                    chunk
+                        .len()
+                        .saturating_mul(std::mem::size_of::<rizzdb_core::RowId>()),
+                )?;
+                ids.extend(chunk.into_iter().map(|(id, _)| id));
+            }
+            Ok(true)
+        })?;
+        return Ok(ids);
     }
     let live: Vec<(ColumnId, String, rizzdb_core::DataType)> = def
         .live_columns()
@@ -2943,15 +2966,21 @@ fn row_ids_matching_keyless(
         meta.push((name.clone(), *dt));
     }
     let mut rows = Vec::new();
-    for (id, row) in scanned {
-        crate::budget::check_cancel()?;
-        let mut vals = Vec::with_capacity(live.len() + 1);
-        vals.push(Value::Int64(id.sequence.cast_signed()));
-        for (cid, _, _) in &live {
-            vals.push(row.slot(def, *cid).clone());
+    txn.scan_chunks(table_id, |chunk| {
+        for (id, row) in chunk {
+            crate::budget::check_cancel()?;
+            let mut vals = Vec::with_capacity(live.len() + 1);
+            vals.push(Value::Int64(id.sequence.cast_signed()));
+            for (cid, _, _) in &live {
+                vals.push(row.slot(def, *cid).clone());
+            }
+            crate::budget::charge_checked(crate::budget::row_values_bytes(&vals))?;
+            rows.push(vals);
         }
-        crate::budget::charge_checked(crate::budget::row_values_bytes(&vals))?;
-        rows.push(vals);
+        Ok(true)
+    })?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
     let vtable_name = format!("__rizzdb_dml_src_{}", table_id.get());
     let select = SelectStmt {
@@ -3137,14 +3166,15 @@ fn eval_row_filter(
     filter: Option<&crate::BoundExpr>,
     def: &rizzdb_core::TableDef,
     row: &Row,
-) -> bool {
-    match filter {
+) -> Result<bool> {
+    crate::budget::check_cancel()?;
+    Ok(match filter {
         None => true,
         Some(expr) => matches!(
             binder::eval_table_row_expr(expr, def, row),
             Value::Bool(true)
         ),
-    }
+    })
 }
 
 fn exec_update(
@@ -3277,46 +3307,50 @@ fn exec_update(
     let mut returned_rows = Vec::new();
     let mut fk_row_ids_to_check = Vec::new();
     let mut changed_pairs = Vec::new();
-    let fetched = txn.get_many(table_id, &ids)?;
-    if crate::budget::metered() {
-        let fetched_bytes: usize = fetched
-            .iter()
-            .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
-            .sum();
-        crate::budget::charge_checked(fetched_bytes)?;
-    }
-    for (row_id, row) in fetched {
+    for id_chunk in ids.chunks(1_024) {
         crate::budget::check_cancel()?;
-        let mut values: Vec<Value> = (0..def.columns.len())
-            .map(|i| {
-                row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
-                    .clone()
-            })
-            .collect();
-        for (id, expr) in &updates {
-            let v = eval_bound_update_expr(expr, &def, &compiled, *id, &row)?;
-            values[id.index()] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+        let fetched = txn.get_many(table_id, id_chunk)?;
+        let mut chunk_guard = crate::budget::BudgetGuard::new();
+        if crate::budget::metered() {
+            let fetched_bytes: usize = fetched
+                .iter()
+                .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
+                .sum();
+            chunk_guard.reserve(fetched_bytes)?;
         }
-        def.apply_type_bounds(&mut values)?;
-        let new_row = Row::new(values);
-        compiled.check_row(&def, &new_row)?;
-        if returning.is_some() {
-            crate::budget::charge_checked(crate::budget::row_values_bytes(new_row.values()))?;
-            returned_rows.push(new_row.clone());
+        for (row_id, row) in fetched {
+            crate::budget::check_cancel()?;
+            let mut values: Vec<Value> = (0..def.columns.len())
+                .map(|i| {
+                    row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
+                        .clone()
+                })
+                .collect();
+            for (id, expr) in &updates {
+                let v = eval_bound_update_expr(expr, &def, &compiled, *id, &row)?;
+                values[id.index()] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+            }
+            def.apply_type_bounds(&mut values)?;
+            let new_row = Row::new(values);
+            compiled.check_row(&def, &new_row)?;
+            if returning.is_some() {
+                crate::budget::charge_checked(crate::budget::row_values_bytes(new_row.values()))?;
+                returned_rows.push(new_row.clone());
+            }
+            if has_child_fks {
+                crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
+                fk_row_ids_to_check.push(row_id);
+            }
+            if has_parent_refs {
+                crate::budget::charge_checked(
+                    crate::budget::row_values_bytes(row.values())
+                        .saturating_add(crate::budget::row_values_bytes(new_row.values())),
+                )?;
+                changed_pairs.push((row, new_row.clone()));
+            }
+            txn.update(table_id, row_id, new_row)?;
+            affected += 1;
         }
-        if has_child_fks {
-            crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
-            fk_row_ids_to_check.push(row_id);
-        }
-        if has_parent_refs {
-            crate::budget::charge_checked(
-                crate::budget::row_values_bytes(row.values())
-                    .saturating_add(crate::budget::row_values_bytes(new_row.values())),
-            )?;
-            changed_pairs.push((row, new_row.clone()));
-        }
-        txn.update(table_id, row_id, new_row)?;
-        affected += 1;
     }
     if !changed_pairs.is_empty() {
         fk::enforce_parent_update(txn, table_id, &def, &changed_pairs, 0)?;
@@ -3362,20 +3396,25 @@ fn exec_delete(
         let rows = match target {
             DmlTarget::Empty => Vec::new(),
             DmlTarget::RowIds(ids) => {
-                let fetched = txn.get_many(table_id, &ids)?;
-                if crate::budget::metered() {
-                    let fetched_bytes: usize = fetched
-                        .iter()
-                        .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
-                        .sum();
-                    crate::budget::charge_checked(fetched_bytes)?;
-                }
-                let del_ids: Vec<rizzdb_core::RowId> = fetched.iter().map(|(id, _)| *id).collect();
-                let deleted_rows: Vec<Row> = fetched.into_iter().map(|(_, r)| r).collect();
-                if del_ids.len() == 1 {
-                    txn.delete(table_id, del_ids[0])?;
-                } else if !del_ids.is_empty() {
-                    txn.delete_batch(table_id, &del_ids)?;
+                let mut deleted_rows = Vec::new();
+                for id_chunk in ids.chunks(1_024) {
+                    crate::budget::check_cancel()?;
+                    let fetched = txn.get_many(table_id, id_chunk)?;
+                    if crate::budget::metered() {
+                        let fetched_bytes: usize = fetched
+                            .iter()
+                            .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
+                            .sum();
+                        crate::budget::charge_checked(fetched_bytes)?;
+                    }
+                    let del_ids: Vec<rizzdb_core::RowId> =
+                        fetched.iter().map(|(id, _)| *id).collect();
+                    if del_ids.len() == 1 {
+                        txn.delete(table_id, del_ids[0])?;
+                    } else if !del_ids.is_empty() {
+                        txn.delete_batch(table_id, &del_ids)?;
+                    }
+                    deleted_rows.extend(fetched.into_iter().map(|(_, r)| r));
                 }
                 deleted_rows
             }
@@ -3835,11 +3874,12 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
     })
 }
 
-fn try_exec_pk_range(
+fn try_stream_pk_range(
     reader: &impl Reader,
     fp: &PkRangeFastPath,
     params: &[Value],
-) -> Result<Option<ResultSet>> {
+    mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
+) -> Result<Option<usize>> {
     let table_id = reader.table_id(&fp.table)?;
     let def = reader.table_def(table_id)?;
     if def.primary_key.len() != 1 {
@@ -3882,69 +3922,104 @@ fn try_exec_pk_range(
         .iter()
         .map(|(_, name, dt)| (name.clone(), *dt))
         .collect();
+    sink(StreamItem::Columns(&meta))?;
     let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+        return Ok(Some(0));
     };
     if fp.limit == Some(0) {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+        return Ok(Some(0));
     }
     let range = KeyRange { lower, upper };
     if range.is_empty() {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+        return Ok(Some(0));
     }
     crate::budget::check_cancel()?;
-    let rows = reader.scan_range(table_id, &range)?;
-    let mut scan_guard = crate::budget::BudgetGuard::new();
-    if crate::budget::metered() && !rows.is_empty() {
-        let mut scan_bytes = rows.len() * (std::mem::size_of::<rizzdb_core::RowId>() + 32);
-        for (i, (_, row)) in rows.iter().enumerate() {
+    let limit_hint = fp.limit.map(|lim| fp.offset.saturating_add(lim));
+    let mut remaining_offset = fp.offset;
+    let mut remaining_limit = fp.limit;
+    let mut total_emitted = 0usize;
+    reader.scan_range_chunks(table_id, &range, limit_hint, &mut |chunk| {
+        crate::budget::check_cancel()?;
+        if chunk.is_empty() {
+            return Ok(true);
+        }
+        let mut chunk_guard = crate::budget::BudgetGuard::new();
+        if crate::budget::metered() {
+            let mut chunk_bytes = chunk
+                .len()
+                .saturating_mul(std::mem::size_of::<rizzdb_core::RowId>() + 32);
+            for (i, (_, row)) in chunk.iter().enumerate() {
+                if i & 0x3ff == 0 {
+                    crate::budget::check_cancel()?;
+                }
+                for v in row.values() {
+                    chunk_bytes = chunk_bytes.saturating_add(crate::budget::value_bytes(v));
+                }
+            }
+            chunk_guard.reserve(chunk_bytes)?;
+        }
+        let skip = remaining_offset.min(chunk.len());
+        remaining_offset -= skip;
+        let avail = chunk.len() - skip;
+        if avail == 0 {
+            return Ok(true);
+        }
+        let take = match remaining_limit {
+            Some(rem) => rem.min(avail),
+            None => avail,
+        };
+        if take == 0 {
+            return Ok(false);
+        }
+        // Push directly into columnar `Column`s (zero intermediate `Vec<Vec<Value>>`
+        // allocations and zero `Value::clone` on the range-scan SQL fast path).
+        let mut cols: Vec<rizzdb_core::Column> = out_cols
+            .iter()
+            .map(|(_, _, dt)| rizzdb_core::Column::with_capacity(*dt, take))
+            .collect();
+        for (i, (_, row)) in chunk.into_iter().skip(skip).take(take).enumerate() {
             if i & 0x3ff == 0 {
                 crate::budget::check_cancel()?;
             }
-            for v in row.values() {
-                scan_bytes += crate::budget::value_bytes(v);
-            }
-            if scan_bytes >= 64 * 1024 {
-                scan_guard.reserve(scan_bytes)?;
-                scan_bytes = 0;
+            for (col, (id, _, _)) in cols.iter_mut().zip(&out_cols) {
+                col.push(row.slot(&def, *id));
             }
         }
-        if scan_bytes > 0 {
-            scan_guard.reserve(scan_bytes)?;
+        let batch = rizzdb_core::ResultBatch::new(cols);
+        drop(chunk_guard);
+        total_emitted += take;
+        if let Some(rem) = &mut remaining_limit {
+            *rem -= take;
         }
-    }
-    if fp.offset >= rows.len() {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
-    }
-    let start = fp.offset;
-    let end = match fp.limit {
-        Some(limit) => start.saturating_add(limit).min(rows.len()),
-        None => rows.len(),
+        sink(StreamItem::Batch(batch))?;
+        Ok(remaining_limit != Some(0))
+    })?;
+    Ok(Some(total_emitted))
+}
+
+fn try_exec_pk_range(
+    reader: &impl Reader,
+    fp: &PkRangeFastPath,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let mut meta_out = Vec::new();
+    let mut batches = Vec::new();
+    let Some(_) = try_stream_pk_range(reader, fp, params, |item| match item {
+        StreamItem::Columns(meta) => {
+            meta_out = meta.to_vec();
+            Ok(())
+        }
+        StreamItem::Batch(batch) => {
+            crate::budget::charge_result(&batch);
+            crate::budget::check()?;
+            batches.push(batch);
+            Ok(())
+        }
+    })?
+    else {
+        return Ok(None);
     };
-    let slice = &rows[start..end];
-    if slice.is_empty() {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
-    }
-    // Push directly into columnar `Column`s (zero intermediate `Vec<Vec<Value>>`
-    // allocations and zero `Value::clone` on the range-scan SQL fast path).
-    let mut cols: Vec<rizzdb_core::Column> = out_cols
-        .iter()
-        .map(|(_, _, dt)| rizzdb_core::Column::with_capacity(*dt, slice.len()))
-        .collect();
-    for (i, (_, row)) in slice.iter().enumerate() {
-        if i & 0x3ff == 0 {
-            crate::budget::check_cancel()?;
-        }
-        for (col, (id, _, _)) in cols.iter_mut().zip(&out_cols) {
-            col.push(row.slot(&def, *id));
-        }
-    }
-    let batch = rizzdb_core::ResultBatch::new(cols);
-    drop(rows);
-    drop(scan_guard);
-    crate::budget::charge_result(&batch);
-    crate::budget::check()?;
-    Ok(Some(ResultSet::new(meta, vec![batch])))
+    Ok(Some(ResultSet::new(meta_out, batches)))
 }
 
 fn resolve_fast_path_columns(

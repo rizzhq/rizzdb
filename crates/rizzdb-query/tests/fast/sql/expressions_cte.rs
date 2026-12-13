@@ -4962,3 +4962,246 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
         );
     }
 }
+
+#[test]
+fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
+    use rizzdb_query::{FacetPath, FacetQuery, QueryMemoryPool, StreamItem, facets, prepare_sql};
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(7701)),
+            EngineConfig {
+                row_storage: storage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Chained `-> '$' ->> 'a'` must access literal "$" object key, not fuse to `$.a`.
+        assert_eq!(
+            query_rows(
+                &engine,
+                r#"SELECT JSON '{"$":{"a":1},"a":2}' -> '$' ->> 'a'"#
+            ),
+            vec![vec![Value::text("1")]],
+            "{storage:?}: literal '$' key must not be stripped as JSONPath root"
+        );
+        assert_eq!(
+            query_rows(&engine, r#"SELECT JSON '{"$":{"a":1}}' -> '$' ->> 'a'"#),
+            vec![vec![Value::text("1")]],
+            "{storage:?}: literal '$' key with no sibling 'a' must still resolve"
+        );
+        execute_sql(&engine, "CREATE TABLE jdoc (id INT PRIMARY KEY, doc JSON)").unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO jdoc VALUES (1, '{"$":{"a":1},"a":2,"nested":{"b":7}}')"#,
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT doc -> '$' ->> 'a', doc -> 'nested' ->> 'b' FROM jdoc"
+            ),
+            vec![vec![Value::text("1"), Value::text("7")]],
+            "{storage:?}: table column -> '$' ->> 'a' and normal chaining must both match"
+        );
+
+        // 2. Streaming PK range fast path: 2,500 rows × 1 KiB payload (~2.5 MiB) under 512 KiB cap.
+        execute_sql(
+            &engine,
+            "CREATE TABLE big_pk (id INT PRIMARY KEY, payload TEXT NOT NULL)",
+        )
+        .unwrap();
+        let pad = "p".repeat(1024);
+        let mut wtx = engine.begin();
+        for batch_start in (0..2_500_i64).step_by(250) {
+            let mut sql = String::from("INSERT INTO big_pk VALUES ");
+            for i in batch_start..(batch_start + 250) {
+                if i > batch_start {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("({i}, '{pad}_{i}')"));
+            }
+            rizzdb_query::execute_sql_in_txn(&mut wtx, &sql).unwrap();
+        }
+        wtx.commit().unwrap();
+
+        let pool = QueryMemoryPool::new(512 * 1024);
+
+        // 2a. `LIMIT 1` projecting `id` succeeds comfortably inside 512 KiB budget (early-stop).
+        let prep_lim1 = prepare_sql("SELECT id FROM big_pk WHERE id >= $1 LIMIT 1").unwrap();
+        let rs = pool
+            .run(|| {
+                let ro = engine.begin_read_only();
+                prep_lim1.query(&ro, &[Value::Int64(0)])
+            })
+            .unwrap();
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(0)]]);
+        assert_eq!(pool.used(), 0);
+
+        // 2b. `OFFSET` + `LIMIT` and RW transaction own-write overlay in primary-key order.
+        let prep_page =
+            prepare_sql("SELECT id FROM big_pk WHERE id >= $1 ORDER BY id ASC LIMIT 3 OFFSET 5")
+                .unwrap();
+        let page = pool
+            .run(|| {
+                let ro = engine.begin_read_only();
+                prep_page.query(&ro, &[Value::Int64(100)])
+            })
+            .unwrap();
+        assert_eq!(
+            page.to_rows(),
+            vec![
+                vec![Value::Int64(105)],
+                vec![Value::Int64(106)],
+                vec![Value::Int64(107)],
+            ]
+        );
+        let mut overlay_tx = engine.begin();
+        rizzdb_query::execute_sql_in_txn(&mut overlay_tx, "DELETE FROM big_pk WHERE id = 1")
+            .unwrap();
+        rizzdb_query::execute_sql_in_txn(
+            &mut overlay_tx,
+            "INSERT INTO big_pk VALUES (-5, 'own_neg'), (5000, 'own_tail')",
+        )
+        .unwrap();
+        let prep_five = prepare_sql("SELECT id FROM big_pk WHERE id >= $1 LIMIT 5").unwrap();
+        let overlaid = prep_five
+            .query(&overlay_tx, &[Value::Int64(-10)])
+            .unwrap()
+            .to_rows();
+        assert_eq!(
+            overlaid,
+            vec![
+                vec![Value::Int64(-5)],
+                vec![Value::Int64(0)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+                vec![Value::Int64(4)],
+            ],
+            "{storage:?}: streaming PK range must merge uncommitted inserts and hides deletes in key order"
+        );
+        overlay_tx.abort();
+
+        // 2c. Full materialized wide range exceeds 512 KiB budget, while `stream_query` streams
+        //     all 2,500 wide rows within the same 512 KiB budget.
+        let prep_all = prepare_sql("SELECT id, payload FROM big_pk WHERE id >= $1").unwrap();
+        let err = pool
+            .run(|| {
+                let ro = engine.begin_read_only();
+                prep_all.query(&ro, &[Value::Int64(0)])
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+            "{storage:?}: expected MemoryBudgetExceeded on wide materialized PK range, got {err:?}"
+        );
+        assert_eq!(pool.used(), 0);
+
+        let streamed = pool
+            .run(|| {
+                let ro = engine.begin_read_only();
+                let mut seen_cols = false;
+                let mut row_count = 0usize;
+                let total = prep_all.stream_query(&ro, &[Value::Int64(0)], |item| {
+                    match item {
+                        StreamItem::Columns(cols) => {
+                            assert_eq!(cols.len(), 2);
+                            seen_cols = true;
+                        }
+                        StreamItem::Batch(rb) => {
+                            row_count += rb.len();
+                        }
+                    }
+                    Ok(())
+                })?;
+                assert!(seen_cols);
+                assert_eq!(total, row_count);
+                Ok(total)
+            })
+            .unwrap();
+        assert_eq!(
+            streamed, 2_500,
+            "{storage:?}: stream_query must stream wide PK range within tight budget"
+        );
+        assert_eq!(pool.used(), 0);
+
+        // 3. Cooperative cancellation on PK range, non-matching DML RowScan, and FK child scan.
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
+            let ro = engine.begin_read_only();
+            prep_all.query(&ro, &[Value::Int64(0)])
+        })
+        .unwrap_err();
+        assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
+
+        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
+            let mut tx = engine.begin();
+            rizzdb_query::execute_sql_in_txn(
+                &mut tx,
+                "DELETE FROM big_pk WHERE payload = 'never_matches'",
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+            "{storage:?}: non-matching DELETE scan must honor cancellation, got {err:?}"
+        );
+
+        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
+            let mut tx = engine.begin();
+            rizzdb_query::execute_sql_in_txn(
+                &mut tx,
+                "UPDATE big_pk SET payload = 'x' WHERE payload = 'never_matches'",
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+            "{storage:?}: non-matching UPDATE scan must honor cancellation, got {err:?}"
+        );
+
+        execute_sql(&engine, "CREATE TABLE fk_p (id INT PRIMARY KEY)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE fk_c (id INT PRIMARY KEY, pid INT REFERENCES fk_p(id) ON DELETE RESTRICT)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO fk_p VALUES (1)").unwrap();
+        execute_sql(&engine, "INSERT INTO fk_c VALUES (10, 1), (11, 1)").unwrap();
+        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
+            let mut tx = engine.begin();
+            rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM fk_p WHERE id = 1")
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+            "{storage:?}: FK parent DELETE scan must honor cancellation, got {err:?}"
+        );
+        let restrict_err = execute_sql(&engine, "DELETE FROM fk_p WHERE id = 1").unwrap_err();
+        assert!(
+            matches!(restrict_err, rizzdb_core::Error::RestrictViolation { .. }),
+            "{storage:?}: expected RestrictViolation, got {restrict_err:?}"
+        );
+
+        // 4. `FacetPath::Scan` meters high-cardinality BTreeMap growth and honors cancellation.
+        let ro = engine.begin_read_only();
+        let fq = FacetQuery::table("big_pk")
+            .count("payload")
+            .force(FacetPath::Scan);
+        let facet_pool = QueryMemoryPool::new(64 * 1024);
+        let err = facet_pool.run(|| facets(&ro, &fq)).unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+            "{storage:?}: FacetPath::Scan must meter BTreeMap growth, got {err:?}"
+        );
+        assert_eq!(facet_pool.used(), 0);
+        let err = rizzdb_query::with_query_control(None, Some(cancelled), || facets(&ro, &fq))
+            .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+            "{storage:?}: FacetPath::Scan must honor cancellation, got {err:?}"
+        );
+    }
+}

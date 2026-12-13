@@ -890,7 +890,7 @@ impl<'e> Txn<'e> {
         mut compute: F,
     ) -> Result<usize>
     where
-        P: FnMut(&Row) -> bool,
+        P: FnMut(&Row) -> Result<bool>,
         F: FnMut(&Row, &mut [Value]) -> Result<()>,
     {
         self.enter()?;
@@ -920,7 +920,7 @@ impl<'e> Txn<'e> {
                 }
                 let raw_len = encoded_len(&raw);
                 let current = conform.row(raw);
-                if !predicate(&current) {
+                if !predicate(&current)? {
                     continue;
                 }
                 if !write_checked {
@@ -953,7 +953,7 @@ impl<'e> Txn<'e> {
                 Some(WriteOp::Patch(row, _, len, base)) => (row.clone(), Some(*len), Some(*base)),
                 Some(WriteOp::Delete(..)) | None => continue,
             };
-            if !predicate(&current) {
+            if !predicate(&current)? {
                 continue;
             }
             if !write_checked {
@@ -990,7 +990,7 @@ impl<'e> Txn<'e> {
         mut predicate: P,
     ) -> Result<usize>
     where
-        P: FnMut(&Row) -> bool,
+        P: FnMut(&Row) -> Result<bool>,
     {
         self.enter()?;
         let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
@@ -1019,7 +1019,7 @@ impl<'e> Txn<'e> {
                 }
                 let raw_len = encoded_len(&raw);
                 let current = conform.row(raw);
-                if !predicate(&current) {
+                if !predicate(&current)? {
                     continue;
                 }
                 if !write_checked {
@@ -1044,7 +1044,7 @@ impl<'e> Txn<'e> {
                 }
                 Some(WriteOp::Delete(..)) | None => continue,
             };
-            if !predicate(&current) {
+            if !predicate(&current)? {
                 continue;
             }
             if !write_checked {

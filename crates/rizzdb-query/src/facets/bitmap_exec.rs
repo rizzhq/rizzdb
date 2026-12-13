@@ -195,7 +195,7 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
                 };
                 crate::budget::charge_batch(&batch);
                 crate::budget::check()?;
-                return Ok(fetch_counts(plan, &batch));
+                return fetch_counts(plan, &batch);
             }
         }
     };
@@ -294,7 +294,8 @@ impl<'p> Counter<'p> {
 
     /// Folds a batch of `plan.needed`: the rows where the whole filter is `TRUE`, each counted
     /// in every column whose filters and other selections it meets (disjunctive).
-    fn fold(&mut self, batch: &Batch) {
+    fn fold(&mut self, batch: &Batch) -> Result<()> {
+        crate::budget::check_cancel()?;
         let plan = self.plan;
         self.rows += batch.len();
         let layout = Layout(&plan.needed);
@@ -335,8 +336,12 @@ impl<'p> Counter<'p> {
             .collect();
         let mut meets = vec![false; selected.len()];
         let mut json_meets = vec![false; json_selected.len()];
+        let metered = crate::budget::metered();
         // A column addressed by band is compared and counted by its band.
-        for r in rows {
+        for (idx, r) in rows.into_iter().enumerate() {
+            if idx & 0xff == 0 {
+                crate::budget::check_cancel()?;
+            }
             for (m, (c, values, column)) in meets.iter_mut().zip(&selected) {
                 *m = values.contains(&plan.code(*c, column.get(r)));
             }
@@ -352,7 +357,17 @@ impl<'p> Counter<'p> {
                 for (counts, (c, column)) in self.columns.iter_mut().zip(&counted) {
                     let meets_others = selected.iter().zip(&meets).all(|((s, ..), m)| *m || s == c);
                     if meets_others {
-                        *counts.entry(plan.code(*c, column.get(r))).or_default() += 1;
+                        let key = plan.code(*c, column.get(r));
+                        if let Some(cnt) = counts.get_mut(&key) {
+                            *cnt += 1;
+                        } else {
+                            if metered {
+                                crate::budget::charge_checked(
+                                    crate::budget::value_bytes(&key).saturating_add(64),
+                                )?;
+                            }
+                            counts.insert(key, 1);
+                        }
                     }
                 }
             }
@@ -366,11 +381,21 @@ impl<'p> Counter<'p> {
                         && let Value::Json(j) = column.get(r)
                         && let Ok(Some(sv)) = json_extract_normalized_scalar(&j, path)
                     {
-                        *counts.entry(sv).or_default() += 1;
+                        if let Some(cnt) = counts.get_mut(&sv) {
+                            *cnt += 1;
+                        } else {
+                            if metered {
+                                crate::budget::charge_checked(
+                                    crate::budget::value_bytes(&sv).saturating_add(64),
+                                )?;
+                            }
+                            counts.insert(sv, 1);
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn finish(self) -> FacetCounts {
@@ -406,16 +431,16 @@ pub(super) fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<Face
     };
     let _t = profile::timer(Phase::FacetCount);
     for batch in stream {
-        counter.fold(&batch?);
+        counter.fold(&batch?)?;
     }
     Ok(counter.finish())
 }
 
-pub(super) fn fetch_counts(plan: &FacetPlan, batch: &Batch) -> FacetCounts {
+pub(super) fn fetch_counts(plan: &FacetPlan, batch: &Batch) -> Result<FacetCounts> {
     let _t = profile::timer(Phase::FacetCount);
     let mut counter = Counter::new(plan);
-    counter.fold(batch);
-    counter.finish()
+    counter.fold(batch)?;
+    Ok(counter.finish())
 }
 
 /// Answers a facet query (module docs): the counts and the path that answered them.
@@ -546,7 +571,7 @@ pub(super) fn facets_on_path(
                     let batch = batch?;
                     crate::budget::charge_batch(&batch);
                     crate::budget::check()?;
-                    Ok((fetch_counts(&plan, &batch), FacetPath::Fetch))
+                    Ok((fetch_counts(&plan, &batch)?, FacetPath::Fetch))
                 }
             }
         }
