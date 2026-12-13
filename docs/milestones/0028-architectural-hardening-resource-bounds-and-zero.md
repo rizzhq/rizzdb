@@ -135,14 +135,16 @@ closeout findings), backed by permanent regression and adversarial tests across 
      0 problems), `backup_probe.py` (0 problems), `index_fuzz.py --rounds 50` (`3000 queries, diffs=0`
      vs PG 16), `storage_faults.py bitflip` (`silent/fatal: none`), and `sql_diff.py` (`semantics.sql`
      `row`/`column`, `txn.sql`, `audit2.sql`: 0 P0/P1 findings).
-3. **Iterative fresh-agent Red-Team audit loop (`ISS-ppnd`):**
+3. **Iterative fresh-agent Red-Team audit loop (`ISS-ppnd`) — NOT MET (waived by explicit user decision after Round 17):**
    - Completed **17 consecutive rounds** across all 4 domains. Domain 4 (Server & pgwire) converged
-     to **0 P0 / 0 P1** in Round 15; Domain 2 (Txn & Indexes) reached **0 P0 / 1 P1** in Round 17
-     (tracked as `ISS-xctj` under `MS-0029`); all Round 17 findings in Domain 1 (`ISS-0b2s`) and
-     Domain 3 (`ISS-h5e5`) were fixed.
-   - **Scope adjustment (user-approved):** Stopped after Round 17 rather than launching Round 18 so
-     structural consolidation (`MS-0029`) can eliminate the remaining duplicated execution/sidecar/
-     budget paths before running a fresh post-consolidation 4-domain Red-Team verification milestone.
+     to **0 P0 / 0 P1** in Round 15 and Domain 2 (Txn & Indexes) reached **0 P0 / 1 P1** in Round 17
+     (tracked as `ISS-xctj` under `MS-0029`), but Round 17 still found **2 P0s** in Domain 1
+     (`ISS-0b2s`) and **3 P0s + 6 P1s** in Domain 3 (`ISS-h5e5`).
+   - All Round 17 findings were fixed, but **no final verification round completed with zero
+     confirmed P0 findings across all 4 domains**. Per explicit user decision, `MS-0028` stops here
+     with Exit Criterion 3 unmet so structural consolidation (`MS-0029`) can eliminate the remaining
+     duplicated execution/sidecar/budget paths before a fresh post-consolidation 4-domain Red-Team
+     verification milestone.
 4. **Push CI & full `nightly.yml` green on final code commit `91bf0d2`:**
    - Push CI: 4 / 4 green (`CI`, `PG Drivers E2E`, `Deploy demo`, `Records`).
    - Hosted `nightly.yml` ([run 49148048245](https://github.com/rizzhq/rizzdb/actions/runs/49148048245)):
@@ -151,7 +153,7 @@ closeout findings), backed by permanent regression and adversarial tests across 
      `lsm-tiny` (`8m56s`), `storage-column` (`11m51s`), `differentials` (`4m30s`), `fuzz-smoke`
      (`4m52s`), `pg-compat` (`1m13s`, 3,336/3,336 vs live PG 19), `orm-compat` (`1m45s`),
      `pg-drivers` (`1m0s`), and `macos-smoke` (`57s`).
-5. **Suggestion box:** 1 open entry in [docs/suggestions.md](../suggestions.md) ready for triage at
+5. **Suggestion box:** 5 open entries in [docs/suggestions.md](../suggestions.md) ready for triage at
    milestone close sign-off.
 
 ## Retrospective

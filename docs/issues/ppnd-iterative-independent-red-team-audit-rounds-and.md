@@ -64,8 +64,10 @@ every fix backed by permanent regression tests across both `Lsm` and `Column` st
   - `sql_diff.py` (`semantics.sql` `row`/`column`, `txn.sql`, `audit2.sql`): PASS (0 P0/P1
     findings; remaining diffs are documented unsupported syntax/precision/display choices returning
     clean SQLSTATEs).
-- **Milestone transition decision (user-approved):** Concluded the `MS-0028` Red-Team loop after
-  fixing all Round 17 P0/P1 defects rather than launching Round 18, to proceed directly into
-  structural consolidation (`MS-0029`) and run a fresh post-consolidation 4-domain Red-Team
-  verification pass afterward.
+- **Zero-P0 gate status — NOT MET (waived by user decision after Round 17):** Round 17 still found
+  2 P0s in Domain 1 (`ISS-0b2s`) and 3 P0s + 6 P1s in Domain 3 (`ISS-h5e5`). All Round 17 findings
+  were fixed, but no final clean verification round completed with 0 confirmed P0s across all 4
+  domains; per explicit user decision, `MS-0028` closes with this gate unmet to move directly into
+  structural consolidation (`MS-0029`) before running a fresh post-consolidation 4-domain Red-Team
+  verification milestone.
 
