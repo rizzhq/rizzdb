@@ -95,13 +95,15 @@ RizzDB still needs:
   Stable, versioned on-disk format with upgrade paths (`ISS-t5ag`), primary-follower replication /
   HA (`ISS-0021`), and continuous WAL archiving / point-in-time recovery (`ISS-8ytk`) on top of
   existing online backup.
-- **PostgreSQL SQL & ORM compatibility ([MS-0020](milestones/0020-postgresql-sql-and-orm-compatibility.md),
-  [MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md)):**
-  streaming pgwire/poolers (`ISS-2wpb`), `COPY` (`ISS-e62k`), `FOREIGN KEY` constraints
-  (`ISS-47m6`), `ON CONFLICT` / `RETURNING` (`ISS-r6mz`), `pg_catalog` introspection (`ISS-c4ve`),
-  real-world ORM suite (`ISS-gfb5`), plus advanced SQL (`VIEW`, `UNION`/`INTERSECT`/`EXCEPT`,
-  `WITH RECURSIVE` `ISS-hxbe`, window functions `ISS-tqcm`, `RIGHT`/`FULL` joins & correlated
-  subqueries `ISS-xwph`).
+- **Hosted server operations ([MS-0024](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md)):**
+  Kubernetes `/healthz`/`/readyz` probes, graceful `SIGTERM` shutdown, GCS backup/restore
+  (`ISS-g798`), and decoupling the cloud demo onto standalone `rizzdb-server` over `pgwire`
+  (`ISS-gax7`, `ISS-c30j`).
+- **Advanced PostgreSQL SQL ([MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md)):**
+  `VIEW`, `INTERSECT`/`EXCEPT`, `WITH RECURSIVE` (`ISS-hxbe`), window functions (`ISS-tqcm`),
+  `RIGHT`/`FULL` outer joins & general correlated subqueries (`ISS-xwph`), `ARRAY`/`unnest` SRFs
+  (`ISS-bkqg`), and sequences (`SERIAL`), `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`, and
+  `CREATE SCHEMA` (`ISS-6bgk`).
 - **Analytical scaling ([MS-0010](milestones/0010-scaling-on-one-node-and-beyond.md)):**
   Multi-core parallel scans (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
   `ISS-0105`), and whole-buffer SIMD `LIKE` / zero-copy high-cardinality text `GROUP BY`

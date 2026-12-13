@@ -39,15 +39,14 @@ The GCP resources below were created before the project was renamed and keep the
   VM. It stands for network block storage.
 - **Safety net:** `--max-run-duration=4h` with `--instance-termination-action=DELETE`. A lost
   run cannot leave a VM running.
-- **Larger machines** (scaling tests in Phases 20 and 27) are discussed with the user before any
-  run. ARM is not needed (2026-11-14).
+- **Larger machines** (scaling tests) are discussed with the user before any run; ARM is not used.
 
 ## Spend limits
 
 - **Host:** GCE `c3-standard-4-lssd` Spot (4 vCPU, 16 GB, local NVMe, `pd-balanced`) through
   the gateway below, one VM at a time. Larger machines require explicit user approval.
-- **Standing spend limits** (decision-log row 65): ≤ ≈ $5 per launch, stop and ask before
-  passing 75 % of an active budget window (≈ $15 for the next wave of work).
+- **Standing spend limits:** ≤ ≈ $5 per launch; stop and ask before passing 75 % of an active
+  budget window (≈ $15 for the next wave of work).
 
 ## Gateway: how sessions run measurements
 
@@ -192,7 +191,7 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
 
 ## Raw output and the run manifest
 
-Raw output stays in the bucket (Phase 28); the repository holds the results documents and
+Raw output stays in the bucket; the repository holds the results documents and
 `docs/experiments/runs.tsv` ([docs/experiments/README.md](experiments/README.md)). Three
 scripts reach it through the gateway, with sequential requests and one retry:
 
@@ -213,7 +212,7 @@ needs the clone beside it: the program clones the commit itself when the gateway
 has not). The job is in the instance metadata:
 
 - `nexdb-commit`
-- `nexdb-suite` (`smoke`: fio plus `commit-disk` on both disks; `commit`, Phase 20: `commit-disk`
+- `nexdb-suite` (`smoke`: fio plus `commit-disk` on both disks; `commit`: `commit-disk`
   with and without `--preallocate` on both disks, then the e-shop closed and paced runs)
 - `nexdb-run`
 - `nexdb-bucket`
@@ -232,7 +231,7 @@ gcloud compute instances create nexdb-run-<run-id> --project=jsedlacek-nexdb-ben
 Read the results with `gcloud storage cat gs://jsedlacek-nexdb-bench-results/runs/<run-id>/…`.
 Spot preemption deletes the VM: the run has no `status` file and is repeated.
 
-## Run status and failures (Phase 30b)
+## Run status and failures
 
 - **`status`:** `ok` (every command exited 0), `partial` (a measured command exited non-zero:
   it is recorded and the suite went on) or `failed` (a fatal step: the run stopped there, its
@@ -252,7 +251,7 @@ Spot preemption deletes the VM: the run has no `status` file and is repeated.
   family (metadata `instance/image`). The family is not pinned (security updates), so the
   image is recorded instead.
 
-## The DuckDB side and its files (Phase 30b)
+## The DuckDB side and its files
 
 Every DuckDB CLI process runs with `-bail`. A step fails the run on a non-zero exit, on an
 error line, or unless its output holds exactly one `Run Time` line per timed query.
@@ -268,25 +267,23 @@ error line, or unless its output holds exactly one `Run Time` line per timed que
   text is equal. A float form (exponent, `inf`, `nan`), or a column named in
   `--float-columns`, compares with a relative tolerance of 1e-9. `--min-rows N` fails on fewer
   rows. The script's docstring has the details.
-- **Two DuckDB versions:** an `Analytics` step runs P2's pinned v1.1.3 (`DUCKDB_VERSION`, files
-  without a tag, paths as P2's). With `RIZZDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
+- **Two DuckDB versions:** an `Analytics` step runs pinned v1.1.3 (`DUCKDB_VERSION`, files
+  without a tag). With `RIZZDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
   runs the current release (`DUCKDB_CURRENT_VERSION`, v1.5.6, pinned by SHA-256). The current
   release has its own zip and directory (`/opt/duckdb-current.zip`, `/opt/duckdb-current.d/`),
   its own database (`duck-current.db`), its own result files (`qN.duckdb-current.csv`) and its
   own `-current` logs. Both cross-checks must pass.
 
-## Suite `p3-close` (Phase 30b close measurement)
+## Suite `p3-close`
 
-The close protocol in `docs/archive/phases/phase-30b-self-driving-engine.md`, as amended by decision
-row 114. The suite runs these commands in order:
+The suite runs these commands in order:
 
 1. The four fio gates, once.
 2. For each of seeds 1, 2 and 3: `commit-disk` on NVMe and pd, each with and without
    `--preallocate`; `eshop-nvme-sN`, then `eshop-half-nvme-sN` at half its rate (`--seed N
-   --seconds 240`, row 130); `wa-lsm-100-sN` (600 s at 100
-   commits/s).
-3. The analytics comparison at 10 M lines, against P2's pinned DuckDB (the current release is cut, row 128).
-4. P2's criterion-6 equal-work pair, once, with seed 1: `wa-eq-s1`, then `wa-eq-100-s1`
+   --seconds 240`); `wa-lsm-100-sN` (600 s at 100 commits/s).
+3. The analytics comparison at 10 M lines against pinned DuckDB v1.1.3.
+4. Equal-work write-amplification pair, once, with seed 1: `wa-eq-s1`, then `wa-eq-100-s1`
    (600 000 commits each).
 
 `wa-eq-100-s1` is the longest command (about 6 100 s), so it runs last.
