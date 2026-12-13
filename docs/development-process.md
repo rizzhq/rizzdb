@@ -27,10 +27,13 @@ disposition for each open entry (an issue, a process or tooling change, a merge,
 reason), the user decides, and one commit applies them. **A milestone close waits for the user:** once all milestone issues are `done`, the coordinator
 moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`) to run the
 closeout gate (including a green full `nightly.yml` run on the milestone-closing commit) and
-measure exit criteria by its protocol, writes `## Outcome` and a brief
+measure exit criteria by its protocol, writes `## Outcome` (with an explicit `MET` or `NOT MET`
+verdict for every exit criterion — never softening an unmet criterion) and a brief
 `## Retrospective` in the milestone file (what worked, friction & lessons learned,
 DX/CI/monolith/ADR check, and recommendation: next feature milestone, 1–2 hygiene issues, or a
-short cooldown), and triages open suggestions. The user reviews and closes the milestone
+short cooldown), logs any unrecorded closeout/CI/test/tooling friction (retries, slow-test budget
+notes, broken reproducers, timeouts) to [suggestions.md](suggestions.md), and then proposes triage
+for all open suggestions. The user reviews and closes the milestone
 (`scripts/records.py milestone close MS-NNNN`). Each new milestone is activated and started in a
 fresh session so it begins with clean context.
 

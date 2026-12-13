@@ -13,16 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0028 — Architectural hardening, resource bounds, and zero-P0 audit](milestones/0028-architectural-hardening-resource-bounds-and-zero.md):
-  eliminate recurring P0/P1 defect classes structurally — atomic multi-step DDL WAL batching
-  (`ISS-ef80`), synchronous `CREATE UNIQUE INDEX` (`ISS-acg9`), explicit transactional DDL contract
-  (`ISS-vaqg`), linear-time iterative Thompson NFA regex (`ISS-htvw`), non-cloning parser AST +
-  scalar/string memory-pool & per-row cancellation (`ISS-x22a`), atomic bounded `COPY` + unified
-  constraint enforcement (`ISS-xzwx`), resilient accept loops & safe server defaults (`ISS-1mns`),
-  incremental undo-log savepoints (`ISS-3y66`), L1 compaction overlap fix (`ISS-fb58`), SQL
-  binding/fast-path invariants (`ISS-j1x4`), PostgreSQL type bounds / identifier case-folding /
-  `SQLSTATE` (`ISS-6v2t`), structured `ARRAY` & PG semantic parity (`ISS-gann`), and iterative
-  fresh-agent Red-Team audit rounds (`ISS-ppnd`).
+- (none — next up: `MS-0029`, to be activated in a fresh session)
 
 ## Next
 - [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
@@ -176,6 +167,15 @@ scripts/records.py issue next                       # what to work on
   `oltp_checkout_8c` `311.0 -> 553.0 tx/s` (#1 of 5, `p99 24.0 ms`), and `oltp_product_update_1c`
   `p99 21.94 -> 4.04 ms` `ISS-egeb`), verified head-to-head in Docker (`52.4 MiB` peak container
   RAM, `all_agreed=True`, `all_ok=True`) and with 9/9 green `nightly.yml` (`49024112238`).
+- [MS-0028 — Architectural hardening, resource bounds, and zero-P0 audit](milestones/0028-architectural-hardening-resource-bounds-and-zero.md):
+  closed on 2026-12-13; 4 of 5 exit criteria met, Exit Criterion 3 (zero-P0 4-domain Red-Team pass)
+  **not met** and waived by user decision after Round 17 to consolidate structurally in `MS-0029`
+  first (50/50 issues done: atomic `CatalogChange::Batch` DDL, synchronous `CREATE UNIQUE INDEX`,
+  transactional DDL via `ADR-0060`, linear-time Thompson NFA regex, parser/expression/COPY/server
+  bounds, undo-log savepoints, L1 compaction invariants, PG type bounds & structured `ARRAY`, 17
+  Red-Team rounds with Domain 4 at 0/0 and Domain 2 at 0 P0 / 1 P1, 17/17 `2026-12-12-claude`
+  reproducers passing, 9/9 green `nightly.yml` `49148048245`, and 5 suggestion-box items triaged
+  into `ISS-mag3`, `ISS-3a3a`, `ISS-kfde`, `ISS-j2c4`).
 
 
 

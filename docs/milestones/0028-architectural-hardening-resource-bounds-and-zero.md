@@ -1,8 +1,9 @@
 ---
 id: MS-0028
 title: "Architectural hardening, resource bounds, and zero-P0 audit"
-status: in-review
+status: done
 created: 2026-12-12
+closed: 2026-12-13
 ---
 
 # MS-0028 — Architectural hardening, resource bounds, and zero-P0 audit

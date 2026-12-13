@@ -18,15 +18,23 @@
 - **Suggestion box ([docs/suggestions.md](docs/suggestions.md)):** Log any unexpected friction,
   slowdown, workaround, ambiguity, or mismatch in process, tooling, tests, environment, or docs
   right away via `scripts/records.py suggest ISS-XXXX "..."` (do not fix out-of-scope nits in the
-  current issue). If you had to work around, retry, wait unexpectedly long for, or guess around
-  something during the session, it belongs here — never treat worked-around pain as normal noise.
-  Engine defects/features are issues (`issue new`). Triage at **milestone close**.
+  current issue). Concrete triggers that are **never** normal noise: repeated CI/`nightly.yml`
+  round-trips for regressions missed by local/push checks, broken or misleading reproduce commands
+  (e.g. `RIZZDB_SEED=` skipping the failing branch), `note:` budget warnings from
+  `scripts/check-closeout.py`, command timeouts or manual watch restarts, and CPU-speed-sensitive
+  test flakes. Engine defects/features are issues (`issue new`). Triage at **milestone close**.
 - **Issue close checklist:** Run closeout checks, pause to review the whole session (including
-  verification) and log any friction via `scripts/records.py suggest`, write `## Outcome`,
-  add/amend an ADR if warranted, update `README.md` if crates/architecture/public capabilities
-  changed, run `scripts/records.py issue close ISS-XXXX` (read its closeout reminders) and
-  `scripts/records.py check`, commit & push, and include a 1-line `Friction / suggestions:` line
-  in the close report (`none` only if nothing caused friction or needed a workaround).
+  verification and CI retries) and log any friction via `scripts/records.py suggest`, write
+  `## Outcome`, add/amend an ADR if warranted, update `README.md` if crates/architecture/public
+  capabilities changed, run `scripts/records.py issue close ISS-XXXX` (read its closeout reminders)
+  and `scripts/records.py check`, commit & push, and include a 1-line `Friction / suggestions:`
+  line in the close report (`none` only after verifying zero retries, workarounds, or budget
+  warnings occurred).
+- **Milestone review checklist:** Before requesting sign-off on `in-review`, (1) audit the entire
+  milestone including `nightly.yml` closeout, reproducers, and tooling for unlogged friction and
+  append entries via `scripts/records.py suggest` **before** proposing triage, and (2) give every
+  exit criterion in `## Outcome` an explicit `MET` or `NOT MET` verdict (with user-waiver note if
+  applicable) — never soften an unmet criterion into a euphemism.
 - **Guardrails:**
   - Engine changes help every user, not a benchmark or demo — no query/schema/dataset special cases
     ([Measurements](docs/development-process.md#measurements)).

@@ -1146,6 +1146,17 @@ def main(argv: list[str]) -> int:
                     f"review: suggestions box has {open_suggestions} open — triage before closing",
                     file=sys.stderr,
                 )
+            print(
+                "review: audit the full milestone & nightly closeout for CI/test/tooling friction "
+                "(retries, slow-test notes, broken reproducers, timeouts) and log via "
+                "`scripts/records.py suggest` before triaging",
+                file=sys.stderr,
+            )
+            print(
+                "review: state an explicit MET / NOT MET verdict for every exit criterion in "
+                "## Outcome",
+                file=sys.stderr,
+            )
             for note in review_notes():
                 print(f"review: {note}", file=sys.stderr)
         elif cmd == "close" and kind is MILESTONE:
