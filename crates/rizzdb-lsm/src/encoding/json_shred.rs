@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use rizzdb_core::{
-    Column, DataType, Value, ValueRange, coerce_shredded_scalar, json_extract_typed,
+    Column, DataType, Value, ValueRange, coerce_shredded_scalar, json_extract_normalized_typed,
 };
 
 use super::{Data, ValueChunk};
@@ -24,8 +24,8 @@ fn has_child_subcol(subcols: &[super::ShreddedSubcol], norm: &str) -> bool {
 }
 
 impl ValueChunk {
-    /// Whether a JSON path predicate (`path`, `target`, `range`) may match at least one put in
-    /// this JSON chunk using shredded subcolumn zone maps (ADR-0049).
+    /// Whether an already-normalized JSON path predicate (`path`, `target`, `range`) may match at
+    /// least one put in this JSON chunk using shredded subcolumn zone maps (ADR-0049).
     ///
     /// Returns `false` when `self` is [`super::Encoding::JsonShredded`] and either:
     /// - `path` is a shredded subcolumn whose [`super::Zone`] excludes `range` (or whose scalar type
@@ -42,7 +42,7 @@ impl ValueChunk {
         let Data::JsonShredded { subcols, residual } = &self.data else {
             return true;
         };
-        let norm = path.strip_prefix("$.").unwrap_or(path);
+        let norm = path;
         match subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes())) {
             Ok(idx) => {
                 let sc = &subcols[idx];
@@ -69,8 +69,8 @@ impl ValueChunk {
         }
     }
 
-    /// Appends the typed scalar extracted from `path` for slots `r` into `out` (`out.data_type()
-    /// == target`), reading only the matching shredded subcolumn when `self` is
+    /// Appends the typed scalar extracted from already-normalized `path` for slots `r` into `out`
+    /// (`out.data_type() == target`), reading only the matching shredded subcolumn when `self` is
     /// [`super::Encoding::JsonShredded`] (ADR-0049).
     ///
     /// # Errors
@@ -88,7 +88,7 @@ impl ValueChunk {
         if r.is_empty() {
             return Ok(());
         }
-        let norm = path.strip_prefix("$.").unwrap_or(path);
+        let norm = path;
         if let Data::JsonShredded { subcols, residual } = &self.data {
             let j_start = if r.start < self.puts {
                 self.data_index(r.start)
@@ -142,7 +142,7 @@ impl ValueChunk {
                             lj += 1;
                             match v {
                                 Value::Json(j) => {
-                                    let ext = json_extract_typed(&j, norm, target)
+                                    let ext = json_extract_normalized_typed(&j, norm, target)
                                         .map_err(|e| format!("G12: {e}"))?;
                                     out.push(&ext);
                                 }
@@ -162,8 +162,8 @@ impl ValueChunk {
         for idx in 0..raw.len() {
             match raw.get(idx) {
                 Value::Json(j) => {
-                    let ext =
-                        json_extract_typed(&j, norm, target).map_err(|e| format!("G12: {e}"))?;
+                    let ext = json_extract_normalized_typed(&j, norm, target)
+                        .map_err(|e| format!("G12: {e}"))?;
                     out.push(&ext);
                 }
                 _ => out.push(&Value::Null),
@@ -172,9 +172,9 @@ impl ValueChunk {
         Ok(())
     }
 
-    /// Appends the typed scalar extracted from `path` for candidate slots `sel` into `out`
-    /// (`out.data_type() == target`), reading only the matching shredded subcolumn when `self` is
-    /// [`super::Encoding::JsonShredded`] (ADR-0049).
+    /// Appends the typed scalar extracted from already-normalized `path` for candidate slots `sel`
+    /// into `out` (`out.data_type() == target`), reading only the matching shredded subcolumn when
+    /// `self` is [`super::Encoding::JsonShredded`] (ADR-0049).
     ///
     /// # Errors
     ///
@@ -191,7 +191,7 @@ impl ValueChunk {
         if sel.is_empty() {
             return Ok(());
         }
-        let norm = path.strip_prefix("$.").unwrap_or(path);
+        let norm = path;
         if let Data::JsonShredded { subcols, residual } = &self.data {
             match subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes())) {
                 Ok(idx) => {
@@ -228,7 +228,7 @@ impl ValueChunk {
                         } else {
                             match res_chunk.get(self.data_index(i))? {
                                 Value::Json(j) => {
-                                    let ext = json_extract_typed(&j, norm, target)
+                                    let ext = json_extract_normalized_typed(&j, norm, target)
                                         .map_err(|e| format!("G12: {e}"))?;
                                     out.push(&ext);
                                 }
@@ -246,8 +246,8 @@ impl ValueChunk {
         for &slot in sel {
             match self.get(slot as usize)? {
                 Value::Json(j) => {
-                    let ext =
-                        json_extract_typed(&j, norm, target).map_err(|e| format!("G12: {e}"))?;
+                    let ext = json_extract_normalized_typed(&j, norm, target)
+                        .map_err(|e| format!("G12: {e}"))?;
                     out.push(&ext);
                 }
                 _ => out.push(&Value::Null),
@@ -256,9 +256,9 @@ impl ValueChunk {
         Ok(())
     }
 
-    /// Evaluates a typed JSON path range predicate over slots `r`, appending passing relative
-    /// offsets (`i - r.start`) to `kept` and (when `out` is `Some`) appending the passing typed
-    /// values to `out`. Returns the number of rows evaluated.
+    /// Evaluates an already-normalized typed JSON path range predicate over slots `r`, appending
+    /// passing relative offsets (`i - r.start`) to `kept` and (when `out` is `Some`) appending the
+    /// passing typed values to `out`. Returns the number of rows evaluated.
     ///
     /// # Errors
     ///
@@ -278,7 +278,7 @@ impl ValueChunk {
         if !self.json_subcolumn_may_match(path, target, range) {
             return Ok(0);
         }
-        let norm = path.strip_prefix("$.").unwrap_or(path);
+        let norm = path;
         if let Data::JsonShredded { subcols, .. } = &self.data
             && self.validity.is_none()
             && let Ok(idx) =

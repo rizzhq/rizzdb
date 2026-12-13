@@ -77,9 +77,19 @@ fn main() {
                 eprintln!(
                     "warning: passing --password on the command line exposes secrets in process listings; prefer --password-file or RIZZDB_PASSWORD"
                 );
-                password = args.next();
+                let Some(pw) = args.next() else {
+                    eprintln!("--password requires a value");
+                    process::exit(2);
+                };
+                password = Some(pw);
             }
-            "--password-file" => password_file = args.next(),
+            "--password-file" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--password-file requires a file path");
+                    process::exit(2);
+                };
+                password_file = Some(path);
+            }
             "--auth-method" => match args.next().as_deref() {
                 Some("scram" | "scram-sha-256") => auth_method = AuthMethod::ScramSha256,
                 Some("cleartext") => auth_method = AuthMethod::Cleartext,

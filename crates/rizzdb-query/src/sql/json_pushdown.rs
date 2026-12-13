@@ -6,7 +6,7 @@ use std::ops::Bound;
 
 use rizzdb_core::{
     Batch, Column, ColumnId, DataType, IndexDef, JsonPathFilter, JsonPathProj, KeyRange, Result,
-    RowId, TableDef, TableId, TextFilter, Value, ValueRange, json_extract_typed,
+    RowId, TableDef, TableId, TextFilter, Value, ValueRange, json_extract_normalized_typed,
 };
 use rizzdb_txn::{Candidates, JsonBitmapPred};
 
@@ -247,7 +247,7 @@ impl<R: Reader> Iterator for JsonBitmapBatchIter<'_, R> {
                     let Value::Json(j) = v else {
                         continue 'row;
                     };
-                    let Ok(ev) = json_extract_typed(&j, &jf.path, jf.target_type) else {
+                    let Ok(ev) = json_extract_normalized_typed(&j, &jf.path, jf.target_type) else {
                         continue 'row;
                     };
                     if ev == Value::Null
@@ -273,7 +273,8 @@ impl<R: Reader> Iterator for JsonBitmapBatchIter<'_, R> {
                 for &r in &keep {
                     let val = match src.get(r) {
                         Value::Json(j) => {
-                            json_extract_typed(&j, &jp.path, jp.target_type).unwrap_or(Value::Null)
+                            json_extract_normalized_typed(&j, &jp.path, jp.target_type)
+                                .unwrap_or(Value::Null)
                         }
                         _ => Value::Null,
                     };

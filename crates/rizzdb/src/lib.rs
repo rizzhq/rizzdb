@@ -1192,6 +1192,10 @@ impl Connection {
         })?;
         match res {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
+            SqlResult::Explain(plan) => Ok(QueryRows {
+                columns: vec![("QUERY PLAN".to_owned(), DataType::Text)],
+                rows: plan.lines().map(|line| vec![Value::text(line)]).collect(),
+            }),
             _ => Err(Error::InvalidQuery {
                 message: "query() expects a SELECT statement".to_owned(),
             }),
@@ -1213,6 +1217,10 @@ impl Connection {
         }
         match self.execute_prepared(stmt, params)? {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
+            SqlResult::Explain(plan) => Ok(QueryRows {
+                columns: vec![("QUERY PLAN".to_owned(), DataType::Text)],
+                rows: plan.lines().map(|line| vec![Value::text(line)]).collect(),
+            }),
             _ => Err(Error::InvalidQuery {
                 message: "query_prepared() expects a SELECT statement".to_owned(),
             }),

@@ -1422,6 +1422,90 @@ fn strip_leading_sql_comments(mut sql: &str) -> &str {
     }
 }
 
+/// Maximum byte length of non-COPY pgwire control commands (`BEGIN`, `SET`, `SHOW`, `SAVEPOINT`,
+/// etc.) accepted by [`parse_control_command`].
+const MAX_CONTROL_CMD_BYTES: usize = 16 * 1024;
+/// Maximum byte length of a `COPY ...` control command header accepted by [`parse_control_command`].
+const MAX_COPY_CONTROL_CMD_BYTES: usize = 256 * 1024;
+
+/// Strips `--` line comments and nested `/* ... */` block comments outside quotes from a short
+/// matched control command so embedded comments (e.g. `BEGIN -- note`) still parse cleanly.
+fn strip_control_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_ident = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = sql[i..].chars().next().expect("valid utf8");
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'\'' {
+                if bytes.get(i) == Some(&b'\'') {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_str = false;
+                }
+            }
+            continue;
+        }
+        if in_ident {
+            let ch = sql[i..].chars().next().expect("valid utf8");
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == b'"' {
+                if bytes.get(i) == Some(&b'"') {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_ident = false;
+                }
+            }
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            out.push('\'');
+            i += 1;
+        } else if b == b'"' {
+            in_ident = true;
+            out.push('"');
+            i += 1;
+        } else {
+            let ch = sql[i..].chars().next().expect("valid utf8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
     let trimmed = strip_leading_sql_comments(stmt)
         .trim()
@@ -1430,28 +1514,66 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let upper = trimmed.to_ascii_uppercase();
+    // Peek only the first ASCII whitespace-delimited keyword before allocating so multi-megabyte
+    // DML/SELECT statements never trigger `.to_ascii_uppercase()` or `.split_whitespace().collect()`.
+    let first_raw = trimmed.split_whitespace().next().unwrap_or("");
+    let is_copy = first_raw.eq_ignore_ascii_case("COPY");
+    let is_control = is_copy
+        || first_raw.eq_ignore_ascii_case("BEGIN")
+        || first_raw.eq_ignore_ascii_case("START")
+        || first_raw.eq_ignore_ascii_case("COMMIT")
+        || first_raw.eq_ignore_ascii_case("END")
+        || first_raw.eq_ignore_ascii_case("ROLLBACK")
+        || first_raw.eq_ignore_ascii_case("ABORT")
+        || first_raw.eq_ignore_ascii_case("SAVEPOINT")
+        || first_raw.eq_ignore_ascii_case("RELEASE")
+        || first_raw.eq_ignore_ascii_case("LISTEN")
+        || first_raw.eq_ignore_ascii_case("UNLISTEN")
+        || first_raw.eq_ignore_ascii_case("NOTIFY")
+        || first_raw.eq_ignore_ascii_case("SET")
+        || first_raw.eq_ignore_ascii_case("RESET")
+        || first_raw.eq_ignore_ascii_case("SHOW")
+        || first_raw.eq_ignore_ascii_case("DEALLOCATE")
+        || first_raw.eq_ignore_ascii_case("DISCARD")
+        || first_raw.eq_ignore_ascii_case("CLOSE")
+        || first_raw.eq_ignore_ascii_case("BACKUP");
+    if !is_control {
+        return Ok(None);
+    }
+    let max_len = if is_copy {
+        MAX_COPY_CONTROL_CMD_BYTES
+    } else {
+        MAX_CONTROL_CMD_BYTES
+    };
+    if trimmed.len() > max_len {
+        return Err(Error::InvalidQuery {
+            message: format!("control command exceeds maximum length ({max_len} bytes)"),
+        });
+    }
+    let clean_owned = strip_control_comments(trimmed);
+    let clean = clean_owned.trim().trim_end_matches(';').trim();
+    let upper = clean.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     let first = words.first().copied().unwrap_or("");
     match first {
         "BEGIN" | "START" => parse_begin_command(&words).map(Some),
         "COMMIT" | "END" => parse_commit_command(&words).map(Some),
-        "ROLLBACK" | "ABORT" => parse_rollback_command(&words, trimmed).map(Some),
-        "SAVEPOINT" => parse_savepoint_command(trimmed).map(Some),
-        "RELEASE" => parse_release_command(trimmed).map(Some),
+        "ROLLBACK" | "ABORT" => parse_rollback_command(&words, clean).map(Some),
+        "SAVEPOINT" => parse_savepoint_command(clean).map(Some),
+        "RELEASE" => parse_release_command(clean).map(Some),
         "LISTEN" | "UNLISTEN" | "NOTIFY" => Err(Error::Unsupported {
             message: "LISTEN/UNLISTEN/NOTIFY is not supported in RizzDB".to_owned(),
         }),
-        "SET" => parse_set_command(&words, trimmed).map(Some),
-        "RESET" => parse_reset_command(&words, trimmed).map(Some),
-        "SHOW" => parse_show_command(&words, trimmed).map(Some),
+        "SET" => parse_set_command(&words, clean).map(Some),
+        "RESET" => parse_reset_command(&words, clean).map(Some),
+        "SHOW" => parse_show_command(&words, clean).map(Some),
         "DEALLOCATE" => {
-            let rest = trimmed
+            let rest = clean
                 .split_whitespace()
                 .nth(1)
                 .map(|w| {
                     if w.eq_ignore_ascii_case("PREPARE") {
-                        trimmed.split_whitespace().nth(2).unwrap_or("ALL")
+                        clean.split_whitespace().nth(2).unwrap_or("ALL")
                     } else {
                         w
                     }
@@ -1466,12 +1588,12 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
             }
         }
         "DISCARD" => parse_discard_command(&words).map(Some),
-        "CLOSE" => parse_close_command(&words, trimmed).map(Some),
-        "COPY" => crate::copy::parse_copy_command(trimmed)
+        "CLOSE" => parse_close_command(&words, clean).map(Some),
+        "COPY" => crate::copy::parse_copy_command(clean)
             .map(ControlCommand::Copy)
             .map(Some),
         "BACKUP" => {
-            let dest = parse_backup_dest(trimmed)?;
+            let dest = parse_backup_dest(clean)?;
             Ok(Some(ControlCommand::Backup(dest)))
         }
         _ => Ok(None),
@@ -1944,7 +2066,15 @@ fn handle_simple_query(
     runtime: &ServerRuntime,
     sql: &str,
 ) -> io::Result<()> {
-    let stmts = split_statements(sql);
+    let stmts = match split_statements(sql) {
+        Ok(stmts) => stmts,
+        Err(err) => {
+            let code = aborted_sqlstate(state, &err);
+            state.mark_error();
+            write_error(stream, code, &err.to_string())?;
+            return Ok(());
+        }
+    };
     if stmts.is_empty() {
         if state.in_implicit_transaction()
             && let Err(err) = state.finish_implicit_txn()
@@ -1968,7 +2098,7 @@ fn handle_simple_query(
                 reason: "canceling statement due to user request".to_owned(),
             })
         } else {
-            execute_simple_statement(stream, state, runtime, &stmt, is_multi)
+            execute_simple_statement(stream, state, runtime, stmt, is_multi)
         };
         if let Err(err) = step_res {
             if matches!(
@@ -2288,12 +2418,15 @@ fn execute_simple_statement(
             .map_err(|e| crate::io_err("pgwire_write", e));
     }
     check_not_aborted(state, false)?;
-    let pre_parse_bytes = trimmed.len().saturating_mul(4);
+    let pre_parse_bytes = trimmed.len();
     let _pre_parse_mem = match &state.query_pool {
         Some(pool) if pre_parse_bytes > 0 => Some(pool.reserve(pre_parse_bytes)?),
         _ => None,
     };
-    let prepared = rizzdb_query::prepare_sql(trimmed)?;
+    let prepared = match &state.query_pool {
+        Some(pool) => pool.run(|| rizzdb_query::prepare_sql(trimmed))?,
+        None => rizzdb_query::prepare_sql(trimmed)?,
+    };
     let ast_extra_bytes = prepared
         .estimated_ast_bytes()
         .saturating_sub(pre_parse_bytes);
@@ -2595,7 +2728,10 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
     } else if let Some(cmd) = parse_control_command(stripped)? {
         StatementKind::Control(cmd)
     } else {
-        let prepared = rizzdb_query::prepare_sql(trimmed)?;
+        let prepared = match &state.query_pool {
+            Some(pool) => pool.run(|| rizzdb_query::prepare_sql(trimmed))?,
+            None => rizzdb_query::prepare_sql(trimmed)?,
+        };
         let param_bytes = prepared
             .param_count()
             .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
@@ -3296,13 +3432,17 @@ fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
     }
 }
 
+/// Maximum number of semicolon-separated statements allowed in a single Simple Query message.
+const MAX_STATEMENTS_PER_SIMPLE_QUERY: usize = 4_096;
+
 /// Splits a SQL string on top-level `;` (respecting `'...'` string literals, `"..."` quoted
-/// identifiers, and `--` / `/* */` comments).
-fn split_statements(sql: &str) -> Vec<String> {
+/// identifiers, and `--` / `/* */` comments), returning borrowed slices without copying the query.
+fn split_statements(sql: &str) -> Result<Vec<&str>> {
     let mut out = Vec::new();
-    let mut cur = String::new();
     let bytes = sql.as_bytes();
     let mut i = 0;
+    let mut stmt_start = 0;
+    let mut has_code = false;
     let mut in_str = false;
     let mut in_ident = false;
 
@@ -3310,11 +3450,9 @@ fn split_statements(sql: &str) -> Vec<String> {
         let b = bytes[i];
         if in_str {
             let ch = sql[i..].chars().next().expect("valid utf8");
-            cur.push(ch);
             i += ch.len_utf8();
             if b == b'\'' {
                 if bytes.get(i) == Some(&b'\'') {
-                    cur.push('\'');
                     i += 1;
                 } else {
                     in_str = false;
@@ -3324,11 +3462,9 @@ fn split_statements(sql: &str) -> Vec<String> {
         }
         if in_ident {
             let ch = sql[i..].chars().next().expect("valid utf8");
-            cur.push(ch);
             i += ch.len_utf8();
             if b == b'"' {
                 if bytes.get(i) == Some(&b'"') {
-                    cur.push('"');
                     i += 1;
                 } else {
                     in_ident = false;
@@ -3343,7 +3479,6 @@ fn split_statements(sql: &str) -> Vec<String> {
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let start = i;
             let mut depth = 1usize;
             i += 2;
             while i < bytes.len() && depth > 0 {
@@ -3359,36 +3494,55 @@ fn split_statements(sql: &str) -> Vec<String> {
             }
             if depth > 0 {
                 // Forward unterminated block comments so the SQL lexer reports a syntax error.
-                cur.push_str(&sql[start..]);
-            } else {
-                cur.push(' ');
+                has_code = true;
             }
             continue;
         }
         if b == b'\'' {
             in_str = true;
-            cur.push('\'');
+            has_code = true;
             i += 1;
         } else if b == b'"' {
             in_ident = true;
-            cur.push('"');
+            has_code = true;
             i += 1;
         } else if b == b';' {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
+            if has_code {
+                if out.len() >= MAX_STATEMENTS_PER_SIMPLE_QUERY {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "simple query exceeds maximum statement count ({MAX_STATEMENTS_PER_SIMPLE_QUERY})"
+                        ),
+                    });
+                }
+                let trimmed = sql[stmt_start..i].trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed);
+                }
             }
-            cur.clear();
+            stmt_start = i + 1;
+            has_code = false;
             i += 1;
         } else {
+            if !b.is_ascii_whitespace() {
+                has_code = true;
+            }
             let ch = sql[i..].chars().next().expect("valid utf8");
-            cur.push(ch);
             i += ch.len_utf8();
         }
     }
-    let trimmed = cur.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_owned());
+    if has_code {
+        if out.len() >= MAX_STATEMENTS_PER_SIMPLE_QUERY {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "simple query exceeds maximum statement count ({MAX_STATEMENTS_PER_SIMPLE_QUERY})"
+                ),
+            });
+        }
+        let trimmed = sql[stmt_start..].trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
     }
-    out
+    Ok(out)
 }

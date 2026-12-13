@@ -473,10 +473,18 @@ fn find_matching_children(
         .collect();
     let mut matches = Vec::new();
     for (rid, row) in txn.scan(child_def.id)? {
+        crate::budget::check_cancel()?;
         let Some(child_vals) = extract_tuple(child_def, &row, &fk.columns) else {
             continue;
         };
         if let Some(&key_idx) = key_lookup.get(child_vals.as_slice()) {
+            crate::budget::charge_checked(
+                crate::budget::row_values_bytes(row.values()).saturating_add(std::mem::size_of::<(
+                    RowId,
+                    Row,
+                    usize,
+                )>()),
+            )?;
             matches.push((rid, row, key_idx));
         }
     }
@@ -508,13 +516,19 @@ pub(super) fn enforce_parent_delete(
     let mut deferred_fk_checks: Vec<(TableDef, Vec<RowId>)> = Vec::new();
     for (child_def, fk) in refs {
         let mut deleted_keys: Vec<Vec<Value>> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<Vec<Value>> = std::collections::HashSet::new();
         for prow in deleted_rows {
+            crate::budget::check_cancel()?;
             if let Some(vals) = extract_tuple(parent_def, prow, &fk.parent_columns)
-                && !deleted_keys.contains(&vals)
+                && seen_keys.insert(vals.clone())
             {
+                crate::budget::charge_checked(
+                    crate::budget::row_values_bytes(&vals).saturating_mul(2),
+                )?;
                 deleted_keys.push(vals);
             }
         }
+        drop(seen_keys);
         if deleted_keys.is_empty() {
             continue;
         }
@@ -550,6 +564,7 @@ pub(super) fn enforce_parent_delete(
                 let mut changed_pairs: Vec<(Row, Row)> = Vec::with_capacity(matching.len());
                 let mut updated_rids: Vec<RowId> = Vec::with_capacity(matching.len());
                 for (rid, old_row, _) in matching {
+                    crate::budget::check_cancel()?;
                     let mut values: Vec<Value> = (0..child_def.columns.len())
                         .map(|i| {
                             old_row
@@ -563,6 +578,9 @@ pub(super) fn enforce_parent_delete(
                     child_def.apply_type_bounds(&mut values)?;
                     let new_row = Row::new(values);
                     child_compiled.check_row(&child_def, &new_row)?;
+                    crate::budget::charge_checked(crate::budget::row_values_bytes(
+                        new_row.values(),
+                    ))?;
                     txn.update(child_def.id, rid, new_row.clone())?;
                     updated_rids.push(rid);
                     changed_pairs.push((old_row, new_row));
@@ -574,6 +592,7 @@ pub(super) fn enforce_parent_delete(
     }
     for (child_def, rids) in deferred_fk_checks {
         for rid in rids {
+            crate::budget::check_cancel()?;
             if let Some(cur) = txn.get(child_def.id, rid)? {
                 check_row_foreign_keys(txn, &child_def, &cur)?;
             }
@@ -608,6 +627,7 @@ pub(super) fn enforce_parent_update(
     for (child_def, fk) in refs {
         let mut key_changes: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
         for (old_row, new_row) in changed_rows {
+            crate::budget::check_cancel()?;
             let Some(old_vals) = extract_tuple(parent_def, old_row, &fk.parent_columns) else {
                 continue;
             };
@@ -626,6 +646,10 @@ pub(super) fn enforce_parent_update(
                 {
                     continue;
                 }
+                crate::budget::charge_checked(
+                    crate::budget::row_values_bytes(&old_vals)
+                        .saturating_add(crate::budget::row_values_bytes(&new_vals)),
+                )?;
                 key_changes.push((old_vals, new_vals));
             }
         }
@@ -655,6 +679,7 @@ pub(super) fn enforce_parent_update(
                 let mut child_changes: Vec<(Row, Row)> = Vec::with_capacity(matching.len());
                 let mut updated_rids: Vec<RowId> = Vec::with_capacity(matching.len());
                 for (rid, old_child, key_idx) in matching {
+                    crate::budget::check_cancel()?;
                     let mut values: Vec<Value> = (0..child_def.columns.len())
                         .map(|i| {
                             old_child
@@ -676,6 +701,9 @@ pub(super) fn enforce_parent_update(
                     child_def.apply_type_bounds(&mut values)?;
                     let new_child = Row::new(values);
                     child_compiled.check_row(&child_def, &new_child)?;
+                    crate::budget::charge_checked(crate::budget::row_values_bytes(
+                        new_child.values(),
+                    ))?;
                     txn.update(child_def.id, rid, new_child.clone())?;
                     updated_rids.push(rid);
                     child_changes.push((old_child, new_child));
@@ -687,6 +715,7 @@ pub(super) fn enforce_parent_update(
     }
     for (child_def, rids) in deferred_fk_checks {
         for rid in rids {
+            crate::budget::check_cancel()?;
             if let Some(cur) = txn.get(child_def.id, rid)? {
                 check_row_foreign_keys(txn, &child_def, &cur)?;
             }

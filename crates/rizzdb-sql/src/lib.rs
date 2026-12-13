@@ -18,12 +18,13 @@ pub use describe::{
     PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
     infer_expr_type_in_meta, rewrite_json_dot_paths,
 };
+pub use lexer::MAX_TOKENS;
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
 pub use parser::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
     JoinClause, MAX_COLUMNS, MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget,
     ParsedForeignKey, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr,
-    Statement, TableRef, parse_sql, parse_sql_expr,
+    Statement, TableRef, parse_sql, parse_sql_expr, parse_sql_with_token_limit,
 };
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.

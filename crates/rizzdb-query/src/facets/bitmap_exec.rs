@@ -6,7 +6,7 @@ use std::ops::Bound;
 use rizzdb_core::profile::{self, Phase};
 use rizzdb_core::{
     Batch, ColumnId, DataType, Error, Result, RowId, TableStorage, Value, ValueRange,
-    coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
+    coerce_shredded_scalar, json_extract_normalized_scalar, json_extract_normalized_typed,
 };
 use rizzdb_txn::{Candidates, FacetCounts, FacetRequest, JsonBitmapPred};
 
@@ -20,7 +20,7 @@ pub(super) fn match_json_row_values(val: &Value, path: &str, values: &[Value]) -
     let Value::Json(j) = val else {
         return false;
     };
-    if let Ok(Some(sv)) = json_extract_scalar(j, path) {
+    if let Ok(Some(sv)) = json_extract_normalized_scalar(j, path) {
         return values.iter().any(|target| {
             if sv == *target {
                 return true;
@@ -36,7 +36,7 @@ pub(super) fn match_json_row_values(val: &Value, path: &str, values: &[Value]) -
         let Some(dt) = DataType::of_literal(target) else {
             return false;
         };
-        json_extract_typed(j, path, dt).ok().as_ref() == Some(target)
+        json_extract_normalized_typed(j, path, dt).ok().as_ref() == Some(target)
     })
 }
 
@@ -49,7 +49,7 @@ pub(super) fn match_json_row_range(
     let Value::Json(j) = val else {
         return false;
     };
-    let Ok(extracted) = json_extract_typed(j, path, target_type) else {
+    let Ok(extracted) = json_extract_normalized_typed(j, path, target_type) else {
         return false;
     };
     if extracted == Value::Null {
@@ -364,7 +364,7 @@ impl<'p> Counter<'p> {
                         .all(|((sc, sp, ..), m)| *m || (sc == c && sp == path));
                     if meets_others
                         && let Value::Json(j) = column.get(r)
-                        && let Ok(Some(sv)) = json_extract_scalar(&j, path)
+                        && let Ok(Some(sv)) = json_extract_normalized_scalar(&j, path)
                     {
                         *counts.entry(sv).or_default() += 1;
                     }
