@@ -912,11 +912,11 @@ mod faulty {
         fn index_is_backfilled(&self, index: IndexId) -> bool {
             self.sink.index_is_backfilled(index)
         }
-        fn set_index_complete(&self, index: IndexId) {
-            self.sink.set_index_complete(index);
+        fn set_index_complete_at(&self, index: IndexId, since: Timestamp) {
+            self.sink.set_index_complete_at(index, since);
         }
-        fn index_complete(&self, index: IndexId) -> bool {
-            self.sink.index_complete(index)
+        fn index_complete_since(&self, index: IndexId) -> Option<Timestamp> {
+            self.sink.index_complete_since(index)
         }
     }
 

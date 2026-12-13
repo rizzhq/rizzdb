@@ -1096,6 +1096,18 @@ fn handle_post_startup(
             }) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
+                    if matches!(
+                        err,
+                        Error::Io {
+                            op: "pgwire_write",
+                            ..
+                        }
+                    ) {
+                        let code = aborted_sqlstate(&state, &err);
+                        let _ = write_fatal(stream, code, &err.to_string());
+                        let _ = stream.flush();
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                    }
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;

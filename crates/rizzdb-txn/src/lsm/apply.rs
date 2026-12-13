@@ -65,17 +65,18 @@ impl ApplySink for LsmAuthority {
         std_lock(&self.index_states).get(&index) == Some(&IndexTreeState::Backfilled)
     }
 
-    /// Item 7b: separate from the tree's `Backfilled` state, set in the commit section.
-    fn set_index_complete(&self, index: rizzdb_core::IndexId) {
-        // Review of 8, 7b, 9 (L2): never for an index the table no longer holds.
+    /// Separate from the tree's `Backfilled` state, set in the commit section with snapshot floor
+    /// `since` (`F` during online unique build, or `Timestamp::ZERO` when already exact at `T0`).
+    fn set_index_complete_at(&self, index: rizzdb_core::IndexId, since: Timestamp) {
+        // Never for an index the table no longer holds.
         let states = std_lock(&self.index_states);
         if states.contains_key(&index) {
-            std_lock(&self.complete).insert(index);
+            std_lock(&self.complete).insert(index, since);
         }
     }
 
-    fn index_complete(&self, index: rizzdb_core::IndexId) -> bool {
-        std_lock(&self.complete).contains(&index)
+    fn index_complete_since(&self, index: rizzdb_core::IndexId) -> Option<Timestamp> {
+        std_lock(&self.complete).get(&index).copied()
     }
 
     /// ADR-0029 decision 1: the index's tree joins the table. A tree the version

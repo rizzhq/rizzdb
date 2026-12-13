@@ -3383,3 +3383,133 @@ fn pgwire_metrics_slowloris_and_copy_nonblocking_checkpoint_and_chunked_csv() {
     );
     drop((slow1, slow2));
 }
+
+#[test]
+fn pgwire_copy_utf8_text_escapes_csv_quotes_and_config_debug_redaction() {
+    // 1. AuthConfig and TlsConfig Debug impls must redact secrets.
+    let auth_dbg = format!(
+        "{:?}",
+        rizzdb_server::AuthConfig::scram_sha256(Some("admin".to_owned()), "super-secret-password")
+    );
+    assert!(auth_dbg.contains("admin"), "{auth_dbg}");
+    assert!(
+        !auth_dbg.contains("super-secret-password"),
+        "AuthConfig Debug leaked password: {auth_dbg}"
+    );
+    let tls_dbg = format!(
+        "{:?}",
+        rizzdb_server::TlsConfig {
+            cert_pem: b"CERT-DATA".to_vec(),
+            key_pem: b"PRIVATE-KEY-SECRET".to_vec(),
+            require_tls: true,
+        }
+    );
+    assert!(
+        !tls_dbg.contains("PRIVATE-KEY-SECRET"),
+        "TlsConfig Debug leaked private key: {tls_dbg}"
+    );
+
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let mut c = PgClient::connect(addr, false);
+    assert!(
+        c.query("CREATE TABLE cp_t (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+
+    // 2. Multi-byte UTF-8 in COPY options/keywords must never panic: invalid syntax returns an
+    //    error, while valid E'\é' escape parses cleanly as NULL 'é'.
+    for bad_sql in [
+        "COPY cp_t FROM STDIN aa\u{20ac}",
+        "COPY cp_t FROM STDIN DELIMITER a\u{20ac}",
+        "COPY cp_t FROM STDIN WITH (FORMAT text, DELIMITER '\\')",
+    ] {
+        let resp = c.query(bad_sql);
+        assert!(
+            !resp.errors.is_empty(),
+            "expected error for `{bad_sql}`, got {resp:?}"
+        );
+    }
+    let utf8_null = c.copy_in(
+        "COPY cp_t FROM STDIN (NULL E'\\\u{00e9}')",
+        &["0\t\u{00e9}\n".as_bytes()],
+        None,
+    );
+    assert!(utf8_null.errors.is_empty(), "{utf8_null:?}");
+    let r0 = c.query("SELECT id, v FROM cp_t WHERE id = 0");
+    assert_eq!(r0.rows, vec![vec![Some("0".to_owned()), None]]);
+    assert!(c.query("DELETE FROM cp_t WHERE id = 0").errors.is_empty());
+
+    // 3. COPY TEXT format must honor backslash-escaped delimiters and reject trailing backslash.
+    let text_ok = c.copy_in(
+        "COPY cp_t FROM STDIN WITH (FORMAT text, DELIMITER ',')",
+        &[b"1,hello\\,world\n"],
+        None,
+    );
+    assert!(text_ok.errors.is_empty(), "{text_ok:?}");
+    let text_esc_bs = c.copy_in(
+        "COPY cp_t FROM STDIN WITH (FORMAT text, DELIMITER ',')",
+        &[b"2,foo\\\\\n"],
+        None,
+    );
+    assert!(text_esc_bs.errors.is_empty(), "{text_esc_bs:?}");
+    // Escaped delimiter is literal data, so `3\,only_one_col` has 1 column, not 2.
+    let text_one_col = c.copy_in(
+        "COPY cp_t FROM STDIN WITH (FORMAT text, DELIMITER ',')",
+        &[b"3\\,only_one_col\n"],
+        None,
+    );
+    assert!(
+        !text_one_col.errors.is_empty(),
+        "expected missing column error: {text_one_col:?}"
+    );
+    // Dangling trailing backslash in TEXT format must fail cleanly.
+    let text_trailing_bs = c.copy_in(
+        "COPY cp_t FROM STDIN WITH (FORMAT text, DELIMITER ',')",
+        &[b"4,dangling\\\n"],
+        None,
+    );
+    assert!(
+        !text_trailing_bs.errors.is_empty(),
+        "expected trailing backslash error: {text_trailing_bs:?}"
+    );
+
+    let rows = c.query("SELECT id, v FROM cp_t ORDER BY id");
+    assert!(rows.errors.is_empty(), "{rows:?}");
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![Some("1".to_owned()), Some("hello,world".to_owned())],
+            vec![Some("2".to_owned()), Some("foo\\".to_owned())],
+        ]
+    );
+
+    // 4. COPY CSV format must reject unquoted embedded quotes instead of merging rows.
+    let csv_bad = c.copy_in(
+        "COPY cp_t FROM STDIN WITH (FORMAT csv)",
+        &[b"10,5\" bolt\n11,6\" nut\n"],
+        None,
+    );
+    assert!(
+        !csv_bad.errors.is_empty(),
+        "expected CSV unquoted quote error, got {csv_bad:?}"
+    );
+    let after_bad = c.query("SELECT id FROM cp_t ORDER BY id");
+    assert_eq!(
+        after_bad.rows,
+        vec![vec![Some("1".to_owned())], vec![Some("2".to_owned())]]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

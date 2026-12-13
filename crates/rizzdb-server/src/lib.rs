@@ -59,7 +59,7 @@ pub enum AuthMethod {
 }
 
 /// Password authentication settings for [`ServerConfig`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthConfig {
     /// Optional required PostgreSQL username (`None` accepts any username with the right password).
     pub user: Option<String>,
@@ -67,6 +67,16 @@ pub struct AuthConfig {
     pub password: String,
     /// Wire authentication method (defaults to [`AuthMethod::ScramSha256`]).
     pub method: AuthMethod,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .field("method", &self.method)
+            .finish()
+    }
 }
 
 impl AuthConfig {
@@ -90,7 +100,7 @@ impl AuthConfig {
 }
 
 /// TLS certificate and policy for [`ServerConfig`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TlsConfig {
     /// PEM-encoded certificate chain.
     pub cert_pem: Vec<u8>,
@@ -98,6 +108,16 @@ pub struct TlsConfig {
     pub key_pem: Vec<u8>,
     /// When `true`, reject clients that send a plaintext startup without upgrading via `SSLRequest`.
     pub require_tls: bool,
+}
+
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"[REDACTED]")
+            .field("require_tls", &self.require_tls)
+            .finish()
+    }
 }
 
 impl TlsConfig {

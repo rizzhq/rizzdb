@@ -601,6 +601,9 @@ impl ValueChunk {
                         .get(at..at + residual_len)
                         .ok_or_else(|| "G14: JsonShredded residual truncated".to_owned())?;
                     at += residual_len;
+                    if res_bytes.first() == Some(&(Encoding::JsonShredded as u8)) {
+                        return Err("G6: JsonShredded residual cannot be JsonShredded".to_owned());
+                    }
                     let res_chunk = ValueChunk::structural(
                         Arc::from(res_bytes),
                         ColumnSpec {

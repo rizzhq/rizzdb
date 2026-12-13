@@ -565,14 +565,15 @@ impl<'e> Txn<'e> {
     }
 
     /// Like [`Self::active_unique_indexes_of`], additionally requiring each index build to have
-    /// completed (`index_complete`), so foreign-key DDL cannot bind to an unready unique index
-    /// that may fail and auto-drop.
+    /// reached `IndexReady` in this transaction's catalog snapshot (or be a staged unique index),
+    /// so foreign-key DDL cannot bind to an unready unique index that may fail and auto-drop.
     pub fn ready_unique_indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        let authority = self.catalog_view().table(t);
+        let store = self.catalog_view();
+        let ver = self.effective_catalog_version();
         self.active_unique_indexes_of(t)
             .into_iter()
             .filter(|ix| {
-                authority.sink.index_complete(ix.id)
+                (!self.is_staged_index(ix.id) && store.catalog.index_ready(ver, ix.id).is_some())
                     || self
                         .staged_ddl
                         .as_ref()

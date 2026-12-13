@@ -569,36 +569,47 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
-        let committed_old_for_index: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
-            if idx_def.is_ordered() && !is_created_in_txn {
-                let ix = OrderedIx::new(&idx_def, &table_def);
-                let authority = self.catalog_view().table(table).clone();
-                let mut entries = Vec::new();
-                for ((_, rid), op) in self
-                    .writes
-                    .range((table, RowId::new(0))..)
-                    .take_while(|((wt, _), _)| *wt == table)
-                {
-                    if matches!(op, WriteOp::Insert(_)) {
-                        continue;
-                    }
-                    if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, *rid)? {
-                        let conformed = table_def.conform(&base_row);
-                        let old = rizzdb_index::ordered::old_entries(
+        let committed_old_for_index: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> = if idx_def
+            .is_ordered()
+            && !is_created_in_txn
+        {
+            let ix = OrderedIx::new(&idx_def, &table_def);
+            let mut all_ixs = self.ordered_of(table)?;
+            all_ixs.push(ix.clone());
+            let authority = self.catalog_view().table(table).clone();
+            let mut entries = Vec::new();
+            for ((_, rid), op) in self
+                .writes
+                .range((table, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == table)
+            {
+                if matches!(op, WriteOp::Insert(_)) {
+                    continue;
+                }
+                if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, *rid)? {
+                    let conformed = table_def.conform(&base_row);
+                    // Preserve the invariant that `has_old(table, rid) == true` implies every
+                    // ordered index on `table` has its committed pre-image recorded: earlier
+                    // non-indexed column updates may have taken the `skip_index` fast path.
+                    let old = if self.indexes.has_old(table, *rid) {
+                        rizzdb_index::ordered::old_entries(
                             std::slice::from_ref(&ix),
                             &table_def,
                             &conformed,
                             *rid,
-                        );
-                        if !old.is_empty() {
-                            entries.push((*rid, old));
-                        }
+                        )
+                    } else {
+                        rizzdb_index::ordered::old_entries(&all_ixs, &table_def, &conformed, *rid)
+                    };
+                    if !old.is_empty() {
+                        entries.push((*rid, old));
                     }
                 }
-                entries
-            } else {
-                Vec::new()
-            };
+            }
+            entries
+        } else {
+            Vec::new()
+        };
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
