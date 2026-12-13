@@ -3,6 +3,7 @@ id: ISS-kfde
 title: "Trim slow profile.ci tests to bring warm pre-push back under 75s budget"
 status: planned
 priority: P2
+milestone: MS-0030
 depends: []
 created: 2026-12-13
 ---
@@ -17,4 +18,4 @@ Warm `scripts/check-closeout.py --pre-push` currently takes ~94 s against the ta
 
 Trim oversized test fixtures, split combined tests, or move heavy stress/oracle checks to
 `tests/diff` or `tests/slow` (per `docs/testing.md`) so zero `[profile.ci]` tests exceed 1.0 s
-and warm `--pre-push` returns well under the 75 s budget.
+and warm `--pre-push` finishes in `<= 65 s` on a 2-vCPU cloud devbox.

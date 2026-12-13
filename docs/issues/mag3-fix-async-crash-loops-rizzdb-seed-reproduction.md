@@ -3,6 +3,7 @@ id: ISS-mag3
 title: "Fix async_crash_loops RIZZDB_SEED reproduction skipping untargeted crash_loop_durability branch"
 status: planned
 priority: P1
+milestone: MS-0030
 depends: []
 created: 2026-12-13
 ---
