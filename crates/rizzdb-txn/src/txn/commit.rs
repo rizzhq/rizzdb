@@ -228,20 +228,11 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
-        let Some(mut section) = engine.txn_section() else {
-            return (Err(Error::Poisoned), None);
+        let mut section = match crate::commit_fence::CommitFence::enter_txn(engine) {
+            Ok(section) => section,
+            Err(e) => return (Err(e), None),
         };
         let entered_at = now();
-        section.set_kind(crate::anatomy::SectionKind::Commit);
-        if engine.poisoned.load(Ordering::Acquire) {
-            return (Err(Error::Poisoned), None);
-        }
-        // Point 3 of close check: before a timestamp is assigned. The close seals the WAL in this
-        // section after setting `closed`, so a commit that passes here appends before the
-        // seal, and none appends after it (invariants 2 and 3; loom `close_races_commit`).
-        if let Err(e) = engine.close.check() {
-            return (Err(e), None);
-        }
         let trace = CommitTrace {
             assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
             visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),

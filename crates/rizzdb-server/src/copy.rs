@@ -654,45 +654,17 @@ pub(crate) fn handle_copy_from_stdin(
     );
 
     let has_fks = !target.def.constraints.foreign_keys.is_empty();
-    let has_self_ref_fk = target
-        .def
-        .constraints
-        .foreign_keys
-        .iter()
-        .any(|fk| fk.parent_table == target.table_id);
 
     let insert_with_fks =
         |tx: &mut rizzdb_txn::Txn<'_>, iter: &mut CopyWireIter<'_>| -> Result<usize> {
             let mut count = 0usize;
-            let mut deferred_rows: Vec<Row> = Vec::new();
-            let mut deferred_bytes = 0usize;
-            let mut deferred_reservations: Vec<MemoryReservation> = Vec::new();
+            let mut fk_validator = rizzdb_query::InsertFkValidator::new(&target.def);
             for row_res in iter {
                 let row = row_res?;
-                if has_fks && !has_self_ref_fk {
-                    rizzdb_query::check_row_foreign_keys(tx, &target.def, &row)?;
-                } else if has_self_ref_fk {
-                    if let Some(pool) = query_pool {
-                        let est = estimate_row_bytes(&row);
-                        deferred_bytes = deferred_bytes.saturating_add(est);
-                        if deferred_bytes >= 64 * 1024 {
-                            deferred_reservations.push(pool.reserve(deferred_bytes)?);
-                            deferred_bytes = 0;
-                        }
-                    }
-                    deferred_rows.push(row.clone());
-                }
-                tx.insert(target.table_id, row)?;
+                fk_validator.insert_and_check(tx, target.table_id, &target.def, row, query_pool)?;
                 count += 1;
             }
-            if let Some(pool) = query_pool
-                && deferred_bytes > 0
-            {
-                deferred_reservations.push(pool.reserve(deferred_bytes)?);
-            }
-            for row in &deferred_rows {
-                rizzdb_query::check_row_foreign_keys(tx, &target.def, row)?;
-            }
+            fk_validator.finish(tx, target.table_id, &target.def, query_pool)?;
             Ok(count)
         };
 
@@ -1002,14 +974,6 @@ impl Iterator for CopyWireIter<'_> {
             match self.parser.next_row(self.target, self.done_on_wire) {
                 Ok(Some(row)) => {
                     self.parser.reconcile_memory();
-                    if let Err(e) = self.target.def.check_row(&row) {
-                        self.emitted_error = true;
-                        return Some(Err(e));
-                    }
-                    if let Err(e) = self.target.compiled.check_row(&self.target.def, &row) {
-                        self.emitted_error = true;
-                        return Some(Err(e));
-                    }
                     return Some(Ok(row));
                 }
                 Err(e) => {
@@ -1338,8 +1302,9 @@ impl CopyRecordParser {
                     ),
                 });
             }
-            target.def.apply_type_bounds(&mut full)?;
-            return Ok(Some(Row::new(full)));
+            return Ok(Some(
+                target.compiled.finalize_insert_row(&target.def, full)?,
+            ));
         }
     }
 
@@ -1595,8 +1560,9 @@ impl CopyRecordParser {
                     ),
                 });
             }
-            target.def.apply_type_bounds(&mut full)?;
-            return Ok(Some(Row::new(full)));
+            return Ok(Some(
+                target.compiled.finalize_insert_row(&target.def, full)?,
+            ));
         }
     }
 }

@@ -1799,6 +1799,125 @@ impl CompiledTableConstraints {
         }
         Ok(())
     }
+
+    /// Enforces column type bounds (`SMALLINT`/`INT`/`VARCHAR`/`CHAR`), `NOT NULL` and column-type
+    /// invariants (`TableDef::check_row`), and table `CHECK` constraints in one shared step used
+    /// by both SQL `INSERT` and `COPY FROM STDIN`.
+    pub fn finalize_insert_row(&self, def: &TableDef, mut values: Vec<Value>) -> Result<Row> {
+        def.apply_type_bounds(&mut values)?;
+        let row = Row::new(values);
+        def.check_row(&row)?;
+        self.check_row(def, &row)?;
+        Ok(row)
+    }
+}
+
+/// Shared foreign-key validator for multi-row `INSERT` and `COPY FROM STDIN` statements.
+///
+/// Enforces foreign-key constraints without cloning full rows: external foreign keys are checked
+/// immediately when no self-reference exists, while self-referential (or statement-deferred) rows
+/// record only their 8-byte [`rizzdb_core::RowId`] under optional [`crate::QueryMemoryPool`]
+/// metering and verify every written row once the statement finishes.
+pub struct InsertFkValidator {
+    has_fks: bool,
+    has_self_ref_fk: bool,
+    deferred_row_ids: Vec<rizzdb_core::RowId>,
+    pending_bytes: usize,
+    reservations: Vec<crate::MemoryReservation>,
+}
+
+impl InsertFkValidator {
+    /// Creates an [`InsertFkValidator`] configured from `def`'s foreign-key metadata.
+    #[must_use]
+    pub fn new(def: &TableDef) -> Self {
+        let has_fks = !def.constraints.foreign_keys.is_empty();
+        let has_self_ref_fk = def
+            .constraints
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.parent_table == def.id);
+        Self {
+            has_fks,
+            has_self_ref_fk,
+            deferred_row_ids: Vec::new(),
+            pending_bytes: 0,
+            reservations: Vec::new(),
+        }
+    }
+
+    /// Whether the target table defines any outgoing foreign-key constraints.
+    #[inline]
+    #[must_use]
+    pub fn has_fks(&self) -> bool {
+        self.has_fks
+    }
+
+    /// Records `row_id` for end-of-statement foreign-key verification, metering buffered IDs
+    /// against `pool` (when supplied explicitly) or the active query budget otherwise.
+    pub fn defer_row_id(
+        &mut self,
+        row_id: rizzdb_core::RowId,
+        pool: Option<&std::sync::Arc<crate::QueryMemoryPool>>,
+    ) -> Result<()> {
+        if !self.has_fks {
+            return Ok(());
+        }
+        let step = std::mem::size_of::<rizzdb_core::RowId>();
+        if let Some(pool) = pool {
+            self.pending_bytes = self.pending_bytes.saturating_add(step);
+            if self.pending_bytes >= 64 * 1024 {
+                self.reservations.push(pool.reserve(self.pending_bytes)?);
+                self.pending_bytes = 0;
+            }
+        } else {
+            crate::budget::charge_checked(step)?;
+        }
+        self.deferred_row_ids.push(row_id);
+        Ok(())
+    }
+
+    /// Inserts a validated `row` into `table_id`, checking external foreign keys immediately when
+    /// no self-reference exists or deferring `RowId` verification for self-referential tables.
+    pub fn insert_and_check(
+        &mut self,
+        txn: &mut Txn<'_>,
+        table_id: rizzdb_core::TableId,
+        def: &TableDef,
+        row: Row,
+        pool: Option<&std::sync::Arc<crate::QueryMemoryPool>>,
+    ) -> Result<rizzdb_core::RowId> {
+        if self.has_fks && !self.has_self_ref_fk {
+            fk::check_row_foreign_keys(txn, def, &row)?;
+        }
+        let rid = txn.insert(table_id, row)?;
+        if self.has_self_ref_fk {
+            self.defer_row_id(rid, pool)?;
+        }
+        Ok(rid)
+    }
+
+    /// Completes all deferred foreign-key checks for `table_id` and releases buffered ID memory.
+    pub fn finish(
+        mut self,
+        txn: &mut Txn<'_>,
+        table_id: rizzdb_core::TableId,
+        def: &TableDef,
+        pool: Option<&std::sync::Arc<crate::QueryMemoryPool>>,
+    ) -> Result<()> {
+        if let Some(pool) = pool
+            && self.pending_bytes > 0
+        {
+            self.reservations.push(pool.reserve(self.pending_bytes)?);
+            self.pending_bytes = 0;
+        }
+        for rid in self.deferred_row_ids {
+            crate::budget::check_cancel()?;
+            if let Some(row) = txn.get(table_id, rid)? {
+                fk::check_row_foreign_keys(txn, def, &row)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_expr_restrictions(
@@ -2630,9 +2749,8 @@ fn exec_insert(
     let mut affected = 0usize;
     let mut returned_rows: Vec<Row> = Vec::new();
     let collect_returning = returning.is_some();
-    let has_child_fks = !def.constraints.foreign_keys.is_empty();
+    let mut fk_validator = InsertFkValidator::new(&def);
     let has_parent_refs = compiled_conflict.is_some() && fk::has_referencing_fks(txn, table_id);
-    let mut fk_row_ids_to_check: Vec<rizzdb_core::RowId> = Vec::new();
     let mut parent_updates: Vec<(Row, Row)> = Vec::new();
     let track_cardinality = matches!(
         compiled_conflict.as_ref().map(|oc| &oc.action),
@@ -2644,11 +2762,9 @@ fn exec_insert(
     let mut insert_one = |txn: &mut Txn<'_>, proposed: Row| -> Result<()> {
         crate::budget::check_cancel()?;
         // PostgreSQL validates NOT NULL (23502) and CHECK (23514) on every proposed row before
-        // probing conflict arbiters, even for `DO NOTHING` or when `DO UPDATE SET` would rewrite
-        // the offending column. Foreign-key checks remain deferred to rows actually written.
-        def.check_row(&proposed)?;
-        compiled.check_row(&def, &proposed)?;
-
+        // probing conflict arbiters (enforced by `finalize_insert_row`), even for `DO NOTHING` or
+        // when `DO UPDATE SET` would rewrite the offending column. Foreign-key checks remain
+        // deferred to rows actually written.
         if let Some(oc) = &compiled_conflict
             && let Some(existing_rid) =
                 probe_conflict_row(txn, table_id, &def, &oc.arbiter, &proposed)?
@@ -2696,20 +2812,14 @@ fn exec_insert(
                         values[cid.index()] =
                             v.coerce_numeric_literal(def.columns[cid.index()].data_type)?;
                     }
-                    def.apply_type_bounds(&mut values)?;
-                    let updated = Row::new(values);
-                    def.check_row(&updated)?;
-                    compiled.check_row(&def, &updated)?;
+                    let updated = compiled.finalize_insert_row(&def, values)?;
                     if collect_returning {
                         crate::budget::charge_checked(crate::budget::row_values_bytes(
                             updated.values(),
                         ))?;
                         returned_rows.push(updated.clone());
                     }
-                    if has_child_fks {
-                        crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
-                        fk_row_ids_to_check.push(existing_rid);
-                    }
+                    fk_validator.defer_row_id(existing_rid, None)?;
                     if has_parent_refs {
                         crate::budget::charge_checked(
                             crate::budget::row_values_bytes(existing.values())
@@ -2732,10 +2842,7 @@ fn exec_insert(
             returned_rows.push(proposed.clone());
         }
         let inserted_rid = txn.insert(table_id, proposed)?;
-        if has_child_fks {
-            crate::budget::charge_checked(std::mem::size_of::<rizzdb_core::RowId>())?;
-            fk_row_ids_to_check.push(inserted_rid);
-        }
+        fk_validator.defer_row_id(inserted_rid, None)?;
         if track_cardinality {
             crate::budget::charge_checked(
                 std::mem::size_of::<rizzdb_core::RowId>().saturating_mul(2),
@@ -2780,8 +2887,8 @@ fn exec_insert(
                         params,
                     )?;
                 }
-                def.apply_type_bounds(&mut full)?;
-                insert_one(txn, Row::new(full))?;
+                let row = compiled.finalize_insert_row(&def, full)?;
+                insert_one(txn, row)?;
             }
         }
         InsertSource::Select(sel) => {
@@ -2808,20 +2915,15 @@ fn exec_insert(
                     full[slot.index()] =
                         v.coerce_numeric_literal(def.columns[slot.index()].data_type)?;
                 }
-                def.apply_type_bounds(&mut full)?;
-                insert_one(txn, Row::new(full))?;
+                let row = compiled.finalize_insert_row(&def, full)?;
+                insert_one(txn, row)?;
             }
         }
     }
     if !parent_updates.is_empty() {
         fk::enforce_parent_update(txn, table_id, &def, &parent_updates, 0)?;
     }
-    for rid in fk_row_ids_to_check {
-        crate::budget::check_cancel()?;
-        if let Some(row) = txn.get(table_id, rid)? {
-            fk::check_row_foreign_keys(txn, &def, &row)?;
-        }
-    }
+    fk_validator.finish(txn, table_id, &def, None)?;
     if let Some(ret_items) = returning {
         Ok(SqlResult::Query(project_returning_rows(
             &def,

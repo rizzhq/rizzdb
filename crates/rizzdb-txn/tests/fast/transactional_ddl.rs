@@ -2076,3 +2076,162 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
         e.close().unwrap();
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(64));
+        let engine = Arc::new(Engine::create(vfs.clone(), config(storage)).unwrap());
+
+        // 1. Concurrent autocommit DDL (`create_table` + `add_column`) across 4 threads must
+        //    serialize cleanly via `run_autocommit_ddl` retries without leaking `WriteConflict`.
+        let mut handles = Vec::new();
+        for worker in 0..4usize {
+            let eng = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..6usize {
+                    let name = format!("conc_{worker}_{j}");
+                    let (tid, _) = eng
+                        .create_table(TableDefInput {
+                            name,
+                            columns: vec![
+                                col("id", DataType::Int64, false),
+                                col("v", DataType::Int64, false),
+                            ],
+                            primary_key: vec![ColumnId::ZERO],
+                        })
+                        .expect("concurrent autocommit create_table must succeed");
+                    eng.add_column(tid, col("extra", DataType::Text, true), Value::Null)
+                        .expect("concurrent autocommit add_column must succeed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("DDL worker thread");
+        }
+        {
+            let ro = engine.begin_read_only();
+            for worker in 0..4usize {
+                for j in 0..6usize {
+                    let tid = ro.table(&format!("conc_{worker}_{j}")).unwrap();
+                    assert_eq!(ro.table_def(tid).unwrap().columns.len(), 3);
+                }
+            }
+        }
+
+        // 2. Transactional `Txn::truncate_table` supports savepoint rollback, recreated unique +
+        //    FTS indexes, post-truncate inserts, and clean reopen.
+        let (items, _) = engine
+            .create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "items".to_owned(),
+                    columns: vec![
+                        col("id", DataType::Int64, false),
+                        col("sku", DataType::Text, false),
+                        col("title", DataType::Text, false),
+                    ],
+                    primary_key: vec![ColumnId::ZERO],
+                },
+                None,
+                TableConstraints::default(),
+                vec![("items_sku_u".to_owned(), vec![ColumnId::new(1)])],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        engine
+            .create_fulltext_index("items_fts", items, vec![ColumnId::new(2)])
+            .unwrap();
+        {
+            let mut tx = engine.begin();
+            tx.insert(
+                items,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::text("SKU-1"),
+                    Value::text("nebula telescope"),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Savepoint rollback undoes `truncate_table` and preserves committed + buffered rows.
+        {
+            let mut tx = engine.begin();
+            let sp = tx.savepoint();
+            let new_tid = tx.truncate_table(items).unwrap();
+            assert_ne!(new_tid, items);
+            tx.rollback_to(sp);
+            let ro_rows = tx.get_by_pk(items, &[Value::Int64(1)]).unwrap();
+            assert!(
+                ro_rows.is_some(),
+                "[{storage:?}] rollback_to restores pre-truncate table"
+            );
+            tx.abort();
+        }
+        // Committed transactional `truncate_table` empties old rows and recreates unique + FTS.
+        let new_items = {
+            let mut tx = engine.begin();
+            let tid = tx.truncate_table(items).unwrap();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(2),
+                    Value::text("SKU-1"),
+                    Value::text("pulsar camera"),
+                ]),
+            )
+            .unwrap();
+            // Unique index on truncated replacement rejects duplicate SKU immediately.
+            let dup = tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(3),
+                    Value::text("SKU-1"),
+                    Value::text("duplicate"),
+                ]),
+            );
+            assert!(
+                matches!(dup, Err(Error::UniqueViolation { .. })),
+                "[{storage:?}] truncated unique index must reject duplicate: {dup:?}"
+            );
+            tx.commit().unwrap();
+            tid
+        };
+        assert_eq!(
+            engine
+                .fts_search("items_fts", "nebula", 10)
+                .unwrap()
+                .total_hits,
+            0
+        );
+        assert_eq!(
+            engine
+                .fts_search("items_fts", "pulsar", 10)
+                .unwrap()
+                .total_hits,
+            1
+        );
+
+        // 3. Close and reopen cleanly, verifying truncated table + indexes survive recovery.
+        let owned = Arc::try_unwrap(engine).expect("sole engine owner");
+        owned.close().unwrap();
+
+        let reopened = Engine::open(vfs, config(storage)).unwrap();
+        let ro = reopened.begin_read_only();
+        let tid = ro.table("items").unwrap();
+        assert_eq!(tid, new_items);
+        assert!(ro.get_by_pk(tid, &[Value::Int64(1)]).unwrap().is_none());
+        assert!(ro.get_by_pk(tid, &[Value::Int64(2)]).unwrap().is_some());
+        drop(ro);
+        assert_eq!(
+            reopened
+                .fts_search("items_fts", "pulsar", 10)
+                .unwrap()
+                .total_hits,
+            1
+        );
+        reopened.close().unwrap();
+    }
+}

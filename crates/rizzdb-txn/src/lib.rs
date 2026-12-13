@@ -21,6 +21,7 @@ mod checkpoint_capture;
 mod chunked;
 pub mod clock;
 mod close;
+mod commit_fence;
 mod config;
 mod conflict;
 mod ddl;
