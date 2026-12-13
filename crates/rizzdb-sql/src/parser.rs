@@ -1481,6 +1481,7 @@ impl<'a> Parser<'a> {
         let source = if self.eat_kw("VALUES") {
             let mut rows = Vec::new();
             loop {
+                self.bump_nodes(1)?;
                 self.expect(&Token::LParen)?;
                 let mut vals = Vec::new();
                 loop {
@@ -1548,6 +1549,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("SET")?;
             let mut assignments = Vec::new();
             loop {
+                self.bump_nodes(1)?;
                 let col = self.parse_ident()?;
                 self.expect(&Token::Eq)?;
                 let val = self.parse_update_expr()?;
@@ -1594,6 +1596,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_insert_value(&mut self) -> Result<InsertValue> {
+        self.bump_nodes(1)?;
         if self.eat_kw("DEFAULT") {
             return Ok(InsertValue::Default);
         }
@@ -1612,6 +1615,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
         loop {
+            self.bump_nodes(1)?;
             let col = self.parse_ident()?;
             self.expect(&Token::Eq)?;
             let val = self.parse_update_expr()?;
@@ -1639,6 +1643,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_update_expr(&mut self) -> Result<SqlUpdateExpr> {
+        self.bump_nodes(1)?;
         if self.eat_kw("DEFAULT") {
             return Ok(SqlUpdateExpr::Default);
         }

@@ -163,6 +163,28 @@ impl EngineInner {
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
         mode: BulkLoadMode,
     ) -> Result<BulkLoadReport> {
+        self.bulk_load_try_with_mode_bounded(
+            table,
+            expected_catalog_version,
+            None,
+            None,
+            rows,
+            mode,
+        )
+    }
+
+    /// Variant of [`Self::bulk_load_try_with_mode_checked`] that also bounds the in-memory
+    /// primary-key sorting buffer (`max_key_buf_bytes`, spilling sorted temporary runs to disk
+    /// above that threshold) and polls `cancel` during key sorting/merging and fallback writes.
+    pub fn bulk_load_try_with_mode_bounded(
+        &self,
+        table: TableId,
+        expected_catalog_version: Option<rizzdb_core::CatalogVersion>,
+        max_key_buf_bytes: Option<usize>,
+        cancel: Option<&dyn Fn() -> Result<()>>,
+        rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
+        mode: BulkLoadMode,
+    ) -> Result<BulkLoadReport> {
         let gate = self.close.enter()?;
         let eligible_lsm = {
             let snap = self.catalog_snapshot();
@@ -303,24 +325,42 @@ impl EngineInner {
 
         let retire_queue = lock_manifest(&self.checkpoint.manifest).0.retire_queue();
         let mut guard = BulkFileGuard {
-            queue: retire_queue,
+            queue: retire_queue.clone(),
+            files: Vec::new(),
+            installed: false,
+        };
+        // Spill runs written during bounded external-merge primary-key sorting are never installed
+        // into the manifest and must always be retired when bulk_load exits (success or error).
+        let mut spill_guard = BulkFileGuard {
+            queue: retire_queue.clone(),
             files: Vec::new(),
             installed: false,
         };
         let mut run_ids = Vec::new();
+        let mut spill_ids = Vec::new();
         let write_res = lsm.bulk_load_write(
             &def,
             load_ts,
             rows,
             &self.checkpoint.manifest,
+            &retire_queue,
             self.tasks.executor.as_deref(),
+            max_key_buf_bytes,
+            cancel,
             &mut run_ids,
+            &mut spill_ids,
         );
         guard.files.extend(
             run_ids
                 .into_iter()
                 .map(|id| (id, rizzdb_log::files::FileKind::Run)),
         );
+        spill_guard.files.extend(
+            spill_ids
+                .into_iter()
+                .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+        );
+        drop(spill_guard);
         let built = write_res?;
         if built.count == 0 {
             return Ok(BulkLoadReport {

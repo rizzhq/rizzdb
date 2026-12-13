@@ -1249,17 +1249,32 @@ impl LsmStorage {
     }
 
     /// Streams `rows` into sorted deep-level `Tree::Rows` and `Tree::Keys` runs at `load_ts`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bulk_load_write(
         &self,
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<Row>>,
         manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn crate::Executor>,
+        max_key_buf_bytes: Option<usize>,
+        cancel: Option<&dyn Fn() -> Result<()>>,
         files: &mut Vec<FileId>,
+        spill_files: &mut Vec<FileId>,
     ) -> Result<crate::lsm::BulkLoadRuns> {
-        self.0
-            .bulk_load_write(def, load_ts, rows, manifest, executor, files)
+        self.0.bulk_load_write(
+            def,
+            load_ts,
+            rows,
+            manifest,
+            retire_queue,
+            executor,
+            max_key_buf_bytes,
+            cancel,
+            files,
+            spill_files,
+        )
     }
 
     /// Opens bulk-loaded runs into a `Version` and [`rizzdb_log::manifest::LsmEntry`].

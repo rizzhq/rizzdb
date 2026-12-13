@@ -3991,3 +3991,218 @@ fn pgwire_round4_server_hardening() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 0. Embedded Connection::query and Connection::query_prepared reject non-row-returning DML
+    //    BEFORE executing or committing any mutation.
+    {
+        let mut conn = db.connect();
+        conn.execute("CREATE TABLE cq_safe (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO cq_safe VALUES (1), (2)").unwrap();
+        assert!(conn.query("DELETE FROM cq_safe").is_err());
+        let prep_del = conn.prepare("DELETE FROM cq_safe WHERE id = $1").unwrap();
+        assert!(
+            conn.query_prepared(&prep_del, &[rizzdb_core::Value::Int64(1)])
+                .is_err()
+        );
+        assert_eq!(conn.query("SELECT id FROM cq_safe").unwrap().len(), 2);
+    }
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(4 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // 1. Detached BoundStatement ASTs retained in portals after Close('S') remain charged against
+    //    QueryMemoryPool / MAX_PORTAL_PARAMS_BYTES_PER_CONN so single-connection OOM is blocked.
+    assert!(
+        c.query("CREATE TABLE ast_t (a NUMERIC(5, 1))")
+            .errors
+            .is_empty()
+    );
+    assert!(c.query("BEGIN").errors.is_empty());
+    {
+        // Build a ~24 KiB INSERT VALUES (0.1),(0.1),... (~4k rows -> ~0.5 MiB AST).
+        let mut sql = String::from("INSERT INTO ast_t VALUES ");
+        for i in 0..4_000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(0.1)");
+        }
+        let mut hit_53200 = false;
+        for i in 0..16 {
+            let mut parse = Vec::new();
+            parse.extend_from_slice(b"s_ast\0");
+            parse.extend_from_slice(sql.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&0_i16.to_be_bytes());
+            c.send_msg(b'P', &parse);
+            let pname = format!("p_ast_{i}");
+            let mut bind = Vec::new();
+            bind.extend_from_slice(pname.as_bytes());
+            bind.extend_from_slice(b"\0s_ast\0");
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            c.send_msg(b'B', &bind);
+            c.send_msg(b'C', b"Ss_ast\0");
+            c.send_msg(b'S', &[]);
+            c.stream.flush().unwrap();
+
+            let mut saw_err = None;
+            loop {
+                let (tag, body) = c.read_msg();
+                match tag {
+                    b'E' => saw_err = Some(String::from_utf8_lossy(&body).into_owned()),
+                    b'Z' => break,
+                    _ => {}
+                }
+            }
+            if let Some(err) = saw_err {
+                assert!(
+                    err.contains("53200") || err.contains("memory budget"),
+                    "expected 53200 memory budget error for detached portal ASTs, got {err:?}"
+                );
+                hit_53200 = true;
+                break;
+            }
+        }
+        assert!(
+            hit_53200,
+            "expected QueryMemoryPool rejection when accumulating detached BoundStatement portals"
+        );
+    }
+    assert!(c.query("ROLLBACK").errors.is_empty());
+
+    // 2. InsertValue::DecimalText and InsertValue::Default are counted against MAX_AST_NODES.
+    {
+        let mut big_dec = String::from("INSERT INTO ast_t VALUES (");
+        for i in 0..132_000 {
+            if i > 0 {
+                big_dec.push(',');
+            }
+            big_dec.push_str("0.1");
+        }
+        big_dec.push(')');
+        assert!(
+            rizzdb_query::prepare_sql(&big_dec).is_err(),
+            "132k DecimalText values must exceed MAX_AST_NODES"
+        );
+
+        let mut big_def = String::from("INSERT INTO ast_t VALUES (");
+        for i in 0..132_000 {
+            if i > 0 {
+                big_def.push(',');
+            }
+            big_def.push_str("DEFAULT");
+        }
+        big_def.push(')');
+        assert!(
+            rizzdb_query::prepare_sql(&big_def).is_err(),
+            "132k Default values must exceed MAX_AST_NODES"
+        );
+    }
+
+    // 3. COPY ... FROM STDIN with out-of-order 100 KiB primary keys (~1.6 MiB > DIRECT_BULK_MIN_BYTES
+    //    and > 1 MiB key_buf_cap under 4 MiB QueryMemoryPool) succeeds via external key spilling,
+    //    and cross-spill duplicate PKs fail cleanly with 23505 across both row and column storage.
+    let pad = "k".repeat(100 * 1024);
+    for storage in ["row", "column"] {
+        let tbl = format!("cp_spill_{storage}");
+        assert!(
+            c.query(&format!(
+                "CREATE TABLE {tbl} (k TEXT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{storage}')"
+            ))
+            .errors
+            .is_empty()
+        );
+        let mut q = format!("COPY {tbl} FROM STDIN").into_bytes();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.stream.flush().unwrap();
+        assert_eq!(c.read_msg().0, b'G');
+
+        for i in 0..16_i64 {
+            let perm = (i * 5 + 3) % 16;
+            let line = format!("pk_{perm:04}_{pad}\t{perm}\n");
+            c.send_msg(b'd', line.as_bytes());
+        }
+        c.send_msg(b'c', &[]);
+        c.stream.flush().unwrap();
+        let mut copy_err = None;
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => copy_err = Some(String::from_utf8_lossy(&body).into_owned()),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(
+            copy_err.is_none(),
+            "{storage}: unexpected COPY error: {copy_err:?}"
+        );
+        let cnt = c.query(&format!("SELECT COUNT(*), SUM(v) FROM {tbl}"));
+        assert!(cnt.errors.is_empty(), "{cnt:?}");
+        assert_eq!(
+            cnt.rows,
+            vec![vec![Some("16".to_owned()), Some("120".to_owned())]]
+        );
+
+        // Cross-spill duplicate PK in COPY must fail with 23505 and commit 0 rows.
+        let dup_tbl = format!("cp_spill_dup_{storage}");
+        assert!(
+            c.query(&format!(
+                "CREATE TABLE {dup_tbl} (k TEXT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{storage}')"
+            ))
+            .errors
+            .is_empty()
+        );
+        let mut q2 = format!("COPY {dup_tbl} FROM STDIN").into_bytes();
+        q2.push(0);
+        c.send_msg(b'Q', &q2);
+        c.stream.flush().unwrap();
+        assert_eq!(c.read_msg().0, b'G');
+
+        for i in 0..16_i64 {
+            let key_idx = if i == 15 { 0 } else { i };
+            let line = format!("dk_{key_idx:04}_{pad}\t{i}\n");
+            c.send_msg(b'd', line.as_bytes());
+        }
+        c.send_msg(b'c', &[]);
+        c.stream.flush().unwrap();
+        let mut dup_err = String::new();
+        loop {
+            let (tag, body) = c.read_msg();
+            match tag {
+                b'E' => dup_err = String::from_utf8_lossy(&body).into_owned(),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(
+            dup_err.contains("23505"),
+            "{storage}: expected SQLSTATE 23505 on cross-spill duplicate PK COPY, got {dup_err:?}"
+        );
+        let cnt2 = c.query(&format!("SELECT COUNT(*) FROM {dup_tbl}"));
+        assert_eq!(cnt2.rows, vec![vec![Some("0".to_owned())]]);
+    }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

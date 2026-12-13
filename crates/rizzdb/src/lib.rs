@@ -1170,9 +1170,27 @@ impl Connection {
         })
     }
 
-    /// Executes a SQL `SELECT` on this connection and returns [`QueryRows`].
+    /// Executes a row-returning SQL statement (`SELECT`, `EXPLAIN`, or DML with `RETURNING`) on
+    /// this connection and returns [`QueryRows`]. Non-row-returning statements are rejected before
+    /// execution so mutations cannot silently commit.
     pub fn query(&mut self, sql: &str) -> Result<QueryRows> {
-        match self.execute(sql)? {
+        let prepared = rizzdb_query::prepare_sql(sql)?;
+        if !prepared.returns_rows() {
+            return Err(Error::InvalidQuery {
+                message: "query() expects a SELECT statement".to_owned(),
+            });
+        }
+        let engine = self.engine()?;
+        let pool = self.query_pool.clone();
+        let timeout = self.statement_timeout;
+        let res = Self::run_metered(&pool, timeout, || {
+            if let Some(tx) = self.txn.as_mut() {
+                prepared.execute_in_txn(tx, &[])
+            } else {
+                prepared.execute(&engine, &[])
+            }
+        })?;
+        match res {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
             _ => Err(Error::InvalidQuery {
                 message: "query() expects a SELECT statement".to_owned(),
@@ -1180,12 +1198,19 @@ impl Connection {
         }
     }
 
-    /// Executes a prepared `SELECT` with `params` on this connection and returns [`QueryRows`].
+    /// Executes a prepared row-returning statement (`SELECT`, `EXPLAIN`, or DML with `RETURNING`)
+    /// with `params` on this connection and returns [`QueryRows`]. Non-row-returning statements
+    /// are rejected before execution so mutations cannot silently commit.
     pub fn query_prepared(
         &mut self,
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryRows> {
+        if !stmt.inner.returns_rows() {
+            return Err(Error::InvalidQuery {
+                message: "query_prepared() expects a SELECT statement".to_owned(),
+            });
+        }
         match self.execute_prepared(stmt, params)? {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
             _ => Err(Error::InvalidQuery {

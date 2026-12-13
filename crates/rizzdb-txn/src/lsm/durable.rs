@@ -776,14 +776,19 @@ impl LsmAuthority {
     /// When `rows_opts` uses column format and `executor` has background workers (ADR-0011),
     /// closed row groups are encoded (`GroupBuilder::finish`) in parallel on worker threads while
     /// the calling thread builds the next group and extracts primary keys.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bulk_load_write(
         &self,
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
         manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn crate::Executor>,
+        max_key_buf_bytes: Option<usize>,
+        cancel: Option<&dyn Fn() -> Result<()>>,
         files: &mut Vec<FileId>,
+        spill_files: &mut Vec<FileId>,
     ) -> Result<BulkLoadRuns> {
         let schema = self.schema();
         let [_, deep] = self.group_bounds();
@@ -805,11 +810,25 @@ impl LsmAuthority {
         };
         let target = self.config.compaction().run_target_bytes.max(1);
         let slot_count = schema.slot_count();
+        let key_buf_cap = max_key_buf_bytes
+            .unwrap_or(16 * 1024 * 1024)
+            .max(256 * 1024);
 
         let mut row_runs = Vec::new();
         let mut row_writer: Option<rizzdb_lsm::RunWriter> = None;
-        let mut keys: Vec<(rizzdb_core::Key, u64)> = Vec::new();
-        let mut keys_strictly_ascending = true;
+        let mut key_sorter = BulkKeySorter::new(
+            &*self.env.vfs,
+            self.def.id,
+            slot_count,
+            load_ts,
+            keys_opts,
+            target,
+            key_buf_cap,
+            manifest,
+            retire_queue,
+            spill_files,
+            cancel,
+        );
         let mut seq = 0u64;
         let mut live_bytes = 0u64;
 
@@ -991,13 +1010,7 @@ impl LsmAuthority {
                     })?;
                 group_data_bytes += rlen;
                 if let Some(key) = key {
-                    if keys_strictly_ascending
-                        && let Some((prev, _)) = keys.last()
-                        && key <= *prev
-                    {
-                        keys_strictly_ascending = false;
-                    }
-                    keys.push((key, seq));
+                    key_sorter.push(key, seq)?;
                 }
                 seq += 1;
             }
@@ -1042,13 +1055,7 @@ impl LsmAuthority {
                     row_runs.push(row_writer.take().expect("open").finish()?);
                 }
                 if let Some(key) = key {
-                    if keys_strictly_ascending
-                        && let Some((prev, _)) = keys.last()
-                        && key <= *prev
-                    {
-                        keys_strictly_ascending = false;
-                    }
-                    keys.push((key, seq));
+                    key_sorter.push(key, seq)?;
                 }
                 seq += 1;
             }
@@ -1065,37 +1072,7 @@ impl LsmAuthority {
             });
         }
 
-        if !keys_strictly_ascending {
-            keys.sort_unstable();
-            if keys.windows(2).any(|w| w[0].0 == w[1].0) {
-                return Err(Error::DuplicateKey { table: self.def.id });
-            }
-        }
-
-        let mut key_runs = Vec::new();
-        let mut key_writer: Option<rizzdb_lsm::RunWriter> = None;
-        for (key, owner) in keys {
-            if key_writer.is_none() {
-                let id = Self::allocate(manifest)?;
-                files.push(id);
-                key_writer = Some(rizzdb_lsm::RunWriter::new(
-                    &*self.env.vfs,
-                    id,
-                    Tree::Keys,
-                    self.def.id,
-                    slot_count,
-                    keys_opts.clone(),
-                )?);
-            }
-            let w = key_writer.as_mut().expect("created above");
-            w.push(key.as_bytes(), load_ts, Some(&owner.to_le_bytes()))?;
-            if w.bytes() >= target {
-                key_runs.push(key_writer.take().expect("open").finish()?);
-            }
-        }
-        if let Some(w) = key_writer {
-            key_runs.push(w.finish()?);
-        }
+        let key_runs = key_sorter.finish(files)?;
 
         Ok(BulkLoadRuns {
             rows: row_runs,
@@ -1199,5 +1176,345 @@ impl LsmAuthority {
         self.swap_version(version, None, 0);
         self.applied.store(load_ts.get(), Ordering::Release);
         self.write_gen.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Upper bound on simultaneous open spill runs during external-merge primary-key sorting.
+const MAX_BULK_KEY_SPILL_FANIN: usize = 16;
+
+/// Heap item for k-way merge over sorted `Tree::Keys` spill runs.
+#[derive(Eq, PartialEq)]
+struct SpillMergeItem {
+    key: Vec<u8>,
+    owner: u64,
+    run_idx: usize,
+}
+
+impl Ord for SpillMergeItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.run_idx.cmp(&other.run_idx))
+    }
+}
+
+impl PartialOrd for SpillMergeItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Bounded-memory primary-key sorter for [`LsmAuthority::bulk_load_write`].
+///
+/// Accumulates `(Key, RowSeq)` pairs up to `key_buf_cap` bytes; when exceeded, sorts the buffer,
+/// checks intra-chunk duplicates, and spills a sorted `Tree::Keys` run to disk, compacting older
+/// spill runs whenever fan-in reaches the adaptive memory/FD ceiling so peak RAM and open file
+/// descriptors remain strictly bounded even for multi-gigabyte streams with megabyte-scale keys.
+struct BulkKeySorter<'a> {
+    vfs: &'a dyn rizzdb_log::Vfs,
+    table_id: rizzdb_core::TableId,
+    slot_count: u32,
+    load_ts: Timestamp,
+    keys_opts: rizzdb_lsm::RunOptions,
+    target_run_bytes: u64,
+    key_buf_cap: usize,
+    manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
+    retire_queue: &'a rizzdb_log::checkpoint::RetireQueue,
+    spill_files: &'a mut Vec<FileId>,
+    cancel: Option<&'a dyn Fn() -> Result<()>>,
+    keys: Vec<(rizzdb_core::Key, u64)>,
+    keys_bytes: usize,
+    max_entry_bytes: usize,
+    strictly_ascending: bool,
+    spill_runs: Vec<rizzdb_log::manifest::RunRef>,
+}
+
+impl<'a> BulkKeySorter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        vfs: &'a dyn rizzdb_log::Vfs,
+        table_id: rizzdb_core::TableId,
+        slot_count: u32,
+        load_ts: Timestamp,
+        keys_opts: rizzdb_lsm::RunOptions,
+        target_run_bytes: u64,
+        key_buf_cap: usize,
+        manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
+        retire_queue: &'a rizzdb_log::checkpoint::RetireQueue,
+        spill_files: &'a mut Vec<FileId>,
+        cancel: Option<&'a dyn Fn() -> Result<()>>,
+    ) -> Self {
+        Self {
+            vfs,
+            table_id,
+            slot_count,
+            load_ts,
+            keys_opts,
+            target_run_bytes,
+            key_buf_cap,
+            manifest,
+            retire_queue,
+            spill_files,
+            cancel,
+            keys: Vec::new(),
+            keys_bytes: 0,
+            max_entry_bytes: 0,
+            strictly_ascending: true,
+            spill_runs: Vec::new(),
+        }
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if let Some(check) = self.cancel {
+            check()?;
+        }
+        Ok(())
+    }
+
+    fn adaptive_fanin(&self) -> usize {
+        let per_cursor = self.max_entry_bytes.max(4096);
+        (self.key_buf_cap / per_cursor).clamp(2, MAX_BULK_KEY_SPILL_FANIN)
+    }
+
+    fn push(&mut self, key: rizzdb_core::Key, seq: u64) -> Result<()> {
+        let entry_bytes = key
+            .as_bytes()
+            .len()
+            .saturating_add(std::mem::size_of::<(rizzdb_core::Key, u64)>());
+        if entry_bytes > self.max_entry_bytes {
+            self.max_entry_bytes = entry_bytes;
+        }
+        if self.strictly_ascending
+            && let Some((prev, _)) = self.keys.last()
+            && key <= *prev
+        {
+            self.strictly_ascending = false;
+        }
+        self.keys.push((key, seq));
+        self.keys_bytes = self.keys_bytes.saturating_add(entry_bytes);
+        if self.keys_bytes >= self.key_buf_cap {
+            self.spill_buffer()?;
+        }
+        Ok(())
+    }
+
+    fn spill_buffer(&mut self) -> Result<()> {
+        if self.keys.is_empty() {
+            return Ok(());
+        }
+        self.check_cancel()?;
+        if !self.strictly_ascending {
+            self.keys.sort_unstable();
+            if self.keys.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(Error::DuplicateKey {
+                    table: self.table_id,
+                });
+            }
+        }
+        let id = LsmAuthority::allocate(self.manifest)?;
+        self.spill_files.push(id);
+        let mut writer = rizzdb_lsm::RunWriter::new(
+            self.vfs,
+            id,
+            Tree::Keys,
+            self.table_id,
+            self.slot_count,
+            self.keys_opts.clone(),
+        )?;
+        let cancel = self.cancel;
+        for (idx, (key, owner)) in self.keys.drain(..).enumerate() {
+            if idx & 0x3ff == 0
+                && let Some(check) = cancel
+            {
+                check()?;
+            }
+            writer.push(key.as_bytes(), self.load_ts, Some(&owner.to_le_bytes()))?;
+        }
+        let run_ref = writer.finish()?;
+        self.keys.shrink_to(0);
+        self.keys_bytes = 0;
+        self.strictly_ascending = true;
+        self.spill_runs.push(run_ref);
+
+        let fanin = self.adaptive_fanin();
+        if self.spill_runs.len() >= fanin {
+            self.compact_spill_runs()?;
+        }
+        Ok(())
+    }
+
+    fn compact_spill_runs(&mut self) -> Result<()> {
+        let inputs = std::mem::take(&mut self.spill_runs);
+        let old_ids: Vec<FileId> = inputs.iter().map(|r| r.file.id).collect();
+        let mut out_ids = Vec::new();
+        let merged = self.merge_runs(&inputs, None, &mut out_ids)?;
+        for id in out_ids {
+            self.spill_files.push(id);
+        }
+        // Immediately retire superseded intermediate spill files to keep disk usage bounded.
+        self.spill_files.retain(|id| !old_ids.contains(id));
+        self.retire_queue.retire_all(
+            old_ids
+                .into_iter()
+                .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+        );
+        self.spill_runs = merged;
+        Ok(())
+    }
+
+    fn merge_runs(
+        &self,
+        inputs: &[rizzdb_log::manifest::RunRef],
+        split_target: Option<u64>,
+        out_files: &mut Vec<FileId>,
+    ) -> Result<Vec<rizzdb_log::manifest::RunRef>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let mut cursors = Vec::with_capacity(inputs.len());
+        let mut heap: BinaryHeap<Reverse<SpillMergeItem>> = BinaryHeap::with_capacity(inputs.len());
+        for (run_idx, r) in inputs.iter().enumerate() {
+            self.check_cancel()?;
+            let handle = std::sync::Arc::new(rizzdb_lsm::RunHandle::open(
+                self.vfs,
+                r,
+                Tree::Keys,
+                self.table_id,
+            )?);
+            let cursor = rizzdb_lsm::RunCursor::seek_isolated(handle, rizzdb_lsm::Seek::First)?;
+            if let Some(entry) = cursor.entry() {
+                let owner = match entry.value() {
+                    Some(rizzdb_lsm::RunValue::Owner(o)) => *o,
+                    other => {
+                        return Err(Error::StorageCorrupted {
+                            file: format!("table-{}-spill", self.table_id.get()),
+                            offset: 0,
+                            reason: format!("unexpected key spill value: {other:?}"),
+                        });
+                    }
+                };
+                heap.push(Reverse(SpillMergeItem {
+                    key: entry.key.to_vec(),
+                    owner,
+                    run_idx,
+                }));
+            }
+            cursors.push(cursor);
+        }
+
+        let mut out_runs = Vec::new();
+        let mut writer: Option<rizzdb_lsm::RunWriter> = None;
+        let mut prev_key: Option<Vec<u8>> = None;
+        let mut emitted = 0u64;
+
+        while let Some(Reverse(item)) = heap.pop() {
+            if emitted & 0x3ff == 0 {
+                self.check_cancel()?;
+            }
+            emitted += 1;
+            if prev_key.as_deref() == Some(item.key.as_slice()) {
+                return Err(Error::DuplicateKey {
+                    table: self.table_id,
+                });
+            }
+            if writer.is_none() {
+                let id = LsmAuthority::allocate(self.manifest)?;
+                out_files.push(id);
+                writer = Some(rizzdb_lsm::RunWriter::new(
+                    self.vfs,
+                    id,
+                    Tree::Keys,
+                    self.table_id,
+                    self.slot_count,
+                    self.keys_opts.clone(),
+                )?);
+            }
+            let w = writer.as_mut().expect("created above");
+            w.push(&item.key, self.load_ts, Some(&item.owner.to_le_bytes()))?;
+            if let Some(limit) = split_target
+                && w.bytes() >= limit
+            {
+                out_runs.push(writer.take().expect("open").finish()?);
+            }
+            prev_key = Some(item.key);
+
+            let cursor = &mut cursors[item.run_idx];
+            cursor.advance()?;
+            if let Some(entry) = cursor.entry() {
+                let owner = match entry.value() {
+                    Some(rizzdb_lsm::RunValue::Owner(o)) => *o,
+                    other => {
+                        return Err(Error::StorageCorrupted {
+                            file: format!("table-{}-spill", self.table_id.get()),
+                            offset: 0,
+                            reason: format!("unexpected key spill value: {other:?}"),
+                        });
+                    }
+                };
+                heap.push(Reverse(SpillMergeItem {
+                    key: entry.key.to_vec(),
+                    owner,
+                    run_idx: item.run_idx,
+                }));
+            }
+        }
+        if let Some(w) = writer {
+            out_runs.push(w.finish()?);
+        }
+        Ok(out_runs)
+    }
+
+    fn finish(
+        mut self,
+        final_files: &mut Vec<FileId>,
+    ) -> Result<Vec<rizzdb_log::manifest::RunRef>> {
+        if self.spill_runs.is_empty() {
+            self.check_cancel()?;
+            if !self.strictly_ascending {
+                self.keys.sort_unstable();
+                if self.keys.windows(2).any(|w| w[0].0 == w[1].0) {
+                    return Err(Error::DuplicateKey {
+                        table: self.table_id,
+                    });
+                }
+            }
+            let cancel = self.cancel;
+            let mut key_runs = Vec::new();
+            let mut key_writer: Option<rizzdb_lsm::RunWriter> = None;
+            for (idx, (key, owner)) in self.keys.into_iter().enumerate() {
+                if idx & 0xfff == 0
+                    && let Some(check) = cancel
+                {
+                    check()?;
+                }
+                if key_writer.is_none() {
+                    let id = LsmAuthority::allocate(self.manifest)?;
+                    final_files.push(id);
+                    key_writer = Some(rizzdb_lsm::RunWriter::new(
+                        self.vfs,
+                        id,
+                        Tree::Keys,
+                        self.table_id,
+                        self.slot_count,
+                        self.keys_opts.clone(),
+                    )?);
+                }
+                let w = key_writer.as_mut().expect("created above");
+                w.push(key.as_bytes(), self.load_ts, Some(&owner.to_le_bytes()))?;
+                if w.bytes() >= self.target_run_bytes {
+                    key_runs.push(key_writer.take().expect("open").finish()?);
+                }
+            }
+            if let Some(w) = key_writer {
+                key_runs.push(w.finish()?);
+            }
+            return Ok(key_runs);
+        }
+
+        if !self.keys.is_empty() {
+            self.spill_buffer()?;
+        }
+        let inputs = std::mem::take(&mut self.spill_runs);
+        self.merge_runs(&inputs, Some(self.target_run_bytes), final_files)
     }
 }
