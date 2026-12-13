@@ -148,6 +148,11 @@ struct LiveFtsState {
     /// concurrent commits append here and readers fall back to an exact snapshot scan until the
     /// build installs and replays `buf`.
     build_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
+    /// `Some(buf)` while [`FtsStore::persist_one`] is streaming a snapshot to disk outside the
+    /// lock: concurrent commits apply to `index` immediately *and* record their ops here so
+    /// `persist_one` can rebase them onto the newly persisted lazy disk-backed segment without
+    /// discarding the compaction under continuous writes.
+    persist_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
     /// Minimum snapshot `read_ts` covered by `recent_commits`.
     min_covered_ts: u64,
     /// Commit timestamp -> doc IDs mutated by that commit.
@@ -159,11 +164,30 @@ struct LiveFtsState {
     scan_fallback: bool,
 }
 
+fn buffered_ops_bytes(buf: &Option<Vec<(u64, Vec<BufferedFtsOp>)>>) -> usize {
+    buf.as_ref().map_or(0, |buf| {
+        buf.iter()
+            .map(|(_, ops)| {
+                32 + ops
+                    .iter()
+                    .map(|op| match op {
+                        BufferedFtsOp::Delete(_) => 24,
+                        BufferedFtsOp::Put { title, body, .. } => {
+                            56 + title.capacity() + body.capacity()
+                        }
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
+    })
+}
+
 impl LiveFtsState {
     fn ready(index: FtsIndex, min_covered_ts: u64, has_u64_row_ids: bool) -> Self {
         Self {
             index,
             build_buffer: None,
+            persist_buffer: None,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids,
@@ -175,6 +199,7 @@ impl LiveFtsState {
         Self {
             index: FtsIndex::new(),
             build_buffer: Some(Vec::new()),
+            persist_buffer: None,
             min_covered_ts,
             recent_commits: BTreeMap::new(),
             has_u64_row_ids: false,
@@ -226,21 +251,8 @@ impl LiveFtsState {
             .values()
             .map(|docs| 32 + docs.capacity() * std::mem::size_of::<u32>())
             .sum();
-        let buffered: usize = self.build_buffer.as_ref().map_or(0, |buf| {
-            buf.iter()
-                .map(|(_, ops)| {
-                    32 + ops
-                        .iter()
-                        .map(|op| match op {
-                            BufferedFtsOp::Delete(_) => 24,
-                            BufferedFtsOp::Put { title, body, .. } => {
-                                56 + title.capacity() + body.capacity()
-                            }
-                        })
-                        .sum::<usize>()
-                })
-                .sum()
-        });
+        let buffered = buffered_ops_bytes(&self.build_buffer)
+            .saturating_add(buffered_ops_bytes(&self.persist_buffer));
         self.index
             .memory_bytes()
             .saturating_add(commits)
@@ -329,6 +341,16 @@ impl FtsStore {
             .filter(|live| !live.dropped.load(Ordering::Acquire))
             .map(|live| live.cached_bytes.load(Ordering::Relaxed))
             .fold(0u64, u64::saturating_add)
+    }
+
+    /// True if any non-dropped full-text index has unpersisted in-memory deltas.
+    pub(crate) fn has_dirty(&self) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let map = read(&self.by_index);
+        map.values()
+            .any(|live| !live.dropped.load(Ordering::Acquire) && live.dirty.load(Ordering::Acquire))
     }
 
     fn insert_live(&self, live: Arc<LiveFts>) -> Arc<LiveFts> {
@@ -542,6 +564,12 @@ impl FtsStore {
                 }
 
                 let mut touched_docs = Vec::new();
+                let record_persist = state.persist_buffer.is_some();
+                let mut persist_ops = if record_persist {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
                 for (m, img) in commit
                     .mutations
                     .iter()
@@ -560,6 +588,9 @@ impl FtsStore {
                     match &m.op {
                         MutationOp::Delete => {
                             state.index.remove_doc(doc_id);
+                            if let Some(ops) = persist_ops.as_mut() {
+                                ops.push(BufferedFtsOp::Delete(doc_id));
+                            }
                         }
                         MutationOp::Put(row) => {
                             extract_title_body_into(row, &live.columns, &mut title, &mut body);
@@ -569,6 +600,13 @@ impl FtsStore {
                                 &body,
                                 &mut scratch,
                             );
+                            if let Some(ops) = persist_ops.as_mut() {
+                                ops.push(BufferedFtsOp::Put {
+                                    doc_id,
+                                    title: title.clone(),
+                                    body: body.clone(),
+                                });
+                            }
                         }
                         MutationOp::Patch { .. } => {
                             if let Some(row) = img {
@@ -579,6 +617,13 @@ impl FtsStore {
                                     &body,
                                     &mut scratch,
                                 );
+                                if let Some(ops) = persist_ops.as_mut() {
+                                    ops.push(BufferedFtsOp::Put {
+                                        doc_id,
+                                        title: title.clone(),
+                                        body: body.clone(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -586,6 +631,12 @@ impl FtsStore {
                 }
                 if !touched_docs.is_empty() {
                     let n_touched = touched_docs.len();
+                    if let Some(ops) = persist_ops
+                        && !ops.is_empty()
+                        && let Some(buf) = state.persist_buffer.as_mut()
+                    {
+                        buf.push((commit_ts, ops));
+                    }
                     state.record_commit(commit_ts, touched_docs);
                     live.dirty.store(true, Ordering::Release);
                     live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
@@ -598,31 +649,49 @@ impl FtsStore {
 
     /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs` using a streaming
     /// single-pass write outside the index lock, after ensuring WAL durability up to the stamped
-    /// timestamp, then swaps the live index to a lazy disk-backed segment if no new commits landed
-    /// concurrently.
+    /// timestamp, then swaps the live index to the newly persisted lazy disk-backed segment and
+    /// replays any commits that landed during the I/O window so heap deltas stay bounded even
+    /// under continuous concurrent writes.
     pub(crate) fn persist_one(
         live: &LiveFts,
         vfs: &dyn Vfs,
         through_ts: Timestamp,
         make_durable: impl Fn(Timestamp) -> Result<()>,
     ) -> Result<()> {
+        struct PersistBufferGuard<'a> {
+            live: &'a LiveFts,
+            armed: bool,
+        }
+        impl Drop for PersistBufferGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state = write(&self.live.inner);
+                    state.persist_buffer = None;
+                    self.live.refresh_cached_bytes(&state);
+                }
+            }
+        }
+
         let _persist_guard = lock(&live.persist_lock);
         if live.dropped.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Snapshot the index and capture `(snap_ts, snap_gen)` under a brief read lock, then
-        // release the lock before WAL sync and disk streaming so concurrent commits never stall.
+        // Snapshot the index and arm `persist_buffer` under a brief write lock, then release the
+        // lock before WAL sync and disk streaming so concurrent commits never stall.
         let (snap, snap_ts, snap_gen) = {
-            let state = read(&live.inner);
+            let mut state = write(&live.inner);
             if state.uses_scan_fallback() {
                 return Ok(());
             }
+            state.persist_buffer = Some(Vec::new());
             (
                 state.index.snapshot_for_persist(),
                 live.last_ts.load(Ordering::Acquire),
                 live.apply_gen.load(Ordering::Acquire),
             )
         };
+        let mut buf_guard = PersistBufferGuard { live, armed: true };
+
         let ts = through_ts.get().max(snap_ts);
         // Ensure WAL commits up to `ts` are durable before stamping `persisted_ts = ts` on disk.
         make_durable(Timestamp::new(ts))?;
@@ -646,7 +715,8 @@ impl FtsStore {
         vfs.rename(&tmp_name, &final_name)?;
         vfs.sync_dir()?;
         // Swap the live in-memory build/delta to the freshly persisted lazy disk-backed segment
-        // so heap memory is released immediately after CREATE FULLTEXT INDEX / checkpoint.
+        // and rebase any commits buffered during the I/O window so heap memory is released even
+        // under continuous concurrent writes.
         if live.dropped.load(Ordering::Acquire) {
             let _ = vfs.remove(&final_name);
             let _ = vfs.sync_dir();
@@ -658,16 +728,40 @@ impl FtsStore {
             .and_then(|rf| FtsIndex::open_reader(&final_name, rf).ok())
             .map(|(_, idx)| idx);
         let mut state = write(&live.inner);
-        if !live.dropped.load(Ordering::Acquire)
-            && !state.uses_scan_fallback()
-            && live.apply_gen.load(Ordering::Acquire) == snap_gen
-        {
-            if let Some(disk_fts) = disk_fts {
+        let buffered = state.persist_buffer.take().unwrap_or_default();
+        buf_guard.armed = false;
+        if !live.dropped.load(Ordering::Acquire) && !state.uses_scan_fallback() {
+            let had_concurrent =
+                !buffered.is_empty() || live.apply_gen.load(Ordering::Acquire) != snap_gen;
+            if let Some(mut disk_fts) = disk_fts {
+                if !buffered.is_empty() {
+                    let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
+                    for (_, ops) in buffered {
+                        for op in ops {
+                            match op {
+                                BufferedFtsOp::Delete(doc_id) => disk_fts.remove_doc(doc_id),
+                                BufferedFtsOp::Put {
+                                    doc_id,
+                                    title,
+                                    body,
+                                } => disk_fts.insert_doc_with_scratch(
+                                    doc_id,
+                                    &title,
+                                    &body,
+                                    &mut scratch,
+                                ),
+                            }
+                        }
+                    }
+                }
                 state.index = disk_fts;
-                live.refresh_cached_bytes(&state);
+                live.dirty.store(had_concurrent, Ordering::Release);
+                live.last_ts.fetch_max(ts, Ordering::AcqRel);
+            } else if !had_concurrent {
+                live.dirty.store(false, Ordering::Release);
+                live.last_ts.fetch_max(ts, Ordering::AcqRel);
             }
-            live.dirty.store(false, Ordering::Release);
-            live.last_ts.fetch_max(ts, Ordering::AcqRel);
+            live.refresh_cached_bytes(&state);
         }
         Ok(())
     }
@@ -1243,10 +1337,13 @@ impl EngineInner {
         drop(section);
         drop(previous);
 
-        // Bulk-build over existing rows at `commit_ts` outside `CommitSection`.
-        let res = self.finish_staged_fts_build(def.id, table, &columns, commit_ts, &live);
+        // Bulk-build over existing rows at `commit_ts` outside `CommitSection`. The catalog DDL is
+        // already durable in the WAL; if a transient read/write fault degrades the sidecar to
+        // scan-fallback, queries remain exact and the next reopen rebuilds the sidecar, so never
+        // report a definite `Err` for a committed index.
+        let _ = self.finish_staged_fts_build(def.id, table, &columns, commit_ts, &live);
         drop(pin);
-        res.map(|()| (def.id, commit_ts))
+        Ok((def.id, commit_ts))
     }
 
     /// Runs the post-section FTS backfill, buffered-commit catch-up, and persistence for a newly

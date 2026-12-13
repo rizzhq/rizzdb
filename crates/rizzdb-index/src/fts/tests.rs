@@ -1485,3 +1485,31 @@ fn fts_open_reader_enforces_section_caps_and_bounded_cache_bounds() {
     assert_eq!(cache.get(&3), None);
     assert_eq!(cache.total_bytes(), 80);
 }
+
+#[test]
+fn prefix_expansion_merges_base_and_delta_in_sorted_order_before_cap() {
+    // Populate a lazy disk-backed base with 70 terms (`pref010`..`pref079`, exceeding the
+    // 64-term prefix expansion cap), then insert a lexicographically earlier term `pref001` into
+    // the in-memory delta. Prefix expansion must merge base and delta in sorted term order before
+    // truncating so `pref001` is never hidden behind the full base cap.
+    let mut builder = FtsIndex::new();
+    for i in 10u32..80 {
+        let term = format!("pref{i:03}");
+        builder.insert_doc(i, &term, &term);
+    }
+    let encoded = builder.encode_with_ts(1);
+    let reader: Box<dyn VfsReadFile> = Box::new(CountingReadFile::new(encoded));
+    let (_, mut idx) = FtsIndex::open_reader("prefix_cap.fts", reader).unwrap();
+
+    idx.insert_doc(1, "pref001", "pref001");
+
+    let res = idx.search("pref*", None, 100).unwrap();
+    assert!(
+        res.matched.contains(1),
+        "lexicographically earlier delta term pref001 must not be dropped when base fills cap"
+    );
+    assert_eq!(
+        res.total_hits, 64,
+        "merged prefix expansion must still respect the 64-term cap"
+    );
+}

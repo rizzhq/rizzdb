@@ -838,16 +838,20 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
-    /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018).
+    /// Whether the checkpoint task has work: a requested checkpoint, more WAL bytes
+    /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018), or dirty FTS
+    /// in-memory deltas exceeding a quarter of `write_buffer_bytes`.
     fn checkpoint_due(&self) -> bool {
         let appended = self.commit.wal_appended.load(RELAXED);
         let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
+        let fts_due = self.fts.has_dirty()
+            && self.fts.cached_memory_bytes() > self.config.lsm.write_buffer_bytes() / 4;
         self.lsm_env
             .counters
             .checkpoint_requested
             .load(std::sync::atomic::Ordering::Acquire)
             || appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes
+            || fts_due
     }
 
     /// One step of the checkpoint task: a checkpoint if one is due.
@@ -928,6 +932,7 @@ impl EngineInner {
         // event is sent with the mutex released.
         let (result, recovered) =
             self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain);
+        let ok = result.is_ok();
         let (step, event) = match result {
             Ok(()) => {
                 counters.task_checkpoints.fetch_add(1, RELAXED);
@@ -959,6 +964,16 @@ impl EngineInner {
         };
         drop(_run);
         drop(_rank);
+        if ok {
+            let ts = self.visible_ts();
+            let _ = self
+                .fts
+                .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t));
+            let _ = self
+                .json_bitmaps
+                .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t));
+            self.reconcile_memory_budget();
+        }
         if let Some(event) = event {
             self.send_event(&event);
         }
