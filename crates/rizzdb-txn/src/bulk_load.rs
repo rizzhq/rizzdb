@@ -671,15 +671,20 @@ impl EngineInner {
                         Err(e) => {
                             // A failed manifest install for a non-replayable direct bulk load may
                             // have persisted on disk (for example `sync_data` returning EIO after
-                            // bytes reached media). Keep stranded files unretired and poison the
+                            // bytes reached media). Keep stranded files unretired, poison the
                             // engine so no later commit can reuse `load_ts` and be silently lost
-                            // on recovery (ADR-0051).
-                            if manifest.deletions_suspended() {
+                            // on recovery (ADR-0051), and report `CommitOutcomeUnknown` whenever
+                            // persistence is ambiguous (ADR-0003).
+                            let ambiguous = manifest.deletions_suspended();
+                            if ambiguous {
                                 guard.installed = true;
                             }
                             drop(manifest);
                             drop(_mrank);
                             self.poison();
+                            if ambiguous {
+                                return Err(Error::CommitOutcomeUnknown);
+                            }
                             return Err(e);
                         }
                     };

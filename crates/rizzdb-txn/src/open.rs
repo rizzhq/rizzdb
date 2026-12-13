@@ -291,6 +291,7 @@ impl EngineInner {
                 }
             }
         }
+        let memory_budget = usize::try_from(config.lsm.memory_budget).unwrap_or(usize::MAX);
         Self {
             config,
             tasks: crate::Tasks {
@@ -390,8 +391,8 @@ impl EngineInner {
                 // lock: leaf (failed index builds map)
                 build_failures: std::sync::Mutex::default(),
             },
-            fts: crate::fts::FtsStore::new(),
-            json_bitmaps: crate::json_bitmap::JsonBitmapStore::new(),
+            fts: crate::fts::FtsStore::with_budget(memory_budget),
+            json_bitmaps: crate::json_bitmap::JsonBitmapStore::with_budget(memory_budget),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }

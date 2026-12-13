@@ -1731,3 +1731,192 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         e2.close().unwrap();
     }
 }
+
+#[test]
+fn jbm_and_fts_memory_budget_bounds_and_streaming_persist() {
+    use rizzdb_core::Json;
+    use rizzdb_txn::{LsmConfig, Maintenance};
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(
+            0x6100 + if storage == RowStorage::Column { 1 } else { 0 },
+        ));
+        let make_cfg = || EngineConfig {
+            row_storage: storage,
+            maintenance: Maintenance::Manual,
+            wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+            lsm: LsmConfig {
+                memory_budget: 256 * 1024, // 256 KiB -> max_index_bytes = 64 KiB, max_build_bytes = 256 KiB
+                ..LsmConfig::tiny()
+            },
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::clone(&vfs), make_cfg()).unwrap();
+
+        // 1. JsonBitmapIndex under tight memory_budget + >1 KiB text scalars: stays strictly
+        //    bounded in RAM, returns 100% exact facet counts & lookups, and round-trips via
+        //    streaming `.jbm` persistence across checkpoint + reopen.
+        let (jt, _) = e
+            .create_table(TableDefInput {
+                name: "jbm_bounded".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("meta", DataType::Json, true),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (jbm_idx, _) = e
+            .create_json_bitmap_index("jbm_bounded_idx", jt, ColumnId::new(1))
+            .unwrap();
+
+        let big_bio = "b".repeat(2048);
+        {
+            let mut tx = e.begin();
+            for i in 0..100i64 {
+                let hot_val = format!("val_{i:04}_{}", "x".repeat(700));
+                let cat = if i % 4 == 0 { "alpha" } else { "beta" };
+                let doc = Json::parse(&format!(
+                    r#"{{"hot":"{hot_val}","bio":"{big_bio}","cat":"{cat}"}}"#
+                ))
+                .unwrap();
+                tx.insert(jt, Row::new(vec![Value::Int64(i), Value::Json(doc)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let rep = e.representation_bytes();
+        assert!(
+            rep.json_bitmap <= 96 * 1024,
+            "[{storage:?}] JsonBitmapIndex RAM must stay bounded near 64 KiB cap, got {}",
+            rep.json_bitmap
+        );
+
+        let verify_jbm = |eng: &Engine, phase: &str| {
+            let ro = eng.begin_read_only();
+            let facets = ro
+                .json_bitmap_facet_counts(
+                    jbm_idx,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &["$.cat".to_owned(), "$.hot".to_owned()],
+                )
+                .unwrap();
+            assert_eq!(facets.matched, 100, "[{storage:?}] {phase} matched");
+            assert_eq!(
+                facets.columns[0],
+                vec![(Value::text("alpha"), 25), (Value::text("beta"), 75)],
+                "[{storage:?}] {phase} cat facets must be exact"
+            );
+            assert_eq!(
+                facets.columns[1].len(),
+                100,
+                "[{storage:?}] {phase} spilled hot path facets must still be 100% exact"
+            );
+            let probe = Value::text(&format!("val_0042_{}", "x".repeat(700)));
+            let matched = ro
+                .json_bitmap_facet_counts(
+                    jbm_idx,
+                    None,
+                    None,
+                    &[],
+                    &[("$.hot".to_owned(), vec![probe])],
+                    &["$.cat".to_owned()],
+                )
+                .unwrap();
+            assert_eq!(
+                matched.matched, 1,
+                "[{storage:?}] {phase} spilled hot lookup must match exactly 1 row"
+            );
+            let bio_probe = Value::text(&big_bio);
+            let bio_matched = ro
+                .json_bitmap_facet_counts(
+                    jbm_idx,
+                    None,
+                    None,
+                    &[],
+                    &[("$.bio".to_owned(), vec![bio_probe])],
+                    &["$.cat".to_owned()],
+                )
+                .unwrap();
+            assert_eq!(
+                bio_matched.matched, 100,
+                "[{storage:?}] {phase} >1 KiB text scalar lookup must match all 100 rows"
+            );
+        };
+        verify_jbm(&e, "before-checkpoint");
+
+        // 2. FtsBulkBuilder under tight 256 KiB build budget: inserting enough distinct terms to
+        //    exceed max_build_bytes causes CREATE FULLTEXT INDEX to succeed and degrade cleanly
+        //    to scan_fallback with exact fts_search results before and after reopen.
+        let (ft, _) = e
+            .create_table(TableDefInput {
+                name: "fts_bounded".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("title", DataType::Text, false),
+                    col("body", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        {
+            let mut tx = e.begin();
+            for i in 0..120i64 {
+                let mut body = String::with_capacity(640);
+                for k in 0..55 {
+                    use std::fmt::Write;
+                    let _ = write!(&mut body, "tok{i}x{k} ");
+                }
+                if i == 77 {
+                    body.push_str("needleword");
+                }
+                tx.insert(
+                    ft,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::text(&format!("doc{i}")),
+                        Value::text(&body),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let (_fts_idx, _) = e
+            .create_fulltext_index(
+                "fts_bounded_idx",
+                ft,
+                vec![ColumnId::new(1), ColumnId::new(2)],
+            )
+            .unwrap();
+        assert!(
+            e.representation_bytes().fts <= 64,
+            "[{storage:?}] FTS build exceeding max_build_bytes must degrade cleanly to scan_fallback, got {} bytes",
+            e.representation_bytes().fts
+        );
+        let hits = e.fts_search("fts_bounded_idx", "needleword", 10).unwrap();
+        assert_eq!(hits.total_hits, 1, "[{storage:?}] FTS search before reopen");
+        assert_eq!(hits.rows[0].1.values()[0], Value::Int64(77));
+
+        e.checkpoint_flushing().unwrap();
+        e.close().unwrap();
+
+        let reopened = Engine::open(Arc::clone(&vfs), make_cfg()).unwrap();
+        verify_jbm(&reopened, "after-reopen");
+        assert!(
+            reopened.representation_bytes().fts <= 64,
+            "[{storage:?}] reopened FTS rebuild exceeding max_build_bytes must degrade to scan_fallback, got {} bytes",
+            reopened.representation_bytes().fts
+        );
+        let hits2 = reopened
+            .fts_search("fts_bounded_idx", "needleword", 10)
+            .unwrap();
+        assert_eq!(hits2.total_hits, 1, "[{storage:?}] FTS search after reopen");
+        assert_eq!(hits2.rows[0].1.values()[0], Value::Int64(77));
+        reopened.close().unwrap();
+    }
+}
