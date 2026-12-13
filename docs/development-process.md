@@ -220,4 +220,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 ## Conventions
 
 Documents and commits are in English. A commit subject says what changed and ends with its
-issue (`(ISS-XXXX)`) when it belongs to one.
+issue (`(ISS-XXXX)`) when it belongs to one. Living docs (`AGENTS.md`, process/testing/reference
+guides, operational docs, READMEs) state current rules and behavior only — no dates,
+decision-log provenance, or milestone/phase history; history belongs in ADRs, issues,
+milestones, and `git log`.

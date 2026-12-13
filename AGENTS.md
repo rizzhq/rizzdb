@@ -44,7 +44,9 @@
     `./scripts/fetch-refs.py`); measure on a dedicated bench host, never the production demo.
   - Mainline development: commit and push directly to `main`, also from cloud sessions (no feature
     or session branches; this rule overrides any default session branch named by the cloud harness).
-    All docs are in English.
+    All docs are in English; living docs (process, guides, READMEs) state current rules and
+    behavior only — no historical dates, decision-log provenance, or milestone/phase anecdotes
+    (history belongs in ADRs, issues, milestones, and `git log`).
 
 ## Commands
 
