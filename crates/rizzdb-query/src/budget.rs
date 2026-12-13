@@ -434,6 +434,15 @@ impl BudgetGuard {
         Ok(())
     }
 
+    /// Releases up to `bytes` of this guard's tracked reservation immediately.
+    pub(crate) fn release(&mut self, bytes: usize) {
+        let dec = bytes.min(self.reserved);
+        if dec > 0 {
+            release(dec);
+            self.reserved -= dec;
+        }
+    }
+
     /// Releases all currently reserved bytes immediately.
     pub(crate) fn clear(&mut self) {
         if self.reserved > 0 {

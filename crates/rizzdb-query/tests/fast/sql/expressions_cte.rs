@@ -5205,3 +5205,242 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         );
     }
 }
+
+#[test]
+fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
+    use rizzdb_query::{QueryMemoryPool, StreamItem, prepare_sql};
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(8801)),
+            EngineConfig {
+                row_storage: storage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. CTE pass_through & flatten_derived_select must never hijack FROM table_func(...).
+        execute_sql(&engine, "CREATE TABLE t (x INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO t VALUES (1)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH g AS (SELECT 999 AS x) SELECT * FROM generate_series(1, 3) AS g"
+            ),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ],
+            "{storage:?}: CTE g must not hijack generate_series(...) AS g via pass_through"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH generate_series AS (SELECT 999 AS x) SELECT * FROM generate_series(1, 3)"
+            ),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ],
+            "{storage:?}: unaliased generate_series must not be hijacked by CTE generate_series"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH g AS (SELECT x AS g FROM t) SELECT DISTINCT g FROM generate_series(1, 3) AS g ORDER BY g"
+            ),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ],
+            "{storage:?}: CTE g must not hijack generate_series(...) via flatten_derived_select"
+        );
+
+        // 2. Derived table & table function aliases must never shadow sibling base tables, CTEs,
+        //    or expression subqueries.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT t.x, real_t.x FROM (SELECT 100 AS x) AS t CROSS JOIN t AS real_t"
+            ),
+            vec![vec![Value::Int64(100), Value::Int64(1)]],
+            "{storage:?}: derived table alias t must not shadow sibling JOIN base table t"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT real_t.x, t.x FROM t AS real_t CROSS JOIN (SELECT 100 AS x) AS t"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(100)]],
+            "{storage:?}: JOIN derived table alias t must not shadow FROM base table t"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT t.x, (SELECT x FROM t) AS base_x FROM (SELECT 100 AS x) AS t"
+            ),
+            vec![vec![Value::Int64(100), Value::Int64(1)]],
+            "{storage:?}: derived table alias t must not shadow base table t in scalar subquery"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH t AS (SELECT 2 AS x) SELECT t.x, c.x FROM (SELECT 100 AS x) AS t CROSS JOIN t AS c"
+            ),
+            vec![vec![Value::Int64(100), Value::Int64(2)]],
+            "{storage:?}: derived table alias t must not overwrite CTE t for sibling JOIN"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT t.t, real_t.x FROM generate_series(10, 10) AS t CROSS JOIN t AS real_t"
+            ),
+            vec![vec![Value::Int64(10), Value::Int64(1)]],
+            "{storage:?}: table function alias t must not shadow sibling base table t"
+        );
+
+        // 3. VirtualReader preserves ADR-0058 case sensitivity for quoted tables & CTEs.
+        execute_sql(&engine, r#"CREATE TABLE "T" (x INT)"#).unwrap();
+        execute_sql(&engine, r#"INSERT INTO "T" VALUES (7)"#).unwrap();
+        assert_eq!(
+            query_rows(&engine, r#"WITH t AS (SELECT 999 AS x) SELECT * FROM "T""#),
+            vec![vec![Value::Int64(7)]],
+            "{storage:?}: lowercase CTE t must not hijack quoted uppercase table \"T\""
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                r#"WITH "A" AS (SELECT 1 AS x), "a" AS (SELECT 2 AS x) SELECT "A".x, "a".x FROM "A" CROSS JOIN "a""#
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(2)]],
+            "{storage:?}: quoted CTEs \"A\" and \"a\" must remain distinct"
+        );
+
+        // 4. PK point and PK IN-list fast paths meter QueryMemoryPool, deduplicate across chunks,
+        //    stream cleanly, and honor cooperative cancellation.
+        execute_sql(
+            &engine,
+            "CREATE TABLE blobs (id INT PRIMARY KEY, payload TEXT NOT NULL)",
+        )
+        .unwrap();
+        let mut wtx = engine.begin();
+        let pad = "b".repeat(2048);
+        for batch_start in (0..600_i64).step_by(100) {
+            let mut sql = String::from("INSERT INTO blobs VALUES ");
+            for i in batch_start..(batch_start + 100) {
+                if i > batch_start {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("({i}, '{pad}_{i}')"));
+            }
+            rizzdb_query::execute_sql_in_txn(&mut wtx, &sql).unwrap();
+        }
+        let huge = "h".repeat(384 * 1024);
+        rizzdb_query::execute_sql_in_txn(
+            &mut wtx,
+            &format!("INSERT INTO blobs VALUES (9999, '{huge}')"),
+        )
+        .unwrap();
+        wtx.commit().unwrap();
+
+        let mut in_list = String::from("SELECT id, payload FROM blobs WHERE id IN (");
+        for i in 0..600_i64 {
+            if i > 0 {
+                in_list.push(',');
+            }
+            in_list.push_str(&i.to_string());
+        }
+        // Duplicate key 0 after the 256-key chunk boundary to verify cross-chunk deduplication.
+        in_list.push_str(",0)");
+        let prep_in = prepare_sql(&in_list).unwrap();
+
+        let pool_600k = QueryMemoryPool::new(600 * 1024);
+        let err = pool_600k
+            .run(|| {
+                let ro = engine.begin_read_only();
+                prep_in.query(&ro, &[])
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+            "{storage:?}: materialized PK IN-list must meter QueryMemoryPool, got {err:?}"
+        );
+        assert_eq!(pool_600k.used(), 0);
+
+        let streamed = pool_600k
+            .run(|| {
+                let ro = engine.begin_read_only();
+                let mut rows = 0usize;
+                let total = prep_in.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(rb) = item {
+                        rows += rb.len();
+                    }
+                    Ok(())
+                })?;
+                assert_eq!(total, rows);
+                Ok(total)
+            })
+            .unwrap();
+        assert_eq!(
+            streamed, 600,
+            "{storage:?}: streaming PK IN-list must deduplicate across chunks and fit within budget"
+        );
+        assert_eq!(pool_600k.used(), 0);
+
+        let prep_pt = prepare_sql("SELECT id, payload FROM blobs WHERE id = $1").unwrap();
+        let tiny_pool = QueryMemoryPool::new(64 * 1024);
+        let err = tiny_pool
+            .run(|| {
+                let ro = engine.begin_read_only();
+                prep_pt.query(&ro, &[Value::Int64(9999)])
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+            "{storage:?}: PK point fast path must meter QueryMemoryPool, got {err:?}"
+        );
+        assert_eq!(tiny_pool.used(), 0);
+
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
+            let ro = engine.begin_read_only();
+            prep_pt.query(&ro, &[Value::Int64(0)])
+        })
+        .unwrap_err();
+        assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
+        let err = rizzdb_query::with_query_control(None, Some(cancelled), || {
+            let ro = engine.begin_read_only();
+            prep_in.query(&ro, &[])
+        })
+        .unwrap_err();
+        assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
+
+        // 5. AVG over DECIMAL(38, 0) when |SUM| >= 2^128 must succeed without spurious overflow.
+        execute_sql(
+            &engine,
+            "CREATE TABLE big_dec (id INT PRIMARY KEY, v DECIMAL(38, 0))",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO big_dec VALUES \
+             (1, 99999999999999999999999999999999999999), \
+             (2, 99999999999999999999999999999999999999), \
+             (3, 99999999999999999999999999999999999999), \
+             (4, 99999999999999999999999999999999999999)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT AVG(v) FROM big_dec"),
+            vec![vec![
+                Value::decimal(99_999_999_999_999_999_999_999_999_999_999_999_999_i128, 0).unwrap()
+            ]],
+            "{storage:?}: AVG(DECIMAL(38, 0)) with SUM >= 2^128 must not overflow"
+        );
+    }
+}

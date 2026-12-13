@@ -127,6 +127,29 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         rename_cols: Option<&[String]>,
         rs: ResultSet,
     ) -> Result<()> {
+        self.register_inner(name, name, rename_cols, rs)
+    }
+
+    /// Registers a materialized derived table or table function under a fresh internal synthetic
+    /// name so its SQL alias never shadows sibling base tables, CTEs, or subqueries in `by_name`.
+    fn register_derived(
+        &mut self,
+        display_name: &str,
+        rename_cols: Option<&[String]>,
+        rs: ResultSet,
+    ) -> Result<String> {
+        let synth = format!("__rizzdb_derived_{}", self.next_id);
+        self.register_inner(&synth, display_name, rename_cols, rs)?;
+        Ok(synth)
+    }
+
+    fn register_inner(
+        &mut self,
+        lookup_name: &str,
+        display_name: &str,
+        rename_cols: Option<&[String]>,
+        rs: ResultSet,
+    ) -> Result<()> {
         let meta = rs.columns();
         if meta.len() > rizzdb_sql::MAX_COLUMNS {
             return Err(invalid(format!(
@@ -138,7 +161,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             && cols.len() != meta.len()
         {
             return Err(invalid(format!(
-                "CTE {name:?} specifies {} column names, but query returns {} columns",
+                "CTE {display_name:?} specifies {} column names, but query returns {} columns",
                 cols.len(),
                 meta.len()
             )));
@@ -162,7 +185,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             .collect();
         let def = TableDef {
             id,
-            name: name.to_owned(),
+            name: display_name.to_owned(),
             columns,
             primary_key: Vec::new(),
             storage: TableStorage::Column,
@@ -200,7 +223,9 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             });
         }
         let row_count = usize::try_from(next_row_id).unwrap_or(usize::MAX);
-        self.by_name.insert(name.to_ascii_lowercase(), id);
+        // ADR-0058: unquoted identifiers are already lowercased by the parser while quoted
+        // identifiers preserve exact case; match `Catalog::table_by_name` case-sensitively.
+        self.by_name.insert(lookup_name.to_owned(), id);
         self.by_id.insert(
             id,
             VirtualTable {
@@ -216,7 +241,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
 
 impl<R: Reader> Reader for VirtualReader<'_, R> {
     fn table_id(&self, name: &str) -> Result<TableId> {
-        if let Some(&id) = self.by_name.get(&name.to_ascii_lowercase()) {
+        if let Some(&id) = self.by_name.get(name) {
             return Ok(id);
         }
         self.inner.table_id(name)
@@ -1250,6 +1275,7 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         || !select.group_by.is_empty()
         || select.having.is_some()
         || select.distinct
+        || from.table_func.is_some()
         || from.with_ordinality
         || !from.column_aliases.is_empty()
     {
@@ -1580,7 +1606,11 @@ fn rewrite_outer_expr(
 /// `ORDER BY`, `LIMIT`, or `DISTINCT` — eliminating temporary virtual-table materialization.
 fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
     let from = select.from.as_ref()?;
-    if !select.joins.is_empty() || from.with_ordinality || !from.column_aliases.is_empty() {
+    if !select.joins.is_empty()
+        || from.table_func.is_some()
+        || from.with_ordinality
+        || !from.column_aliases.is_empty()
+    {
         return None;
     }
     let (inner, renames) = match (select.ctes.as_slice(), &from.subquery) {
@@ -1909,10 +1939,11 @@ fn materialize_table_ref<R: Reader>(
     if let Some((func_name, args)) = &tr.table_func {
         let rs = eval_table_func(vreader, func_name, args, &tr.name, tr.with_ordinality)?;
         let renames = resolve_table_column_aliases(tr, rs.columns())?;
-        vreader.register(&tr.name, renames.as_deref(), rs)?;
+        let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+        let synth = vreader.register_derived(&exposed, renames.as_deref(), rs)?;
         return Ok(TableRef {
-            name: tr.name.clone(),
-            alias: tr.alias.clone(),
+            name: synth,
+            alias: Some(exposed),
             subquery: None,
             table_func: None,
             with_ordinality: false,
@@ -1924,10 +1955,11 @@ fn materialize_table_ref<R: Reader>(
     };
     let rs = exec_in_virtual(vreader, sub)?;
     let renames = resolve_table_column_aliases(tr, rs.columns())?;
-    vreader.register(&tr.name, renames.as_deref(), rs)?;
+    let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+    let synth = vreader.register_derived(&exposed, renames.as_deref(), rs)?;
     Ok(TableRef {
-        name: tr.name.clone(),
-        alias: tr.alias.clone(),
+        name: synth,
+        alias: Some(exposed),
         subquery: None,
         table_func: None,
         with_ordinality: false,

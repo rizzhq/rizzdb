@@ -324,35 +324,60 @@ impl PreparedSql {
     ) -> Result<usize> {
         self.check_params(params)?;
         if let Some(fp) = &self.fast_path {
-            if let SelectFastPath::Range(range_fp) = fp {
-                if let Some(total) =
-                    try_stream_pk_range(reader, range_fp, params, |item| match item {
-                        StreamItem::Columns(cols) => sink(StreamItem::Columns(cols)),
-                        StreamItem::Batch(rb) => {
-                            crate::budget::check_cancel()?;
-                            let mut guard = crate::budget::BudgetGuard::new();
-                            if crate::budget::metered() {
-                                guard.reserve(crate::budget::columns_bytes(
-                                    rb.columns(),
-                                    rb.len(),
-                                ))?;
+            match fp {
+                SelectFastPath::Range(range_fp) => {
+                    if let Some(total) =
+                        try_stream_pk_range(reader, range_fp, params, |item| match item {
+                            StreamItem::Columns(cols) => sink(StreamItem::Columns(cols)),
+                            StreamItem::Batch(rb) => {
+                                crate::budget::check_cancel()?;
+                                let mut guard = crate::budget::BudgetGuard::new();
+                                if crate::budget::metered() {
+                                    guard.reserve(crate::budget::columns_bytes(
+                                        rb.columns(),
+                                        rb.len(),
+                                    ))?;
+                                }
+                                sink(StreamItem::Batch(rb))
                             }
-                            sink(StreamItem::Batch(rb))
-                        }
-                    })?
-                {
-                    return Ok(total);
-                }
-            } else if let Some(rs) = try_exec_fast_path(reader, fp, params)? {
-                sink(StreamItem::Columns(rs.columns()))?;
-                let mut total = 0usize;
-                for rb in rs.into_batches() {
-                    if !rb.is_empty() {
-                        total += rb.len();
-                        sink(StreamItem::Batch(rb))?;
+                        })?
+                    {
+                        return Ok(total);
                     }
                 }
-                return Ok(total);
+                SelectFastPath::InList(in_fp) => {
+                    if let Some(total) =
+                        try_stream_pk_in_list(reader, in_fp, params, |item| match item {
+                            StreamItem::Columns(cols) => sink(StreamItem::Columns(cols)),
+                            StreamItem::Batch(rb) => {
+                                crate::budget::check_cancel()?;
+                                let mut guard = crate::budget::BudgetGuard::new();
+                                if crate::budget::metered() {
+                                    guard.reserve(crate::budget::columns_bytes(
+                                        rb.columns(),
+                                        rb.len(),
+                                    ))?;
+                                }
+                                sink(StreamItem::Batch(rb))
+                            }
+                        })?
+                    {
+                        return Ok(total);
+                    }
+                }
+                SelectFastPath::Point(_) => {
+                    if let Some(rs) = try_exec_fast_path(reader, fp, params)? {
+                        sink(StreamItem::Columns(rs.columns()))?;
+                        let mut total = 0usize;
+                        for rb in rs.into_batches() {
+                            if !rb.is_empty() {
+                                total += rb.len();
+                                sink(StreamItem::Batch(rb))?;
+                            }
+                        }
+                        return Ok(total);
+                    }
+                }
             }
         }
         let Statement::Select(select) = &self.stmt else {
@@ -3546,6 +3571,7 @@ fn try_exec_pk_select(
     if fp.limit_zero {
         return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
     }
+    crate::budget::check_cancel()?;
     let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
     let Some((_, vals)) = reader.get_by_pk_projected(table_id, &[key_val], &col_ids)? else {
         return Ok(Some(ResultSet::new(meta, Vec::new())));
@@ -3556,10 +3582,10 @@ fn try_exec_pk_select(
         col.push(v);
         cols.push(col);
     }
-    Ok(Some(ResultSet::new(
-        meta,
-        vec![rizzdb_core::ResultBatch::new(cols)],
-    )))
+    let batch = rizzdb_core::ResultBatch::new(cols);
+    crate::budget::charge_result(&batch);
+    crate::budget::check()?;
+    Ok(Some(ResultSet::new(meta, vec![batch])))
 }
 
 fn collect_eq_or_args(
@@ -3650,11 +3676,12 @@ fn analyze_pk_in_list(select: &SelectStmt) -> Option<PkInListFastPath> {
     })
 }
 
-fn try_exec_pk_in_list(
+fn try_stream_pk_in_list(
     reader: &impl Reader,
     fp: &PkInListFastPath,
     params: &[Value],
-) -> Result<Option<ResultSet>> {
+    mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
+) -> Result<Option<usize>> {
     let table_id = reader.table_id(&fp.table)?;
     let def = reader.table_def(table_id)?;
     if def.primary_key.len() != 1 {
@@ -3664,16 +3691,24 @@ fn try_exec_pk_in_list(
     if pk_col.name != fp.key_col {
         return Ok(None);
     }
+    crate::budget::check_cancel()?;
+    let mut seen = std::collections::HashSet::with_capacity(fp.key_args.len());
     let mut keys = Vec::with_capacity(fp.key_args.len());
-    for arg in &fp.key_args {
+    for (i, arg) in fp.key_args.iter().enumerate() {
+        if i & 0x3ff == 0 {
+            crate::budget::check_cancel()?;
+        }
         let val = resolve_arg(arg, params)?;
         if matches!(val, Value::Null) {
             continue;
         }
-        if !pk_col.data_type.admits(&val) {
+        if matches!(val, Value::Float64(x) if x.get().is_nan()) || !pk_col.data_type.admits(&val) {
             return Ok(None);
         }
-        keys.push(val);
+        let encoded = Key::encode(&def, std::slice::from_ref(&val))?;
+        if seen.insert(encoded) {
+            keys.push(val);
+        }
     }
     // For very large lists, defer to the cost-based planner so it can prefer a full scan when
     // scanning the table is cheaper than per-key point reads.
@@ -3685,18 +3720,48 @@ fn try_exec_pk_in_list(
         .iter()
         .map(|(_, name, dt)| (name.clone(), *dt))
         .collect();
+    sink(StreamItem::Columns(&meta))?;
     if fp.limit_zero || keys.is_empty() {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+        return Ok(Some(0));
     }
     let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
-    let batch = reader.get_many_by_pk_batch(table_id, &keys, &col_ids)?;
-    if batch.is_empty() {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    let mut total_emitted = 0usize;
+    for key_chunk in keys.chunks(256) {
+        crate::budget::check_cancel()?;
+        let batch = reader.get_many_by_pk_batch(table_id, key_chunk, &col_ids)?;
+        if batch.is_empty() {
+            continue;
+        }
+        let rb = rizzdb_core::ResultBatch::new(batch.columns);
+        total_emitted += rb.len();
+        sink(StreamItem::Batch(rb))?;
     }
-    Ok(Some(ResultSet::new(
-        meta,
-        vec![rizzdb_core::ResultBatch::new(batch.columns)],
-    )))
+    Ok(Some(total_emitted))
+}
+
+fn try_exec_pk_in_list(
+    reader: &impl Reader,
+    fp: &PkInListFastPath,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let mut meta_out = Vec::new();
+    let mut batches = Vec::new();
+    let Some(_) = try_stream_pk_in_list(reader, fp, params, |item| match item {
+        StreamItem::Columns(meta) => {
+            meta_out = meta.to_vec();
+            Ok(())
+        }
+        StreamItem::Batch(batch) => {
+            crate::budget::charge_result(&batch);
+            crate::budget::check()?;
+            batches.push(batch);
+            Ok(())
+        }
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ResultSet::new(meta_out, batches)))
 }
 
 fn try_exec_fast_path(

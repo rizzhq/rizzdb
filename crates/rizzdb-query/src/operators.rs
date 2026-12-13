@@ -319,8 +319,7 @@ impl Operator for TopKOp<'_> {
                     } else {
                         let freed = evicted_bytes - entry_bytes;
                         heap_bytes = heap_bytes.saturating_sub(freed);
-                        // Refund net shrinkage via budget::release without disturbing guard cap.
-                        crate::budget::release(freed);
+                        heap_guard.release(freed);
                     }
                 }
                 heap.push(TopKEntry {

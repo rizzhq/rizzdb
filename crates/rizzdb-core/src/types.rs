@@ -489,7 +489,9 @@ fn div_u256_decimal(
 
     let int_abs = if b_scale >= a_scale {
         let k = usize::from(b_scale - a_scale);
-        let (hi, lo) = if a_hi == 0 {
+        let (hi, lo) = if k == 0 {
+            (a_hi, a_lo)
+        } else if a_hi == 0 {
             mul_u128_wide(a_lo, POW10[k] as u128)
         } else {
             return Err(Error::NumericOverflow);
