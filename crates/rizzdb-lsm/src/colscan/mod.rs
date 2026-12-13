@@ -1158,12 +1158,11 @@ impl ColumnChunks for LsmColumnScan {
                 last = Some(s);
                 continue;
             }
-            // Step 2: `b`, the smallest other head.
+            // Step 2: `b`, the smallest other head (`None` when no other source remains).
             let b = (0..heads.len())
                 .filter(|j| *j != i)
                 .filter_map(|j| heads[j])
-                .min()
-                .unwrap_or(u64::MAX);
+                .min();
             // Step 3: a boundary group isolated below `b`.
             let at_boundary = matches!(&self.sources[i], Source::Groups(g) if g.loaded.is_none());
             if at_boundary {

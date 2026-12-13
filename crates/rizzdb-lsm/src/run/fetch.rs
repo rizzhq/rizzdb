@@ -89,12 +89,12 @@ fn coalesce_chunk_ranges<T>(mut items: Vec<(T, std::ops::Range<u64>)>) -> Vec<Co
 }
 
 /// The cache part of chunk `c` (`1 +` its index; part 0 is an entries block).
-fn part_of(c: ChunkId) -> u16 {
+fn part_of(c: ChunkId) -> u32 {
     match c {
         ChunkId::Sequences => 1,
         ChunkId::Timestamps => 2,
         ChunkId::Kinds => 3,
-        ChunkId::Slot(s) => 4 + s,
+        ChunkId::Slot(s) => 4 + u32::from(s),
     }
 }
 

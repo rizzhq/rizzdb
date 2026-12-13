@@ -1246,10 +1246,13 @@ impl<'a> WalReader<'a> {
                                 format!("record {ts}, expected {}", seg.seg_next),
                             ));
                         }
-                        seg.seg_next = ts.next();
+                        let next_ts = ts.checked_next().ok_or_else(|| {
+                            corrupted_at(&name, pos, format!("record ts {ts} overflows u64::MAX"))
+                        })?;
+                        seg.seg_next = next_ts;
                         seg.pos = pos + frame_len;
                         if ts > after {
-                            self.expected = ts.next();
+                            self.expected = next_ts;
                             return Ok(FrameStep::Entry(Box::new(WalEntry {
                                 record,
                                 file: name,
@@ -1267,7 +1270,14 @@ impl<'a> WalReader<'a> {
                                 format!("record {cat_ts}, expected {}", seg.seg_next),
                             ));
                         }
-                        seg.seg_next = commit_ts.next();
+                        let next_commit_ts = commit_ts.checked_next().ok_or_else(|| {
+                            corrupted_at(
+                                &name,
+                                pos,
+                                format!("mixed frame commit ts {commit_ts} overflows u64::MAX"),
+                            )
+                        })?;
+                        seg.seg_next = next_commit_ts;
                         seg.pos = pos + frame_len;
                         let commit_entry = Box::new(WalEntry {
                             record: Record::Commit(commit),
@@ -1275,7 +1285,7 @@ impl<'a> WalReader<'a> {
                             offset: pos,
                         });
                         if cat_ts > after {
-                            self.expected = cat_ts.next();
+                            self.expected = commit_ts;
                             self.pending = Some(commit_entry);
                             return Ok(FrameStep::Entry(Box::new(WalEntry {
                                 record: Record::Catalog(cat),
@@ -1284,7 +1294,7 @@ impl<'a> WalReader<'a> {
                             })));
                         }
                         if commit_ts > after {
-                            self.expected = commit_ts.next();
+                            self.expected = next_commit_ts;
                             return Ok(FrameStep::Entry(commit_entry));
                         }
                     }
@@ -1371,7 +1381,10 @@ fn frame_ts_at_window(
     };
     let ts = Timestamp::new(u64::from_le_bytes(ts_bytes.try_into().expect("8 bytes")));
     if payload.get(1) == Some(&crate::codec::KIND_CATALOG_AND_COMMIT) {
-        return Ok(Some((2, ts.next(), (FRAME_HEADER + plen) as u64)));
+        let Some(next_ts) = ts.checked_next() else {
+            return Ok(None);
+        };
+        return Ok(Some((2, next_ts, (FRAME_HEADER + plen) as u64)));
     }
     Ok(Some((1, ts, (FRAME_HEADER + plen) as u64)))
 }

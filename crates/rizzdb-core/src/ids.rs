@@ -84,6 +84,15 @@ impl Timestamp {
     pub fn next(self) -> Self {
         Self(self.0.checked_add(1).expect("timestamp overflow"))
     }
+
+    /// Returns the next timestamp, or `None` if `self` is `u64::MAX`.
+    #[must_use]
+    pub const fn checked_next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
 }
 
 impl CatalogVersion {

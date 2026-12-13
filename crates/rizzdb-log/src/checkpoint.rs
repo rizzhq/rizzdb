@@ -305,7 +305,8 @@ pub struct Checkpointer {
     log: Option<OpenLog>,
     /// The number of the next roll attempt: above every `MANIFEST-*` recovery listed
     /// and every attempt of this process, failed ones included (ADR-0036 decision 5).
-    next_number: u64,
+    /// `None` if `u64::MAX` was already reached or observed on disk.
+    next_number: Option<u64>,
     /// The manifest numbers this process knows of (recovery's listing, its own rolls
     /// and failed attempts): cleanup deletes those below the current one, never listing.
     known: BTreeSet<u64>,
@@ -363,7 +364,7 @@ impl Checkpointer {
             durable: false,
             chosen_next_file_id: current.next_file_id.0,
             referenced: index_of(&current),
-            next_number: current.n + 1,
+            next_number: current.n.checked_add(1),
             known: BTreeSet::from([current.n]),
             current,
             allocated: first_id,
@@ -396,7 +397,12 @@ impl Checkpointer {
         let mut c = Self::with(vfs, current, first);
         c.known
             .extend(names.iter().filter_map(|n| parse_manifest_name(n)));
-        c.next_number = c.known.last().map_or(1, |n| n + 1).max(c.next_number);
+        c.next_number = c
+            .known
+            .last()
+            .copied()
+            .map_or(Some(1), |n| n.checked_add(1))
+            .and_then(|n| c.next_number.map(|cur| cur.max(n)));
         c
     }
 
@@ -593,11 +599,28 @@ impl Checkpointer {
     ///
     /// The lease extension's error; no id is handed out then.
     pub fn allocate(&mut self) -> Result<FileId> {
+        if self.allocated >= u64::MAX - 1 {
+            return Err(corrupted(
+                &self.target_name(),
+                "file id space exhausted at u64::MAX".to_owned(),
+            ));
+        }
         if self.allocated >= self.current.next_file_id.0 {
             self.extend_lease(FILE_ID_LEASE)?;
         }
+        if self.allocated >= self.current.next_file_id.0 {
+            return Err(corrupted(
+                &self.target_name(),
+                "file id lease did not advance past allocated id".to_owned(),
+            ));
+        }
         let id = FileId(self.allocated);
-        self.allocated += 1;
+        self.allocated = self.allocated.checked_add(1).ok_or_else(|| {
+            corrupted(
+                &self.target_name(),
+                "file id space exhausted at u64::MAX".to_owned(),
+            )
+        })?;
         Ok(id)
     }
 
@@ -615,13 +638,19 @@ impl Checkpointer {
     ///
     /// The install's errors.
     pub fn extend_lease(&mut self, ids: u64) -> Result<()> {
-        let next = FileId(
-            self.current
-                .next_file_id
-                .0
-                .max(self.allocated)
-                .saturating_add(ids),
-        );
+        let base = self.current.next_file_id.0.max(self.allocated);
+        let max_valid_next = u64::MAX - 1;
+        let next_raw = match base.checked_add(ids) {
+            Some(v) if v <= max_valid_next => v,
+            _ if base < max_valid_next => max_valid_next,
+            _ => {
+                return Err(corrupted(
+                    &self.target_name(),
+                    "file id space exhausted at u64::MAX".to_owned(),
+                ));
+            }
+        };
+        let next = FileId(next_raw);
         // A lease extension does not run the runtime orphan scan.
         self.install_edit_with(&ManifestEdit::new(vec![EditOp::NextFileId { next }]), false)?;
         self.stats.lease_extensions += 1;
@@ -630,7 +659,11 @@ impl Checkpointer {
 
     /// The name an install's error names: the file the edit would go to.
     fn target_name(&self) -> String {
-        manifest_name(self.log.as_ref().map_or(self.next_number, |l| l.n))
+        manifest_name(
+            self.log
+                .as_ref()
+                .map_or(self.next_number.unwrap_or(u64::MAX), |l| l.n),
+        )
     }
 
     /// Validates `edit` against the current manifest, makes it durable (an appended frame and
@@ -861,11 +894,16 @@ impl Checkpointer {
     /// are suspended, and its name stays known, so cleanup removes a surviving one after a
     /// later roll succeeds; once removed and the directory synced, it is forgotten.
     fn roll(&mut self, new: &[FileId]) -> Result<()> {
-        let candidate_name = manifest_name(self.next_number);
+        let n = self.next_number.ok_or_else(|| {
+            corrupted(
+                &manifest_name(u64::MAX),
+                "manifest number space exhausted at u64::MAX".to_owned(),
+            )
+        })?;
+        let candidate_name = manifest_name(n);
         self.check_snapshot_cap(&candidate_name, &self.current)?;
         self.log = None;
-        let n = self.next_number;
-        self.next_number += 1;
+        self.next_number = n.checked_add(1);
         let name = candidate_name;
         let vfs = self.vfs.clone();
         let previous_n = std::mem::replace(&mut self.current.n, n);
@@ -938,7 +976,12 @@ impl Checkpointer {
     ///
     /// As [`Checkpointer::install_edit`].
     pub fn install(&mut self, mut next: ManifestV2) -> Result<InstallOutcome> {
-        let name = manifest_name(self.next_number);
+        let name = manifest_name(self.next_number.ok_or_else(|| {
+            corrupted(
+                &manifest_name(u64::MAX),
+                "manifest number space exhausted at u64::MAX".to_owned(),
+            )
+        })?);
         let fail = |reason: String| Err(corrupted(&name, reason));
         if next.checkpoint_ts < self.current.checkpoint_ts {
             return fail(format!(

@@ -1871,3 +1871,65 @@ fn deferred_scan_runs_once() {
     assert!(listed(&sim, &late));
     assert_eq!(r.stats().runtime_orphans_deleted, 2);
 }
+
+#[test]
+fn u64_max_manifest_file_id_and_mixed_wal_frame_rejected_without_panic() {
+    let sim = SimVfs::new(48);
+    let _ = reopened(&sim);
+    let m = v2(&sim);
+
+    // 1. Orphan MANIFEST-u64::MAX must not panic or wrap next_number to 0.
+    let mut names_max_m = sim.list().unwrap();
+    names_max_m.push(manifest_name(u64::MAX));
+    let mut c_max_m = Checkpointer::recovered(shared(&sim), m.clone(), &names_max_m);
+    let res_roll = c_max_m.install(m.clone());
+    assert!(
+        matches!(
+            res_roll,
+            Err(rizzdb_core::Error::CheckpointCorrupted { .. })
+        ),
+        "expected CheckpointCorrupted on u64::MAX manifest roll, got {res_roll:?}"
+    );
+
+    // 2. Orphan u64::MAX.run must not panic or wrap FileId allocation to 0.
+    let mut names_max_f = sim.list().unwrap();
+    names_max_f.push(file_name(FileId(u64::MAX), FileKind::Run));
+    let mut c_max_f = Checkpointer::recovered(shared(&sim), m.clone(), &names_max_f);
+    let res_alloc = c_max_f.allocate();
+    assert!(
+        matches!(
+            res_alloc,
+            Err(rizzdb_core::Error::CheckpointCorrupted { .. })
+        ),
+        "expected CheckpointCorrupted on u64::MAX FileId allocate, got {res_alloc:?}"
+    );
+
+    // 3. Crafted KIND_CATALOG_AND_COMMIT WAL frame with header_ts == u64::MAX must return Err, not panic.
+    let mut payload = Vec::new();
+    payload.push(1); // FORMAT_VERSION
+    payload.push(crate::codec::KIND_CATALOG_AND_COMMIT);
+    payload.push(1); // MIXED_KIND_VERSION_1
+    payload.extend_from_slice(&u64::MAX.to_le_bytes());
+    let cat_bytes = crate::codec::encode_record(&crate::Record::Catalog(crate::CatalogRecord {
+        commit_ts: rizzdb_core::Timestamp::new(u64::MAX),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        change: crate::CatalogChange::DropTable {
+            table: rizzdb_core::TableId::new(1),
+        },
+    }));
+    let commit_bytes = crate::codec::encode_record(&crate::Record::Commit(crate::CommitRecord {
+        txn_id: rizzdb_core::TxnId::new(1),
+        commit_ts: rizzdb_core::Timestamp::new(0),
+        catalog_version: rizzdb_core::CatalogVersion::new(1),
+        mutations: Vec::new(),
+    }));
+    payload.extend_from_slice(&(cat_bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&cat_bytes);
+    payload.extend_from_slice(&(commit_bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&commit_bytes);
+    let res_wal = crate::codec::decode_wal_frame(&payload);
+    assert!(
+        res_wal.is_err(),
+        "expected Err on u64::MAX mixed WAL frame, got {res_wal:?}"
+    );
+}
