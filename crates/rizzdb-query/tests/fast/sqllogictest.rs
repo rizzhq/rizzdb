@@ -573,10 +573,7 @@ fn gen_predicate(rng: &mut XorShift64, depth: usize) -> (String, Expr) {
 
 #[test]
 fn randomized_sql_matches_reference_model() {
-    let seed = std::env::var("RIZZDB_SEED")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0x48_52_49_5A_5A);
+    let seed = rizzdb_seed::env_seed().unwrap_or(0x48_52_49_5A_5A);
     let mut rng = XorShift64(seed);
 
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
