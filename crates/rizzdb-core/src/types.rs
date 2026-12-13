@@ -2510,11 +2510,25 @@ impl DataType {
     }
 
     /// Parses a SQL text literal for comparison against a value of this type (e.g. `= ANY(array)`),
-    /// preserving full untyped decimal scale for `Decimal` instead of rounding to the LHS scale
+    /// preserving full untyped decimal scale for numeric comparisons and falling back to
+    /// `Decimal` / `Float64` when an `Int64` or `Decimal` LHS meets a wider numeric element
     /// (`ADR-0026`).
     pub fn parse_comparison_value(self, text: &str) -> Result<Value> {
+        let trimmed = text.trim();
         match self {
-            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
+            DataType::Decimal { .. } => Decimal::parse_untyped(trimmed)
+                .map(Value::Decimal)
+                .or_else(|e| {
+                    DataType::Float64
+                        .parse_assignment_value(trimmed)
+                        .map_err(|_| e)
+                }),
+            DataType::Int64 => self.parse_assignment_value(text).or_else(|e| {
+                Decimal::parse_untyped(trimmed)
+                    .map(Value::Decimal)
+                    .or_else(|_| DataType::Float64.parse_assignment_value(trimmed))
+                    .map_err(|_| e)
+            }),
             other => other.parse_assignment_value(text),
         }
     }

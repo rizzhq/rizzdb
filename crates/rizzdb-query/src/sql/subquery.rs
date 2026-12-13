@@ -46,6 +46,8 @@ pub(crate) fn select_has_subqueries(select: &SelectStmt) -> bool {
             OrderTarget::Expr(e) => expr_has_subquery(e),
             _ => false,
         })
+        || select.limit_expr.as_deref().is_some_and(expr_has_subquery)
+        || select.offset_expr.as_deref().is_some_and(expr_has_subquery)
 }
 
 pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
@@ -923,6 +925,7 @@ fn exec_in_virtual<R: Reader>(
             .map(|g| materialize_expr(vreader, g))
             .collect::<Result<Vec<_>>>()?;
 
+        let (limit, offset) = resolve_limit_offset_in_virtual(vreader, select)?;
         let resolved = SelectStmt {
             ctes: Vec::new(),
             distinct: select.distinct,
@@ -933,8 +936,8 @@ fn exec_in_virtual<R: Reader>(
             group_by,
             having,
             order_by,
-            limit: select.limit,
-            offset: select.offset,
+            limit,
+            offset,
             limit_expr: None,
             offset_expr: None,
             unions: Vec::new(),
@@ -944,6 +947,25 @@ fn exec_in_virtual<R: Reader>(
     })();
     vreader.by_name = saved_names;
     res
+}
+
+fn resolve_limit_offset_in_virtual<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    select: &SelectStmt,
+) -> Result<(Option<usize>, Option<usize>)> {
+    let limit = if let Some(le) = &select.limit_expr {
+        let mat = materialize_expr(vreader, le)?;
+        super::eval_limit_offset_expr(&mat, &[], "LIMIT")?
+    } else {
+        select.limit
+    };
+    let offset = if let Some(oe) = &select.offset_expr {
+        let mat = materialize_expr(vreader, oe)?;
+        super::eval_limit_offset_expr(&mat, &[], "OFFSET")?
+    } else {
+        select.offset
+    };
+    Ok((limit, offset))
 }
 
 fn exec_union_in_virtual<R: Reader>(
@@ -972,19 +994,22 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
-    let is_untyped_null_col = |stmt: &SelectStmt, ci: usize| -> bool {
+    let is_untyped_null_col = |stmt: &SelectStmt, rows: &[Vec<Value>], ci: usize| -> bool {
         matches!(
             stmt.items.get(ci),
             Some(SelectItem::Expr {
                 expr: SqlExpr::Literal(Value::Null),
                 ..
             })
-        )
+        ) && (stmt.unions.is_empty()
+            || rows
+                .iter()
+                .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
     };
     let mut schema = first_rs.columns().to_vec();
     let first_rows = first_rs.to_rows();
     let mut col_untyped: Vec<bool> = (0..schema.len())
-        .map(|ci| is_untyped_null_col(&first_branch, ci))
+        .map(|ci| is_untyped_null_col(&first_branch, &first_rows, ci))
         .collect();
     let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
     branches.push((true, first_rows));
@@ -1005,7 +1030,7 @@ fn exec_union_in_virtual<R: Reader>(
         let br_cols = br_rs.columns().to_vec();
         let br_rows = br_rs.to_rows();
         for (ci, (dst, (_, src_ty))) in schema.iter_mut().zip(br_cols.iter()).enumerate() {
-            let br_untyped = is_untyped_null_col(branch, ci);
+            let br_untyped = is_untyped_null_col(branch, &br_rows, ci);
             if br_untyped {
                 continue;
             }
@@ -1110,7 +1135,8 @@ fn exec_union_in_virtual<R: Reader>(
         });
     }
 
-    let offset = select.offset.unwrap_or(0);
+    let (limit, offset) = resolve_limit_offset_in_virtual(vreader, select)?;
+    let offset = offset.unwrap_or(0);
     if offset > 0 {
         if offset >= rows.len() {
             rows.clear();
@@ -1118,7 +1144,7 @@ fn exec_union_in_virtual<R: Reader>(
             rows.drain(..offset);
         }
     }
-    if let Some(limit) = select.limit {
+    if let Some(limit) = limit {
         rows.truncate(limit);
     }
 
@@ -4093,9 +4119,20 @@ fn eval_corr_expr_lazy<R: Reader>(
         SqlExpr::Func { name, args } => {
             let mut ign = None;
             let mut lit_args = Vec::with_capacity(args.len());
-            for a in args {
-                let va = eval_corr_expr_lazy(vreader, a, outer_schema, outer_row, &mut ign)?;
-                lit_args.push(SqlExpr::Literal(va));
+            if name.eq_ignore_ascii_case("PG_CAST_ARRAY")
+                || name.eq_ignore_ascii_case("PG_CAST_ARRAY_NUMERIC")
+            {
+                if let Some((first, rest)) = args.split_first() {
+                    let va =
+                        eval_corr_expr_lazy(vreader, first, outer_schema, outer_row, &mut ign)?;
+                    lit_args.push(SqlExpr::Literal(va));
+                    lit_args.extend(rest.iter().cloned());
+                }
+            } else {
+                for a in args {
+                    let va = eval_corr_expr_lazy(vreader, a, outer_schema, outer_row, &mut ign)?;
+                    lit_args.push(SqlExpr::Literal(va));
+                }
             }
             let shallow = SqlExpr::Func {
                 name: name.clone(),
@@ -4748,6 +4785,33 @@ fn try_exec_correlated<R: Reader>(
             }
         }
         for name in needed_corr_cols {
+            if let Some(k) = name
+                .strip_prefix("__corr_")
+                .and_then(|s| s.parse::<usize>().ok())
+                && let Some(node) = corr_nodes.get(k)
+            {
+                let mut outer_refs: Vec<usize> = Vec::new();
+                collect_outer_refs_in_expr(
+                    vreader,
+                    &node.expr,
+                    &outer_schema,
+                    &[],
+                    &[],
+                    &mut outer_refs,
+                );
+                for oi in outer_refs {
+                    let expected = SqlExpr::Column(ColRef {
+                        table: None,
+                        column: format!("__col_{oi}"),
+                    });
+                    if !new_group_by.contains(&expected) {
+                        return Err(invalid(format!(
+                            "column {:?} must appear in GROUP BY",
+                            outer_schema[oi].1
+                        )));
+                    }
+                }
+            }
             let col_expr = SqlExpr::Column(ColRef {
                 table: None,
                 column: name,
@@ -4806,6 +4870,7 @@ fn try_exec_correlated<R: Reader>(
     let vname = format!("__corr_base_{}", vreader.next_id);
     vreader.register(&vname, None, ResultSet::from_rows(meta, enriched_rows))?;
 
+    let (limit, offset) = resolve_limit_offset_in_virtual(vreader, select)?;
     let final_select = SelectStmt {
         ctes: Vec::new(),
         distinct: select.distinct,
@@ -4823,13 +4888,231 @@ fn try_exec_correlated<R: Reader>(
         group_by: new_group_by,
         having: new_having,
         order_by: new_order_by,
-        limit: select.limit,
-        offset: select.offset,
+        limit,
+        offset,
         limit_expr: None,
         offset_expr: None,
         unions: Vec::new(),
     };
     Ok(Some(super::exec_select_core(vreader, &final_select)?))
+}
+
+fn collect_outer_refs_in_expr<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    expr: &SqlExpr,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    inner_quals: &[String],
+    inner_cols: &[String],
+    out: &mut Vec<usize>,
+) {
+    match expr {
+        SqlExpr::Column(c) => {
+            if let Some(idx) = col_is_outer(c, outer_schema, inner_quals, inner_cols)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
+        SqlExpr::Agg { arg, .. } => {
+            if let Some(a) = arg {
+                collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+            }
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+            collect_outer_refs_in_expr(vreader, b, outer_schema, inner_quals, inner_cols, out);
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => {
+            collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            collect_outer_refs_in_expr(vreader, expr, outer_schema, inner_quals, inner_cols, out);
+            collect_outer_refs_in_expr(
+                vreader,
+                pattern,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                out,
+            );
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_outer_refs_in_expr(vreader, op, outer_schema, inner_quals, inner_cols, out);
+            }
+            for (w, t) in branches {
+                collect_outer_refs_in_expr(vreader, w, outer_schema, inner_quals, inner_cols, out);
+                collect_outer_refs_in_expr(vreader, t, outer_schema, inner_quals, inner_cols, out);
+            }
+            if let Some(el) = else_expr {
+                collect_outer_refs_in_expr(vreader, el, outer_schema, inner_quals, inner_cols, out);
+            }
+        }
+        SqlExpr::Func { args, .. } => {
+            for a in args {
+                collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+            }
+        }
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            collect_outer_refs_in_expr(vreader, expr, outer_schema, inner_quals, inner_cols, out);
+            collect_outer_refs_in_select(
+                vreader,
+                subquery,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                out,
+            );
+        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => {
+            collect_outer_refs_in_select(
+                vreader,
+                subquery,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                out,
+            );
+        }
+    }
+}
+
+fn collect_outer_refs_in_select<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    sub: &SelectStmt,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    parent_quals: &[String],
+    parent_cols: &[String],
+    out: &mut Vec<usize>,
+) {
+    let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
+    let alias_cols = select_alias_cols(sub, &inner_cols);
+    for cte in &sub.ctes {
+        collect_outer_refs_in_select(
+            vreader,
+            &cte.query,
+            outer_schema,
+            parent_quals,
+            parent_cols,
+            out,
+        );
+    }
+    for it in &sub.items {
+        match it {
+            SelectItem::Column { col, .. } | SelectItem::Agg { col: Some(col), .. } => {
+                if let Some(idx) = col_is_outer(col, outer_schema, &inner_quals, &inner_cols)
+                    && !out.contains(&idx)
+                {
+                    out.push(idx);
+                }
+            }
+            SelectItem::Expr { expr, .. } => {
+                collect_outer_refs_in_expr(
+                    vreader,
+                    expr,
+                    outer_schema,
+                    &inner_quals,
+                    &inner_cols,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+    let visit_tr = |tr: &TableRef, out: &mut Vec<usize>| {
+        if let Some(derived) = &tr.subquery {
+            collect_outer_refs_in_select(
+                vreader,
+                derived,
+                outer_schema,
+                parent_quals,
+                parent_cols,
+                out,
+            );
+        }
+        if let Some((_, args)) = &tr.table_func {
+            for a in args {
+                collect_outer_refs_in_expr(
+                    vreader,
+                    a,
+                    outer_schema,
+                    &inner_quals,
+                    &inner_cols,
+                    out,
+                );
+            }
+        }
+    };
+    if let Some(from) = &sub.from {
+        visit_tr(from, out);
+    }
+    for j in &sub.joins {
+        visit_tr(&j.table, out);
+        if let Some(on) = &j.on {
+            collect_outer_refs_in_expr(vreader, on, outer_schema, &inner_quals, &inner_cols, out);
+        }
+    }
+    if let Some(f) = &sub.filter {
+        collect_outer_refs_in_expr(vreader, f, outer_schema, &inner_quals, &inner_cols, out);
+    }
+    for g in &sub.group_by {
+        collect_outer_refs_in_expr(vreader, g, outer_schema, &inner_quals, &inner_cols, out);
+    }
+    if let Some(h) = &sub.having {
+        collect_outer_refs_in_expr(vreader, h, outer_schema, &inner_quals, &alias_cols, out);
+    }
+    for o in &sub.order_by {
+        match &o.target {
+            OrderTarget::Col(c) | OrderTarget::Agg { col: Some(c), .. } => {
+                if let Some(idx) = col_is_outer(c, outer_schema, &inner_quals, &alias_cols)
+                    && !out.contains(&idx)
+                {
+                    out.push(idx);
+                }
+            }
+            OrderTarget::Expr(e) => {
+                collect_outer_refs_in_expr(
+                    vreader,
+                    e,
+                    outer_schema,
+                    &inner_quals,
+                    &alias_cols,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(le) = &sub.limit_expr {
+        collect_outer_refs_in_expr(vreader, le, outer_schema, &inner_quals, &inner_cols, out);
+    }
+    if let Some(oe) = &sub.offset_expr {
+        collect_outer_refs_in_expr(vreader, oe, outer_schema, &inner_quals, &inner_cols, out);
+    }
+    for (_, branch) in &sub.unions {
+        collect_outer_refs_in_select(
+            vreader,
+            branch,
+            outer_schema,
+            parent_quals,
+            parent_cols,
+            out,
+        );
+    }
 }
 
 fn collect_non_agg_corr_cols(expr: &SqlExpr, out: &mut Vec<String>) {
@@ -4879,7 +5162,9 @@ fn collect_non_agg_corr_cols(expr: &SqlExpr, out: &mut Vec<String>) {
             }
         }
         SqlExpr::Func { name, args } => {
-            if !name.eq_ignore_ascii_case("STRING_AGG") {
+            if !name.eq_ignore_ascii_case("STRING_AGG")
+                && !name.eq_ignore_ascii_case("STRING_AGG_DISTINCT")
+            {
                 for a in args {
                     collect_non_agg_corr_cols(a, out);
                 }

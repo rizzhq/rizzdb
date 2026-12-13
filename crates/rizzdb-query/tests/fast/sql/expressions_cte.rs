@@ -6293,3 +6293,201 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
         );
     }
 }
+
+#[test]
+fn sql_correlated_string_agg_distinct_trim_union_values_any_group_join_and_limit_subqueries() {
+    use rizzdb_txn::RowStorage;
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(
+                0x6400 + if storage == RowStorage::Column { 1 } else { 0 },
+            )),
+            EngineConfig {
+                row_storage: storage,
+                wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+
+        // 1. P0-1: STRING_AGG(DISTINCT <correlated subquery>, delim) must aggregate across the
+        //    group rather than splitting groups by adding `__corr_0` to GROUP BY.
+        execute_sql(
+            &engine,
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT, u_id INT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE u (id INT PRIMARY KEY, name TEXT, val INT)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO u VALUES (1, 'a', 10), (2, 'b', 20)").unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO t VALUES (1, 10, 1), (2, 10, 2), (3, 10, 1)",
+        )
+        .unwrap();
+        let rows = query_rows(
+            &engine,
+            "SELECT t.k, STRING_AGG(DISTINCT (SELECT u.name FROM u WHERE u.id = t.u_id), ',') \
+             FROM t GROUP BY t.k",
+        );
+        assert_eq!(
+            rows.len(),
+            1,
+            "{storage:?}: STRING_AGG(DISTINCT corr) must keep 1 group"
+        );
+        assert_eq!(rows[0][0], Value::Int64(10));
+        let agg_s = match &rows[0][1] {
+            Value::Text(s) => s.as_ref(),
+            other => panic!("expected Text, got {other:?}"),
+        };
+        let mut parts: Vec<&str> = agg_s.split(',').collect();
+        parts.sort_unstable();
+        assert_eq!(
+            parts,
+            vec!["a", "b"],
+            "{storage:?}: STRING_AGG(DISTINCT corr) values"
+        );
+
+        // 2. P1-2: Correlated non-aggregate subquery referencing ungrouped outer column must error.
+        let err_ungrouped = execute_sql(
+            &engine,
+            "SELECT t.k, COUNT(*), (SELECT u.name FROM u WHERE u.id = t.u_id) \
+             FROM t GROUP BY t.k",
+        )
+        .unwrap_err();
+        assert!(
+            err_ungrouped.to_string().contains("GROUP BY"),
+            "{storage:?}: ungrouped outer ref in correlated subquery must error, got: {err_ungrouped}"
+        );
+
+        // 3. P1-3: TRIM(s) trims ASCII space only (matching BTRIM) and supports 2-arg TRIM(s, chars).
+        assert_eq!(
+            query_rows(&engine, "SELECT TRIM(' \ta '), TRIM('xxabcxx', 'x')"),
+            vec![vec![Value::text("\ta"), Value::text("abc")]],
+            "{storage:?}: TRIM ASCII-space default and 2-arg form"
+        );
+
+        // 4. P1-4: UNION with multi-row VALUES (NULL), (<non-null>) must unify types cleanly.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT x FROM (SELECT 1 AS x UNION VALUES (NULL), (1.5)) s ORDER BY x NULLS FIRST"
+            ),
+            vec![
+                vec![Value::Null],
+                vec![Value::Decimal(rizzdb_core::Decimal::new(10, 1).unwrap())],
+                vec![Value::Decimal(rizzdb_core::Decimal::new(15, 1).unwrap())],
+            ],
+            "{storage:?}: SELECT 1 UNION VALUES (NULL), (1.5)"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT x FROM (SELECT NULL AS x UNION VALUES (NULL), ('hello')) s ORDER BY x NULLS FIRST"
+            ),
+            vec![vec![Value::Null], vec![Value::text("hello")]],
+            "{storage:?}: SELECT NULL UNION VALUES (NULL), ('hello')"
+        );
+
+        // 5. P1-5: Correlated `(ARRAY(SELECT ...))::type[]` inside WHERE and CASE.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT t.id, \
+                        CASE WHEN t.id > 0 THEN (ARRAY(SELECT u.val FROM u WHERE u.id = t.u_id))::int[] END \
+                 FROM t \
+                 WHERE ((ARRAY(SELECT u.val FROM u WHERE u.id = t.u_id))::int[]) IS NOT NULL \
+                 ORDER BY t.id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::text("{10}")],
+                vec![Value::Int64(2), Value::text("{20}")],
+                vec![Value::Int64(3), Value::text("{10}")],
+            ],
+            "{storage:?}: correlated ARRAY(SELECT ...)::int[] inside WHERE and CASE"
+        );
+
+        // 6. P1-6: Mixed-numeric ANY/ALL array comparisons.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT 1 = ANY(ARRAY(SELECT 1.5)), 1 = ANY(ARRAY(SELECT 1.0)), \
+                        1 < ALL(ARRAY(SELECT 1.5))"
+            ),
+            vec![vec![
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(true)
+            ]],
+            "{storage:?}: mixed-numeric ANY/ALL comparisons"
+        );
+
+        // 7. P1-7: Grouped-join column resolution rejects non-existent qualified columns and
+        //    ambiguous unqualified columns.
+        execute_sql(&engine, "CREATE TABLE ga (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE gb (id INT PRIMARY KEY, y INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE gc (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO ga VALUES (1, 10)").unwrap();
+        execute_sql(&engine, "INSERT INTO gb VALUES (1, 20)").unwrap();
+        execute_sql(&engine, "INSERT INTO gc VALUES (1, 30)").unwrap();
+        assert!(
+            execute_sql(
+                &engine,
+                "SELECT gb.x + 0, COUNT(*) FROM ga JOIN gb ON ga.id = gb.id GROUP BY x"
+            )
+            .is_err(),
+            "{storage:?}: gb.x does not exist and must not resolve to ga.x"
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "SELECT ga.x, gc.x, x + 1, COUNT(*) FROM ga JOIN gc ON ga.id = gc.id GROUP BY ga.x, gc.x"
+            )
+            .is_err(),
+            "{storage:?}: unqualified x under GROUP BY ga.x, gc.x must error as ambiguous"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT ga.x + 1, COUNT(*) FROM ga JOIN gb ON ga.id = gb.id GROUP BY x"
+            ),
+            vec![vec![Value::Int64(11), Value::Int64(1)]],
+            "{storage:?}: valid ga.x under GROUP BY x (only in ga)"
+        );
+
+        // 8. P1-8: Correlated and subquery LIMIT/OFFSET expressions.
+        execute_sql(&engine, "CREATE TABLE lim_t (id INT PRIMARY KEY, n INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO lim_t VALUES (1, 1), (2, 0)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT lim_t.id, (SELECT u.val FROM u ORDER BY u.id LIMIT lim_t.n) \
+                 FROM lim_t ORDER BY lim_t.id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(10)],
+                vec![Value::Int64(2), Value::Null],
+            ],
+            "{storage:?}: correlated LIMIT outer column"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT u.val FROM u ORDER BY u.id LIMIT (SELECT 1)"
+            ),
+            vec![vec![Value::Int64(10)]],
+            "{storage:?}: scalar subquery in LIMIT"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT u.val FROM u ORDER BY u.id LIMIT (SELECT 1) OFFSET (SELECT 1)"
+            ),
+            vec![vec![Value::Int64(20)]],
+            "{storage:?}: scalar subqueries in LIMIT and OFFSET"
+        );
+    }
+}

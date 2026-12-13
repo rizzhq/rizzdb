@@ -4941,7 +4941,11 @@ fn select_has_limit_offset_expr(select: &SelectStmt) -> bool {
         })
 }
 
-fn eval_limit_offset_expr(expr: &SqlExpr, params: &[Value], clause: &str) -> Result<Option<usize>> {
+pub(super) fn eval_limit_offset_expr(
+    expr: &SqlExpr,
+    params: &[Value],
+    clause: &str,
+) -> Result<Option<usize>> {
     let bound = subst_expr(expr, params)?;
     let val = eval_no_row_expr(&bound)?;
     match val {
@@ -4954,6 +4958,45 @@ fn eval_limit_offset_expr(expr: &SqlExpr, params: &[Value], clause: &str) -> Res
         other => Err(Error::InvalidQuery {
             message: format!("{clause} expression must evaluate to Int64, got {other:?}"),
         }),
+    }
+}
+
+/// Returns `true` when `expr` contains no column references or subqueries and can be folded at
+/// statement-substitution time; correlated or subquery expressions remain deferred for
+/// `subquery.rs`.
+fn expr_is_limit_foldable(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Literal(_) | SqlExpr::Param(_) => true,
+        SqlExpr::Column(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
+        SqlExpr::Agg { arg, .. } => arg.as_deref().is_none_or(expr_is_limit_foldable),
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => expr_is_limit_foldable(a) && expr_is_limit_foldable(b),
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_is_limit_foldable(a),
+        SqlExpr::Like { expr, pattern, .. } => {
+            expr_is_limit_foldable(expr) && expr_is_limit_foldable(pattern)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_none_or(expr_is_limit_foldable)
+                && branches
+                    .iter()
+                    .all(|(w, t)| expr_is_limit_foldable(w) && expr_is_limit_foldable(t))
+                && else_expr.as_deref().is_none_or(expr_is_limit_foldable)
+        }
+        SqlExpr::Func { args, .. } => args.iter().all(expr_is_limit_foldable),
     }
 }
 
@@ -5015,15 +5058,25 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     for (all, branch) in &select.unions {
         unions.push((*all, subst_select(branch, params)?));
     }
-    let limit = if let Some(le) = &select.limit_expr {
-        eval_limit_offset_expr(le, params, "LIMIT")?
+    let (limit, limit_expr) = if let Some(le) = &select.limit_expr {
+        let se = subst_expr(le, params)?;
+        if expr_is_limit_foldable(&se) {
+            (eval_limit_offset_expr(&se, &[], "LIMIT")?, None)
+        } else {
+            (select.limit, Some(Box::new(se)))
+        }
     } else {
-        select.limit
+        (select.limit, None)
     };
-    let offset = if let Some(oe) = &select.offset_expr {
-        eval_limit_offset_expr(oe, params, "OFFSET")?
+    let (offset, offset_expr) = if let Some(oe) = &select.offset_expr {
+        let se = subst_expr(oe, params)?;
+        if expr_is_limit_foldable(&se) {
+            (eval_limit_offset_expr(&se, &[], "OFFSET")?, None)
+        } else {
+            (select.offset, Some(Box::new(se)))
+        }
     } else {
-        select.offset
+        (select.offset, None)
     };
     Ok(SelectStmt {
         ctes,
@@ -5045,8 +5098,8 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
         order_by,
         limit,
         offset,
-        limit_expr: None,
-        offset_expr: None,
+        limit_expr,
+        offset_expr,
         unions,
     })
 }

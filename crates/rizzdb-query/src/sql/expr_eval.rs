@@ -786,7 +786,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 }
             }
         }
-        "LOWER" | "UPPER" | "TRIM" => {
+        "LOWER" | "UPPER" => {
             if args.len() != 1 {
                 return Err(invalid(format!("{name} requires exactly 1 argument")));
             }
@@ -796,8 +796,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                     let _guard = reserve_scalar_bytes(s.len())?;
                     let out = match name {
                         "LOWER" => s.to_lowercase(),
-                        "UPPER" => s.to_uppercase(),
-                        _ => s.trim().to_owned(),
+                        _ => s.to_uppercase(),
                     };
                     Ok(Value::text(&out))
                 }
@@ -807,7 +806,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 ))),
             }
         }
-        "LTRIM" | "RTRIM" | "BTRIM" => {
+        "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" => {
             if args.len() != 1 && args.len() != 2 {
                 return Err(invalid(format!("{name} requires 1 or 2 arguments")));
             }
@@ -860,7 +859,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             };
             let mut start = 0usize;
             let mut end = s.len();
-            if name == "LTRIM" || name == "BTRIM" {
+            if name == "LTRIM" || name == "BTRIM" || name == "TRIM" {
                 start = s.len();
                 for (step, (byte_idx, ch)) in s.char_indices().enumerate() {
                     if (step & 0x3ff) == 0 {
@@ -872,7 +871,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                     }
                 }
             }
-            if (name == "RTRIM" || name == "BTRIM") && start < end {
+            if (name == "RTRIM" || name == "BTRIM" || name == "TRIM") && start < end {
                 let tail = &s[start..end];
                 let mut rel_end = 0usize;
                 for (step, (byte_idx, ch)) in tail.char_indices().rev().enumerate() {
@@ -3537,7 +3536,59 @@ fn exec_agg_with_exprs(
     let base_cols = base_rs.columns().to_vec();
     let base_rows = base_rs.to_rows();
 
-    finish_agg_rows(select, &aggs, &base_cols, &base_rows, &select.group_by)
+    let effective_group_by = qualify_group_by_for_join(reader, select, &select.group_by);
+    finish_agg_rows(select, &aggs, &base_cols, &base_rows, &effective_group_by)
+}
+
+fn qualify_group_by_for_join(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    group_by: &[SqlExpr],
+) -> Vec<SqlExpr> {
+    if select.joins.is_empty() {
+        return group_by.to_vec();
+    }
+    let mut scope_cols: Vec<(String, String)> = Vec::new();
+    for tr in select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|j| &j.table))
+    {
+        let qual = tr.alias.as_deref().unwrap_or(tr.name.as_str()).to_owned();
+        if let Ok(tid) = reader.table_id(&tr.name)
+            && let Ok(def) = reader.table_def(tid)
+        {
+            for col in &def.columns {
+                scope_cols.push((qual.clone(), col.name.clone()));
+            }
+        }
+    }
+    group_by
+        .iter()
+        .map(|g| {
+            if let SqlExpr::Column(col) = g
+                && col.table.is_none()
+            {
+                let mut hit: Option<&str> = None;
+                let mut count = 0usize;
+                for (q, name) in &scope_cols {
+                    if *name == col.column {
+                        hit = Some(q.as_str());
+                        count += 1;
+                    }
+                }
+                if count == 1
+                    && let Some(q) = hit
+                {
+                    return SqlExpr::Column(ColRef {
+                        table: Some(q.to_owned()),
+                        column: col.column.clone(),
+                    });
+                }
+            }
+            g.clone()
+        })
+        .collect()
 }
 
 pub(super) fn expand_group_by_aliases(
@@ -3551,24 +3602,50 @@ pub(super) fn expand_group_by_aliases(
         .map(|g| {
             if let SqlExpr::Column(col) = g
                 && col.table.is_none()
-                && resolve_col_in_meta(col, scan_cols, col_qualifiers).is_err()
             {
-                let matches: Vec<&SelectItem> = select
-                    .items
-                    .iter()
-                    .filter(|it| match it {
-                        SelectItem::Column { alias: Some(a), .. }
-                        | SelectItem::Expr { alias: Some(a), .. } => *a == col.column,
-                        _ => false,
-                    })
-                    .collect();
-                if let [item] = matches.as_slice() {
-                    match item {
-                        SelectItem::Column { col: c, .. } => return SqlExpr::Column(c.clone()),
-                        SelectItem::Expr { expr, .. } if !expr_contains_agg(expr) => {
-                            return expr.clone();
+                match resolve_col_in_meta(col, scan_cols, col_qualifiers) {
+                    Ok(idx) => {
+                        if let Some(q) = col_qualifiers.get(idx)
+                            && !q.is_empty()
+                        {
+                            return SqlExpr::Column(ColRef {
+                                table: Some(q.clone()),
+                                column: col.column.clone(),
+                            });
                         }
-                        _ => {}
+                    }
+                    Err(_) => {
+                        let matches: Vec<&SelectItem> = select
+                            .items
+                            .iter()
+                            .filter(|it| match it {
+                                SelectItem::Column { alias: Some(a), .. }
+                                | SelectItem::Expr { alias: Some(a), .. } => *a == col.column,
+                                _ => false,
+                            })
+                            .collect();
+                        if let [item] = matches.as_slice() {
+                            match item {
+                                SelectItem::Column { col: c, .. } => {
+                                    if c.table.is_none()
+                                        && let Ok(idx) =
+                                            resolve_col_in_meta(c, scan_cols, col_qualifiers)
+                                        && let Some(q) = col_qualifiers.get(idx)
+                                        && !q.is_empty()
+                                    {
+                                        return SqlExpr::Column(ColRef {
+                                            table: Some(q.clone()),
+                                            column: c.column.clone(),
+                                        });
+                                    }
+                                    return SqlExpr::Column(c.clone());
+                                }
+                                SelectItem::Expr { expr, .. } if !expr_contains_agg(expr) => {
+                                    return expr.clone();
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -4429,6 +4506,49 @@ pub(super) fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {
     }
 }
 
+/// Resolves column reference `c` against `effective_group_by`:
+/// - When `c` is table-qualified and any `GROUP BY` column carries a qualifier, requires an exact
+///   `(qualifier, column)` match so `b.x` never silently resolves to `a.x`.
+/// - When `c` is unqualified and matches two distinct qualifiers in `effective_group_by`, returns
+///   an ambiguity error instead of silently picking the first one.
+fn resolve_grouped_col_idx(c: &ColRef, effective_group_by: &[SqlExpr]) -> Result<Option<usize>> {
+    let any_qualified = effective_group_by
+        .iter()
+        .any(|g| matches!(g, SqlExpr::Column(gc) if gc.table.is_some()));
+    if let Some(tbl) = &c.table {
+        for (i, g) in effective_group_by.iter().enumerate() {
+            if let SqlExpr::Column(gc) = g
+                && gc.column == c.column
+            {
+                let matches = match &gc.table {
+                    Some(gt) => gt == tbl,
+                    None => !any_qualified,
+                };
+                if matches {
+                    return Ok(Some(i));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    let mut found: Option<(usize, Option<&str>)> = None;
+    for (i, g) in effective_group_by.iter().enumerate() {
+        if let SqlExpr::Column(gc) = g
+            && gc.column == c.column
+        {
+            match found {
+                None => found = Some((i, gc.table.as_deref())),
+                Some((_, prev_tbl)) => {
+                    if prev_tbl != gc.table.as_deref() {
+                        return Err(invalid(format!("ambiguous column {:?}", c.column)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(found.map(|(i, _)| i))
+}
+
 /// Validates that every column referenced outside aggregates in `expr` appears in
 /// `effective_group_by` (or matches a SELECT output alias when allowed by `HAVING`/`ORDER BY`).
 fn validate_grouped_expr(
@@ -4437,9 +4557,10 @@ fn validate_grouped_expr(
     select_items: &[SelectItem],
     allow_all_aliases: bool,
 ) -> Result<()> {
-    if effective_group_by
-        .iter()
-        .any(|g| group_expr_matches(expr, g))
+    if !matches!(expr, SqlExpr::Column(_))
+        && effective_group_by
+            .iter()
+            .any(|g| group_expr_matches(expr, g))
     {
         return Ok(());
     }
@@ -4452,10 +4573,7 @@ fn validate_grouped_expr(
         | SqlExpr::ScalarSubquery(_)
         | SqlExpr::ArraySubquery(_) => Ok(()),
         SqlExpr::Column(c) => {
-            if effective_group_by
-                .iter()
-                .any(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(c, gc)))
-            {
+            if resolve_grouped_col_idx(c, effective_group_by)?.is_some() {
                 return Ok(());
             }
             if c.table.is_none() {
@@ -4609,9 +4727,11 @@ pub(super) fn finish_agg_rows(
             crate::budget::check_cancel()?;
         }
         let resolve_group = |expr: &SqlExpr| -> Option<Value> {
-            for (i, g) in effective_group_by.iter().enumerate() {
-                if group_expr_matches(expr, g) {
-                    return Some(row[i].clone());
+            if !matches!(expr, SqlExpr::Column(_)) {
+                for (i, g) in effective_group_by.iter().enumerate() {
+                    if group_expr_matches(expr, g) {
+                        return Some(row[i].clone());
+                    }
                 }
             }
             if let SqlExpr::Func { name, args } = expr
@@ -4629,12 +4749,8 @@ pub(super) fn finish_agg_rows(
             {
                 return Err(Error::UnknownTableName { name: tbl.clone() });
             }
-            for (i, g) in effective_group_by.iter().enumerate() {
-                if let SqlExpr::Column(gc) = g
-                    && col_ref_matches(c, gc)
-                {
-                    return Ok(row[i].clone());
-                }
+            if let Some(i) = resolve_grouped_col_idx(c, effective_group_by)? {
+                return Ok(row[i].clone());
             }
             if c.table.is_none() {
                 let matches: Vec<&SelectItem> = select
