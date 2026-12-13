@@ -2198,14 +2198,25 @@ fn build_direct_agg_projection(
             .map(|p| gb_len + p)
     };
 
+    let find_unique_group_col = |col: &rizzdb_sql::ColRef| -> Option<usize> {
+        let mut hit = None;
+        for (idx, g) in effective_group_by.iter().enumerate() {
+            if matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)) {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(idx);
+            }
+        }
+        hit
+    };
+
     let mut positions = Vec::with_capacity(select.items.len());
     let mut out_meta = Vec::with_capacity(select.items.len());
     for (i, item) in select.items.iter().enumerate() {
         let pos = match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return None,
-            SelectItem::Column { col, .. } => effective_group_by
-                .iter()
-                .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))?,
+            SelectItem::Column { col, .. } => find_unique_group_col(col)?,
             SelectItem::Agg { func, col, .. } => {
                 let arg = col.clone().map(SqlExpr::Column);
                 find_agg(*func, arg.as_ref())?
@@ -2248,14 +2259,10 @@ fn build_direct_agg_projection(
                     if let Some(out_i) = hit {
                         positions[out_i]
                     } else {
-                        effective_group_by.iter().position(
-                            |g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(c, gc)),
-                        )?
+                        find_unique_group_col(c)?
                     }
                 } else {
-                    effective_group_by
-                        .iter()
-                        .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(c, gc)))?
+                    find_unique_group_col(c)?
                 }
             }
             OrderTarget::Agg { func, col } => {

@@ -3986,8 +3986,8 @@ fn sql_semantics_hardening_regression() {
     assert_eq!(agg_distinct[0][0], Value::Int64(1));
     assert_eq!(agg_distinct[0][1].format_text().as_deref(), Some("1.00"));
     assert_eq!(
-        agg_distinct[0][2],
-        Value::Float64(rizzdb_core::F64::new(1.0))
+        agg_distinct[0][2].format_text().as_deref(),
+        Some("1.00000000000000000000")
     );
 
     assert_eq!(
@@ -6488,6 +6488,227 @@ fn sql_correlated_string_agg_distinct_trim_union_values_any_group_join_and_limit
             ),
             vec![vec![Value::Int64(20)]],
             "{storage:?}: scalar subqueries in LIMIT and OFFSET"
+        );
+    }
+}
+
+#[test]
+fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
+    use rizzdb_txn::RowStorage;
+
+    let mut deep_sql = String::from("SELECT 1 = ANY(ARRAY[1]");
+    for _ in 0..2_000 {
+        deep_sql.push_str("::int[]");
+    }
+    deep_sql.push(')');
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(
+                0x6410 + if storage == RowStorage::Column { 1 } else { 0 },
+            )),
+            EngineConfig {
+                row_storage: storage,
+                wal_preallocation: rizzdb_txn::WalPreallocation::Off,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Chained `::int[]` casts in quantified ANY/ALL array literals must be rejected by
+        //    parser chain/height limits without stack overflow.
+        assert!(
+            execute_sql(&engine, &deep_sql).is_err(),
+            "{storage:?}: deep chained ::int[] casts in ANY(ARRAY[...]) must fail cleanly"
+        );
+
+        execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+
+        // 2. Derived tables and CTEs with outer subquery LIMIT/OFFSET must preserve LIMIT/OFFSET.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT * FROM (SELECT id, v FROM t) sub ORDER BY id LIMIT (SELECT 1)"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(10)]],
+            "{storage:?}: pass_through derived table LIMIT subquery"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "WITH c AS (SELECT id, v FROM t) SELECT * FROM c ORDER BY id OFFSET (SELECT 2)"
+            ),
+            vec![vec![Value::Int64(3), Value::Int64(30)]],
+            "{storage:?}: pass_through CTE OFFSET subquery"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id, v + 1 AS v2 FROM (SELECT id, v FROM t) sub ORDER BY id LIMIT (SELECT 1)"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(11)]],
+            "{storage:?}: flatten_derived_select LIMIT subquery"
+        );
+
+        // 3. Mixed Int64 + Decimal branch coercion in CASE/COALESCE/GREATEST and JOIN ON.
+        let half_rows = query_rows(
+            &engine,
+            "SELECT CASE WHEN true THEN 1 ELSE 1.5 END / 2 = 0.5, \
+                    COALESCE(1, 1.5) / 2 = 0.5, \
+                    GREATEST(1, 0.5) / 2 = 0.5",
+        );
+        assert_eq!(
+            half_rows,
+            vec![vec![
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+            ]],
+            "{storage:?}: mixed Int64+Decimal branch division must equal 0.5 (not truncate to 0)"
+        );
+        execute_sql(&engine, "CREATE TABLE ja (x INT PRIMARY KEY)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE jb (id INT PRIMARY KEY, y DOUBLE PRECISION)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO ja VALUES (1)").unwrap();
+        execute_sql(&engine, "INSERT INTO jb VALUES (1, 2.0)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT ja.x, jb.y FROM ja JOIN jb ON COALESCE(ja.x, jb.y) / 2 = 0.5"
+            ),
+            vec![vec![Value::Int64(1), Value::float(2.0)]],
+            "{storage:?}: JOIN ON branch coercion for Int64 + Float64"
+        );
+
+        // 4. Non-subquery non-foldable LIMIT/OFFSET column expressions must error.
+        assert!(
+            execute_sql(&engine, "SELECT id FROM t LIMIT id").is_err(),
+            "{storage:?}: LIMIT col must be rejected"
+        );
+        assert!(
+            execute_sql(&engine, "SELECT id FROM t OFFSET bogus_col").is_err(),
+            "{storage:?}: OFFSET bogus_col must be rejected"
+        );
+
+        // 5. Direct vectorized aggregate projection must reject ambiguous GROUP BY columns.
+        execute_sql(
+            &engine,
+            "CREATE TABLE aa (id INT PRIMARY KEY, x INT, v INT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE ab (id INT PRIMARY KEY, x INT, w INT)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO aa VALUES (1, 1, 10)").unwrap();
+        execute_sql(&engine, "INSERT INTO ab VALUES (1, 2, 10)").unwrap();
+        assert!(
+            execute_sql(
+                &engine,
+                "SELECT x, SUM(aa.v + 1) FROM aa JOIN ab ON aa.v = ab.w GROUP BY aa.x, ab.x"
+            )
+            .is_err(),
+            "{storage:?}: ambiguous x in SELECT with GROUP BY aa.x, ab.x"
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "SELECT SUM(aa.v + 1) FROM aa JOIN ab ON aa.v = ab.w GROUP BY aa.x, ab.x ORDER BY x"
+            )
+            .is_err(),
+            "{storage:?}: ambiguous x in ORDER BY with GROUP BY aa.x, ab.x"
+        );
+
+        // 6. Correlated subqueries inside SUM/AVG on empty outer rows or untaken CASE branches.
+        execute_sql(&engine, "CREATE TABLE ca (id INT PRIMARY KEY, k INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE cb (k INT PRIMARY KEY, v INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO ca VALUES (1, 10)").unwrap();
+        execute_sql(&engine, "INSERT INTO cb VALUES (10, 100)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT SUM((SELECT cb.v FROM cb WHERE cb.k = ca.k)) FROM ca WHERE ca.id < 0"
+            ),
+            vec![vec![Value::Null]],
+            "{storage:?}: SUM of correlated subquery on empty outer set"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT SUM(CASE WHEN ca.id = 999 THEN (SELECT cb.v FROM cb WHERE cb.k = ca.k) END) FROM ca"
+            ),
+            vec![vec![Value::Null]],
+            "{storage:?}: SUM of untaken correlated CASE branch"
+        );
+
+        // 7. EXP and POWER accept PostgreSQL NaN and Infinity float inputs.
+        let fp = query_rows(
+            &engine,
+            "SELECT EXP('NaN'::float8), EXP('Infinity'::float8), \
+                    POWER('NaN'::float8, 2), POWER('Infinity'::float8, 2), \
+                    POWER(-2.0, 'Infinity'::float8)",
+        );
+        assert_eq!(fp.len(), 1);
+        assert!(matches!(fp[0][0], Value::Float64(f) if f.get().is_nan()));
+        assert_eq!(fp[0][1], Value::float(f64::INFINITY));
+        assert!(matches!(fp[0][2], Value::Float64(f) if f.get().is_nan()));
+        assert_eq!(fp[0][3], Value::float(f64::INFINITY));
+        assert_eq!(fp[0][4], Value::float(f64::INFINITY));
+
+        // 8. FTS pushdown supports GROUP BY and HAVING output aliases.
+        execute_sql(
+            &engine,
+            "CREATE TABLE docs (id INT PRIMARY KEY, category TEXT, body TEXT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE FULLTEXT INDEX idx_docs_body ON docs (body)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO docs VALUES (1, 'db', 'rust database'), (2, 'db', 'rust query'), (3, 'ui', 'rust web')",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT category AS cat, COUNT(*) AS cnt FROM docs \
+                 WHERE fts_match('rust') GROUP BY cat ORDER BY cat"
+            ),
+            vec![
+                vec![Value::text("db"), Value::Int64(2)],
+                vec![Value::text("ui"), Value::Int64(1)],
+            ],
+            "{storage:?}: FTS pushdown GROUP BY SELECT alias"
+        );
+
+        // 9. Empty ARRAY[] preserves lhs binding/evaluation errors and matches PG NULL semantics.
+        assert!(
+            execute_sql(
+                &engine,
+                "SELECT nonexistent_col = ANY(ARRAY[]::int[]) FROM t"
+            )
+            .is_err(),
+            "{storage:?}: unknown lhs column with empty ARRAY[] must error"
+        );
+        assert!(
+            execute_sql(&engine, "SELECT (1 / 0) = ANY(ARRAY[]::int[])").is_err(),
+            "{storage:?}: division by zero in lhs with empty ARRAY[] must error"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT NULL = ANY(ARRAY[]::int[]), NULL <> ALL(ARRAY[]::int[])"
+            ),
+            vec![vec![Value::Bool(false), Value::Bool(true)]],
+            "{storage:?}: NULL ANY/ALL empty ARRAY[] semantics"
         );
     }
 }

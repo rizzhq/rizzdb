@@ -1516,7 +1516,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                     message: "zero raised to a negative power is undefined".to_owned(),
                 });
             }
-            if base < 0.0 && exp.fract() != 0.0 {
+            if base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
                 return Err(Error::InvalidArgumentForPower {
                     message:
                         "a negative number raised to a non-integer power yields a complex result"
@@ -1524,7 +1524,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 });
             }
             let out = base.powf(exp);
-            if !out.is_finite() {
+            if base.is_finite() && exp.is_finite() && !out.is_finite() {
                 return Err(Error::NumericOverflow);
             }
             Ok(Value::float(out))
@@ -1537,7 +1537,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             };
             let out = x.exp();
-            if !out.is_finite() {
+            if x.is_finite() && !out.is_finite() {
                 return Err(Error::NumericOverflow);
             }
             Ok(Value::float(out))
@@ -6194,6 +6194,9 @@ fn select_has_branch_coercion_candidate(select: &SelectStmt) -> bool {
     select.items.iter().any(|it| match it {
         SelectItem::Expr { expr, .. } => expr_has_branch_coercion_candidate(expr),
         _ => false,
+    }) || select.joins.iter().any(|j| {
+        j.on.as_ref()
+            .is_some_and(expr_has_branch_coercion_candidate)
     }) || select
         .filter
         .as_ref()
@@ -6237,16 +6240,21 @@ fn fold_inferred_common_dt(iter: impl IntoIterator<Item = InferredDt>) -> Inferr
     acc.map_or(InferredDt::Null, InferredDt::Known)
 }
 
-fn infer_scan_expr_dt(expr: &SqlExpr, col_dt: &impl Fn(&ColRef) -> Option<DataType>) -> InferredDt {
+fn infer_scan_expr_dt(
+    expr: &SqlExpr,
+    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
+    subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
+) -> InferredDt {
     match expr {
         SqlExpr::Column(c) => col_dt(c).map_or(InferredDt::Unknown, InferredDt::Known),
         SqlExpr::Literal(Value::Null) => InferredDt::Null,
         SqlExpr::Literal(v) => value_data_type(v).map_or(InferredDt::Unknown, InferredDt::Known),
         SqlExpr::Cast { data_type, .. } => InferredDt::Known(*data_type),
-        SqlExpr::Neg(a) => infer_scan_expr_dt(a, col_dt),
-        SqlExpr::BinOp(_, a, b) => {
-            fold_inferred_common_dt([infer_scan_expr_dt(a, col_dt), infer_scan_expr_dt(b, col_dt)])
-        }
+        SqlExpr::Neg(a) => infer_scan_expr_dt(a, col_dt, subq_dt),
+        SqlExpr::BinOp(_, a, b) => fold_inferred_common_dt([
+            infer_scan_expr_dt(a, col_dt, subq_dt),
+            infer_scan_expr_dt(b, col_dt, subq_dt),
+        ]),
         SqlExpr::Case {
             branches,
             else_expr,
@@ -6254,24 +6262,31 @@ fn infer_scan_expr_dt(expr: &SqlExpr, col_dt: &impl Fn(&ColRef) -> Option<DataTy
         } => fold_inferred_common_dt(
             branches
                 .iter()
-                .map(|(_, t)| infer_scan_expr_dt(t, col_dt))
-                .chain(else_expr.as_deref().map(|e| infer_scan_expr_dt(e, col_dt))),
+                .map(|(_, t)| infer_scan_expr_dt(t, col_dt, subq_dt))
+                .chain(
+                    else_expr
+                        .as_deref()
+                        .map(|e| infer_scan_expr_dt(e, col_dt, subq_dt)),
+                ),
         ),
         SqlExpr::Func { name, args } => match name.as_str() {
-            "NULLIF" => args
-                .first()
-                .map_or(InferredDt::Unknown, |a| infer_scan_expr_dt(a, col_dt)),
+            "NULLIF" => args.first().map_or(InferredDt::Unknown, |a| {
+                infer_scan_expr_dt(a, col_dt, subq_dt)
+            }),
             "COALESCE" | "GREATEST" | "LEAST" | "ABS" | "ROUND" | "FLOOR" | "CEIL" => {
-                fold_inferred_common_dt(args.iter().map(|a| infer_scan_expr_dt(a, col_dt)))
+                fold_inferred_common_dt(args.iter().map(|a| infer_scan_expr_dt(a, col_dt, subq_dt)))
+            }
+            "PG_CAST_NUMERIC" => {
+                DataType::decimal(38, 0).map_or(InferredDt::Unknown, InferredDt::Known)
             }
             "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
                 InferredDt::Known(DataType::Float64)
             }
             "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "POSITION"
             | "STRPOS" | "JSON_INT" => InferredDt::Known(DataType::Int64),
-            "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTR" | "SUBSTRING" | "CONCAT"
-            | "CONCAT_WS" | "CONCAT_OP" | "REPLACE" | "LEFT" | "RIGHT" | "LPAD" | "RPAD"
-            | "REVERSE" | "REPEAT" | "JSON_TEXT" | "JSON_FIELD_TEXT" => {
+            "UPPER" | "LOWER" | "TRIM" | "BTRIM" | "LTRIM" | "RTRIM" | "SUBSTR" | "SUBSTRING"
+            | "CONCAT" | "CONCAT_WS" | "CONCAT_OP" | "REPLACE" | "LEFT" | "RIGHT" | "LPAD"
+            | "RPAD" | "REVERSE" | "REPEAT" | "JSON_TEXT" | "JSON_FIELD_TEXT" => {
                 InferredDt::Known(DataType::Text)
             }
             "JSON_EXTRACT" | "JSON_FIELD" => InferredDt::Known(DataType::Json),
@@ -6289,24 +6304,77 @@ fn infer_scan_expr_dt(expr: &SqlExpr, col_dt: &impl Fn(&ColRef) -> Option<DataTy
         | SqlExpr::Exists { .. } => InferredDt::Known(DataType::Bool),
         SqlExpr::Agg { func, arg } => match func {
             AggFunc::Count | AggFunc::CountDistinct => InferredDt::Known(DataType::Int64),
-            AggFunc::Avg | AggFunc::AvgDistinct => match arg
-                .as_deref()
-                .map_or(InferredDt::Unknown, |a| infer_scan_expr_dt(a, col_dt))
-            {
-                InferredDt::Known(dt) => {
-                    InferredDt::Known(dt.avg_type().unwrap_or(DataType::Float64))
+            AggFunc::Avg | AggFunc::AvgDistinct => {
+                match arg.as_deref().map_or(InferredDt::Unknown, |a| {
+                    infer_scan_expr_dt(a, col_dt, subq_dt)
+                }) {
+                    InferredDt::Known(dt) => {
+                        InferredDt::Known(dt.avg_type().unwrap_or(DataType::Float64))
+                    }
+                    InferredDt::Null => InferredDt::Known(DataType::Float64),
+                    InferredDt::Unknown => InferredDt::Unknown,
                 }
-                InferredDt::Null => InferredDt::Known(DataType::Float64),
-                InferredDt::Unknown => InferredDt::Unknown,
-            },
-            AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Min | AggFunc::Max => arg
-                .as_deref()
-                .map_or(InferredDt::Unknown, |a| infer_scan_expr_dt(a, col_dt)),
+            }
+            AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Min | AggFunc::Max => {
+                arg.as_deref().map_or(InferredDt::Unknown, |a| {
+                    infer_scan_expr_dt(a, col_dt, subq_dt)
+                })
+            }
         },
-        SqlExpr::Param(_) | SqlExpr::ScalarSubquery(_) | SqlExpr::ArraySubquery(_) => {
-            InferredDt::Unknown
-        }
+        SqlExpr::ScalarSubquery(sub) => subq_dt(sub).map_or(InferredDt::Unknown, InferredDt::Known),
+        SqlExpr::ArraySubquery(_) => InferredDt::Known(DataType::Text),
+        SqlExpr::Param(_) => InferredDt::Unknown,
     }
+}
+
+/// Statically infers the SQL [`DataType`] of `expr` using column and scalar-subquery resolvers.
+pub(super) fn infer_expr_static_dt(
+    expr: &SqlExpr,
+    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
+    subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
+) -> Option<DataType> {
+    match infer_scan_expr_dt(expr, col_dt, subq_dt) {
+        InferredDt::Known(dt) => Some(dt),
+        InferredDt::Null | InferredDt::Unknown => None,
+    }
+}
+
+fn wrap_branch_common_dt(node: SqlExpr, branch_dts: &[InferredDt], changed: &mut bool) -> SqlExpr {
+    let InferredDt::Known(common_dt) = fold_inferred_common_dt(branch_dts.iter().copied()) else {
+        return node;
+    };
+    if common_dt.is_decimal() {
+        if branch_dts
+            .iter()
+            .any(|dt| matches!(dt, InferredDt::Known(t) if !t.is_decimal()))
+        {
+            *changed = true;
+            if DataType::decimal(38, 19).is_ok_and(|cap| cap.decimal_scale_ge(common_dt)) {
+                return SqlExpr::Cast {
+                    expr: Box::new(node),
+                    data_type: common_dt,
+                    bound: None,
+                };
+            }
+            return SqlExpr::Func {
+                name: "PG_CAST_NUMERIC".to_owned(),
+                args: vec![node],
+            };
+        }
+        return node;
+    }
+    if branch_dts
+        .iter()
+        .any(|dt| matches!(dt, InferredDt::Known(t) if *t != common_dt))
+    {
+        *changed = true;
+        return SqlExpr::Cast {
+            expr: Box::new(node),
+            data_type: common_dt,
+            bound: None,
+        };
+    }
+    node
 }
 
 fn unify_float_branches_in_expr(
@@ -6314,6 +6382,7 @@ fn unify_float_branches_in_expr(
     col_dt: &impl Fn(&ColRef) -> Option<DataType>,
     changed: &mut bool,
 ) -> SqlExpr {
+    let no_subq = |_: &SelectStmt| None;
     match expr {
         SqlExpr::Case {
             operand,
@@ -6337,59 +6406,42 @@ fn unify_float_branches_in_expr(
                 .map(|e| Box::new(unify_float_branches_in_expr(e, col_dt, changed)));
             let branch_dts: Vec<InferredDt> = new_branches
                 .iter()
-                .map(|(_, t)| infer_scan_expr_dt(t, col_dt))
-                .chain(new_else.as_deref().map(|e| infer_scan_expr_dt(e, col_dt)))
+                .map(|(_, t)| infer_scan_expr_dt(t, col_dt, &no_subq))
+                .chain(
+                    new_else
+                        .as_deref()
+                        .map(|e| infer_scan_expr_dt(e, col_dt, &no_subq)),
+                )
                 .collect();
-            let needs_float_cast = fold_inferred_common_dt(branch_dts.iter().copied())
-                == InferredDt::Known(DataType::Float64)
-                && branch_dts
-                    .iter()
-                    .any(|dt| matches!(dt, InferredDt::Known(t) if *t != DataType::Float64));
             let node = SqlExpr::Case {
                 operand: new_op,
                 branches: new_branches,
                 else_expr: new_else,
             };
-            if needs_float_cast {
-                *changed = true;
-                SqlExpr::Cast {
-                    expr: Box::new(node),
-                    data_type: DataType::Float64,
-                    bound: None,
-                }
-            } else {
-                node
-            }
+            wrap_branch_common_dt(node, &branch_dts, changed)
         }
         SqlExpr::Func { name, args } => {
             let new_args: Vec<SqlExpr> = args
                 .iter()
                 .map(|a| unify_float_branches_in_expr(a, col_dt, changed))
                 .collect();
-            let needs_float_cast = matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST") && {
-                let arg_dts: Vec<InferredDt> = new_args
-                    .iter()
-                    .map(|a| infer_scan_expr_dt(a, col_dt))
-                    .collect();
-                fold_inferred_common_dt(arg_dts.iter().copied())
-                    == InferredDt::Known(DataType::Float64)
-                    && arg_dts
+            let branch_dts: Vec<InferredDt> =
+                if matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST") {
+                    new_args
                         .iter()
-                        .any(|dt| matches!(dt, InferredDt::Known(t) if *t != DataType::Float64))
-            };
+                        .map(|a| infer_scan_expr_dt(a, col_dt, &no_subq))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let node = SqlExpr::Func {
                 name: name.clone(),
                 args: new_args,
             };
-            if needs_float_cast {
-                *changed = true;
-                SqlExpr::Cast {
-                    expr: Box::new(node),
-                    data_type: DataType::Float64,
-                    bound: None,
-                }
-            } else {
+            if branch_dts.is_empty() {
                 node
+            } else {
+                wrap_branch_common_dt(node, &branch_dts, changed)
             }
         }
         SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
@@ -6466,10 +6518,10 @@ fn unify_float_branches_in_expr(
     }
 }
 
-/// Resolves mixed-numeric `CASE`/`COALESCE`/`GREATEST`/`LEAST` expressions whose SQL common type
-/// is `Float64` by wrapping them in an explicit `Float64` cast up front, so `GROUP BY`,
-/// `SELECT DISTINCT`, and `COUNT/SUM/AVG(DISTINCT)` operate on the unified SQL expression type
-/// rather than mixing `Int64`/`Decimal` and `Float64` before `reconcile_result_columns`.
+/// Resolves mixed-type `CASE`/`COALESCE`/`GREATEST`/`LEAST` expressions (`Int64`+`Decimal`,
+/// `Int64`/`Decimal`+`Float64`, `Date`+`Timestamp`) by wrapping them in an explicit coercion up
+/// front, so arithmetic (`/`), `JOIN ON`, `GROUP BY`, `SELECT DISTINCT`, and
+/// `COUNT/SUM/AVG(DISTINCT)` operate on the unified SQL expression type.
 pub(super) fn unify_float_branch_exprs(
     reader: &impl Reader,
     select: &SelectStmt,
@@ -6500,6 +6552,17 @@ pub(super) fn unify_float_branch_exprs(
                 alias: alias.clone(),
             },
             other => other.clone(),
+        })
+        .collect();
+    let joins = select
+        .joins
+        .iter()
+        .map(|j| {
+            let mut nj = j.clone();
+            nj.on =
+                j.on.as_ref()
+                    .map(|on| unify_float_branches_in_expr(on, &col_dt, &mut changed));
+            nj
         })
         .collect();
     let filter = select
@@ -6534,6 +6597,7 @@ pub(super) fn unify_float_branch_exprs(
     }
     let mut out = select.clone();
     out.items = items;
+    out.joins = joins;
     out.filter = filter;
     out.group_by = group_by;
     out.having = having;

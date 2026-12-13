@@ -46,8 +46,8 @@ pub(crate) fn select_has_subqueries(select: &SelectStmt) -> bool {
             OrderTarget::Expr(e) => expr_has_subquery(e),
             _ => false,
         })
-        || select.limit_expr.as_deref().is_some_and(expr_has_subquery)
-        || select.offset_expr.as_deref().is_some_and(expr_has_subquery)
+        || select.limit_expr.is_some()
+        || select.offset_expr.is_some()
 }
 
 pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
@@ -1326,6 +1326,8 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         || inner.offset.is_some()
         || inner.limit_expr.is_some()
         || inner.offset_expr.is_some()
+        || select.limit_expr.is_some()
+        || select.offset_expr.is_some()
         || super::fts_pushdown::select_has_fts_expr(inner)
         || super::fts_pushdown::select_has_fts_expr(select)
     {
@@ -1662,6 +1664,8 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         || inner.offset.is_some()
         || inner.limit_expr.is_some()
         || inner.offset_expr.is_some()
+        || select.limit_expr.is_some()
+        || select.offset_expr.is_some()
         || !inner.unions.is_empty()
         || inner.items.iter().any(item_has_agg)
         || select_has_subqueries(inner)
@@ -4280,6 +4284,84 @@ fn try_exec_correlated<R: Reader>(
         Ok(format!("__col_{idx}"))
     };
 
+    fn lookup_schema_col_dt(
+        c: &ColRef,
+        schema: &[(String, String, rizzdb_core::DataType)],
+    ) -> Option<rizzdb_core::DataType> {
+        let mut hit = None;
+        for (q, name, dt) in schema {
+            if name == &c.column && c.table.as_deref().is_none_or(|t| t == q) {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(*dt);
+            }
+        }
+        hit
+    }
+
+    fn infer_select_scalar_dt<R: Reader>(
+        vreader: &VirtualReader<'_, R>,
+        sub: &SelectStmt,
+        outer_schema: &[(String, String, rizzdb_core::DataType)],
+        depth: usize,
+    ) -> Option<rizzdb_core::DataType> {
+        if depth >= 8 {
+            return None;
+        }
+        let mut inner_schema: Vec<(String, String, rizzdb_core::DataType)> = Vec::new();
+        let mut add_table = |tr: &TableRef| {
+            if tr.subquery.is_none()
+                && tr.table_func.is_none()
+                && let Ok(tid) = vreader.table_id(&tr.name)
+                && let Ok(def) = vreader.table_def(tid)
+            {
+                let qual = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+                for (_, col) in def.live_columns() {
+                    inner_schema.push((qual.clone(), col.name.clone(), col.data_type));
+                }
+            }
+        };
+        if let Some(f) = &sub.from {
+            add_table(f);
+        }
+        for j in &sub.joins {
+            add_table(&j.table);
+        }
+        let col_dt = |c: &ColRef| {
+            lookup_schema_col_dt(c, &inner_schema).or_else(|| lookup_schema_col_dt(c, outer_schema))
+        };
+        let subq_dt =
+            |nested: &SelectStmt| infer_select_scalar_dt(vreader, nested, &inner_schema, depth + 1);
+        match sub.items.as_slice() {
+            [SelectItem::Column { col, .. }] => col_dt(col),
+            [SelectItem::Agg { func, col, .. }] => super::expr_eval::infer_expr_static_dt(
+                &SqlExpr::Agg {
+                    func: *func,
+                    arg: col.clone().map(|c| Box::new(SqlExpr::Column(c))),
+                },
+                &col_dt,
+                &subq_dt,
+            ),
+            [SelectItem::Expr { expr, .. }] => {
+                super::expr_eval::infer_expr_static_dt(expr, &col_dt, &subq_dt)
+            }
+            [SelectItem::Wildcard] if inner_schema.len() == 1 => Some(inner_schema[0].2),
+            _ => None,
+        }
+    }
+
+    fn infer_corr_default_dt<R: Reader>(
+        vreader: &VirtualReader<'_, R>,
+        expr: &SqlExpr,
+        outer_schema: &[(String, String, rizzdb_core::DataType)],
+    ) -> rizzdb_core::DataType {
+        let col_dt = |c: &ColRef| lookup_schema_col_dt(c, outer_schema);
+        let subq_dt = |sub: &SelectStmt| infer_select_scalar_dt(vreader, sub, outer_schema, 0);
+        super::expr_eval::infer_expr_static_dt(expr, &col_dt, &subq_dt)
+            .unwrap_or(rizzdb_core::DataType::Text)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extract_corr<R: Reader>(
         vreader: &mut VirtualReader<'_, R>,
@@ -4297,9 +4379,10 @@ fn try_exec_correlated<R: Reader>(
             SqlExpr::ScalarSubquery(sub) => {
                 if select_refs_outer(vreader, sub, outer_schema, &[], &[]) {
                     let k = corr_nodes.len();
+                    let default_dt = infer_corr_default_dt(vreader, expr, outer_schema);
                     corr_nodes.push(CorrelatedNode {
                         expr: expr.clone(),
-                        default_dt: rizzdb_core::DataType::Text,
+                        default_dt,
                     });
                     SqlExpr::Column(ColRef {
                         table: None,
@@ -4385,9 +4468,10 @@ fn try_exec_correlated<R: Reader>(
             {
                 // Evaluate CASE lazily per row so untaken branches never run correlated subqueries.
                 let k = corr_nodes.len();
+                let default_dt = infer_corr_default_dt(vreader, expr, outer_schema);
                 corr_nodes.push(CorrelatedNode {
                     expr: expr.clone(),
-                    default_dt: rizzdb_core::DataType::Text,
+                    default_dt,
                 });
                 SqlExpr::Column(ColRef {
                     table: None,
@@ -4413,9 +4497,10 @@ fn try_exec_correlated<R: Reader>(
                     && expr_has_correlated(vreader, expr, outer_schema) =>
             {
                 let k = corr_nodes.len();
+                let default_dt = infer_corr_default_dt(vreader, expr, outer_schema);
                 corr_nodes.push(CorrelatedNode {
                     expr: expr.clone(),
-                    default_dt: rizzdb_core::DataType::Text,
+                    default_dt,
                 });
                 SqlExpr::Column(ColRef {
                     table: None,

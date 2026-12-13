@@ -919,11 +919,37 @@ fn plan_fts_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<F
         if let Some(pf) = &post_filter {
             collect_non_fts_cols(pf, &mut refs);
         }
-        for g in &select.group_by {
+        let full_meta: Vec<(String, DataType)> = def
+            .live_columns()
+            .map(|(_, c)| (c.name.clone(), c.data_type))
+            .collect();
+        let full_quals = vec![qualifier.clone(); full_meta.len()];
+        let effective_group_by = expand_group_by_aliases(select, &full_meta, &full_quals);
+        for g in &effective_group_by {
             collect_non_fts_cols(g, &mut refs);
         }
         if let Some(h) = &select.having {
-            collect_non_fts_cols(h, &mut refs);
+            let output_aliases: Vec<&str> = select
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    SelectItem::Column { alias: Some(a), .. }
+                    | SelectItem::Agg { alias: Some(a), .. }
+                    | SelectItem::Expr { alias: Some(a), .. } => Some(a.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let mut having_refs = Vec::new();
+            collect_non_fts_cols(h, &mut having_refs);
+            for c in having_refs {
+                if c.table.is_none()
+                    && def.live_column_named(&c.column).is_none()
+                    && output_aliases.iter().any(|&a| a == c.column)
+                {
+                    continue;
+                }
+                refs.push(c);
+            }
         }
         for o in &select.order_by {
             match &o.target {
