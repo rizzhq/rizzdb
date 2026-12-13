@@ -146,6 +146,33 @@ fn crash_loop_recovers_every_time_with_column_tables() {
 /// The first seed runs in self-maintaining phase-targeted mode (`ADR-0011`) and must cover a lost
 /// `Async` suffix, a checkpoint, a torn group, and a loaded `side_v` independent of VFS operation
 /// counts; then `seeds - 1` untargeted random small loops run (or `RIZZDB_CRASH_SEEDS` of them).
+const UNTARGETED_SEED_MASK: u64 = 0x51a7_ed01;
+
+/// Runs the targeted branch (1 seed) and, when `seeds > 1`, the untargeted durability branch
+/// (`seeds - 1` seeds, XOR-masked with [`UNTARGETED_SEED_MASK`]).
+///
+/// When `explicit_seed` (`RIZZDB_SEED`) is `Some(s)`, **both** branches run once with `s` (and
+/// `s ^ UNTARGETED_SEED_MASK` for the untargeted branch) so a printed `RIZZDB_SEED=<s>` command
+/// deterministically reproduces failures from either branch (`ADR-0011`).
+fn run_async_crash_branches(
+    seeds: usize,
+    explicit_seed: Option<u64>,
+    mut run: impl FnMut(bool, u64),
+) {
+    let targeted_seeds = match explicit_seed {
+        Some(s) => vec![s],
+        None => seed::history_seeds(1),
+    };
+    seed::for_seeds(targeted_seeds, |s| run(true, s));
+    if seeds > 1 {
+        let untargeted_seeds = match explicit_seed {
+            Some(s) => vec![s],
+            None => seed::history_seeds(seeds - 1),
+        };
+        seed::for_seeds(untargeted_seeds, |s| run(false, s ^ UNTARGETED_SEED_MASK));
+    }
+}
+
 fn async_crash_loops(
     storage: rizzdb_txn::RowStorage,
     seeds: usize,
@@ -167,37 +194,76 @@ fn async_crash_loops(
         total.checkpoints += stats.checkpoints;
         total.clean_row_index_checks += stats.clean_row_index_checks;
     };
-    seed::for_each_seed(1, |s| {
-        let stats = crash_loop_targeted(300, 2, s, storage, 0.5, preallocate, false);
-        assert_eq!(stats.iterations, 2);
-        assert!(
-            stats.async_commits > 0 && stats.async_lost > 0,
-            "targeted seed {s} lost an Async suffix: {stats:?}"
-        );
-        assert!(
-            stats.checkpoints > 0,
-            "targeted seed {s} checkpointed: {stats:?}"
-        );
-        assert!(
-            stats.torn_groups > 0,
-            "targeted seed {s} recovered a torn group: {stats:?}"
-        );
-        assert!(
-            stats.side_v_loaded > 0,
-            "targeted seed {s} loaded side_v from its file: {stats:?}"
-        );
+    run_async_crash_branches(seeds, seed::env_seed(), |targeted, s| {
+        let stats = if targeted {
+            let stats = crash_loop_targeted(300, 2, s, storage, 0.5, preallocate, false);
+            assert_eq!(stats.iterations, 2);
+            assert!(
+                stats.async_commits > 0 && stats.async_lost > 0,
+                "targeted seed {s} lost an Async suffix: {stats:?}"
+            );
+            assert!(
+                stats.checkpoints > 0,
+                "targeted seed {s} checkpointed: {stats:?}"
+            );
+            assert!(
+                stats.torn_groups > 0,
+                "targeted seed {s} recovered a torn group: {stats:?}"
+            );
+            assert!(
+                stats.side_v_loaded > 0,
+                "targeted seed {s} loaded side_v from its file: {stats:?}"
+            );
+            stats
+        } else {
+            let stats = crash_loop_durability(300, 2, s, storage, 0.5, preallocate, false);
+            assert_eq!(stats.iterations, 2);
+            stats
+        };
         add(&stats);
     });
-    if seed::env_seed().is_none() && seeds > 1 {
-        seed::for_each_seed(seeds - 1, |s| {
-            let stats =
-                crash_loop_durability(300, 2, s ^ 0x51a7_ed01, storage, 0.5, preallocate, false);
-            assert_eq!(stats.iterations, 2);
-            add(&stats);
-        });
-    }
     eprintln!("{storage:?}: {total:#?}");
     total
+}
+
+#[test]
+fn async_crash_loops_env_seed_reproduces_both_targeted_and_untargeted_branches() {
+    let repro_seed = 0x1234_5678_u64;
+    let mut seen = Vec::new();
+    run_async_crash_branches(8, Some(repro_seed), |targeted, s| {
+        seen.push((targeted, s));
+    });
+    assert_eq!(
+        seen,
+        vec![
+            (true, repro_seed),
+            (false, repro_seed ^ UNTARGETED_SEED_MASK)
+        ]
+    );
+
+    // A failure in the untargeted branch must still fire when re-run with the printed seed.
+    let untargeted_fail = std::panic::catch_unwind(|| {
+        run_async_crash_branches(8, Some(repro_seed), |targeted, s| {
+            if !targeted {
+                assert_ne!(
+                    s,
+                    repro_seed ^ UNTARGETED_SEED_MASK,
+                    "reproduced untargeted failure"
+                );
+            }
+        });
+    });
+    assert!(untargeted_fail.is_err());
+
+    // And a failure in the targeted branch must also reproduce with the same seed mechanism.
+    let targeted_fail = std::panic::catch_unwind(|| {
+        run_async_crash_branches(8, Some(repro_seed), |targeted, s| {
+            if targeted {
+                assert_ne!(s, repro_seed, "reproduced targeted failure");
+            }
+        });
+    });
+    assert!(targeted_fail.is_err());
 }
 
 #[test]
@@ -287,10 +353,7 @@ fn async_commit_then_checkpoint_then_crash_opens() {
 /// in memory except for the commits).
 #[test]
 fn crashes_in_every_build_step() {
-    let seed = std::env::var("RIZZDB_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(23);
+    let seed = seed::env_seed().unwrap_or(23);
     let mut halts = [0; 6];
     let mut orphans_deleted = 0;
     for storage in [
@@ -333,10 +396,7 @@ fn crashes_in_every_build_step() {
 /// hook's, made between exports) and at most the one in flight.
 #[test]
 fn backup_crash_points() {
-    let seed = std::env::var("RIZZDB_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(26);
+    let seed = seed::env_seed().unwrap_or(26);
     for storage in [
         rizzdb_txn::RowStorage::Reference,
         rizzdb_txn::RowStorage::Lsm,

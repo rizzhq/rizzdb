@@ -828,9 +828,9 @@ fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
 /// and column storages. Seeded: `RIZZDB_SEED`.
 #[test]
 fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
-    let seeds: Vec<u64> = match std::env::var("RIZZDB_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => (0..12).collect(),
+    let seeds: Vec<u64> = match rizzdb_seed::env_seed() {
+        Some(s) => vec![s],
+        None => (0..12).collect(),
     };
     let (mut loaded_total, mut reopens) = (0usize, 0usize);
     for seed in seeds {
@@ -1011,7 +1011,7 @@ fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
         check(&e, t, None, None, &model, "end");
     }
     eprintln!("{reopens} reopens, {loaded_total} representations loaded");
-    if std::env::var("RIZZDB_SEED").is_err() {
+    if rizzdb_seed::env_seed().is_none() {
         assert!(loaded_total >= 20, "not vacuous: {loaded_total} loaded");
     }
 }

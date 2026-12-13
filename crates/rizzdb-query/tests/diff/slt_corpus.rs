@@ -34,10 +34,7 @@ fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
 
 #[test]
 fn slt_random_expr_groupby_aggregates_match_across_all_storages() {
-    let seed: u64 = std::env::var("RIZZDB_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2026_1212);
+    let seed: u64 = rizzdb_seed::env_seed().unwrap_or(2026_1212);
     let mut rng = Lcg(seed);
 
     let engines: Vec<(RowStorage, Engine)> =

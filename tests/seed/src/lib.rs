@@ -23,18 +23,22 @@ pub fn splitmix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The seed from `RIZZDB_SEED`, if set. Accepts decimal or `0x`-prefixed hex.
+fn parse_seed(raw: &str) -> u64 {
+    let parsed = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => raw.parse(),
+    };
+    parsed.unwrap_or_else(|_| panic!("{SEED_VAR}={raw:?} is not a u64"))
+}
+
+/// The seed from `RIZZDB_SEED`, if set. Accepts decimal or `0x`/`0X`-prefixed hex.
 ///
 /// # Panics
 ///
 /// Panics if the variable is set but not a valid seed.
 pub fn env_seed() -> Option<u64> {
     let raw = std::env::var(SEED_VAR).ok()?;
-    let parsed = match raw.strip_prefix("0x") {
-        Some(hex) => u64::from_str_radix(hex, 16),
-        None => raw.parse(),
-    };
-    Some(parsed.unwrap_or_else(|_| panic!("{SEED_VAR}={raw:?} is not a u64")))
+    Some(parse_seed(&raw))
 }
 
 fn env_seed_cap() -> Option<usize> {
@@ -53,19 +57,30 @@ fn capped_count(count: usize, cap: Option<usize>) -> usize {
     }
 }
 
+/// Deterministic helper behind [`history_seeds`]: returns `[seed]` when `explicit_seed` is
+/// `Some(seed)`, ignoring `cap` and `count`, or derives `min(count, cap)` seeds from `master`.
+pub fn history_seeds_for(
+    count: usize,
+    explicit_seed: Option<u64>,
+    cap: Option<usize>,
+    master: impl FnOnce() -> u64,
+) -> Vec<u64> {
+    if let Some(seed) = explicit_seed {
+        return vec![seed];
+    }
+    let effective = capped_count(count, cap);
+    let m = master();
+    (0..effective as u64).map(|i| splitmix64(m ^ i)).collect()
+}
+
 /// Seeds for `count` histories: just the `RIZZDB_SEED` one if set, otherwise derived from a
 /// random master seed (capped by `RIZZDB_SEED_CAP` when set).
 pub fn history_seeds(count: usize) -> Vec<u64> {
-    if let Some(seed) = env_seed() {
-        return vec![seed];
-    }
-    let effective = capped_count(count, env_seed_cap());
-    // The master seed is printed with every failure; OS randomness is the point here.
-    #[allow(clippy::disallowed_methods)]
-    let master: u64 = rand::random();
-    (0..effective as u64)
-        .map(|i| splitmix64(master ^ i))
-        .collect()
+    history_seeds_for(count, env_seed(), env_seed_cap(), || {
+        // The master seed is printed with every failure; OS randomness is the point here.
+        #[allow(clippy::disallowed_methods)]
+        rand::random()
+    })
 }
 
 /// `count` seeds derived from a fixed `master` as [`history_seeds`] derives them from a random
@@ -160,5 +175,34 @@ mod tests {
         assert_eq!(capped_count(6, Some(1)), 1);
         assert_eq!(capped_count(2, Some(5)), 2);
         assert_eq!(capped_count(0, Some(1)), 0);
+    }
+
+    #[test]
+    fn parse_seed_accepts_decimal_and_hex_prefixes() {
+        assert_eq!(parse_seed("42"), 42);
+        assert_eq!(parse_seed("0x51a7ed01"), 0x51a7_ed01);
+        assert_eq!(parse_seed("0X51A7ED01"), 0x51a7_ed01);
+    }
+
+    #[test]
+    fn explicit_seed_reproduces_every_branch_without_skipping() {
+        let mut master_calls = 0usize;
+        let targeted = history_seeds_for(1, Some(99), Some(1), || {
+            master_calls += 1;
+            0
+        });
+        let untargeted = history_seeds_for(39, Some(99), Some(1), || {
+            master_calls += 1;
+            0
+        });
+        assert_eq!(targeted, vec![99]);
+        assert_eq!(untargeted, vec![99]);
+        assert_eq!(
+            master_calls, 0,
+            "explicit RIZZDB_SEED must never draw random master seeds"
+        );
+
+        let random = history_seeds_for(5, None, Some(2), || 7);
+        assert_eq!(random, fixed_seeds(2, 7));
     }
 }
