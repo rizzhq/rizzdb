@@ -547,18 +547,33 @@ fn describe_select(
     }
 
     let mut scope: Vec<ScopeCol> = Vec::new();
+    let check_col_limit = |len: usize| -> Result<()> {
+        if len > crate::parser::MAX_COLUMNS {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "query exceeds maximum column limit of {}",
+                    crate::parser::MAX_COLUMNS
+                ),
+            });
+        }
+        Ok(())
+    };
     if let Some(from) = &select.from {
-        scope.extend(describe_table_ref(reader, from, &ctes, params)?);
+        let cols = describe_table_ref(reader, from, &ctes, params)?;
+        check_col_limit(scope.len().saturating_add(cols.len()))?;
+        scope.extend(cols);
     }
     for j in &select.joins {
         let right = describe_table_ref(reader, &j.table, &ctes, params)?;
         if j.natural {
             for rc in right {
                 if !scope.iter().any(|lc| lc.name == rc.name) {
+                    check_col_limit(scope.len().saturating_add(1))?;
                     scope.push(rc);
                 }
             }
         } else {
+            check_col_limit(scope.len().saturating_add(right.len()))?;
             scope.extend(right);
         }
         if let Some(on) = &j.on {
@@ -596,8 +611,10 @@ fn describe_select(
 
     let mut out = Vec::new();
     for (i, item) in select.items.iter().enumerate() {
+        check_col_limit(out.len().saturating_add(1))?;
         match item {
             SelectItem::Wildcard => {
+                check_col_limit(out.len().saturating_add(scope.len()))?;
                 for sc in &scope {
                     out.push((sc.name.clone(), sc.data_type));
                 }
@@ -607,6 +624,7 @@ fn describe_select(
                 for sc in &scope {
                     if sc.qualifier.as_deref() == Some(qual.as_str()) {
                         found = true;
+                        check_col_limit(out.len().saturating_add(1))?;
                         out.push((sc.name.clone(), sc.data_type));
                     }
                 }

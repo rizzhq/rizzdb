@@ -83,8 +83,19 @@ impl LikePattern {
 
     /// Whether `text` matches this pattern.
     pub fn matches(&self, text: &str) -> bool {
+        self.matches_with_cancel(text, &mut || Ok(()))
+            .unwrap_or(false)
+    }
+
+    /// Like [`LikePattern::matches`], polling `check_cancel` periodically so long wildcard
+    /// evaluations remain cancellable.
+    pub fn matches_with_cancel(
+        &self,
+        text: &str,
+        check_cancel: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
         match self {
-            Self::Exact(p) => text == p,
+            Self::Exact(p) => Ok(text == p),
             Self::Pieces {
                 prefix,
                 middle,
@@ -92,52 +103,215 @@ impl LikePattern {
             } => {
                 // Bytes: a piece is valid UTF-8, so it matches at character boundaries only.
                 let Some(mut rest) = text.as_bytes().strip_prefix(prefix.as_bytes()) else {
-                    return false;
+                    return Ok(false);
                 };
                 // The leftmost place of each piece leaves the most text for the next ones.
                 for piece in middle {
+                    check_cancel()?;
                     match find_bytes(rest, piece.as_bytes()) {
                         Some(at) => rest = &rest[at + piece.len()..],
-                        None => return false,
+                        None => return Ok(false),
                     }
                 }
-                rest.ends_with(suffix.as_bytes())
+                Ok(rest.ends_with(suffix.as_bytes()))
             }
-            Self::Tokens(p) => {
-                let first = |at: usize| text[at..].chars().next().expect("inside the text");
-                let (mut ti, mut pi) = (0usize, 0usize);
-                // The last `%`: its place in the pattern and where its match now ends.
-                let mut star: Option<(usize, usize)> = None;
-                while ti < text.len() {
-                    let c = first(ti);
-                    match p.get(pi) {
-                        Some(LikeToken::One) => {
-                            ti += c.len_utf8();
-                            pi += 1;
-                        }
-                        Some(LikeToken::Char(x)) if *x == c => {
-                            ti += c.len_utf8();
-                            pi += 1;
-                        }
-                        Some(LikeToken::Any) => {
-                            star = Some((pi, ti));
-                            pi += 1;
-                        }
-                        _ => match star {
-                            Some((sp, st)) => {
-                                let next = st + first(st).len_utf8();
-                                star = Some((sp, next));
-                                ti = next;
-                                pi = sp + 1;
-                            }
-                            None => return false,
-                        },
-                    }
-                }
-                p[pi..].iter().all(|t| *t == LikeToken::Any)
-            }
+            Self::Tokens(p) => match_tokens_cancellable(p, text, check_cancel),
         }
     }
+}
+
+fn match_token_segment_at(seg: &[LikeToken], text: &str) -> Option<usize> {
+    let mut off = 0usize;
+    for tok in seg {
+        let ch = text[off..].chars().next()?;
+        match tok {
+            LikeToken::One => {}
+            LikeToken::Char(c) if *c == ch => {}
+            _ => return None,
+        }
+        off += ch.len_utf8();
+    }
+    Some(off)
+}
+
+fn strip_token_segment_suffix<'a>(seg: &[LikeToken], text: &'a str) -> Option<&'a str> {
+    let mut end = text.len();
+    for tok in seg.iter().rev() {
+        let ch = text[..end].chars().next_back()?;
+        match tok {
+            LikeToken::One => {}
+            LikeToken::Char(c) if *c == ch => {}
+            _ => return None,
+        }
+        end -= ch.len_utf8();
+    }
+    Some(&text[..end])
+}
+
+/// Finds the leftmost match of a `%`-free segment `seg` inside `text` and returns the byte offset
+/// immediately after the match. Uses linear-time `find_bytes` whenever `seg` consists of optional
+/// leading/trailing `_`s around a single literal run, and polls `check_cancel` for arbitrary
+/// internal-`_` segments.
+fn find_token_segment(
+    seg: &[LikeToken],
+    text: &str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<usize>> {
+    if seg.is_empty() {
+        return Ok(Some(0));
+    }
+    let lead_ones = seg
+        .iter()
+        .take_while(|t| matches!(t, LikeToken::One))
+        .count();
+    let trail_ones = seg[lead_ones..]
+        .iter()
+        .rev()
+        .take_while(|t| matches!(t, LikeToken::One))
+        .count();
+    let core = &seg[lead_ones..seg.len() - trail_ones];
+
+    // Skip `lead_ones` characters from the front of `text`.
+    let mut start_byte = 0usize;
+    for _ in 0..lead_ones {
+        let Some(ch) = text[start_byte..].chars().next() else {
+            return Ok(None);
+        };
+        start_byte += ch.len_utf8();
+    }
+    // Pure `_..._` segment.
+    if core.is_empty() {
+        return Ok(Some(start_byte));
+    }
+    // Trim `trail_ones` characters from the end of `text` to bound valid core end offsets.
+    let mut max_end = text.len();
+    for _ in 0..trail_ones {
+        let Some(ch) = text[..max_end].chars().next_back() else {
+            return Ok(None);
+        };
+        max_end -= ch.len_utf8();
+    }
+    if start_byte > max_end {
+        return Ok(None);
+    }
+
+    // Fast linear-time path: `core` contains no internal `_` -> single literal run via Two-Way!
+    if core.iter().all(|t| matches!(t, LikeToken::Char(_))) {
+        let mut lit = String::with_capacity(core.len());
+        for tok in core {
+            if let LikeToken::Char(c) = tok {
+                lit.push(*c);
+            }
+        }
+        let Some(rel) = find_bytes(&text.as_bytes()[start_byte..max_end], lit.as_bytes()) else {
+            return Ok(None);
+        };
+        let mut after = start_byte + rel + lit.len();
+        for _ in 0..trail_ones {
+            let Some(ch) = text[after..].chars().next() else {
+                return Ok(None);
+            };
+            after += ch.len_utf8();
+        }
+        return Ok(Some(after));
+    }
+
+    // General internal-`_` segment: anchor on the longest literal run in `core` and poll cancel.
+    let mut best_run_start = 0usize;
+    let mut best_run_end = 0usize;
+    let mut run_start = 0usize;
+    while run_start < core.len() {
+        if matches!(core[run_start], LikeToken::Char(_)) {
+            let mut run_end = run_start + 1;
+            while run_end < core.len() && matches!(core[run_end], LikeToken::Char(_)) {
+                run_end += 1;
+            }
+            if run_end - run_start >= best_run_end - best_run_start {
+                best_run_start = run_start;
+                best_run_end = run_end;
+            }
+            run_start = run_end;
+        } else {
+            run_start += 1;
+        }
+    }
+    let mut anchor = String::with_capacity(best_run_end - best_run_start);
+    for tok in &core[best_run_start..best_run_end] {
+        if let LikeToken::Char(c) = tok {
+            anchor.push(*c);
+        }
+    }
+    let prefix_chars = best_run_start;
+    let mut steps = 0usize;
+    let mut search_from = start_byte;
+    while search_from < max_end {
+        steps += 1;
+        if (steps & 1023) == 0 {
+            check_cancel()?;
+        }
+        let Some(rel) = find_bytes(&text.as_bytes()[search_from..max_end], anchor.as_bytes())
+        else {
+            return Ok(None);
+        };
+        let anchor_byte = search_from + rel;
+        // Walk back `prefix_chars` characters from `anchor_byte` to find candidate core start.
+        let mut cand = anchor_byte;
+        let mut ok = true;
+        for _ in 0..prefix_chars {
+            if cand <= start_byte {
+                ok = false;
+                break;
+            }
+            let Some(ch) = text[start_byte..cand].chars().next_back() else {
+                ok = false;
+                break;
+            };
+            cand -= ch.len_utf8();
+        }
+        if ok && let Some(core_len) = match_token_segment_at(core, &text[cand..max_end]) {
+            let mut after = cand + core_len;
+            for _ in 0..trail_ones {
+                let Some(ch) = text[after..].chars().next() else {
+                    return Ok(None);
+                };
+                after += ch.len_utf8();
+            }
+            return Ok(Some(after));
+        }
+        let step = text[anchor_byte..].chars().next().map_or(1, char::len_utf8);
+        search_from = anchor_byte + step;
+    }
+    Ok(None)
+}
+
+fn match_tokens_cancellable(
+    p: &[LikeToken],
+    text: &str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+) -> Result<bool> {
+    let mut segments: Vec<&[LikeToken]> = p.split(|t| *t == LikeToken::Any).collect();
+    if segments.len() == 1 {
+        return Ok(match_token_segment_at(segments[0], text) == Some(text.len()));
+    }
+    let prefix = segments.remove(0);
+    let suffix = segments.pop().expect("at least 2 segments");
+    let Some(prefix_len) = match_token_segment_at(prefix, text) else {
+        return Ok(false);
+    };
+    let Some(mut rest) = strip_token_segment_suffix(suffix, &text[prefix_len..]) else {
+        return Ok(false);
+    };
+    for seg in segments {
+        check_cancel()?;
+        if seg.is_empty() {
+            continue;
+        }
+        match find_token_segment(seg, rest, check_cancel)? {
+            Some(after) => rest = &rest[after..],
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// A `LIKE` / `NOT LIKE` predicate pushed into a columnar scan so the scan can test stored
@@ -209,8 +383,103 @@ const fn has_zero_byte(v: u64) -> u64 {
     v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
 }
 
+/// Computes the maximal suffix `(pos, period)` of `needle` under either normal or reversed order
+/// for Crochemore-Perrin Two-Way substring search (`O(m)` time, `O(1)` space).
+fn maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
+    let mut ms: isize = -1;
+    let mut j: usize = 0;
+    let mut k: usize = 1;
+    let mut p: usize = 1;
+    while j + k < needle.len() {
+        let a = needle[j + k];
+        let b = needle[(ms + k as isize) as usize];
+        let less = if reverse { a > b } else { a < b };
+        if less {
+            j += k;
+            k = 1;
+            p = (j as isize - ms) as usize;
+        } else if a == b {
+            if k != p {
+                k += 1;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j as isize;
+            j = (ms + 1) as usize;
+            k = 1;
+            p = 1;
+        }
+    }
+    ((ms + 1) as usize, p)
+}
+
+/// Worst-case `O(n + m)` time, `O(1)` space Crochemore-Perrin Two-Way substring search.
+fn find_bytes_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let m = needle.len();
+    let n = haystack.len();
+    if m == 0 {
+        return Some(0);
+    }
+    if m > n {
+        return None;
+    }
+    let (l1, p1) = maximal_suffix(needle, false);
+    let (l2, p2) = maximal_suffix(needle, true);
+    let (ell, per) = if l1 >= l2 { (l1, p1) } else { (l2, p2) };
+
+    if needle[..ell] == needle[per..per + ell] {
+        let mut j = 0usize;
+        let mut memory = 0usize;
+        while j <= n - m {
+            let mut i = ell.max(memory);
+            while i < m && needle[i] == haystack[i + j] {
+                i += 1;
+            }
+            if i >= m {
+                let mut k = ell;
+                while k > memory && needle[k - 1] == haystack[k - 1 + j] {
+                    k -= 1;
+                }
+                if k <= memory {
+                    return Some(j);
+                }
+                j += per;
+                memory = m - per;
+            } else {
+                j += i - ell + 1;
+                memory = 0;
+            }
+        }
+    } else {
+        let q = ell.max(m - ell) + 1;
+        let mut j = 0usize;
+        while j <= n - m {
+            let mut i = ell;
+            while i < m && needle[i] == haystack[i + j] {
+                i += 1;
+            }
+            if i >= m {
+                let mut k = ell;
+                while k > 0 && needle[k - 1] == haystack[k - 1 + j] {
+                    k -= 1;
+                }
+                if k == 0 {
+                    return Some(j);
+                }
+                j += q;
+            } else {
+                j += i - ell + 1;
+            }
+        }
+    }
+    None
+}
+
 /// Finds the first occurrence of non-empty `needle` in `haystack` using 8-byte SWAR screening
-/// on the first (and last, when `needle.len() >= 2`) byte.
+/// with an automatic worst-case `O(n + m)` Crochemore-Perrin Two-Way fallback for adversarial
+/// inputs.
 #[inline]
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
@@ -244,6 +513,9 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let first_splat = u64::from_ne_bytes([first; 8]);
     let last_splat = u64::from_ne_bytes([last; 8]);
     let mid = &needle[1..last_off];
+    // Budget for SWAR false-positive verifications before switching to guaranteed O(n + m)
+    // Two-Way search.
+    let mut verify_budget = haystack.len().max(64);
     let mut i = 0usize;
     while i + 8 <= limit + 1 {
         let w1 = u64::from_le_bytes(haystack[i..i + 8].try_into().expect("8 bytes"));
@@ -259,16 +531,23 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             if mid.is_empty() || haystack[at + 1..at + last_off] == *mid {
                 return Some(at);
             }
+            if mid.len() >= verify_budget {
+                return find_bytes_two_way(&haystack[at + 1..], needle).map(|rel| at + 1 + rel);
+            }
+            verify_budget -= mid.len();
             hits &= hits - 1;
         }
         i += 8;
     }
     while i <= limit {
-        if haystack[i] == first
-            && haystack[i + last_off] == last
-            && (mid.is_empty() || haystack[i + 1..i + last_off] == *mid)
-        {
-            return Some(i);
+        if haystack[i] == first && haystack[i + last_off] == last {
+            if mid.is_empty() || haystack[i + 1..i + last_off] == *mid {
+                return Some(i);
+            }
+            if mid.len() >= verify_budget {
+                return find_bytes_two_way(&haystack[i + 1..], needle).map(|rel| i + 1 + rel);
+            }
+            verify_budget -= mid.len();
         }
         i += 1;
     }
@@ -307,5 +586,34 @@ mod tests {
         assert_eq!(LikePattern::new("%a%b%").single_substring(), None);
         assert_eq!(LikePattern::new("%a_b%").single_substring(), None);
         assert_eq!(LikePattern::new("%%").single_substring(), None);
+    }
+
+    #[test]
+    fn adversarial_like_patterns_finish_in_linear_time() {
+        let hay = "a".repeat(200_000);
+        let needle = format!("{}ba", "a".repeat(100_000));
+        assert_eq!(find_bytes(hay.as_bytes(), needle.as_bytes()), None);
+        let hay_hit = format!("{hay}ba");
+        assert_eq!(
+            find_bytes(hay_hit.as_bytes(), needle.as_bytes()),
+            Some(100_000)
+        );
+        // `_%` + long literal run must also stay linear via segment Two-Way matching.
+        let pat = LikePattern::new(&format!("_%{}b", "a".repeat(100_000)));
+        assert!(!pat.matches(&hay));
+        assert!(pat.matches(&format!("x{}b", "a".repeat(100_000))));
+        // Internal `_` segment polls cancellation cleanly.
+        let pat_internal = LikePattern::new(&format!("%{}b%", "aa_".repeat(32)));
+        let mut calls = 0usize;
+        let res = pat_internal.matches_with_cancel(&hay, &mut || {
+            calls += 1;
+            if calls >= 2 {
+                return Err(Error::QueryCancelled {
+                    reason: "test".to_owned(),
+                });
+            }
+            Ok(())
+        });
+        assert!(matches!(res, Err(Error::QueryCancelled { .. })));
     }
 }

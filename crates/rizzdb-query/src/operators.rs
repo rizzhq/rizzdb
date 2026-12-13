@@ -78,6 +78,7 @@ impl Operator for FilterProjectOp<'_> {
         let _t = profile::timer(Phase::FilterProject);
         let layout = Layout(&self.plan.needed);
         loop {
+            crate::budget::check_cancel()?;
             if self.remaining == Some(0) {
                 return Ok(None);
             }
@@ -235,6 +236,7 @@ impl Operator for TopKOp<'_> {
         let mut bound: Option<i64> = None;
 
         while let Some(batch) = next_input(&mut self.input)? {
+            crate::budget::check_cancel()?;
             self.batches += 1;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);
             profile::count(Counter::SortRows, sel.len() as u64);

@@ -233,6 +233,15 @@ fn try_compile_in_or_chain(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileSkip {
+    /// Subtree is an untyped `NULL` expression whose type can be supplied by a sibling hint.
+    NeedsNullHint,
+    /// Subtree uses an operation unsupported by the vectorized evaluator; retrying with a hint
+    /// cannot succeed.
+    Unsupported,
+}
+
 /// Compiles `expr` against the input batch schema `(cols, quals)`.
 /// Returns `None` if `expr` uses constructs not handled by the vectorized evaluator (e.g. scalar
 /// functions, `CAST`, mixed-type comparisons, or untyped `NULL`), so the caller falls back cleanly
@@ -242,7 +251,7 @@ pub(super) fn compile_expr(
     cols: &[(String, DataType)],
     quals: &[String],
 ) -> Option<CompiledExpr> {
-    compile_expr_hint(expr, cols, quals, None)
+    compile_expr_hint(expr, cols, quals, None).ok()
 }
 
 fn compile_expr_hint(
@@ -250,43 +259,46 @@ fn compile_expr_hint(
     cols: &[(String, DataType)],
     quals: &[String],
     null_hint: Option<DataType>,
-) -> Option<CompiledExpr> {
+) -> std::result::Result<CompiledExpr, CompileSkip> {
     match expr {
         SqlExpr::Column(c) => {
-            let idx = resolve_col_in_meta(c, cols, quals).ok()?;
-            Some(CompiledExpr::Col {
+            let idx = resolve_col_in_meta(c, cols, quals).map_err(|_| CompileSkip::Unsupported)?;
+            Ok(CompiledExpr::Col {
                 idx,
                 dt: cols[idx].1,
             })
         }
-        SqlExpr::Literal(Value::Null) => Some(CompiledExpr::Lit {
+        SqlExpr::Literal(Value::Null) => Ok(CompiledExpr::Lit {
             val: Value::Null,
-            dt: null_hint?,
+            dt: null_hint.ok_or(CompileSkip::NeedsNullHint)?,
         }),
-        SqlExpr::Literal(v) => Some(CompiledExpr::Lit {
+        SqlExpr::Literal(v) => Ok(CompiledExpr::Lit {
             val: v.clone(),
-            dt: literal_data_type(v)?,
+            dt: literal_data_type(v).ok_or(CompileSkip::Unsupported)?,
         }),
         SqlExpr::BinOp(op, a, b) => {
-            let lhs = compile_expr_hint(a, cols, quals, None);
-            let rhs = compile_expr_hint(b, cols, quals, None);
+            let lhs = compile_expr_hint(a, cols, quals, null_hint);
+            let rhs = match &lhs {
+                Ok(l) => compile_expr_hint(b, cols, quals, Some(l.data_type())),
+                Err(CompileSkip::NeedsNullHint) => compile_expr_hint(b, cols, quals, null_hint),
+                Err(CompileSkip::Unsupported) => return Err(CompileSkip::Unsupported),
+            };
             let (lhs, rhs) = match (lhs, rhs) {
-                (Some(l), Some(r)) => (l, r),
-                (Some(l), None) => {
-                    let r = compile_expr_hint(b, cols, quals, Some(l.data_type()))?;
-                    (l, r)
-                }
-                (None, Some(r)) => {
+                (Ok(l), Ok(r)) => (l, r),
+                (Err(CompileSkip::NeedsNullHint), Ok(r)) => {
                     let l = compile_expr_hint(a, cols, quals, Some(r.data_type()))?;
                     (l, r)
                 }
-                (None, None) => return None,
+                (Err(CompileSkip::NeedsNullHint), Err(CompileSkip::NeedsNullHint)) => {
+                    return Err(CompileSkip::NeedsNullHint);
+                }
+                _ => return Err(CompileSkip::Unsupported),
             };
             let dt = lhs.data_type();
             if dt != rhs.data_type() || !matches!(dt, DataType::Int64 | DataType::Float64) {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::BinOp {
+            Ok(CompiledExpr::BinOp {
                 op: *op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -297,27 +309,30 @@ fn compile_expr_hint(
             let inner = compile_expr_hint(a, cols, quals, null_hint)?;
             let dt = inner.data_type();
             if !matches!(dt, DataType::Int64 | DataType::Float64) {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::Neg {
+            Ok(CompiledExpr::Neg {
                 expr: Box::new(inner),
                 dt,
             })
         }
         SqlExpr::Cmp(op, a, b) => {
             let lhs = compile_expr_hint(a, cols, quals, None);
-            let rhs = compile_expr_hint(b, cols, quals, None);
+            let rhs = match &lhs {
+                Ok(l) => compile_expr_hint(b, cols, quals, Some(l.data_type())),
+                Err(CompileSkip::NeedsNullHint) => compile_expr_hint(b, cols, quals, None),
+                Err(CompileSkip::Unsupported) => return Err(CompileSkip::Unsupported),
+            };
             let (lhs, rhs) = match (lhs, rhs) {
-                (Some(l), Some(r)) => (l, r),
-                (Some(l), None) => {
-                    let r = compile_expr_hint(b, cols, quals, Some(l.data_type()))?;
-                    (l, r)
-                }
-                (None, Some(r)) => {
+                (Ok(l), Ok(r)) => (l, r),
+                (Err(CompileSkip::NeedsNullHint), Ok(r)) => {
                     let l = compile_expr_hint(a, cols, quals, Some(r.data_type()))?;
                     (l, r)
                 }
-                (None, None) => return None,
+                (Err(CompileSkip::NeedsNullHint), Err(CompileSkip::NeedsNullHint)) => {
+                    return Err(CompileSkip::Unsupported);
+                }
+                _ => return Err(CompileSkip::Unsupported),
             };
             let ldt = lhs.data_type();
             let rdt = rhs.data_type();
@@ -331,9 +346,9 @@ fn compile_expr_hint(
                         | DataType::Bytes
                 )
             {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::Cmp {
+            Ok(CompiledExpr::Cmp {
                 op: *op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -343,31 +358,31 @@ fn compile_expr_hint(
             let lhs = compile_expr_hint(a, cols, quals, Some(DataType::Bool))?;
             let rhs = compile_expr_hint(b, cols, quals, Some(DataType::Bool))?;
             if lhs.data_type() != DataType::Bool || rhs.data_type() != DataType::Bool {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::And(Box::new(lhs), Box::new(rhs)))
+            Ok(CompiledExpr::And(Box::new(lhs), Box::new(rhs)))
         }
         SqlExpr::Or(a, b) => {
             if let Some(in_chain) = try_compile_in_or_chain(expr, cols, quals) {
-                return Some(in_chain);
+                return Ok(in_chain);
             }
             let lhs = compile_expr_hint(a, cols, quals, Some(DataType::Bool))?;
             let rhs = compile_expr_hint(b, cols, quals, Some(DataType::Bool))?;
             if lhs.data_type() != DataType::Bool || rhs.data_type() != DataType::Bool {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::Or(Box::new(lhs), Box::new(rhs)))
+            Ok(CompiledExpr::Or(Box::new(lhs), Box::new(rhs)))
         }
         SqlExpr::Not(a) => {
             let inner = compile_expr_hint(a, cols, quals, Some(DataType::Bool))?;
             if inner.data_type() != DataType::Bool {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::Not(Box::new(inner)))
+            Ok(CompiledExpr::Not(Box::new(inner)))
         }
         SqlExpr::IsNull(a) => {
             let inner = compile_expr_hint(a, cols, quals, Some(DataType::Int64))?;
-            Some(CompiledExpr::IsNull(Box::new(inner)))
+            Ok(CompiledExpr::IsNull(Box::new(inner)))
         }
         SqlExpr::Like {
             expr: subj,
@@ -375,13 +390,13 @@ fn compile_expr_hint(
             negated,
         } => {
             let SqlExpr::Literal(Value::Text(pat)) = pattern.as_ref() else {
-                return None;
+                return Err(CompileSkip::Unsupported);
             };
             let inner = compile_expr_hint(subj, cols, quals, Some(DataType::Text))?;
             if inner.data_type() != DataType::Text {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
-            Some(CompiledExpr::LikeConst {
+            Ok(CompiledExpr::LikeConst {
                 expr: Box::new(inner),
                 pattern: Arc::clone(pat),
                 negated: *negated,
@@ -406,7 +421,7 @@ fn compile_expr_hint(
         | SqlExpr::InSubquery { .. }
         | SqlExpr::InSet { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => None,
+        | SqlExpr::ScalarSubquery(_) => Err(CompileSkip::Unsupported),
     }
 }
 
@@ -417,13 +432,13 @@ fn compile_case(
     cols: &[(String, DataType)],
     quals: &[String],
     null_hint: Option<DataType>,
-) -> Option<CompiledExpr> {
+) -> std::result::Result<CompiledExpr, CompileSkip> {
     if branches.is_empty() {
         return match else_expr {
             Some(e) => compile_expr_hint(e, cols, quals, null_hint),
-            None => Some(CompiledExpr::Lit {
+            None => Ok(CompiledExpr::Lit {
                 val: Value::Null,
-                dt: null_hint?,
+                dt: null_hint.ok_or(CompileSkip::NeedsNullHint)?,
             }),
         };
     }
@@ -453,7 +468,7 @@ fn compile_case(
                 _ => None,
             };
             if let Some(else_val) = else_ok {
-                return Some(CompiledExpr::CaseTextToIntLut {
+                return Ok(CompiledExpr::CaseTextToIntLut {
                     col,
                     entries,
                     else_val,
@@ -527,7 +542,7 @@ fn compile_case(
                 _ => None,
             };
             if let Some(else_val) = else_ok {
-                return Some(CompiledExpr::CaseIntBands {
+                return Ok(CompiledExpr::CaseIntBands {
                     col,
                     bands,
                     else_val,
@@ -536,62 +551,82 @@ fn compile_case(
         }
     }
 
-    // Infer the result DataType across all non-NULL THEN and ELSE expressions.
-    let mut res_dt: Option<DataType> = None;
+    // Compile THEN and ELSE expressions in one pass, keeping already-compiled branches and only
+    // deferring `NeedsNullHint` slots until the common result type is known.
+    let mut res_dt: Option<DataType> = null_hint;
+    let mut pre_thens: Vec<Option<CompiledExpr>> = Vec::with_capacity(branches.len());
     for (_, t) in branches {
-        if let Some(ct) = compile_expr_hint(t, cols, quals, None) {
-            let dt = ct.data_type();
-            match res_dt {
-                None => res_dt = Some(dt),
-                Some(prev) if prev == dt => {}
-                _ => return None,
+        match compile_expr_hint(t, cols, quals, res_dt) {
+            Ok(ct) => {
+                let dt = ct.data_type();
+                match res_dt {
+                    None => res_dt = Some(dt),
+                    Some(prev) if prev == dt => {}
+                    _ => return Err(CompileSkip::Unsupported),
+                }
+                pre_thens.push(Some(ct));
             }
+            Err(CompileSkip::NeedsNullHint) => pre_thens.push(None),
+            Err(CompileSkip::Unsupported) => return Err(CompileSkip::Unsupported),
         }
     }
-    if let Some(e) = else_expr
-        && let Some(ce) = compile_expr_hint(e, cols, quals, None)
-    {
-        let dt = ce.data_type();
-        match res_dt {
-            None => res_dt = Some(dt),
-            Some(prev) if prev == dt => {}
-            _ => return None,
-        }
-    }
-    let dt = res_dt.or(null_hint)?;
+    let pre_else = match else_expr {
+        Some(e) => match compile_expr_hint(e, cols, quals, res_dt) {
+            Ok(ce) => {
+                let dt = ce.data_type();
+                match res_dt {
+                    None => res_dt = Some(dt),
+                    Some(prev) if prev == dt => {}
+                    _ => return Err(CompileSkip::Unsupported),
+                }
+                Some(Some(ce))
+            }
+            Err(CompileSkip::NeedsNullHint) => Some(None),
+            Err(CompileSkip::Unsupported) => return Err(CompileSkip::Unsupported),
+        },
+        None => None,
+    };
+    let dt = res_dt.ok_or(CompileSkip::NeedsNullHint)?;
     if !matches!(
         dt,
         DataType::Int64 | DataType::Float64 | DataType::Bool | DataType::Text | DataType::Bytes
     ) {
-        return None;
+        return Err(CompileSkip::Unsupported);
     }
 
-    let compiled_else = match else_expr {
-        Some(e) => {
+    let compiled_else = match (else_expr, pre_else) {
+        (Some(_), Some(Some(ce))) => Some(Box::new(ce)),
+        (Some(e), Some(None)) => {
             let ce = compile_expr_hint(e, cols, quals, Some(dt))?;
             if ce.data_type() != dt {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
             Some(Box::new(ce))
         }
-        None => None,
+        _ => None,
     };
 
     match operand {
         None => {
             let mut compiled_branches = Vec::with_capacity(branches.len());
-            for (w, t) in branches {
+            for ((w, t), pre) in branches.iter().zip(pre_thens) {
                 let cw = compile_expr_hint(w, cols, quals, Some(DataType::Bool))?;
                 if cw.data_type() != DataType::Bool {
-                    return None;
+                    return Err(CompileSkip::Unsupported);
                 }
-                let ct = compile_expr_hint(t, cols, quals, Some(dt))?;
-                if ct.data_type() != dt {
-                    return None;
-                }
+                let ct = match pre {
+                    Some(ct) => ct,
+                    None => {
+                        let ct = compile_expr_hint(t, cols, quals, Some(dt))?;
+                        if ct.data_type() != dt {
+                            return Err(CompileSkip::Unsupported);
+                        }
+                        ct
+                    }
+                };
                 compiled_branches.push((cw, ct));
             }
-            Some(CompiledExpr::CaseCond {
+            Ok(CompiledExpr::CaseCond {
                 branches: compiled_branches,
                 else_expr: compiled_else,
                 dt,
@@ -608,21 +643,27 @@ fn compile_case(
                     | DataType::Text
                     | DataType::Bytes
             ) {
-                return None;
+                return Err(CompileSkip::Unsupported);
             }
             let mut compiled_branches = Vec::with_capacity(branches.len());
-            for (w, t) in branches {
+            for ((w, t), pre) in branches.iter().zip(pre_thens) {
                 let cw = compile_expr_hint(w, cols, quals, Some(op_dt))?;
                 if cw.data_type() != op_dt {
-                    return None;
+                    return Err(CompileSkip::Unsupported);
                 }
-                let ct = compile_expr_hint(t, cols, quals, Some(dt))?;
-                if ct.data_type() != dt {
-                    return None;
-                }
+                let ct = match pre {
+                    Some(ct) => ct,
+                    None => {
+                        let ct = compile_expr_hint(t, cols, quals, Some(dt))?;
+                        if ct.data_type() != dt {
+                            return Err(CompileSkip::Unsupported);
+                        }
+                        ct
+                    }
+                };
                 compiled_branches.push((cw, ct));
             }
-            Some(CompiledExpr::CaseSimple {
+            Ok(CompiledExpr::CaseSimple {
                 operand: Box::new(cop),
                 branches: compiled_branches,
                 else_expr: compiled_else,

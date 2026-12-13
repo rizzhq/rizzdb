@@ -28,6 +28,22 @@ pub const MAX_EXPR_DEPTH: usize = 64;
 /// Maximum number of operators in one unparenthesised chain of `+ -` or of `* /`.
 pub const MAX_ARITH_CHAIN: usize = 256;
 
+/// Maximum cumulative expression tree height across nested parentheses and left-deep operator
+/// chains. Prevents deeply nested chains from overflowing the call stack during recursive walks.
+pub const MAX_TREE_DEPTH: usize = 257;
+
+fn balanced_extra_depth(n: usize) -> usize {
+    if n <= 1 {
+        0
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()) as usize
+    }
+}
+
+/// Maximum number of columns allowed in a single table, scope, or `SELECT` projection (matches
+/// PostgreSQL's `MaxTupleAttributeNumber` and guarantees column counts fit in `i16`/`u16`).
+pub const MAX_COLUMNS: usize = 1_600;
+
 /// Maximum total AST expression nodes accepted in a single SQL statement.
 /// Prevents pathological inputs from amplifying memory during parsing or evaluation
 /// while still admitting legitimate wide `IN (...)` / `OR` lists (up to ~20k items).
@@ -712,6 +728,7 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
         spans,
         pos: 0,
         depth: 0,
+        last_height: 0,
         nodes: 0,
     };
     let stmt = p.parse_statement()?;
@@ -734,6 +751,7 @@ pub fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
         spans,
         pos: 0,
         depth: 0,
+        last_height: 0,
         nodes: 0,
     };
     let expr = p.parse_expr()?;
@@ -749,6 +767,8 @@ struct Parser<'a> {
     spans: Vec<(usize, usize)>,
     pos: usize,
     depth: usize,
+    /// Exact AST height of the most recently parsed `SqlExpr` subtree.
+    last_height: usize,
     nodes: usize,
 }
 
@@ -1036,33 +1056,35 @@ impl<'a> Parser<'a> {
             self.expect_kw("BY")?;
             loop {
                 let expr = self.parse_expr()?;
-                let target = match expr {
-                    SqlExpr::Column(col) => OrderTarget::Col(col),
+                let target = match &expr {
+                    SqlExpr::Column(col) => OrderTarget::Col(col.clone()),
                     SqlExpr::Literal(Value::Int64(n)) => {
-                        if n < 1 {
+                        if *n < 1 {
                             return Err(
                                 self.err(format!("ORDER BY position {n} is not in select list"))
                             );
                         }
-                        let pos = usize::try_from(n)
+                        let pos = usize::try_from(*n)
                             .map_err(|_| self.err("ORDER BY position out of range"))?;
                         OrderTarget::Ordinal(pos)
                     }
-                    SqlExpr::Agg { func, arg: None } => OrderTarget::Agg { func, col: None },
+                    SqlExpr::Agg { func, arg: None } => OrderTarget::Agg {
+                        func: *func,
+                        col: None,
+                    },
                     SqlExpr::Agg {
                         func,
                         arg: Some(inner),
-                    } => match *inner {
-                        SqlExpr::Column(col) => OrderTarget::Agg {
-                            func,
-                            col: Some(col),
-                        },
-                        other => OrderTarget::Expr(SqlExpr::Agg {
-                            func,
-                            arg: Some(Box::new(other)),
-                        }),
-                    },
-                    other => OrderTarget::Expr(other),
+                    } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
+                        let SqlExpr::Column(col) = inner.as_ref() else {
+                            unreachable!();
+                        };
+                        OrderTarget::Agg {
+                            func: *func,
+                            col: Some(col.clone()),
+                        }
+                    }
+                    _ => OrderTarget::Expr(expr),
                 };
                 let is_desc = if self.eat_kw("DESC") {
                     true
@@ -1324,31 +1346,30 @@ impl<'a> Parser<'a> {
         }
         let expr = self.parse_expr()?;
         let alias = self.parse_optional_alias()?;
-        match expr {
-            SqlExpr::Column(col) => Ok(SelectItem::Column { col, alias }),
+        match &expr {
+            SqlExpr::Column(col) => Ok(SelectItem::Column {
+                col: col.clone(),
+                alias,
+            }),
             SqlExpr::Agg { func, arg: None } => Ok(SelectItem::Agg {
-                func,
+                func: *func,
                 col: None,
                 alias,
             }),
             SqlExpr::Agg {
                 func,
                 arg: Some(inner),
-            } => match *inner {
-                SqlExpr::Column(col) => Ok(SelectItem::Agg {
-                    func,
-                    col: Some(col),
+            } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
+                let SqlExpr::Column(col) = inner.as_ref() else {
+                    unreachable!();
+                };
+                Ok(SelectItem::Agg {
+                    func: *func,
+                    col: Some(col.clone()),
                     alias,
-                }),
-                other => Ok(SelectItem::Expr {
-                    expr: SqlExpr::Agg {
-                        func,
-                        arg: Some(Box::new(other)),
-                    },
-                    alias,
-                }),
-            },
-            other => Ok(SelectItem::Expr { expr: other, alias }),
+                })
+            }
+            _ => Ok(SelectItem::Expr { expr, alias }),
         }
     }
 
@@ -2282,24 +2303,36 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Arithmetic is not associative (overflow, floats), so a chain of operators stays the
-    /// left-deep tree it reads as, and its length is capped like nesting is: each operator is
-    /// one level for every recursive pass over the expression.
-    fn check_chain(&self, operators: usize) -> Result<()> {
+    /// Records the AST height `h` of the expression just constructed and rejects any tree taller
+    /// than `MAX_TREE_DEPTH`, preventing stack overflow during recursive walks and drops.
+    fn check_height(&mut self, h: usize) -> Result<()> {
+        if h > MAX_TREE_DEPTH {
+            return Err(self.err(format!(
+                "expression height exceeds maximum depth of {MAX_TREE_DEPTH}"
+            )));
+        }
+        self.last_height = h;
+        Ok(())
+    }
+
+    fn enter_chain_step(&mut self, operators: usize) -> Result<()> {
         if operators > MAX_ARITH_CHAIN {
             return Err(self.err(format!(
                 "an arithmetic expression chains more than {MAX_ARITH_CHAIN} operators"
             )));
         }
-        Ok(())
+        self.bump_nodes(1)
     }
 
     fn parse_or(&mut self) -> Result<SqlExpr> {
         let mut parts = vec![self.parse_and()?];
+        let mut max_h = self.last_height;
         while self.eat_kw("OR") {
             self.bump_nodes(1)?;
             parts.push(self.parse_and()?);
+            max_h = max_h.max(self.last_height);
         }
+        self.check_height(max_h + balanced_extra_depth(parts.len()))?;
         Ok(balanced(parts, &|a, b| {
             SqlExpr::Or(Box::new(a), Box::new(b))
         }))
@@ -2307,10 +2340,13 @@ impl<'a> Parser<'a> {
 
     fn parse_and(&mut self) -> Result<SqlExpr> {
         let mut parts = vec![self.parse_not()?];
+        let mut max_h = self.last_height;
         while self.eat_kw("AND") {
             self.bump_nodes(1)?;
             parts.push(self.parse_not()?);
+            max_h = max_h.max(self.last_height);
         }
+        self.check_height(max_h + balanced_extra_depth(parts.len()))?;
         Ok(balanced(parts, &|a, b| {
             SqlExpr::And(Box::new(a), Box::new(b))
         }))
@@ -2321,7 +2357,9 @@ impl<'a> Parser<'a> {
             self.enter_depth()?;
             let inner = self.parse_not();
             self.depth -= 1;
-            Ok(SqlExpr::Not(Box::new(inner?)))
+            let inner = inner?;
+            self.check_height(self.last_height + 1)?;
+            Ok(SqlExpr::Not(Box::new(inner)))
         } else {
             self.parse_cmp()
         }
@@ -2361,10 +2399,12 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_cmp_tail(&mut self, lhs: SqlExpr) -> Result<SqlExpr> {
+        let lhs_h = self.last_height;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             if self.eat_kw("NULL") {
                 self.bump_nodes(1)?;
+                self.check_height(lhs_h + 1 + usize::from(negated))?;
                 let is_null = SqlExpr::IsNull(Box::new(lhs));
                 return Ok(if negated {
                     SqlExpr::Not(Box::new(is_null))
@@ -2374,6 +2414,7 @@ impl<'a> Parser<'a> {
             }
             if self.eat_kw("TRUE") {
                 self.bump_nodes(1)?;
+                self.check_height(lhs_h + 1)?;
                 return Ok(SqlExpr::Func {
                     name: if negated {
                         "PG_IS_NOT_TRUE"
@@ -2386,6 +2427,7 @@ impl<'a> Parser<'a> {
             }
             if self.eat_kw("FALSE") {
                 self.bump_nodes(1)?;
+                self.check_height(lhs_h + 1)?;
                 return Ok(SqlExpr::Func {
                     name: if negated {
                         "PG_IS_NOT_FALSE"
@@ -2397,6 +2439,7 @@ impl<'a> Parser<'a> {
                 });
             }
             if self.eat_kw("UNKNOWN") {
+                self.check_height(lhs_h + 1 + usize::from(negated))?;
                 let is_null = SqlExpr::IsNull(Box::new(lhs));
                 return Ok(if negated {
                     SqlExpr::Not(Box::new(is_null))
@@ -2407,6 +2450,7 @@ impl<'a> Parser<'a> {
             if self.eat_kw("DISTINCT") {
                 self.expect_kw("FROM")?;
                 let rhs = self.parse_concat()?;
+                self.check_height(lhs_h.max(self.last_height) + 1)?;
                 return Ok(SqlExpr::Func {
                     name: if negated {
                         "IS_NOT_DISTINCT_FROM"
@@ -2435,34 +2479,38 @@ impl<'a> Parser<'a> {
         {
             self.pos += 1;
             if self.eat_kw("BETWEEN") {
-                return self.parse_between(lhs, true);
+                return self.parse_between(lhs, lhs_h, true);
             }
             if self.eat_kw("IN") {
-                return self.parse_in_list(lhs, true);
+                return self.parse_in_list(lhs, lhs_h, true);
             }
             if self.eat_kw("LIKE") {
                 let pattern = self.parse_concat()?;
-                return self.finish_like(lhs, pattern, false, true);
+                let pat_h = self.last_height;
+                return self.finish_like(lhs, lhs_h, pattern, pat_h, false, true);
             }
             if self.eat_kw("ILIKE") {
                 let pattern = self.parse_concat()?;
-                return self.finish_like(lhs, pattern, true, true);
+                let pat_h = self.last_height;
+                return self.finish_like(lhs, lhs_h, pattern, pat_h, true, true);
             }
             unreachable!("guarded by peek_next");
         }
         if self.eat_kw("BETWEEN") {
-            return self.parse_between(lhs, false);
+            return self.parse_between(lhs, lhs_h, false);
         }
         if self.eat_kw("IN") {
-            return self.parse_in_list(lhs, false);
+            return self.parse_in_list(lhs, lhs_h, false);
         }
         if self.eat_kw("LIKE") {
             let pattern = self.parse_concat()?;
-            return self.finish_like(lhs, pattern, false, false);
+            let pat_h = self.last_height;
+            return self.finish_like(lhs, lhs_h, pattern, pat_h, false, false);
         }
         if self.eat_kw("ILIKE") {
             let pattern = self.parse_concat()?;
-            return self.finish_like(lhs, pattern, true, false);
+            let pat_h = self.last_height;
+            return self.finish_like(lhs, lhs_h, pattern, pat_h, true, false);
         }
         // PostgreSQL schema-qualified operator syntax: `expr OPERATOR(pg_catalog.~) pattern`.
         if self.eat_kw("OPERATOR") {
@@ -2473,6 +2521,12 @@ impl<'a> Parser<'a> {
             let op_tok = self.bump();
             self.expect(&Token::RParen)?;
             let rhs = self.parse_concat()?;
+            let extra = if matches!(op_tok, Some(Token::NotTilde | Token::NotTildeStar)) {
+                2
+            } else {
+                1
+            };
+            self.check_height(lhs_h.max(self.last_height) + extra)?;
             return self.build_pg_operator(lhs, op_tok, rhs);
         }
         if matches!(
@@ -2481,6 +2535,12 @@ impl<'a> Parser<'a> {
         ) {
             let op_tok = self.bump();
             let rhs = self.parse_concat()?;
+            let extra = if matches!(op_tok, Some(Token::NotTilde | Token::NotTildeStar)) {
+                2
+            } else {
+                1
+            };
+            self.check_height(lhs_h.max(self.last_height) + extra)?;
             return self.build_pg_operator(lhs, op_tok, rhs);
         }
         let op = match self.peek() {
@@ -2501,11 +2561,13 @@ impl<'a> Parser<'a> {
                 if !is_all {
                     let _ = self.bump(); // ANY or SOME
                 }
-                return self.parse_quantified_cmp(lhs, op, is_all);
+                return self.parse_quantified_cmp(lhs, lhs_h, op, is_all);
             }
             let rhs = self.parse_concat()?;
+            self.check_height(lhs_h.max(self.last_height) + 1)?;
             Ok(SqlExpr::Cmp(op, Box::new(lhs), Box::new(rhs)))
         } else {
+            self.last_height = lhs_h;
             Ok(lhs)
         }
     }
@@ -2513,12 +2575,17 @@ impl<'a> Parser<'a> {
     fn finish_like(
         &mut self,
         lhs: SqlExpr,
+        lhs_h: usize,
         pattern: SqlExpr,
+        pat_h: usize,
         case_insensitive: bool,
         negated: bool,
     ) -> Result<SqlExpr> {
+        let mut max_h = lhs_h.max(pat_h);
         if self.eat_kw("ESCAPE") {
             let esc = self.parse_concat()?;
+            max_h = max_h.max(self.last_height);
+            self.check_height(max_h + 1 + usize::from(negated))?;
             let func = SqlExpr::Func {
                 name: if case_insensitive {
                     "PG_ILIKE_ESCAPE"
@@ -2539,6 +2606,7 @@ impl<'a> Parser<'a> {
             SqlExpr::Literal(Value::Text(s)) if !s.contains('\\')
         );
         if !plain_literal {
+            self.check_height(max_h + 1 + usize::from(negated))?;
             let func = SqlExpr::Func {
                 name: if case_insensitive {
                     "PG_ILIKE_ESCAPE"
@@ -2555,6 +2623,7 @@ impl<'a> Parser<'a> {
             });
         }
         if case_insensitive {
+            self.check_height(max_h + 2)?;
             Ok(SqlExpr::Like {
                 expr: Box::new(SqlExpr::Func {
                     name: "LOWER".to_owned(),
@@ -2567,6 +2636,7 @@ impl<'a> Parser<'a> {
                 negated,
             })
         } else {
+            self.check_height(max_h + 1)?;
             Ok(SqlExpr::Like {
                 expr: Box::new(lhs),
                 pattern: Box::new(pattern),
@@ -2608,11 +2678,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_quantified_cmp(&mut self, lhs: SqlExpr, op: CmpOp, is_all: bool) -> Result<SqlExpr> {
+    fn parse_quantified_cmp(
+        &mut self,
+        lhs: SqlExpr,
+        lhs_h: usize,
+        op: CmpOp,
+        is_all: bool,
+    ) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
         if self.is_kw("SELECT") || self.is_kw("WITH") {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
+            self.check_height(lhs_h + 1)?;
             if op == CmpOp::Eq && !is_all {
                 return Ok(SqlExpr::InSubquery {
                     expr: Box::new(lhs),
@@ -2632,9 +2709,11 @@ impl<'a> Parser<'a> {
         if self.eat_kw("ARRAY") {
             self.expect(&Token::LBracket)?;
             let mut elems = Vec::new();
+            let mut max_h = lhs_h;
             if self.peek() != Some(&Token::RBracket) {
                 loop {
                     let elem = self.parse_expr()?;
+                    max_h = max_h.max(self.last_height);
                     self.bump_nodes(1)?;
                     elems.push(elem);
                     if !self.consume_if(&Token::Comma) {
@@ -2652,10 +2731,12 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RParen)?;
             if elems.is_empty() {
+                self.last_height = 1;
                 return Ok(SqlExpr::Literal(Value::Bool(is_all)));
             }
             if is_leaf_expr(&lhs) {
                 self.bump_nodes(elems.len())?;
+                self.check_height(max_h + 1 + balanced_extra_depth(elems.len()))?;
                 let items: Vec<SqlExpr> = elems
                     .into_iter()
                     .map(|elem| SqlExpr::Cmp(op, Box::new(lhs.clone()), Box::new(elem)))
@@ -2666,6 +2747,7 @@ impl<'a> Parser<'a> {
                     balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)))
                 });
             }
+            self.check_height(max_h + 1)?;
             let mut args = Vec::with_capacity(elems.len() + 2);
             args.push(SqlExpr::Literal(Value::text(cmp_op_tag(op))));
             args.push(lhs);
@@ -2682,6 +2764,7 @@ impl<'a> Parser<'a> {
         }
         let rhs = self.parse_expr()?;
         self.expect(&Token::RParen)?;
+        self.check_height(lhs_h.max(self.last_height) + 1)?;
         Ok(SqlExpr::Func {
             name: if is_all {
                 "PG_CMP_ALL_ARRAY"
@@ -2693,12 +2776,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_between(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
+    fn parse_between(&mut self, lhs: SqlExpr, lhs_h: usize, negated: bool) -> Result<SqlExpr> {
         let low = self.parse_concat()?;
+        let low_h = self.last_height;
         self.expect_kw("AND")?;
         let high = self.parse_concat()?;
+        let max_h = lhs_h.max(low_h).max(self.last_height);
         let pred = if is_leaf_expr(&lhs) {
             self.bump_nodes(3)?;
+            self.check_height(max_h + 2 + usize::from(negated))?;
             SqlExpr::And(
                 Box::new(SqlExpr::Cmp(
                     CmpOp::Ge,
@@ -2709,6 +2795,7 @@ impl<'a> Parser<'a> {
             )
         } else {
             self.bump_nodes(1)?;
+            self.check_height(max_h + 1 + usize::from(negated))?;
             SqlExpr::Func {
                 name: "PG_BETWEEN".to_owned(),
                 args: vec![lhs, low, high],
@@ -2721,11 +2808,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_in_list(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
+    fn parse_in_list(&mut self, lhs: SqlExpr, lhs_h: usize, negated: bool) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
         if self.is_kw("SELECT") || self.is_kw("WITH") {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
+            self.check_height(lhs_h + 1)?;
             return Ok(SqlExpr::InSubquery {
                 expr: Box::new(lhs),
                 subquery: Box::new(sub),
@@ -2736,8 +2824,10 @@ impl<'a> Parser<'a> {
             return Err(self.err("empty IN (...) list is not supported"));
         }
         let mut elems = Vec::new();
+        let mut max_h = lhs_h;
         loop {
             let item = self.parse_concat()?;
+            max_h = max_h.max(self.last_height);
             self.bump_nodes(1)?;
             elems.push(item);
             if !self.consume_if(&Token::Comma) {
@@ -2747,12 +2837,16 @@ impl<'a> Parser<'a> {
         self.expect(&Token::RParen)?;
         let expr = if is_leaf_expr(&lhs) {
             self.bump_nodes(elems.len())?;
+            self.check_height(
+                max_h + 1 + balanced_extra_depth(elems.len()) + usize::from(negated),
+            )?;
             let items: Vec<SqlExpr> = elems
                 .into_iter()
                 .map(|item| SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs.clone()), Box::new(item)))
                 .collect();
             balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)))
         } else {
+            self.check_height(max_h + 1 + usize::from(negated))?;
             let mut args = Vec::with_capacity(elems.len() + 1);
             args.push(lhs);
             args.extend(elems);
@@ -2770,21 +2864,26 @@ impl<'a> Parser<'a> {
 
     fn parse_concat(&mut self) -> Result<SqlExpr> {
         let mut lhs = self.parse_additive()?;
+        let mut lhs_h = self.last_height;
         let mut chain = 0usize;
         while self.consume_if(&Token::Concat) {
             chain += 1;
-            self.check_chain(chain)?;
+            self.enter_chain_step(chain)?;
             let rhs = self.parse_additive()?;
+            lhs_h = lhs_h.max(self.last_height) + 1;
+            self.check_height(lhs_h)?;
             lhs = SqlExpr::Func {
                 name: "CONCAT_OP".to_owned(),
                 args: vec![lhs, rhs],
             };
         }
+        self.last_height = lhs_h;
         Ok(lhs)
     }
 
     fn parse_additive(&mut self) -> Result<SqlExpr> {
         let mut lhs = self.parse_multiplicative()?;
+        let mut lhs_h = self.last_height;
         let mut chain = 0usize;
         loop {
             let op = match self.peek() {
@@ -2797,15 +2896,19 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             chain += 1;
-            self.check_chain(chain)?;
+            self.enter_chain_step(chain)?;
             let rhs = self.parse_multiplicative()?;
+            lhs_h = lhs_h.max(self.last_height) + 1;
+            self.check_height(lhs_h)?;
             lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
         }
+        self.last_height = lhs_h;
         Ok(lhs)
     }
 
     fn parse_multiplicative(&mut self) -> Result<SqlExpr> {
         let mut lhs = self.parse_unary()?;
+        let mut lhs_h = self.last_height;
         let mut chain = 0usize;
         loop {
             let op = match self.peek() {
@@ -2819,10 +2922,13 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             chain += 1;
-            self.check_chain(chain)?;
+            self.enter_chain_step(chain)?;
             let rhs = self.parse_unary()?;
+            lhs_h = lhs_h.max(self.last_height) + 1;
+            self.check_height(lhs_h)?;
             lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
         }
+        self.last_height = lhs_h;
         Ok(lhs)
     }
 
@@ -2837,7 +2943,9 @@ impl<'a> Parser<'a> {
             self.enter_depth()?;
             let inner = self.parse_unary();
             self.depth -= 1;
-            return Ok(SqlExpr::Neg(Box::new(inner?)));
+            let inner = inner?;
+            self.check_height(self.last_height + 1)?;
+            return Ok(SqlExpr::Neg(Box::new(inner)));
         }
         self.parse_postfix()
     }
@@ -2867,13 +2975,16 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let data_type = self.parse_data_type()?;
         if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+            self.last_height = 1;
             Ok(Some(SqlExpr::Literal(val)))
         } else if data_type == DataType::Float64 {
+            self.last_height = 1;
             Ok(Some(SqlExpr::Literal(Value::float(
                 self.parse_finite_f64(&dec)?,
             ))))
         } else {
             self.pos = save;
+            self.last_height = 1;
             Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)))
         }
     }
@@ -2904,6 +3015,7 @@ impl<'a> Parser<'a> {
     fn parse_json_key(&mut self) -> Result<SqlExpr> {
         if self.consume_if(&Token::Minus) {
             let expr = self.parse_primary()?;
+            self.check_height(self.last_height + 1)?;
             return Ok(SqlExpr::Neg(Box::new(expr)));
         }
         let _ = self.consume_if(&Token::Plus);
@@ -2914,9 +3026,12 @@ impl<'a> Parser<'a> {
     fn parse_position(&mut self) -> Result<SqlExpr> {
         self.pos += 2; // consume POSITION and '('
         let sub = self.parse_concat()?;
+        let sub_h = self.last_height;
         self.expect_kw("IN")?;
         let haystack = self.parse_expr()?;
+        let h = sub_h.max(self.last_height) + 1;
         self.expect(&Token::RParen)?;
+        self.check_height(h)?;
         Ok(SqlExpr::Func {
             name: "POSITION".to_owned(),
             args: vec![sub, haystack],
@@ -2925,21 +3040,28 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_postfix_tail(&mut self, mut lhs: SqlExpr) -> Result<SqlExpr> {
+        let mut lhs_h = self.last_height;
         let mut chain = 0usize;
         loop {
             if self.consume_if(&Token::Arrow) {
                 chain += 1;
-                self.check_chain(chain)?;
+                self.enter_chain_step(chain)?;
                 let key = self.parse_json_key()?;
+                lhs_h = lhs_h.max(self.last_height) + 1;
+                self.check_height(lhs_h)?;
                 lhs = fuse_json_step(lhs, key, "JSON_EXTRACT");
             } else if self.consume_if(&Token::ArrowText) {
                 chain += 1;
-                self.check_chain(chain)?;
+                self.enter_chain_step(chain)?;
                 let key = self.parse_json_key()?;
+                lhs_h = lhs_h.max(self.last_height) + 1;
+                self.check_height(lhs_h)?;
                 lhs = fuse_json_step(lhs, key, "JSON_TEXT");
             } else if self.consume_if(&Token::DoubleColon) {
                 chain += 1;
-                self.check_chain(chain)?;
+                self.enter_chain_step(chain)?;
+                lhs_h += 1;
+                self.check_height(lhs_h)?;
                 let is_regclass = (self.is_kw("REGCLASS")
                     && self.peek_next() != Some(&Token::LBracket))
                     || (self.is_kw("PG_CATALOG")
@@ -2991,8 +3113,10 @@ impl<'a> Parser<'a> {
                 }
             } else if self.consume_if(&Token::LBracket) {
                 chain += 1;
-                self.check_chain(chain)?;
+                self.enter_chain_step(chain)?;
                 let idx = self.parse_expr()?;
+                lhs_h = lhs_h.max(self.last_height) + 1;
+                self.check_height(lhs_h)?;
                 self.expect(&Token::RBracket)?;
                 lhs = SqlExpr::Func {
                     name: "PG_ARRAY_INDEX".to_owned(),
@@ -3000,7 +3124,7 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat_kw("COLLATE") {
                 chain += 1;
-                self.check_chain(chain)?;
+                self.enter_chain_step(chain)?;
                 let _ = self.parse_ident()?;
                 if self.consume_if(&Token::Dot) {
                     let _ = self.parse_ident()?;
@@ -3009,6 +3133,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.last_height = lhs_h;
         Ok(lhs)
     }
 
@@ -3016,27 +3141,35 @@ impl<'a> Parser<'a> {
     fn parse_case(&mut self) -> Result<SqlExpr> {
         self.enter_depth()?;
         let res = (|| {
+            let mut max_h = 0usize;
             let operand = if self.is_kw("WHEN") {
                 None
             } else {
-                Some(Box::new(self.parse_expr()?))
+                let op = self.parse_expr()?;
+                max_h = max_h.max(self.last_height);
+                Some(Box::new(op))
             };
             let mut branches = Vec::new();
             while self.eat_kw("WHEN") {
                 let cond = self.parse_expr()?;
+                max_h = max_h.max(self.last_height);
                 self.expect_kw("THEN")?;
                 let val = self.parse_expr()?;
+                max_h = max_h.max(self.last_height);
                 branches.push((cond, val));
             }
             if branches.is_empty() {
                 return Err(self.err("CASE requires at least one WHEN ... THEN branch"));
             }
             let else_expr = if self.eat_kw("ELSE") {
-                Some(Box::new(self.parse_expr()?))
+                let el = self.parse_expr()?;
+                max_h = max_h.max(self.last_height);
+                Some(Box::new(el))
             } else {
                 None
             };
             self.expect_kw("END")?;
+            self.check_height(max_h + 1)?;
             Ok(SqlExpr::Case {
                 operand,
                 branches,
@@ -3051,6 +3184,7 @@ impl<'a> Parser<'a> {
     fn parse_paren_subquery(&mut self) -> Result<SqlExpr> {
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
+        self.last_height = 1;
         Ok(SqlExpr::ScalarSubquery(Box::new(sub)))
     }
 
@@ -3059,6 +3193,7 @@ impl<'a> Parser<'a> {
         self.expect(&Token::LParen)?;
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
+        self.last_height = 1;
         Ok(SqlExpr::Exists {
             subquery: Box::new(sub),
             negated: false,
@@ -3069,15 +3204,18 @@ impl<'a> Parser<'a> {
     fn parse_array_literal_expr(&mut self) -> Result<SqlExpr> {
         self.pos += 2; // consume ARRAY and '['
         let mut args = Vec::new();
+        let mut max_h = 0usize;
         if self.peek() != Some(&Token::RBracket) {
             loop {
                 args.push(self.parse_expr()?);
+                max_h = max_h.max(self.last_height);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
             }
         }
         self.expect(&Token::RBracket)?;
+        self.check_height(max_h + 1)?;
         Ok(SqlExpr::Func {
             name: "PG_ARRAY".to_owned(),
             args,
@@ -3089,6 +3227,7 @@ impl<'a> Parser<'a> {
         self.pos += 2; // consume ARRAY and '('
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
+        self.last_height = 2;
         Ok(SqlExpr::Func {
             name: "PG_ARRAY_SUBQUERY".to_owned(),
             args: vec![SqlExpr::ScalarSubquery(Box::new(sub))],
@@ -3109,7 +3248,9 @@ impl<'a> Parser<'a> {
         self.expect_kw("AGAINST")?;
         self.expect(&Token::LParen)?;
         let query_expr = self.parse_expr()?;
+        let h = self.last_height.max(1) + 1;
         self.expect(&Token::RParen)?;
+        self.check_height(h)?;
         args.push(query_expr);
         Ok(SqlExpr::Func {
             name: "FTS_MATCH_COLS".to_owned(),
@@ -3127,11 +3268,14 @@ impl<'a> Parser<'a> {
             let (data_type, bound) = self.parse_data_type_with_bound()?;
             self.expect(&Token::RParen)?;
             if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                self.last_height = 1;
                 return Ok(SqlExpr::Literal(val));
             }
             if data_type == DataType::Float64 {
+                self.last_height = 1;
                 return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
             }
+            self.last_height = 2;
             return Ok(SqlExpr::Cast {
                 expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
                 data_type,
@@ -3140,6 +3284,7 @@ impl<'a> Parser<'a> {
         }
         self.pos = save;
         let expr = self.parse_expr()?;
+        let h = self.last_height + 1;
         self.expect_kw("AS")?;
         let is_regclass = self.is_kw("REGCLASS")
             || (self.is_kw("PG_CATALOG")
@@ -3160,6 +3305,7 @@ impl<'a> Parser<'a> {
                 && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
         let (data_type, bound) = self.parse_data_type_with_bound()?;
         self.expect(&Token::RParen)?;
+        self.check_height(h)?;
         if is_regclass {
             return Ok(SqlExpr::Func {
                 name: "PG_REGCLASS".to_owned(),
@@ -3185,7 +3331,9 @@ impl<'a> Parser<'a> {
         let field = self.parse_ident()?;
         self.expect_kw("FROM")?;
         let source = self.parse_expr()?;
+        let h = self.last_height.max(1) + 1;
         self.expect(&Token::RParen)?;
+        self.check_height(h)?;
         Ok(SqlExpr::Func {
             name: "EXTRACT".to_owned(),
             args: vec![SqlExpr::Literal(Value::text(&field)), source],
@@ -3201,25 +3349,30 @@ impl<'a> Parser<'a> {
             } else {
                 func
             };
-            let arg = if func == AggFunc::Count && self.consume_if(&Token::Star) {
-                None
+            let (arg, h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+                (None, 1)
             } else {
-                Some(Box::new(self.parse_expr()?))
+                let e = self.parse_expr()?;
+                (Some(Box::new(e)), self.last_height + 1)
             };
             self.expect(&Token::RParen)?;
+            self.check_height(h)?;
             return Ok(SqlExpr::Agg { func, arg });
         }
         self.pos += 2; // consume func name and '('
         let mut args = Vec::new();
+        let mut max_h = 0usize;
         if self.peek() != Some(&Token::RParen) {
             loop {
                 args.push(self.parse_expr()?);
+                max_h = max_h.max(self.last_height);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
             }
         }
         self.expect(&Token::RParen)?;
+        self.check_height(max_h + 1)?;
         Ok(SqlExpr::Func {
             name: name.to_ascii_uppercase(),
             args,
@@ -3250,6 +3403,7 @@ impl<'a> Parser<'a> {
                 segs.push(self.parse_ident()?);
             }
             let path = segs.join(".");
+            self.last_height = 2;
             return Ok(SqlExpr::Func {
                 name: "JSON_TEXT".to_owned(),
                 args: vec![
@@ -3258,6 +3412,7 @@ impl<'a> Parser<'a> {
                 ],
             });
         }
+        self.last_height = 1;
         Ok(SqlExpr::Column(col_ref))
     }
 
@@ -3272,33 +3427,43 @@ impl<'a> Parser<'a> {
             "BTRIM"
         } else {
             let first = self.parse_expr()?;
+            let first_h = self.last_height;
             if self.eat_kw("FROM") {
                 let target = self.parse_expr()?;
+                let h = first_h.max(self.last_height) + 1;
                 self.expect(&Token::RParen)?;
+                self.check_height(h)?;
                 return Ok(SqlExpr::Func {
                     name: "BTRIM".to_owned(),
                     args: vec![target, first],
                 });
             }
             let mut args = vec![first];
+            let mut max_h = first_h;
             if self.consume_if(&Token::Comma) {
                 args.push(self.parse_expr()?);
+                max_h = max_h.max(self.last_height);
             }
             self.expect(&Token::RParen)?;
+            self.check_height(max_h + 1)?;
             return Ok(SqlExpr::Func {
                 name: "TRIM".to_owned(),
                 args,
             });
         };
+        let mut max_h = 0usize;
         let chars = if self.eat_kw("FROM") {
             None
         } else {
             let ch = self.parse_expr()?;
+            max_h = max_h.max(self.last_height);
             self.expect_kw("FROM")?;
             Some(ch)
         };
         let target = self.parse_expr()?;
+        max_h = max_h.max(self.last_height);
         self.expect(&Token::RParen)?;
+        self.check_height(max_h + 1)?;
         let args = match chars {
             Some(ch) => vec![target, ch],
             None => vec![target],
@@ -3313,13 +3478,17 @@ impl<'a> Parser<'a> {
     fn parse_substring_expr(&mut self) -> Result<SqlExpr> {
         self.pos += 2; // consume SUBSTRING and '('
         let source = self.parse_expr()?;
+        let mut max_h = self.last_height;
         if self.eat_kw("FROM") {
             let start = self.parse_expr()?;
+            max_h = max_h.max(self.last_height);
             let mut args = vec![source, start];
             if self.eat_kw("FOR") {
                 args.push(self.parse_expr()?);
+                max_h = max_h.max(self.last_height);
             }
             self.expect(&Token::RParen)?;
+            self.check_height(max_h + 1)?;
             return Ok(SqlExpr::Func {
                 name: "SUBSTRING".to_owned(),
                 args,
@@ -3328,8 +3497,10 @@ impl<'a> Parser<'a> {
         let mut args = vec![source];
         while self.consume_if(&Token::Comma) {
             args.push(self.parse_expr()?);
+            max_h = max_h.max(self.last_height);
         }
         self.expect(&Token::RParen)?;
+        self.check_height(max_h + 1)?;
         Ok(SqlExpr::Func {
             name: "SUBSTRING".to_owned(),
             args,
@@ -3385,6 +3556,7 @@ impl<'a> Parser<'a> {
         ] {
             if self.is_kw(kw) && self.peek_next() != Some(&Token::LParen) {
                 self.pos += 1;
+                self.last_height = 1;
                 return Ok(SqlExpr::Func {
                     name: kw.to_owned(),
                     args: Vec::new(),
@@ -3393,10 +3565,13 @@ impl<'a> Parser<'a> {
         }
         if let Some(&Token::Param(idx)) = self.peek() {
             self.pos += 1;
+            self.last_height = 1;
             return Ok(SqlExpr::Param(idx));
         }
         if self.is_literal_start() {
-            return Ok(SqlExpr::Literal(self.parse_literal()?));
+            let val = self.parse_literal()?;
+            self.last_height = 1;
+            return Ok(SqlExpr::Literal(val));
         }
         // Strip optional `pg_catalog.` prefix on built-in function calls (ADR-0057).
         if self.is_kw("PG_CATALOG")
@@ -3570,25 +3745,20 @@ fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
     }
 }
 
-fn fuse_json_step(lhs: SqlExpr, key: SqlExpr, func_name: &str) -> SqlExpr {
-    if let SqlExpr::Func { name, mut args } = lhs {
-        if name == "JSON_EXTRACT"
-            && args.len() == 2
-            && let (SqlExpr::Literal(Value::Text(p1)), SqlExpr::Literal(Value::Text(p2))) =
-                (&args[1], &key)
-            && !p1.contains('.')
-            && !p2.contains('.')
-        {
-            let combined = format!("{p1}.{p2}");
-            let target = args.remove(0);
-            return SqlExpr::Func {
-                name: func_name.to_owned(),
-                args: vec![target, SqlExpr::Literal(Value::text(&combined))],
-            };
-        }
+fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, func_name: &str) -> SqlExpr {
+    if let SqlExpr::Func { name, args } = &mut lhs
+        && name == "JSON_EXTRACT"
+        && args.len() == 2
+        && let (SqlExpr::Literal(Value::Text(p1)), SqlExpr::Literal(Value::Text(p2))) =
+            (&args[1], &key)
+        && !p1.contains('.')
+        && !p2.contains('.')
+    {
+        let combined = format!("{p1}.{p2}");
+        let target = args.remove(0);
         return SqlExpr::Func {
             name: func_name.to_owned(),
-            args: vec![SqlExpr::Func { name, args }, key],
+            args: vec![target, SqlExpr::Literal(Value::text(&combined))],
         };
     }
     SqlExpr::Func {

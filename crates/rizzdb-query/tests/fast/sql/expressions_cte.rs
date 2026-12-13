@@ -3748,3 +3748,115 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
         );
     }
 }
+
+#[test]
+fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
+    use rizzdb_query::QueryMemoryPool;
+
+    let engine = Engine::create(Arc::new(SimVfs::new(0x3D6)), EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO t VALUES (1, 10)").unwrap();
+
+    // 1. vec_expr::compile_expr_hint must compile 60-op chain with unsupported leaf in O(N),
+    //    never 2^N.
+    let mut chain = String::from("SELECT CAST(1 AS INT)");
+    for _ in 0..60 {
+        chain.push_str(" + 1");
+    }
+    chain.push_str(" FROM t");
+    assert_eq!(query_rows(&engine, &chain), vec![vec![Value::Int64(61)]]);
+
+    // Nested CASE must also compile in O(N) without exponential re-traversal.
+    let mut nested_case = String::from("x");
+    for _ in 0..30 {
+        nested_case = format!("CASE WHEN x < 0 THEN NULL ELSE {nested_case} END");
+    }
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT {nested_case} FROM t")),
+        vec![vec![Value::Int64(10)]]
+    );
+
+    // 2. Regex nested quantifiers over empty subexpressions fold/terminate immediately.
+    assert_eq!(
+        query_rows(&engine, "SELECT 'a' ~ '(((((){1024}){1024}){1024}){1024})'"),
+        vec![vec![Value::Bool(true)]]
+    );
+    // Non-empty excessive compile expansion is rejected with InvalidRegularExpression.
+    assert!(matches!(
+        execute_sql(&engine, "SELECT 'a' ~ '((a|b){64}){64}'"),
+        Err(Error::InvalidRegularExpression { .. })
+    ));
+
+    // 3. Chained WITH CTEs + SELECT * cannot amplify columns to 2^N in describe or execute.
+    let mut cte_sql = String::from("WITH c0 AS (SELECT 1 a, 2 b)");
+    for i in 1..=20 {
+        cte_sql.push_str(&format!(
+            ", c{i} AS (SELECT * FROM c{} x, c{} y)",
+            i - 1,
+            i - 1
+        ));
+    }
+    cte_sql.push_str(" SELECT * FROM c20");
+    let prep = rizzdb_query::prepare_sql(&cte_sql).unwrap();
+    assert!(matches!(
+        prep.describe(&engine.begin_read_only()),
+        Err(Error::InvalidQuery { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, &cte_sql),
+        Err(Error::InvalidQuery { .. })
+    ));
+
+    // 4. Nested local operator chains hit cumulative MAX_TREE_DEPTH instead of stack-overflowing.
+    let mut deep = String::from("1");
+    for _ in 0..20 {
+        deep = format!("({deep}){}", "::int".repeat(32));
+    }
+    assert!(matches!(
+        execute_sql(&engine, &format!("SELECT {deep}")),
+        Err(Error::InvalidQuery { .. })
+    ));
+
+    // 5. QueryMemoryPool metering catches CONCAT_WS, ARRAY[...], SELECT-no-FROM, GENERATE_SERIES,
+    //    UNION ALL, and correlated subqueries.
+    let pool = QueryMemoryPool::new(512 * 1024);
+    let run_metered = |sql: &str| pool.run(|| execute_sql(&engine, sql));
+    let big_args = (0..12)
+        .map(|_| "REPEAT('a', 100000)")
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(matches!(
+        run_metered(&format!("SELECT CONCAT_WS(',', {big_args})")),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        run_metered(&format!("SELECT ARRAY[{big_args}]")),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        run_metered(&format!("SELECT {big_args}")),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        run_metered("SELECT * FROM generate_series(1, 50000)"),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    execute_sql(&engine, "CREATE TABLE t2 (id INT PRIMARY KEY)").unwrap();
+    for i in 1..=20 {
+        execute_sql(&engine, &format!("INSERT INTO t2 VALUES ({i})")).unwrap();
+    }
+    let corr_res =
+        run_metered("SELECT (SELECT REPEAT('a', 100000) FROM t2 b WHERE b.id = a.id) FROM t2 a");
+    assert!(
+        matches!(corr_res, Err(Error::MemoryBudgetExceeded { .. })),
+        "expected MemoryBudgetExceeded for correlated subquery, got {corr_res:?}"
+    );
+
+    // 6. Linear-time UNION deduplication across many branches preserves SQL precedence.
+    let mut union_sql = String::from("SELECT 1 AS v");
+    for i in 2..=60 {
+        union_sql.push_str(&format!(" UNION SELECT {i}"));
+    }
+    union_sql.push_str(" UNION ALL SELECT 1");
+    assert_eq!(query_rows(&engine, &union_sql).len(), 61);
+}

@@ -81,6 +81,18 @@ fn invalid(msg: impl Into<String>) -> Error {
     }
 }
 
+fn col_id_from_usize(pos: usize) -> Result<ColumnId> {
+    if pos >= crate::parser::MAX_COLUMNS {
+        return Err(invalid(format!(
+            "query exceeds maximum column limit of {}",
+            crate::parser::MAX_COLUMNS
+        )));
+    }
+    u16::try_from(pos)
+        .map(ColumnId::new)
+        .map_err(|_| invalid("query exceeds maximum column limit"))
+}
+
 fn is_boolean(e: &BoundExpr) -> bool {
     e.data_type().is_none_or(|t| t.kind() == TypeKind::Bool)
 }
@@ -114,7 +126,7 @@ fn bind_having_expr(
             if let Ok(sc) = scope.resolve(r)
                 && let Some(pos) = group_by_ids.iter().position(|id| *id == sc.col_id)
             {
-                let cid = ColumnId::new(u16::try_from(pos).expect("fits in u16"));
+                let cid = col_id_from_usize(pos)?;
                 return Ok(BoundExpr::Column(cid, sc.data_type));
             }
             // Fall back to SELECT output aliases (e.g. `HAVING cnt > 1`).
@@ -127,7 +139,7 @@ fn bind_having_expr(
                     .collect();
                 if let [idx] = matches.as_slice() {
                     let agg_slot = proj_positions[*idx];
-                    let cid = ColumnId::new(u16::try_from(agg_slot).expect("fits in u16"));
+                    let cid = col_id_from_usize(agg_slot)?;
                     return Ok(BoundExpr::Column(cid, output_meta[*idx].2));
                 }
             }
@@ -155,7 +167,7 @@ fn bind_having_expr(
                 agg_schema.push((default_name, out_type));
                 p
             };
-            let cid = ColumnId::new(u16::try_from(pos).expect("fits in u16"));
+            let cid = col_id_from_usize(pos)?;
             Ok(BoundExpr::Column(cid, out_type))
         }
         _ => unreachable!(),
@@ -401,11 +413,15 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
         }
 
         // Combined scope for binding the ON clause: left at 0..L, right at L..L+R.
+        if left_len.saturating_add(right_scope_raw.cols.len()) > crate::parser::MAX_COLUMNS {
+            return Err(invalid(format!(
+                "query exceeds maximum column limit of {}",
+                crate::parser::MAX_COLUMNS
+            )));
+        }
         let mut combined_cols = scope.cols.clone();
         for (r_idx, mut rc) in right_scope_raw.cols.into_iter().enumerate() {
-            rc.col_id = ColumnId::new(
-                u16::try_from(left_len + rc.col_id.index()).expect("join columns fit in u16"),
-            );
+            rc.col_id = col_id_from_usize(left_len + rc.col_id.index())?;
             rc.natural_shadow = natural_matched_right[r_idx];
             combined_cols.push(rc);
         }
@@ -741,8 +757,8 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
             plan = LogicalPlan::Project {
                 columns: proj_positions
                     .into_iter()
-                    .map(|p| ColumnId::new(u16::try_from(p).expect("fits in u16")))
-                    .collect(),
+                    .map(col_id_from_usize)
+                    .collect::<Result<Vec<_>>>()?,
                 schema: proj_schema,
                 input: Box::new(plan),
             };
@@ -779,8 +795,8 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
             plan = LogicalPlan::Project {
                 columns: proj_positions
                     .into_iter()
-                    .map(|p| ColumnId::new(u16::try_from(p).expect("fits in u16")))
-                    .collect(),
+                    .map(col_id_from_usize)
+                    .collect::<Result<Vec<_>>>()?,
                 schema: proj_schema,
                 input: Box::new(plan),
             };
@@ -968,8 +984,8 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
     if has_extra_order_cols {
         plan = LogicalPlan::Project {
             columns: (0..out_len)
-                .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
-                .collect(),
+                .map(col_id_from_usize)
+                .collect::<Result<Vec<_>>>()?,
             schema: proj_schema,
             input: Box::new(plan),
         };
