@@ -3196,10 +3196,10 @@ impl Value {
                 return Ok(Some(d.cmp_mixed(id)));
             }
             (Value::Decimal(d), Value::Float64(f)) => {
-                return Ok(Some(F64::new(d.to_f64()).cmp(f)));
+                return Ok(Some(F64::new(canonical_dec_to_f64(*d)).cmp(f)));
             }
             (Value::Float64(f), Value::Decimal(d)) => {
-                return Ok(Some(f.cmp(&F64::new(d.to_f64()))));
+                return Ok(Some(f.cmp(&F64::new(canonical_dec_to_f64(*d)))));
             }
             (Value::Date(d), Value::Timestamp(t)) => {
                 let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);

@@ -233,15 +233,20 @@ impl<'e> Txn<'e> {
                     .index_complete_since(ix.id)
                     .is_some_and(|since| self.snapshot.read_ts >= since);
             if complete_for_snapshot {
-                let probed =
-                    match authority
-                        .reader
-                        .index_probe(self.snapshot.read_ts, ix.id, &prefix)
-                    {
-                        Err(Error::UnknownIndex { .. }) => None,
-                        r => r?,
-                    };
-                return Ok(probed.filter(|owner| !self.writes.contains_key(&(t, *owner))));
+                match authority
+                    .reader
+                    .index_probe(self.snapshot.read_ts, ix.id, &prefix)
+                {
+                    Ok(probed) => {
+                        return Ok(probed.filter(|owner| !self.writes.contains_key(&(t, *owner))));
+                    }
+                    Err(Error::UnknownIndex { .. }) => {
+                        // A concurrent `DROP INDEX` or `TRUNCATE TABLE` detached the index tree
+                        // after our snapshot began; fall through to the snapshot scan below so
+                        // snapshot isolation remains exact.
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             // Index is still backfilling, completed after our snapshot, or staged in this txn:
             // scan visible rows so snapshot isolation stays exact and virtual staged IndexIds

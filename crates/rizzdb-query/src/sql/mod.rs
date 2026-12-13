@@ -180,68 +180,9 @@ impl PreparedSql {
     /// (used by pgwire to account prepared statements and bound portals accurately against
     /// per-connection and `QueryMemoryPool` ceilings).
     pub fn estimated_ast_bytes(&self) -> usize {
-        let base = std::mem::size_of::<Self>().saturating_add(self.param_count.saturating_mul(24));
-        let stmt_extra = match &self.stmt {
-            Statement::Insert {
-                table,
-                columns,
-                source,
-                on_conflict,
-                returning,
-            } => {
-                let mut bytes = table.len();
-                if let Some(cols) = columns {
-                    bytes = bytes.saturating_add(
-                        cols.iter()
-                            .map(|c| c.len().saturating_add(std::mem::size_of::<String>()))
-                            .sum(),
-                    );
-                }
-                if let rizzdb_sql::InsertSource::Values(rows) = source {
-                    bytes = bytes.saturating_add(
-                        rows.len()
-                            .saturating_mul(std::mem::size_of::<Vec<rizzdb_sql::InsertValue>>()),
-                    );
-                    for row in rows {
-                        bytes = bytes.saturating_add(
-                            row.len()
-                                .saturating_mul(std::mem::size_of::<rizzdb_sql::InsertValue>()),
-                        );
-                        for v in row {
-                            match v {
-                                rizzdb_sql::InsertValue::DecimalText(s) => {
-                                    bytes = bytes.saturating_add(s.len().saturating_add(32));
-                                }
-                                rizzdb_sql::InsertValue::Expr(_) => {
-                                    bytes = bytes.saturating_add(64);
-                                }
-                                rizzdb_sql::InsertValue::Default => {}
-                            }
-                        }
-                    }
-                }
-                if let Some(oc) = on_conflict
-                    && let rizzdb_sql::ConflictAction::DoUpdate { assignments, .. } = &oc.action
-                {
-                    bytes = bytes.saturating_add(assignments.len().saturating_mul(128));
-                }
-                if let Some(ret) = returning {
-                    bytes = bytes.saturating_add(ret.len().saturating_mul(96));
-                }
-                bytes
-            }
-            Statement::Update {
-                table,
-                assignments,
-                returning,
-                ..
-            } => table
-                .len()
-                .saturating_add(assignments.len().saturating_mul(128))
-                .saturating_add(returning.as_ref().map_or(0, |r| r.len().saturating_mul(96))),
-            _ => 0,
-        };
-        base.saturating_add(stmt_extra)
+        std::mem::size_of::<Self>()
+            .saturating_add(self.param_count.saturating_mul(24))
+            .saturating_add(estimate_stmt_bytes(&self.stmt))
     }
 
     /// Executes a prepared `SELECT` against `reader` with `params`.
@@ -4113,6 +4054,385 @@ fn resolve_fast_path_columns(
             }
             Ok(out)
         }
+    }
+}
+
+fn estimate_str_bytes(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.len().saturating_add(16)
+    }
+}
+
+fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
+    let base = std::mem::size_of::<SqlExpr>();
+    let extra = match expr {
+        SqlExpr::Column(c) => c
+            .table
+            .as_deref()
+            .map_or(0, estimate_str_bytes)
+            .saturating_add(estimate_str_bytes(&c.column)),
+        SqlExpr::Literal(v) => crate::budget::value_bytes(v),
+        SqlExpr::Param(_) => 0,
+        SqlExpr::Agg { arg, .. } => arg.as_deref().map_or(0, estimate_expr_bytes),
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => estimate_expr_bytes(a).saturating_add(estimate_expr_bytes(b)),
+        SqlExpr::Like { expr, pattern, .. } => {
+            estimate_expr_bytes(expr).saturating_add(estimate_expr_bytes(pattern))
+        }
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+            estimate_expr_bytes(a)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut b = operand.as_deref().map_or(0, estimate_expr_bytes);
+            for (w, t) in branches {
+                b = b
+                    .saturating_add(estimate_expr_bytes(w))
+                    .saturating_add(estimate_expr_bytes(t));
+            }
+            b.saturating_add(else_expr.as_deref().map_or(0, estimate_expr_bytes))
+        }
+        SqlExpr::Func { name, args } => estimate_str_bytes(name).saturating_add(
+            args.iter()
+                .map(estimate_expr_bytes)
+                .fold(0usize, usize::saturating_add),
+        ),
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            estimate_expr_bytes(expr).saturating_add(estimate_select_bytes(subquery))
+        }
+        SqlExpr::InSet { expr, values, .. } => {
+            let set_bytes = values
+                .values()
+                .iter()
+                .map(crate::budget::value_bytes)
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(values.values().len().saturating_mul(24));
+            estimate_expr_bytes(expr).saturating_add(set_bytes)
+        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => estimate_select_bytes(subquery),
+    };
+    base.saturating_add(extra)
+}
+
+fn estimate_select_item_bytes(item: &SelectItem) -> usize {
+    let base = std::mem::size_of::<SelectItem>();
+    let extra = match item {
+        SelectItem::Wildcard => 0,
+        SelectItem::QualifiedWildcard(t) => estimate_str_bytes(t),
+        SelectItem::Column { col, alias } => col
+            .table
+            .as_deref()
+            .map_or(0, estimate_str_bytes)
+            .saturating_add(estimate_str_bytes(&col.column))
+            .saturating_add(alias.as_deref().map_or(0, estimate_str_bytes)),
+        SelectItem::Agg { col, alias, .. } => col
+            .as_ref()
+            .map_or(0, |c| {
+                c.table
+                    .as_deref()
+                    .map_or(0, estimate_str_bytes)
+                    .saturating_add(estimate_str_bytes(&c.column))
+            })
+            .saturating_add(alias.as_deref().map_or(0, estimate_str_bytes)),
+        SelectItem::Expr { expr, alias } => {
+            estimate_expr_bytes(expr).saturating_add(alias.as_deref().map_or(0, estimate_str_bytes))
+        }
+    };
+    base.saturating_add(extra)
+}
+
+fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
+    let mut b = std::mem::size_of::<TableRef>()
+        .saturating_add(estimate_str_bytes(&tr.name))
+        .saturating_add(tr.alias.as_deref().map_or(0, estimate_str_bytes));
+    if let Some(sub) = &tr.subquery {
+        b = b.saturating_add(estimate_select_bytes(sub));
+    }
+    if let Some((fname, args)) = &tr.table_func {
+        b = b.saturating_add(estimate_str_bytes(fname));
+        for a in args {
+            b = b.saturating_add(estimate_expr_bytes(a));
+        }
+    }
+    for col_alias in &tr.column_aliases {
+        b = b
+            .saturating_add(std::mem::size_of::<String>())
+            .saturating_add(estimate_str_bytes(col_alias));
+    }
+    b
+}
+
+fn estimate_select_bytes(select: &SelectStmt) -> usize {
+    let mut b = std::mem::size_of::<SelectStmt>();
+    for cte in &select.ctes {
+        b = b
+            .saturating_add(std::mem::size_of::<rizzdb_sql::CteDef>())
+            .saturating_add(estimate_str_bytes(&cte.name))
+            .saturating_add(estimate_select_bytes(&cte.query));
+        if let Some(cols) = &cte.columns {
+            for c in cols {
+                b = b
+                    .saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(estimate_str_bytes(c));
+            }
+        }
+    }
+    for item in &select.items {
+        b = b.saturating_add(estimate_select_item_bytes(item));
+    }
+    if let Some(from) = &select.from {
+        b = b.saturating_add(estimate_table_ref_bytes(from));
+    }
+    for jc in &select.joins {
+        b = b
+            .saturating_add(std::mem::size_of::<rizzdb_sql::JoinClause>())
+            .saturating_add(estimate_table_ref_bytes(&jc.table))
+            .saturating_add(jc.on.as_ref().map_or(0, estimate_expr_bytes));
+    }
+    if let Some(f) = &select.filter {
+        b = b.saturating_add(estimate_expr_bytes(f));
+    }
+    for g in &select.group_by {
+        b = b.saturating_add(estimate_expr_bytes(g));
+    }
+    if let Some(h) = &select.having {
+        b = b.saturating_add(estimate_expr_bytes(h));
+    }
+    for o in &select.order_by {
+        b = b.saturating_add(std::mem::size_of::<OrderItem>());
+        match &o.target {
+            OrderTarget::Col(c) => {
+                b = b
+                    .saturating_add(c.table.as_deref().map_or(0, estimate_str_bytes))
+                    .saturating_add(estimate_str_bytes(&c.column));
+            }
+            OrderTarget::Agg { col, .. } => {
+                if let Some(c) = col {
+                    b = b
+                        .saturating_add(c.table.as_deref().map_or(0, estimate_str_bytes))
+                        .saturating_add(estimate_str_bytes(&c.column));
+                }
+            }
+            OrderTarget::Ordinal(_) => {}
+            OrderTarget::Expr(e) => {
+                b = b.saturating_add(estimate_expr_bytes(e));
+            }
+        }
+    }
+    if let Some(le) = &select.limit_expr {
+        b = b.saturating_add(estimate_expr_bytes(le));
+    }
+    if let Some(oe) = &select.offset_expr {
+        b = b.saturating_add(estimate_expr_bytes(oe));
+    }
+    for (_, branch) in &select.unions {
+        b = b.saturating_add(estimate_select_bytes(branch));
+    }
+    b
+}
+
+fn estimate_update_expr_bytes(expr: &SqlUpdateExpr) -> usize {
+    match expr {
+        SqlUpdateExpr::Default => std::mem::size_of::<SqlUpdateExpr>(),
+        SqlUpdateExpr::DecimalLiteral(s) => {
+            std::mem::size_of::<SqlUpdateExpr>().saturating_add(estimate_str_bytes(s))
+        }
+        SqlUpdateExpr::Expr(e) => {
+            std::mem::size_of::<SqlUpdateExpr>().saturating_add(estimate_expr_bytes(e))
+        }
+    }
+}
+
+fn estimate_stmt_bytes(stmt: &Statement) -> usize {
+    match stmt {
+        Statement::Select(s) | Statement::Explain { query: s, .. } => estimate_select_bytes(s),
+        Statement::Insert {
+            table,
+            columns,
+            source,
+            on_conflict,
+            returning,
+        } => {
+            let mut bytes = estimate_str_bytes(table);
+            if let Some(cols) = columns {
+                for c in cols {
+                    bytes = bytes
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(estimate_str_bytes(c));
+                }
+            }
+            match source {
+                rizzdb_sql::InsertSource::Values(rows) => {
+                    bytes = bytes.saturating_add(
+                        rows.len()
+                            .saturating_mul(std::mem::size_of::<Vec<rizzdb_sql::InsertValue>>()),
+                    );
+                    for row in rows {
+                        bytes = bytes.saturating_add(
+                            row.len()
+                                .saturating_mul(std::mem::size_of::<rizzdb_sql::InsertValue>()),
+                        );
+                        for v in row {
+                            match v {
+                                rizzdb_sql::InsertValue::DecimalText(s) => {
+                                    bytes = bytes.saturating_add(estimate_str_bytes(s));
+                                }
+                                rizzdb_sql::InsertValue::Expr(e) => {
+                                    bytes = bytes.saturating_add(estimate_expr_bytes(e));
+                                }
+                                rizzdb_sql::InsertValue::Default => {}
+                            }
+                        }
+                    }
+                }
+                rizzdb_sql::InsertSource::Select(s) => {
+                    bytes = bytes.saturating_add(estimate_select_bytes(s));
+                }
+            }
+            if let Some(oc) = on_conflict {
+                if let Some(target_cols) = &oc.target_columns {
+                    bytes = bytes.saturating_add(
+                        target_cols
+                            .iter()
+                            .map(|c| {
+                                std::mem::size_of::<String>().saturating_add(estimate_str_bytes(c))
+                            })
+                            .fold(0usize, usize::saturating_add),
+                    );
+                }
+                if let rizzdb_sql::ConflictAction::DoUpdate {
+                    assignments,
+                    filter,
+                } = &oc.action
+                {
+                    for (col, expr) in assignments {
+                        bytes = bytes
+                            .saturating_add(estimate_str_bytes(col))
+                            .saturating_add(estimate_update_expr_bytes(expr));
+                    }
+                    if let Some(f) = filter {
+                        bytes = bytes.saturating_add(estimate_expr_bytes(f));
+                    }
+                }
+            }
+            if let Some(ret) = returning {
+                for item in ret {
+                    bytes = bytes.saturating_add(estimate_select_item_bytes(item));
+                }
+            }
+            bytes
+        }
+        Statement::Update {
+            table,
+            assignments,
+            filter,
+            returning,
+        } => {
+            let mut bytes = estimate_str_bytes(table);
+            for (col, expr) in assignments {
+                bytes = bytes
+                    .saturating_add(estimate_str_bytes(col))
+                    .saturating_add(estimate_update_expr_bytes(expr));
+            }
+            if let Some(f) = filter {
+                bytes = bytes.saturating_add(estimate_expr_bytes(f));
+            }
+            if let Some(ret) = returning {
+                for item in ret {
+                    bytes = bytes.saturating_add(estimate_select_item_bytes(item));
+                }
+            }
+            bytes
+        }
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => {
+            let mut bytes = estimate_str_bytes(table);
+            if let Some(f) = filter {
+                bytes = bytes.saturating_add(estimate_expr_bytes(f));
+            }
+            if let Some(ret) = returning {
+                for item in ret {
+                    bytes = bytes.saturating_add(estimate_select_item_bytes(item));
+                }
+            }
+            bytes
+        }
+        Statement::CreateTable {
+            name,
+            columns,
+            primary_key,
+            default_exprs,
+            checks,
+            unique_constraints,
+            foreign_keys,
+            type_bounds,
+            ..
+        } => estimate_str_bytes(name)
+            .saturating_add(
+                columns
+                    .len()
+                    .saturating_mul(std::mem::size_of::<rizzdb_core::ColumnDef>() + 32),
+            )
+            .saturating_add(primary_key.len().saturating_mul(40))
+            .saturating_add(
+                default_exprs
+                    .iter()
+                    .map(|(c, e)| estimate_str_bytes(c).saturating_add(estimate_str_bytes(e)))
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                checks
+                    .iter()
+                    .map(|c| {
+                        c.name
+                            .as_deref()
+                            .map_or(0, estimate_str_bytes)
+                            .saturating_add(estimate_str_bytes(&c.expr))
+                            .saturating_add(64)
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(unique_constraints.len().saturating_mul(96))
+            .saturating_add(foreign_keys.len().saturating_mul(128))
+            .saturating_add(type_bounds.len().saturating_mul(64)),
+        Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            bands,
+            ..
+        } => estimate_str_bytes(name)
+            .saturating_add(estimate_str_bytes(table))
+            .saturating_add(columns.len().saturating_mul(40))
+            .saturating_add(
+                bands
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.iter())
+                    .map(crate::budget::value_bytes)
+                    .fold(0usize, usize::saturating_add),
+            ),
+        Statement::DropIndex { name }
+        | Statement::DropTable { name, .. }
+        | Statement::Savepoint { name }
+        | Statement::ReleaseSavepoint { name }
+        | Statement::RollbackToSavepoint { name } => estimate_str_bytes(name),
+        Statement::AlterTable { table, .. }
+        | Statement::Truncate { table }
+        | Statement::CompactTable { table } => estimate_str_bytes(table).saturating_add(128),
+        Statement::Checkpoint | Statement::Begin | Statement::Commit | Statement::Rollback => 0,
     }
 }
 

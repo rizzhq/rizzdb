@@ -182,6 +182,15 @@ impl EngineInner {
             }
             // Validate all inline unique indexes and reserve their IDs/names atomically before
             // touching the WAL so any collision or schema error leaves nothing behind.
+            if unique_indexes.len() > usize::from(u16::MAX) {
+                return Err(Error::InvalidSchema {
+                    message: format!(
+                        "table {:?} exceeds maximum of {} ordered indexes",
+                        def.name,
+                        u16::MAX
+                    ),
+                });
+            }
             let base_idx = store.catalog.indexes.len();
             let mut index_defs: Vec<IndexDef> = Vec::with_capacity(unique_indexes.len());
             let mut seen_names = std::collections::BTreeSet::new();

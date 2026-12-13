@@ -1312,3 +1312,94 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         );
     }
 }
+
+#[test]
+fn row_id_by_unique_index_preserves_snapshot_after_concurrent_drop_and_truncate() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(50));
+        let engine = Engine::create(vfs, config(storage)).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t_snap_u".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("u", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (u_idx, _) = engine
+            .create_ordered_index("t_snap_u_idx", t, vec![ColumnId::new(1)], true)
+            .unwrap();
+        engine
+            .wait_index_ready(u_idx, Duration::from_secs(10))
+            .unwrap();
+
+        let mut seed = engine.begin();
+        let rid = seed
+            .insert(t, Row::new(vec![Value::Int64(1), Value::Int64(100)]))
+            .unwrap();
+        seed.commit().unwrap();
+
+        let probe = Row::new(vec![Value::Int64(99), Value::Int64(100)]);
+
+        // 1. Concurrent DROP INDEX after snapshot `s_drop` opens must fall back to snapshot scan.
+        let mut s_drop = engine.begin_read_only();
+        engine.drop_index(u_idx).unwrap();
+        assert_eq!(
+            s_drop.row_id_by_unique_index(t, u_idx, &probe).unwrap(),
+            Some(rid),
+            "[{storage:?}] row_id_by_unique_index must see row in snapshot after concurrent DROP INDEX"
+        );
+        assert!(
+            s_drop.assert_unique_index_exists(t, u_idx, &probe).unwrap(),
+            "[{storage:?}] assert_unique_index_exists must see row in snapshot after concurrent DROP INDEX"
+        );
+        drop(s_drop);
+
+        // 2. Concurrent TRUNCATE TABLE (which swaps the underlying table/index storage) must
+        // likewise fall back to snapshot scan rather than returning false None.
+        let (u_idx2, _) = engine
+            .create_ordered_index("t_snap_u_idx2", t, vec![ColumnId::new(1)], true)
+            .unwrap();
+        engine
+            .wait_index_ready(u_idx2, Duration::from_secs(10))
+            .unwrap();
+        let s_trunc = engine.begin_read_only();
+        engine.truncate_table(t).unwrap();
+        assert_eq!(
+            s_trunc.row_id_by_unique_index(t, u_idx2, &probe).unwrap(),
+            Some(rid),
+            "[{storage:?}] row_id_by_unique_index must see row in snapshot after concurrent TRUNCATE"
+        );
+        drop(s_trunc);
+    }
+
+    // 3. Inline unique_indexes count > u16::MAX is rejected cleanly before WAL encoding.
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(51));
+    let engine = Engine::create(vfs, config(RowStorage::Lsm)).unwrap();
+    let too_many: Vec<(String, Vec<ColumnId>)> = (0..=usize::from(u16::MAX))
+        .map(|i| (format!("u_{i}"), vec![ColumnId::new(1)]))
+        .collect();
+    let mut tx = engine.begin();
+    let err = tx
+        .create_table_with_unique_indexes(
+            TableDefInput {
+                name: "too_many_uniques".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("u", DataType::Int64, true),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            },
+            None,
+            TableConstraints::default(),
+            too_many,
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidSchema { .. }),
+        "expected InvalidSchema for >u16::MAX inline unique indexes, got {err:?}"
+    );
+}

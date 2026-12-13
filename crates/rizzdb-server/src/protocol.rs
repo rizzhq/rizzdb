@@ -469,6 +469,7 @@ struct StoredStatement {
     kind: StatementKind,
     approx_bytes: usize,
     cached_desc_bytes: usize,
+    stmt_mem: Option<rizzdb_query::MemoryReservation>,
 }
 
 type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
@@ -2755,12 +2756,32 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     };
 
+    let stmt_mem = if let Some(prev) = state.statements.get_mut(&stmt_name) {
+        if let Some(mem) = prev.stmt_mem.as_mut() {
+            mem.resize(approx_bytes)?;
+            prev.stmt_mem.take()
+        } else {
+            state
+                .query_pool
+                .as_ref()
+                .map(|pool| pool.reserve(approx_bytes))
+                .transpose()?
+        }
+    } else {
+        state
+            .query_pool
+            .as_ref()
+            .map(|pool| pool.reserve(approx_bytes))
+            .transpose()?
+    };
+
     state.insert_statement(
         stmt_name,
         StoredStatement {
             kind,
             approx_bytes,
             cached_desc_bytes: 0,
+            stmt_mem,
         },
     );
     Ok(())
@@ -2964,26 +2985,33 @@ fn describe_statement_with_params(
     };
 
     if !staged_ddl && let Some(stmt) = state.statements.get_mut(stmt_name) {
+        let base_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
+        let new_stmt_bytes = base_bytes.saturating_add(desc_bytes);
         let next_total = state
             .statements_bytes
             .saturating_sub(stmt.cached_desc_bytes)
             .saturating_add(desc_bytes);
         if let StatementKind::Sql { cached_desc, .. } = &mut stmt.kind {
-            if next_total <= MAX_PREPARED_BYTES_PER_CONN {
+            let can_cache = next_total <= MAX_PREPARED_BYTES_PER_CONN
+                && stmt
+                    .stmt_mem
+                    .as_mut()
+                    .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
+            if can_cache {
                 *cached_desc = Some((cat_ver, desc.param_types.clone(), result.clone()));
-                stmt.approx_bytes = stmt
-                    .approx_bytes
-                    .saturating_sub(stmt.cached_desc_bytes)
-                    .saturating_add(desc_bytes);
+                stmt.approx_bytes = new_stmt_bytes;
                 stmt.cached_desc_bytes = desc_bytes;
                 state.statements_bytes = next_total;
             } else if stmt.cached_desc_bytes > 0 {
                 *cached_desc = None;
-                stmt.approx_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
+                stmt.approx_bytes = base_bytes;
                 state.statements_bytes = state
                     .statements_bytes
                     .saturating_sub(stmt.cached_desc_bytes);
                 stmt.cached_desc_bytes = 0;
+                if let Some(mem) = stmt.stmt_mem.as_mut() {
+                    let _ = mem.resize(base_bytes);
+                }
             }
         }
     }
