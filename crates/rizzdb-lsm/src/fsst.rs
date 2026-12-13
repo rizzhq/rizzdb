@@ -199,24 +199,72 @@ impl FsstTable {
         Ok(Self { n_syms, lens, syms })
     }
 
-    /// Decompresses a single FSST-encoded value into `scratch` using fixed 8-byte stores (zero
-    /// per-symbol capacity checks) and returns the decompressed byte slice.
+    /// Decompresses a single FSST-encoded value into `scratch` without exceeding `max_bytes`,
+    /// capping `scratch` allocation before decompression begins.
+    ///
+    /// When `src.len() * 8 + 8 <= max_bytes + 8`, runs the branch-free 8-byte store fast path;
+    /// otherwise bounds every symbol write against `max_bytes` so crafted payloads cannot
+    /// pre-allocate `src.len() * 8` bytes past the budget.
     ///
     /// # Errors
     ///
-    /// Returns a G9 rule error on a dangling escape byte or an out-of-range symbol code.
+    /// Returns [`FsstDecodeError::ExceedsBudget`] if the output would exceed `max_bytes` or
+    /// [`FsstDecodeError::Corrupt`] on a dangling escape byte or out-of-range symbol code.
     #[inline]
-    pub fn decompress_slice<'a>(
+    pub fn decompress_bounded<'a>(
         &self,
         src: &[u8],
         scratch: &'a mut Vec<u8>,
-    ) -> Result<&'a [u8], String> {
-        let need = src
-            .len()
-            .saturating_mul(MAX_SYM_LEN)
-            .saturating_add(MAX_SYM_LEN);
-        if scratch.len() < need {
-            scratch.resize(need, 0);
+        max_bytes: usize,
+    ) -> Result<&'a [u8], FsstDecodeError> {
+        // Every escape pair emits 1 byte and every non-escape byte emits 1..=8 bytes, so
+        // `src.len() / 2` is a strict lower bound on output length.
+        let min_out = src.len() / 2;
+        if min_out > max_bytes {
+            return Err(FsstDecodeError::ExceedsBudget(min_out));
+        }
+        let max_possible = src.len().saturating_mul(MAX_SYM_LEN);
+        if max_possible <= max_bytes {
+            let need = max_possible.saturating_add(MAX_SYM_LEN);
+            if scratch.len() < need {
+                scratch.resize(need, 0);
+            }
+            let dst = scratch.as_mut_slice();
+            let n = src.len();
+            let n_syms = self.n_syms;
+            let mut pos = 0usize;
+            let mut i = 0usize;
+            while i < n {
+                let c = src[i];
+                i += 1;
+                if c == FSST_ESC {
+                    let Some(&lit) = src.get(i) else {
+                        return Err(FsstDecodeError::Corrupt(
+                            "G9: FSST dangling escape".to_owned(),
+                        ));
+                    };
+                    i += 1;
+                    dst[pos] = lit;
+                    pos += 1;
+                } else {
+                    let idx = usize::from(c);
+                    if idx >= n_syms {
+                        return Err(FsstDecodeError::Corrupt(format!(
+                            "G9: FSST code {c} >= {n_syms}"
+                        )));
+                    }
+                    dst[pos..pos + MAX_SYM_LEN].copy_from_slice(&self.syms[idx]);
+                    pos += usize::from(self.lens[idx]);
+                }
+            }
+            return Ok(&scratch[..pos]);
+        }
+
+        // Slow bounded path: `src.len() * 8 > max_bytes`, so cap `scratch` to `max_bytes + 8`
+        // and check every symbol against `max_bytes` before writing.
+        let cap = max_bytes.saturating_add(MAX_SYM_LEN);
+        if scratch.len() < cap {
+            scratch.resize(cap, 0);
         }
         let dst = scratch.as_mut_slice();
         let n = src.len();
@@ -228,34 +276,81 @@ impl FsstTable {
             i += 1;
             if c == FSST_ESC {
                 let Some(&lit) = src.get(i) else {
-                    return Err("G9: FSST dangling escape".to_owned());
+                    return Err(FsstDecodeError::Corrupt(
+                        "G9: FSST dangling escape".to_owned(),
+                    ));
                 };
                 i += 1;
+                let next = pos.saturating_add(1);
+                if next > max_bytes {
+                    return Err(FsstDecodeError::ExceedsBudget(next));
+                }
                 dst[pos] = lit;
-                pos += 1;
+                pos = next;
             } else {
                 let idx = usize::from(c);
                 if idx >= n_syms {
-                    return Err(format!("G9: FSST code {c} >= {n_syms}"));
+                    return Err(FsstDecodeError::Corrupt(format!(
+                        "G9: FSST code {c} >= {n_syms}"
+                    )));
+                }
+                let sym_len = usize::from(self.lens[idx]);
+                let next = pos.saturating_add(sym_len);
+                if next > max_bytes {
+                    return Err(FsstDecodeError::ExceedsBudget(next));
                 }
                 dst[pos..pos + MAX_SYM_LEN].copy_from_slice(&self.syms[idx]);
-                pos += usize::from(self.lens[idx]);
+                pos = next;
             }
         }
         Ok(&scratch[..pos])
     }
 
-    /// Decompresses a single FSST-encoded value into `out` (replacing its contents).
+    /// Decompresses a single FSST-encoded value into `scratch` bounded by
+    /// `MAX_DECOMPRESSED_BYTES` and returns the decompressed byte slice.
     ///
     /// # Errors
     ///
-    /// Returns a G9 rule error on a dangling escape byte or an out-of-range symbol code.
+    /// Returns a G9 rule error on a dangling escape byte, an out-of-range symbol code, or if the
+    /// output exceeds `MAX_DECOMPRESSED_BYTES`.
+    #[inline]
+    pub fn decompress_slice<'a>(
+        &self,
+        src: &[u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        self.decompress_bounded(src, scratch, crate::lz4::MAX_DECOMPRESSED_BYTES)
+            .map_err(|e| match e {
+                FsstDecodeError::Corrupt(msg) => msg,
+                FsstDecodeError::ExceedsBudget(n) => format!(
+                    "G9: FSST decompressed bytes {n} exceed MAX_DECOMPRESSED_BYTES {}",
+                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                ),
+            })
+    }
+
+    /// Decompresses a single FSST-encoded value into `out` (replacing its contents), bounded by
+    /// `MAX_DECOMPRESSED_BYTES`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a G9 rule error on a dangling escape byte, an out-of-range symbol code, or if the
+    /// output exceeds `MAX_DECOMPRESSED_BYTES`.
     #[inline]
     pub fn decompress_into(&self, src: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         let len = self.decompress_slice(src, out)?.len();
         out.truncate(len);
         Ok(())
     }
+}
+
+/// Error returned by [`FsstTable::decompress_bounded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FsstDecodeError {
+    /// Corrupt FSST stream (dangling escape or out-of-range symbol code).
+    Corrupt(String),
+    /// Output would require at least the reported byte count, exceeding the caller's budget.
+    ExceedsBudget(usize),
 }
 
 /// One bucket in the 3..8-byte prefix lookup table.
@@ -703,6 +798,36 @@ mod tests {
         assert!(t.decompress_into(&[1], &mut out).is_err());
         t.decompress_into(&[0, FSST_ESC, b'!'], &mut out).unwrap();
         assert_eq!(out, b"hi!");
+    }
+
+    #[test]
+    fn decompress_bounded_enforces_limit_before_over_allocating() {
+        // 8-byte symbol 0: 100 input bytes expand to 800 bytes.
+        let mut at = 0;
+        let t = FsstTable::parse(
+            &[1, 8, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h'],
+            &mut at,
+            "ok",
+        )
+        .unwrap();
+        let src = vec![0u8; 100];
+        let mut scratch = Vec::new();
+        // Limit 64: fails without resizing scratch to 808 bytes.
+        let err = t.decompress_bounded(&src, &mut scratch, 64).unwrap_err();
+        assert!(matches!(err, FsstDecodeError::ExceedsBudget(_)));
+        assert!(
+            scratch.capacity() <= 128,
+            "scratch must be capped near max_bytes, got cap={}",
+            scratch.capacity()
+        );
+        // Limit 49 with 100 bytes: `src.len() / 2 = 50 > 49` rejects before touching scratch.
+        let mut untouched = Vec::new();
+        let err_fast = t.decompress_bounded(&src, &mut untouched, 49).unwrap_err();
+        assert!(matches!(err_fast, FsstDecodeError::ExceedsBudget(50)));
+        assert_eq!(untouched.capacity(), 0);
+        // Exact limit 800 succeeds cleanly.
+        let dec = t.decompress_bounded(&src, &mut scratch, 800).unwrap();
+        assert_eq!(dec.len(), 800);
     }
 
     proptest! {

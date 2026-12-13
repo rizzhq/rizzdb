@@ -154,14 +154,8 @@ impl JoinBudget {
     }
 
     fn flush(&mut self) -> Result<()> {
-        if self.pending > 0 {
-            let p = self.pending;
-            self.pending = 0;
-            self.guard.reserve(p)?;
-        } else {
-            crate::budget::check_cancel()?;
-        }
-        Ok(())
+        let p = std::mem::take(&mut self.pending);
+        self.guard.reserve(p)
     }
 }
 

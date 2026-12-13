@@ -1631,22 +1631,29 @@ pub(super) fn try_exec_fts_select(
             if chunk_ids.len() >= 4096 {
                 crate::budget::check_cancel()?;
                 let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
-                if crate::budget::metered() {
-                    batch_guard
-                        .reserve(crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8)?;
-                }
-                out.push(b);
+                let extra = if batch_guard.metered() {
+                    crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
+                } else {
+                    0
+                };
+                crate::budget::VecAllocExt::try_push_budgeted(
+                    &mut out,
+                    b,
+                    extra,
+                    &mut batch_guard,
+                )?;
                 chunk_ids.clear();
             }
         }
         if !chunk_ids.is_empty() {
             crate::budget::check_cancel()?;
             let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
-            if crate::budget::metered() {
-                batch_guard
-                    .reserve(crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8)?;
-            }
-            out.push(b);
+            let extra = if batch_guard.metered() {
+                crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
+            } else {
+                0
+            };
+            crate::budget::VecAllocExt::try_push_budgeted(&mut out, b, extra, &mut batch_guard)?;
         }
         out
     } else {
@@ -1654,11 +1661,12 @@ pub(super) fn try_exec_fts_select(
         for b in reader.table_columns(plan.table_id, &plan.needed_cols, &[])? {
             crate::budget::check_cancel()?;
             let b = b?;
-            if crate::budget::metered() {
-                batch_guard
-                    .reserve(crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8)?;
-            }
-            out.push(b);
+            let extra = if batch_guard.metered() {
+                crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
+            } else {
+                0
+            };
+            crate::budget::VecAllocExt::try_push_budgeted(&mut out, b, extra, &mut batch_guard)?;
         }
         out
     };
@@ -1844,7 +1852,6 @@ fn exec_fts_agg_from_batches(
     let mut key_set_buf: Vec<SqlSetValue> = Vec::with_capacity(effective_group_by.len());
     let metered = crate::budget::metered();
     let mut agg_guard = crate::budget::BudgetGuard::new();
-    let mut pending_bytes = 0usize;
 
     for batch in batches {
         crate::budget::check_cancel()?;
@@ -1883,16 +1890,24 @@ fn exec_fts_agg_from_batches(
                     let id = groups.len();
                     let states = aggs.iter().map(ExprAggState::new).collect();
                     let owned = key_buf.clone();
-                    if metered {
-                        let kb: usize = owned.iter().map(crate::budget::value_bytes).sum();
-                        pending_bytes += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
-                        if pending_bytes >= 64 * 1024 {
-                            agg_guard.reserve(pending_bytes)?;
-                            pending_bytes = 0;
-                        }
-                    }
-                    group_map.insert(key_set_buf.clone(), id);
-                    groups.push((owned, states));
+                    let kb: usize = if metered {
+                        owned.iter().map(crate::budget::value_bytes).sum()
+                    } else {
+                        0
+                    };
+                    crate::budget::HashMapAllocExt::try_insert_budgeted(
+                        &mut group_map,
+                        key_set_buf.clone(),
+                        id,
+                        kb,
+                        &mut agg_guard,
+                    )?;
+                    crate::budget::VecAllocExt::try_push_budgeted(
+                        &mut groups,
+                        (owned, states),
+                        kb.saturating_add(aggs.len().saturating_mul(64)),
+                        &mut agg_guard,
+                    )?;
                     id
                 }
             };
@@ -1912,9 +1927,6 @@ fn exec_fts_agg_from_batches(
                 }
             }
         }
-    }
-    if metered && pending_bytes > 0 {
-        agg_guard.reserve(pending_bytes)?;
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {

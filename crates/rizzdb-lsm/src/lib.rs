@@ -12,6 +12,7 @@ pub mod cache;
 pub mod colblock;
 pub mod colscan;
 pub mod compact;
+pub mod decode_sink;
 pub mod encoding;
 pub mod files;
 pub mod flush;

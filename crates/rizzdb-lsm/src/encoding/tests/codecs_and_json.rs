@@ -1521,6 +1521,14 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
         err_gather.contains("MAX_DECOMPRESSED_BYTES"),
         "Plain gather must enforce MAX_DECOMPRESSED_BYTES, got: {err_gather}"
     );
+    let mut out_range = Column::empty(DataType::Text);
+    let err_range = plain_vc
+        .decode_range(0..q_plain, &mut out_range, None)
+        .unwrap_err();
+    assert!(
+        err_range.contains("PLAIN offsets"),
+        "Plain decode_range must reject inverted alternating offsets, got: {err_range}"
+    );
 
     let filter = TextFilter::like(rizzdb_core::ColumnId::new(0), "%a%", false);
     let mut kept = Vec::new();

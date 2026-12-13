@@ -1214,6 +1214,7 @@ impl<'a> Lint<'a> {
         dirs.push(self.root.join("tests/seed/src"));
         let skip = [
             self.root.join("crates/rizzdb-core/src/batch.rs"),
+            self.root.join("crates/rizzdb-lsm/src/decode_sink.rs"),
             self.root.join("crates/rizzdb-lsm/src/encoding/decode.rs"),
             self.root.join("crates/rizzdb-lsm/src/encoding/select.rs"),
         ];
@@ -1225,7 +1226,7 @@ impl<'a> Lint<'a> {
         )?;
         self.scan(
             &paths,
-            "Column::raw_parts_mut outside batch.rs and the column decoders (encoding/{decode,select}.rs)",
+            "Column::raw_parts_mut outside batch.rs and the column decoders (decode_sink.rs, encoding/{decode,select}.rs)",
             &raw_parts_uses,
         )?;
         println!(

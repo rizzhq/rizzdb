@@ -14,7 +14,9 @@ use std::collections::BinaryHeap;
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{Batch, Column, ColumnVec, Physical, Result, ResultBatch, RowId, Value};
 
-use crate::exec::{Input, Moves, append_selected, emit, project};
+use crate::budget::{ExecCtx, VecAllocExt as _};
+use crate::coop::CooperativeInput;
+use crate::exec::{Moves, append_selected, emit, project};
 use crate::kernels::{Layout, select};
 use crate::plan::Plan;
 use crate::{BoundQuery, Order};
@@ -32,21 +34,14 @@ pub(crate) trait Operator {
     fn batches_consumed(&self) -> usize;
 }
 
-/// Pulls the next `Batch` from [`Input`].
-fn next_input(input: &mut Input<'_>) -> Result<Option<Batch>> {
-    match input {
-        Input::One(slot) => Ok(slot.take()),
-        Input::Stream(stream) => stream.next().transpose(),
-    }
-}
-
 /// Streaming `Filter → Project → (optional Limit)` operator for un-ordered non-aggregate queries.
 ///
 /// Holds at most one input batch alive at a time and emits each batch directly into `ResultSet`
 /// without concatenating batches.
 pub(crate) struct FilterProjectOp<'r> {
-    input: Input<'r>,
+    input: CooperativeInput<'r>,
     plan: &'r Plan,
+    ctx: ExecCtx,
     positions: Vec<usize>,
     remaining: Option<usize>,
     moves: Moves,
@@ -54,7 +49,7 @@ pub(crate) struct FilterProjectOp<'r> {
 }
 
 impl<'r> FilterProjectOp<'r> {
-    pub(crate) fn new(input: Input<'r>, plan: &'r Plan) -> Self {
+    pub(crate) fn new(input: CooperativeInput<'r>, plan: &'r Plan, ctx: ExecCtx) -> Self {
         let layout = Layout(&plan.needed);
         let positions = plan
             .query
@@ -65,6 +60,7 @@ impl<'r> FilterProjectOp<'r> {
         Self {
             input,
             plan,
+            ctx,
             positions,
             remaining: plan.query.limit,
             moves: Moves::default(),
@@ -78,11 +74,11 @@ impl Operator for FilterProjectOp<'_> {
         let _t = profile::timer(Phase::FilterProject);
         let layout = Layout(&self.plan.needed);
         loop {
-            crate::budget::check_cancel()?;
+            self.ctx.check_cancel()?;
             if self.remaining == Some(0) {
                 return Ok(None);
             }
-            let Some(batch) = next_input(&mut self.input)? else {
+            let Some(batch) = self.input.next_batch()? else {
                 return Ok(None);
             };
             self.batches += 1;
@@ -192,8 +188,9 @@ impl Ord for TopKEntry {
 ///
 /// Holds at most one input batch at a time and at most `k` output rows in memory.
 pub(crate) struct TopKOp<'r> {
-    input: Input<'r>,
+    input: CooperativeInput<'r>,
     plan: &'r Plan,
+    ctx: ExecCtx,
     k: usize,
     done: bool,
     moves: Moves,
@@ -201,10 +198,11 @@ pub(crate) struct TopKOp<'r> {
 }
 
 impl<'r> TopKOp<'r> {
-    pub(crate) fn new(input: Input<'r>, plan: &'r Plan, k: usize) -> Self {
+    pub(crate) fn new(input: CooperativeInput<'r>, plan: &'r Plan, k: usize, ctx: ExecCtx) -> Self {
         Self {
             input,
             plan,
+            ctx,
             k,
             done: false,
             moves: Moves::default(),
@@ -233,12 +231,12 @@ impl Operator for TopKOp<'_> {
 
         let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(self.k + 1);
         let mut heap_bytes: usize = 0;
-        let mut heap_guard = crate::budget::BudgetGuard::new();
+        let mut heap_guard = self.ctx.budget_guard();
         // The worst kept row's first key, when the heap is full and the key is an integer.
         let mut bound: Option<i64> = None;
 
-        while let Some(batch) = next_input(&mut self.input)? {
-            crate::budget::check_cancel()?;
+        while let Some(batch) = self.input.next_batch()? {
+            self.ctx.check_cancel()?;
             self.batches += 1;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout)?;
             profile::count(Counter::SortRows, sel.len() as u64);
@@ -255,7 +253,9 @@ impl Operator for TopKOp<'_> {
             // all that can enter.
             let sel = match (ints, bound) {
                 (Some(v), Some(w)) if heap.len() == self.k => {
-                    let mut may = vec![0; sel.len()];
+                    let mut may = Vec::new();
+                    may.try_reserve_budgeted(sel.len(), &mut heap_guard)?;
+                    may.resize(sel.len(), 0);
                     let mut n = 0;
                     for &r in &sel {
                         may[n] = r;
@@ -267,7 +267,7 @@ impl Operator for TopKOp<'_> {
                 }
                 _ => sel,
             };
-            let metered = crate::budget::metered();
+            let metered = self.ctx.metered();
             for &r in &sel {
                 let row_id = batch.row_ids[r];
                 let mut evicted_bytes = 0usize;
@@ -375,18 +375,20 @@ impl Operator for TopKOp<'_> {
 
 /// Full sort operator for `ORDER BY` without a small `LIMIT`.
 pub(crate) struct SortOp<'r> {
-    input: Input<'r>,
+    input: CooperativeInput<'r>,
     plan: &'r Plan,
+    ctx: ExecCtx,
     done: bool,
     moves: Moves,
     batches: usize,
 }
 
 impl<'r> SortOp<'r> {
-    pub(crate) fn new(input: Input<'r>, plan: &'r Plan) -> Self {
+    pub(crate) fn new(input: CooperativeInput<'r>, plan: &'r Plan, ctx: ExecCtx) -> Self {
         Self {
             input,
             plan,
+            ctx,
             done: false,
             moves: Moves::default(),
             batches: 0,
@@ -412,11 +414,11 @@ impl Operator for SortOp<'_> {
         let q: &BoundQuery = &self.plan.query;
         let mut acc = Acc::Empty;
 
-        while let Some(batch) = next_input(&mut self.input)? {
+        while let Some(batch) = self.input.next_batch()? {
             self.batches += 1;
             // The sort keeps its whole input.
-            crate::budget::charge_batch(&batch);
-            crate::budget::check()?;
+            self.ctx.charge_batch(&batch);
+            self.ctx.check()?;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout)?;
             profile::count(Counter::SortRows, sel.len() as u64);
             acc = match std::mem::replace(&mut acc, Acc::Empty) {
