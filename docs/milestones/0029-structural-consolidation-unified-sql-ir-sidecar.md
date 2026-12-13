@@ -67,7 +67,7 @@ serving, FTS, JSON, or OLAP performance and while preparing a clean foundation f
    and `nightly.yml`.
 3. Zero performance regressions (within measurement noise) on PK point/range serving, FTS BM25 +
    facets, JSON pushdown, and OLAP scan benchmarks compared against pre-`MS-0029` baselines.
-4. One lean 4-domain Red-Team audit round over the refactored subsystems completes with zero
+4. One 4-domain Red-Team audit round over the refactored subsystems completes with zero
    confirmed P0 defects.
 
 Exit criteria and a protocol are finalized with the user before the milestone becomes active.

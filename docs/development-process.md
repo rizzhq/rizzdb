@@ -140,9 +140,9 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   has no review.
 - **Commits** go directly to `main`.
 
-### Hardening & red-team loop (lean)
+### Hardening & red-team loop
 
-Distilled from `MS-0028`, keep hardening lightweight and high-signal:
+Distilled from `MS-0028`, keep hardening simple and high-signal:
 
 - **Sweep the whole class before patching:** when a P0 defect surfaces (e.g., an unchecked
   decoder allocation, an ambiguous sync path, or a typing/scoping bug), spend two minutes
