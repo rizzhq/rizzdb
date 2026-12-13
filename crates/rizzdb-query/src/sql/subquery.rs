@@ -4657,7 +4657,7 @@ fn try_exec_correlated<R: Reader>(
             }
         }
     }
-    let new_group_by = select
+    let mut new_group_by = select
         .group_by
         .iter()
         .map(|g| {
@@ -4732,6 +4732,31 @@ fn try_exec_correlated<R: Reader>(
             order: o.order,
         });
     }
+    if !new_group_by.is_empty() && !corr_nodes.is_empty() {
+        let mut needed_corr_cols: Vec<String> = Vec::new();
+        for item in &new_items {
+            if let SelectItem::Expr { expr, .. } = item {
+                collect_non_agg_corr_cols(expr, &mut needed_corr_cols);
+            }
+        }
+        if let Some(h) = &new_having {
+            collect_non_agg_corr_cols(h, &mut needed_corr_cols);
+        }
+        for o in &new_order_by {
+            if let OrderTarget::Expr(e) = &o.target {
+                collect_non_agg_corr_cols(e, &mut needed_corr_cols);
+            }
+        }
+        for name in needed_corr_cols {
+            let col_expr = SqlExpr::Column(ColRef {
+                table: None,
+                column: name,
+            });
+            if !new_group_by.contains(&col_expr) {
+                new_group_by.push(col_expr);
+            }
+        }
+    }
 
     // 3. Evaluate each correlated node once per surviving outer row.
     let metered = crate::budget::metered();
@@ -4805,4 +4830,60 @@ fn try_exec_correlated<R: Reader>(
         unions: Vec::new(),
     };
     Ok(Some(super::exec_select_core(vreader, &final_select)?))
+}
+
+fn collect_non_agg_corr_cols(expr: &SqlExpr, out: &mut Vec<String>) {
+    match expr {
+        SqlExpr::Column(c) => {
+            if c.table.is_none() && c.column.starts_with("__corr_") && !out.contains(&c.column) {
+                out.push(c.column.clone());
+            }
+        }
+        SqlExpr::Agg { .. }
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            collect_non_agg_corr_cols(a, out);
+            collect_non_agg_corr_cols(b, out);
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => collect_non_agg_corr_cols(a, out),
+        SqlExpr::Like { expr, pattern, .. } => {
+            collect_non_agg_corr_cols(expr, out);
+            collect_non_agg_corr_cols(pattern, out);
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_non_agg_corr_cols(op, out);
+            }
+            for (w, t) in branches {
+                collect_non_agg_corr_cols(w, out);
+                collect_non_agg_corr_cols(t, out);
+            }
+            if let Some(el) = else_expr {
+                collect_non_agg_corr_cols(el, out);
+            }
+        }
+        SqlExpr::Func { name, args } => {
+            if !name.eq_ignore_ascii_case("STRING_AGG") {
+                for a in args {
+                    collect_non_agg_corr_cols(a, out);
+                }
+            }
+        }
+    }
 }

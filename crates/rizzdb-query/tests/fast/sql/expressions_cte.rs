@@ -6103,3 +6103,193 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
         );
     }
 }
+
+#[test]
+fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
+    use rizzdb_log::Vfs;
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0x15_0003));
+        let engine = Engine::create(
+            vfs,
+            EngineConfig {
+                row_storage: storage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. P0-1: `::type[]` and `CAST(... AS type[])` preserve element casts and validation
+        //    both in standalone ARRAY literals / string array literals and inside ANY/ALL.
+        assert_eq!(
+            query_rows(&engine, "SELECT 1 = ANY(ARRAY[1.4, 2.6]::int[])"),
+            vec![vec![Value::Bool(true)]],
+            "{storage:?}: 1 = ANY(ARRAY[1.4, 2.6]::int[])"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT 3 = ANY(ARRAY[1.4, 2.6]::int[])"),
+            vec![vec![Value::Bool(true)]],
+            "{storage:?}: 3 = ANY(ARRAY[1.4, 2.6]::int[])"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT 1 = ANY(ARRAY['1', '2']::int[])"),
+            vec![vec![Value::Bool(true)]],
+            "{storage:?}: 1 = ANY(ARRAY['1', '2']::int[])"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT ARRAY[1.4, 2.6]::int[]"),
+            vec![vec![Value::text("{1,3}")]],
+            "{storage:?}: ARRAY[1.4, 2.6]::int[]"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT CAST(ARRAY[1.4, NULL, 2.6] AS int[])"),
+            vec![vec![Value::text("{1,NULL,3}")]],
+            "{storage:?}: CAST(ARRAY[1.4, NULL, 2.6] AS int[])"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT '{1,2}'::int[], 1 = ANY('{1,2}'::int[])"),
+            vec![vec![Value::text("{1,2}"), Value::Bool(true)]],
+            "{storage:?}: string literal ::int[]"
+        );
+        assert!(
+            execute_sql(&engine, "SELECT ARRAY['not_an_int']::int[]").is_err(),
+            "{storage:?}: invalid element cast in ARRAY['not_an_int']::int[] must error"
+        );
+        assert!(
+            execute_sql(&engine, "SELECT 1 = ANY(ARRAY['not_an_int']::int[])").is_err(),
+            "{storage:?}: invalid element cast in ANY(ARRAY['not_an_int']::int[]) must error"
+        );
+        assert!(
+            execute_sql(&engine, "SELECT '{not_an_int}'::int[]").is_err(),
+            "{storage:?}: invalid element cast in '{{not_an_int}}'::int[] must error"
+        );
+
+        // 2. P0-2: `NULLIF(a, b)` takes the type of `a`, never `common_type(a, b)`, so wrapping in
+        //    COALESCE does not downcast `Int64(9007199254740993)` through lossy `Float64`.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT COALESCE(NULLIF(9007199254740993, 2.0::float8), 0), \
+                        COALESCE(NULLIF(9007199254740993, 2.0::float8), 0) = 9007199254740993"
+            ),
+            vec![vec![Value::Int64(9_007_199_254_740_993), Value::Bool(true)]],
+            "{storage:?}: NULLIF(int64, float8) inside COALESCE must preserve exact Int64"
+        );
+
+        // 3. P1-1: Correlated subqueries in SELECT and HAVING alongside GROUP BY.
+        execute_sql(
+            &engine,
+            "CREATE TABLE g1 (id INT PRIMARY KEY, grp INT, v INT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE g2 (id INT PRIMARY KEY, grp INT, w INT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO g1 VALUES (1, 10, 5), (2, 10, 7), (3, 20, 3)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO g2 VALUES (1, 10, 100), (2, 10, 200), (3, 20, 50)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT g1.grp, SUM(g1.v), (SELECT MAX(g2.w) FROM g2 WHERE g2.grp = g1.grp) AS mw \
+                 FROM g1 GROUP BY g1.grp \
+                 HAVING (SELECT COUNT(*) FROM g2 WHERE g2.grp = g1.grp) >= 2 \
+                 ORDER BY g1.grp"
+            ),
+            vec![vec![Value::Int64(10), Value::Int64(12), Value::Int64(200)]],
+            "{storage:?}: correlated subqueries in SELECT & HAVING with GROUP BY"
+        );
+
+        // 4. P1-2: `GROUP BY` referencing an aliased `SelectItem::Column` alongside expr agg.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT grp AS x, SUM(v) + 1 FROM g1 GROUP BY x ORDER BY x"
+            ),
+            vec![
+                vec![Value::Int64(10), Value::Int64(13)],
+                vec![Value::Int64(20), Value::Int64(4)],
+            ],
+            "{storage:?}: GROUP BY SelectItem::Column alias with aggregate expression"
+        );
+
+        // 5. P1-3: `SUM` overflow widening to Decimal when `SUM(...)` appears in HAVING / ORDER BY.
+        execute_sql(
+            &engine,
+            "CREATE TABLE big_sum (id INT PRIMARY KEY, grp INT, v BIGINT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO big_sum VALUES \
+             (1, 1, 9000000000000000000), (2, 1, 9000000000000000000), \
+             (3, 2, 10), (4, 2, 20)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT grp FROM big_sum GROUP BY grp HAVING SUM(v) > 100 ORDER BY grp"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: HAVING SUM(v) > 100 overflow must widen to Decimal via exec_agg_widening"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT grp FROM big_sum GROUP BY grp HAVING SUM(v) > 10000000000000000000"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: HAVING SUM(v) > 10^19 must widen to Decimal and compare mixed-numeric"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT grp FROM big_sum GROUP BY grp ORDER BY SUM(v) DESC"
+            ),
+            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+            "{storage:?}: ORDER BY SUM(v) overflow must widen to Decimal"
+        );
+
+        // 6. P1-4: Left-to-right column qualification when lifting complex INNER JOIN ON past
+        //    later joins that introduce a same-named column.
+        execute_sql(&engine, "CREATE TABLE ja (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE jb (id INT PRIMARY KEY, y INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE jc (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "INSERT INTO ja VALUES (1, 10), (2, 20)").unwrap();
+        execute_sql(&engine, "INSERT INTO jb VALUES (1, 11), (2, 99)").unwrap();
+        execute_sql(&engine, "INSERT INTO jc VALUES (1, 500), (2, 600)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT ja.id, jc.x FROM ja \
+                 INNER JOIN jb ON x + 1 = y \
+                 INNER JOIN jc ON jb.id = jc.id \
+                 ORDER BY ja.id"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(500)]],
+            "{storage:?}: complex INNER JOIN ON unqualified `x` must bind left-to-right to `ja.x`"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT ja.id, COUNT(jc.x) FROM ja \
+                 INNER JOIN jb ON x + 1 = y \
+                 INNER JOIN jc ON jb.id = jc.id \
+                 GROUP BY ja.id ORDER BY ja.id"
+            ),
+            vec![vec![Value::Int64(1), Value::Int64(1)]],
+            "{storage:?}: aggregate complex INNER JOIN ON unqualified `x` must bind to `ja.x`"
+        );
+    }
+}
