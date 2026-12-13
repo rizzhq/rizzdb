@@ -972,10 +972,19 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
+    let is_untyped_null_col = |stmt: &SelectStmt, ci: usize| -> bool {
+        matches!(
+            stmt.items.get(ci),
+            Some(SelectItem::Expr {
+                expr: SqlExpr::Literal(Value::Null),
+                ..
+            })
+        )
+    };
     let mut schema = first_rs.columns().to_vec();
     let first_rows = first_rs.to_rows();
-    let mut col_has_non_null: Vec<bool> = (0..schema.len())
-        .map(|ci| first_rows.iter().any(|r| r[ci] != Value::Null))
+    let mut col_untyped: Vec<bool> = (0..schema.len())
+        .map(|ci| is_untyped_null_col(&first_branch, ci))
         .collect();
     let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
     branches.push((true, first_rows));
@@ -996,23 +1005,28 @@ fn exec_union_in_virtual<R: Reader>(
         let br_cols = br_rs.columns().to_vec();
         let br_rows = br_rs.to_rows();
         for (ci, (dst, (_, src_ty))) in schema.iter_mut().zip(br_cols.iter()).enumerate() {
-            let br_non_null = br_rows.iter().any(|r| r[ci] != Value::Null);
-            if !col_has_non_null[ci] && br_non_null {
+            let br_untyped = is_untyped_null_col(branch, ci);
+            if br_untyped {
+                continue;
+            }
+            if col_untyped[ci] {
                 dst.1 = *src_ty;
-                col_has_non_null[ci] = true;
-            } else if (br_non_null || !col_has_non_null[ci]) && dst.1 != *src_ty {
-                dst.1 = dst
-                    .1
-                    .common_type(*src_ty)
-                    .unwrap_or(rizzdb_core::DataType::Text);
+                col_untyped[ci] = false;
+            } else if dst.1 != *src_ty {
+                dst.1 = dst.1.common_type(*src_ty).ok_or_else(|| {
+                    invalid(format!(
+                        "UNION types {:?} and {:?} cannot be matched",
+                        dst.1, *src_ty
+                    ))
+                })?;
             }
         }
         branches.push((*all, br_rows));
     }
 
     // Coerce values in every branch to the unified column types BEFORE deduplication so
-    // `SELECT 1 UNION SELECT 1.0` and `SELECT 1.0 UNION SELECT 1.00` collapse equal values.
-    // Propagate coercion errors instead of leaving mismatched values that would panic later.
+    // `SELECT 1 UNION SELECT 1.0`, `SELECT 1.0 UNION SELECT 1.00`, and `DATE UNION TIMESTAMP`
+    // collapse equal values. Propagate coercion errors instead of leaving mismatched values.
     for (_, br_rows) in &mut branches {
         for (row_idx, row) in br_rows.iter_mut().enumerate() {
             if (row_idx & 1023) == 0 {
@@ -1020,20 +1034,11 @@ fn exec_union_in_virtual<R: Reader>(
             }
             for (val, (_, ty)) in row.iter_mut().zip(&schema) {
                 if !matches!(val, Value::Null) && !ty.admits(val) {
-                    if *ty == rizzdb_core::DataType::Text {
-                        let text = val
-                            .format_text()
-                            .ok_or_else(|| invalid("UNION value cannot be converted to Text"))?;
-                        *val = Value::text(&text);
-                    } else {
-                        let coerced = val.clone().coerce_to_type(*ty)?;
-                        if !ty.admits(&coerced) {
-                            return Err(invalid(format!(
-                                "UNION value cannot be coerced to {ty:?}"
-                            )));
-                        }
-                        *val = coerced;
+                    let coerced = val.clone().coerce_to_type(*ty)?;
+                    if !ty.admits(&coerced) {
+                        return Err(invalid(format!("UNION value cannot be coerced to {ty:?}")));
                     }
+                    *val = coerced;
                 }
             }
         }

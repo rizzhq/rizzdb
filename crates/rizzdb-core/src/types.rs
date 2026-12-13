@@ -1490,6 +1490,11 @@ impl Date {
         self.0
     }
 
+    /// Promotes this civil date to midnight (`00:00:00.000000`) [`TimestampMicros`].
+    pub const fn to_timestamp_micros(self) -> TimestampMicros {
+        TimestampMicros(self.0 as i64 * MICROS_PER_DAY)
+    }
+
     /// The civil year, month and day.
     pub fn ymd(self) -> (i32, u32, u32) {
         let (y, m, d) = civil_from_days(i64::from(self.0));
@@ -1961,6 +1966,21 @@ impl DataType {
         )
     }
 
+    /// Whether this type is fixed-point [`DataType::Decimal`] (`ADR-0026`).
+    pub const fn is_decimal(self) -> bool {
+        matches!(self, DataType::Decimal { .. })
+    }
+
+    /// Whether two distinct types participate in SQL mixed-type comparisons (`sql_cmp_mixed`:
+    /// numeric pairs and `Date` vs `Timestamp`; `ADR-0026`).
+    pub const fn is_mixed_comparable(a: DataType, b: DataType) -> bool {
+        (a.is_numeric() && b.is_numeric())
+            || matches!(
+                (a, b),
+                (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date)
+            )
+    }
+
     /// Whether both types are `Decimal` and `self`'s scale is at least `other`'s (`ADR-0026`).
     pub const fn decimal_scale_ge(self, other: DataType) -> bool {
         matches!(
@@ -2013,6 +2033,9 @@ impl DataType {
             (DataType::Int64 | DataType::Decimal { .. }, DataType::Float64)
             | (DataType::Float64, DataType::Int64 | DataType::Decimal { .. }) => {
                 Some(DataType::Float64)
+            }
+            (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date) => {
+                Some(DataType::Timestamp)
             }
             _ => None,
         }
@@ -3251,16 +3274,20 @@ impl Value {
                 .unwrap_or(std::cmp::Ordering::Equal),
             (Value::Decimal(d), Value::Float64(f)) => cmp_decimal_f64(*d, f.get()),
             (Value::Float64(f), Value::Decimal(d)) => cmp_decimal_f64(*d, f.get()).reverse(),
+            (Value::Date(d), Value::Timestamp(t)) => d.to_timestamp_micros().cmp(t),
+            (Value::Timestamp(t), Value::Date(d)) => t.cmp(&d.to_timestamp_micros()),
             _ => self.cmp(other),
         }
     }
 
     /// Scale- and numeric-representation-invariant SQL set equality for `DISTINCT`, `GROUP BY`,
     /// `COUNT/SUM/AVG(DISTINCT)`, and `UNION` deduplication (`1 == 1.0 == 1.00`, `-0.0 == 0.0`,
-    /// `NULL == NULL` in set semantics; `ADR-0026`).
+    /// `DATE '2024-01-01' == TIMESTAMP '2024-01-01 00:00:00'`, `NULL == NULL` in set semantics;
+    /// `ADR-0026`).
     ///
-    /// Uses exact mathematical comparison across `Int64`, `Decimal`, and `Float64` so equality is
-    /// reflexive, symmetric, transitive, and consistent with [`Self::sql_set_hash`].
+    /// Uses exact mathematical comparison across `Int64`, `Decimal`, and `Float64` (and injective
+    /// midnight promotion from `Date` to `Timestamp`) so equality is reflexive, symmetric,
+    /// transitive, and consistent with [`Self::sql_set_hash`].
     pub fn sql_set_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
@@ -3272,6 +3299,9 @@ impl Value {
             }
             (Value::Decimal(d), Value::Float64(f)) | (Value::Float64(f), Value::Decimal(d)) => {
                 !f.get().is_nan() && cmp_decimal_f64(*d, f.get()) == std::cmp::Ordering::Equal
+            }
+            (Value::Date(d), Value::Timestamp(t)) | (Value::Timestamp(t), Value::Date(d)) => {
+                d.to_timestamp_micros() == *t
             }
             _ => self == other,
         }
@@ -3295,13 +3325,31 @@ impl Value {
                 0xDE_u8.hash(state);
                 f.hash(state);
             }
+            Value::Date(d) => {
+                0xDF_u8.hash(state);
+                d.to_timestamp_micros().hash(state);
+            }
+            Value::Timestamp(t) => {
+                0xDF_u8.hash(state);
+                t.hash(state);
+            }
             other => other.hash(state),
         }
     }
 
+    /// Converts a [`Value::Decimal`] to its canonical IEEE-754 `f64` representation for
+    /// mixed `Decimal` vs `Float64` comparisons (`ADR-0026`); returns `None` for non-decimal
+    /// values.
+    pub fn decimal_to_f64(&self) -> Option<F64> {
+        match self {
+            Value::Decimal(d) => Some(F64::new(canonical_dec_to_f64(*d))),
+            _ => None,
+        }
+    }
+
     /// Coerces `self` to `target` along the numeric promotion lattice (`Int64 -> Decimal -> Float64`,
-    /// plus `Decimal` scale widening; ADR-0026). `Value::Null` and already-admitted values pass
-    /// through unchanged.
+    /// plus `Decimal` scale widening and `Date -> Timestamp` midnight promotion; ADR-0026).
+    /// `Value::Null` and already-admitted values pass through unchanged.
     ///
     /// # Errors
     ///
@@ -3338,6 +3386,7 @@ impl Value {
             }
             (Value::Int64(n), DataType::Float64) => Ok(Value::float(n as f64)),
             (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
+            (Value::Date(d), DataType::Timestamp) => Ok(Value::Timestamp(d.to_timestamp_micros())),
             (other, target) => Err(invalid_value(format!(
                 "cannot coerce {other:?} to {target:?}"
             ))),
@@ -3421,6 +3470,9 @@ impl Value {
                 .and_then(|r| i64::try_from(r.units()).ok())
                 .map(Value::Int64),
             (Value::Decimal(d), DataType::Float64) => Some(Value::float(d.to_f64())),
+            (Value::Date(d), DataType::Timestamp) => {
+                Some(Value::Timestamp(d.to_timestamp_micros()))
+            }
             (Value::Float64(f), DataType::Int64) => {
                 let x = f.get();
                 const MIN_F: f64 = -9_223_372_036_854_775_808.0;

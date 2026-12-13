@@ -605,6 +605,9 @@ impl std::hash::Hash for HashedValue {
 pub struct InValueSet {
     values: Vec<Value>,
     hashed: std::collections::HashSet<HashedValue>,
+    /// Lazy `f64` projection of `Decimal` elements for O(1) `Float64 IN (SELECT Decimal)` lookups
+    /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`ADR-0026`).
+    dec_as_f64: std::sync::OnceLock<std::collections::HashSet<rizzdb_core::F64>>,
     data_type: Option<DataType>,
     has_null: bool,
 }
@@ -623,6 +626,7 @@ impl InValueSet {
         Self {
             values: Vec::new(),
             hashed: std::collections::HashSet::new(),
+            dec_as_f64: std::sync::OnceLock::new(),
             data_type,
             has_null: false,
         }
@@ -683,17 +687,30 @@ impl InValueSet {
             return Ok(Value::Null);
         };
         let found = if let Some(set_dt) = self.data_type {
-            if lv_dt.kind() != set_dt.kind() && !(lv_dt.is_numeric() && set_dt.is_numeric()) {
+            let mixed_compat = DataType::is_mixed_comparable(lv_dt, set_dt);
+            if lv_dt.kind() != set_dt.kind() && !mixed_compat {
                 return Err(Error::InvalidQuery {
                     message: format!("comparison of {lv_dt:?} with {set_dt:?}"),
                 });
             }
             if self.values.is_empty() || lv.sql_cmp(lv).is_none() {
                 false
-            } else if (lv_dt.is_numeric() && set_dt.is_numeric())
-                || lv_dt == set_dt
-                || set_dt.admits(lv)
+            } else if set_dt == DataType::Float64
+                && let Some(f) = lv.decimal_to_f64()
             {
+                // Match `Value::sql_cmp_mixed` / PostgreSQL `numeric = float8` semantics.
+                self.hashed.contains(&HashedValue(Value::Float64(f)))
+            } else if let Value::Float64(f) = lv
+                && set_dt.is_decimal()
+            {
+                let fset = self.dec_as_f64.get_or_init(|| {
+                    self.values
+                        .iter()
+                        .filter_map(Value::decimal_to_f64)
+                        .collect()
+                });
+                fset.contains(f)
+            } else if mixed_compat || lv_dt == set_dt || set_dt.admits(lv) {
                 self.hashed.contains(&HashedValue(lv.clone()))
             } else if let Ok(coerced) = lv.clone().coerce_to_type(set_dt) {
                 self.hashed.contains(&HashedValue(coerced))
