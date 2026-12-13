@@ -110,6 +110,7 @@ impl LsmAuthority {
             version: std::sync::Arc::new(version),
             uninstalled: 0,
         };
+        let row_cache = super::RowCache::for_table(&env.row_cache, def.id.get());
         Self {
             def,
             // lock: leaf (LSM schema snapshot)
@@ -161,11 +162,7 @@ impl LsmAuthority {
             flush_marks: rizzdb_base::sync::EngineMutex::default(),
             task_dead: AtomicBool::new(false),
             storage_news: AtomicBool::new(false),
-            row_cache: super::RowCache::new(if config.block_cache_enabled() {
-                config.row_cache_bytes
-            } else {
-                0
-            }),
+            row_cache,
             write_gen: AtomicU64::new(0),
         }
     }

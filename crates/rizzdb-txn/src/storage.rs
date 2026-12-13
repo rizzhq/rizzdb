@@ -528,10 +528,10 @@ impl EngineInner {
         config.write_buffer_bytes().saturating_sub(spill).max(floor)
     }
 
-    /// Refreshes cached resident index bytes and adjusts `BlockCache`'s effective capacity when
-    /// resident structures (`conflict_bytes + index_bytes + metadata_bytes`) exceed their
-    /// `memory_budget / 4` share (`ADR-0014`). Must run outside `CommitSection` because shrinking
-    /// `BlockCache` acquires cache shard mutexes.
+    /// Refreshes cached resident index bytes and adjusts both the shared primary-key `RowCache`
+    /// and `BlockCache` effective capacities when resident structures (`conflict_bytes +
+    /// index_bytes + metadata_bytes`) exceed their `memory_budget / 4` share (`ADR-0014`). Must
+    /// run outside `CommitSection` because shrinking caches acquires cache shard mutexes.
     pub(crate) fn reconcile_memory_budget(&self) {
         debug_assert!(
             !rizzdb_base::locks::in_commit_section(),
@@ -543,8 +543,31 @@ impl EngineInner {
             .saturating_add(self.json_bitmaps.cached_memory_bytes());
         self.lsm_env.counters.set_index_bytes(idx_bytes);
         let overage = self.lsm_env.counters.resident_overage(&self.config.lsm);
-        let target_cache = self.config.lsm.cache_bytes().saturating_sub(overage);
-        self.lsm_env.cache.set_effective_capacity(target_cache);
+        let total_cache = self.config.lsm.cache_bytes().saturating_sub(overage);
+        let target_row_cache = self
+            .config
+            .lsm
+            .effective_row_cache_bytes()
+            .min(total_cache / 2);
+        let target_block_cache = total_cache.saturating_sub(target_row_cache);
+        self.lsm_env
+            .row_cache
+            .set_effective_capacity(target_row_cache);
+        self.lsm_env
+            .cache
+            .set_effective_capacity(target_block_cache);
+    }
+
+    /// Bytes currently held by the engine-wide shared primary-key row cache (`ADR-0014`).
+    #[doc(hidden)]
+    pub fn row_cache_used_bytes(&self) -> u64 {
+        self.lsm_env.row_cache.used_bytes()
+    }
+
+    /// Current effective capacity in bytes of the engine-wide shared primary-key row cache.
+    #[doc(hidden)]
+    pub fn row_cache_effective_capacity(&self) -> u64 {
+        self.lsm_env.row_cache.effective_capacity()
     }
 
     /// The background storage of every table that has one (one store read hold, released on

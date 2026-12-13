@@ -615,7 +615,34 @@ impl Picker {
         plan.keep_tombstones = building;
         Some(plan)
     }
+}
 
+/// Exact overflow-free `u128 × u128 -> (u128, u128)` widening product `(hi, lo)`.
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+    let a_hi = a >> 64;
+    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let (mid, carry1) = lh.overflowing_add(hl);
+    let (lo, carry2) = ll.overflowing_add(mid << 64);
+    let hi = hh + (mid >> 64) + (u128::from(carry1) << 64) + u128::from(carry2);
+    (hi, lo)
+}
+
+/// Exact overflow-free comparison `num / den > bn / bd` for positive denominators.
+#[inline]
+fn ratio_gt(num: u128, den: u128, bn: u128, bd: u128) -> bool {
+    mul_u128_wide(num, bd) > mul_u128_wide(bn, den)
+}
+
+impl Picker {
     fn pick_inner(
         &mut self,
         levels: &Levels,
@@ -644,7 +671,7 @@ impl Picker {
                 continue;
             }
             // Strictly higher wins, so ties keep the lower level.
-            if best.is_none_or(|(_, (bn, bd))| num * bd > bn * den) {
+            if best.is_none_or(|(_, (bn, bd))| ratio_gt(num, den, bn, bd)) {
                 best = Some((l, (num, den)));
             }
         }

@@ -604,11 +604,12 @@ impl ReplayTarget for EngineReplay<'_> {
             t.table.sink.apply(ts, &applied);
             // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
             // memory only (named by the re-persist; no manifest mid-replay), while the
-            // pre-replay lease has ids for it (two runs).
+            // pre-replay lease has ids for it (row + key + one per attached ordered index tree).
             if let Some(lsm) = t.table.storage() {
+                let needed = 2u64.saturating_add(lsm.index_tree_count() as u64);
                 let allowed = || {
                     let (c, _rank) = lock_manifest(self.checkpointer);
-                    c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
+                    c.next_id().get().saturating_add(needed) <= c.current().next_file_id.get()
                 };
                 lsm.spill(self.checkpointer, &allowed)?;
             }

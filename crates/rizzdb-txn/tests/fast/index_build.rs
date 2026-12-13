@@ -875,3 +875,337 @@ fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reop
         Err(Error::UnknownIndex { index }) if index == ix
     ));
 }
+
+/// ADR-0023 decision 3: an online ordered-index backfill scanning at `scan_ts` that includes
+/// unsynced `Durability::Async` commits must make `scan_ts` durable before installing
+/// `IndexTreeState::Backfilled` into `MANIFEST`, so a power-loss crash immediately after install
+/// never leaves phantom index entries pointing to rolled-back rows.
+#[test]
+fn backfill_install_makes_async_scan_ts_durable_before_manifest() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(6101);
+        let cfg = config(storage);
+        let e = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 8);
+        e.checkpoint_flushing().unwrap();
+
+        let (ix, _) = e
+            .create_ordered_index("t_team_async", t, vec![TEAM], false)
+            .unwrap();
+
+        // Commit additional rows asynchronously (`visible_ts > durable_ts`) before the backfill
+        // scans, so the backfill captures these rows in its scan snapshot.
+        let async_ts = {
+            let mut tx = e.begin();
+            tx.set_durability(rizzdb_txn::Durability::Async);
+            for k in 100..112 {
+                tx.insert(t, row(k, Some(k % 5), k * 10)).unwrap();
+            }
+            tx.commit().unwrap().unwrap()
+        };
+        assert!(
+            e.durable_ts() < async_ts,
+            "async commit must start above durable_ts"
+        );
+
+        // Advance until Phase::Install persists `Backfilled` (phase moves past 2).
+        for _ in 0..200 {
+            let _ = e.build_step(ix);
+            if e.index_build_state(ix).is_none_or(|s| s.phase >= 3) {
+                break;
+            }
+        }
+        assert!(
+            e.durable_ts() >= async_ts,
+            "install_backfill must sync WAL through scan_ts ({storage:?})"
+        );
+
+        // Simulate immediate power loss right after manifest install without clean close.
+        let crashed = Arc::new(vfs.crash(0));
+        drop(e);
+
+        let reopened = Engine::open(crashed, cfg).unwrap();
+        reopened.wait_index_ready(ix, WAIT).unwrap();
+        assert_fresh(&reopened, t, ix);
+        assert_eq!(reopened.begin_read_only().scan(t).unwrap().len(), 20);
+    }
+}
+
+/// ADR-0043: online ordered-index backfill spills compact in bounded-fan-in multi-pass merges
+/// through the shared `RunFiles` FD cache, keeping open run files bounded even when dozens of
+/// temporary spills are produced.
+#[test]
+fn backfill_spills_compact_with_bounded_fanin_and_shared_run_files() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let mut cfg = config(storage);
+        cfg.lsm.backfill_buffer_bytes = 256;
+        cfg.lsm.max_open_runs = 4;
+        cfg.test.work_batch = 16;
+        let e = Engine::create(Arc::new(SimVfs::new(6102)), cfg).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 220);
+
+        let (ix, _) = e
+            .create_ordered_index("t_team_spills", t, vec![TEAM], false)
+            .unwrap();
+        for _ in 0..500 {
+            if e.build_step(ix) == Step::Done {
+                break;
+            }
+            assert!(
+                e.lsm_stats().open_run_files <= 4,
+                "open_run_files exceeded max_open_runs during backfill ({storage:?})"
+            );
+        }
+        e.wait_index_ready(ix, WAIT).unwrap();
+        assert!(e.lsm_stats().open_run_files <= 4);
+        assert_fresh(&e, t, ix);
+    }
+}
+
+/// `EngineInner::maintain()` must not hold `CloseState::gate` across `build_step()`, so a failing
+/// unique ordered-index build running alongside a background executor cleanly drops the index and
+/// stops its build task without triggering `assert_not_held` or deadlocking with `Engine::close()`.
+#[test]
+fn maintain_with_background_executor_and_failing_unique_index_does_not_panic() {
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.maintenance = rizzdb_txn::Maintenance::Executor(rizzdb_txn::WorkerPool::new(2));
+    let e = Engine::create(Arc::new(SimVfs::new(6103)), cfg).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    {
+        let mut tx = e.begin();
+        tx.insert(t, row(1, Some(7), 10)).unwrap();
+        tx.insert(t, row(2, Some(7), 20)).unwrap();
+        tx.commit().unwrap();
+    }
+    let (ix, _) = e
+        .create_ordered_index("t_team_uniq_fail", t, vec![TEAM], true)
+        .unwrap();
+    for _ in 0..64 {
+        let _ = e.maintain();
+        if e.index_build_state(ix).is_none() {
+            break;
+        }
+    }
+    let err = e.wait_index_ready(ix, WAIT).unwrap_err();
+    assert!(
+        matches!(err, Error::UniqueViolation { .. }),
+        "expected UniqueViolation, got {err:?}"
+    );
+    drop(e);
+}
+
+/// ADR-0014: all LSM tables share one engine-wide primary-key `RowCache` carved out of
+/// `memory_budget / 2` (capped at `memory_budget / 4`), so creating many tables never multiplies
+/// cache memory past `memory_budget`, and dropping tables releases their cached entries.
+#[test]
+fn shared_row_cache_bounds_memory_across_many_tables() {
+    let mut cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig {
+            memory_budget: 2 << 20, // 2 MiB -> cache_bytes = 1 MiB, max row_cache = 512 KiB
+            row_cache_bytes: 32 << 20, // default 32 MiB must clamp to memory_budget / 4
+            ..LsmConfig::standard()
+        },
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    cfg.lsm.block_bytes = 4 << 10;
+    let e = Engine::create(Arc::new(SimVfs::new(6104)), cfg).unwrap();
+    let cap = e.row_cache_effective_capacity();
+    assert!(
+        cap > 0 && cap <= 512 * 1024,
+        "unexpected row cache cap {cap}"
+    );
+
+    let payload = "p".repeat(2048);
+    let mut tables = Vec::new();
+    for idx in 0..10 {
+        let def = TableDefInput {
+            name: format!("rc_t{idx}"),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "pad".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        };
+        let (tid, _) = e.create_table(def).unwrap();
+        let mut tx = e.begin();
+        for k in 0..40i64 {
+            tx.insert(
+                tid,
+                Row::new(vec![Value::Int64(k), Value::Text(payload.clone().into())]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        tables.push(tid);
+    }
+
+    // Warm point reads across all 10 tables (~800 KiB of rows > 512 KiB shared cap).
+    let ro = e.begin_read_only();
+    for &tid in &tables {
+        for k in 0..40i64 {
+            let got = ro.get_by_pk(tid, &[Value::Int64(k)]).unwrap().unwrap();
+            assert_eq!(got.1.values()[0], Value::Int64(k));
+        }
+    }
+    drop(ro);
+
+    let used = e.row_cache_used_bytes();
+    assert!(used > 0, "expected shared row cache to populate");
+    assert!(
+        used <= cap,
+        "shared row cache exceeded cap: used={used} > cap={cap}"
+    );
+}
+
+/// ADR-0025: stored primary keys and ordered-index keys are capped at `MAX_ENCODED_KEY_BYTES`
+/// (16 KiB) across inserts, updates, transactional DDL, and online backfill so valid committed
+/// rows can never overflow `MAX_MANIFEST_LEN`, while lookup probes remain permissive.
+#[test]
+fn oversized_primary_key_and_ordered_index_key_rejected() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let e = Engine::create(Arc::new(SimVfs::new(6105)), config(storage)).unwrap();
+
+        // 1. Oversized TEXT primary key (including NUL-escaping expansion past 16 KiB).
+        let (pk_t, _) = e
+            .create_table(TableDefInput {
+                name: "text_pk".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                }],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let big_ascii = "a".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES);
+        let big_nuls = "\0".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES / 2);
+        let ok_key = "b".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES - 2);
+        {
+            let mut tx = e.begin();
+            assert!(matches!(
+                tx.insert(pk_t, Row::new(vec![Value::Text(big_ascii.clone().into())])),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert!(matches!(
+                tx.insert(pk_t, Row::new(vec![Value::Text(big_nuls.into())])),
+                Err(Error::InvalidValue { .. })
+            ));
+            tx.insert(pk_t, Row::new(vec![Value::Text(ok_key.clone().into())]))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        // Lookup probe with an oversized literal cleanly returns None instead of erroring.
+        assert!(
+            e.begin_read_only()
+                .get_by_pk(pk_t, &[Value::Text(big_ascii.clone().into())])
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Non-indexed large TEXT column succeeds, then online and transactional ordered-index
+        // builds reject it cleanly without infinite retry or manifest corruption.
+        let (idx_t, _) = e
+            .create_table(TableDefInput {
+                name: "text_idx".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "body".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: true,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let rid = {
+            let mut tx = e.begin();
+            let rid = tx
+                .insert(
+                    idx_t,
+                    Row::new(vec![Value::Int64(1), Value::Text(big_ascii.clone().into())]),
+                )
+                .unwrap();
+            tx.commit().unwrap();
+            rid
+        };
+        // Transactional CREATE INDEX fails immediately with InvalidValue.
+        {
+            let mut tx = e.begin();
+            let err = tx
+                .create_index_def(
+                    "tx_big_body_idx",
+                    idx_t,
+                    rizzdb_core::IndexKind::Ordered {
+                        columns: vec![ColumnId::new(1)],
+                        desc: vec![false],
+                        unique: false,
+                    },
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+        }
+        // Online CREATE INDEX fails permanently (non-retryable) during backfill scan.
+        let (bad_ix, _) = e
+            .create_ordered_index("online_big_body_idx", idx_t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let err = e.wait_index_ready(bad_ix, WAIT).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidValue { .. }),
+            "expected InvalidValue from online backfill, got {err:?}"
+        );
+        e.drop_index(bad_ix).unwrap();
+
+        // Replace with a small value, build the ordered index, then verify inserts and updates
+        // with oversized values are rejected before WAL write.
+        {
+            let mut tx = e.begin();
+            tx.update(
+                idx_t,
+                rid,
+                Row::new(vec![Value::Int64(1), Value::Text("small".into())]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let (good_ix, _) = e
+            .create_ordered_index("good_body_idx", idx_t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        e.wait_index_ready(good_ix, WAIT).unwrap();
+        {
+            let mut tx = e.begin();
+            assert!(matches!(
+                tx.insert(
+                    idx_t,
+                    Row::new(vec![Value::Int64(2), Value::Text(big_ascii.clone().into())])
+                ),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert!(matches!(
+                tx.update(
+                    idx_t,
+                    rid,
+                    Row::new(vec![Value::Int64(1), Value::Text(big_ascii.into())])
+                ),
+                Err(Error::InvalidValue { .. })
+            ));
+        }
+    }
+}

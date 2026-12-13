@@ -4,7 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
-issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051]
+issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051, ISS-6xww]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -232,3 +232,10 @@ Adds a proportional writer slowdown stage ahead of hard write stalls (`WriteStal
 pressured secondary trees during compaction stepping:
 - **Proportional slowdown (`LsmConfig::l0_slowdown` = `8`, `slowdown_max_delay` = `2 ms`):** Before entering the full stall loop (`l0_stop`, `max_frozen`, or `> effective_write_buffer_bytes`), `EngineInner::admit_storage` detects slowdown pressure when any compactable tree of the target table has L0 runs in `[effective_l0_slowdown, l0_stop)` with an eligible `ADR-0037` `level0_rule` compaction, when `frozen + 1 == max_frozen` (`max_frozen >= 2`) with `active_bytes >= memtable_bytes() / 2`, or when engine-wide non-corrupt memtable + backfill bytes exceed `3 / 4` of `effective_write_buffer_bytes`. On slowdown, `admit_storage` increments `LsmStats::slowdowns`, wakes the pressured table's `StorageTask`, and — when concurrent background workers are active and a non-blocking `try_lock` check confirms the target job is not parked in error backoff — paces the writer proportionally up to `slowdown_max_delay` on `StorageProgress` via the `Clock` seam (waking early as soon as background progress clears the slowdown, and recording simulated/wall time in `LsmStats::slowdown_nanos`).
 - **Compaction tree priority (`LsmAuthority::compaction_trees`, `StorageView::l0_full`):** `storage_step_inner` steps trees ordered by L0 pressure tier (`>= l0_stop`, then `>= effective_l0_slowdown`, then `>= l0_trigger`, sorted by L0 run count descending and tie-broken by tree list order) rather than fixed `[Rows, Keys, Index..]` order, preventing deep `L1+` compactions on `Tree::Rows` from starving stalled or slowed secondary/key trees.
+
+### 2026-12-13, ISS-6xww
+
+Brings the primary-key row cache (`LsmConfig::row_cache_bytes`, default `32 MiB`) inside `LsmConfig::memory_budget` and `EngineInner::reconcile_memory_budget`:
+- **Engine-wide shared `RowCache`:** Instead of allocating an independent `row_cache_bytes` cache per table (which multiplied memory by table count outside `memory_budget`), `LsmEnv` owns one shared 16-shard `RowCache` carved out of the `memory_budget / 2` cache share (`effective_row_cache_bytes = row_cache_bytes.min(cache_bytes() / 2)`, `block_cache_bytes = cache_bytes() - effective_row_cache_bytes`). Each `LsmAuthority` holds a `TableRowCache` view scoping keys by `[table_id_le: 4][pk_bytes]` with per-table atomic entry tracking (preserving the loom-verified Dekker handshake and O(1) cold-table skips) and clears its table's entries on `Drop`.
+- **Unified cache reconciliation:** When resident non-cache structures exceed `memory_budget / 4`, `EngineInner::reconcile_memory_budget` dynamically shrinks and immediately evicts both `RowCache::set_effective_capacity` and `BlockCache::set_effective_capacity` so their combined capacity stays within `cache_bytes().saturating_sub(overage)`.
+

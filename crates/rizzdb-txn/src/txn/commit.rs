@@ -425,6 +425,11 @@ impl<'e> Txn<'e> {
             let mut row_deltas =
                 self.indexes
                     .deltas(ixs, self.def_of(*t)?, *id, after, &mut tuples);
+            for d in &row_deltas {
+                if let Some(new) = &d.new {
+                    rizzdb_core::check_encoded_key_len(new.as_bytes().len())?;
+                }
+            }
             if self.engine.config.test_skip_index_tombstones() {
                 for d in &mut row_deltas {
                     if d.new.is_some() {

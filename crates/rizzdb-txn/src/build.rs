@@ -40,6 +40,12 @@ use rizzdb_index::ordered::OrderedIx;
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
 const ENTRY_OVERHEAD: usize = 24;
 
+/// Maximum number of temporary backfill spill runs merged in a single pass.
+///
+/// Bounded further by `LsmConfig::max_open_runs` (clamped to `[2, MAX_BACKFILL_SPILL_FANIN]`) so
+/// large online backfills stay strictly within open-file and merge-buffer limits (`ADR-0043`).
+const MAX_BACKFILL_SPILL_FANIN: usize = 16;
+
 /// RAII charge of an active online-backfill sort buffer against `StorageCounters`
 /// (`memtable_total`, `key_log_total`, and `backfill_total`), automatically released on spill,
 /// completion, error, or drop.
@@ -131,10 +137,21 @@ enum Phase {
         scan: Option<Box<dyn crate::ChunkedRead + Send>>,
         buffer: Vec<(Box<[u8]>, u64)>,
         charge: BackfillCharge,
+        /// Temporary spill runs grouped by merge tier (`0` = raw buffer spill); whenever a tier
+        /// reaches `fanin` runs, those `fanin` runs are compacted into one run of `tier + 1`.
+        spills: Vec<(u8, RunRef)>,
+    },
+    /// Bounded-fan-in multi-pass merge of temporary spill runs into the tree's last-level runs.
+    Merge {
         spills: Vec<RunRef>,
+        scan_ts: Timestamp,
     },
     Install {
         runs: Vec<RunRef>,
+        /// Snapshot timestamp at which the backfill scan read; `make_durable(scan_ts)` must
+        /// succeed before `MANIFEST` persists `Backfilled` so unsynced `Async` commits cannot
+        /// leave phantom entries after a crash (`ADR-0023`).
+        scan_ts: Timestamp,
     },
     /// Item 7b: set the completion flag in the commit section (ADR-0030 decision 4).
     Flag,
@@ -297,6 +314,7 @@ impl EngineInner {
         let (phase, pin_ts) = match &job.phase {
             Phase::Start => (0, None),
             Phase::Scan { pin, .. } => (1, Some(pin.ts())),
+            Phase::Merge { .. } => (1, None),
             Phase::Install { .. } => (2, None),
             Phase::Flag => (3, None),
             Phase::Validate { pin, .. } => (4, pin.as_ref().map(SnapshotPin::ts)),
@@ -468,6 +486,33 @@ impl EngineInner {
         self.lsm_env.progress.bump();
     }
 
+    /// Merges a bounded batch of temporary backfill spill runs (`batch.len() <= fanin`) into
+    /// either one intermediate spill run (`split = false`) or the tree's last-level runs
+    /// (`split = true`), retiring the consumed temporary files immediately once merged.
+    fn merge_backfill_spills(
+        &self,
+        lsm: &crate::table::LsmStorage,
+        job: &mut BuildJob,
+        batch: &[RunRef],
+        split: bool,
+    ) -> Result<Vec<RunRef>> {
+        let mut it = lsm.backfill_merge(job.index, batch)?;
+        let runs = lsm.backfill_write(
+            job.index,
+            job.t0,
+            &mut *it,
+            split,
+            &self.checkpoint.manifest,
+            &mut job.files,
+        )?;
+        drop(it);
+        // The temporary runs are retired here once (the merge's handles have no retire hook).
+        let temporary: Vec<FileId> = batch.iter().map(|r| r.file.id).collect();
+        job.files.retain(|f| !temporary.contains(f));
+        lsm.retire_files(&temporary);
+        Ok(runs)
+    }
+
     /// Advances `job` by one step.
     fn build_advance(&self, job: &mut BuildJob) -> Result<Advance> {
         let storage = self.storage_of(job.table);
@@ -554,11 +599,16 @@ impl EngineInner {
                     tuple.clear();
                     tuple.extend(batch.columns.iter().map(|c| c.get(j)));
                     let key = job.ix.entry_of(&tuple, *id);
+                    rizzdb_core::check_encoded_key_len(key.as_bytes().len())?;
                     chunk_bytes += key.as_bytes().len() + ENTRY_OVERHEAD;
                     buffer.push((key.as_bytes().into(), id.sequence));
                 }
                 charge.add(chunk_bytes);
                 let limit = lsm.config().backfill_buffer_bytes.max(1);
+                let fanin = lsm
+                    .config()
+                    .max_open_runs
+                    .clamp(2, MAX_BACKFILL_SPILL_FANIN);
                 if charge.bytes() >= limit || (done && !spills.is_empty() && !buffer.is_empty()) {
                     buffer.sort_unstable();
                     let mut it = std::mem::take(&mut buffer).into_iter().map(Ok);
@@ -570,8 +620,32 @@ impl EngineInner {
                         &self.checkpoint.manifest,
                         &mut job.files,
                     )?;
-                    spills.extend(runs);
+                    spills.extend(runs.into_iter().map(|r| (0u8, r)));
                     charge.clear();
+                    // Keep the number of live spill runs logarithmically bounded via tiered
+                    // compaction: whenever a tier holds `fanin` runs, merge them into one run
+                    // of `tier + 1` and immediately retire the consumed temporary files.
+                    let mut tier = 0u8;
+                    loop {
+                        let count = spills.iter().filter(|(t, _)| *t == tier).count();
+                        if count < fanin {
+                            break;
+                        }
+                        let mut batch_runs = Vec::with_capacity(fanin);
+                        let mut rest = Vec::with_capacity(spills.len() - fanin);
+                        for (t, r) in spills.drain(..) {
+                            if t == tier && batch_runs.len() < fanin {
+                                batch_runs.push(r);
+                            } else {
+                                rest.push((t, r));
+                            }
+                        }
+                        spills = rest;
+                        let merged = self.merge_backfill_spills(&lsm, job, &batch_runs, false)?;
+                        let next_tier = tier.saturating_add(1);
+                        spills.extend(merged.into_iter().map(|r| (next_tier, r)));
+                        tier = next_tier;
+                    }
                 }
                 if !done {
                     job.phase = Phase::Scan {
@@ -583,9 +657,10 @@ impl EngineInner {
                     };
                     return Ok(Advance::Stepped);
                 }
+                let scan_ts = pin.ts();
                 drop(pin);
                 // Step 3: the last level's runs, from the spills or the one buffer.
-                let runs = if spills.is_empty() {
+                if spills.is_empty() {
                     buffer.sort_unstable();
                     let mut it = buffer.into_iter().map(Ok);
                     let runs = lsm.backfill_write(
@@ -597,33 +672,56 @@ impl EngineInner {
                         &mut job.files,
                     )?;
                     charge.clear();
-                    runs
+                    job.phase = Phase::Install { runs, scan_ts };
                 } else {
                     charge.clear();
-                    let mut it = lsm.backfill_merge(job.index, &spills)?;
-                    let runs = lsm.backfill_write(
-                        job.index,
-                        job.t0,
-                        &mut *it,
-                        true,
-                        &self.checkpoint.manifest,
-                        &mut job.files,
-                    )?;
-                    drop(it);
-                    // The temporary runs are retired here once (the merge's handles have no
-                    // retire hook; review of 6b/7a, 5).
-                    let temporary: Vec<FileId> = spills.iter().map(|r| r.file.id).collect();
-                    job.files.retain(|f| !temporary.contains(f));
-                    lsm.retire_files(&temporary);
-                    runs
-                };
-                job.phase = Phase::Install { runs };
+                    // Order smallest tiers first so multi-pass merging compacts smaller runs
+                    // together before touching higher tiers.
+                    spills.sort_by_key(|(tier, _)| *tier);
+                    let ordered: Vec<RunRef> = spills.into_iter().map(|(_, r)| r).collect();
+                    if ordered.len() <= fanin {
+                        let runs = self.merge_backfill_spills(&lsm, job, &ordered, true)?;
+                        job.phase = Phase::Install { runs, scan_ts };
+                    } else {
+                        job.phase = Phase::Merge {
+                            spills: ordered,
+                            scan_ts,
+                        };
+                    }
+                }
                 Ok(Advance::Stepped)
             }
-            Phase::Install { runs } => {
+            Phase::Merge {
+                mut spills,
+                scan_ts,
+            } => {
                 let lsm = storage.ok_or_else(|| Error::Unsupported {
                     message: "a backfill of a storage without index trees".to_owned(),
                 })?;
+                let fanin = lsm
+                    .config()
+                    .max_open_runs
+                    .clamp(2, MAX_BACKFILL_SPILL_FANIN);
+                if spills.len() <= fanin {
+                    let runs = self.merge_backfill_spills(&lsm, job, &spills, true)?;
+                    job.phase = Phase::Install { runs, scan_ts };
+                } else {
+                    let batch: Vec<RunRef> = spills.drain(..fanin).collect();
+                    let merged = self.merge_backfill_spills(&lsm, job, &batch, false)?;
+                    spills.extend(merged);
+                    job.phase = Phase::Merge { spills, scan_ts };
+                }
+                Ok(Advance::Stepped)
+            }
+            Phase::Install { runs, scan_ts } => {
+                let lsm = storage.ok_or_else(|| Error::Unsupported {
+                    message: "a backfill of a storage without index trees".to_owned(),
+                })?;
+                // ADR-0023 decision 3: the backfill runs reflect committed rows visible at
+                // `scan_ts`, which may exceed `durable_ts` under `Durability::Async`. Sync the
+                // WAL through `scan_ts` before `MANIFEST` persists `Backfilled` so a crash
+                // cannot leave phantom entries in the index tree.
+                self.lsm_env.make_durable(scan_ts)?;
                 let installed =
                     match lsm.install_backfill(job.index, job.t0, &runs, &self.checkpoint.manifest)
                     {
@@ -648,7 +746,7 @@ impl EngineInner {
                 } else {
                     // No entry yet, or `replay_from` below `T0`: a flushing checkpoint names
                     // the table's memtables, then the install is retried.
-                    job.phase = Phase::Install { runs };
+                    job.phase = Phase::Install { runs, scan_ts };
                     Ok(Advance::NeedsCheckpoint)
                 }
             }

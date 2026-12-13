@@ -128,8 +128,10 @@ pub struct LsmConfig {
     /// ADR-0036 decision 3: a manifest file rolls to a new snapshot once its edits
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
     pub manifest_roll_min: u64,
-    /// Per-table MVCC-safe primary-key row cache budget in bytes (`32 MiB` default;
-    /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled).
+    /// Engine-wide MVCC-safe primary-key row cache budget in bytes, carved out of the
+    /// `memory_budget / 2` cache share and capped at `memory_budget / 4` (`32 MiB` default;
+    /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled;
+    /// `ADR-0014`).
     pub row_cache_bytes: u64,
     /// ADR-0043: the most run files open at once across every LSM table of
     /// the engine (512; tiny 8); a run the bound closed is reopened by name when read again.
@@ -310,12 +312,30 @@ impl LsmConfig {
         true
     }
 
-    /// The block cache capacity (half the budget).
+    /// Total cache share of `memory_budget` (half the budget, split between `BlockCache` and
+    /// the shared engine-wide primary-key `RowCache`; `0` when the block cache is disabled).
     pub fn cache_bytes(&self) -> u64 {
         if !self.block_cache_enabled() {
             return 0;
         }
         self.memory_budget / 2
+    }
+
+    /// Engine-wide primary-key row cache capacity carved out of [`Self::cache_bytes`], capped at
+    /// half the cache share (`memory_budget / 4`) so small `memory_budget` settings remain
+    /// bounded even when `row_cache_bytes` stays at its default (`ADR-0014`).
+    pub fn effective_row_cache_bytes(&self) -> u64 {
+        if !self.block_cache_enabled() {
+            return 0;
+        }
+        self.row_cache_bytes.min(self.cache_bytes() / 2)
+    }
+
+    /// Block cache capacity: the remainder of [`Self::cache_bytes`] after
+    /// [`Self::effective_row_cache_bytes`] (`ADR-0014`).
+    pub fn block_cache_bytes(&self) -> u64 {
+        self.cache_bytes()
+            .saturating_sub(self.effective_row_cache_bytes())
     }
 
     /// Effective L0 run count at which proportional writer slowdown begins before `l0_stop`, or

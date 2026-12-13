@@ -1127,6 +1127,7 @@ fn kept_table(memory_budget: u64) -> H {
         group_bytes: [1 << 20, 1 << 20],
         max_group_entries: 4_096,
         memory_budget,
+        row_cache_bytes: 0,
         ..roomy()
     })))
 }

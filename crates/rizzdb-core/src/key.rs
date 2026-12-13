@@ -44,6 +44,26 @@ const PRESENT: u8 = 0x01;
 /// Bytes of the `RowId.sequence` suffix of an index entry.
 const ROW_SUFFIX: usize = 8;
 
+/// Maximum encoded byte length of a stored primary key or ordered-index entry (`ADR-0025`).
+///
+/// Keeps `RunRef::{min_key, max_key}` bounded so valid committed keys can never overflow
+/// `MAX_MANIFEST_LEN` (64 MiB) during flushing, checkpointing, or recovery. Lookup probes are
+/// not restricted by this limit so queries with oversized literals cleanly return no match.
+pub const MAX_ENCODED_KEY_BYTES: usize = 16 * 1024;
+
+/// Rejects an encoded primary-key or ordered-index key exceeding [`MAX_ENCODED_KEY_BYTES`].
+#[inline]
+pub fn check_encoded_key_len(len: usize) -> Result<()> {
+    if len > MAX_ENCODED_KEY_BYTES {
+        return Err(Error::InvalidValue {
+            message: format!(
+                "encoded key size {len} bytes exceeds maximum {MAX_ENCODED_KEY_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// One column of an ordered index as its entries encode it (ADR-0029 decision 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IndexColumn {
@@ -261,6 +281,38 @@ impl Key {
         Some(out.into_key())
     }
 
+    /// Exact encoded byte length of `Key::of_row(def, row)` without allocating (`0` if `def` has
+    /// no primary key).
+    pub fn encoded_row_key_len(def: &TableDef, row: &Row) -> usize {
+        if def.primary_key.is_empty() {
+            return 0;
+        }
+        let values = row.values();
+        let mut total = 0usize;
+        for c in &def.primary_key {
+            let t = def.columns[c.index()].data_type;
+            total = total.saturating_add(encoded_component_len(t, &values[c.index()]));
+        }
+        total
+    }
+
+    /// Checks that the encoded ordered-index entry for `(cols, tuple)` (including the 8-byte
+    /// `RowId` suffix) does not exceed [`MAX_ENCODED_KEY_BYTES`], without allocating.
+    pub fn check_index_entry_len(cols: &[IndexColumn], tuple: &[Value]) -> Result<()> {
+        let mut total = ROW_SUFFIX;
+        for (c, v) in cols.iter().zip(tuple) {
+            if matches!(v, Value::Null) {
+                total = total.saturating_add(1);
+                continue;
+            }
+            if c.nullable {
+                total = total.saturating_add(1);
+            }
+            total = total.saturating_add(encoded_component_len(c.data_type, v));
+        }
+        check_encoded_key_len(total)
+    }
+
     /// The key's values, one per key column of `def`; `None` if `def` has no primary key or the
     /// bytes are not a key of `def` (corruption reporting).
     pub fn decode(&self, def: &TableDef) -> Option<Vec<Value>> {
@@ -460,6 +512,22 @@ impl KeyBuf {
             Some(heap) => Key::new(&heap),
             None => Key::new(&self.stack[..self.len]),
         }
+    }
+}
+
+/// Exact encoded byte length of one non-NULL key component (`ADR-0025`).
+#[inline]
+fn encoded_component_len(t: DataType, v: &Value) -> usize {
+    match v.physical_for(t) {
+        Physical::I64(_) | Physical::F64(_) => 8,
+        Physical::I128(_) => 16,
+        Physical::Bool(_) => 1,
+        Physical::Text(s) => {
+            let bytes = s.as_bytes();
+            let nuls = bytes.iter().filter(|&&b| b == 0).count();
+            bytes.len().saturating_add(nuls).saturating_add(2)
+        }
+        Physical::Null | Physical::Json(_) | Physical::Bytes(_) => 0,
     }
 }
 

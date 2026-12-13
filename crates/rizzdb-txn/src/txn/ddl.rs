@@ -551,26 +551,32 @@ impl<'e> Txn<'e> {
             (table_def, idx_def, is_created)
         };
 
-        // For unique ordered indexes, immediately validate uniqueness over all visible rows
-        // (committed snapshot overlaid with uncommitted writes in this transaction).
+        // For ordered indexes, validate key length bounds (and uniqueness when unique) over all
+        // visible rows (committed snapshot overlaid with uncommitted writes in this transaction).
         let mut committed_unique_tuples: Vec<(Key, RowId)> = Vec::new();
-        if idx_def.is_ordered() && idx_def.is_unique() {
+        if idx_def.is_ordered() {
             let ix = OrderedIx::new(&idx_def, &table_def);
-            let visible = self.scan(table)?;
-            let mut seen: HashSet<Key> = HashSet::new();
-            for (rid, row) in visible {
-                let (prefix, null) = ix.prefix(&table_def, &row);
-                if null {
-                    continue;
-                }
-                if !seen.insert(prefix.clone()) {
-                    return Err(Error::UniqueViolation {
-                        table,
-                        index: idx_def.id,
-                    });
-                }
-                if !is_created_in_txn && !self.writes.contains_key(&(table, rid)) {
-                    committed_unique_tuples.push((prefix, rid));
+            if idx_def.is_unique() || ix.has_variable_key_column() {
+                let visible = self.scan(table)?;
+                let mut seen: HashSet<Key> = HashSet::new();
+                for (rid, row) in visible {
+                    ix.check_row_key_len(&table_def, &row)?;
+                    if !idx_def.is_unique() {
+                        continue;
+                    }
+                    let (prefix, null) = ix.prefix(&table_def, &row);
+                    if null {
+                        continue;
+                    }
+                    if !seen.insert(prefix.clone()) {
+                        return Err(Error::UniqueViolation {
+                            table,
+                            index: idx_def.id,
+                        });
+                    }
+                    if !is_created_in_txn && !self.writes.contains_key(&(table, rid)) {
+                        committed_unique_tuples.push((prefix, rid));
+                    }
                 }
             }
         }
@@ -1362,20 +1368,21 @@ impl<'e> Txn<'e> {
 
         let mut next_snap = (*section.catalog).clone();
         let mut created_lsm_tables: Vec<TableId> = Vec::new();
-        let mut new_bitmap_reps: Vec<(IndexId, Arc<index::IndexShared>)> = Vec::new();
+        let mut new_bitmap_reps: Vec<(IndexId, rizzdb_base::sync::Arc<index::IndexShared>)> =
+            Vec::new();
         let mut dropped_indexes: Vec<IndexDef> = Vec::new();
         let mut pending_ordered_builds: Vec<(IndexDef, TableDef)> = Vec::new();
         let mut pending_fts_builds: Vec<(
             IndexId,
             TableId,
             Vec<ColumnId>,
-            Arc<crate::fts::LiveFts>,
+            rizzdb_base::sync::Arc<crate::fts::LiveFts>,
         )> = Vec::new();
         let mut pending_jbm_builds: Vec<(
             IndexId,
             TableId,
             ColumnId,
-            Arc<crate::json_bitmap::LiveJsonBitmap>,
+            rizzdb_base::sync::Arc<crate::json_bitmap::LiveJsonBitmap>,
         )> = Vec::new();
         let mut altered_existing_tables = false;
 
@@ -1486,7 +1493,10 @@ impl<'e> Txn<'e> {
                                 .collect();
                             new_bitmap_reps.push((
                                 idx_def.id,
-                                Arc::new(index::IndexShared::new(idx_def.clone(), defaults)),
+                                rizzdb_base::sync::Arc::new(index::IndexShared::new(
+                                    idx_def.clone(),
+                                    defaults,
+                                )),
                             ));
                         }
                         IndexKind::Fulltext { columns } => {
@@ -1608,7 +1618,7 @@ impl<'e> Txn<'e> {
                 }
             }
             for (idx_id, shared) in &new_bitmap_reps {
-                rep_map.insert(*idx_id, Arc::clone(shared));
+                rep_map.insert(*idx_id, rizzdb_base::sync::Arc::clone(shared));
             }
         }
         section.publish(&cat_record, &[]);
