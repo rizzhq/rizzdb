@@ -544,7 +544,10 @@ fn extended_query_parse_bind_describe_execute_text_binary_and_suspension() {
     assert_eq!(row[2], None);
     assert_eq!(row[3].as_deref(), Some(b"f".as_slice()));
 
-    // 3. Portal pagination with max_rows = 2 -> PortalSuspended ('s') twice, then CommandComplete.
+    // 3. Portal pagination across Sync (inside BEGIN per PostgreSQL portal lifetime rules) ->
+    //    PortalSuspended ('s') twice, then CommandComplete.
+    let (_, status) = c.simple_query("BEGIN");
+    assert_eq!(status, b'T');
     c.send_parse("all_users", "SELECT id FROM users ORDER BY id ASC", &[]);
     c.send_bind("p1", "all_users", &[], &[], &[0]);
     c.send_execute("p1", 2);
@@ -564,6 +567,8 @@ fn extended_query_parse_bind_describe_execute_text_binary_and_suspension() {
     let (msgs, _) = c.read_until_ready();
     assert_eq!(msgs.iter().filter(|m| m.tag == b'D').count(), 1);
     assert_eq!(msgs.last().expect("ok").tag, b'C');
+    let (_, status) = c.simple_query("COMMIT");
+    assert_eq!(status, b'I');
 
     // 4. Close prepared statement -> CloseComplete, then Bind fails cleanly.
     c.send_close(b'S', "get_user");

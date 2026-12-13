@@ -37,6 +37,8 @@ const MAX_PREPARED_BYTES_PER_CONN: usize = 4 * 1024 * 1024;
 const MAX_PORTALS_PER_CONN: usize = 64;
 /// Maximum total decoded parameter bytes retained across all open portals on a single connection.
 const MAX_PORTAL_PARAMS_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
+/// Maximum total suspended portal result bytes retained on a single connection.
+const MAX_PORTAL_RESULT_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
 /// Maximum length in bytes of any string session GUC value.
 const MAX_GUC_VALUE_BYTES: usize = 4 * 1024;
 /// Maximum number of active savepoints in a single explicit transaction.
@@ -499,10 +501,51 @@ impl PortalResult {
     }
 }
 
+/// Snapshot of the statement bound into a portal so re-parsing `""` or overwriting/closing a
+/// prepared statement name cannot redirect or invalidate an already-bound portal.
+#[derive(Clone)]
+enum BoundStatement {
+    Empty,
+    Control(ControlCommand),
+    Sql {
+        prepared: Arc<PreparedSql>,
+        declared_param_oids: Vec<i32>,
+    },
+}
+
+impl BoundStatement {
+    fn from_kind(kind: &StatementKind) -> Self {
+        match kind {
+            StatementKind::Empty => Self::Empty,
+            StatementKind::Control(cmd) => Self::Control(cmd.clone()),
+            StatementKind::Sql {
+                prepared,
+                declared_param_oids,
+                ..
+            } => Self::Sql {
+                prepared: Arc::clone(prepared),
+                declared_param_oids: declared_param_oids.clone(),
+            },
+        }
+    }
+
+    fn is_txn_end(&self) -> bool {
+        matches!(
+            self,
+            Self::Control(
+                ControlCommand::Commit
+                    | ControlCommand::Rollback
+                    | ControlCommand::RollbackToSavepoint(_)
+            )
+        )
+    }
+}
+
 struct StoredPortal {
-    stmt_name: String,
+    bound_stmt: BoundStatement,
     params: Vec<Value>,
     params_bytes: usize,
+    result_bytes: usize,
     result_formats: Vec<i16>,
     /// Populated lazily on first `Execute` (or resumed across `PortalSuspended` batches).
     executed: Option<PortalResult>,
@@ -607,8 +650,14 @@ impl SessionState {
     }
 
     /// Commits an active implicit transaction at the end of a Simple Query message or at an
-    /// Extended Query `Sync` boundary. Always leaves `txn_mode == TxnMode::None`.
+    /// Extended Query `Sync` boundary, and closes any non-explicit-transaction portals so
+    /// suspended portals cannot outlive `Sync` outside `BEGIN`. Always leaves
+    /// `txn_mode != TxnMode::Implicit`.
     fn finish_implicit_txn(&mut self) -> Result<()> {
+        if self.txn_mode == TxnMode::Explicit {
+            return Ok(());
+        }
+        self.portals.clear();
         if self.txn_mode != TxnMode::Implicit {
             return Ok(());
         }
@@ -617,7 +666,6 @@ impl SessionState {
         self.savepoints.clear();
         if self.cancel_flag.swap(false, Ordering::AcqRel) {
             drop(tx);
-            self.portals.clear();
             return Err(Error::QueryCancelled {
                 reason: "canceling statement due to user request".to_owned(),
             });
@@ -625,7 +673,6 @@ impl SessionState {
         if let Some(tx) = tx
             && let Err(err) = tx.commit()
         {
-            self.portals.clear();
             return Err(err);
         }
         Ok(())
@@ -672,7 +719,9 @@ impl SessionState {
                 // and ReadyForQuery reports 'I' (idle).
                 self.abort_implicit_txn();
             }
-            TxnMode::None => {}
+            TxnMode::None => {
+                self.portals.clear();
+            }
         }
     }
 }
@@ -1028,12 +1077,19 @@ fn handle_post_startup(
             break;
         }
 
-        // In Extended Query, after an error we discard messages until `Sync` ('S').
+        // In Extended Query, after an error we discard messages until `Sync` ('S'), while still
+        // honoring `Flush` ('H') so drivers waiting for `ErrorResponse` before sending `Sync`
+        // never deadlock.
         if state.skip_until_sync {
             if tag == b'S' {
                 state.skip_until_sync = false;
                 state.cancel_flag.store(false, Ordering::Release);
+                if !state.in_explicit_transaction() {
+                    state.portals.clear();
+                }
                 write_ready(stream, state.ready_status())?;
+                stream.flush()?;
+            } else if tag == b'H' {
                 stream.flush()?;
             }
             continue;
@@ -1074,6 +1130,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    stream.flush()?;
                     false
                 }
                 Err(_) => true,
@@ -1088,6 +1145,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    stream.flush()?;
                     false
                 }
                 Err(_) => true,
@@ -1104,15 +1162,13 @@ fn handle_post_startup(
                             ..
                         }
                     ) {
-                        let code = aborted_sqlstate(&state, &err);
-                        let _ = write_fatal(stream, code, &err.to_string());
-                        let _ = stream.flush();
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                     }
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    stream.flush()?;
                     false
                 }
                 Err(_) => true,
@@ -1125,7 +1181,16 @@ fn handle_post_startup(
                     if matches!(
                         err,
                         Error::Io {
-                            op: "pgwire_write" | "copy_read" | "copy_desync",
+                            op: "pgwire_write",
+                            ..
+                        }
+                    ) {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                    }
+                    if matches!(
+                        err,
+                        Error::Io {
+                            op: "copy_read" | "copy_desync",
                             ..
                         }
                     ) {
@@ -1138,6 +1203,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    stream.flush()?;
                     false
                 }
                 Err(_) => true,
@@ -1152,6 +1218,7 @@ fn handle_post_startup(
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(stream, code, &err.to_string())?;
+                    stream.flush()?;
                     false
                 }
                 Err(_) => true,
@@ -1199,6 +1266,7 @@ fn handle_post_startup(
                 stream.flush()?;
             } else {
                 state.skip_until_sync = true;
+                stream.flush()?;
             }
         }
     }
@@ -1319,8 +1387,46 @@ fn authenticate(
     }
 }
 
+/// Strips leading ASCII whitespace, `-- ...` line comments, and `/* ... */` (including nested)
+/// block comments from `sql` so control-command detection handles commented statements cleanly.
+fn strip_leading_sql_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => sql = &rest[idx + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = sql.strip_prefix("/*") {
+            let bytes = rest.as_bytes();
+            let mut i = 0;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return sql;
+            }
+            sql = &rest[i..];
+        } else {
+            return sql;
+        }
+    }
+}
+
 fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
-    let trimmed = stmt.trim().trim_end_matches(';').trim();
+    let trimmed = strip_leading_sql_comments(stmt)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
@@ -2471,9 +2577,10 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
     }
 
     let mut approx_bytes = base_approx_bytes;
-    let kind = if trimmed.is_empty() {
+    let stripped = strip_leading_sql_comments(trimmed);
+    let kind = if stripped.is_empty() {
         StatementKind::Empty
-    } else if let Some(cmd) = parse_control_command(trimmed)? {
+    } else if let Some(cmd) = parse_control_command(stripped)? {
         StatementKind::Control(cmd)
     } else {
         let prepared = rizzdb_query::prepare_sql(trimmed)?;
@@ -2511,6 +2618,60 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
 
 fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Result<StatementDesc> {
     Ok(describe_statement_with_params(state, stmt_name)?.0)
+}
+
+fn describe_bound_statement(
+    state: &SessionState,
+    bound: &BoundStatement,
+) -> Result<Option<Vec<(String, DataType)>>> {
+    match bound {
+        BoundStatement::Empty => Ok(None),
+        BoundStatement::Control(ControlCommand::Show(what)) => {
+            Ok(Some(vec![(what.to_ascii_lowercase(), DataType::Text)]))
+        }
+        BoundStatement::Control(ControlCommand::ShowAll) => Ok(Some(vec![
+            ("name".to_owned(), DataType::Text),
+            ("setting".to_owned(), DataType::Text),
+            ("description".to_owned(), DataType::Text),
+        ])),
+        BoundStatement::Control(ControlCommand::Backup(_)) => Ok(Some(vec![
+            ("backup_ts".to_owned(), DataType::Int64),
+            ("files".to_owned(), DataType::Int64),
+            ("wal_segments".to_owned(), DataType::Int64),
+            ("copied_bytes".to_owned(), DataType::Int64),
+        ])),
+        BoundStatement::Control(_) => Ok(None),
+        BoundStatement::Sql {
+            prepared,
+            declared_param_oids,
+        } => {
+            let pre_desc_bytes = prepared
+                .param_count()
+                .max(declared_param_oids.len())
+                .saturating_mul(std::mem::size_of::<Option<DataType>>().saturating_mul(2));
+            let _pre_desc_mem = match &state.query_pool {
+                Some(pool) if pre_desc_bytes > 0 => Some(pool.reserve(pre_desc_bytes)?),
+                _ => None,
+            };
+            let param_hints: Vec<Option<DataType>> = declared_param_oids
+                .iter()
+                .map(|&oid| {
+                    if oid == 0 {
+                        None
+                    } else {
+                        DataType::from_pg_oid(oid)
+                    }
+                })
+                .collect();
+            let desc = if let Some(tx) = state.txn.as_ref() {
+                prepared.describe_with_param_hints(tx, &param_hints)?
+            } else {
+                let ro = state.engine.begin_read_only();
+                prepared.describe_with_param_hints(&ro, &param_hints)?
+            };
+            Ok(desc.columns)
+        }
+    }
 }
 
 fn describe_statement_with_params(
@@ -2795,6 +2956,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     }
 
+    let bound_stmt = BoundStatement::from_kind(&state.statements[&stmt_name].kind);
     let params_bytes: usize = params
         .iter()
         .map(crate::copy::estimate_value_bytes)
@@ -2826,9 +2988,10 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
     state.portals.insert(
         portal_name,
         StoredPortal {
-            stmt_name,
+            bound_stmt,
             params,
             params_bytes,
+            result_bytes: 0,
             result_formats,
             executed: None,
             _param_mem: param_mem,
@@ -2867,10 +3030,10 @@ fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[
             Ok(())
         }
         b'P' => {
-            let (stmt_name, result_formats) = state
+            let (bound_stmt, result_formats) = state
                 .portals
                 .get(&name)
-                .map(|p| (p.stmt_name.clone(), p.result_formats.clone()))
+                .map(|p| (p.bound_stmt.clone(), p.result_formats.clone()))
                 .ok_or_else(|| {
                     if state.txn_aborted {
                         Error::InvalidQuery {
@@ -2883,13 +3046,9 @@ fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[
                     }
                 })?;
             if state.txn_aborted {
-                let allowed_end = state
-                    .statements
-                    .get(&stmt_name)
-                    .is_some_and(|s| s.kind.is_txn_end());
-                check_not_aborted(state, allowed_end)?;
+                check_not_aborted(state, bound_stmt.is_txn_end())?;
             }
-            let (_, columns) = describe_statement_cached(state, &stmt_name)?;
+            let columns = describe_bound_statement(state, &bound_stmt)?;
             match columns {
                 Some(cols) => {
                     let fmts = resolve_result_formats(&cols, &result_formats);
@@ -2951,10 +3110,7 @@ fn handle_execute(
         // Fast streaming path: unbounded Execute (`max_rows == 0`) on a `SELECT` writes `DataRow`
         // batches directly to the wire without materializing the full result set in RAM.
         if max_rows == usize::MAX
-            && let Some(StoredStatement {
-                kind: StatementKind::Sql { prepared, .. },
-                ..
-            }) = state.statements.get(&portal.stmt_name)
+            && let BoundStatement::Sql { prepared, .. } = &portal.bound_stmt
             && prepared.is_select()
         {
             let prepared = Arc::clone(prepared);
@@ -2967,11 +3123,7 @@ fn handle_execute(
                 false,
             );
         }
-        if let Some(StoredStatement {
-            kind: StatementKind::Control(ControlCommand::Copy(spec)),
-            ..
-        }) = state.statements.get(&portal.stmt_name)
-        {
+        if let BoundStatement::Control(ControlCommand::Copy(spec)) = &portal.bound_stmt {
             let spec = spec.clone();
             check_not_aborted(state, false)?;
             if state.txn_mode == TxnMode::None {
@@ -2990,25 +3142,13 @@ fn handle_execute(
                 &state.cancel_flag,
             );
         }
-        let exec_res = match state.statements.get(&portal.stmt_name) {
-            None => Err(Error::InvalidQuery {
-                message: format!("prepared statement {:?} does not exist", portal.stmt_name),
-            }),
-            Some(StoredStatement {
-                kind: StatementKind::Empty,
-                ..
-            }) => Ok(PortalResult::Empty),
-            Some(StoredStatement {
-                kind: StatementKind::Control(cmd),
-                ..
-            }) => {
+        let exec_res = match &portal.bound_stmt {
+            BoundStatement::Empty => Ok(PortalResult::Empty),
+            BoundStatement::Control(cmd) => {
                 let cmd = cmd.clone();
                 execute_control(state, runtime, &cmd, &portal.result_formats, false)
             }
-            Some(StoredStatement {
-                kind: StatementKind::Sql { prepared, .. },
-                ..
-            }) => {
+            BoundStatement::Sql { prepared, .. } => {
                 let prepared = Arc::clone(prepared);
                 execute_prepared_sql(
                     state,
@@ -3033,61 +3173,85 @@ fn handle_execute(
     }
 
     let mut done = true;
-    let mut suspended_bytes = 0usize;
-    match portal.executed.as_mut().expect("populated above") {
-        PortalResult::Empty => {
-            write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
-        }
-        PortalResult::Command {
-            tag,
-            param_statuses,
-        } => {
-            for (k, v) in param_statuses.iter() {
-                write_param_status(stream, k, v).map_err(|e| crate::io_err("pgwire_write", e))?;
+    {
+        let StoredPortal {
+            executed,
+            result_mem,
+            result_bytes,
+            ..
+        } = &mut portal;
+        match executed.as_mut().expect("populated above") {
+            PortalResult::Empty => {
+                write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
             }
-            write_command_complete(stream, tag).map_err(|e| crate::io_err("pgwire_write", e))?;
-        }
-        PortalResult::NoticeAndCommand { code, notice, tag } => {
-            write_notice(stream, code, notice).map_err(|e| crate::io_err("pgwire_write", e))?;
-            write_command_complete(stream, tag).map_err(|e| crate::io_err("pgwire_write", e))?;
-        }
-        PortalResult::Rows {
-            rs,
-            formats,
-            cursor,
-            tag,
-        } => {
-            let total = rs.row_count();
-            let remaining = total.saturating_sub(*cursor);
-            let take = remaining.min(max_rows);
-            stream.set_cancel_flag(Some(Arc::clone(&state.cancel_flag)));
-            let write_res = (|| -> Result<()> {
-                for row in rs.rows().skip(*cursor).take(take) {
-                    write_row_view(stream, row, formats, &mut state.row_scratch)
+            PortalResult::Command {
+                tag,
+                param_statuses,
+            } => {
+                for (k, v) in param_statuses.iter() {
+                    write_param_status(stream, k, v)
                         .map_err(|e| crate::io_err("pgwire_write", e))?;
                 }
-                Ok(())
-            })();
-            stream.set_cancel_flag(None);
-            write_res?;
-            *cursor += take;
-            if *cursor < total {
-                suspended_bytes = estimate_result_set_bytes(rs);
-                done = false;
-            } else {
                 write_command_complete(stream, tag)
                     .map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
+            PortalResult::NoticeAndCommand { code, notice, tag } => {
+                write_notice(stream, code, notice).map_err(|e| crate::io_err("pgwire_write", e))?;
+                write_command_complete(stream, tag)
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+            }
+            PortalResult::Rows {
+                rs,
+                formats,
+                cursor,
+                tag,
+            } => {
+                let total = rs.row_count();
+                let remaining = total.saturating_sub(*cursor);
+                let take = remaining.min(max_rows);
+                let will_suspend = *cursor + take < total;
+                if will_suspend {
+                    let suspended_bytes = estimate_result_set_bytes(rs);
+                    let existing_result_bytes: usize =
+                        state.portals.values().map(|p| p.result_bytes).sum();
+                    let total_result_bytes = existing_result_bytes.saturating_add(suspended_bytes);
+                    if total_result_bytes > MAX_PORTAL_RESULT_BYTES_PER_CONN {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: total_result_bytes,
+                            budget: MAX_PORTAL_RESULT_BYTES_PER_CONN,
+                        });
+                    }
+                    // Reserve retained portal memory under QueryMemoryPool before parking it across
+                    // Execute calls.
+                    if result_mem.is_none()
+                        && let Some(pool) = &state.query_pool
+                    {
+                        *result_mem = Some(pool.reserve(suspended_bytes)?);
+                    }
+                    *result_bytes = suspended_bytes;
+                }
+                stream.set_cancel_flag(Some(Arc::clone(&state.cancel_flag)));
+                let write_res = (|| -> Result<()> {
+                    for row in rs.rows().skip(*cursor).take(take) {
+                        write_row_view(stream, row, formats, &mut state.row_scratch)
+                            .map_err(|e| crate::io_err("pgwire_write", e))?;
+                    }
+                    Ok(())
+                })();
+                stream.set_cancel_flag(None);
+                write_res?;
+                *cursor += take;
+                if will_suspend {
+                    done = false;
+                } else {
+                    write_command_complete(stream, tag)
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
+                }
             }
         }
     }
 
     if !done {
-        // Reserve retained portal memory under QueryMemoryPool before parking it across Execute calls.
-        if portal.result_mem.is_none()
-            && let Some(pool) = &state.query_pool
-        {
-            portal.result_mem = Some(pool.reserve(suspended_bytes)?);
-        }
         write_portal_suspended(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
         state.portals.insert(portal_name, portal);
     }
