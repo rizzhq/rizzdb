@@ -1,11 +1,12 @@
 ---
 id: ISS-5xaz
 title: "Radically simplify check-closeout.py, push ci.yml, and fast-tier test execution"
-status: planned
+status: done
 priority: P1
 milestone: MS-0030
 depends: [ISS-3a3a]
 created: 2026-12-13
+closed: 2026-12-13
 ---
 
 # ISS-5xaz — Radically simplify check-closeout.py, push ci.yml, and fast-tier test execution
@@ -54,4 +55,31 @@ local pre-push and push CI:
    `scripts/{verify-pg-compat,crash-campaign,check-bench-plain}.py` and trim
    `scripts/tests/check_closeout_test.py` to match the simplified runner (`scripts/check-scripts.py`
    green).
+
+## Outcome
+
+Delivered as specified:
+
+- Rewrote `scripts/check-closeout.py` from **1,201 lines down to 288 lines** (`-76%`), removing
+  the custom Python parallel lane scheduler, JUnit XML/budget parser and cold-run heuristics,
+  `--changed` reverse-dependency graph solver, `--nightly-smoke` mode, `--from` slicer, and the
+  `.config/nextest.toml` regex parser. `--pre-push` now matches `.github/workflows/ci.yml` (`fast`
+  job) 1:1, and `check-closeout.py` keeps only `--pre-push`, `--differentials`, `--lsm-tiny`,
+  `--storage-column`, `--cargo-profile`, `--dry-run`, default full closeout, and automatic
+  `mold`/`lld` detection.
+- Simplified `.github/workflows/ci.yml`: removed the `nightly-smoke` push job and the
+  `--check-junit` wrapper step (relying natively on `.config/nextest.toml` `slow-timeout`), and
+  scoped `[profile.ci]` nextest to `--lib --bins --test fast --test suite --test sim_pages --test
+  block_charge` so the 5 skipped `diff`/`slow`/`column_scan` binaries are no longer compiled or
+  linked on push.
+- Cleaned stale `Phase N` / `PostgreSQL 16` docstrings in `scripts/verify-pg-compat.py`,
+  `scripts/crash-campaign.py`, and `scripts/check-bench-plain.py`, and rewrote
+  `scripts/tests/check_closeout_test.py` (`529 -> 184` lines) with a `cargo metadata` safety-net
+  test ensuring `CI_NEXTEST_TARGETS`, `DIFFERENTIAL_CRATES`, and `STORAGE_CRATES` never drift from
+  the workspace.
+- **Verification (local checks):** `scripts/check-scripts.py` green (21/21 modules, `ruff`,
+  `py_compile`, `bash -n`, `shellcheck`); `scripts/check-closeout.py --pre-push` green (8/8 steps,
+  `1532/1532` passed across 26 binaries in `53.6 s` test execution). Hosted push CI pending via
+  `watch-ci.py`.
+
 
