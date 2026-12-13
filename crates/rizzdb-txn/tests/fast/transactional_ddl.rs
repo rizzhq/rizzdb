@@ -1028,3 +1028,145 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
             .expect("staged unique insert must not falsely collide with concurrent ix_a");
     }
 }
+
+#[test]
+fn mixed_ddl_and_skip_index_update_with_add_or_drop_column_emits_no_spurious_index_deltas() {
+    use rizzdb_core::{IndexColumn, KeyRange};
+    use std::ops::Bound;
+
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(46));
+        let engine = Engine::create(vfs, config(storage)).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t_mix".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("a", DataType::Int64, false),
+                    col("b", DataType::Int64, true),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (ix_a, _) = engine
+            .create_ordered_index("t_mix_a", t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        engine
+            .wait_index_ready(ix_a, Duration::from_secs(10))
+            .unwrap();
+        let mut seed = engine.begin();
+        let r1 = seed
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(1), Value::Int64(10), Value::Int64(100)]),
+            )
+            .unwrap();
+        seed.commit().unwrap();
+
+        // Case 1: skip_index update on non-indexed col `b` + ADD COLUMN `c` + COMMIT.
+        let mut tx1 = engine.begin();
+        tx1.update_columns(t, r1, &[(ColumnId::new(2), Value::Int64(200))])
+            .unwrap();
+        tx1.add_column(t, col("c", DataType::Int64, true), Value::Int64(0))
+            .unwrap();
+        tx1.commit().unwrap();
+        assert!(
+            !engine.poisoned(),
+            "[{storage:?}] engine poisoned on ADD COLUMN"
+        );
+
+        // Case 2: skip_index update on non-indexed col `b` + DROP COLUMN `b` + COMMIT.
+        let mut tx2 = engine.begin();
+        tx2.update_columns(t, r1, &[(ColumnId::new(2), Value::Int64(300))])
+            .unwrap();
+        tx2.drop_column(t, ColumnId::new(2)).unwrap();
+        tx2.commit().unwrap();
+        assert!(
+            !engine.poisoned(),
+            "[{storage:?}] engine poisoned on DROP COLUMN"
+        );
+
+        let all = KeyRange::index(
+            &[IndexColumn {
+                data_type: DataType::Int64,
+                nullable: false,
+                desc: false,
+            }],
+            &[],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        )
+        .unwrap();
+        let ro = engine.begin_read_only();
+        assert_eq!(
+            ro.index_entries(ix_a, &all, None).unwrap(),
+            vec![(vec![Value::Int64(10)], r1)],
+            "[{storage:?}] ix_a must remain exact after mixed DDL+skip_index commits"
+        );
+    }
+}
+
+#[test]
+fn staged_inline_unique_visible_to_ready_unique_indexes_and_dropped_bitmap_rejected() {
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(47));
+    let engine = Engine::create(vfs, config(RowStorage::Lsm)).unwrap();
+
+    // 1. Staged CREATE TABLE with inline unique index must be visible in `ready_unique_indexes_of`.
+    let mut tx = engine.begin();
+    let parent = tx
+        .create_table_with_unique_indexes(
+            TableDefInput {
+                name: "p_inline".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("u", DataType::Int64, true),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            },
+            None,
+            TableConstraints::default(),
+            vec![("p_inline_u_key".to_owned(), vec![ColumnId::new(1)])],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let ready = tx.ready_unique_indexes_of(parent);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].name, "p_inline_u_key");
+    tx.commit().unwrap();
+
+    // 2. Staged DROP INDEX on a bitmap index must prevent reads via index_lookup and facet_counts.
+    let (bt, _) = engine
+        .create_table(TableDefInput {
+            name: "bt".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("cat", DataType::Text, false),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (bmp, _) = engine.create_index("bt_cat", bt, ColumnId::new(1)).unwrap();
+    let mut ins = engine.begin();
+    ins.insert(bt, Row::new(vec![Value::Int64(1), Value::text("books")]))
+        .unwrap();
+    ins.commit().unwrap();
+
+    let mut dtx = engine.begin();
+    dtx.drop_index(bmp).unwrap();
+    assert!(matches!(
+        dtx.index_lookup(bmp, &Value::text("books")),
+        Err(Error::NotCovered { .. })
+    ));
+    assert!(matches!(
+        dtx.facet_counts(bmp),
+        Err(Error::NotCovered { .. })
+    ));
+
+    // 3. WalReader rejects Timestamp::new(u64::MAX) without panicking.
+    let vfs2 = SimVfs::new(48);
+    assert!(matches!(
+        rizzdb_log::wal::WalReader::new(&vfs2, rizzdb_core::Timestamp::new(u64::MAX)),
+        Err(Error::WalCorrupted { .. })
+    ));
+}

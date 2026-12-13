@@ -1104,6 +1104,13 @@ impl EngineInner {
             };
 
             if let Some((persisted_ts, fts)) = loaded {
+                let has_u64 = self.committer_section().is_some_and(|s| {
+                    s.durable
+                        .meta()
+                        .tables
+                        .get(&def.table)
+                        .is_some_and(|t| t.next_sequence > u64::from(u32::MAX) + 1)
+                });
                 self.fts.register(
                     def.id,
                     def.table,
@@ -1112,7 +1119,7 @@ impl EngineInner {
                     false,
                     Timestamp::new(persisted_ts),
                     visible_ts,
-                    false,
+                    has_u64,
                 );
             } else {
                 let (fts, saw_u64) =

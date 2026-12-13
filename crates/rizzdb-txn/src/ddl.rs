@@ -1364,11 +1364,16 @@ impl EngineInner {
         // (<= 4096 rows), O(1) metadata estimate for large tables.
         let approx_rows = {
             let ro = self.begin_read_only();
+            ro.pin.check_live()?;
             let old_def = ro
                 .catalog
                 .catalog
                 .table_def(ro.snapshot().catalog_version, table)?;
-            let authority = ro.catalog.table(table);
+            let authority = ro
+                .catalog
+                .tables
+                .get(&table)
+                .ok_or(Error::UnknownTable { table })?;
             let est = authority.reader.rows_estimate();
             if est.is_some_and(|n| n > 4096) {
                 est.unwrap_or(0)
