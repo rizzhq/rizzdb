@@ -2906,7 +2906,8 @@ impl<'a> Parser<'a> {
             }
             return Err(self.err("only = ANY(subquery) and <> ALL(subquery) are supported"));
         }
-        if self.eat_kw("ARRAY") {
+        if self.is_kw("ARRAY") && self.peek_next() == Some(&Token::LBracket) {
+            self.pos += 1;
             self.expect(&Token::LBracket)?;
             let mut elems = Vec::new();
             let mut max_h = lhs_h;
