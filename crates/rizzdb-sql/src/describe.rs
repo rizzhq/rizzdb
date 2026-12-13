@@ -235,7 +235,8 @@ fn infer_expr_type(
             | "ARRAY_TO_STRING"
             | "PG_ARRAY_INDEX"
             | "PG_GET_STATISTICSOBJDEF_COLUMNS"
-            | "STRING_AGG" => Some(DataType::Text),
+            | "STRING_AGG"
+            | "STRING_AGG_DISTINCT" => Some(DataType::Text),
             "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => DataType::from_sql_name("TIMESTAMP"),
             "CURRENT_DATE" => DataType::from_sql_name("DATE"),
             "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {
@@ -260,6 +261,7 @@ fn infer_expr_type(
             _ => None,
         },
         SqlExpr::Cast { data_type, .. } => Some(*data_type),
+        SqlExpr::ArraySubquery(_) => Some(DataType::Text),
         SqlExpr::ScalarSubquery(sub) => match sub.items.first() {
             Some(SelectItem::Expr { expr, .. }) => infer_expr_type(expr, scope, params),
             Some(SelectItem::Agg { func, col, .. }) => {
@@ -470,7 +472,8 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => {}
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
     }
 }
 
@@ -485,6 +488,22 @@ fn describe_table_ref(
             .rsplit_once('.')
             .map_or_else(|| tref.name.clone(), |(_, bare)| bare.to_owned())
     });
+    let apply_aliases = |mut cols: Vec<ScopeCol>| -> Result<Vec<ScopeCol>> {
+        if tref.column_aliases.len() > cols.len() {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "table {:?} has {} column(s) available but {} column alias(es) specified",
+                    qual,
+                    cols.len(),
+                    tref.column_aliases.len()
+                ),
+            });
+        }
+        for (col, alias) in cols.iter_mut().zip(&tref.column_aliases) {
+            col.name = alias.clone();
+        }
+        Ok(cols)
+    };
     if let Some((func_name, args)) = &tref.table_func {
         for a in args {
             infer_expr_params(a, &[], params);
@@ -497,22 +516,31 @@ fn describe_table_ref(
                 });
             }
         };
-        return Ok(vec![ScopeCol {
+        let mut cols = vec![ScopeCol {
             qualifier: Some(qual.clone()),
-            name: qual,
+            name: qual.clone(),
             data_type: col_ty,
-        }]);
+        }];
+        if tref.with_ordinality {
+            cols.push(ScopeCol {
+                qualifier: Some(qual.clone()),
+                name: "ordinality".to_owned(),
+                data_type: DataType::Int64,
+            });
+        }
+        return apply_aliases(cols);
     }
     if let Some(sub) = &tref.subquery {
         let sub_cols = describe_select(reader, sub, ctes, params)?;
-        return Ok(sub_cols
+        let cols = sub_cols
             .into_iter()
             .map(|(name, data_type)| ScopeCol {
                 qualifier: Some(qual.clone()),
                 name,
                 data_type,
             })
-            .collect());
+            .collect();
+        return apply_aliases(cols);
     }
     if let Some((_, cte_cols)) = ctes.iter().rev().find(|(n, _)| *n == tref.name) {
         return Ok(cte_cols
@@ -1121,9 +1149,10 @@ pub fn rewrite_json_dot_paths(
                 values: std::sync::Arc::clone(values),
                 negated: *negated,
             },
-            SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
-                expr.clone()
-            }
+            SqlExpr::InSubquery { .. }
+            | SqlExpr::Exists { .. }
+            | SqlExpr::ScalarSubquery(_)
+            | SqlExpr::ArraySubquery(_) => expr.clone(),
         }
     }
 

@@ -18,10 +18,10 @@ use crate::reader::Reader;
 use crate::{AggFunc, Order, ResultSet};
 
 use super::expr_eval::{
-    ExprAggState, apply_post_ops_with_keys, build_agg_base_cols, build_scan_schema, cmp_order_val,
-    collect_aggs, eval_row_order_keys, eval_sql_expr_with, expand_group_by_aliases,
-    expr_contains_agg, finish_agg_rows, infer_empty_meta, reconcile_sort_keys, resolve_col_in_meta,
-    rows_to_result_set, select_item_name,
+    AggSpec, ExprAggState, SqlSetValue, apply_post_ops_with_keys, build_agg_base_cols,
+    build_scan_schema, cmp_order_val, collect_aggs, eval_row_order_keys, eval_sql_expr_with,
+    expand_group_by_aliases, expr_contains_agg, finish_agg_rows, infer_empty_meta,
+    reconcile_sort_keys, resolve_col_in_meta, rows_to_result_set, select_item_name,
 };
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
@@ -71,7 +71,8 @@ fn expr_has_fts(expr: &SqlExpr) -> bool {
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => false,
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
     }
 }
 
@@ -378,7 +379,8 @@ fn collect_expr_fts_specs(
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => {}
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
     }
     Ok(())
 }
@@ -438,7 +440,8 @@ fn collect_non_fts_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_) => {}
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => {}
     }
 }
 
@@ -1698,14 +1701,14 @@ fn exec_fts_agg_from_batches(
     bm25_maps: &HashMap<FtsSpec, HashMap<RowId, f32>>,
     batches: impl Iterator<Item = rizzdb_core::Batch>,
 ) -> Result<ResultSet> {
-    let mut aggs: Vec<(AggFunc, Option<SqlExpr>)> = Vec::new();
+    let mut aggs: Vec<AggSpec> = Vec::new();
     for item in &select.items {
         match item {
             SelectItem::Agg { func, col, .. } => {
                 let arg = col.clone().map(SqlExpr::Column);
-                let pair = (*func, arg);
-                if !aggs.contains(&pair) {
-                    aggs.push(pair);
+                let spec = AggSpec::Std(*func, arg);
+                if !aggs.contains(&spec) {
+                    aggs.push(spec);
                 }
             }
             SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs)?,
@@ -1719,9 +1722,9 @@ fn exec_fts_agg_from_batches(
     for o in &select.order_by {
         match &o.target {
             OrderTarget::Agg { func, col } => {
-                let pair = (*func, col.clone().map(SqlExpr::Column));
-                if !aggs.contains(&pair) {
-                    aggs.push(pair);
+                let spec = AggSpec::Std(*func, col.clone().map(SqlExpr::Column));
+                if !aggs.contains(&spec) {
+                    aggs.push(spec);
                 }
             }
             OrderTarget::Expr(e) => collect_aggs(e, &mut aggs)?,
@@ -1738,9 +1741,10 @@ fn exec_fts_agg_from_batches(
         Err(invalid("nested aggregate functions are not allowed"))
     };
 
-    let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
+    let mut group_map: HashMap<Vec<SqlSetValue>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
     let mut key_buf: Vec<Value> = Vec::with_capacity(effective_group_by.len());
+    let mut key_set_buf: Vec<SqlSetValue> = Vec::with_capacity(effective_group_by.len());
     let metered = crate::budget::metered();
     let mut agg_guard = crate::budget::BudgetGuard::new();
     let mut pending_bytes = 0usize;
@@ -1767,18 +1771,20 @@ fn exec_fts_agg_from_batches(
                 continue;
             }
             key_buf.clear();
+            key_set_buf.clear();
             for g in &effective_group_by {
                 let v = eval_sql_expr_with(g, &resolve_col, &no_agg, &resolve_fts)?;
                 if matches!(v, Value::Json(_)) {
                     return Err(invalid("GROUP BY on Json"));
                 }
+                key_set_buf.push(SqlSetValue(v.clone()));
                 key_buf.push(v);
             }
-            let gid = match group_map.get(&key_buf) {
+            let gid = match group_map.get(&key_set_buf) {
                 Some(&id) => id,
                 None => {
                     let id = groups.len();
-                    let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+                    let states = aggs.iter().map(ExprAggState::new).collect();
                     let owned = key_buf.clone();
                     if metered {
                         let kb: usize = owned.iter().map(crate::budget::value_bytes).sum();
@@ -1788,18 +1794,23 @@ fn exec_fts_agg_from_batches(
                             pending_bytes = 0;
                         }
                     }
-                    group_map.insert(owned.clone(), id);
+                    group_map.insert(key_set_buf.clone(), id);
                     groups.push((owned, states));
                     id
                 }
             };
             let states = &mut groups[gid].1;
-            for (state, (_, arg)) in states.iter_mut().zip(aggs.iter()) {
-                match arg {
-                    None => state.push_star(),
-                    Some(expr) => {
+            for (state, spec) in states.iter_mut().zip(aggs.iter()) {
+                match spec {
+                    AggSpec::Std(_, None) => state.push_star(),
+                    AggSpec::Std(_, Some(expr)) => {
                         let v = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
                         state.push(v)?;
+                    }
+                    AggSpec::StringAgg { expr, delim, .. } => {
+                        let v = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
+                        let d = eval_sql_expr_with(delim, &resolve_col, &no_agg, &resolve_fts)?;
+                        state.push_string_agg(v, d)?;
                     }
                 }
             }
@@ -1810,7 +1821,7 @@ fn exec_fts_agg_from_batches(
     }
 
     if groups.is_empty() && effective_group_by.is_empty() {
-        let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+        let states = aggs.iter().map(ExprAggState::new).collect();
         groups.push((Vec::new(), states));
     }
 

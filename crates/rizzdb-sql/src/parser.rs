@@ -336,6 +336,11 @@ pub struct TableRef {
     pub subquery: Option<Box<SelectStmt>>,
     /// Table-valued function invocation (`(UPPER_NAME, args)`) when `FROM func(...)`.
     pub table_func: Option<(String, Vec<SqlExpr>)>,
+    /// Whether `WITH ORDINALITY` was specified on a table function (appends 1-based `Int64`
+    /// `ordinality` column).
+    pub with_ordinality: bool,
+    /// Optional explicit column alias list (`AS alias(c1, c2, ...)`).
+    pub column_aliases: Vec<String>,
 }
 
 /// A `JOIN` clause.
@@ -568,16 +573,18 @@ pub enum SqlExpr {
     },
     /// Scalar subquery `(SELECT ...)` returning at most one row of one column.
     ScalarSubquery(Box<SelectStmt>),
+    /// Array constructor subquery `ARRAY(SELECT ...)` returning all rows of one column as an array.
+    ArraySubquery(Box<SelectStmt>),
 }
 
-/// Wrapper around [`Value`] providing SQL-equality hashing (`-0.0 == +0.0`, NaN != NaN)
-/// via [`rizzdb_core::Value::physical`] (ADR-0026).
+/// Wrapper around [`Value`] providing canonical SQL set equality and hashing (`1 == 1.0 == 1.00`,
+/// `-0.0 == +0.0`; ADR-0026). `InValueSet::insert` excludes `NULL` and `NaN`.
 #[derive(Clone, Debug)]
 struct HashedValue(Value);
 
 impl PartialEq for HashedValue {
     fn eq(&self, other: &Self) -> bool {
-        self.0.same_type(&other.0) && self.0.sql_cmp(&other.0) == Some(std::cmp::Ordering::Equal)
+        self.0.sql_set_eq(&other.0)
     }
 }
 
@@ -585,22 +592,7 @@ impl Eq for HashedValue {}
 
 impl std::hash::Hash for HashedValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use rizzdb_core::Physical;
-        std::mem::discriminant(&self.0).hash(state);
-        match self.0.physical() {
-            Physical::Null => {}
-            Physical::I64(x) => x.hash(state),
-            Physical::I128(x) => x.hash(state),
-            Physical::F64(x) => {
-                let f = x.get();
-                let canonical = if f == 0.0 { 0.0f64 } else { f };
-                canonical.to_bits().hash(state);
-            }
-            Physical::Bool(b) => b.hash(state),
-            Physical::Text(s) => s.hash(state),
-            Physical::Json(j) => j.hash(state),
-            Physical::Bytes(b) => b.hash(state),
-        }
+        self.0.sql_set_hash(state);
     }
 }
 
@@ -687,20 +679,21 @@ impl InValueSet {
             return Ok(Value::Null);
         };
         let found = if let Some(set_dt) = self.data_type {
-            if lv_dt.kind() != set_dt.kind() {
+            if lv_dt.kind() != set_dt.kind() && !(lv_dt.is_numeric() && set_dt.is_numeric()) {
                 return Err(Error::InvalidQuery {
                     message: format!("comparison of {lv_dt:?} with {set_dt:?}"),
                 });
             }
-            if self.values.is_empty() {
+            if self.values.is_empty() || lv.sql_cmp(lv).is_none() {
                 false
-            } else if lv_dt == set_dt || set_dt.admits(lv) {
+            } else if (lv_dt.is_numeric() && set_dt.is_numeric())
+                || lv_dt == set_dt
+                || set_dt.admits(lv)
+            {
                 self.hashed.contains(&HashedValue(lv.clone()))
             } else if let Ok(coerced) = lv.clone().coerce_to_type(set_dt) {
                 self.hashed.contains(&HashedValue(coerced))
             } else {
-                // `lv` has finer Decimal precision or overflows `set_dt`'s range, so it cannot
-                // equal any value representable in `set_dt`.
                 false
             }
         } else {
@@ -1390,6 +1383,16 @@ impl<'a> Parser<'a> {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
             let alias = self.parse_optional_alias()?;
+            let mut column_aliases = Vec::new();
+            if alias.is_some() && self.consume_if(&Token::LParen) {
+                loop {
+                    column_aliases.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
             let name = alias
                 .clone()
                 .unwrap_or_else(|| format!("__derived_{}", self.pos));
@@ -1398,6 +1401,8 @@ impl<'a> Parser<'a> {
                 alias,
                 subquery: Some(Box::new(sub)),
                 table_func: None,
+                with_ordinality: false,
+                column_aliases,
             });
         }
         let name = self.parse_table_name()?;
@@ -1412,13 +1417,17 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&Token::RParen)?;
-            if self.eat_kw("WITH") {
+            let with_ordinality = if self.eat_kw("WITH") {
                 self.expect_kw("ORDINALITY")?;
-            }
+                true
+            } else {
+                false
+            };
             let alias = self.parse_optional_alias()?;
+            let mut column_aliases = Vec::new();
             if alias.is_some() && self.consume_if(&Token::LParen) {
                 loop {
-                    let _ = self.parse_ident()?;
+                    column_aliases.push(self.parse_ident()?);
                     if !self.consume_if(&Token::Comma) {
                         break;
                     }
@@ -1433,6 +1442,8 @@ impl<'a> Parser<'a> {
                 alias,
                 subquery: None,
                 table_func: Some((func_name, args)),
+                with_ordinality,
+                column_aliases,
             });
         }
         let alias = self.parse_optional_alias()?;
@@ -1441,6 +1452,8 @@ impl<'a> Parser<'a> {
             alias,
             subquery: None,
             table_func: None,
+            with_ordinality: false,
+            column_aliases: Vec::new(),
         })
     }
 
@@ -3227,11 +3240,8 @@ impl<'a> Parser<'a> {
         self.pos += 2; // consume ARRAY and '('
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
-        self.last_height = 2;
-        Ok(SqlExpr::Func {
-            name: "PG_ARRAY_SUBQUERY".to_owned(),
-            args: vec![SqlExpr::ScalarSubquery(Box::new(sub))],
-        })
+        self.last_height = 1;
+        Ok(SqlExpr::ArraySubquery(Box::new(sub)))
     }
 
     #[inline(never)]
@@ -3360,6 +3370,8 @@ impl<'a> Parser<'a> {
             return Ok(SqlExpr::Agg { func, arg });
         }
         self.pos += 2; // consume func name and '('
+        let upper = name.to_ascii_uppercase();
+        let is_distinct_string_agg = upper == "STRING_AGG" && self.eat_kw("DISTINCT");
         let mut args = Vec::new();
         let mut max_h = 0usize;
         if self.peek() != Some(&Token::RParen) {
@@ -3374,7 +3386,11 @@ impl<'a> Parser<'a> {
         self.expect(&Token::RParen)?;
         self.check_height(max_h + 1)?;
         Ok(SqlExpr::Func {
-            name: name.to_ascii_uppercase(),
+            name: if is_distinct_string_agg {
+                "STRING_AGG_DISTINCT".to_owned()
+            } else {
+                upper
+            },
             args,
         })
     }
