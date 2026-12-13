@@ -2,8 +2,7 @@
 
 ## Core Thesis & Target Position
 
-**RizzDB is a single-node-first, PostgreSQL-compatible HTAP + Search database server for cloud
-applications.**
+**RizzDB is one database for OLTP, analytics, and search — PostgreSQL wire-compatible.**
 
 Most cloud applications (SaaS products, e-commerce backends, marketplaces, B2B platforms, internal
 tools) do not outgrow a single modern server — yet teams routinely end up operating three or four

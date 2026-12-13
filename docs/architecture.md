@@ -1,8 +1,9 @@
 # RizzDB Architecture
 
-RizzDB is a single-node-first, PostgreSQL-compatible HTAP and search database written in safe Rust.
-It unifies OLTP transactions, columnar analytics, faceted filtering, full-text search, and
-semi-structured JSON inside one MVCC storage engine without dual-copy pipelines or replication lag.
+RizzDB is one database for OLTP, analytics, and search — PostgreSQL wire-compatible and written in
+safe Rust. It unifies transactional workloads, per-table row or column storage, faceted bitmap
+filtering, BM25 full-text search, and semi-structured JSON inside one MVCC engine without dual-copy
+pipelines or CDC lag.
 
 For product positioning see [docs/positioning.md](positioning.md); for SQL dialect boundaries see
 [docs/postgresql-compatibility.md](postgresql-compatibility.md); for individual design rationales
