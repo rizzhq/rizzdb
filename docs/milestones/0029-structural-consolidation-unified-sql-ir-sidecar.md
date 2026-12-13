@@ -56,6 +56,10 @@ serving, FTS, JSON, or OLAP performance and while preparing a clean foundation f
      `ADR-0060`; inspired by `refs/duckdb/src/catalog/catalog_set.cpp`) and extract a shared
      `CommitFence` / constraint-validation barrier across `Txn::commit`, `bulk_load`, and `COPY`
      (inspired by `refs/postgres/src/backend/commands/copyfrom.c`).
+5. **Crate-Naming Hygiene** (`ISS-b4a6`):
+   - Rename internal `crates/rizzdb-base` (concurrency/publication primitives sitting above
+     `rizzdb-log` and depended on only by `rizzdb-index` and `rizzdb-txn`) to `crates/rizzdb-sync`,
+     updating `tools/xtask` lints, living docs, and amending `ADR-0041`.
 
 ## Draft Exit Criteria (to finalize with the user before activation)
 
