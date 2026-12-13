@@ -178,16 +178,15 @@ impl LsmAuthority {
             }
         }
         let (mut m, _rank) = lock_manifest(manifest);
-        debug_assert!(ready(&m), "an install's preconditions stay true");
         // Review of 8, 7b, 9 (M1): an index dropped since the build began installs nothing;
-        // the runs' handles drop here and retire them. (A drop after this check leaves the
-        // tree in the entry until the next edit, whose exact list removes it; the version
-        // below keeps only attached trees.)
+        // the runs' handles drop here and retire them. Check before `debug_assert!(ready(&m))`
+        // because a concurrent `DROP INDEX` + flush removes the tree from the manifest entry.
         if !std_lock(&self.index_states).contains_key(&index) {
             drop(m);
             drop(handles);
             return Err(Error::UnknownIndex { index });
         }
+        debug_assert!(ready(&m), "an install's preconditions stay true");
         let edit = ComponentEdit::InstallBackfill {
             index,
             runs: runs.to_vec(),

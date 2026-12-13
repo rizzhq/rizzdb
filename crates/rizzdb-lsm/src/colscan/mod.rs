@@ -910,11 +910,23 @@ impl LsmColumnScan {
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
                 for (out_col, val) in out.columns.iter_mut().zip(&values[..self.columns]) {
-                    out_col.push(val);
+                    out_col.try_push(val).map_err(|reason| {
+                        rizzdb_core::Error::StorageCorrupted {
+                            file: "rows".to_owned(),
+                            offset: 0,
+                            reason,
+                        }
+                    })?;
                 }
                 for (p_idx, (sk, jp)) in self.json_projs.iter().enumerate() {
                     let v = jp.eval(&values[*sk])?;
-                    out.columns[self.columns + p_idx].push(&v);
+                    out.columns[self.columns + p_idx]
+                        .try_push(&v)
+                        .map_err(|reason| rizzdb_core::Error::StorageCorrupted {
+                            file: "rows".to_owned(),
+                            offset: 0,
+                            reason,
+                        })?;
                 }
                 Ok(())
             }

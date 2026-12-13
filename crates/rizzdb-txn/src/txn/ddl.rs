@@ -524,6 +524,17 @@ impl<'e> Txn<'e> {
                 kind,
             };
             idx_def.validate(&table_def)?;
+            if idx_def.is_ordered()
+                && store.catalog.ordered_indexes_of(ver, table).len() >= usize::from(u16::MAX)
+            {
+                return Err(Error::InvalidSchema {
+                    message: format!(
+                        "table {:?} already has the maximum number of ordered indexes ({})",
+                        table_def.name,
+                        u16::MAX
+                    ),
+                });
+            }
             let is_created = self
                 .staged_ddl
                 .as_ref()
@@ -1673,38 +1684,33 @@ impl<'e> Txn<'e> {
                 )
             });
 
-        // When waiting synchronously on staged `CREATE UNIQUE INDEX` backfills on existing tables,
-        // fence concurrent writers on those tables inside `CommitSection` until the backfills
-        // finish so no concurrent duplicate can slip in before `Phase::Flag` (`ADR-0060`).
+        // Unfence any unique indexes or tables dropped in this batch, and unconditionally fence
+        // every staged `CREATE UNIQUE INDEX` on an existing table inside `CommitSection` until it
+        // reaches `IndexReady` or is dropped/failed — even when `workers == 0` or if the process
+        // crashes and reopens before backfill completes (`ADR-0060`).
+        for old_idx in &dropped_indexes {
+            if old_idx.is_unique() {
+                section.unfence_unique_build(old_idx.table, old_idx.id);
+            }
+        }
+        let mut had_dropped_tables = false;
+        for op in &staged.ops {
+            if let CatalogChange::DropTable { table } = op {
+                section.unfence_table_unique_builds(*table);
+                had_dropped_tables = true;
+            }
+        }
+        for (idx, _) in &pending_ordered_builds {
+            if idx.is_unique() {
+                section.fence_unique_build(idx.table, idx.id);
+            }
+        }
         let can_help_ordered = !engine.tasks.background.load(Ordering::Acquire)
             || engine
                 .tasks
                 .executor
                 .as_deref()
                 .is_some_and(|e| e.concurrent_workers() > 0);
-        let guarded_unique_tables: Vec<TableId> = if can_help_ordered {
-            let mut tables: Vec<TableId> = pending_ordered_builds
-                .iter()
-                .filter(|(idx, _)| idx.is_unique())
-                .map(|(idx, _)| idx.table)
-                .collect();
-            tables.sort_unstable();
-            tables.dedup();
-            for &t in &tables {
-                *section.staged_unique_building.entry(t).or_insert(0) += 1;
-            }
-            tables
-        } else {
-            Vec::new()
-        };
-        let _unique_build_guard = StagedUniqueBuildGuard {
-            engine,
-            tables: guarded_unique_tables,
-        };
-        let had_dropped_tables = staged
-            .ops
-            .iter()
-            .any(|op| matches!(op, CatalogChange::DropTable { .. }));
         drop(section);
         drop(previous);
 
@@ -1798,7 +1804,6 @@ impl<'e> Txn<'e> {
                 }
             }
         }
-        drop(_unique_build_guard);
 
         if let Some(e) = first_build_err {
             return (Err(e), Some(trace));
@@ -1990,34 +1995,4 @@ fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, table: TableId)
         .take_while(|((wt, _), _)| *wt == table)
         .last()
         .map_or(0, |((_, id), _)| id.sequence.saturating_add(1))
-}
-
-struct StagedUniqueBuildGuard<'e> {
-    engine: &'e crate::EngineInner,
-    tables: Vec<TableId>,
-}
-
-impl Drop for StagedUniqueBuildGuard<'_> {
-    fn drop(&mut self) {
-        if self.tables.is_empty() {
-            return;
-        }
-        let mut section = self
-            .engine
-            .commit
-            .section
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &t in &self.tables {
-            if let std::collections::hash_map::Entry::Occupied(mut e) =
-                section.staged_unique_building.entry(t)
-            {
-                if *e.get() <= 1 {
-                    e.remove();
-                } else {
-                    *e.get_mut() -= 1;
-                }
-            }
-        }
-    }
 }

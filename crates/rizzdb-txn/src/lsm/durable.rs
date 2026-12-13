@@ -1347,10 +1347,11 @@ impl<'a> BulkKeySorter<'a> {
         let inputs = std::mem::take(&mut self.spill_runs);
         let old_ids: Vec<FileId> = inputs.iter().map(|r| r.file.id).collect();
         let mut out_ids = Vec::new();
-        let merged = self.merge_runs(&inputs, None, &mut out_ids)?;
-        for id in out_ids {
-            self.spill_files.push(id);
-        }
+        let merged_res = self.merge_runs(&inputs, None, &mut out_ids);
+        // Register any newly written output files before propagating an error so Drop always
+        // retires them instead of leaking orphaned `.run` files on DuplicateKey or cancellation.
+        self.spill_files.extend(out_ids);
+        let merged = merged_res?;
         // Immediately retire superseded intermediate spill files to keep disk usage bounded.
         self.spill_files.retain(|id| !old_ids.contains(id));
         self.retire_queue.retire_all(

@@ -1170,3 +1170,145 @@ fn staged_inline_unique_visible_to_ready_unique_indexes_and_dropped_bitmap_rejec
         Err(Error::WalCorrupted { .. })
     ));
 }
+
+#[test]
+fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reopen() {
+    use rizzdb_core::{ForeignKeyAction, ForeignKeyConstraint};
+    use rizzdb_txn::{Executor, Step, TaskHandle, TaskName};
+
+    struct PausedExecutor;
+    impl Executor for PausedExecutor {
+        fn spawn(&self, _name: TaskName, _task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+            TaskHandle::new(|| {})
+        }
+        fn shutdown(&self) {}
+    }
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(49));
+        let zero_worker_cfg = |s: RowStorage| EngineConfig {
+            row_storage: s,
+            lsm: LsmConfig::tiny(),
+            maintenance: rizzdb_txn::Maintenance::Executor(Arc::new(PausedExecutor)),
+            ..EngineConfig::default()
+        };
+
+        let engine = Engine::create(vfs.clone(), zero_worker_cfg(storage)).unwrap();
+        let (parent, _) = engine
+            .create_table(TableDefInput {
+                name: "parent".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("u", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let mut seed = engine.begin();
+        seed.insert(parent, Row::new(vec![Value::Int64(1), Value::Int64(10)]))
+            .unwrap();
+        seed.commit().unwrap();
+
+        // Commit transactional CREATE UNIQUE INDEX on existing `parent(u)` + child FK referencing
+        // it in one transaction while `workers == 0` (so the build cannot finish during commit).
+        let mut tx = engine.begin();
+        let idx_u = tx
+            .create_index_def(
+                "parent_u_uniq",
+                parent,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    desc: vec![false],
+                    unique: true,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let child_constraints = TableConstraints {
+            foreign_keys: vec![ForeignKeyConstraint {
+                name: Some("child_pu_fkey".to_owned()),
+                columns: vec![ColumnId::new(1)],
+                parent_table: parent,
+                parent_columns: vec![ColumnId::new(1)],
+                on_delete: ForeignKeyAction::Restrict,
+                on_update: ForeignKeyAction::Restrict,
+            }],
+            ..TableConstraints::default()
+        };
+        tx.create_table_with_unique_indexes(
+            TableDefInput {
+                name: "child".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("pu", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            },
+            None,
+            child_constraints,
+            vec![],
+            false,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        // 1. Before `idx_u` reaches IndexReady under `workers == 0`, concurrent duplicate writes
+        // to `parent` MUST be fenced with SchemaChanged and `idx_u` cannot be dropped.
+        let mut dup = engine.begin();
+        dup.insert(parent, Row::new(vec![Value::Int64(2), Value::Int64(10)]))
+            .unwrap();
+        assert!(
+            matches!(dup.commit(), Err(Error::SchemaChanged { .. })),
+            "[{storage:?}] writer must be fenced while staged unique index builds under workers=0"
+        );
+        assert!(
+            matches!(
+                engine.drop_index(idx_u),
+                Err(Error::ForeignKeyViolation { .. })
+            ),
+            "[{storage:?}] FK-referenced unique index must not be droppable"
+        );
+
+        // 2. Crash and reopen before `idx_u` becomes ready: Engine::open must restore the fence.
+        drop(engine);
+        let reopened = Engine::open(vfs.clone(), zero_worker_cfg(storage)).unwrap();
+        let mut dup2 = reopened.begin();
+        dup2.insert(parent, Row::new(vec![Value::Int64(2), Value::Int64(10)]))
+            .unwrap();
+        assert!(
+            matches!(dup2.commit(), Err(Error::SchemaChanged { .. })),
+            "[{storage:?}] writer must remain fenced after reopen before IndexReady"
+        );
+        assert!(
+            matches!(
+                reopened.drop_index(idx_u),
+                Err(Error::ForeignKeyViolation { .. })
+            ),
+            "[{storage:?}] FK-referenced unique index must not be droppable after reopen"
+        );
+
+        // 3. Reopen with Manual maintenance, drive `idx_u` to IndexReady, and verify the fence
+        // lifts cleanly while uniqueness is enforced.
+        drop(reopened);
+        let manual = Engine::open(vfs, config(storage)).unwrap();
+        manual
+            .wait_index_ready(idx_u, Duration::from_secs(10))
+            .unwrap();
+
+        let mut ok_tx = manual.begin();
+        ok_tx
+            .insert(parent, Row::new(vec![Value::Int64(2), Value::Int64(20)]))
+            .unwrap();
+        ok_tx.commit().unwrap();
+
+        let mut bad_tx = manual.begin();
+        let bad_res = bad_tx
+            .insert(parent, Row::new(vec![Value::Int64(3), Value::Int64(10)]))
+            .and_then(|_| bad_tx.commit());
+        assert!(
+            matches!(bad_res, Err(Error::UniqueViolation { .. })),
+            "[{storage:?}] unique index must enforce uniqueness once ready, got {bad_res:?}"
+        );
+    }
+}

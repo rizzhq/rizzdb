@@ -379,6 +379,7 @@ impl EngineInner {
                     && !matches!(ddl_err, Error::UnknownIndex { .. })
                 {
                     self.record_build_failure(i, ddl_err);
+                    self.end_build(i);
                 }
                 (Step::Done, None)
             }
