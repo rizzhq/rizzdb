@@ -552,16 +552,16 @@ impl<'e> Txn<'e> {
             }
         }
 
-        // Collect own-write index entries for any rows already buffered on `table` so `self.indexes`
-        // tracks their unique tuples and old entries across future writes / commit.
-        let own_rows_for_index: Vec<(RowId, Row, bool)> = if idx_def.is_ordered() {
+        // Collect own-write rows and committed pre-images for any rows already buffered on `table`
+        // so `self.indexes` tracks their unique tuples and `OldEntry` tombstones across future
+        // writes, savepoints, and commit (`ADR-0060`).
+        let own_rows_for_index: Vec<(RowId, Row)> = if idx_def.is_ordered() && idx_def.is_unique() {
             self.writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
                 .filter_map(|((_, rid), op)| match op {
-                    WriteOp::Insert(row) => Some((*rid, row.clone(), false)),
-                    WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        Some((*rid, row.clone(), true))
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        Some((*rid, row.clone()))
                     }
                     WriteOp::Delete(..) => None,
                 })
@@ -569,6 +569,36 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
+        let committed_old_for_index: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
+            if idx_def.is_ordered() && !is_created_in_txn {
+                let ix = OrderedIx::new(&idx_def, &table_def);
+                let authority = self.catalog_view().table(table).clone();
+                let mut entries = Vec::new();
+                for ((_, rid), op) in self
+                    .writes
+                    .range((table, RowId::new(0))..)
+                    .take_while(|((wt, _), _)| *wt == table)
+                {
+                    if matches!(op, WriteOp::Insert(_)) {
+                        continue;
+                    }
+                    if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, *rid)? {
+                        let conformed = table_def.conform(&base_row);
+                        let old = rizzdb_index::ordered::old_entries(
+                            std::slice::from_ref(&ix),
+                            &table_def,
+                            &conformed,
+                            *rid,
+                        );
+                        if !old.is_empty() {
+                            entries.push((*rid, old));
+                        }
+                    }
+                }
+                entries
+            } else {
+                Vec::new()
+            };
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
@@ -626,7 +656,7 @@ impl<'e> Txn<'e> {
         // uniqueness checks for subsequent writes in this transaction see them.
         if !own_rows_for_index.is_empty() && idx_def.is_unique() {
             let ixs = self.ordered_of(table)?;
-            for (rid, row, _is_committed) in own_rows_for_index {
+            for (rid, row) in own_rows_for_index {
                 let mut w = rizzdb_index::ordered::IndexWrite::default();
                 for ix in ixs.iter().filter(|ix| ix.unique) {
                     let (prefix, null) = ix.prefix(&table_def, &row);
@@ -643,6 +673,12 @@ impl<'e> Txn<'e> {
                     .record_with_undo(table, rid, w, !self.savepoints.is_empty());
             }
         }
+        // Record committed pre-images for all buffered updates/patches/deletes on `table` so
+        // `TxnIndexes::deltas` emits tombstones and `tuples.freed` for the newly created index.
+        for (rid, old) in committed_old_for_index {
+            self.indexes
+                .merge_old_entries_with_undo(table, rid, old, record_undo);
+        }
         Ok(Some(idx_def.id))
     }
 
@@ -653,9 +689,52 @@ impl<'e> Txn<'e> {
         {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
-            let _ = store.catalog.index_def(ver, index)?;
+            let def = store.catalog.index_def(ver, index)?;
             if store.catalog.index_dropped(ver, index) {
                 return Err(Error::UnknownIndex { index });
+            }
+            if def.is_unique() {
+                let parent_def = store.catalog.table_def(ver, def.table)?;
+                let mut target_sorted = def.columns().to_vec();
+                target_sorted.sort();
+                let mut pk_sorted = parent_def.primary_key.clone();
+                pk_sorted.sort();
+                let backed_by_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
+                let backed_by_other_unique = !backed_by_pk
+                    && store
+                        .catalog
+                        .ordered_indexes_of(ver, def.table)
+                        .into_iter()
+                        .any(|other| {
+                            if other.id == index
+                                || !other.is_unique()
+                                || store.catalog.index_ready(ver, other.id).is_none()
+                            {
+                                return false;
+                            }
+                            let mut cols = other.columns().to_vec();
+                            cols.sort();
+                            cols == target_sorted
+                        });
+                if !backed_by_pk && !backed_by_other_unique {
+                    for t in store.catalog.live_tables(ver) {
+                        for fk in &t.constraints.foreign_keys {
+                            if fk.parent_table == def.table {
+                                let mut pcols = fk.parent_columns.clone();
+                                pcols.sort();
+                                if pcols == target_sorted {
+                                    return Err(Error::ForeignKeyViolation {
+                                        table: t.name.clone(),
+                                        constraint: fk
+                                            .name
+                                            .clone()
+                                            .unwrap_or_else(|| format!("{}_fkey", t.name)),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let record_undo = !self.savepoints.is_empty();
@@ -1154,6 +1233,7 @@ impl<'e> Txn<'e> {
             }
             for t in &prep.tuples.taken {
                 if t.table.get() < staged.base_table_count
+                    && t.index.get() < staged.base_index_count
                     && section.catalog.table(t.table).sink.index_complete(t.index)
                     && !self.indexes.probed_complete(t.table, t.row, t.index)
                 {

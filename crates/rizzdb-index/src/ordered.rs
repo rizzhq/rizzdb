@@ -220,7 +220,19 @@ impl TxnIndexes {
                     e.insert(old);
                     Some(None)
                 }
-                Entry::Occupied(_) => None,
+                Entry::Occupied(mut e) => {
+                    let mut missing: Vec<OldEntry> = old
+                        .into_iter()
+                        .filter(|cand| !e.get().iter().any(|ex| ex.index == cand.index))
+                        .collect();
+                    if missing.is_empty() {
+                        None
+                    } else {
+                        let prev = e.get().clone();
+                        e.get_mut().append(&mut missing);
+                        Some(Some(prev))
+                    }
+                }
             }
         } else {
             None
@@ -249,6 +261,49 @@ impl TxnIndexes {
                 old: old_changed,
                 prev_tuples,
                 prev_probes,
+            });
+        }
+    }
+
+    /// Merges committed pre-image [`OldEntry`] records for newly staged ordered indexes into
+    /// `(table, id)` without altering existing tuples or probes, appending a reversible undo
+    /// entry when `record_undo` is true.
+    pub fn merge_old_entries_with_undo(
+        &mut self,
+        table: TableId,
+        id: RowId,
+        entries: Vec<OldEntry>,
+        record_undo: bool,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        use std::collections::btree_map::Entry;
+        let old_changed = match self.old.entry((table, id)) {
+            Entry::Vacant(e) => {
+                e.insert(entries);
+                Some(None)
+            }
+            Entry::Occupied(mut e) => {
+                let mut missing: Vec<OldEntry> = entries
+                    .into_iter()
+                    .filter(|cand| !e.get().iter().any(|ex| ex.index == cand.index))
+                    .collect();
+                if missing.is_empty() {
+                    return;
+                }
+                let prev = e.get().clone();
+                e.get_mut().append(&mut missing);
+                Some(Some(prev))
+            }
+        };
+        if record_undo {
+            self.undo.push(IndexUndo {
+                table,
+                id,
+                old: old_changed,
+                prev_tuples: self.tuples_of.get(&(table, id)).cloned(),
+                prev_probes: self.probes.get(&(table, id)).cloned(),
             });
         }
     }

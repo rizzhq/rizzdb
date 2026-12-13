@@ -422,3 +422,314 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         Err(Error::UniqueViolation { .. })
     ));
 }
+
+#[test]
+fn transactional_create_index_after_buffered_update_and_delete_preserves_tombstones() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(41));
+        let cfg = config(storage);
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("u", DataType::Int64, true),
+                    col("other", DataType::Int64, true),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let mut init = engine.begin();
+        let r1 = init
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(1), Value::Int64(10), Value::Int64(0)]),
+            )
+            .unwrap();
+        let r2 = init
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(2), Value::Int64(50), Value::Int64(0)]),
+            )
+            .unwrap();
+        init.commit().unwrap();
+
+        // Update r1, delete r2, create UNIQUE index, then update r1 again — all in one txn.
+        let mut tx = engine.begin();
+        tx.update(
+            t,
+            r1,
+            Row::new(vec![Value::Int64(1), Value::Int64(20), Value::Int64(0)]),
+        )
+        .unwrap();
+        tx.delete(t, r2).unwrap();
+        let uidx = tx
+            .create_index_def(
+                "idx_u",
+                t,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    desc: vec![false],
+                    unique: true,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        // Second update on r1 must NOT capture uncommitted u=20 as the committed pre-image.
+        tx.update(
+            t,
+            r1,
+            Row::new(vec![Value::Int64(1), Value::Int64(20), Value::Int64(99)]),
+        )
+        .unwrap();
+        // Also test savepoint rollback of a second staged non-unique index over buffered writes.
+        let sp = tx.savepoint();
+        let _tmp_idx = tx
+            .create_index_def(
+                "idx_other",
+                t,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(2)],
+                    desc: vec![false],
+                    unique: false,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        tx.rollback_to(sp);
+        tx.commit().unwrap();
+
+        // Duplicate u=20 must fail with UniqueViolation (no missing index entry on Ref/LSM/Col).
+        let mut dup = engine.begin();
+        assert!(
+            matches!(
+                dup.insert(
+                    t,
+                    Row::new(vec![Value::Int64(3), Value::Int64(20), Value::Int64(0)]),
+                ),
+                Err(Error::UniqueViolation { .. })
+            ),
+            "[{storage:?}] duplicate u=20 must be rejected"
+        );
+        drop(dup);
+
+        // Old values u=10 (updated) and u=50 (deleted) must be freed with no phantom entries.
+        let mut reuse = engine.begin();
+        reuse
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(4), Value::Int64(10), Value::Int64(1)]),
+            )
+            .unwrap();
+        reuse
+            .insert(
+                t,
+                Row::new(vec![Value::Int64(5), Value::Int64(50), Value::Int64(2)]),
+            )
+            .unwrap();
+        reuse.commit().unwrap();
+
+        engine.checkpoint().unwrap();
+        engine.close().unwrap();
+
+        // Reopen and verify index still matches rows cleanly.
+        let reopened = Engine::open(Arc::clone(&vfs), cfg).unwrap();
+        assert!(
+            reopened
+                .wait_index_ready(uidx, Duration::from_millis(10))
+                .is_ok()
+        );
+        let ro = reopened.begin_read_only();
+        assert_eq!(ro.scan(t).unwrap().len(), 3);
+        let mut dup2 = reopened.begin();
+        assert!(matches!(
+            dup2.insert(
+                t,
+                Row::new(vec![Value::Int64(6), Value::Int64(20), Value::Int64(0)]),
+            ),
+            Err(Error::UniqueViolation { .. })
+        ));
+    }
+}
+
+#[test]
+fn txn_drop_index_enforces_foreign_key_dependency_guard() {
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(42));
+    let engine = Engine::create(vfs, config(RowStorage::Lsm)).unwrap();
+    let (parent, _) = engine
+        .create_table(TableDefInput {
+            name: "parent".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("u", DataType::Int64, true),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let mut setup_tx = engine.begin();
+    let uidx = setup_tx
+        .create_index_def(
+            "parent_u_key",
+            parent,
+            IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: true,
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    setup_tx.commit().unwrap();
+    let mut constraints = TableConstraints::default();
+    constraints
+        .foreign_keys
+        .push(rizzdb_core::ForeignKeyConstraint {
+            name: Some("child_pu_fkey".to_owned()),
+            columns: vec![ColumnId::new(1)],
+            parent_table: parent,
+            parent_columns: vec![ColumnId::new(1)],
+            on_delete: rizzdb_core::ForeignKeyAction::Restrict,
+            on_update: rizzdb_core::ForeignKeyAction::Restrict,
+        });
+    engine
+        .create_table_with_options(
+            TableDefInput {
+                name: "child".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("pu", DataType::Int64, true),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            },
+            None,
+            constraints,
+        )
+        .unwrap();
+
+    let mut tx = engine.begin();
+    assert!(matches!(
+        tx.drop_index(uidx),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+}
+
+#[test]
+fn concurrent_checkpoint_and_multi_table_commits_never_drop_fts_or_json_bitmap_rows() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(43));
+    let engine = Arc::new(Engine::create(Arc::clone(&vfs), config(RowStorage::Lsm)).unwrap());
+    let (docs, _) = engine
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("body", DataType::Text, false),
+                col("meta", DataType::Json, false),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (aux, _) = engine
+        .create_table(TableDefInput {
+            name: "aux".to_owned(),
+            columns: vec![col("id", DataType::Int64, false)],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (_fts_id, _) = engine
+        .create_fulltext_index("docs_fts", docs, vec![ColumnId::new(1)])
+        .unwrap();
+    let (jbm_id, _) = engine
+        .create_json_bitmap_index("docs_jbm", docs, ColumnId::new(2))
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ckpt_engine = Arc::clone(&engine);
+    let ckpt_stop = Arc::clone(&stop);
+    #[allow(clippy::disallowed_methods)]
+    let ckpt_thread = std::thread::spawn(move || {
+        while !ckpt_stop.load(Ordering::Acquire) {
+            let _ = ckpt_engine.checkpoint();
+        }
+    });
+
+    const ROUNDS: i64 = 25;
+    const ROWS_PER_ROUND: i64 = 8;
+    for r in 0..ROUNDS {
+        let mut tx = engine.begin();
+        tx.insert(aux, Row::new(vec![Value::Int64(r)])).unwrap();
+        for j in 0..ROWS_PER_ROUND {
+            let id = r * ROWS_PER_ROUND + j;
+            tx.insert(
+                docs,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Text("needle".into()),
+                    Value::Json(Json::parse(r#"{"tag":"hit"}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    ckpt_thread.join().unwrap();
+
+    let expected = (ROUNDS * ROWS_PER_ROUND) as usize;
+    let expected_u64 = expected as u64;
+    let vals = [Value::Text("hit".into())];
+    {
+        let ro = engine.begin_read_only();
+        let live_fts = ro
+            .fts_search("docs_fts", "needle", None, expected + 10)
+            .unwrap();
+        assert_eq!(
+            live_fts.total_hits, expected_u64,
+            "live FTS index must contain all committed docs"
+        );
+        let live_jbm = ro
+            .json_bitmap_eval(
+                jbm_id,
+                &[rizzdb_txn::JsonBitmapPred::Values {
+                    path: "tag",
+                    values: &vals,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            live_jbm.len(),
+            expected_u64,
+            "live JSON bitmap index must contain all committed docs"
+        );
+    }
+
+    // Clean close & reopen must keep all rows intact in persisted .fts/.jbm sidecars.
+    Arc::try_unwrap(engine).ok().unwrap().close().unwrap();
+    let reopened = Engine::open(Arc::clone(&vfs), config(RowStorage::Lsm)).unwrap();
+    let ro = reopened.begin_read_only();
+    let reopened_fts = ro
+        .fts_search("docs_fts", "needle", None, expected + 10)
+        .unwrap();
+    assert_eq!(
+        reopened_fts.total_hits, expected_u64,
+        "reopened FTS sidecar must contain all committed docs"
+    );
+    let reopened_jbm = ro
+        .json_bitmap_eval(
+            jbm_id,
+            &[rizzdb_txn::JsonBitmapPred::Values {
+                path: "tag",
+                values: &vals,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        reopened_jbm.len(),
+        expected_u64,
+        "reopened JSON bitmap sidecar must contain all committed docs"
+    );
+}

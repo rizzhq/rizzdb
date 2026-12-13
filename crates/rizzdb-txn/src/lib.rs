@@ -1103,7 +1103,11 @@ impl EngineInner {
         {
             executor.shutdown();
         }
-        // (4)
+        // (4) Drain any queued commits and seal the WAL first so `close_ts` reflects the true
+        // final visible timestamp before persisting `.fts`/`.jbm` sidecars.
+        if let Err(e) = self.seal_on_close() {
+            first.get_or_insert(e);
+        }
         let close_ts = self.visible_ts();
         if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts, |t| {
             self.lsm_env.make_durable(t)
@@ -1116,9 +1120,6 @@ impl EngineInner {
                 self.lsm_env.make_durable(t)
             })
         {
-            first.get_or_insert(e);
-        }
-        if let Err(e) = self.seal_on_close() {
             first.get_or_insert(e);
         }
         if first.is_none() {

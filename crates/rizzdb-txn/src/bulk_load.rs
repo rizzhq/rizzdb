@@ -500,21 +500,26 @@ impl EngineInner {
                             },
                         });
                     }
-                    if let Err(e) = manifest.install_edit(&ManifestEdit::new(ops)) {
-                        // A failed manifest install for a non-replayable direct bulk load may have
-                        // persisted on disk (for example `sync_data` returning EIO after bytes
-                        // reached media). Keep stranded files unretired and poison the engine so
-                        // no later commit can reuse `load_ts` and be silently lost on recovery
-                        // (ADR-0051).
-                        if manifest.deletions_suspended() {
-                            guard.installed = true;
+                    let outcome = match manifest.install_edit(&ManifestEdit::new(ops)) {
+                        Ok(outcome) => outcome,
+                        Err(e) => {
+                            // A failed manifest install for a non-replayable direct bulk load may
+                            // have persisted on disk (for example `sync_data` returning EIO after
+                            // bytes reached media). Keep stranded files unretired and poison the
+                            // engine so no later commit can reuse `load_ts` and be silently lost
+                            // on recovery (ADR-0051).
+                            if manifest.deletions_suspended() {
+                                guard.installed = true;
+                            }
+                            drop(manifest);
+                            drop(_mrank);
+                            self.poison();
+                            return Err(e);
                         }
-                        drop(manifest);
-                        drop(_mrank);
-                        self.poison();
-                        return Err(e);
-                    }
+                    };
                     guard.installed = true;
+                    manifest.retire_queue().retire_all(outcome.unreferenced);
+                    manifest.cleanup();
                     let snap = self.catalog_snapshot();
                     for (&other_id, t) in &snap.tables {
                         if other_id != table
