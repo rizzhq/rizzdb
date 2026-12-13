@@ -12,6 +12,46 @@ use super::for_pack::{ForHdr, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, i64_ok, rle_run_of, slice_at, text_value};
 use super::{Checked, ChunkDict, Data, DictEntries, FusedCheck, ValueChunk};
 
+/// Per-call memo table for `Data::DictText` decoding (`decode_range` and `gather`).
+/// Uses a flat `Vec` when `k <= 4 * expected_slots` and a sparse `HashMap` otherwise so every
+/// dictionary code referenced in a batch is decoded at most once and shared via `Arc::clone`
+/// without allocating an oversized dense table.
+enum DictMemo {
+    Dense(Vec<Option<Value>>),
+    Sparse(std::collections::HashMap<usize, Value>),
+}
+
+impl DictMemo {
+    fn new(k: usize, expected_slots: usize) -> Self {
+        if k <= expected_slots.saturating_mul(4) {
+            Self::Dense(vec![None; k])
+        } else {
+            Self::Sparse(std::collections::HashMap::with_capacity(
+                expected_slots.min(k),
+            ))
+        }
+    }
+
+    fn get_or_try_insert(
+        &mut self,
+        code: usize,
+        decode: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<&Value, String> {
+        match self {
+            Self::Dense(vec) => {
+                if vec[code].is_none() {
+                    vec[code] = Some(decode()?);
+                }
+                Ok(vec[code].as_ref().expect("populated"))
+            }
+            Self::Sparse(map) => match map.entry(code) {
+                std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+                std::collections::hash_map::Entry::Vacant(e) => Ok(e.insert(decode()?)),
+            },
+        }
+    }
+}
+
 impl ValueChunk {
     /// Appends slots `r` to `out`, typed, with validity. Every value is checked as it is
     /// decoded (V rules, a checked `base + delta`). With `fused`, the slice is folded into it in
@@ -360,6 +400,7 @@ impl ValueChunk {
                 self.q
             };
             let mut scratch = Vec::new();
+            let mut decompressed_bytes: usize = 0;
             let mut result = Ok(());
             for i in r {
                 if !self.is_valid(i) {
@@ -371,6 +412,13 @@ impl ValueChunk {
                 }
                 let step = slice_at(b, offsets, bytes, j, "FSST offsets").and_then(|raw| {
                     let dec = table.decompress_slice(raw, &mut scratch)?;
+                    decompressed_bytes = decompressed_bytes.saturating_add(dec.len());
+                    if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                        return Err(format!(
+                            "G9: FSST decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                        ));
+                    }
                     text_value(t, dec)
                 });
                 match step {
@@ -432,8 +480,43 @@ impl ValueChunk {
                 None
             };
             if result.is_ok() {
+                // Fast O(rows) lower-bound pre-check before reconstructing any JSON string:
+                // rejects amplification bombs in microseconds with zero reconstructed allocation.
+                let mut min_total: usize = 0;
+                for col in &decoded_subs {
+                    let val_bytes: usize = match col.data() {
+                        ColumnVec::Text(v) => v
+                            .iter()
+                            .zip(col.validity().iter())
+                            .filter(|&(_, valid)| *valid)
+                            .map(|(s, _)| s.len())
+                            .sum(),
+                        _ => 0,
+                    };
+                    min_total = min_total.saturating_add(val_bytes);
+                }
+                if let Some(rc) = &decoded_res
+                    && let ColumnVec::Json(v) = rc.data()
+                {
+                    let res_bytes: usize = v
+                        .iter()
+                        .zip(rc.validity().iter())
+                        .filter(|&(_, valid)| *valid)
+                        .map(|(j, _)| j.as_str().len().saturating_sub(2))
+                        .sum();
+                    min_total = min_total.saturating_add(res_bytes);
+                }
+                if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                    result = Err(format!(
+                        "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                        crate::lz4::MAX_DECOMPRESSED_BYTES
+                    ));
+                }
+            }
+            if result.is_ok() {
                 let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
                 let mut local_j = 0usize;
+                let mut reconstructed_bytes: usize = 0;
                 for i in r {
                     if !self.is_valid(i) {
                         if folding && let Some(f) = fused.as_deref_mut() {
@@ -460,6 +543,15 @@ impl ValueChunk {
                         .map_err(|e| format!("G12: JsonShredded: {e}"))
                     {
                         Ok(json) => {
+                            reconstructed_bytes =
+                                reconstructed_bytes.saturating_add(json.as_str().len().max(1));
+                            if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                result = Err(format!(
+                                    "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                                break;
+                            }
                             validity.push(data.push_value(&Value::Json(json)));
                             local_j += 1;
                         }
@@ -481,8 +573,10 @@ impl ValueChunk {
         } else {
             self.q
         };
-        // A DICT Text/Json/Bytes slot (plain or FSST): reuse one scratch buffer and memoize
-        // entries when `k <= r.len()` so each dictionary entry is decompressed and checked once.
+        // A DICT Text/Json/Bytes slot (plain or FSST): ALWAYS memoize decoded `Arc` values across
+        // repeated codes (dense Vec when `k <= 4 * r.len()`, sparse HashMap otherwise) so a large
+        // dictionary entry referenced by many rows can never amplify memory beyond the dictionary
+        // itself, and bound cumulative decompressed dictionary bytes by `MAX_DECOMPRESSED_BYTES`.
         if let Data::DictText {
             k,
             fsst,
@@ -492,13 +586,12 @@ impl ValueChunk {
             codes,
             ..
         } = &self.data
-            && (fsst.is_some() || *k <= r.len())
         {
             let b = self.body();
             let t = self.spec.data_type;
-            let use_memo = *k <= r.len();
-            let mut memo: Vec<Option<Value>> = if use_memo { vec![None; *k] } else { Vec::new() };
+            let mut memo = DictMemo::new(*k, r.len());
             let mut scratch = Vec::new();
+            let mut decoded_bytes: usize = 0;
             validity.reserve(r.len());
             let mut result = Ok(());
             for i in r {
@@ -519,43 +612,27 @@ impl ValueChunk {
                 if folding && let Some(f) = fused.as_deref_mut() {
                     f.fold_code(code);
                 }
-                if use_memo {
-                    if memo[code].is_none() {
-                        let decoded =
-                            slice_at(b, offsets, bytes, code, "DICT offsets").and_then(|raw| {
-                                if let Some(table) = fsst {
-                                    let dec = table.decompress_slice(raw, &mut scratch)?;
-                                    text_value(t, dec)
-                                } else {
-                                    text_value(t, raw)
-                                }
-                            });
-                        match decoded {
-                            Ok(val) => memo[code] = Some(val),
-                            Err(e) => {
-                                result = Err(e);
-                                break;
-                            }
-                        }
+                let entry = memo.get_or_try_insert(code, || {
+                    let raw = slice_at(b, offsets, bytes, code, "DICT offsets")?;
+                    let slice = if let Some(table) = fsst {
+                        table.decompress_slice(raw, &mut scratch)?
+                    } else {
+                        raw
+                    };
+                    decoded_bytes = decoded_bytes.saturating_add(slice.len());
+                    if decoded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                        return Err(format!(
+                            "G9: DICT decompressed bytes {decoded_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                        ));
                     }
-                    let val = memo[code].as_ref().expect("populated");
-                    validity.push(data.push_value(val));
-                } else {
-                    let decoded =
-                        slice_at(b, offsets, bytes, code, "DICT offsets").and_then(|raw| {
-                            if let Some(table) = fsst {
-                                let dec = table.decompress_slice(raw, &mut scratch)?;
-                                text_value(t, dec)
-                            } else {
-                                text_value(t, raw)
-                            }
-                        });
-                    match decoded {
-                        Ok(val) => validity.push(data.push_value(&val)),
-                        Err(e) => {
-                            result = Err(e);
-                            break;
-                        }
+                    text_value(t, slice)
+                });
+                match entry {
+                    Ok(val) => validity.push(data.push_value(val)),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
                     }
                 }
                 j += 1;
@@ -760,9 +837,7 @@ impl ValueChunk {
     ///
     /// If a slot is out of range.
     pub fn gather(&self, sel: &[u32], out: &mut Column) -> Result<(), String> {
-        if let Data::DictText { k, .. } = &self.data
-            && *k <= sel.len().saturating_mul(4)
-        {
+        if let Data::DictText { k, .. } = &self.data {
             return self.gather_dict_text(sel, *k, out);
         }
         if self.validity.is_none()
@@ -770,13 +845,147 @@ impl ValueChunk {
         {
             return self.gather_for(h, sel, out);
         }
+        if let Data::JsonShredded { subcols, residual } = &self.data {
+            let mut data_sel = Vec::with_capacity(sel.len());
+            for &slot in sel {
+                let i = slot as usize;
+                if self.is_valid(i) {
+                    data_sel.push(u32::try_from(self.data_index(i)).expect("fits u32"));
+                }
+            }
+            let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
+            if !data_sel.is_empty() {
+                for sc in subcols.iter() {
+                    let mut c = Column::with_capacity(sc.data_type, data_sel.len());
+                    sc.chunk.gather(&data_sel, &mut c)?;
+                    decoded_subs.push(c);
+                }
+            }
+            let decoded_res = if !data_sel.is_empty() {
+                match residual {
+                    Some(res_chunk) => {
+                        let mut c = Column::with_capacity(DataType::Json, data_sel.len());
+                        res_chunk.gather(&data_sel, &mut c)?;
+                        Some(c)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mut min_total: usize = 0;
+            for col in &decoded_subs {
+                let val_bytes: usize = match col.data() {
+                    ColumnVec::Text(v) => v
+                        .iter()
+                        .zip(col.validity().iter())
+                        .filter(|&(_, valid)| *valid)
+                        .map(|(s, _)| s.len())
+                        .sum(),
+                    _ => 0,
+                };
+                min_total = min_total.saturating_add(val_bytes);
+            }
+            if let Some(rc) = &decoded_res
+                && let ColumnVec::Json(v) = rc.data()
+            {
+                let res_bytes: usize = v
+                    .iter()
+                    .zip(rc.validity().iter())
+                    .filter(|&(_, valid)| *valid)
+                    .map(|(j, _)| j.as_str().len().saturating_sub(2))
+                    .sum();
+                min_total = min_total.saturating_add(res_bytes);
+            }
+            if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                return Err(format!(
+                    "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                ));
+            }
+            let (data, validity) = out.raw_parts_mut();
+            let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
+            let mut local_j = 0usize;
+            let mut reconstructed_bytes: usize = 0;
+            let mut result = Ok(());
+            for &slot in sel {
+                let i = slot as usize;
+                if !self.is_valid(i) {
+                    validity.push(data.push_value(&Value::Null));
+                    continue;
+                }
+                sub_vals.clear();
+                for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                    if col.validity()[local_j] {
+                        sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+                    }
+                }
+                let res_v = decoded_res
+                    .as_ref()
+                    .filter(|c| c.validity()[local_j])
+                    .map(|c| c.get(local_j));
+                let res_ref = match &res_v {
+                    Some(Value::Json(rj)) => Some(rj),
+                    _ => None,
+                };
+                match reconstruct_json_row(&sub_vals, res_ref)
+                    .map_err(|e| format!("G12: JsonShredded: {e}"))
+                {
+                    Ok(json) => {
+                        reconstructed_bytes =
+                            reconstructed_bytes.saturating_add(json.as_str().len().max(1));
+                        if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                            result = Err(format!(
+                                "G12: JsonShredded gathered bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                crate::lz4::MAX_DECOMPRESSED_BYTES
+                            ));
+                            break;
+                        }
+                        validity.push(data.push_value(&Value::Json(json)));
+                        local_j += 1;
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            out.debug_assert_parts();
+            return result;
+        }
+        let check_expansion = matches!(&self.data, Data::Fsst { .. });
         // Mutate the column parts in place; debug builds verify the column before the return.
         let (data, validity) = out.raw_parts_mut();
+        let mut expanded_bytes: usize = 0;
         let mut result = Ok(());
         for &i in sel {
             let i = i as usize;
             if self.is_valid(i) {
-                if let Err(e) = self.push_value(self.data_index(i), data, validity, None) {
+                if check_expansion {
+                    match self.get(i) {
+                        Ok(val) => {
+                            let bytes = match &val {
+                                Value::Json(j) => j.as_str().len().max(1),
+                                Value::Text(s) => s.len().max(1),
+                                Value::Bytes(b) => b.len().max(1),
+                                _ => 8,
+                            };
+                            expanded_bytes = expanded_bytes.saturating_add(bytes);
+                            if expanded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                result = Err(format!(
+                                    "G12: gathered expanded bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                                break;
+                            }
+                            validity.push(data.push_value(&val));
+                        }
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                } else if let Err(e) = self.push_value(self.data_index(i), data, validity, None) {
                     result = Err(e);
                     break;
                 }
@@ -896,6 +1105,7 @@ impl ValueChunk {
         }
         let mut entries: Vec<Arc<str>> = Vec::with_capacity(*k);
         let mut scratch = Vec::new();
+        let mut decoded_bytes: usize = 0;
         for c in 0..*k {
             let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
             let s = if let Some(table) = fsst {
@@ -904,6 +1114,13 @@ impl ValueChunk {
             } else {
                 std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?
             };
+            decoded_bytes = decoded_bytes.saturating_add(s.len());
+            if decoded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                return Err(format!(
+                    "G9: DICT decompressed bytes {decoded_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                ));
+            }
             if entries.last().is_some_and(|last| last.as_ref() >= s) {
                 return Ok(None);
             }
@@ -1096,15 +1313,26 @@ impl ValueChunk {
         result
     }
 
-    /// [`ValueChunk::gather`] of a DICT Text chunk whose `k` entries are few against the
-    /// slots asked: each entry used is decoded (and checked, G9 and G12) once and its value
-    /// shared by the slots that hold it, instead of a string made per slot.
+    /// [`ValueChunk::gather`] of a DICT Text chunk: always memoizes decoded `Arc` values across
+    /// repeated codes (dense Vec when `k <= 4 * sel.len()`, sparse HashMap otherwise) so each
+    /// entry used is decoded and checked (G9 and G12) at most once and shared across all rows.
     fn gather_dict_text(&self, sel: &[u32], k: usize, out: &mut Column) -> Result<(), String> {
-        let Data::DictText { width, codes, .. } = &self.data else {
+        let Data::DictText {
+            fsst,
+            offsets,
+            bytes,
+            width,
+            codes,
+            ..
+        } = &self.data
+        else {
             unreachable!("a DICT Text chunk");
         };
         let b = self.body();
-        let mut entries: Vec<Option<Value>> = vec![None; k];
+        let t = self.spec.data_type;
+        let mut memo = DictMemo::new(k, sel.len());
+        let mut scratch = Vec::new();
+        let mut decoded_bytes: usize = 0;
         let (data, validity) = out.raw_parts_mut();
         let mut result = Ok(());
         for &i in sel {
@@ -1113,12 +1341,29 @@ impl ValueChunk {
                 validity.push(data.push_value(&Value::Null));
                 continue;
             }
-            let entry = self
-                .code(b, *codes, *width, self.data_index(i), k)
-                .and_then(|code| match &mut entries[code] {
-                    Some(v) => Ok(&*v),
-                    slot => Ok(&*slot.insert(self.dict_entry(b, code)?)),
-                });
+            let code = match self.code(b, *codes, *width, self.data_index(i), k) {
+                Ok(c) => c,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let entry = memo.get_or_try_insert(code, || {
+                let raw = slice_at(b, offsets, bytes, code, "DICT offsets")?;
+                let slice = if let Some(table) = fsst {
+                    table.decompress_slice(raw, &mut scratch)?
+                } else {
+                    raw
+                };
+                decoded_bytes = decoded_bytes.saturating_add(slice.len());
+                if decoded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                    return Err(format!(
+                        "G9: DICT decompressed bytes {decoded_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                        crate::lz4::MAX_DECOMPRESSED_BYTES
+                    ));
+                }
+                text_value(t, slice)
+            });
             match entry {
                 Ok(v) => validity.push(data.push_value(v)),
                 Err(e) => {
