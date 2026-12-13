@@ -919,3 +919,60 @@ fn bulk_load_atomic_mode_is_all_or_nothing_on_fallback_and_error() {
     assert_eq!(rep2.path, BulkLoadPath::SingleTxnAtomic);
     assert_eq!(e.begin_read_only().scan(race_t).unwrap().len(), 30);
 }
+
+#[test]
+fn bulk_load_fallback_paths_poll_cancel_hook() {
+    use rizzdb_txn::BulkLoadMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let vfs = SimVfs::new(0xA702);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (t, _) = e.create_table(kv_table("cancel_t")).unwrap();
+    // Seed 1 row so direct bulk load is ineligible and fallback paths are taken.
+    {
+        let mut tx = e.begin();
+        tx.insert(t, kv_row(0, 0)).unwrap();
+        tx.commit().unwrap();
+    }
+
+    for mode in [BulkLoadMode::Atomic, BulkLoadMode::BestEffort] {
+        let polls = AtomicUsize::new(0);
+        let cancel = || {
+            if polls.fetch_add(1, Ordering::Relaxed) >= 2 {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled in fallback".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let err = e
+            .bulk_load_try_with_mode_bounded(
+                t,
+                None,
+                None,
+                Some(&cancel),
+                (1..=4_000i64).map(|k| Ok(kv_row(k, k))),
+                mode,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::QueryCancelled { .. }),
+            "mode {mode:?} fallback must poll cancel hook, got {err:?}"
+        );
+        assert!(
+            polls.load(Ordering::Relaxed) >= 3,
+            "mode {mode:?} must poll cancel across fallback rows"
+        );
+    }
+    assert_eq!(
+        e.begin_read_only().scan(t).unwrap().len(),
+        1,
+        "cancelled Atomic and first-batch BestEffort loads must leave only seed row"
+    );
+}

@@ -480,6 +480,9 @@ enum PortalResult {
         formats: Vec<i16>,
         cursor: usize,
         tag: String,
+        /// Memory reservation held against `QueryMemoryPool` for `rs` from execution through wire
+        /// emission (and across portal suspension) until dropped.
+        mem: Option<MemoryReservation>,
     },
     Command {
         tag: String,
@@ -552,8 +555,6 @@ struct StoredPortal {
     executed: Option<PortalResult>,
     /// Memory reservation held against `QueryMemoryPool` for decoded `params` from `Bind` until drop.
     _param_mem: Option<MemoryReservation>,
-    /// Memory reservation held against `QueryMemoryPool` while this portal is suspended with rows.
-    result_mem: Option<MemoryReservation>,
 }
 
 /// Transaction ownership mode of a pgwire connection.
@@ -2277,6 +2278,7 @@ fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "SHOW".to_owned(),
+                mem: None,
             })
         }
         ControlCommand::ShowAll => {
@@ -2298,6 +2300,7 @@ fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "SHOW".to_owned(),
+                mem: None,
             })
         }
         ControlCommand::Deallocate(name) => match name {
@@ -2382,6 +2385,7 @@ fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "BACKUP".to_owned(),
+                mem: None,
             })
         }
     }
@@ -2415,8 +2419,16 @@ fn execute_simple_statement(
             );
         }
         let res = execute_control(state, runtime, &cmd, &[], is_multi)?;
-        return emit_portal_result_all(stream, &mut state.row_scratch, res)
-            .map_err(|e| crate::io_err("pgwire_write", e));
+        #[allow(clippy::disallowed_methods)]
+        let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+        return emit_portal_result_all(
+            stream,
+            &mut state.row_scratch,
+            Arc::clone(&state.cancel_flag),
+            deadline,
+            res,
+        )
+        .map_err(|e| crate::io_err("pgwire_write", e));
     }
     check_not_aborted(state, false)?;
     let pre_parse_bytes = trimmed.len();
@@ -2438,9 +2450,17 @@ fn execute_simple_statement(
     if prepared.is_select() {
         return stream_prepared_select(stream, state, &prepared, &[], &[], true);
     }
-    let res = execute_prepared_sql(state, &prepared, &[], &[], is_multi, is_multi)?;
-    emit_portal_result_all(stream, &mut state.row_scratch, res)
-        .map_err(|e| crate::io_err("pgwire_write", e))
+    #[allow(clippy::disallowed_methods)]
+    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
+    let res = execute_prepared_sql(state, &prepared, &[], &[], is_multi, is_multi, deadline)?;
+    emit_portal_result_all(
+        stream,
+        &mut state.row_scratch,
+        Arc::clone(&state.cancel_flag),
+        deadline,
+        res,
+    )
+    .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
 fn build_disconnect_hook(state: &SessionState) -> Option<Box<dyn Fn() -> bool>> {
@@ -2510,7 +2530,7 @@ fn stream_prepared_select(
 
     let mut formats: Vec<i16> = Vec::new();
     let run_res = {
-        let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag));
+        let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
         let stream: &mut ClientStream = &mut guarded;
         let run = || {
             let mut exec = || {
@@ -2551,13 +2571,14 @@ fn stream_prepared_select(
         .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
-/// RAII guard that attaches a query cancel flag to `ClientStream` and guarantees clearing it on
-/// normal exit, early `?`, or panic unwind.
+/// RAII guard that attaches a query cancel flag and statement deadline to `ClientStream` and
+/// guarantees clearing both on normal exit, early `?`, or panic unwind.
 struct CancelFlagGuard<'a>(&'a mut ClientStream);
 
 impl<'a> CancelFlagGuard<'a> {
-    fn new(stream: &'a mut ClientStream, flag: Arc<AtomicBool>) -> Self {
+    fn new(stream: &'a mut ClientStream, flag: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
         stream.set_cancel_flag(Some(flag));
+        stream.set_statement_deadline(deadline);
         Self(stream)
     }
 }
@@ -2579,6 +2600,15 @@ impl std::ops::DerefMut for CancelFlagGuard<'_> {
 impl Drop for CancelFlagGuard<'_> {
     fn drop(&mut self) {
         self.0.set_cancel_flag(None);
+        self.0.set_statement_deadline(None);
+    }
+}
+
+fn sql_result_keep_bytes(res: &SqlResult) -> usize {
+    match res {
+        SqlResult::Query(rs) => estimate_result_set_bytes(rs),
+        SqlResult::Explain(text) => text.len(),
+        SqlResult::Affected(_) | SqlResult::Ddl => 0,
     }
 }
 
@@ -2590,6 +2620,7 @@ fn execute_prepared_sql(
     result_formats: &[i16],
     implicit_eligible: bool,
     in_multi_simple: bool,
+    deadline: Option<Instant>,
 ) -> Result<PortalResult> {
     check_not_aborted(state, false)?;
     if prepared.is_maintenance() && !state.allow_maintenance {
@@ -2609,7 +2640,6 @@ fn execute_prepared_sql(
         state.begin_implicit_txn()?;
     }
     let pool = state.query_pool.clone();
-    let deadline = state.statement_timeout.map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let disconnect_hook = build_disconnect_hook(state);
     let run = || {
@@ -2621,11 +2651,13 @@ fn execute_prepared_sql(
             }
         };
         match &pool {
-            Some(p) => p.run(exec),
-            None => exec(),
+            Some(p) => p
+                .run_keeping(exec, sql_result_keep_bytes)
+                .map(|(res, mem)| (res, Some(mem))),
+            None => exec().map(|res| (res, None)),
         }
     };
-    let sql_res =
+    let (sql_res, result_mem) =
         rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)?;
     Ok(match sql_res {
         SqlResult::Query(rs) => {
@@ -2636,6 +2668,7 @@ fn execute_prepared_sql(
                 formats: fmts,
                 cursor: 0,
                 tag,
+                mem: result_mem,
             }
         }
         SqlResult::Explain(text) => {
@@ -2648,6 +2681,7 @@ fn execute_prepared_sql(
                 formats: fmts,
                 cursor: 0,
                 tag: "EXPLAIN".to_owned(),
+                mem: result_mem,
             }
         }
         SqlResult::Affected(n) => PortalResult::command(prepared.command_tag(Some(n))),
@@ -2658,6 +2692,8 @@ fn execute_prepared_sql(
 fn emit_portal_result_all(
     stream: &mut ClientStream,
     row_scratch: &mut Vec<u8>,
+    cancel_flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
     res: PortalResult,
 ) -> io::Result<()> {
     match res {
@@ -2676,13 +2712,18 @@ fn emit_portal_result_all(
             write_command_complete(stream, &tag)
         }
         PortalResult::Rows {
-            rs, formats, tag, ..
+            rs,
+            formats,
+            tag,
+            mem: _mem,
+            ..
         } => {
-            write_row_description(stream, rs.columns(), &formats)?;
+            let mut guarded = CancelFlagGuard::new(stream, cancel_flag, deadline);
+            write_row_description(&mut *guarded, rs.columns(), &formats)?;
             for row in rs.rows() {
-                write_row_view(stream, row, &formats, row_scratch)?;
+                write_row_view(&mut *guarded, row, &formats, row_scratch)?;
             }
-            write_command_complete(stream, &tag)
+            write_command_complete(&mut *guarded, &tag)
         }
     }
 }
@@ -3207,7 +3248,6 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
             result_formats,
             executed: None,
             _param_mem: param_mem,
-            result_mem: None,
         },
     );
     Ok(())
@@ -3318,6 +3358,8 @@ fn handle_execute(
         }
     })?;
 
+    #[allow(clippy::disallowed_methods)]
+    let stmt_deadline = state.statement_timeout.map(|d| Instant::now() + d);
     if portal.executed.is_none() {
         // Fast streaming path: unbounded Execute (`max_rows == 0`) on a `SELECT` writes `DataRow`
         // batches directly to the wire without materializing the full result set in RAM.
@@ -3369,6 +3411,7 @@ fn handle_execute(
                     &portal.result_formats,
                     true,
                     false,
+                    stmt_deadline,
                 )
             }
         };
@@ -3384,11 +3427,11 @@ fn handle_execute(
         }
     }
 
+    let write_deadline = stmt_deadline;
     let mut done = true;
     {
         let StoredPortal {
             executed,
-            result_mem,
             result_bytes,
             ..
         } = &mut portal;
@@ -3417,6 +3460,7 @@ fn handle_execute(
                 formats,
                 cursor,
                 tag,
+                mem,
             } => {
                 let total = rs.row_count();
                 let remaining = total.saturating_sub(*cursor);
@@ -3433,17 +3477,21 @@ fn handle_execute(
                             budget: MAX_PORTAL_RESULT_BYTES_PER_CONN,
                         });
                     }
-                    // Reserve retained portal memory under QueryMemoryPool before parking it across
-                    // Execute calls.
-                    if result_mem.is_none()
+                    // SQL results already retain their `QueryMemoryPool` reservation in `mem` via
+                    // `run_keeping`; reserve here only for non-SQL control results that suspend.
+                    if mem.is_none()
                         && let Some(pool) = &state.query_pool
                     {
-                        *result_mem = Some(pool.reserve(suspended_bytes)?);
+                        *mem = Some(pool.reserve(suspended_bytes)?);
                     }
                     *result_bytes = suspended_bytes;
                 }
                 {
-                    let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&state.cancel_flag));
+                    let mut guarded = CancelFlagGuard::new(
+                        stream,
+                        Arc::clone(&state.cancel_flag),
+                        write_deadline,
+                    );
                     for row in rs.rows().skip(*cursor).take(take) {
                         write_row_view(&mut *guarded, row, formats, &mut state.row_scratch)
                             .map_err(|e| crate::io_err("pgwire_write", e))?;

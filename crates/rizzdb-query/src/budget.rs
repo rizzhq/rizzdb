@@ -371,6 +371,59 @@ impl QueryMemoryPool {
         check()?;
         Ok(out)
     }
+
+    /// Runs one query under this pool and atomically transfers `keep_bytes(&out)` from the
+    /// query's active meter into a [`MemoryReservation`] before releasing the remaining charges.
+    ///
+    /// Guarantees zero unmetered gap and zero double-counting when a materialized result (such as
+    /// a `pgwire` `ResultSet`) outlives the execution scope during wire emission or portal
+    /// suspension.
+    ///
+    /// # Errors
+    ///
+    /// `f`'s; `MemoryBudgetExceeded` if the query or retained reservation exceeds [`Self::limit`].
+    pub fn run_keeping<T>(
+        self: &Arc<Self>,
+        f: impl FnOnce() -> Result<T>,
+        keep_bytes: impl FnOnce(&T) -> usize,
+    ) -> Result<(T, MemoryReservation)> {
+        if CURRENT.with(|c| c.borrow().is_some()) {
+            let out = f()?;
+            let keep = keep_bytes(&out);
+            let res = self.reserve(keep)?;
+            return Ok((out, res));
+        }
+        CURRENT.with(|c| {
+            *c.borrow_mut() = Some(Meter {
+                pool: Arc::clone(self),
+                free: FREE_BYTES,
+                charged: 0,
+                peak_charged: 0,
+                exceeded: None,
+            });
+        });
+        let _release = Release;
+        let out = f()?;
+        check()?;
+        let keep = keep_bytes(&out);
+        let transferred = CURRENT.with(|c| {
+            let mut b = c.borrow_mut();
+            let Some(m) = b.as_mut() else {
+                return 0;
+            };
+            let take = keep.min(m.charged);
+            m.charged -= take;
+            take
+        });
+        let mut reservation = MemoryReservation {
+            pool: Arc::clone(self),
+            bytes: transferred,
+        };
+        if keep > transferred {
+            reservation.resize(keep)?;
+        }
+        Ok((out, reservation))
+    }
 }
 
 /// Charges `bytes` to the running query's pool (no-op outside a pool). A charge that would
@@ -725,5 +778,62 @@ mod tests {
         assert!(pool.run(|| charge_checked(FREE_BYTES)).is_ok());
         assert!(pool.run(|| charge_checked(FREE_BYTES + 1)).is_err());
         pool.used.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn run_keeping_transfers_reservation_atomically_without_gap_or_double_count() {
+        let pool = QueryMemoryPool::new(1_000);
+
+        // 1. keep <= m.charged: transfers directly from active meter without exceeding limit.
+        let (val, res) = pool
+            .run_keeping(
+                || {
+                    charge(FREE_BYTES);
+                    charge_checked(800)?;
+                    assert_eq!(pool.used(), 800);
+                    Ok(42usize)
+                },
+                |_| 600,
+            )
+            .expect("transfer within limit must succeed without double counting");
+        assert_eq!(val, 42);
+        assert_eq!(pool.used(), 600, "excess 200 refunded, 600 kept");
+        drop(res);
+        assert_eq!(pool.used(), 0, "dropping reservation returns kept bytes");
+
+        // 2. keep > m.charged: keeps transferred bytes and reserves only the delta.
+        let (_, res2) = pool
+            .run_keeping(
+                || {
+                    charge(FREE_BYTES);
+                    charge_checked(300)?;
+                    Ok(())
+                },
+                |_| 700,
+            )
+            .expect("delta reservation fits within 1000");
+        assert_eq!(pool.used(), 700);
+        drop(res2);
+        assert_eq!(pool.used(), 0);
+
+        // 3. keep exceeding pool limit fails with MemoryBudgetExceeded and leaks zero bytes.
+        let err = pool
+            .run_keeping(
+                || {
+                    charge(FREE_BYTES);
+                    charge_checked(400)?;
+                    Ok(())
+                },
+                |_| 1_200,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::MemoryBudgetExceeded {
+                used: 1_200,
+                budget: 1_000
+            }
+        ));
+        assert_eq!(pool.used(), 0, "failed run_keeping must release all bytes");
     }
 }
