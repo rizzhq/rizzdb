@@ -10,7 +10,7 @@ use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES};
 /// Preset dataset scale for the demo e-shop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scale {
-    /// Minimal fast-test preset: 320 products, 60 users, 100 orders (covers all categories,
+    /// Minimal fast-test preset: 100 products, 48 users, 36 orders (covers all categories,
     /// facets, FTS, pagination, and hot-SKU checkout in < 1 s in debug builds).
     Tiny,
     /// Fast smoke/test preset: 1k products, 1k users, 3k orders.
@@ -39,7 +39,7 @@ impl Scale {
     /// `(products, users, orders)` counts for this scale.
     pub const fn counts(self) -> (usize, usize, usize) {
         match self {
-            Self::Tiny => (320, 60, 100),
+            Self::Tiny => (100, 48, 36),
             Self::Small => (1_000, 1_000, 3_000),
             Self::Medium => (10_000, 10_000, 40_000),
             Self::Large => (50_000, 20_000, 100_000),
@@ -1001,12 +1001,16 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
     // 5. Product reviews (realistic rating mix + moderation states)
     let num_products = prod_stocks.len().max(1);
     let num_users = users_meta.len().max(1);
-    let num_reviews = (num_products * 2).min(10_000);
+    let num_reviews = if num_products <= 200 {
+        num_products.min(60)
+    } else {
+        (num_products * 2).min(10_000)
+    };
     let mut rev_id = 1i64;
     db.bulk_load(
         "reviews",
         (0..num_reviews).map(|i| {
-            // Ensure first 200 products always have multiple reviews for demo browsing.
+            // Ensure first products always have reviews for demo browsing.
             let pid = if i < 400 {
                 ((i % 200) % num_products + 1) as i64
             } else {
@@ -1079,21 +1083,50 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
     const SAMPLE_SORTS: &[&str] = &["price", "-price", "-rating", "id"];
     const SAMPLE_SEARCHES: &[&str] = &["OLED", "M4 Pro", "64 GB", "Wi-Fi 7", "NVMe", "Mechanical"];
 
+    let num_products = usize::try_from(
+        db.query("SELECT COUNT(*) AS c FROM products")?
+            .row(0)
+            .get_i64("c")?
+            .unwrap_or(1),
+    )
+    .unwrap_or(1)
+    .max(1);
+    let num_users = usize::try_from(
+        db.query("SELECT COUNT(*) AS c FROM users")?
+            .row(0)
+            .get_i64("c")?
+            .unwrap_or(1),
+    )
+    .unwrap_or(1)
+    .max(1);
+    let num_orders = usize::try_from(
+        db.query("SELECT COUNT(*) AS c FROM orders")?
+            .row(0)
+            .get_i64("c")?
+            .unwrap_or(48),
+    )
+    .unwrap_or(48);
+    let num_sessions = num_orders.clamp(36, 140);
+    let live_start = num_sessions.saturating_sub(10);
+    let day_start = num_sessions * 2 / 3;
+    let pid_span = num_products.clamp(1, 200);
+    let uid_span = num_users.clamp(1, 60);
+
     let mut next_id = max_existing_id + 1;
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(700);
-    for s_idx in 0..140usize {
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(num_sessions * 5);
+    for s_idx in 0..num_sessions {
         let sess = format!("sess_seed_{:03}", s_idx + 1);
-        let uid = ((s_idx % 60) + 1) as i64;
+        let uid = ((s_idx % uid_span) + 1) as i64;
         let cat = &CATEGORIES[rng.range(CATEGORIES.len())];
-        let pid = (rng.range(200) + 1) as i64;
+        let pid = (rng.range(pid_span) + 1) as i64;
         // Spread most sessions over the last 7 days, with the last 10 sessions inside the past
         // 3 minutes so "Online right now" and 24h / 7d / 30d funnels all reflect live activity.
-        let mut ts = if s_idx >= 130 {
-            now_ms - ((140 - s_idx) as i64) * 15_000
-        } else if s_idx >= 95 {
-            now_ms - 600_000 - ((130 - s_idx) as i64) * 2_200_000
+        let mut ts = if s_idx >= live_start {
+            now_ms - ((num_sessions - s_idx) as i64) * 15_000
+        } else if s_idx >= day_start {
+            now_ms - 600_000 - ((live_start - s_idx) as i64) * 2_200_000
         } else {
-            now_ms - 86_400_000 - ((95 - s_idx) as i64) * 5_400_000
+            now_ms - 86_400_000 - ((day_start - s_idx) as i64) * 5_400_000
         };
 
         let mut emit = |ev_type: &str,

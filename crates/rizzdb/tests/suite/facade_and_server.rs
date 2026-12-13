@@ -12,7 +12,7 @@ fn embedding_facade_persistence_transactions_and_online_backup() {
         dir.path(),
         DatabaseConfig {
             storage: StorageKind::Column,
-            ..Default::default()
+            ..DatabaseConfig::embedded()
         },
     )
     .unwrap();
@@ -969,7 +969,7 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
     let dir = tempdir().unwrap();
     let config = rizzdb::DatabaseConfig {
         storage,
-        ..Default::default()
+        ..DatabaseConfig::embedded()
     };
     let db = Database::create_with(dir.path(), config).unwrap();
     db.execute(
@@ -1200,7 +1200,7 @@ fn query_profile_and_explain_analyze() {
     use rizzdb::profile::{self, Counter, Phase};
 
     let dir = tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     db.execute("CREATE TABLE cats (id INT PRIMARY KEY, name TEXT NOT NULL)")
         .unwrap();
     db.execute("CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, price INT NOT NULL)")
@@ -1437,14 +1437,10 @@ mod slow {
 #[test]
 fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
     for storage in [StorageKind::Row, StorageKind::Column] {
-        let dir = tempdir().unwrap();
-        let db = Database::create_with(
-            dir.path(),
-            DatabaseConfig {
-                storage,
-                ..DatabaseConfig::embedded()
-            },
-        )
+        let db = Database::in_memory_with(DatabaseConfig {
+            storage,
+            ..DatabaseConfig::embedded()
+        })
         .unwrap();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL)")
             .unwrap();
@@ -1568,7 +1564,7 @@ fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
     use rizzdb::{FacetQuery, Order, col, lit};
 
     let dir = tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     db.execute(
         "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, rating INT NOT NULL, \
          price INT NOT NULL, weight INT NOT NULL, name TEXT NOT NULL)",
@@ -1685,7 +1681,7 @@ fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
 #[test]
 fn insert_rows_batches_with_live_columns_atomicity_and_durability() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     db.execute(
         "CREATE TABLE events (id INT PRIMARY KEY, obsolete TEXT, tag TEXT NOT NULL, score INT NOT NULL)",
     )
@@ -2050,88 +2046,90 @@ fn sql_checkpoint_and_compact_table_flush_and_reject_active_transactions() {
     }
 }
 
-#[test]
-fn sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest() {
+fn assert_sql_compact_after_multiple_checkpoints_preserves_manifest(
+    storage: StorageKind,
+) -> rizzdb::Result<()> {
     use rizzdb::Value;
-    for storage in [StorageKind::Row, StorageKind::Column] {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let db = Database::create_with(
-                dir.path(),
-                DatabaseConfig {
-                    storage,
-                    workers: 0,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            db.execute("CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL)")
-                .unwrap();
-
-            // Create 5 separate flushed runs across disjoint key bands so L1 holds multiple
-            // disjoint runs after draining L0.
-            for band in 0..5i64 {
-                let b = band * 100;
-                db.execute(&format!(
-                    "INSERT INTO items VALUES ({b}, {b}), ({}, {}), ({}, {}), ({}, {})",
-                    b + 1,
-                    b + 1,
-                    b + 2,
-                    b + 2,
-                    b + 3,
-                    b + 3,
-                ))
-                .unwrap();
-                db.execute("CHECKPOINT").unwrap();
-            }
-            // Move disjoint L0 runs into L1 via an initial compact, then add 2 more disjoint
-            // checkpoints + a middle-band update + CHECKPOINT before COMPACT.
-            db.execute("COMPACT TABLE items").unwrap();
-            db.execute("INSERT INTO items VALUES (500, 500)").unwrap();
-            db.execute("CHECKPOINT").unwrap();
-            db.execute("INSERT INTO items VALUES (600, 600)").unwrap();
-            db.execute("CHECKPOINT").unwrap();
-            db.execute("UPDATE items SET v = 999 WHERE id = 201")
-                .unwrap();
-            db.execute("CHECKPOINT").unwrap();
-
-            // Previously failed with manifest L1 overlap when compact_all rewrote non-contiguous
-            // pending runs around the newly merged middle L1 run.
-            db.execute("COMPACT TABLE items").unwrap();
-
-            // Also test repeating interleaved updates + checkpoints + compact.
-            db.execute("UPDATE items SET v = 888 WHERE id = 100")
-                .unwrap();
-            db.execute("CHECKPOINT").unwrap();
-            db.execute("UPDATE items SET v = 777 WHERE id = 302")
-                .unwrap();
-            db.execute("CHECKPOINT").unwrap();
-            db.execute("COMPACT TABLE items").unwrap();
-            db.close().unwrap();
-        }
-
-        // Reopen from disk to validate the persisted MANIFEST shape and row contents.
-        let reopened = Database::open_with(
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create_with(
             dir.path(),
             DatabaseConfig {
                 storage,
                 workers: 0,
-                ..Default::default()
+                ..DatabaseConfig::embedded()
             },
-        )
-        .unwrap();
-        let rows = reopened
-            .query("SELECT id, v FROM items ORDER BY id ASC")
-            .unwrap()
-            .into_raw();
-        assert_eq!(rows.len(), 22, "{storage:?}");
-        assert!(rows.contains(&vec![Value::Int64(100), Value::Int64(888)]));
-        assert!(rows.contains(&vec![Value::Int64(201), Value::Int64(999)]));
-        assert!(rows.contains(&vec![Value::Int64(302), Value::Int64(777)]));
-        assert!(rows.contains(&vec![Value::Int64(500), Value::Int64(500)]));
-        assert!(rows.contains(&vec![Value::Int64(600), Value::Int64(600)]));
-        reopened.close().unwrap();
+        )?;
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL)")?;
+
+        // Create 5 separate flushed runs across disjoint key bands so L1 holds multiple
+        // disjoint runs after draining L0.
+        for band in 0..5i64 {
+            let b = band * 100;
+            db.execute(&format!(
+                "INSERT INTO items VALUES ({b}, {b}), ({}, {}), ({}, {}), ({}, {})",
+                b + 1,
+                b + 1,
+                b + 2,
+                b + 2,
+                b + 3,
+                b + 3,
+            ))?;
+            db.execute("CHECKPOINT")?;
+        }
+        // Move disjoint L0 runs into L1 via an initial compact, then add 2 more disjoint
+        // checkpoints + a middle-band update + CHECKPOINT before COMPACT.
+        db.execute("COMPACT TABLE items")?;
+        db.execute("INSERT INTO items VALUES (500, 500)")?;
+        db.execute("CHECKPOINT")?;
+        db.execute("INSERT INTO items VALUES (600, 600)")?;
+        db.execute("CHECKPOINT")?;
+        db.execute("UPDATE items SET v = 999 WHERE id = 201")?;
+        db.execute("CHECKPOINT")?;
+
+        // Previously failed with manifest L1 overlap when compact_all rewrote non-contiguous
+        // pending runs around the newly merged middle L1 run.
+        db.execute("COMPACT TABLE items")?;
+
+        // Also test repeating interleaved updates + checkpoints + compact.
+        db.execute("UPDATE items SET v = 888 WHERE id = 100")?;
+        db.execute("CHECKPOINT")?;
+        db.execute("UPDATE items SET v = 777 WHERE id = 302")?;
+        db.execute("CHECKPOINT")?;
+        db.execute("COMPACT TABLE items")?;
+        db.close()?;
     }
+
+    // Reopen from disk to validate the persisted MANIFEST shape and row contents.
+    let reopened = Database::open_with(
+        dir.path(),
+        DatabaseConfig {
+            storage,
+            workers: 0,
+            ..DatabaseConfig::embedded()
+        },
+    )?;
+    let rows = reopened
+        .query("SELECT id, v FROM items ORDER BY id ASC")?
+        .into_raw();
+    assert_eq!(rows.len(), 22, "{storage:?}");
+    assert!(rows.contains(&vec![Value::Int64(100), Value::Int64(888)]));
+    assert!(rows.contains(&vec![Value::Int64(201), Value::Int64(999)]));
+    assert!(rows.contains(&vec![Value::Int64(302), Value::Int64(777)]));
+    assert!(rows.contains(&vec![Value::Int64(500), Value::Int64(500)]));
+    assert!(rows.contains(&vec![Value::Int64(600), Value::Int64(600)]));
+    reopened.close()?;
+    Ok(())
+}
+
+#[test]
+fn sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest_row() {
+    assert_sql_compact_after_multiple_checkpoints_preserves_manifest(StorageKind::Row).unwrap();
+}
+
+#[test]
+fn sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest_column() {
+    assert_sql_compact_after_multiple_checkpoints_preserves_manifest(StorageKind::Column).unwrap();
 }
 
 #[test]
@@ -2141,15 +2139,11 @@ fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_
     // 1. JSON '$.$.a' single-strip parity across scalar, row/column pushdown, shredded
     // subcolumns, and JSON facets.
     for storage in [StorageKind::Row, StorageKind::Column] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::create_with(
-            dir.path(),
-            DatabaseConfig {
-                storage,
-                workers: 0,
-                ..Default::default()
-            },
-        )
+        let db = Database::in_memory_with(DatabaseConfig {
+            storage,
+            workers: 0,
+            ..DatabaseConfig::embedded()
+        })
         .unwrap();
         db.execute("CREATE TABLE docs (id INT PRIMARY KEY, doc JSON NOT NULL)")
             .unwrap();
@@ -2223,16 +2217,12 @@ fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_
     }
 
     // 2. DML RETURNING buffers and expressions are metered against QueryMemoryPool.
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_with(
-        dir.path(),
-        DatabaseConfig {
-            storage: StorageKind::Row,
-            workers: 0,
-            query_memory_limit: Some(1024 * 1024),
-            ..Default::default()
-        },
-    )
+    let db = Database::in_memory_with(DatabaseConfig {
+        storage: StorageKind::Row,
+        workers: 0,
+        query_memory_limit: Some(1024 * 1024),
+        ..DatabaseConfig::embedded()
+    })
     .unwrap();
     db.execute("CREATE TABLE big_ret (id INT PRIMARY KEY)")
         .unwrap();

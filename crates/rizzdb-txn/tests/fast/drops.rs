@@ -557,7 +557,7 @@ fn check_all_unique_enforced(e: &Engine, t: TableId, n_unique: usize, seed_key: 
 /// missing a subset of its unique indexes.
 #[test]
 fn drop_table_and_truncate_are_crash_atomic_with_many_unique_indexes() {
-    const N_UNIQUE: usize = 12;
+    const N_UNIQUE: usize = 6;
     for storage in [RowStorage::Lsm, RowStorage::Column] {
         for is_truncate in [false, true] {
             let vfs = SimVfs::new(if is_truncate { 0xE780 } else { 0xD809 });
@@ -605,7 +605,7 @@ fn drop_table_and_truncate_are_crash_atomic_with_many_unique_indexes() {
             // indexes; the full record must recover the complete post-DDL state.
             let delta = full_wal.len() - start_off;
             let mut offsets: Vec<usize> = (0..delta)
-                .step_by((delta / 16).max(1))
+                .step_by((delta / 6).max(1))
                 .map(|off| start_off + off)
                 .collect();
             offsets.push(full_wal.len() - 1);

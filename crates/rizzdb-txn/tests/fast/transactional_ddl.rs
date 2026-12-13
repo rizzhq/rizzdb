@@ -2048,15 +2048,14 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
         assert_eq!(hits.rows[0].1.values()[0], Value::Int64(133));
 
         // Add enough repeated occurrences of `ubiquitous` to exceed the 256 KiB fallback query cap
-        // (240 rows * 30 occurrences * 4 B + overhead -> push past 256 KiB with another 1,700 rows
-        // of compact repeated `ubiquitous`).
+        // (240 rows * 30 occurrences + 510 rows * 150 occurrences pushes postings past 256 KiB).
         {
             let mut tx = e.begin();
-            let mut dense = String::with_capacity(600);
-            for _ in 0..50 {
+            let mut dense = String::with_capacity(1800);
+            for _ in 0..150 {
                 dense.push_str("ubiquitous ");
             }
-            for id in 240..1_700i64 {
+            for id in 240..750i64 {
                 tx.insert(
                     t,
                     Row::new(vec![

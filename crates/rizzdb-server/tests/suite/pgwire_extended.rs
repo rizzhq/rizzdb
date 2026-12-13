@@ -809,8 +809,8 @@ fn idle_in_transaction_and_connection_timeouts_release_pins() {
         db,
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
-            idle_in_transaction_timeout: Some(Duration::from_millis(250)),
-            connection_timeout: Some(Duration::from_millis(500)),
+            idle_in_transaction_timeout: Some(Duration::from_millis(80)),
+            connection_timeout: Some(Duration::from_millis(120)),
             ..Default::default()
         },
     )
@@ -837,8 +837,21 @@ fn idle_in_transaction_and_connection_timeouts_release_pins() {
     let err = parse_error_code_and_msg(&msg.body);
     assert!(err.starts_with("25P03:"), "expected 25P03, got {err}");
 
-    // Give the connection thread a moment to finish cleanup and verify pin is released.
-    thread::sleep(Duration::from_millis(50));
+    // Poll briefly until the connection thread finishes cleanup and releases the pin.
+    for _ in 0..400 {
+        if handle
+            .database_metrics()
+            .engine
+            .retention
+            .ages
+            .read_write
+            .count
+            == 0
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         handle
             .database_metrics()
@@ -847,7 +860,8 @@ fn idle_in_transaction_and_connection_timeouts_release_pins() {
             .ages
             .read_write
             .count,
-        0
+        0,
+        "pin not released after idle_in_transaction_timeout"
     );
     assert_eq!(handle.server_metrics().idle_txn_timeouts, 1);
 
@@ -2348,19 +2362,33 @@ fn create_table_column_and_constraint_caps_and_linear_unique_naming() {
 fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_wire_write() {
     use std::io::Read as _;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let seed_big_res = |db: &Database| {
+        db.execute("CREATE TABLE big_res (id BIGINT PRIMARY KEY, tag BIGINT, pad TEXT)")
+            .expect("create big_res");
+        let pad = rizzdb_core::Value::text(&"a".repeat(8 * 1024));
+        db.bulk_load(
+            "big_res",
+            (0..200_i64).map(|i| {
+                vec![
+                    rizzdb_core::Value::Int64(i),
+                    rizzdb_core::Value::Int64(0),
+                    pad.clone(),
+                ]
+            }),
+        )
+        .expect("bulk_load big_res");
+    };
+
     // 24 MiB shared pool; one ~16 MiB materialized ResultSet exceeds loopback TCP buffers so the
     // server stalls mid-write while retaining its pool reservation, causing a 2nd concurrent
     // connection running the same query to fail with SQLSTATE 53200.
-    let db = Database::create_with(
-        dir.path(),
-        DatabaseConfig {
-            workers: 0,
-            query_memory_limit: Some(24 * 1024 * 1024),
-            ..Default::default()
-        },
-    )
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        query_memory_limit: Some(24 * 1024 * 1024),
+        ..DatabaseConfig::embedded()
+    })
     .expect("db");
+    seed_big_res(&db);
     let handle = Server::start(
         db,
         ServerConfig {
@@ -2371,26 +2399,6 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
     )
     .expect("server");
     let addr = handle.local_addr();
-
-    let mut setup = ExtClient::connect_plain(addr, "postgres", None).expect("setup");
-    let (msgs, _) =
-        setup.simple_query("CREATE TABLE big_res (id BIGINT PRIMARY KEY, tag BIGINT, pad TEXT)");
-    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
-    let pad = "a".repeat(8 * 1024);
-    for batch in 0..2i64 {
-        let mut insert_sql = String::from("INSERT INTO big_res VALUES ");
-        for j in 0..100i64 {
-            let i = batch * 100 + j;
-            if j > 0 {
-                insert_sql.push(',');
-            }
-            use std::fmt::Write as _;
-            let _ = write!(insert_sql, "({i}, 0, '{pad}')");
-        }
-        let (msgs, _) = setup.simple_query(&insert_sql);
-        assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
-    }
-    setup.terminate();
 
     // 1. Non-suspended Extended Query `Execute(max_rows = i32::MAX)` materializes ~16 MiB and
     //    stalls mid-write while client 1 pauses reading. The shared QueryMemoryPool must stay
@@ -2443,39 +2451,22 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
 
     handle.shutdown().expect("shutdown");
 
-    // 2. `ServerConfig::statement_timeout = 150ms` must abort BOTH materialized
+    // 2. `ServerConfig::statement_timeout = 80ms` must abort BOTH materialized
     //    (`UPDATE ... RETURNING`) and streaming (`SELECT`) wire writes when a client stalls
     //    reading, well before the 30s socket write_timeout.
     let db2 = Database::in_memory().expect("db2");
+    seed_big_res(&db2);
     let handle2 = Server::start(
         db2,
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
             max_connections: Some(4),
-            statement_timeout: Some(Duration::from_millis(120)),
+            statement_timeout: Some(Duration::from_millis(80)),
             ..Default::default()
         },
     )
     .expect("server2");
     let addr2 = handle2.local_addr();
-    let mut setup2 = ExtClient::connect_plain(addr2, "postgres", None).expect("setup2");
-    let (msgs, _) =
-        setup2.simple_query("CREATE TABLE big_res (id BIGINT PRIMARY KEY, tag BIGINT, pad TEXT)");
-    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
-    for batch in 0..2i64 {
-        let mut insert_sql = String::from("INSERT INTO big_res VALUES ");
-        for j in 0..100i64 {
-            let i = batch * 100 + j;
-            if j > 0 {
-                insert_sql.push(',');
-            }
-            use std::fmt::Write as _;
-            let _ = write!(insert_sql, "({i}, 0, '{pad}')");
-        }
-        let (msgs, _) = setup2.simple_query(&insert_sql);
-        assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
-    }
-    setup2.terminate();
 
     for (label, sql) in [
         (
@@ -2493,9 +2484,9 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
         slow.send_msg(b'Q', &qbody);
         slow.flush();
 
-        // Pause reading until after the 120ms statement_timeout elapses so the server hits the
+        // Pause reading until after the 80ms statement_timeout elapses so the server hits the
         // statement deadline mid-write and closes the connection rather than hanging 30s.
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(120));
         let started = std::time::Instant::now();
         let mut saw_eof_or_err = false;
         let mut sink = [0u8; 64 * 1024];

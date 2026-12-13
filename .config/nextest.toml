@@ -9,7 +9,9 @@ path = "junit.xml"
 # fail at 5 s; target < 1 s per test) so heavy suites cannot silently accumulate in `fast`.
 #
 # Every test's CI cadence comes directly from its structural tier — no per-test exclusion list:
-# - `tests/diff/` (`binary_id(/::diff$/)`): multi-storage randomized oracles and differentials
+# - `tests/diff/` (`binary_id(/::diff$/)`), `rizzdb-txn::column_scan`, and unit `mod diff`
+#   (`test(/::diff::/)`): multi-storage randomized oracles and differentials (run in
+#   `[profile.differentials]` and default `full`/`nightly`)
 # - `tests/slow/` (`binary_id(/::slow$/)`), `mod slow` (`test(/::slow::/)`), or `slow_` prefix
 #   (`test(/(^|::)slow_/)`): exhaustive crash loops, bit-flip sweeps, and heavy stress suites
 # All of those run in the default profile (`full` CI, `nightly.yml`, and full
@@ -21,8 +23,9 @@ default-filter = """
 not (
     package(rizzdb-bench) |
     binary_id(/::(diff|slow)$/) |
+    binary_id(rizzdb-txn::column_scan) |
     test(/(^|::)slow_/) |
-    test(/::slow::/)
+    test(/::(diff|slow)::/)
 )
 """
 

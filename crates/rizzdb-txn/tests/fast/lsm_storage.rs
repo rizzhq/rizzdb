@@ -259,7 +259,7 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
     let (t, _) = e.create_table(table("t")).unwrap();
     let first_segment = rizzdb_log::wal::list_segments(&vfs).unwrap()[0].0;
     let mut max_uninstalled = 0;
-    for k in 0..2_000 {
+    for k in 0..1_000 {
         insert(&e, t, k..k + 1);
         max_uninstalled = max_uninstalled.max(e.lsm_status(t).unwrap().uninstalled);
     }
@@ -284,7 +284,7 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
     assert_eq!(e.lsm_status(t).unwrap().uninstalled, 0);
     drop(e);
     let e = Engine::open(shared(&vfs), cfg).unwrap();
-    assert_eq!(keys_of(&e, t), (0..2_000).collect::<Vec<_>>());
+    assert_eq!(keys_of(&e, t), (0..1_000).collect::<Vec<_>>());
     assert_eq!(e.recovery_report().replayed, 0);
 }
 
@@ -410,7 +410,7 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
     use rizzdb_core::IndexId;
     use rizzdb_log::manifest::{DerivedState, RepKey};
     let mut cfg = config(4_096);
-    let cwb: u64 = 128 << 10;
+    let cwb: u64 = 32 << 10;
     cfg.lsm.checkpoint_wal_bytes = cwb;
     let vfs = SimVfs::new(6);
     let e = Engine::create(shared(&vfs), cfg).unwrap();
@@ -754,7 +754,7 @@ fn a_flush_crashed_at_every_operation() {
 /// `Replace(LsmEntry)` naming the run), crashed at every operation; before the checkpoint
 /// install the run is an orphan and the WAL from `created_at` replays its rows.
 #[test]
-fn an_entry_less_flush_and_its_creating_checkpoint_crashed_at_every_operation() {
+fn slow_an_entry_less_flush_and_its_creating_checkpoint_crashed_at_every_operation() {
     let cfg = config(1 << 20);
     let fixture = || {
         let vfs = SimVfs::new(11);

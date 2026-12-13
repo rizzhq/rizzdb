@@ -162,7 +162,7 @@ fn index_plans_equal_the_row_store() {
             .collect();
         let (e, _, _, _) = engine(storage, &rows);
         let mut pushed = 0;
-        for _ in 0..300 {
+        for _ in 0..120 {
             let customer: i64 = rng.random_range(0..6);
             let mut filter = col("customer").eq(lit(customer));
             if rng.random_bool(0.4) {

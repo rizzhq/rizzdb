@@ -400,7 +400,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
             dir.path(),
             DatabaseConfig {
                 workers: 0,
-                ..Default::default()
+                ..DatabaseConfig::embedded()
             },
         )
         .unwrap();
@@ -530,7 +530,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
             dir.path(),
             DatabaseConfig {
                 workers: 0,
-                ..Default::default()
+                ..DatabaseConfig::embedded()
             },
         )
         .unwrap();

@@ -678,7 +678,7 @@ fn pgwire_partial_startup_prefix_malformed_frames_and_ssl_before_max_connections
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
             max_connections: Some(1),
-            connection_timeout: Some(Duration::from_millis(400)),
+            connection_timeout: Some(Duration::from_millis(220)),
             ..Default::default()
         },
     )
@@ -698,7 +698,7 @@ fn pgwire_partial_startup_prefix_malformed_frames_and_ssl_before_max_connections
     }
 
     // Wait briefly for the rejected connection's guard to drop before taking the single slot.
-    thread::sleep(Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(20));
 
     // 2. Partial 4-byte startup length prefix split across SO_RCVTIMEO ticks (>100ms) succeeds!
     let mut c1 = {
@@ -708,10 +708,10 @@ fn pgwire_partial_startup_prefix_malformed_frames_and_ssl_before_max_connections
         body.extend_from_slice(&196_608_i32.to_be_bytes());
         body.extend_from_slice(b"user\0postgres\0\0");
         let len_bytes = i32::try_from(body.len() + 4).unwrap().to_be_bytes();
-        // Split the 4-byte length prefix across a 130ms pause (> 100ms SO_RCVTIMEO).
+        // Split the 4-byte length prefix across a 120ms pause (> 100ms SO_RCVTIMEO).
         s.write_all(&len_bytes[..2]).unwrap();
         s.flush().unwrap();
-        thread::sleep(Duration::from_millis(130));
+        thread::sleep(Duration::from_millis(120));
         s.write_all(&len_bytes[2..]).unwrap();
         s.write_all(&body).unwrap();
         s.flush().unwrap();
@@ -2787,7 +2787,7 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
 
     // 1. Unified CHECK and FOREIGN KEY enforcement on Database::insert_rows and bulk_load_with_mode.
     db.execute("CREATE TABLE parents (id INT PRIMARY KEY)")
@@ -3001,7 +3001,7 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
 #[test]
 fn pgwire_type_bounds_case_folding_copy_and_sqlstates() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     let handle = Server::start(
         db,
         ServerConfig {
@@ -3273,7 +3273,7 @@ fn pgwire_portal_params_budget_guc_savepoint_and_saturated_cancel() {
 #[allow(clippy::disallowed_methods)]
 fn pgwire_metrics_slowloris_and_copy_nonblocking_checkpoint_and_chunked_csv() {
     let dir = tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     let handle = Server::start(
         db,
         ServerConfig {
@@ -3421,7 +3421,7 @@ fn pgwire_copy_utf8_text_escapes_csv_quotes_and_config_debug_redaction() {
     );
 
     let dir = tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     let handle = Server::start(
         db,
         ServerConfig {

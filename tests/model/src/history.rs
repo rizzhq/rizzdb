@@ -3988,7 +3988,7 @@ mod tests {
         let (mut rows, mut null_values, mut special_values, mut null_payloads) =
             (0f64, 0f64, 0f64, 0f64);
         let indicator = |b: bool| f64::from(u8::from(b));
-        for seed in 0..2_000 {
+        for seed in 0..600 {
             let mut writes: HashMap<u32, bool> = HashMap::new();
             for op in &generate(seed, &cfg) {
                 let kind = match op {

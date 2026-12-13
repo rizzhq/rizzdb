@@ -1975,6 +1975,11 @@ fn a_full_state_recovery_releases_persisted_derived_entries() {
             .all(|n| !n.ends_with(".seg") && !n.ends_with(".idx")),
         "derived files deleted"
     );
+}
+
+#[test]
+fn slow_a_full_state_recovery_releases_persisted_derived_entries_crash_sweep() {
+    let records = history().records;
     crash_every_operation(
         || fixture(&derived_fixture(), 5),
         open,
@@ -2061,7 +2066,7 @@ fn deferred_scan_waits_when_a_newer_manifest_was_seen() {
 /// orphan scan, among the others) leaves a legal directory: the next recovery opens it with
 /// the committed state, every referenced file verified, and at most the frozen names left.
 #[test]
-fn crash_during_the_runtime_orphan_scan() {
+fn slow_crash_during_the_runtime_orphan_scan() {
     let records = history().records;
     let run = |vfs: &SimVfs| -> Result<(), Error> {
         let mut db = open(vfs)?;

@@ -276,7 +276,8 @@ fn send_cancel_request(addr: SocketAddr, pid: u32, secret_key: u32) {
 fn simple_query_implicit_txn_atomicity_row_and_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::create(dir.path()).expect("create");
+        let db =
+            Database::create_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("create");
         let handle = Server::start(
             db,
             ServerConfig {
@@ -449,7 +450,8 @@ fn simple_query_implicit_txn_atomicity_row_and_column() {
 fn extended_query_pipeline_atomicity_flush_sync_and_controls() {
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::create(dir.path()).expect("create");
+        let db =
+            Database::create_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("create");
         let handle = Server::start(
             db,
             ServerConfig {
@@ -626,7 +628,8 @@ fn extended_query_pipeline_atomicity_flush_sync_and_controls() {
 fn implicit_txn_cancellation_and_disconnect_roll_back() {
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::create(dir.path()).expect("create");
+        let db =
+            Database::create_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("create");
         let handle = Server::start(
             db,
             ServerConfig {
@@ -923,7 +926,8 @@ fn implicit_txn_dml_copy_pins_and_commit_conflict() {
 fn quoted_savepoint_case_identity_row_and_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::create(dir.path()).expect("create");
+        let db =
+            Database::create_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("create");
         let handle = Server::start(
             db,
             ServerConfig {
@@ -1143,7 +1147,8 @@ fn quoted_savepoint_case_identity_row_and_column() {
 fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     {
-        let db = Database::create(dir.path()).expect("create");
+        let db =
+            Database::create_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("create");
         let handle = Server::start(
             db,
             ServerConfig {

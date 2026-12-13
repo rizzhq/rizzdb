@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rizzdb_demo_shop::http::DemoHttpServer;
-use rizzdb_demo_shop::seed::{Scale, seed_database};
+use rizzdb_demo_shop::seed::ensure_tables;
 use rizzdb_demo_shop::shop::ShopApp;
 use serde_json::Value;
 
@@ -34,7 +34,17 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
     .expect("write otel js");
 
     let (db, events) = crate::open_in_memory();
-    seed_database(&db, &events, Scale::Tiny).expect("seed tiny");
+    ensure_tables(&db).expect("ensure tables");
+    db.execute("INSERT INTO categories VALUES (1, 'laptops', 'Laptops')")
+        .expect("insert category");
+    db.execute(
+        "INSERT INTO products VALUES (1, 'SKU-1', 'Test Laptop', 1, 'NordTech', 'Black', 24, 99900, 10, true, 45, JSON '{}', 'laptops')",
+    )
+    .expect("insert product");
+    db.execute("INSERT INTO users VALUES (7, 'u7@example.com', 'User 7', 'Prague', 1)")
+        .expect("insert user");
+    db.execute("INSERT INTO orders VALUES (1, 7, 'paid', 99900, 1, 1760000000000)")
+        .expect("insert order");
     let otel_cfg = rizzdb_otel::OtelConfig {
         data_dir: Some(assets_dir.path().to_path_buf()),
         open_ms: Some(55.2),

@@ -495,6 +495,34 @@ class CloseoutPlanTest(unittest.TestCase):
             self.assertEqual(shuttle_env["CARGO_TARGET_DIR"], "target/shuttle")
             self.assertIn("--cfg shuttle", shuttle_env["RUSTFLAGS"])
 
+    def test_split_parallel_static_prefix_and_65s_pre_push_budget(self) -> None:
+        plan = mod.steps(fast=False, pre_push=True)
+        lanes, rest = mod.split_parallel_static_prefix(plan)
+        self.assertEqual([[lbl for lbl, _, _ in lane] for lane in lanes], [["fmt"], ["records check", "xtask check-disallowed"]])
+        self.assertEqual([lbl for lbl, _, _ in rest], ["clippy (all targets)", "nextest (ci)"])
+
+        # Plans without the leading static triple stay sequential.
+        diff_plan = mod.steps(fast=False, differentials_only=True)
+        self.assertEqual(mod.split_parallel_static_prefix(diff_plan), ([], diff_plan))
+
+        # Warm pre-push budget is 65s: 64s passes quietly, 66s warns.
+        self.assertIsNone(
+            mod.budget_warning(
+                "pre-push",
+                64.0,
+                {"clippy (all targets)": 0.4, "nextest (ci)": 54.0},
+                junit_cpu_s=95.0,
+            )
+        )
+        warn = mod.budget_warning(
+            "pre-push",
+            66.0,
+            {"clippy (all targets)": 0.4, "nextest (ci)": 56.0},
+            junit_cpu_s=95.0,
+        )
+        assert warn is not None
+        self.assertIn("target <= 65s", warn)
+
 
 if __name__ == "__main__":
     unittest.main()
