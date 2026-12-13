@@ -666,6 +666,15 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
                         live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
                             name: old_name.clone(),
                         })?;
+                    let preview = def.evolve(
+                        &rizzdb_core::SchemaChange::RenameColumn {
+                            column: cid,
+                            name: new_name.clone(),
+                        },
+                        rizzdb_core::Timestamp::new(1),
+                        1,
+                    )?;
+                    validate_table_checks(&preview)?;
                     txn.rename_column(table_id, cid, new_name)?;
                 }
             }
@@ -1050,6 +1059,15 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                         live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
                             name: old_name.clone(),
                         })?;
+                    let preview = def.evolve(
+                        &rizzdb_core::SchemaChange::RenameColumn {
+                            column: cid,
+                            name: new_name.clone(),
+                        },
+                        rizzdb_core::Timestamp::new(1),
+                        1,
+                    )?;
+                    validate_table_checks(&preview)?;
                     let _ = engine.rename_column(table_id, cid, new_name)?;
                 }
             }
@@ -1943,6 +1961,24 @@ fn build_table_constraints(
     })
 }
 
+fn validate_table_checks(def: &TableDef) -> Result<()> {
+    if def.constraints.checks.is_empty() {
+        return Ok(());
+    }
+    let live_cols: Vec<rizzdb_core::ColumnDef> =
+        def.live_columns().map(|(_, c)| c.clone()).collect();
+    for chk in &def.constraints.checks {
+        let parsed = parse_sql_expr(&chk.expr)?;
+        validate_expr_restrictions(
+            &parsed,
+            "CHECK constraint",
+            Some((&def.name, &live_cols)),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 fn resolve_insert_value(
     val: &InsertValue,
     target: DataType,
@@ -2156,11 +2192,7 @@ fn compile_on_conflict(
     clause: &OnConflictClause,
     params: &[Value],
 ) -> Result<CompiledOnConflict> {
-    let unique_ixs: Vec<rizzdb_core::IndexDef> = txn
-        .indexes_of(table_id)
-        .into_iter()
-        .filter(|ix| ix.is_unique())
-        .collect();
+    let unique_ixs: Vec<rizzdb_core::IndexDef> = txn.active_unique_indexes_of(table_id);
     let arbiter = match &clause.target_columns {
         None => ConflictArbiter::Any(unique_ixs.iter().map(|ix| ix.id).collect()),
         Some(cols) => {

@@ -119,19 +119,19 @@ impl DenseSeen {
     /// Tries to expand `[bbase, bbase + span)` to cover `bkey`; returns `false` if doing so
     /// exceeds `DENSE_MAX_SPAN` or `DENSE_MAX_BYTES`.
     fn try_expand(&mut self, bkey: u64) -> bool {
-        let old_end = self.bbase.saturating_add(self.span as u64);
-        let (new_bbase, shift_bits, new_span_u64) = if bkey < self.bbase {
+        let old_end = u128::from(self.bbase) + self.span as u128;
+        let (new_bbase, shift_bits, new_span_u128) = if bkey < self.bbase {
             let shift = self.bbase - bkey;
-            let needed = (old_end - bkey).max(shift + 1);
+            let needed = (old_end - u128::from(bkey)).max(u128::from(shift) + 1);
             (bkey, shift, needed)
         } else {
-            let needed = (bkey - self.bbase).saturating_add(1);
+            let needed = u128::from(bkey - self.bbase) + 1;
             (self.bbase, 0, needed)
         };
-        if new_span_u64 > DENSE_MAX_SPAN as u64 {
+        if new_span_u128 > DENSE_MAX_SPAN as u128 {
             return false;
         }
-        let new_span = (new_span_u64 as usize)
+        let new_span = (new_span_u128 as usize)
             .next_power_of_two()
             .clamp(64, DENSE_MAX_SPAN)
             .next_multiple_of(64);

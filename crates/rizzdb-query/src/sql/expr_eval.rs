@@ -1891,15 +1891,23 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             let (Value::Text(text), Value::Text(pat), Value::Text(esc_s)) = (lhs, rhs, esc) else {
                 return Err(invalid("LIKE ESCAPE requires Text operands"));
             };
-            let esc_ch = esc_s.chars().next();
+            let mut esc_chars = esc_s.chars();
+            let raw_esc = esc_chars.next();
+            if esc_chars.next().is_some() {
+                return Err(invalid(
+                    "invalid escape string: Escape string must be empty or one character",
+                ));
+            }
             let ci = name == "PG_ILIKE_ESCAPE";
-            let (t, p): (Vec<char>, Vec<char>) = if ci {
+            let (t, p, esc_ch): (Vec<char>, Vec<char>, Option<char>) = if ci {
+                let folded_esc = raw_esc.and_then(|c| c.to_lowercase().next());
                 (
                     text.to_lowercase().chars().collect(),
                     pat.to_lowercase().chars().collect(),
+                    folded_esc,
                 )
             } else {
-                (text.chars().collect(), pat.chars().collect())
+                (text.chars().collect(), pat.chars().collect(), raw_esc)
             };
             Ok(Value::Bool(like_match_escape(&t, &p, esc_ch)?))
         }
@@ -2822,26 +2830,35 @@ fn exec_scan_with_exprs(
                 }
             }
         }
-        if eval_order_keys {
-            sort_keys.push(eval_row_order_keys(
+        let order_key = if eval_order_keys {
+            Some(eval_row_order_keys(
                 &select.order_by,
                 &out_row,
                 &meta,
                 &resolve_col,
                 &no_agg,
                 &no_group,
-            )?);
-        }
+            )?)
+        } else {
+            None
+        };
         if metered {
             pending_bytes += std::mem::size_of::<Vec<Value>>()
                 + out_row
                     .iter()
                     .map(crate::budget::value_bytes)
                     .sum::<usize>();
+            if let Some(ref key) = order_key {
+                pending_bytes += std::mem::size_of::<Vec<Value>>()
+                    + key.iter().map(crate::budget::value_bytes).sum::<usize>();
+            }
             if pending_bytes >= 64 * 1024 {
                 crate::budget::charge_checked(pending_bytes)?;
                 pending_bytes = 0;
             }
+        }
+        if let Some(key) = order_key {
+            sort_keys.push(key);
         }
         out_rows.push(out_row);
     }
@@ -3494,26 +3511,35 @@ fn exec_scan_with_json_pushdown(
                         }
                     }
                 }
-                if eval_order_keys {
-                    sort_keys.push(eval_row_order_keys(
+                let order_key = if eval_order_keys {
+                    Some(eval_row_order_keys(
                         &select.order_by,
                         &out_row,
                         &meta,
                         &resolve_col,
                         &no_agg,
                         &resolve_json,
-                    )?);
-                }
+                    )?)
+                } else {
+                    None
+                };
                 if metered {
                     pending_bytes += std::mem::size_of::<Vec<Value>>()
                         + out_row
                             .iter()
                             .map(crate::budget::value_bytes)
                             .sum::<usize>();
+                    if let Some(ref key) = order_key {
+                        pending_bytes += std::mem::size_of::<Vec<Value>>()
+                            + key.iter().map(crate::budget::value_bytes).sum::<usize>();
+                    }
                     if pending_bytes >= 64 * 1024 {
                         crate::budget::charge_checked(pending_bytes)?;
                         pending_bytes = 0;
                     }
+                }
+                if let Some(key) = order_key {
+                    sort_keys.push(key);
                 }
                 out_rows.push(out_row);
                 if early_stop_at.is_some_and(|stop| out_rows.len() >= stop) {
@@ -4283,11 +4309,16 @@ pub(super) fn finish_agg_rows(
                 .map(|j| j.table.alias.as_deref().unwrap_or(j.table.name.as_str())),
         )
         .collect();
+    let metered = crate::budget::metered();
+    let mut pending_bytes = 0usize;
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut meta = infer_agg_select_meta(&select.items, effective_group_by, aggs, base_cols);
 
-    for row in base_rows {
+    for (row_idx, row) in base_rows.iter().enumerate() {
+        if row_idx & 0x3f == 0 {
+            crate::budget::check_cancel()?;
+        }
         let resolve_group = |expr: &SqlExpr| -> Option<Value> {
             for (i, g) in effective_group_by.iter().enumerate() {
                 if group_expr_matches(expr, g) {
@@ -4405,17 +4436,40 @@ pub(super) fn finish_agg_rows(
             };
             out_row.push(val);
         }
-        if eval_order_keys {
-            sort_keys.push(eval_row_order_keys(
+        let order_key = if eval_order_keys {
+            Some(eval_row_order_keys(
                 &select.order_by,
                 &out_row,
                 &meta,
                 &resolve_col,
                 &resolve_agg,
                 &resolve_group,
-            )?);
+            )?)
+        } else {
+            None
+        };
+        if metered {
+            pending_bytes += std::mem::size_of::<Vec<Value>>()
+                + out_row
+                    .iter()
+                    .map(crate::budget::value_bytes)
+                    .sum::<usize>();
+            if let Some(ref key) = order_key {
+                pending_bytes += std::mem::size_of::<Vec<Value>>()
+                    + key.iter().map(crate::budget::value_bytes).sum::<usize>();
+            }
+            if pending_bytes >= 64 * 1024 {
+                crate::budget::charge_checked(pending_bytes)?;
+                pending_bytes = 0;
+            }
+        }
+        if let Some(key) = order_key {
+            sort_keys.push(key);
         }
         out_rows.push(out_row);
+    }
+    if metered && pending_bytes > 0 {
+        crate::budget::charge_checked(pending_bytes)?;
     }
 
     validate_distinct_order_by(select, &meta)?;

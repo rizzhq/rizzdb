@@ -4602,3 +4602,179 @@ fn sql_char_cap_bare_numeric_any_aliases_and_json_field_keys() {
         vec![vec![Value::text("GET")]]
     );
 }
+
+#[test]
+fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike() {
+    use rizzdb_query::QueryMemoryPool;
+    let engine = Engine::create(Arc::new(SimVfs::new(9880)), EngineConfig::default()).unwrap();
+
+    // 1. Deeply nested POSITION(... IN ...) hits MAX_EXPR_DEPTH cleanly (no stack overflow).
+    let mut nested = "'a'".to_owned();
+    for _ in 0..200 {
+        nested = format!("POSITION({nested} IN 'b')");
+    }
+    let pos_res = execute_sql(&engine, &format!("SELECT {nested}"));
+    assert!(
+        matches!(pos_res, Err(Error::InvalidQuery { .. })),
+        "expected depth limit error for nested POSITION, got {pos_res:?}"
+    );
+
+    // 2. DenseSeen::try_expand near i64::MAX across multiple batches must not panic.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ds_max (id BIGINT PRIMARY KEY, x BIGINT)",
+    )
+    .unwrap();
+    {
+        let mut tx = engine.begin();
+        for i in 0..4100_i64 {
+            let x = match i {
+                0 => i64::MAX - 1,
+                1 => i64::MAX,
+                4099 => i64::MAX - 64,
+                _ => i64::MAX - 1,
+            };
+            tx.insert(
+                tx.table("ds_max").unwrap(),
+                rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(x)]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(DISTINCT x) FROM ds_max"),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    // 3. QueryMemoryPool enforcement in finish_agg_rows and sort_keys.
+    let small_pool = QueryMemoryPool::new(512 * 1024);
+    assert!(
+        matches!(
+            small_pool.run(|| execute_sql(
+                &engine,
+                "SELECT g, REPEAT('a', 100000) FROM generate_series(1, 20) AS g GROUP BY g"
+            )),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ),
+        "finish_agg_rows out_rows must enforce QueryMemoryPool"
+    );
+    assert!(
+        matches!(
+            small_pool.run(|| execute_sql(
+                &engine,
+                "SELECT 1 FROM generate_series(1, 20) AS g ORDER BY REPEAT('a', 100000)"
+            )),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ),
+        "sort_keys must enforce QueryMemoryPool"
+    );
+
+    // 4. stream_join bounded chunking: 200 x 1000 = 200,000 joined pairs executes within a
+    //    512 KiB QueryMemoryPool without OOMing.
+    execute_sql(&engine, "CREATE TABLE ja (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE jb (id INT PRIMARY KEY, k INT)").unwrap();
+    {
+        let mut tx = engine.begin();
+        let ta = tx.table("ja").unwrap();
+        let tb = tx.table("jb").unwrap();
+        for i in 0..200_i64 {
+            tx.insert(
+                ta,
+                rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(1)]),
+            )
+            .unwrap();
+        }
+        for i in 0..1000_i64 {
+            tx.insert(
+                tb,
+                rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(1)]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let join_pool = QueryMemoryPool::new(512 * 1024);
+    let join_res = join_pool
+        .run(|| execute_sql(&engine, "SELECT COUNT(*) FROM ja JOIN jb ON ja.k = jb.k"))
+        .unwrap();
+    let SqlResult::Query(rs) = join_res else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(200_000)]]);
+
+    // 5. ALTER TABLE RENAME COLUMN / DROP COLUMN with keyword columns and 3-part JSON dot-paths.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ck_kw (id INT PRIMARY KEY, key INT CHECK (key > 0))",
+    )
+    .unwrap();
+    execute_sql(&engine, "ALTER TABLE ck_kw RENAME COLUMN key TO amount").unwrap();
+    execute_sql(&engine, "INSERT INTO ck_kw VALUES (1, 10)").unwrap();
+    assert!(
+        execute_sql(&engine, "INSERT INTO ck_kw VALUES (2, -5)").is_err(),
+        "rewritten CHECK (amount > 0) must reject negative amount"
+    );
+    execute_sql(&engine, "ALTER TABLE ck_kw ADD COLUMN key INT DEFAULT 1").unwrap();
+    assert!(
+        execute_sql(&engine, "INSERT INTO ck_kw (id, amount) VALUES (3, -999)").is_err(),
+        "adding column `key` must not hijack rewritten CHECK (amount > 0)"
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE ck_j (id INT PRIMARY KEY, doc JSON, CHECK (ck_j.doc.status = 'ok'))",
+    )
+    .unwrap();
+    execute_sql(&engine, "ALTER TABLE ck_j RENAME COLUMN doc TO payload").unwrap();
+    execute_sql(&engine, r#"INSERT INTO ck_j VALUES (1, '{"status":"ok"}')"#).unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            r#"INSERT INTO ck_j VALUES (2, '{"status":"bad"}')"#
+        )
+        .is_err(),
+        "rewritten 3-part JSON CHECK must reject bad payload"
+    );
+
+    // Table-named JSON column `t.t.a`: renaming column `a` must NOT corrupt JSON key `.a`.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ck_tt (id INT PRIMARY KEY, ck_tt JSON, a INT, CHECK (ck_tt.ck_tt.a = 'ok'))",
+    )
+    .unwrap();
+    execute_sql(&engine, "ALTER TABLE ck_tt RENAME COLUMN a TO b").unwrap();
+    execute_sql(&engine, r#"INSERT INTO ck_tt VALUES (1, '{"a":"ok"}', 42)"#).unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            r#"INSERT INTO ck_tt VALUES (2, '{"a":"bad","b":"ok"}', 42)"#
+        )
+        .is_err(),
+        "renaming column `a` must not rewrite JSON field `.a` to `.b`"
+    );
+
+    // 6. ILIKE ... ESCAPE with uppercase escape char + multi-char escape rejection +
+    //    ambiguous ORDER BY alias in direct aggregate query.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT 'a%b' ILIKE 'aX%b' ESCAPE 'X', 'axzb' ILIKE 'aX%b' ESCAPE 'X'"
+        ),
+        vec![vec![Value::Bool(true), Value::Bool(false)]]
+    );
+    assert!(
+        execute_sql(&engine, "SELECT 'a' LIKE 'a' ESCAPE 'ab'").is_err(),
+        "multi-character ESCAPE string must be rejected"
+    );
+    execute_sql(&engine, "CREATE TABLE amb_agg (id INT PRIMARY KEY, a INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO amb_agg VALUES (1, 10), (2, 20)").unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT a + 1 AS x, a + 2 AS x, COUNT(*) FROM amb_agg GROUP BY a + 1, a + 2 ORDER BY x"
+        )
+        .is_err(),
+        "ambiguous ORDER BY alias in grouped query must fail"
+    );
+}
