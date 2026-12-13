@@ -965,6 +965,8 @@ def run_sqlx(server_bin: Path) -> SuiteResult:
     env = dict(os.environ)
     if shutil.which("mold") is not None and "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" not in env:
         env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = "-C link-arg=-fuse-ld=mold"
+    elif shutil.which("mold") is None and "mold" in env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", ""):
+        env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", None)
 
     build = subprocess.run(
         ["cargo", "build", "--quiet"],
