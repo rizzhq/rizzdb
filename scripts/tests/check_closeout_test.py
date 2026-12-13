@@ -170,14 +170,33 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertNotIn("--check-junit", ci)
 
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        self.assertIn("build-artifacts:", nightly)
+        self.assertIn("cargo nextest archive --workspace --cargo-profile release-checked", nightly)
         self.assertIn("scripts/check-closeout.py --differentials", nightly)
-        self.assertIn("scripts/check-closeout.py --lsm-tiny", nightly)
-        self.assertIn("scripts/check-closeout.py --storage-column", nightly)
+        self.assertIn("scripts/check-closeout.py --lsm-tiny --archive-file target/release-checked-tests.tar.zst", nightly)
+        self.assertIn(
+            "scripts/check-closeout.py --storage-column --archive-file target/release-checked-tests.tar.zst",
+            nightly,
+        )
+        # Only `build-artifacts` builds `rizzdb-server` in `nightly.yml`.
+        self.assertEqual(nightly.count("cargo build -p rizzdb-server --bin rizzdb-server"), 1)
 
         for path in [ROOT / ".config/nextest.toml", *(ROOT / ".github/workflows").glob("*.yml")]:
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("Phase ", text, f"legacy phase comment in {path}")
             self.assertNotIn("decision log", text, f"legacy decision log comment in {path}")
+
+    def test_archive_file_mode_uses_direct_cargo_nextest(self) -> None:
+        plan = mod.steps(lsm_tiny_only=True, archive_file="target/release-checked-tests.tar.zst")
+        label, cmd, env = plan[0]
+        self.assertEqual(label, "nextest (RIZZDB_LSM_TINY=1)")
+        self.assertEqual(env, {"RIZZDB_LSM_TINY": "1"})
+        self.assertEqual(cmd[:5], ["cargo-nextest", "nextest", "run", "--archive-file", "target/release-checked-tests.tar.zst"])
+        self.assertIn("--workspace-remap", cmd)
+        self.assertIn("-E", cmd)
+        expr = cmd[cmd.index("-E") + 1]
+        for pkg in mod.STORAGE_CRATES:
+            self.assertIn(f"package({pkg})", expr)
 
 
 if __name__ == "__main__":

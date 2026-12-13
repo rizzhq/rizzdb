@@ -22,7 +22,39 @@ permissions:
   contents: read
 
 jobs:
+  # Build the shared `release-checked` nextest archive and `rizzdb-server` binary once so
+  # `full`/`lsm-tiny`/`storage-column` and `pg-drivers`/`pg-compat`/`orm-compat` avoid 3x
+  # duplicate compilation.
+  build-artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest, mold
+      - name: Build release-checked workspace nextest archive
+        run: >-
+          cargo nextest archive --workspace --cargo-profile release-checked
+          --archive-file target/release-checked-tests.tar.zst
+      - name: Build rizzdb-server
+        run: cargo build -p rizzdb-server --bin rizzdb-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checked-tests
+          path: target/release-checked-tests.tar.zst
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rizzdb-server-bin
+          path: target/debug/rizzdb-server
+          retention-days: 1
+
   full:
+    needs: [build-artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -33,18 +65,22 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest, mold
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-checked-tests
+          path: target
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --lib --bins -- -D warnings
       - run: cargo xtask check-disallowed
         env:
           XTASK_NO_CACHE: "1"
-      # Run the full uncapped suite (including `tests/diff/` and `tests/slow/`) under
-      # `release-checked` (`opt-level = 3`, `debug-assertions = true`, `overflow-checks = true`)
-      # so all `debug_assert!` and invariant cross-checks stay active without 15-23 min
-      # `opt-level = 0` overhead (`ci.yml`, `macos-smoke`, `pg-drivers`, and doctests retain
-      # unoptimized `dev` coverage).
-      - run: cargo nextest run --workspace --cargo-profile release-checked
+      # Run the full uncapped suite (including `tests/diff/` and `tests/slow/`) from the shared
+      # `release-checked` archive (`opt-level = 3`, `debug-assertions = true`, `overflow-checks = true`).
+      - run: >-
+          cargo-nextest nextest run
+          --archive-file target/release-checked-tests.tar.zst
+          --workspace-remap .
       - run: cargo test --doc --workspace
       - run: cargo clippy --workspace --all-targets --release -- -D warnings
       # `loom_` selects exactly the loom tests (`cargo xtask check-disallowed` keeps other names
@@ -81,19 +117,21 @@ jobs:
           done
 
   # Tiny LSM configuration (`LsmConfig::default()` -> memtable 4 KiB, run target 16 KiB,
-  # L0 trigger 2) scoped to storage/LSM-dependent crates via `scripts/check-closeout.py --lsm-tiny`.
+  # L0 trigger 2) executed from the shared `release-checked` archive on storage-dependent crates.
   lsm-tiny:
+    needs: [build-artifacts]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
-          tool: cargo-nextest, mold
-      - run: scripts/check-closeout.py --lsm-tiny --cargo-profile release-checked
+          tool: cargo-nextest
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-checked-tests
+          path: target
+      - run: scripts/check-closeout.py --lsm-tiny --archive-file target/release-checked-tests.tar.zst
 
   # Release-mode differentials (`debug_assertions` compiled out so only the end-to-end oracles
   # validate results), scoped to `[profile.differentials]` via `scripts/check-closeout.py --differentials`.
@@ -111,19 +149,21 @@ jobs:
       - run: scripts/check-closeout.py --differentials
 
   # Column-primary default storage (`RIZZDB_STORAGE=column`, read by `testing`-feature builds),
-  # scoped to storage-dependent crates via `scripts/check-closeout.py --storage-column`.
+  # executed from the shared `release-checked` archive on storage-dependent crates.
   storage-column:
+    needs: [build-artifacts]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
-          tool: cargo-nextest, mold
-      - run: scripts/check-closeout.py --storage-column --cargo-profile release-checked
+          tool: cargo-nextest
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-checked-tests
+          path: target
+      - run: scripts/check-closeout.py --storage-column --archive-file target/release-checked-tests.tar.zst
 
   # Time-bounded `--profile release-checked` fuzz smoke across all 9 wire and on-disk decoders
   # plus `fuzz/Cargo.toml` target type-checking.
@@ -142,38 +182,36 @@ jobs:
         run: python3 scripts/fuzz-smoke.py --seconds-per-target 5
 
   # Real PostgreSQL drivers (psycopg v3, tokio-postgres, sqlx) over TCP and TLS against
-  # `rizzdb-server` (runs in `nightly.yml` so push CI stays fast and non-redundant).
+  # the shared `rizzdb-server` binary.
   pg-drivers:
+    needs: [build-artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          tool: mold
+          name: rizzdb-server-bin
+          path: target/debug
+      - run: chmod +x target/debug/rizzdb-server
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2"
-      - name: Build rizzdb-server
-        run: cargo build -p rizzdb-server --bin rizzdb-server
       - name: Run psycopg, tokio-postgres, and sqlx E2E tests
         run: python3 scripts/test-pg-drivers.py --server-bin target/debug/rizzdb-server
 
   # Live PostgreSQL 19 differential, SQLancer TLP/NoREC/DQE/SQLsmith, Hermitage + Elle isolation,
-  # and pgwire binary/SQLSTATE verification (0 failures enforced).
+  # and pgwire binary/SQLSTATE verification (0 failures enforced) against the shared `rizzdb-server`.
   pg-compat:
+    needs: [build-artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          tool: mold
+          name: rizzdb-server-bin
+          path: target/debug
+      - run: chmod +x target/debug/rizzdb-server
       - name: Ensure PostgreSQL 19 server binaries and psycopg v3 are installed
         run: |
           if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
@@ -183,27 +221,26 @@ jobs:
             sudo apt-get install -y -qq postgresql-19
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2"
-      - name: Build rizzdb-server
-        run: cargo build -p rizzdb-server --bin rizzdb-server
-      - name: Run live PostgreSQL 19 differential, TLP/4-way, isolation, sqlsmith, and pgwire suite
+      - name: Run live PostgreSQL 19 differential, TLP/4-way, isolation, and pgwire suite
         run: >-
           python3 scripts/verify-pg-compat.py
           --pg-bin /usr/lib/postgresql/19/bin
           --expect-pg-major 19
           --server-bin target/debug/rizzdb-server
 
-  # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql 19, psycopg).
+  # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql 19, psycopg)
+  # against the shared `rizzdb-server` binary.
   orm-compat:
+    needs: [build-artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          tool: mold
+          name: rizzdb-server-bin
+          path: target/debug
+      - run: chmod +x target/debug/rizzdb-server
       - name: Install ORM test dependencies (psql 19, SQLAlchemy, pytest, psycopg)
         run: |
           if [ ! -x /usr/lib/postgresql/19/bin/psql ]; then
@@ -213,8 +250,6 @@ jobs:
             sudo apt-get install -y -qq postgresql-client-19
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "pytest>=8.0"
-      - name: Build rizzdb-server
-        run: cargo build -p rizzdb-server --bin rizzdb-server
       - name: Run ORM compatibility verification suite
         run: python3 scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server --require-all
 
@@ -233,4 +268,3 @@ jobs:
           tool: cargo-nextest
       - name: Run pgwire server and embedded DB socket/VFS smoke on macOS
         run: cargo nextest run -p rizzdb-server -p rizzdb --profile ci
-

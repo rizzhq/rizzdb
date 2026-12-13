@@ -97,8 +97,21 @@ def differentials_cmd() -> list[str]:
     return cmd
 
 
-def storage_scoped_cmd(cargo_profile: str | None = None) -> list[str]:
-    """Return a nextest command scoped to `STORAGE_CRATES`."""
+def storage_scoped_cmd(cargo_profile: str | None = None, archive_file: str | None = None) -> list[str]:
+    """Return a nextest command scoped to `STORAGE_CRATES` (from source or a prebuilt archive)."""
+    if archive_file:
+        pkg_filter = " | ".join(f"package({pkg})" for pkg in STORAGE_CRATES)
+        return [
+            "cargo-nextest",
+            "nextest",
+            "run",
+            "--archive-file",
+            archive_file,
+            "--workspace-remap",
+            ".",
+            "-E",
+            pkg_filter,
+        ]
     cmd = ["cargo", "nextest", "run"]
     for pkg in STORAGE_CRATES:
         cmd.extend(["-p", pkg])
@@ -164,6 +177,7 @@ def steps(
     lsm_tiny_only: bool = False,
     storage_column_only: bool = False,
     cargo_profile: str | None = None,
+    archive_file: str | None = None,
     base_env: Mapping[str, str] | None = None,
 ) -> list[Step]:
     """Return `(label, argv, extra_env)` tuples ordered fail-fast for the chosen mode."""
@@ -173,9 +187,17 @@ def steps(
     if differentials_only:
         return [("nextest (release differentials)", differentials_cmd(), {})]
     if lsm_tiny_only:
-        return [("nextest (RIZZDB_LSM_TINY=1)", storage_scoped_cmd(cargo_profile), {"RIZZDB_LSM_TINY": "1"})]
+        return [
+            ("nextest (RIZZDB_LSM_TINY=1)", storage_scoped_cmd(cargo_profile, archive_file), {"RIZZDB_LSM_TINY": "1"})
+        ]
     if storage_column_only:
-        return [("nextest (RIZZDB_STORAGE=column)", storage_scoped_cmd(cargo_profile), {"RIZZDB_STORAGE": "column"})]
+        return [
+            (
+                "nextest (RIZZDB_STORAGE=column)",
+                storage_scoped_cmd(cargo_profile, archive_file),
+                {"RIZZDB_STORAGE": "column"},
+            )
+        ]
 
     plan = pre_push_steps(caller_env, uncached_xtask=True)[:-1]
     plan.extend(
@@ -244,6 +266,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PROFILE",
         help="Cargo build profile for --lsm-tiny / --storage-column (e.g. release-checked)",
     )
+    parser.add_argument(
+        "--archive-file",
+        metavar="PATH",
+        help="prebuilt `cargo nextest archive` tarball for --lsm-tiny / --storage-column",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print planned steps without executing them")
     args = parser.parse_args(argv)
 
@@ -253,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         lsm_tiny_only=args.lsm_tiny,
         storage_column_only=args.storage_column,
         cargo_profile=args.cargo_profile,
+        archive_file=args.archive_file,
         base_env=os.environ,
     )
 
