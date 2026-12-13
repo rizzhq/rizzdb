@@ -22,9 +22,9 @@ pub use lexer::MAX_TOKENS;
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
 pub use parser::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
-    JoinClause, MAX_COLUMNS, MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget,
-    ParsedForeignKey, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr,
-    Statement, TableRef, parse_sql, parse_sql_expr, parse_sql_with_token_limit,
+    JoinClause, MAX_COLUMNS, MAX_EXPR_DEPTH, MAX_TABLE_CONSTRAINTS, OnConflictClause, OrderItem,
+    OrderTarget, ParsedForeignKey, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr,
+    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr, parse_sql_with_token_limit,
 };
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.

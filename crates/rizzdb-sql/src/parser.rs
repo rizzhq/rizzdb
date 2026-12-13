@@ -44,6 +44,10 @@ fn balanced_extra_depth(n: usize) -> usize {
 /// PostgreSQL's `MaxTupleAttributeNumber` and guarantees column counts fit in `i16`/`u16`).
 pub const MAX_COLUMNS: usize = 1_600;
 
+/// Maximum number of table/column constraints (`UNIQUE`, `CHECK`, `FOREIGN KEY`) accepted in a
+/// single `CREATE TABLE` statement.
+pub const MAX_TABLE_CONSTRAINTS: usize = 1_600;
+
 /// Maximum total AST expression nodes accepted in a single SQL statement.
 /// Prevents pathological inputs from amplifying memory during parsing or evaluation
 /// while still admitting legitimate wide `IN (...)` / `OR` lists (up to ~20k items).
@@ -1722,7 +1726,10 @@ impl<'a> Parser<'a> {
             let mut unique_constraints: Vec<(Option<String>, Vec<String>)> = Vec::new();
             let mut foreign_keys: Vec<ParsedForeignKey> = Vec::new();
             let mut type_bounds: Vec<(String, ColumnTypeBound)> = Vec::new();
+            let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut constraint_count = 0usize;
             loop {
+                self.bump_nodes(1)?;
                 let constraint_name = if self.eat_kw("CONSTRAINT") {
                     Some(self.parse_ident()?)
                 } else {
@@ -1737,6 +1744,12 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&Token::LParen)?;
                     loop {
+                        self.bump_nodes(1)?;
+                        if primary_key.len() >= MAX_COLUMNS {
+                            return Err(self.err(format!(
+                                "PRIMARY KEY exceeds maximum column limit ({MAX_COLUMNS})"
+                            )));
+                        }
                         primary_key.push(self.parse_ident()?);
                         if !self.consume_if(&Token::Comma) {
                             break;
@@ -1744,9 +1757,21 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&Token::RParen)?;
                 } else if self.eat_kw("UNIQUE") {
+                    constraint_count += 1;
+                    if constraint_count > MAX_TABLE_CONSTRAINTS {
+                        return Err(self.err(format!(
+                            "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
+                        )));
+                    }
                     self.expect(&Token::LParen)?;
                     let mut cols = Vec::new();
                     loop {
+                        self.bump_nodes(1)?;
+                        if cols.len() >= MAX_COLUMNS {
+                            return Err(self.err(format!(
+                                "UNIQUE constraint exceeds maximum column limit ({MAX_COLUMNS})"
+                            )));
+                        }
                         cols.push(self.parse_ident()?);
                         if !self.consume_if(&Token::Comma) {
                             break;
@@ -1755,10 +1780,22 @@ impl<'a> Parser<'a> {
                     self.expect(&Token::RParen)?;
                     unique_constraints.push((constraint_name, cols));
                 } else if self.eat_kw("FOREIGN") {
+                    constraint_count += 1;
+                    if constraint_count > MAX_TABLE_CONSTRAINTS {
+                        return Err(self.err(format!(
+                            "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
+                        )));
+                    }
                     self.expect_kw("KEY")?;
                     self.expect(&Token::LParen)?;
                     let mut cols = Vec::new();
                     loop {
+                        self.bump_nodes(1)?;
+                        if cols.len() >= MAX_COLUMNS {
+                            return Err(self.err(format!(
+                                "FOREIGN KEY exceeds maximum column limit ({MAX_COLUMNS})"
+                            )));
+                        }
                         cols.push(self.parse_ident()?);
                         if !self.consume_if(&Token::Comma) {
                             break;
@@ -1768,6 +1805,12 @@ impl<'a> Parser<'a> {
                     self.expect_kw("REFERENCES")?;
                     foreign_keys.push(self.parse_references_clause(constraint_name, cols)?);
                 } else if self.eat_kw("CHECK") {
+                    constraint_count += 1;
+                    if constraint_count > MAX_TABLE_CONSTRAINTS {
+                        return Err(self.err(format!(
+                            "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
+                        )));
+                    }
                     self.expect(&Token::LParen)?;
                     let start = self.pos;
                     let _ = self.parse_expr()?;
@@ -1783,8 +1826,13 @@ impl<'a> Parser<'a> {
                         self.peek()
                     )));
                 } else {
+                    if columns.len() >= MAX_COLUMNS {
+                        return Err(self.err(format!(
+                            "CREATE TABLE exceeds maximum column limit ({MAX_COLUMNS})"
+                        )));
+                    }
                     let col_name = self.parse_ident()?;
-                    if columns.iter().any(|c| c.name == col_name) {
+                    if !seen_cols.insert(col_name.clone()) {
                         return Err(self.err(format!("duplicate column name {col_name:?}")));
                     }
                     let (data_type, bound) = self.parse_data_type_with_bound()?;
@@ -1794,6 +1842,7 @@ impl<'a> Parser<'a> {
                     let mut nullable = true;
                     let mut has_default = false;
                     loop {
+                        self.bump_nodes(1)?;
                         let col_constraint_name = if self.eat_kw("CONSTRAINT") {
                             Some(self.parse_ident()?)
                         } else {
@@ -1815,8 +1864,20 @@ impl<'a> Parser<'a> {
                             nullable = false;
                             primary_key.push(col_name.clone());
                         } else if self.eat_kw("UNIQUE") {
+                            constraint_count += 1;
+                            if constraint_count > MAX_TABLE_CONSTRAINTS {
+                                return Err(self.err(format!(
+                                    "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
+                                )));
+                            }
                             unique_constraints.push((col_constraint_name, vec![col_name.clone()]));
                         } else if self.eat_kw("REFERENCES") {
+                            constraint_count += 1;
+                            if constraint_count > MAX_TABLE_CONSTRAINTS {
+                                return Err(self.err(format!(
+                                    "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
+                                )));
+                            }
                             foreign_keys.push(self.parse_references_clause(
                                 col_constraint_name,
                                 vec![col_name.clone()],
@@ -1833,6 +1894,12 @@ impl<'a> Parser<'a> {
                             default_exprs.push((col_name.clone(), self.slice_tokens(start, end)));
                             has_default = true;
                         } else if self.eat_kw("CHECK") {
+                            constraint_count += 1;
+                            if constraint_count > MAX_TABLE_CONSTRAINTS {
+                                return Err(self.err(format!(
+                                    "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
+                                )));
+                            }
                             self.expect(&Token::LParen)?;
                             let start = self.pos;
                             let _ = self.parse_expr()?;
@@ -1871,6 +1938,7 @@ impl<'a> Parser<'a> {
             if self.eat_kw("WITH") {
                 self.expect(&Token::LParen)?;
                 loop {
+                    self.bump_nodes(1)?;
                     let opt = self.parse_ident()?;
                     self.expect(&Token::Eq)?;
                     let val = match self.bump() {

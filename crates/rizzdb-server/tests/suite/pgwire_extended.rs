@@ -2027,3 +2027,318 @@ fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_as
     c2.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[cfg(feature = "tls")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn tls_slow_drip_handshake_and_post_handshake_records_obey_auth_timeout_and_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_key = dir.path().join("ca.key");
+    let ca_cert = dir.path().join("ca.crt");
+    let srv_key = dir.path().join("srv.key");
+    let srv_csr = dir.path().join("srv.csr");
+    let srv_cert = dir.path().join("srv.crt");
+    let ext_file = dir.path().join("ext.cnf");
+    std::fs::write(
+        &ext_file,
+        "basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .expect("write ext");
+    let run_openssl = |args: &[&str]| {
+        let st = std::process::Command::new("openssl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run openssl");
+        assert!(st.success(), "openssl {args:?} failed");
+    };
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().expect("ok"),
+        "-out",
+        ca_cert.to_str().expect("ok"),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=RizzDB Test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        srv_key.to_str().expect("ok"),
+        "-out",
+        srv_csr.to_str().expect("ok"),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().expect("ok"),
+        "-CA",
+        ca_cert.to_str().expect("ok"),
+        "-CAkey",
+        ca_key.to_str().expect("ok"),
+        "-CAcreateserial",
+        "-out",
+        srv_cert.to_str().expect("ok"),
+        "-days",
+        "1",
+        "-extfile",
+        ext_file.to_str().expect("ok"),
+    ]);
+
+    let cert_pem = std::fs::read(&ca_cert).expect("read ca cert");
+    let tls = TlsConfig::from_pem_files(&srv_cert, &srv_key, true).expect("tls config");
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            tls: Some(tls),
+            connection_timeout: Some(Duration::from_millis(250)),
+            ..Default::default()
+        },
+    )
+    .expect("server start");
+    let addr = handle.local_addr();
+
+    // Helper: send PG SSLRequest and assert server replies 'S'.
+    let start_ssl_tcp = || -> TcpStream {
+        let mut tcp = TcpStream::connect(addr).expect("connect");
+        tcp.set_nodelay(true).expect("nodelay");
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        tcp.set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("write timeout");
+        let mut req = Vec::with_capacity(8);
+        req.extend_from_slice(&8_i32.to_be_bytes());
+        req.extend_from_slice(&80_877_103_i32.to_be_bytes());
+        tcp.write_all(&req).expect("write sslreq");
+        let mut reply = [0u8; 1];
+        tcp.read_exact(&mut reply).expect("read ssl reply");
+        assert_eq!(reply[0], b'S');
+        tcp
+    };
+
+    // 1. Slow-drip fragmented ClientHello (1 byte every 25 ms < 100 ms SO_RCVTIMEO tick)
+    //    must still expire promptly at connection_timeout (250 ms) instead of looping forever.
+    {
+        let mut tcp = start_ssl_tcp();
+        let started = std::time::Instant::now();
+        // Valid TLS record header (Handshake, TLS 1.0 record version, 200-byte payload)
+        // followed by slow-dripped payload bytes.
+        let mut probe = vec![0x16u8, 0x03, 0x01, 0x00, 0xC8];
+        probe.resize(5 + 200, 0x01);
+        let mut closed = false;
+        for &b in &probe {
+            if tcp.write_all(&[b]).is_err() {
+                closed = true;
+                break;
+            }
+            let _ = tcp.set_nonblocking(true);
+            let mut rbuf = [0u8; 64];
+            match tcp.read(&mut rbuf) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+            let _ = tcp.set_nonblocking(false);
+            if started.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            closed,
+            "slow-drip TLS ClientHello did not time out within 2s (elapsed={:?})",
+            started.elapsed()
+        );
+    }
+
+    // 2. Post-handshake slow-drip encrypted TLS 1.3 record (1 byte every 25 ms, producing 0
+    //    plaintext bytes per read_tls) must still expire at connection_timeout (250 ms).
+    {
+        let tcp = start_ssl_tcp();
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
+            roots.add(cert.expect("cert")).expect("add root");
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = ServerName::try_from("localhost".to_owned()).expect("sni");
+        let conn = ClientConnection::new(tls_cfg, server_name).expect("client conn");
+        let mut tls = StreamOwned::new(conn, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock).expect("handshake");
+        }
+        // Handshake done; now drip an incomplete TLS 1.3 ApplicationData record 1 byte every 25 ms
+        // directly on the raw TCP socket without sending a PostgreSQL StartupMessage.
+        let mut raw_tcp = tls.sock;
+        let started = std::time::Instant::now();
+        let mut fragment = vec![0x17u8, 0x03, 0x03, 0x00, 0xC8];
+        fragment.resize(5 + 200, 0x42);
+        let mut closed = false;
+        for &b in &fragment {
+            if raw_tcp.write_all(&[b]).is_err() {
+                closed = true;
+                break;
+            }
+            let _ = raw_tcp.set_nonblocking(true);
+            let mut rbuf = [0u8; 64];
+            match raw_tcp.read(&mut rbuf) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+            let _ = raw_tcp.set_nonblocking(false);
+            if started.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            closed,
+            "post-handshake TLS fragmented record did not hit auth_timeout within 2s (elapsed={:?})",
+            started.elapsed()
+        );
+    }
+
+    // 3. ServerHandle::shutdown() completes promptly even while a slow-drip TLS handshake is active.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let drip_thread = std::thread::spawn(move || {
+        let mut tcp = TcpStream::connect(addr).expect("connect");
+        let mut req = Vec::with_capacity(8);
+        req.extend_from_slice(&8_i32.to_be_bytes());
+        req.extend_from_slice(&80_877_103_i32.to_be_bytes());
+        let _ = tcp.write_all(&req);
+        let mut reply = [0u8; 1];
+        if tcp.read_exact(&mut reply).is_ok() {
+            let _ = tcp.write_all(&[0x16, 0x03, 0x01, 0x10, 0x00]);
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                if tcp.write_all(&[0x01]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let shut_start = std::time::Instant::now();
+    handle.shutdown().expect("shutdown");
+    let shut_elapsed = shut_start.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = drip_thread.join();
+    assert!(
+        shut_elapsed < Duration::from_secs(2),
+        "shutdown hung during active slow-drip TLS handshake ({shut_elapsed:?})"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn create_table_column_and_constraint_caps_and_linear_unique_naming() {
+    let db = Database::in_memory().expect("db");
+    let mut conn = db.connect();
+
+    // 1. > MAX_COLUMNS (1,601 and 66,000 columns) rejected cleanly in milliseconds with zero panic.
+    for n_cols in [1_601usize, 66_000usize] {
+        let mut sql = String::from("CREATE TABLE too_wide (");
+        for i in 0..n_cols {
+            if i > 0 {
+                sql.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(sql, "c{i} INT");
+        }
+        sql.push(')');
+        let started = std::time::Instant::now();
+        let err = conn.execute(&sql).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "CREATE TABLE with {n_cols} columns took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                err,
+                rizzdb_core::Error::InvalidQuery { .. } | rizzdb_core::Error::InvalidSchema { .. }
+            ),
+            "unexpected error for {n_cols} columns: {err:?}"
+        );
+    }
+
+    // 2. > MAX_TABLE_CONSTRAINTS (1,601 repeated UNIQUE clauses) rejected cleanly in milliseconds.
+    {
+        let mut sql = String::from("CREATE TABLE too_many_uniques (a BIGINT");
+        for _ in 0..1_601 {
+            sql.push_str(" UNIQUE");
+        }
+        sql.push(')');
+        let started = std::time::Instant::now();
+        let err = conn.execute(&sql).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "1601 UNIQUE clauses took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(err, rizzdb_core::Error::InvalidQuery { .. }));
+    }
+
+    // 3. Moderate batch of repeated unnamed UNIQUE clauses (200) resolves in O(K) milliseconds
+    //    with distinct auto-generated names and enforces uniqueness cleanly.
+    {
+        let mut sql = String::from("CREATE TABLE many_uniques (a BIGINT");
+        for _ in 0..200 {
+            sql.push_str(" UNIQUE");
+        }
+        sql.push(')');
+        let started = std::time::Instant::now();
+        conn.execute(&sql).expect("200 unnamed UNIQUEs");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "200 unnamed UNIQUEs took {:?}",
+            started.elapsed()
+        );
+        conn.execute("INSERT INTO many_uniques VALUES (1)")
+            .expect("insert 1");
+        assert!(conn.execute("INSERT INTO many_uniques VALUES (1)").is_err());
+    }
+}
