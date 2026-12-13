@@ -7,9 +7,8 @@ Open-source databases we study when designing an issue. They are shallow clones 
 ./scripts/fetch-refs.py
 ```
 
-**Study, don't copy.** RizzDB has no license yet. Read these for ideas and for failure modes we
-need to handle. Do not paste their code. If a design is adapted closely, cite the source file in
-the spec or ADR.
+**Study, don't copy.** Read these for ideas and failure modes we need to handle. Do not paste
+their code; if a design is adapted closely, cite the source file in the spec or ADR.
 
 ## What to read, by RizzDB topic
 

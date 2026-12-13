@@ -1,9 +1,5 @@
 # Positioning & Competitive Landscape
 
-This document defines where RizzDB fits in the database market, what deployment model it targets,
-how it compares to existing alternatives, and what gaps must be closed to make that positioning
-real in production.
-
 ## Core Thesis & Target Position
 
 **RizzDB is a single-node-first, PostgreSQL-compatible HTAP + Search database server for cloud

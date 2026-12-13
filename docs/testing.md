@@ -1,18 +1,11 @@
 # Testing Architecture & Verification Guide
 
-RizzDB is a transactional and analytical database engine with custom WAL recovery, LSM and column
-storage, MVCC/SSI concurrency control, secondary indexes (ordered, bitmap, FTS, JSON), SQL
-planning/execution, and a PostgreSQL wire server. The hardest defects in a database engine—silent
-data loss after a crash, compaction corruption, isolation anomalies, row/column/index divergence,
-unbounded decoder allocations, and real-client protocol mismatches—are rarely caught by ordinary
-unit tests alone.
+The hardest database defects—silent data loss after a crash, compaction corruption, isolation
+anomalies, row/column/index divergence, unbounded decoder allocations, and wire-protocol
+mismatches—are rarely caught by ordinary unit tests alone. RizzDB's verification stack is layered
+around four principles:
 
-This document explains the **entire** verification system, **why** each layer exists, how the
-pieces fit together across local runs and CI, and how to add or debug tests.
-
----
-
-## 1. Philosophy: Four Guiding Principles
+## 1. Design Principles
 
 1. **Determinism before real disks and wall clocks:** Most subsystem and recovery tests run over an
    in-memory virtual filesystem (`SimVfs`) and simulated clock (`SimClock`) with explicit
@@ -45,7 +38,7 @@ pieces fit together across local runs and CI, and how to add or debug tests.
 
 ---
 
-## 3. Complete Map of Verification Layers
+## 3. Verification Layers
 
 ### Layer 1 — Fast Tier (Every Push & Local Pre-Push)
 Runs via `.config/nextest.toml` `[profile.ci]` (`slow-timeout`: warn at `1 s`, terminate at `5 s`),
