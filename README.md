@@ -15,18 +15,19 @@ Elasticsearch, no ClickHouse, no CDC lag.
 
 ## Why RizzDB
 
-Most cloud applications (SaaS, e-commerce, B2B platforms) fit comfortably on a single modern server,
-yet still operate three or four separate systems: **PostgreSQL** for OLTP, **Elasticsearch /
-Meilisearch** for search and facets, **ClickHouse / DuckDB** for analytics, and **CDC / ETL
-pipelines** to keep them synchronized.
+Most SaaS, e-commerce, and B2B backends fit comfortably on a single modern server — yet teams still
+end up running **PostgreSQL** for OLTP, **Elasticsearch / Meilisearch** for search and facets,
+**ClickHouse / DuckDB** for analytics, and **CDC / ETL pipelines** just to keep them in sync.
 
-RizzDB replaces that stack with **one transactional engine** built around a single MVCC core:
+RizzDB collapses that stack into **one transactional engine**:
 
-- **Hosted server first (`rizzdb-server`):** Standalone server speaking the PostgreSQL v3.0 wire
-  protocol (`psql`, `psycopg`, `tokio-postgres`, `sqlx`, Drizzle, SQLAlchemy) without dual storage,
-  CDC lag, or `VACUUM` bloat.
-- **In-process embedded mode (`rizzdb`):** Fast, container-free Rust facade for local testing,
-  experiments, or self-contained Rust services (not a SQLite replacement).
+- **Zero sync lag:** Transactions, BM25 full-text search, faceted counts, and analytical rollups all
+  read the same MVCC snapshot — commit a change and search sees it immediately.
+- **One copy of your data:** Choose `row` or `column` LSM storage per table instead of duplicating
+  data into sidecar search or Parquet stores — with no CDC glue and no `VACUUM` bloat cliffs.
+- **Keep your PostgreSQL tools:** Connect to `rizzdb-server` over the PostgreSQL v3.0 wire protocol
+  (`psql`, `psycopg`, `tokio-postgres`, `sqlx`, Drizzle, SQLAlchemy), or embed `rizzdb` in-process
+  for fast, container-free Rust tests and single-binary services.
 
 See [docs/positioning.md](docs/positioning.md) for the competitive landscape, tradeoffs against
 PostgreSQL + extensions, and remaining gaps for production readiness.
