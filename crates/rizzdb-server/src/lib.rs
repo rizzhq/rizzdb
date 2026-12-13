@@ -569,27 +569,31 @@ impl Server {
                             accept_runtime.try_acquire_pre_auth()
                         };
                         let Some(pre_auth_guard) = pre_auth_guard else {
-                            accept_runtime
-                                .metrics
-                                .connections_rejected
-                                .fetch_add(1, Ordering::Relaxed);
                             if rejecting.fetch_add(1, Ordering::Relaxed) < MAX_CONCURRENT_REJECTORS
                             {
                                 let rej_count = Arc::clone(&rejecting);
-                                let rej_shutdown = Arc::clone(&accept_runtime.shutdown);
+                                let rej_rt = Arc::clone(&accept_runtime);
                                 if let Ok(h) = thread::Builder::new()
                                     .name("rizzdb-reject".to_owned())
                                     .spawn(move || {
                                         let _guard = RejectGuard(rej_count);
-                                        reject_too_many_connections(stream, &rej_shutdown);
+                                        reject_too_many_connections(stream, &rej_rt);
                                     })
                                 {
                                     clients.push(h);
                                 } else {
                                     rejecting.fetch_sub(1, Ordering::Relaxed);
+                                    accept_runtime
+                                        .metrics
+                                        .connections_rejected
+                                        .fetch_add(1, Ordering::Relaxed);
                                 }
                             } else {
                                 rejecting.fetch_sub(1, Ordering::Relaxed);
+                                accept_runtime
+                                    .metrics
+                                    .connections_rejected
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                             return;
                         };
@@ -635,31 +639,65 @@ impl Server {
     }
 }
 
-/// Answers a client when `max_connections` is reached, handling an initial `SSLRequest` cleanly
-/// (`'N'`) before returning PostgreSQL SQLSTATE `53300` so `sslmode=prefer/require` clients
-/// receive a valid protocol error instead of framing corruption.
+/// Answers a client when `max_connections` or the pre-auth pool is saturated:
+/// - still services valid PostgreSQL `CancelRequest` packets (including over TLS when configured)
+///   so operators can cancel runaway queries even at full connection capacity;
+/// - negotiates an initial `SSLRequest` cleanly before returning PostgreSQL SQLSTATE `53300` for
+///   new `Startup` logins so `sslmode=prefer/require` clients receive a valid protocol error.
 #[allow(clippy::disallowed_methods)]
-fn reject_too_many_connections(tcp: TcpStream, shutdown: &AtomicBool) {
+fn reject_too_many_connections(tcp: TcpStream, runtime: &ServerRuntime) {
     let _ = tcp.set_nonblocking(false);
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
     let mut stream = wire::ClientStream::plain(tcp);
+    stream.set_write_control(Arc::clone(&runtime.shutdown), None, Duration::from_secs(2));
     let deadline = Some(Instant::now() + Duration::from_secs(2));
-    // Handle at most one SSLRequest negotiation round before emitting 53300 FATAL.
+    // Handle at most one SSLRequest negotiation round before either CancelRequest or 53300 FATAL.
     for _ in 0..2 {
-        match wire::read_startup_packet(&mut stream, shutdown, deadline) {
+        match wire::read_startup_packet(&mut stream, &runtime.shutdown, deadline) {
             Ok(wire::StartupPacket::SslRequest) => {
+                #[cfg(feature = "tls")]
+                if let Some(tls_cfg) = &runtime.tls_config {
+                    if stream.write_all(b"S").is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                    match stream.upgrade_tls(
+                        Arc::clone(tls_cfg),
+                        &runtime.shutdown,
+                        deadline,
+                        Duration::from_secs(2),
+                    ) {
+                        Ok(tls_stream) => {
+                            stream = tls_stream;
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                }
                 if stream.write_all(b"N").is_err() || stream.flush().is_err() {
                     return;
                 }
             }
+            Ok(wire::StartupPacket::CancelRequest { pid, secret_key }) => {
+                protocol::handle_cancel_request(&stream, runtime, pid, secret_key);
+                return;
+            }
             Ok(wire::StartupPacket::Startup { .. }) => {
+                runtime
+                    .metrics
+                    .connections_rejected
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = wire::write_fatal(&mut stream, "53300", "too many connections");
                 let _ = stream.flush();
                 return;
             }
-            _ => return,
+            _ => {
+                runtime
+                    .metrics
+                    .connections_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         }
     }
 }
@@ -783,29 +821,96 @@ fn run_resilient_accept_loop<T>(
 
 #[allow(clippy::disallowed_methods)]
 fn serve_metrics_loop(listener: TcpListener, runtime: Arc<ServerRuntime>) {
+    const MAX_CONCURRENT_METRICS: usize = 16;
+    struct MetricsGuard(Arc<AtomicUsize>);
+    impl Drop for MetricsGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
     run_resilient_accept_loop(
         &runtime.shutdown,
         &runtime.metrics.accept_errors,
         "metrics",
         || listener.accept(),
         |event| {
-            if let Some((mut stream, _peer)) = event {
-                let _ = stream.set_nonblocking(false);
-                let _ = handle_metrics_http(&mut stream, &runtime);
+            let Some((mut stream, _peer)) = event else {
+                workers.retain(|h| !h.is_finished());
+                return;
+            };
+            if workers.len() > 64 {
+                workers.retain(|h| !h.is_finished());
+            }
+            if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_METRICS {
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            let rt = Arc::clone(&runtime);
+            let slot = Arc::clone(&inflight);
+            if let Ok(h) = thread::Builder::new()
+                .name("rizzdb-metrics-req".to_owned())
+                .spawn(move || {
+                    let _guard = MetricsGuard(slot);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = handle_metrics_http(&mut stream, &rt);
+                })
+            {
+                workers.push(h);
+            } else {
+                inflight.fetch_sub(1, Ordering::Relaxed);
             }
         },
     );
+    for h in workers {
+        let _ = h.join();
+    }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let tick = Duration::from_millis(100);
+    let _ = stream.set_read_timeout(Some(tick));
+    let _ = stream.set_write_timeout(Some(tick));
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf)?;
-    if n == 0 {
+    let mut read_len = 0usize;
+    loop {
+        if runtime.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "metrics request timed out",
+            ));
+        }
+        match stream.read(&mut buf[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                read_len += n;
+                if buf[..read_len].contains(&b'\n') || read_len == buf.len() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if read_len == 0 {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&buf[..read_len]);
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -833,8 +938,34 @@ fn handle_metrics_http(stream: &mut TcpStream, runtime: &ServerRuntime) -> io::R
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    let mut rem = resp.as_bytes();
+    while !rem.is_empty() {
+        if runtime.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "metrics response timed out",
+            ));
+        }
+        match stream.write(rem) {
+            Ok(0) => break,
+            Ok(n) => rem = &rem[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let _ = stream.flush();
+    Ok(())
 }
 
 pub(crate) fn io_err(op: &'static str, err: io::Error) -> Error {

@@ -2,7 +2,6 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -76,6 +75,9 @@ pub(crate) struct ClientStream {
     read_pos: usize,
     read_end: usize,
     write_buf: Vec<u8>,
+    shutdown: Option<Arc<AtomicBool>>,
+    cancel: Option<Arc<AtomicBool>>,
+    write_timeout: Duration,
 }
 
 impl ClientStream {
@@ -86,6 +88,9 @@ impl ClientStream {
             read_pos: 0,
             read_end: 0,
             write_buf: Vec::with_capacity(WRITE_BUF_CAP),
+            shutdown: None,
+            cancel: None,
+            write_timeout: Duration::from_secs(30),
         }
     }
 
@@ -99,7 +104,38 @@ impl ClientStream {
             read_pos: 0,
             read_end: 0,
             write_buf: Vec::with_capacity(1024),
+            shutdown: None,
+            cancel: None,
+            write_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Configures cooperative write polling so a stalled/wedged peer cannot block server shutdown
+    /// or ignore `CancelRequest` for the entire `write_timeout`.
+    pub(crate) fn set_write_control(
+        &mut self,
+        shutdown: Arc<AtomicBool>,
+        cancel: Option<Arc<AtomicBool>>,
+        write_timeout: Duration,
+    ) {
+        self.shutdown = Some(shutdown);
+        self.cancel = cancel;
+        self.write_timeout = write_timeout;
+        let tick = write_timeout.min(Duration::from_millis(100));
+        match &self.inner {
+            Transport::Plain(tcp) => {
+                let _ = tcp.set_write_timeout(Some(tick));
+            }
+            #[cfg(feature = "tls")]
+            Transport::Tls(tls) => {
+                let _ = tls.get_ref().set_write_timeout(Some(tick));
+            }
+            Transport::Memory { .. } => {}
+        }
+    }
+
+    pub(crate) fn set_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel = cancel;
     }
 
     pub(crate) fn into_memory_output(mut self) -> Vec<u8> {
@@ -134,9 +170,12 @@ impl ClientStream {
     }
 
     #[cfg(feature = "tls")]
+    #[allow(clippy::disallowed_methods)]
     pub(crate) fn upgrade_tls(
         mut self,
         tls_cfg: Arc<RustlsServerConfig>,
+        shutdown: &AtomicBool,
+        deadline: Option<Instant>,
         write_timeout: Duration,
     ) -> io::Result<Self> {
         self.flush()?;
@@ -144,22 +183,56 @@ impl ClientStream {
             Transport::Plain(tcp) => {
                 let conn = ServerConnection::new(tls_cfg)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                // Complete the TLS handshake with a bounded read/write timeout so a stalled peer
-                // cannot block forever.
-                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+                // Complete the TLS handshake with short socket timeout ticks so `shutdown` and the
+                // overall wall-clock `deadline` are enforced promptly against slowloris peers.
+                let tick = Duration::from_millis(100);
+                let _ = tcp.set_read_timeout(Some(tick));
+                let _ = tcp.set_write_timeout(Some(tick));
                 let mut tls = StreamOwned::new(conn, tcp);
                 while tls.conn.is_handshaking() {
-                    tls.conn.complete_io(&mut tls.sock)?;
+                    if shutdown.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "server shutting down during TLS handshake",
+                        ));
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "TLS handshake timed out",
+                        ));
+                    }
+                    match tls.conn.complete_io(&mut tls.sock) {
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
-                let _ = tls.sock.set_write_timeout(Some(write_timeout));
+                let _ = tls.sock.set_read_timeout(Some(tick));
+                let post_write_timeout = if self.shutdown.is_some() {
+                    write_timeout.min(tick)
+                } else {
+                    write_timeout
+                };
+                let _ = tls.sock.set_write_timeout(Some(post_write_timeout));
                 Ok(Self {
                     inner: Transport::Tls(Box::new(tls)),
                     read_buf: self.read_buf,
                     read_pos: 0,
                     read_end: 0,
                     write_buf: self.write_buf,
+                    shutdown: self.shutdown,
+                    cancel: self.cancel,
+                    write_timeout,
                 })
             }
             Transport::Tls(_) => Err(io::Error::new(
@@ -170,6 +243,109 @@ impl ClientStream {
                 io::ErrorKind::Unsupported,
                 "TLS upgrade is unavailable on in-memory transport",
             )),
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn write_all_checked(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        if self.shutdown.is_none() && self.cancel.is_none() {
+            return self.inner.write_all(buf);
+        }
+        let deadline = Instant::now() + self.write_timeout;
+        while !buf.is_empty() {
+            if self
+                .shutdown
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "server shutting down",
+                ));
+            }
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "statement cancelled during write",
+                ));
+            }
+            match self.inner.write(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "socket write timed out",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn flush_inner_checked(&mut self) -> io::Result<()> {
+        if self.shutdown.is_none() && self.cancel.is_none() {
+            return self.inner.flush();
+        }
+        let deadline = Instant::now() + self.write_timeout;
+        loop {
+            if self
+                .shutdown
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "server shutting down",
+                ));
+            }
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "statement cancelled during flush",
+                ));
+            }
+            match self.inner.flush() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "socket flush timed out",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 }
@@ -201,11 +377,14 @@ impl Read for ClientStream {
 impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.write_buf.len() + buf.len() > WRITE_BUF_CAP && !self.write_buf.is_empty() {
-            self.inner.write_all(&self.write_buf)?;
+            let pending = std::mem::take(&mut self.write_buf);
+            let res = self.write_all_checked(&pending);
+            self.write_buf = pending;
             self.write_buf.clear();
+            res?;
         }
         if buf.len() >= WRITE_BUF_CAP {
-            self.inner.write_all(buf)?;
+            self.write_all_checked(buf)?;
             return Ok(buf.len());
         }
         self.write_buf.extend_from_slice(buf);
@@ -214,10 +393,13 @@ impl Write for ClientStream {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.write_buf.is_empty() {
-            self.inner.write_all(&self.write_buf)?;
+            let pending = std::mem::take(&mut self.write_buf);
+            let res = self.write_all_checked(&pending);
+            self.write_buf = pending;
             self.write_buf.clear();
+            res?;
         }
-        self.inner.flush()
+        self.flush_inner_checked()
     }
 }
 

@@ -15,6 +15,7 @@ use tempfile::tempdir;
 /// Minimal PostgreSQL v3.0 wire protocol test client over raw TCP.
 struct PgClient {
     stream: TcpStream,
+    backend_key: Option<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -71,7 +72,10 @@ impl PgClient {
         stream.write_all(&body).expect("write startup body");
         stream.flush().expect("flush startup");
 
-        let mut client = Self { stream };
+        let mut client = Self {
+            stream,
+            backend_key: None,
+        };
         let resp = client.read_until_ready();
         assert_eq!(resp.ready_status, b'I');
         assert!(resp.errors.is_empty(), "startup errors: {:?}", resp.errors);
@@ -220,7 +224,14 @@ impl PgClient {
                     resp.ready_status = body[0];
                     return resp;
                 }
-                b'R' | b'K' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
+                b'K' => {
+                    if body.len() == 8 {
+                        let pid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                        let key = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                        self.backend_key = Some((pid, key));
+                    }
+                }
+                b'R' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
                 other => panic!("unexpected PG backend tag '{}'", other as char),
             }
         }
@@ -690,7 +701,10 @@ fn pgwire_partial_startup_prefix_malformed_frames_and_ssl_before_max_connections
         s.write_all(&len_bytes[2..]).unwrap();
         s.write_all(&body).unwrap();
         s.flush().unwrap();
-        let mut client = PgClient { stream: s };
+        let mut client = PgClient {
+            stream: s,
+            backend_key: None,
+        };
         let resp = client.read_until_ready();
         assert_eq!(resp.ready_status, b'I');
         assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -3106,4 +3120,266 @@ fn pgwire_type_bounds_case_folding_copy_and_sqlstates() {
 
     c.terminate();
     handle.shutdown().unwrap();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn pgwire_portal_params_budget_guc_savepoint_and_saturated_cancel() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            max_connections: Some(1),
+            query_memory_limit: Some(512 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let mut c = PgClient::connect(addr, false);
+    let (pid, secret_key) = c.backend_key.expect("BackendKeyData");
+
+    // 1. Bind decoded parameters are metered under QueryMemoryPool and released on Close.
+    let mut parse_body = Vec::new();
+    parse_body.extend_from_slice(b"s1\0SELECT $1::text\0");
+    parse_body.extend_from_slice(&0_i16.to_be_bytes());
+    c.send_msg(b'P', &parse_body);
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+    let r = c.read_until_ready();
+    assert!(r.errors.is_empty(), "{r:?}");
+
+    let big_param = vec![b'x'; 200 * 1024];
+    let send_bind = |client: &mut PgClient, portal: &str, val: &[u8]| -> PgResponse {
+        let mut b = Vec::new();
+        b.extend_from_slice(portal.as_bytes());
+        b.push(0);
+        b.extend_from_slice(b"s1\0");
+        b.extend_from_slice(&0_i16.to_be_bytes()); // param formats
+        b.extend_from_slice(&1_i16.to_be_bytes()); // 1 param
+        b.extend_from_slice(&(val.len() as i32).to_be_bytes());
+        b.extend_from_slice(val);
+        b.extend_from_slice(&0_i16.to_be_bytes()); // result formats
+        client.send_msg(b'B', &b);
+        client.send_msg(b'S', &[]);
+        client.stream.flush().unwrap();
+        client.read_until_ready()
+    };
+    assert!(send_bind(&mut c, "p1", &big_param).errors.is_empty());
+    assert!(send_bind(&mut c, "p2", &big_param).errors.is_empty());
+    // 3rd 200 KiB portal exceeds 512 KiB QueryMemoryPool and fails with 53200.
+    let oom = send_bind(&mut c, "p3", &big_param);
+    assert_eq!(oom.errors.len(), 1, "{oom:?}");
+    assert_eq!(oom.errors[0].0, "53200", "{oom:?}");
+
+    // Close p1 & p2 -> reservation released, binding p3 succeeds.
+    for p in ["p1", "p2"] {
+        let mut close = vec![b'P'];
+        close.extend_from_slice(p.as_bytes());
+        close.push(0);
+        c.send_msg(b'C', &close);
+    }
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+    assert!(c.read_until_ready().errors.is_empty());
+    assert!(send_bind(&mut c, "p3", &big_param).errors.is_empty());
+    let mut close_p3 = vec![b'P'];
+    close_p3.extend_from_slice(b"p3\0");
+    c.send_msg(b'C', &close_p3);
+    c.send_msg(b'S', &[]);
+    c.stream.flush().unwrap();
+    assert!(c.read_until_ready().errors.is_empty());
+
+    // 2. Session GUC string values exceeding 4 KiB are rejected cleanly.
+    let huge_guc = "a".repeat(5000);
+    let guc_err = c.query(&format!("SET application_name = '{huge_guc}'"));
+    assert_eq!(guc_err.errors.len(), 1, "{guc_err:?}");
+
+    // 3. Savepoint count per transaction is capped cleanly at 256.
+    assert!(c.query("BEGIN").errors.is_empty());
+    for i in 0..256 {
+        let r = c.query(&format!("SAVEPOINT sp_{i}"));
+        assert!(r.errors.is_empty(), "sp_{i}: {r:?}");
+    }
+    let sp_cap = c.query("SAVEPOINT sp_256");
+    assert_eq!(sp_cap.errors.len(), 1, "{sp_cap:?}");
+    assert!(c.query("ROLLBACK").errors.is_empty());
+
+    // 4. With max_connections=1 saturated, a normal Startup login still gets 53300 while a
+    //    valid CancelRequest cancels the active query with 57014.
+    let mut excess = TcpStream::connect(addr).unwrap();
+    excess
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608_i32.to_be_bytes());
+    body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
+    let len = (body.len() + 4) as i32;
+    excess.write_all(&len.to_be_bytes()).unwrap();
+    excess.write_all(&body).unwrap();
+    excess.flush().unwrap();
+    let mut excess_client = PgClient {
+        stream: excess,
+        backend_key: None,
+    };
+    let (tag, err_body) = excess_client.read_msg();
+    assert_eq!(tag, b'E', "expected FATAL ErrorResponse when saturated");
+    assert!(
+        String::from_utf8_lossy(&err_body).contains("53300"),
+        "expected SQLSTATE 53300, got {:?}",
+        String::from_utf8_lossy(&err_body)
+    );
+
+    let q_thread = thread::spawn(move || {
+        let resp = c.query(
+            "SELECT COUNT(*) FROM generate_series(1, 4000) a WHERE REPEAT('a', 2000) ~ '([a-z]{1,4}){12}z'",
+        );
+        c.terminate();
+        resp
+    });
+    // Give the query a brief moment to enter execution, then send CancelRequest while saturated.
+    thread::sleep(Duration::from_millis(80));
+    let mut cancel_sock = TcpStream::connect(addr).unwrap();
+    let mut cancel_pkt = Vec::with_capacity(16);
+    cancel_pkt.extend_from_slice(&16_i32.to_be_bytes());
+    cancel_pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+    cancel_pkt.extend_from_slice(&pid.to_be_bytes());
+    cancel_pkt.extend_from_slice(&secret_key.to_be_bytes());
+    cancel_sock.write_all(&cancel_pkt).unwrap();
+    cancel_sock.flush().unwrap();
+    drop(cancel_sock);
+
+    let cancelled = q_thread.join().unwrap();
+    assert_eq!(cancelled.errors.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled.errors[0].0, "57014", "{cancelled:?}");
+
+    handle.shutdown().unwrap();
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn pgwire_metrics_slowloris_and_copy_nonblocking_checkpoint_and_chunked_csv() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let metrics_addr = handle.metrics_addr().expect("metrics bound");
+
+    // 1. Open 2 slowloris TCP sockets against the metrics endpoint and verify /healthz stays fast.
+    let mut slow1 = TcpStream::connect(metrics_addr).unwrap();
+    slow1.write_all(b"G").unwrap();
+    let mut slow2 = TcpStream::connect(metrics_addr).unwrap();
+    slow2.write_all(b"GET /").unwrap();
+
+    let mut health = TcpStream::connect(metrics_addr).unwrap();
+    health
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    health
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp_buf = String::new();
+    health.read_to_string(&mut resp_buf).unwrap();
+    assert!(
+        resp_buf.contains("200 OK"),
+        "unexpected healthz: {resp_buf}"
+    );
+
+    // 2. Empty COPY on an empty table must not force a flushing checkpoint; active wire COPY must
+    //    not block concurrent CHECKPOINT; chunked CSV rows must parse in O(N) time.
+    let mut c1 = PgClient::connect(addr, false);
+    let mut c2 = PgClient::connect(addr, false);
+    assert!(
+        c1.query("CREATE TABLE dirty_peer (id INT PRIMARY KEY, v TEXT)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c1.query("INSERT INTO dirty_peer VALUES (1, 'unflushed')")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c1.query("CREATE TABLE copy_live (id INT PRIMARY KEY, body TEXT)")
+            .errors
+            .is_empty()
+    );
+    let flushes_before = handle.database_metrics().engine.lsm.flushes;
+    let empty_copy = c1.copy_in("COPY copy_live FROM STDIN", &[], None);
+    assert!(empty_copy.errors.is_empty(), "{empty_copy:?}");
+    assert_eq!(
+        handle.database_metrics().engine.lsm.flushes,
+        flushes_before,
+        "empty wire COPY must not trigger a flushing checkpoint"
+    );
+
+    // Begin a multi-row COPY CSV stream on c1 and pause mid-stream before CopyDone.
+    let mut q_body = b"COPY copy_live FROM STDIN WITH (FORMAT csv)\0".to_vec();
+    c1.send_msg(b'Q', &q_body);
+    q_body.clear();
+    c1.stream.flush().unwrap();
+    let (tag, _) = c1.read_msg();
+    assert_eq!(tag, b'G', "expected CopyInResponse");
+
+    // Stream a 64 KiB quoted CSV row split across 1 KiB CopyData chunks (would be quadratic without
+    // persisted scan_offset/csv_in_quotes).
+    let payload = "a".repeat(64 * 1024);
+    let csv_row = format!("1,\"{payload}\"\n");
+    let start = std::time::Instant::now();
+    for chunk in csv_row.as_bytes().chunks(1024) {
+        c1.send_msg(b'd', chunk);
+    }
+    c1.stream.flush().unwrap();
+
+    // While c1 is still mid-COPY (has not sent CopyDone), c2's CHECKPOINT must complete promptly
+    // because wire COPY does not hold `checkpoint_run` across network I/O.
+    let cp_start = std::time::Instant::now();
+    let cp_res = c2.query("CHECKPOINT");
+    assert!(cp_res.errors.is_empty(), "{cp_res:?}");
+    assert!(
+        cp_start.elapsed() < Duration::from_secs(2),
+        "CHECKPOINT was blocked by in-flight wire COPY: {:?}",
+        cp_start.elapsed()
+    );
+
+    // Finish c1's COPY and verify the full 64 KiB row landed intact and quickly.
+    c1.send_msg(b'c', &[]);
+    c1.stream.flush().unwrap();
+    let copy_done = c1.read_until_ready();
+    assert!(copy_done.errors.is_empty(), "{copy_done:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "chunked CSV COPY took too long: {:?}",
+        start.elapsed()
+    );
+    let check = c1.query("SELECT id, length(body) FROM copy_live");
+    assert!(check.errors.is_empty(), "{check:?}");
+    assert_eq!(
+        check.rows,
+        vec![vec![Some("1".to_owned()), Some("65536".to_owned())]]
+    );
+
+    c1.terminate();
+    c2.terminate();
+
+    // 3. ServerHandle::shutdown() must finish promptly even while slowloris metrics sockets stay open.
+    let shut_start = std::time::Instant::now();
+    handle.shutdown().unwrap();
+    assert!(
+        shut_start.elapsed() < Duration::from_secs(1),
+        "shutdown stalled on slowloris metrics sockets: {:?}",
+        shut_start.elapsed()
+    );
+    drop((slow1, slow2));
 }
