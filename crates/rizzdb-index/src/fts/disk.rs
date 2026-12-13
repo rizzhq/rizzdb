@@ -406,12 +406,12 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         }
     }
 
-    fn get(&self, k: &K) -> Option<V> {
+    pub(super) fn get(&self, k: &K) -> Option<V> {
         self.map.get(k).map(|(v, _)| v.clone())
     }
 
-    fn insert(&mut self, k: K, v: V, bytes: usize) {
-        if self.map.contains_key(&k) {
+    pub(super) fn insert(&mut self, k: K, v: V, bytes: usize) {
+        if bytes > self.max_bytes || self.map.contains_key(&k) {
             return;
         }
         while !self.order.is_empty()
@@ -513,6 +513,9 @@ impl DiskFtsSegment {
         let b = &self.blocks[block_idx];
         let block_len = usize::try_from(b.block_len)
             .map_err(|_| self.corrupt(b.block_off, "fts dict block length overflow"))?;
+        if block_len > super::MAX_DICT_BLOCK_LEN {
+            return Err(self.corrupt(b.block_off, "fts dict block exceeds cap"));
+        }
         if block_len < 6
             || b.block_off
                 .checked_add(u64::from(b.block_len))
@@ -755,6 +758,9 @@ impl DiskFtsSegment {
         }
         let payload_len = usize::try_from(len)
             .map_err(|_| self.corrupt(offset, "fts posting length overflow"))?;
+        if payload_len > super::MAX_POSTING_BLOB_LEN {
+            return Err(self.corrupt(offset, "fts posting blob exceeds cap"));
+        }
         let raw_len = payload_len
             .checked_add(4)
             .ok_or_else(|| self.corrupt(offset, "fts posting length overflow"))?;
@@ -775,8 +781,8 @@ impl DiskFtsSegment {
         let body = &raw[..payload_len];
 
         let (bm, extra_tf) = if max_tf <= 1 {
-            let bm = RoaringBitmap::deserialize_from(body)
-                .map_err(|_| self.corrupt(offset, "corrupt roaring bitmap in fts file"))?;
+            let bm = crate::validate_and_deserialize_roaring(body)
+                .map_err(|reason| self.corrupt(offset, reason))?;
             if bm.len() != u64::from(df) || bm.serialized_size() != body.len() {
                 return Err(self.corrupt(offset, "fts posting df or size mismatch"));
             }
@@ -790,8 +796,8 @@ impl DiskFtsSegment {
                 .checked_add(bm_len)
                 .filter(|&e| e.checked_add(4).is_some_and(|end| end <= body.len()))
                 .ok_or_else(|| self.corrupt(offset, "fts posting bm_len out of bounds"))?;
-            let bm = RoaringBitmap::deserialize_from(&body[4..tf_hdr])
-                .map_err(|_| self.corrupt(offset, "corrupt roaring bitmap in fts file"))?;
+            let bm = crate::validate_and_deserialize_roaring(&body[4..tf_hdr])
+                .map_err(|reason| self.corrupt(offset, reason))?;
             if bm.len() != u64::from(df) || bm.serialized_size() != bm_len {
                 return Err(self.corrupt(offset, "fts posting df or size mismatch"));
             }
@@ -908,6 +914,9 @@ impl DiskFtsSegment {
                 }
                 let payload_len = usize::try_from(pos_len)
                     .map_err(|_| self.corrupt(pos_offset, "fts positions length overflow"))?;
+                if payload_len > super::MAX_POSITIONS_BLOB_LEN {
+                    return Err(self.corrupt(pos_offset, "fts positions blob exceeds cap"));
+                }
                 let raw_len = payload_len
                     .checked_add(4)
                     .ok_or_else(|| self.corrupt(pos_offset, "fts positions length overflow"))?;

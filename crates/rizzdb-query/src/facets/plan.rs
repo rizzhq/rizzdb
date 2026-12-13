@@ -49,6 +49,7 @@ pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetP
     let mut query = Query::table(&q.table);
     query.filter.clone_from(&q.filter);
     let filter = query.bind(&def)?.filter.map(crate::rewrite::simplify_expr);
+    crate::budget::check_cancel()?;
     let column = |name: &str| {
         def.live_column_named(name)
             .ok_or_else(|| Error::UnknownColumnName {

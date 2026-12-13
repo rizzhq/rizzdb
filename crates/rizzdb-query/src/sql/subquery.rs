@@ -764,6 +764,9 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
                         && text_filters
                             .iter()
                             .all(|f| f.matches(&b.columns[f.column.index()].get(row)));
+                    if let Err(e) = crate::budget::check_cancel() {
+                        return Some(Err(e));
+                    }
                     if ok {
                         keep.push(row);
                     }

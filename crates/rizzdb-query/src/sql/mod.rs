@@ -1263,6 +1263,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     // Single-table queries without joins go through the fast physical planner when possible.
     let (opt, physical) = profile::timed(Phase::Plan, || {
         let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
+        crate::budget::check_cancel()?;
         let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
             plan_logical(reader, &opt).ok()
         } else {
@@ -1376,6 +1377,7 @@ impl PlainPlan {
         use rizzdb_core::profile::{self, Phase};
         let (opt, physical) = profile::timed(Phase::Plan, || {
             let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
+            crate::budget::check_cancel()?;
             let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
                 plan_logical(reader, &opt).ok()
             } else {
@@ -1573,6 +1575,7 @@ fn exec_explain(
     }
     let cat = pg_catalog::CatalogReader::new(reader);
     let logical = optimize(binder::bind_select(&ReaderCatalog(&cat), select)?);
+    crate::budget::check_cancel()?;
     if logical_only || contains_join(&logical) {
         return Ok(logical.to_string());
     }
@@ -3069,6 +3072,7 @@ fn plan_dml_target(
         && !expr_eval::select_has_non_coercible_mixed_cmp(txn, &select)
     {
         let opt = optimize(binder::bind_select(&ReaderCatalog(txn), &select)?);
+        crate::budget::check_cancel()?;
         if matches!(opt, LogicalPlan::Empty { .. }) {
             return Ok(DmlTarget::Empty);
         }

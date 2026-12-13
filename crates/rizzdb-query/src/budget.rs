@@ -43,7 +43,10 @@ struct QueryControl {
     deadline: Option<Instant>,
     cancelled: Option<Arc<AtomicBool>>,
     disconnect_check: Option<Box<dyn Fn() -> bool>>,
-    /// Check counter so `Instant::now()` and socket `peek` are sampled at most every 256 ticks.
+    /// Latched once cancellation/timeout/disconnect fires so every subsequent `check_cancel`
+    /// returns `Err(QueryCancelled)` immediately without waiting for the next sample tick.
+    tripped: Option<&'static str>,
+    /// Check counter so `Instant::now()` and socket `peek` are sampled at most every 16 ticks.
     ticks: u32,
 }
 
@@ -77,10 +80,12 @@ impl Drop for Release {
 /// Restores any outer [`QueryControl`] when a nested scope exits (even on panic).
 struct ControlGuard {
     prev: Option<QueryControl>,
+    prev_core_hook: Option<rizzdb_core::QueryCancelHook>,
 }
 
 impl Drop for ControlGuard {
     fn drop(&mut self) {
+        rizzdb_core::set_query_cancel_hook(self.prev_core_hook);
         CONTROL.with(|c| {
             *c.borrow_mut() = self.prev.take();
         });
@@ -115,17 +120,22 @@ pub fn with_query_control_hook<T>(
             deadline,
             cancelled,
             disconnect_check,
+            tripped: None,
             ticks: 0,
         })
     });
-    let _guard = ControlGuard { prev };
+    let prev_core_hook = rizzdb_core::set_query_cancel_hook(Some(check_cancel));
+    let _guard = ControlGuard {
+        prev,
+        prev_core_hook,
+    };
     check_cancel_now()?;
     f()
 }
 
 /// Checks whether the current query's cancellation flag, statement deadline, or disconnect
 /// hook has fired. Cheap in tight loops: samples wall-clock deadline and disconnect hook every
-/// 16 calls while checking the atomic flag on every call.
+/// 16 calls while checking the atomic flag and latched reason on every call.
 #[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
 pub(crate) fn check_cancel() -> Result<()> {
     CONTROL.with(|c| {
@@ -133,11 +143,17 @@ pub(crate) fn check_cancel() -> Result<()> {
         let Some(ctrl) = borrow.as_mut() else {
             return Ok(());
         };
+        if let Some(reason) = ctrl.tripped {
+            return Err(Error::QueryCancelled {
+                reason: reason.to_owned(),
+            });
+        }
         if ctrl
             .cancelled
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
+            ctrl.tripped = Some("statement cancelled");
             return Err(Error::QueryCancelled {
                 reason: "statement cancelled".to_owned(),
             });
@@ -148,6 +164,7 @@ pub(crate) fn check_cancel() -> Result<()> {
             if let Some(deadline) = ctrl.deadline
                 && Instant::now() >= deadline
             {
+                ctrl.tripped = Some("statement timeout exceeded");
                 return Err(Error::QueryCancelled {
                     reason: "statement timeout exceeded".to_owned(),
                 });
@@ -155,6 +172,7 @@ pub(crate) fn check_cancel() -> Result<()> {
             if let Some(ref check_disc) = ctrl.disconnect_check
                 && check_disc()
             {
+                ctrl.tripped = Some("client disconnected");
                 return Err(Error::QueryCancelled {
                     reason: "client disconnected".to_owned(),
                 });
@@ -168,15 +186,21 @@ pub(crate) fn check_cancel() -> Result<()> {
 #[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
 pub(crate) fn check_cancel_now() -> Result<()> {
     CONTROL.with(|c| {
-        let borrow = c.borrow();
-        let Some(ctrl) = borrow.as_ref() else {
+        let mut borrow = c.borrow_mut();
+        let Some(ctrl) = borrow.as_mut() else {
             return Ok(());
         };
+        if let Some(reason) = ctrl.tripped {
+            return Err(Error::QueryCancelled {
+                reason: reason.to_owned(),
+            });
+        }
         if ctrl
             .cancelled
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
+            ctrl.tripped = Some("statement cancelled");
             return Err(Error::QueryCancelled {
                 reason: "statement cancelled".to_owned(),
             });
@@ -184,6 +208,7 @@ pub(crate) fn check_cancel_now() -> Result<()> {
         if let Some(deadline) = ctrl.deadline
             && Instant::now() >= deadline
         {
+            ctrl.tripped = Some("statement timeout exceeded");
             return Err(Error::QueryCancelled {
                 reason: "statement timeout exceeded".to_owned(),
             });
@@ -191,6 +216,7 @@ pub(crate) fn check_cancel_now() -> Result<()> {
         if let Some(ref check_disc) = ctrl.disconnect_check
             && check_disc()
         {
+            ctrl.tripped = Some("client disconnected");
             return Err(Error::QueryCancelled {
                 reason: "client disconnected".to_owned(),
             });

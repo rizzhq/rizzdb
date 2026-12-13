@@ -22,7 +22,7 @@ use rizzdb_core::{
 };
 
 use crate::aggregate::Aggregator;
-use crate::ast::{BoundAgg, BoundQuery, sql_like_match};
+use crate::ast::{BoundAgg, BoundQuery};
 use crate::kernels::Layout;
 use crate::reader::Reader;
 use crate::{AggFunc, CmpOp, Order, ResultSet};
@@ -1304,15 +1304,25 @@ fn eval_like_const(
     let col = eval_column(inner, batch)?;
     let n = col.len();
     let validity = col.validity();
+    let compiled = rizzdb_core::LikePattern::new(pattern);
     let mut out = Vec::with_capacity(n);
     match col.data() {
         ColumnVec::Dict(d) => {
-            let lut = dict_match_lut(d, |s| sql_like_match(s, pattern) ^ negated);
+            let lut = dict_match_lut(d, |s| compiled.matches(s) ^ negated);
+            crate::budget::check_cancel()?;
             dict_apply_lut(d, validity, &lut, &mut out);
         }
         ColumnVec::Text(v) => {
-            for s in v {
-                out.push(sql_like_match(s.as_ref(), pattern) ^ negated);
+            for (s, &ok) in v.iter().zip(validity) {
+                if ok {
+                    out.push(
+                        compiled
+                            .matches_with_cancel(s.as_ref(), &mut crate::budget::check_cancel)?
+                            ^ negated,
+                    );
+                } else {
+                    out.push(false);
+                }
             }
         }
         _ => unreachable!("checked Text LIKE"),

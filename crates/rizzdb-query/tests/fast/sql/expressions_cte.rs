@@ -5567,3 +5567,125 @@ fn round_nine_trim_array_json_budget_and_like_escape() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // exercises wall-clock statement timeout cancellation
+fn round_eleven_canonical_decimal_to_f64_cancellable_like_and_case_sensitive_pk() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(0x1100_0001)),
+            EngineConfig {
+                row_storage: storage,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Canonical Decimal::to_f64: high-scale trailing-zero decimal matches Float64
+        //    consistently across binder/pushdown, row eval, and CAST.
+        execute_sql(
+            &engine,
+            "CREATE TABLE dec_f64 (id INT PRIMARY KEY, x DOUBLE)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO dec_f64 VALUES (1, 0.1)").unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM dec_f64 WHERE x = 0.100000000000000000000000"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: bound Float64 = high-scale Decimal must match"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM dec_f64 WHERE x > 0.100000000000000000000000"
+            ),
+            Vec::<Vec<Value>>::new(),
+            "{storage:?}: bound Float64 > equal high-scale Decimal must be empty"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT 0.100000000000000000000000::DOUBLE = 0.1::DOUBLE"
+            ),
+            vec![vec![Value::Bool(true)]],
+            "{storage:?}: CAST high-scale Decimal to DOUBLE must match 0.1::DOUBLE"
+        );
+
+        // 2. Cancellable quadratic LIKE across columnar TextFilter pushdown, batch kernel,
+        //    vectorized projection, and planner constant-folding.
+        //    Text ends with 'b' so both 'a' and 'b' endpoints exist in the string, exercising the
+        //    quadratic loop in `find_token_segment`.
+        execute_sql(&engine, "CREATE TABLE t_like (id INT PRIMARY KEY, s TEXT)").unwrap();
+        let long_s = format!("{}bc", "a".repeat(200_000));
+        let pat = format!("%{}b_%", "aa_".repeat(5_000));
+        let ins_prep = rizzdb_query::prepare_sql("INSERT INTO t_like VALUES (1, $1)").unwrap();
+        ins_prep.execute(&engine, &[Value::text(&long_s)]).unwrap();
+
+        let paths = [
+            (
+                "colscan_text_filter",
+                format!("SELECT id FROM t_like WHERE s LIKE '{pat}'"),
+            ),
+            (
+                "batch_kernel_like_typed",
+                format!("SELECT id FROM t_like WHERE s LIKE '{pat}' OR id = -1"),
+            ),
+            (
+                "vec_expr_proj",
+                format!("SELECT s LIKE '{pat}' FROM t_like"),
+            ),
+            (
+                "rewrite_const_fold",
+                format!("SELECT id FROM t_like WHERE '{long_s}' LIKE '{pat}'"),
+            ),
+        ];
+        for (label, sql) in &paths {
+            let start = Instant::now();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = rizzdb_query::with_query_control(
+                Some(Instant::now() + Duration::from_millis(30)),
+                Some(cancel),
+                || execute_sql(&engine, sql),
+            );
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(res, Err(Error::QueryCancelled { .. })),
+                "{storage:?}/{label}: expected QueryCancelled, got {res:?} in {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "{storage:?}/{label}: cancellation took too long ({elapsed:?})"
+            );
+        }
+
+        // 3. Case-sensitive PK nullability per ADR-0058: `"Id"` stays nullable when PK is `"id"`.
+        execute_sql(
+            &engine,
+            r#"CREATE TABLE pk_case ("Id" INT, "id" INT, PRIMARY KEY ("id"))"#,
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO pk_case ("Id", "id") VALUES (NULL, 1)"#,
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, r#"SELECT "Id", "id" FROM pk_case"#),
+            vec![vec![Value::Null, Value::Int64(1)]]
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                r#"INSERT INTO pk_case ("Id", "id") VALUES (1, NULL)"#,
+            )
+            .is_err(),
+            "{storage:?}: primary key column \"id\" must remain NOT NULL"
+        );
+    }
+}

@@ -86,7 +86,7 @@ impl Operator for FilterProjectOp<'_> {
                 return Ok(None);
             };
             self.batches += 1;
-            let mut sel = select(self.plan.residual.as_ref(), &batch, &layout);
+            let mut sel = select(self.plan.residual.as_ref(), &batch, &layout)?;
             if sel.is_empty() {
                 continue;
             }
@@ -240,7 +240,7 @@ impl Operator for TopKOp<'_> {
         while let Some(batch) = next_input(&mut self.input)? {
             crate::budget::check_cancel()?;
             self.batches += 1;
-            let sel = select(self.plan.residual.as_ref(), &batch, &layout);
+            let sel = select(self.plan.residual.as_ref(), &batch, &layout)?;
             profile::count(Counter::SortRows, sel.len() as u64);
             // The first key as integers, for the bound below.
             let first = &batch.columns[sort_cols[0].0];
@@ -417,7 +417,7 @@ impl Operator for SortOp<'_> {
             // The sort keeps its whole input.
             crate::budget::charge_batch(&batch);
             crate::budget::check()?;
-            let sel = select(self.plan.residual.as_ref(), &batch, &layout);
+            let sel = select(self.plan.residual.as_ref(), &batch, &layout)?;
             profile::count(Counter::SortRows, sel.len() as u64);
             acc = match std::mem::replace(&mut acc, Acc::Empty) {
                 Acc::Empty => Acc::One(batch, sel),

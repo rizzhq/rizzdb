@@ -82,8 +82,12 @@ impl LikePattern {
     }
 
     /// Whether `text` matches this pattern.
+    ///
+    /// Cooperatively polls [`crate::check_query_cancel`] during long wildcard matches; callers
+    /// inside a query-control scope should check [`crate::check_query_cancel`] to propagate
+    /// cancellation errors rather than treating an aborted match as `false`.
     pub fn matches(&self, text: &str) -> bool {
-        self.matches_with_cancel(text, &mut || Ok(()))
+        self.matches_with_cancel(text, &mut crate::check_query_cancel)
             .unwrap_or(false)
     }
 
@@ -120,32 +124,56 @@ impl LikePattern {
     }
 }
 
-fn match_token_segment_at(seg: &[LikeToken], text: &str) -> Option<usize> {
+fn match_token_segment_at(
+    seg: &[LikeToken],
+    text: &str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+    ops: &mut usize,
+) -> Result<Option<usize>> {
     let mut off = 0usize;
     for tok in seg {
-        let ch = text[off..].chars().next()?;
+        *ops += 1;
+        if *ops >= 4096 {
+            *ops = 0;
+            check_cancel()?;
+        }
+        let Some(ch) = text[off..].chars().next() else {
+            return Ok(None);
+        };
         match tok {
             LikeToken::One => {}
             LikeToken::Char(c) if *c == ch => {}
-            _ => return None,
+            _ => return Ok(None),
         }
         off += ch.len_utf8();
     }
-    Some(off)
+    Ok(Some(off))
 }
 
-fn strip_token_segment_suffix<'a>(seg: &[LikeToken], text: &'a str) -> Option<&'a str> {
+fn strip_token_segment_suffix<'a>(
+    seg: &[LikeToken],
+    text: &'a str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+    ops: &mut usize,
+) -> Result<Option<&'a str>> {
     let mut end = text.len();
     for tok in seg.iter().rev() {
-        let ch = text[..end].chars().next_back()?;
+        *ops += 1;
+        if *ops >= 4096 {
+            *ops = 0;
+            check_cancel()?;
+        }
+        let Some(ch) = text[..end].chars().next_back() else {
+            return Ok(None);
+        };
         match tok {
             LikeToken::One => {}
             LikeToken::Char(c) if *c == ch => {}
-            _ => return None,
+            _ => return Ok(None),
         }
         end -= ch.len_utf8();
     }
-    Some(&text[..end])
+    Ok(Some(&text[..end]))
 }
 
 /// Finds the leftmost match of a `%`-free segment `seg` inside `text` and returns the byte offset
@@ -216,6 +244,22 @@ fn find_token_segment(
         return Ok(Some(after));
     }
 
+    // Both endpoints of `core` are literal characters (leading/trailing `_` were stripped).
+    // Reject immediately in O(N) if either endpoint character is absent from the searchable slice.
+    let search_slice = &text.as_bytes()[start_byte..max_end];
+    if let Some(LikeToken::Char(first_ch)) = core.first() {
+        let mut buf = [0u8; 4];
+        if find_bytes(search_slice, first_ch.encode_utf8(&mut buf).as_bytes()).is_none() {
+            return Ok(None);
+        }
+    }
+    if let Some(LikeToken::Char(last_ch)) = core.last() {
+        let mut buf = [0u8; 4];
+        if find_bytes(search_slice, last_ch.encode_utf8(&mut buf).as_bytes()).is_none() {
+            return Ok(None);
+        }
+    }
+
     // General internal-`_` segment: anchor on the longest literal run in `core` and poll cancel.
     let mut best_run_start = 0usize;
     let mut best_run_end = 0usize;
@@ -226,7 +270,7 @@ fn find_token_segment(
             while run_end < core.len() && matches!(core[run_end], LikeToken::Char(_)) {
                 run_end += 1;
             }
-            if run_end - run_start >= best_run_end - best_run_start {
+            if run_end - run_start > best_run_end - best_run_start {
                 best_run_start = run_start;
                 best_run_end = run_end;
             }
@@ -242,11 +286,12 @@ fn find_token_segment(
         }
     }
     let prefix_chars = best_run_start;
-    let mut steps = 0usize;
+    let mut ops = 0usize;
     let mut search_from = start_byte;
     while search_from < max_end {
-        steps += 1;
-        if (steps & 1023) == 0 {
+        ops += 1;
+        if ops >= 4096 {
+            ops = 0;
             check_cancel()?;
         }
         let Some(rel) = find_bytes(&text.as_bytes()[search_from..max_end], anchor.as_bytes())
@@ -258,6 +303,11 @@ fn find_token_segment(
         let mut cand = anchor_byte;
         let mut ok = true;
         for _ in 0..prefix_chars {
+            ops += 1;
+            if ops >= 4096 {
+                ops = 0;
+                check_cancel()?;
+            }
             if cand <= start_byte {
                 ok = false;
                 break;
@@ -268,7 +318,10 @@ fn find_token_segment(
             };
             cand -= ch.len_utf8();
         }
-        if ok && let Some(core_len) = match_token_segment_at(core, &text[cand..max_end]) {
+        if ok
+            && let Some(core_len) =
+                match_token_segment_at(core, &text[cand..max_end], check_cancel, &mut ops)?
+        {
             let mut after = cand + core_len;
             for _ in 0..trail_ones {
                 let Some(ch) = text[after..].chars().next() else {
@@ -289,16 +342,21 @@ fn match_tokens_cancellable(
     text: &str,
     check_cancel: &mut dyn FnMut() -> Result<()>,
 ) -> Result<bool> {
+    let mut ops = 0usize;
     let mut segments: Vec<&[LikeToken]> = p.split(|t| *t == LikeToken::Any).collect();
     if segments.len() == 1 {
-        return Ok(match_token_segment_at(segments[0], text) == Some(text.len()));
+        return Ok(
+            match_token_segment_at(segments[0], text, check_cancel, &mut ops)? == Some(text.len()),
+        );
     }
     let prefix = segments.remove(0);
     let suffix = segments.pop().expect("at least 2 segments");
-    let Some(prefix_len) = match_token_segment_at(prefix, text) else {
+    let Some(prefix_len) = match_token_segment_at(prefix, text, check_cancel, &mut ops)? else {
         return Ok(false);
     };
-    let Some(mut rest) = strip_token_segment_suffix(suffix, &text[prefix_len..]) else {
+    let Some(mut rest) =
+        strip_token_segment_suffix(suffix, &text[prefix_len..], check_cancel, &mut ops)?
+    else {
         return Ok(false);
     };
     for seg in segments {
@@ -361,12 +419,30 @@ impl TextFilter {
         self.pattern.matches(s) ^ self.negated
     }
 
+    /// Like [`TextFilter::matches_str`], propagating cooperative query cancellation errors.
+    #[inline]
+    pub fn try_matches_str(&self, s: &str) -> Result<bool> {
+        Ok(self
+            .pattern
+            .matches_with_cancel(s, &mut crate::check_query_cancel)?
+            ^ self.negated)
+    }
+
     /// Whether `value` satisfies this predicate (`Null` never matches).
     #[inline]
     pub fn matches(&self, value: &Value) -> bool {
         match value {
             Value::Text(s) => self.matches_str(s),
             _ => false,
+        }
+    }
+
+    /// Like [`TextFilter::matches`], propagating cooperative query cancellation errors.
+    #[inline]
+    pub fn try_matches(&self, value: &Value) -> Result<bool> {
+        match value {
+            Value::Text(s) => self.try_matches_str(s),
+            _ => Ok(false),
         }
     }
 
@@ -602,10 +678,13 @@ mod tests {
         let pat = LikePattern::new(&format!("_%{}b", "a".repeat(100_000)));
         assert!(!pat.matches(&hay));
         assert!(pat.matches(&format!("x{}b", "a".repeat(100_000))));
-        // Internal `_` segment polls cancellation cleanly.
-        let pat_internal = LikePattern::new(&format!("%{}b%", "aa_".repeat(32)));
+        // Internal `_` segment rejects in O(N) when endpoint literal is absent, and polls
+        // cancellation cleanly when endpoints exist and the search enters the candidate loop.
+        let pat_internal = LikePattern::new(&format!("%{}b_%", "aa_".repeat(32)));
+        assert!(!pat_internal.matches(&hay));
+        let hay_with_bc = format!("{hay}bc");
         let mut calls = 0usize;
-        let res = pat_internal.matches_with_cancel(&hay, &mut || {
+        let res = pat_internal.matches_with_cancel(&hay_with_bc, &mut || {
             calls += 1;
             if calls >= 2 {
                 return Err(Error::QueryCancelled {

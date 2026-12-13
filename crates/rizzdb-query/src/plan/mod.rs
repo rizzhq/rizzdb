@@ -352,6 +352,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
         &bound,
         query.force,
     ));
+    crate::budget::check_cancel()?;
     plan_from_optimized(reader, table, def, bound, &logical, query.force)
 }
 
@@ -363,6 +364,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
 /// or a standalone [`LogicalPlan::Empty`] with no base table.
 pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan> {
     let optimized = optimize(logical.clone());
+    crate::budget::check_cancel()?;
     let mut node = &optimized;
     let mut limit = None;
     let mut order_by = Vec::new();

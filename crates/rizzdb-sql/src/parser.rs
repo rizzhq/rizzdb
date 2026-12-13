@@ -1863,10 +1863,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RParen)?;
             for pk_col in &primary_key {
-                if let Some(col) = columns
-                    .iter_mut()
-                    .find(|c| c.name.eq_ignore_ascii_case(pk_col))
-                {
+                if let Some(col) = columns.iter_mut().find(|c| c.name == *pk_col) {
                     col.nullable = false;
                 }
             }

@@ -909,8 +909,8 @@ fn write_bitmap(out: &mut Vec<u8>, bm: &RoaringBitmap) -> Result<()> {
 fn read_bitmap(r: &mut SliceReader<'_>) -> Result<RoaringBitmap> {
     let len = r.u32()? as usize;
     let slice = r.take(len)?;
-    RoaringBitmap::deserialize_from(slice)
-        .map_err(|e| corrupt(format!("corrupt roaring bitmap: {e}")))
+    crate::validate_and_deserialize_roaring(slice)
+        .map_err(|reason| corrupt(format!("corrupt roaring bitmap: {reason}")))
 }
 
 fn write_scalar(out: &mut Vec<u8>, val: &Value) -> Result<()> {
@@ -1272,5 +1272,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_roaring_rejects_empty_run_and_unsorted_or_duplicate_keys() {
+        // Craft the 23-byte portable Roaring bitmap accepted by roaring 0.10.12:
+        // cookie = 12347 | (2 << 16) (size=3, has_offsets=false), run_bitmap=[0x01],
+        // container 0: run container key=0, card_m1=0, n_runs=0 (empty run container),
+        // container 1: array key=1, card_m1=0, [5],
+        // container 2: array key=1 (duplicate key), card_m1=0, [3].
+        let mut bad_empty_run_and_dup = Vec::new();
+        bad_empty_run_and_dup.extend_from_slice(&(12_347u32 | (2u32 << 16)).to_le_bytes());
+        bad_empty_run_and_dup.push(0x01); // container 0 is run
+        bad_empty_run_and_dup.extend_from_slice(&0u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&0u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&1u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&0u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&1u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&0u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&0u16.to_le_bytes()); // n_runs = 0!
+        bad_empty_run_and_dup.extend_from_slice(&5u16.to_le_bytes());
+        bad_empty_run_and_dup.extend_from_slice(&3u16.to_le_bytes());
+        assert!(crate::validate_and_deserialize_roaring(&bad_empty_run_and_dup).is_err());
+
+        // Single empty run container (`n_runs = 0`).
+        let mut single_empty_run = Vec::new();
+        single_empty_run.extend_from_slice(&12_347u32.to_le_bytes()); // size=1
+        single_empty_run.push(0x01);
+        single_empty_run.extend_from_slice(&0u16.to_le_bytes());
+        single_empty_run.extend_from_slice(&0u16.to_le_bytes());
+        single_empty_run.extend_from_slice(&0u16.to_le_bytes()); // n_runs = 0
+        assert!(crate::validate_and_deserialize_roaring(&single_empty_run).is_err());
+
+        // Descending keys [1, 0] in cookie=12346 format.
+        let mut descending_keys = Vec::new();
+        descending_keys.extend_from_slice(&12_346u32.to_le_bytes());
+        descending_keys.extend_from_slice(&2u32.to_le_bytes());
+        descending_keys.extend_from_slice(&1u16.to_le_bytes());
+        descending_keys.extend_from_slice(&0u16.to_le_bytes());
+        descending_keys.extend_from_slice(&0u16.to_le_bytes());
+        descending_keys.extend_from_slice(&0u16.to_le_bytes());
+        descending_keys.extend_from_slice(&24u32.to_le_bytes());
+        descending_keys.extend_from_slice(&26u32.to_le_bytes());
+        descending_keys.extend_from_slice(&1u16.to_le_bytes());
+        descending_keys.extend_from_slice(&2u16.to_le_bytes());
+        assert!(crate::validate_and_deserialize_roaring(&descending_keys).is_err());
+
+        // Embed `bad_empty_run_and_dup` as `live_docs` inside a CRC-valid `.jbm` file and verify
+        // `JsonBitmapIndex::decode_with_ts` rejects it as StorageCorrupted.
+        let mut jbm = Vec::new();
+        jbm.extend_from_slice(b"RZJBM\0\0\x01");
+        jbm.extend_from_slice(&1u64.to_le_bytes()); // ts
+        jbm.extend_from_slice(&(bad_empty_run_and_dup.len() as u32).to_le_bytes());
+        jbm.extend_from_slice(&bad_empty_run_and_dup);
+        // Empty overflow_path_docs + 0 paths
+        let empty = RoaringBitmap::new();
+        let mut empty_buf = Vec::new();
+        empty.serialize_into(&mut empty_buf).unwrap();
+        jbm.extend_from_slice(&(empty_buf.len() as u32).to_le_bytes());
+        jbm.extend_from_slice(&empty_buf);
+        jbm.extend_from_slice(&0u32.to_le_bytes()); // path count = 0
+        let crc = rizzdb_log::crc32c(&jbm);
+        jbm.extend_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            JsonBitmapIndex::decode_with_ts(&jbm),
+            Err(Error::StorageCorrupted { .. })
+        ));
     }
 }

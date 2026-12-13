@@ -235,8 +235,10 @@ impl<R: Reader> Iterator for JsonBitmapBatchIter<'_, R> {
                 }
                 for tf in &self.plan.text_filters {
                     let v = fetched.columns[pos_of(tf.column)].get(r);
-                    if !tf.matches(&v) {
-                        continue 'row;
+                    match tf.try_matches(&v) {
+                        Ok(true) => {}
+                        Ok(false) => continue 'row,
+                        Err(e) => return Some(Err(e)),
                     }
                 }
                 for jf in &self.plan.json_filters {
@@ -812,6 +814,7 @@ pub(super) fn try_plan_json_subcol_scan(
         };
         if let Ok(logical) = binder::bind_select(&crate::reader::ReaderCatalog(reader), &probe) {
             let opt = optimize(logical);
+            crate::budget::check_cancel().ok()?;
             if let Ok(physical) = plan_logical(reader, &opt) {
                 match &physical.scan {
                     Scan::TableColumns { .. } => {}

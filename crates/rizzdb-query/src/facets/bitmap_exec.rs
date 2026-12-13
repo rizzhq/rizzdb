@@ -299,7 +299,7 @@ impl<'p> Counter<'p> {
         let plan = self.plan;
         self.rows += batch.len();
         let layout = Layout(&plan.needed);
-        let mut rows = select(plan.filter.as_ref(), batch, &layout);
+        let mut rows = select(plan.filter.as_ref(), batch, &layout)?;
         if let Some(set) = &plan.rows {
             rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
         }
