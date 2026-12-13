@@ -46,7 +46,7 @@ fresh session so it begins with clean context.
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
-| Testing guide | `docs/testing.md` | Test tiers, signal-vs-cost placement rules, warm/cold closeout time budgets, and fast-test guidelines |
+| Testing guide | `docs/testing.md` | Full testing architecture, rationale for each verification layer, CI workflows, reproduction, and test-writing checklist |
 | Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close. An engine defect or idea is an issue instead |
 | Independent review | `docs/reviews/YYYY-MM-DD-<reviewer>.md` | Periodic fresh-agent project assessment; triaged once via an appended `## Triage` section (`scripts/records.py review list`, [rules](reviews/README.md)) |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
@@ -131,13 +131,8 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
 - **Tests ([docs/testing.md](testing.md)):** new behaviour has a test; a defect's fix has a test in
-  the same commit. Follow [docs/testing.md](testing.md) for tier placement (`unit`/`fast`/`suite`/
-  `diff`/`slow`/`loom`), per-test budgets, and closeout time budgets (log budget drift via
-  `scripts/records.py suggest`). Randomized tests print their seed (`RIZZDB_SEED` reproduces it).
-  Timing tests use the simulated clock where they can. Add new integration tests as modules inside
-  an existing grouped binary (`tests/fast/main.rs`, `tests/diff/main.rs`, `tests/slow/main.rs`, or
-  `tests/suite/main.rs`) rather than creating new top-level `tests/*.rs` crates, unless the test
-  needs its own `#[global_allocator]` or standalone release differential binary.
+  the same commit. Follow [docs/testing.md](testing.md) for verification layers, deterministic
+  seeding (`RIZZDB_SEED=`), `SimVfs`/`SimClock`, and grouped integration binaries.
 - **Review:** once per issue, by a fresh agent that has not seen the author's reasoning, and
   only over code that touches concurrency, durability or recovery. An issue without such code
   has no review.
@@ -164,18 +159,15 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ## Definition of done
 
-- **Before every push** (fast local gate via `scripts/check-closeout.py --pre-push`): format,
-  `clippy --workspace --all-targets`, cached `cargo xtask check-disallowed`,
-  `scripts/records.py check`, and the `ci` profile excluding `rizzdb-bench`, as listed in
-  `AGENTS.md`. Run `clippy --workspace --lib --bins` and `cargo doc --workspace --no-deps`
-  locally too when changing public docs/API or `#[cfg(feature = "testing")]` (CI `fast` always
-  checks them).
-- **At issue close, once:** the full checks of `AGENTS.md` (`scripts/check-closeout.py` or
-  `nightly.yml`), plus a crash campaign (`scripts/crash-campaign.py`) when touching durability
-  or recovery.
+- **Before every push:** run `scripts/check-closeout.py --pre-push` (1:1 parity with push
+  `ci.yml` `fast`; see [docs/testing.md](testing.md)).
+- **At issue close, once:** run `scripts/check-closeout.py --pre-push` plus any relevant deep
+  checks (`--differentials`, `scripts/check-closeout.py`, or `gh workflow run nightly.yml`), and a
+  crash campaign (`scripts/crash-campaign.py`) when touching durability or recovery.
 - **At milestone close:** a green full `nightly.yml` run on the milestone-closing commit (covering
-  `full`, `lsm-tiny`, `differentials`, `storage-column`, `fuzz-smoke`, `pg-drivers`, and
-  `macos-smoke`) before closing the milestone (`scripts/records.py milestone close MS-NNNN`).
+  `build-artifacts`, `full`, `lsm-tiny`, `differentials`, `storage-column`, `fuzz-smoke`,
+  `pg-drivers`, `pg-compat`, `orm-compat`, and `macos-smoke`) before closing the milestone
+  (`scripts/records.py milestone close MS-NNNN`).
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.

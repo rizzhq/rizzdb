@@ -1,11 +1,12 @@
 ---
 id: ISS-j2c4
 title: "Rewrite docs/testing.md as a complete system-first testing guide and deduplicate AGENTS.md / process docs"
-status: planned
+status: done
 priority: P1
 milestone: MS-0030
 depends: [ISS-5xaz, ISS-d78s]
 created: 2026-12-13
+closed: 2026-12-13
 ---
 
 # ISS-j2c4 — Rewrite docs/testing.md as a complete system-first testing guide and deduplicate AGENTS.md / process docs
@@ -60,3 +61,28 @@ duplication:
    needed):** remove duplicated command lists and deleted flags (`--changed`, `--nightly-smoke`,
    `--check-junit`, `--from`), keeping `AGENTS.md` short and pointing to `docs/testing.md` as the
    single source of truth.
+
+## Outcome
+
+Delivered as specified:
+
+- Rewrote `docs/testing.md` as a complete, system-first testing architecture guide covering:
+  1. Database testing philosophy and the 4 core principles (determinism, independent oracles,
+     fast-vs-deep verification, strict `testing`/`verify` feature isolation);
+  2. Shared foundations (`SimVfs` + `SimClock`, `tests/seed`, `tests/model`, `testing`/`verify`
+     gates, unified `dev`/`test` Cargo profile);
+  3. Complete 5-layer verification map (unit / `tests/fast` / `tests/suite` / `slt` / static
+     lints; multi-storage & model differentials / `sql_oracle_harness` / `release` vs.
+     `release-checked` / `lsm-tiny` / `storage-column`; `loom` vs. `shuttle` / standalone
+     custom-allocator `#[global_allocator]` memory-bound binaries / `tests/slow` + `crash-campaign`;
+     `fuzz/` 9 targets + corpus + `fuzz-smoke.py`; live PG 19 / SQLancer / Hermitage + Elle /
+     `pg_isolation` / real PG drivers / ORM suites / `macos-smoke`);
+  4. Full `.github/workflows/` table, `nightly.yml` `build-artifacts` sharing, everyday commands,
+     reproduction/debugging guide, and a concise 8-point test-writing checklist at the end.
+- Slimmed `AGENTS.md` (`132 -> 86` lines) and deduplicated `docs/development-process.md`, removing
+  all duplicated command blocks and deleted flags (`--changed`, `--nightly-smoke`, `--check-junit`,
+  `--from`, `--fast`) so `docs/testing.md` is the single source of truth.
+- **Verification:** `rg` confirmed zero stale flags across `AGENTS.md`, `docs/testing.md`,
+  `docs/development-process.md`, `README.md`, and `.claude/`; `scripts/records.py check` (`450 ok`)
+  and `cargo xtask check-disallowed` (all rules + 908-file reference check) green.
+

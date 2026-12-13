@@ -1,134 +1,167 @@
-# Testing Guide & Verification Budgets
+# Testing Architecture & Verification Guide
 
-RizzDB tests are organized by **signal-to-cost ratio**: fast deterministic checks run on every
-push, while heavy randomized oracles, exhaustive crash loops, concurrency stress, and multi-profile
-matrices run in the full closeout and nightly CI. Every new test must be written with its target
-tier's time budget in mind.
+RizzDB is a transactional and analytical database engine with custom WAL recovery, LSM and column
+storage, MVCC/SSI concurrency control, secondary indexes (ordered, bitmap, FTS, JSON), SQL
+planning/execution, and a PostgreSQL wire server. The hardest defects in a database engine—silent
+data loss after a crash, compaction corruption, isolation anomalies, row/column/index divergence,
+unbounded decoder allocations, and real-client protocol mismatches—are rarely caught by ordinary
+unit tests alone.
 
-## 1. Test Tiers & Placement Matrix
+This document explains the **entire** verification system, **why** each layer exists, how the
+pieces fit together across local runs and CI, and how to add or debug tests.
 
-Choose the cheapest tier that provides the needed confidence. Do not place multi-second sweeps in
-the fast tier when a small deterministic case gives the same fast regression signal and the heavy
-oracle belongs in `diff`/`slow`.
+---
 
-| Tier | Where it lives | When it runs | Per-test budget | What belongs here |
-| --- | --- | --- | --- | --- |
-| **Unit** | `#[cfg(test)]` in `crates/*/src/` | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 50 ms`, soft cap `< 1 s` | Pure logic, codec/format round-trips, edge cases, error paths, parser/planner/kernel unit invariants |
-| **Fast integration** | `tests/fast/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 200 ms`, warn `1 s`, hard fail `5 s` | Subsystem integration over `SimVfs` + simulated clock, recovery rules, index/LSM contracts on small synthetic datasets |
-| **End-to-end suite** | `tests/suite/` (grouped binary) | `--pre-push`, `--fast`, `ci.yml`, `nightly.yml` | Typical `< 500 ms`, warn `1 s`, hard fail `5 s` | Public facade, SQL, pgwire, HTTP/demo/OTel/events lifecycles using minimal synthetic schemas/fixtures |
-| **Differential & oracle** | `tests/diff/` (grouped binary), unit `mod diff` (`test(/::diff::/)`), and custom-allocator `rizzdb-txn::column_scan` (`[profile.differentials]`) | Full `check-closeout.py`, `nightly.yml` (`full` + `differentials`) | Multi-second OK | Multi-storage (`lsm`/`column`) randomized oracles, model-vs-engine equivalence sweeps, shadow workload oracle, release differential checks |
-| **Slow / stress / exhaustive** | `tests/slow/`, `mod slow`, or `slow_` prefix | Full `check-closeout.py`, `nightly.yml` (`full`, `lsm-tiny`, `storage-column`) | Multi-second OK | Exhaustive crash-at-every-operation loops, full-buffer bit-flip proptests, high-thread OS races, large-scale/memory-bound checks |
-| **Loom** | `loom_*` unit tests (`--cfg loom --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Atomic publication, lock-free handoff, and reader-exclusion state-space models (`rizzdb-log`, `rizzdb-txn`, `rizzdb-lsm`, `rizzdb-index`) |
-| **Shuttle** | `shuttle_*` unit tests (`--cfg shuttle --release`) | Full `check-closeout.py`, `nightly.yml` | Multi-second OK | Deterministic PCT scheduling directly over production `EngineInner` + `SimVfs` (MVCC FCW/GC, direct `bulk_load`, online `backup`, `DROP INDEX` vs. compaction, `Engine::close`) |
-| **Crash campaign** | `scripts/crash-campaign.py` | At issue close when touching durability/recovery, `crash-campaign.yml` | Minutes | Randomized multi-seed crash/restart/fault-injection campaigns |
-| **Live PG 19 compat** | `scripts/verify-pg-compat.py` | On demand & `nightly.yml` (`pg-compat`) | `< 1 min` | Curated `pg_regress` (32 files incl. Tiny TPC-H) differential, seed-reproducible TLP/NoREC/DQE + 4-way (`PG19`/`row`/`row+idx`/`column+idx`), `SQLsmith`, Hermitage + Elle + `pg_isolation` (7 specs), and `pgwire` binary/`25P02`/`SQLSTATE` parity against live PostgreSQL 19 |
+## 1. Philosophy: Four Guiding Principles
 
-### Multi-storage oracle rule
-When a test checks the same randomized oracle across `reference`, `lsm`, and `column`:
-- Keep one fast deterministic or `reference`-storage case in the `ci` profile for immediate push
-  feedback.
-- Keep the expensive `lsm` and `column` sweeps in `tests/diff/` (covered by `default`,
-  `[profile.differentials]`, `RIZZDB_STORAGE=column`, and `nightly.yml`) rather than running all
-  three storages on every push.
+1. **Determinism before real disks and wall clocks:** Most subsystem and recovery tests run over an
+   in-memory virtual filesystem (`SimVfs`) and simulated clock (`SimClock`) with explicit
+   `RIZZDB_SEED=<seed>` seeding. Fault injection (torn writes, crash-at-every-operation, I/O
+   errors) executes in milliseconds and reproduces deterministically from a single printed seed.
+2. **Independent oracles instead of self-referential assertions:** Rather than testing the engine
+   only against hand-picked examples, RizzDB cross-checks behavior against independent reference
+   models (`tests/model`), across storage engines (`reference` vs. `lsm` vs. `column`), across
+   query equivalences (SQLancer TLP/NoREC/DQE), and against a live PostgreSQL 19 server and real
+   drivers/ORMs.
+3. **Two-speed verification (Fast push gate vs. Deep nightly matrix):** Everyday iteration and push
+   CI stay fast and cheap in `dev` (`debug = 0`) with bounded randomized sampling and native
+   `nextest` timeouts. Expensive multi-storage oracles, exhaustive crash loops, concurrency model
+   checkers, fuzz smoke, live PostgreSQL 19 compatibility, and macOS smoke run in `nightly.yml`.
+4. **Strict production/test feature isolation:** Fault-injection hooks, verification probes, and
+   storage overrides (`RIZZDB_STORAGE`, `RIZZDB_LSM_TINY`) live behind opt-in `testing` / `verify`
+   Cargo features. Production and benchmark measurement builds never compile test machinery.
 
-## 2. Target Time Budgets & Regression Guardrail
+---
 
-Budgets are anchored to a **2-vCPU cloud devbox with `mold`** (faster on 4+ vCPU laptops and GitHub
-Actions runners with `rust-cache` + `mold`):
+## 2. Shared Foundations
 
-| Gate | Command | Warm target | Cold target (2 vCPU) | What it verifies |
-| --- | --- | --- | --- | --- |
-| **Changed-only (local)** | `scripts/check-closeout.py --changed` | **1–30 s** (crate-dependent) | — | Affected crates vs `origin/main` (`--base REF`) via `cargo metadata` reverse-deps (`fmt`, `records`, cached `xtask`, scoped `clippy` + `nextest (ci)`, plus `check-scripts.py` if `scripts/` changed; falls back to full `--pre-push` on root config edits) |
-| **Pre-push** | `scripts/check-closeout.py --pre-push` | **≤ 75 s** | **≤ 5.5 min** (`330 s`) | `fmt`, `records check`, cached `xtask`, `clippy --all-targets`, `nextest (ci)` |
-| **Fast closeout** | `scripts/check-closeout.py --fast` | **≤ 85 s** | **≤ 7.5 min** (`450 s`) | All CI `fast` Rust checks + `--no-default-features` + `doctests` + `nextest (ci)` |
-| **CI fast job** | `.github/workflows/ci.yml` (`fast`) | — | **≤ 2 min** (4 vCPU + cache + `mold`) | Hosted fast gate on every push to `main` + JUnit timing budget check |
-| **Full closeout** | `scripts/check-closeout.py` / `nightly.yml` | No hard local cap | — | Full uncapped matrix: per-crate checks, `rustdoc --all-features`, `loom`, `check-bench-plain`, `clippy --release`, `nextest --workspace` (`--cargo-profile release-checked` in `nightly.yml` `full`/`lsm-tiny`/`storage-column`), release differentials, `lsm-tiny`, `storage-column` |
+| Component | Location | Why it exists |
+| --- | --- | --- |
+| **`SimVfs` & `SimClock`** | `crates/rizzdb-base`, `crates/rizzdb-log` | Virtualizes file I/O, `fsync`, crash cut points, torn writes, and time so recovery/timeout tests run in milliseconds without OS flake. |
+| **Deterministic seeding** | `tests/seed/` (`rizzdb-seed`) | Provides `for_each_seed`, `history_seeds`, and `proptest_config()`. Honors `RIZZDB_SEED=<seed>` for exact reproduction, and `RIZZDB_SEED_CAP` / `PROPTEST_CASES` to bound push-CI repetitions while keeping `fixed_seeds` and uncapped nightly sweeps. |
+| **Reference DB model** | `tests/model/` (`rizzdb-model`) | Simple sequential in-memory reference model implementing table/MVCC/transaction semantics as an independent oracle for randomized history and recovery tests. |
+| **`testing` / `verify` feature gates** | `crates/rizzdb-{index,log,lsm,txn,query,bench}/Cargo.toml` | Self-`dev-dependencies` enable `testing` (or `verify` on `rizzdb-bench`) only for tests. `cargo clippy --workspace --lib --bins`, `cargo check -p rizzdb --no-default-features`, and `scripts/check-bench-plain.py` prove production and benchmark binaries compile and run cleanly with `testing: off`. |
+| **Unified `dev` / `test` profile** | `Cargo.toml` (`[profile.dev]`) | Sets `debug = 0` (panic/assert locations remain exact via `#[track_caller]`) and `opt-level = 0` on large third-party crates (`rustls`, `ring`, `zerocopy`, `proptest`, `ureq`), keeping `opt-level = 2` only on hot runtime/lexer crates (`roaring`, `crc-fast`, `rand_chacha`, `chacha20`, `serde_json`, `proc-macro2`, `xtask`). Keeping `[profile.test]` identical to `[profile.dev]` avoids double-compiling workspace crates across `doctests` and `nextest`. |
 
-On 2-vCPU cloud devboxes where the harness enforces a `600 s` per-command wall-clock cap, uncapped
-debug `cargo nextest run --workspace` (`~18–20 min`) exceeds a single command budget. Run
-`scripts/check-closeout.py --fast` and `scripts/check-closeout.py --differentials` (plus targeted
-`loom` or per-package `nextest` sweeps as needed) locally, and delegate the full uncapped
-`full`/`lsm-tiny`/`storage-column` matrices to hosted 4-vCPU `gh workflow run nightly.yml` (or
-resume local `scripts/check-closeout.py --from STEP`). On minimal cloud workspaces, ensure any
-preinstalled Rust/tooling directory (e.g., where `cargo-nextest` or `mold` is installed) is on
-`PATH`, set a writable `UV_CACHE_DIR` (e.g., `/tmp/uv-cache`) if the default cache is read-only,
-and always run `--profile ci` with the bounded push limits (`PROPTEST_CASES=32 RIZZDB_SEED_CAP=1`,
-as set by `scripts/check-closeout.py`) without concurrent heavy recovery tests so CPU contention
-does not trip the `5 s` per-test slow-timeout.
+---
 
-### Fast-tier randomized sampling vs. full sweeps
-- On the fast push gate (`scripts/check-closeout.py --pre-push` / `--fast` and `.github/workflows/ci.yml`),
-  `nextest (ci)` defaults to `PROPTEST_CASES=32` and `RIZZDB_SEED_CAP=1` (unless explicitly overridden
-  by the caller). Every property test and `rizzdb_seed::for_each_seed` / `history_seeds` test still
-  executes fresh randomized histories plus all `fixed_seeds`, without burning push latency on 256-case
-  repetitions.
-- Full `cargo nextest run --workspace`, full `scripts/check-closeout.py`, and `nightly.yml` run
-  **uncapped** (full 256 proptest cases, full seed counts, and every excluded `diff`/`slow` test).
-- `RIZZDB_SEED=<seed>` always takes precedence over `RIZZDB_SEED_CAP` for exact reproduction.
+## 3. Complete Map of Verification Layers
 
-### Automated guardrails & drift rule
-Verification times naturally creep upward as features and tests accumulate. Three automated layers
-prevent silent drift:
-1. **Per-test hard brake (`.config/nextest.toml` `[profile.ci]`):** `slow-timeout` warns at **`1 s`**
-   and terminates/fails any test at **`5 s`**, writing `target/nextest/ci/junit.xml` on every run.
-2. **Actionable post-run report (`scripts/check-closeout.py`):** after every `--changed`,
-   `--pre-push`, or `--fast` run, `check-closeout.py` reads `target/nextest/ci/junit.xml` and lists
-   every test `>= 1.0 s` with actionable next steps (optimize fixture, split, or move to
-   `tests/diff` / `tests/slow`), alongside the warm/cold total wall-time budget notice.
-3. **CI aggregate guardrail (`.github/workflows/ci.yml`):** `scripts/check-closeout.py --check-junit`
-   posts the Top 10 slowest tests to `$GITHUB_STEP_SUMMARY`, emits `::warning::` on tests `>= 1.0 s`
-   or CPU-slot sum `> 110 s`, and **fails CI** if total CPU-slot sum exceeds `160 s`.
+### Layer 1 — Fast Tier (Every Push & Local Pre-Push)
+Runs via `.config/nextest.toml` `[profile.ci]` (`slow-timeout`: warn at `1 s`, terminate at `5 s`),
+with `PROPTEST_CASES=32` and `RIZZDB_SEED_CAP=1`.
 
-**Treat budget drift as actionable friction:** whenever a local closeout run exceeds its target
-budget, new tests `>= 1.0 s` appear in `ci`, or cold build time noticeably regresses, fix them if
-they came from your change, or **log existing drift via `scripts/records.py suggest ISS-XXXX "..."`**
-(with measured time and top culprit).
+| Suite | Location | What it covers & why |
+| --- | --- | --- |
+| **Unit tests** | `#[cfg(test)]` in `crates/*/src/` | Pure logic, binary codec round-trips, corruption rejection, planner/expression/type invariants, and white-box internals. |
+| **Fast integration** | `crates/*/tests/fast/` | Grouped subsystem integration binaries over `SimVfs` + `SimClock` (recovery, WAL/manifest rules, LSM/index contracts, SQL execution). |
+| **End-to-end suite** | `crates/*/tests/suite/` | Public `rizzdb` facade, `pgwire` protocol, `rizzdb-server`, `rizzdb-demo-shop` HTTP/OTel/admin lifecycles on minimal synthetic fixtures. |
+| **SQL Logic Tests (SLT)** | `crates/rizzdb-query/tests/slt/` | Declarative `.slt` SQL conformance scripts executed inside `rizzdb-query::fast` for broad SQL edge-case coverage with minimal boilerplate. |
+| **Static & contract lints** | `tools/xtask`, `scripts/records.py`, `scripts/check-scripts.py` | Enforces `rustfmt`, `clippy -D warnings` (both `--all-targets` and `--lib --bins`), `rustdoc -D warnings`, Rust-token source lints (`unsafe`, lock ranks, `testing` gates, dependency direction), record integrity, and Python/shell lints. |
 
-## 3. Writing Fast, High-Signal Tests
+**Why grouped binaries?** In Rust, each top-level `tests/*.rs` file compiles and links as a
+separate binary. Grouping integration modules under `tests/fast/main.rs`, `tests/suite/main.rs`,
+`tests/diff/main.rs`, and `tests/slow/main.rs` keeps link times small and lets push CI pass explicit
+`--test` targets (`fast`, `suite`, `sim_pages`, `block_charge`) so Cargo never compiles or links
+the skipped `diff`, `slow`, or `column_scan` binaries on push.
 
-1. **Use grouped integration binaries — never add top-level `tests/*.rs` files** unless the test
-   requires its own `#[global_allocator]` or standalone release differential binary. Each extra
-   top-level binary adds a full link unit to every `nextest` run.
-2. **Keep `[profile.dev]` and `[profile.test]` unified (`Cargo.toml`):** `[profile.dev]` sets
-   `debug = 0` (inherited by `[profile.test]`; panic/assert `file:line:col` still reports via
-   `#[track_caller]`, and `CARGO_PROFILE_DEV_DEBUG=line-tables-only` restores DWARF on demand),
-   leaves large cold-path dependencies at `opt-level = 0`, and keeps `opt-level = 2` only on the
-   small runtime/lexer hot crates (`roaring`, `crc-fast`, `rand_chacha`, `chacha20`, `serde_json`,
-   `proc-macro2`, `xtask`). Do not diverge `[profile.test]` from `[profile.dev]`, or cold runs
-   (`doctests` + `nextest`) will compile workspace crates twice.
-3. **Prefer `SimVfs` and simulated time over real disks and wall-clock sleeps:** deterministic
-   simulation runs in milliseconds and reproduces with `RIZZDB_SEED=<seed>`. When a test must use
-   real disk (`StdVfs`), pass `DatabaseConfig::embedded()` instead of `DatabaseConfig::default()`
-   to avoid 64 MiB WAL preallocation.
-4. **Right-size test inputs:** use small synthetic row counts, small memtable/segment sizes, and
-   minimal fixtures (`Scale::Tiny` in `rizzdb-demo-shop`) in unit/`fast`/`suite` tests. Never seed
-   a full demo or benchmark catalog inside a fast-tier test when a small fixture tests the same
-   code path.
-5. **Use `rizzdb_seed` helpers for randomized tests:** use `rizzdb_seed::for_each_seed` /
-   `history_seeds` and `rizzdb_seed::proptest_config()` so tests automatically respect
-   `RIZZDB_SEED` reproduction and fast-tier `RIZZDB_SEED_CAP` / `PROPTEST_CASES` sampling.
-6. **Keep Python script tests (`scripts/tests/`) fast and in-process:** call `module.main(argv)`
-   in-process with `unittest.mock` / `redirect_stdout` instead of spawning Python subprocesses per
-   case, and keep subprocess/HTTP integration checks to the minimal smoke case (using
-   `poll_interval=0.005` on test HTTP servers). `scripts/check-scripts.py` flags modules `>= 1.0 s`.
-7. **Check your test's runtime before pushing:** run the new test with `cargo nextest run <test>`
-   and verify it finishes well under `1 s` if it lands in the `ci` profile. If it legitimately
-   needs multi-second work, put it in `tests/diff/` or `tests/slow/` (or prefix `slow_` / `mod
-   slow`) from the start instead of letting it slow down every push.
-8. **Use a fast linker locally when available:** `scripts/check-closeout.py` automatically enables
-   `mold` or `lld` on Linux `x86_64` if installed and `RUSTFLAGS` is unset (never hardcode a linker
-   in `.cargo/config.toml`).
+### Layer 2 — Oracles, Differentials & Storage-Mode Matrices (Nightly & Closeout)
 
-## 4. Finding Slow Tests
+| Suite | Location | What it covers & why |
+| --- | --- | --- |
+| **Multi-storage & model differentials** | `crates/*/tests/diff/`, unit `mod diff`, `crates/rizzdb-query/tests/sql_oracle_harness/` | Randomized operation histories and SQL queries compared across `reference`, `lsm`, `column`, and `rizzdb-model`. Catches subtle divergence between storage layouts, index fast-paths, and full scans. |
+| **Release differentials (`[profile.differentials]`)** | `scripts/check-closeout.py --differentials` (`nightly.yml` `differentials`) | Runs `tests/diff/`, `rizzdb-txn::column_scan`, and unit `mod diff` under `--release` (`debug_assertions` compiled out) so correctness is proven purely by end-to-end oracles without relying on debug assertions. |
+| **Full uncapped `release-checked` suite** | `nightly.yml` (`full`, `lsm-tiny`, `storage-column`) | Runs the entire workspace uncapped (full 256 proptest cases, all seeds, `tests/diff/`, `tests/slow/`) under `--cargo-profile release-checked` (`opt-level = 3`, `debug-assertions = true`, `overflow-checks = true`) — giving release execution speed while keeping every internal invariant active. `lsm-tiny` (`RIZZDB_LSM_TINY=1`) forces aggressive 4 KiB memtable flushes and L0 compactions; `storage-column` (`RIZZDB_STORAGE=column`) flips default table storage to column-primary across all storage-dependent crates. |
 
-Both `default` and `ci` profiles write JUnit timing files (`target/nextest/<profile>/junit.xml`).
-To inspect the slowest tests in the `ci` profile:
+### Layer 3 — Concurrency, Crash Recovery & Memory Bounds
+
+| Suite | Location | What it covers & why |
+| --- | --- | --- |
+| **Loom** | `loom_*` in `rizzdb-{log,txn,lsm,index}` (`--cfg loom --release`) | Exhaustively explores thread interleavings of small atomic/lock-free state machines (publication, handoffs, reader exclusion) where OS thread tests would miss rare reorderings. |
+| **Shuttle** | `shuttle_*` in `rizzdb-txn` (`--cfg shuttle --release`) | Runs deterministic probabilistic concurrency testing (PCT) schedules directly over production `EngineInner` + `SimVfs` (MVCC FCW/GC, `bulk_load`, online `backup`, `DROP INDEX` vs. compaction, `Engine::close`). Prefer Shuttle over sleep-based OS-thread tests for engine-level concurrency. |
+| **Custom-allocator memory bounds** | Top-level `backfill_memory.rs`, `capture_bound.rs`, `block_charge.rs`, `sim_pages.rs`, `column_scan.rs` | Standalone binaries that install `stats_alloc` as `#[global_allocator]` to prove strict bounded-memory invariants (cannot share a binary with other tests because Rust allows only one global allocator per binary). |
+| **Exhaustive crash & stress tests** | `crates/*/tests/slow/`, `mod slow`, `slow_*`, `scripts/crash-campaign.py` (`crash-campaign.yml`) | Crash-at-every-operation loops, bit-flip sweeps, and 300-run multi-seed crash/restart campaigns (`rizzdb-experiment crash`) across `reference`/`lsm`/`column` with `Async` commits and backup streams enabled. |
+
+### Layer 4 — Wire & On-Disk Decoders (Fuzz Corpus & Smoke)
+
+| Suite | Location | What it covers & why |
+| --- | --- | --- |
+| **Decoder fuzz targets & corpus** | `fuzz/` (9 `cargo-fuzz` targets + committed `fuzz/corpus/`) and `scripts/fuzz-smoke.py` | Covers `sql_frontend`, `pgwire_protocol`, `http_request`, `lsm_run`, `fts_decoder`, `jbm_decoder`, `idx_decoder`, `wal_decoder`, and `manifest_decoder` against panics, assertion failures, and OOMs. In `nightly.yml`, `fuzz-smoke.py` type-checks `fuzz/Cargo.toml` and runs a brief (5 s/target) corpus replay + mutation campaign under `release-checked`; this is a fast regression smoke check, distinct from long coverage-guided `cargo-fuzz` (libFuzzer) runs. |
+
+### Layer 5 — Real-World PostgreSQL Compatibility & Cross-OS
+
+| Suite | Location | What it covers & why |
+| --- | --- | --- |
+| **Live PostgreSQL 19 differential & isolation** | `scripts/verify-pg-compat.py`, `tests/pg_regress/`, `tests/pg_isolation/`, `scripts/{sqlancer_oracles,hermitage_elle,pg_regress_runner,pg_isolation_runner}.py` | Launches a real PostgreSQL 19 server alongside `rizzdb-server` and enforces 0 failures across curated `pg_regress` (32 files incl. Tiny TPC-H), seed-reproducible SQLancer TLP/NoREC/DQE + 4-way (`PG19`/`row`/`row+idx`/`column+idx`), SQLsmith, Hermitage + Elle + `pg_isolation` (7 specs), and `pgwire` binary/`25P02`/`SQLSTATE` parity. |
+| **Real PostgreSQL drivers** | `scripts/test-pg-drivers.py` | End-to-end TCP and TLS (`sslmode=verify-full`) tests with real `psycopg` v3, `tokio-postgres`, and `sqlx` clients. |
+| **ORM & client compatibility** | `scripts/verify-orm-compat.py` | Runs SQLAlchemy (upstream + ORM), Drizzle, `sqlx`, `psql 19`, and `psycopg` workloads against a live `rizzdb-server`. |
+| **macOS smoke** | `nightly.yml` (`macos-smoke` on `macos-latest`) | Runs `rizzdb-server` and `rizzdb` fast suites on Darwin to catch Linux-only POSIX/socket assumptions (such as BSD inherited `O_NONBLOCK` on accepted sockets, `SO_RCVTIMEO`, and directory `flock`). |
+
+---
+
+## 4. CI Architecture & Everyday Commands
+
+### GitHub Actions Workflows (`.github/workflows/`)
+
+| Workflow | Trigger | Purpose |
+| --- | --- | --- |
+| **`ci.yml`** | Push to `main` (code/config paths) | Fast gate: `frontend` (`npm run check`) + `fast` (fmt, clippy `--all-targets` & `--lib --bins`, uncached `xtask`, `rustdoc`, `experimental` check, `records.py check`, scoped `nextest --profile ci`). |
+| **`nightly.yml`** | Daily cron + `workflow_dispatch` | Full verification matrix. `build-artifacts` compiles the `release-checked` `cargo nextest archive` and `target/debug/rizzdb-server` **once**, then fans out to `full`, `lsm-tiny`, `storage-column`, `pg-drivers`, `pg-compat`, and `orm-compat` without duplicate compilation, alongside parallel `differentials`, `fuzz-smoke`, and `macos-smoke`. |
+| **`crash-campaign.yml`** | Weekly / `workflow_dispatch` | 300-run multi-seed `release-checked` crash recovery campaign (`scripts/crash-campaign.py`). |
+| **`scripts.yml`** | Push touching `scripts/` | Runs `scripts/check-scripts.py` (`ruff`, `py_compile`, `bash -n`, `shellcheck`, and all `scripts/tests/`). |
+| **`records.yml`** | Push touching `docs/` / records | Runs `scripts/records.py check`. |
+| **`deploy-demo.yml`** | After green `ci.yml` on `main` / manual | Builds, smoke-tests, and deploys `rizzdb-demo-shop` to Cloud Run (or runs `scripts/demo-measure.py`). |
+| **`bench.yml` / `eshop-crossdb.yml`** | Manual (`workflow_dispatch`) | Dedicated GCP benchmarks and cross-DB e-shop comparison (never run on production demo). |
+
+### Everyday Commands
 
 ```bash
-PROPTEST_CASES=32 RIZZDB_SEED_CAP=1 cargo nextest run --workspace --exclude rizzdb-bench --profile ci --status-level slow
-scripts/check-closeout.py --check-junit
+# 1. Fast iteration on a single crate while developing
+cargo nextest run -p rizzdb-txn --profile ci
+
+# 2. Local pre-push gate (1:1 parity with push ci.yml `fast`; auto-enables mold/lld on Linux x86_64)
+scripts/check-closeout.py --pre-push
+
+# 3. Deeper local verification or full hosted matrix
+scripts/check-closeout.py --differentials            # release [profile.differentials] oracles
+scripts/check-closeout.py --lsm-tiny                 # RIZZDB_LSM_TINY=1 on storage-dependent crates
+scripts/check-closeout.py --storage-column           # RIZZDB_STORAGE=column on storage-dependent crates
+scripts/check-closeout.py                            # full local closeout matrix (incl. loom, shuttle, doctests, release)
+gh workflow run nightly.yml                          # hosted full matrix (recommended on 2-vCPU cloud devboxes)
 ```
 
-Look for any test consistently above `1 s` in `ci`: either tighten its fixture/iteration count
-without losing edge-case coverage, or move heavy randomized/exhaustive checks to `tests/diff/` or
-`tests/slow/` (so they stay covered by `default` and `nightly.yml`).
+For targeted non-Rust checks:
+- Python/tooling changes: `scripts/check-scripts.py`
+- Frontend changes: `(cd web && npm run check)`
+- Live PG / driver / ORM / fuzz suites locally: `scripts/verify-pg-compat.py`, `scripts/test-pg-drivers.py`, `scripts/verify-orm-compat.py`, `scripts/fuzz-smoke.py`, `scripts/crash-campaign.py`.
+
+---
+
+## 5. Reproducing & Debugging Failures
+
+- **Reproduce a randomized failure:**
+  ```bash
+  RIZZDB_SEED=<seed> cargo nextest run <test_name>
+  ```
+  `RIZZDB_SEED` always overrides `RIZZDB_SEED_CAP` and executes the exact failing seed/branch.
+- **Reproduce storage-mode failures:** prepend `RIZZDB_STORAGE=column` or `RIZZDB_LSM_TINY=1`, or add `--cargo-profile release-checked` / `--release`.
+- **Attach a debugger with DWARF symbols:** `[profile.dev]` defaults to `debug = 0` for compile speed; override on demand with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `2`).
+- **Find slow tests in `[profile.ci]`:**
+  ```bash
+  PROPTEST_CASES=32 RIZZDB_SEED_CAP=1 cargo nextest run --workspace --exclude rizzdb-bench \
+    --lib --bins --test fast --test suite --test sim_pages --test block_charge \
+    --profile ci --status-level slow
+  ```
+
+---
+
+## 6. Checklist for Adding New Tests
+
+1. **Put the test in the cheapest tier that gives real signal:** deterministic unit / `tests/fast/` / `tests/suite/` tests stay well under `1 s` (`[profile.ci]` warns at `1 s` and kills at `5 s`); multi-storage sweeps go in `tests/diff/` (or unit `mod diff`); exhaustive crash/stress loops go in `tests/slow/` (or `mod slow` / `slow_*`).
+2. **Add modules to existing grouped binaries** (`tests/fast/main.rs`, `tests/suite/main.rs`, `tests/diff/main.rs`, `tests/slow/main.rs`) rather than creating top-level `tests/*.rs` files—reserve standalone top-level binaries for `#[global_allocator]` memory-bound checks.
+3. **Prefer `tests/fast/` over `src/` for black-box tests:** unit tests inside `crates/*/src/` recompile the entire library crate under `--test`; keeping black-box tests in `tests/fast/` speeds up incremental test edits.
+4. **Use `SimVfs` and `SimClock`** instead of real disks and wall-clock sleeps whenever possible. When real disk (`StdVfs`) is necessary, pass `DatabaseConfig::embedded()` to avoid 64 MiB WAL preallocation.
+5. **Use `rizzdb_seed` helpers** (`for_each_seed`, `history_seeds`, `proptest_config()`) for randomized tests so `RIZZDB_SEED=` reproduction and push-CI sampling work automatically.
+6. **Keep one cheap case in `ci`, heavy sweeps in `diff`:** for multi-storage oracles (`reference`/`lsm`/`column`), keep a small deterministic case in `ci` and put full sweeps in `tests/diff/`.
+7. **Prefer `shuttle` over OS threads** for engine-level concurrency tests; reserve `loom` for small lock-free/atomic components.
+8. **Keep `scripts/tests/` fast and in-process:** call `module.main(argv)` with mocks instead of spawning subprocesses per case (`scripts/check-scripts.py` flags slow modules).
