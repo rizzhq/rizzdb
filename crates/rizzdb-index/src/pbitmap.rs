@@ -338,8 +338,8 @@ impl PBitmap {
     ///
     /// Returns an error string if `bytes` is not a valid roaring container with values `< 2^16`.
     pub fn set_chunk_bytes(&mut self, hi: u64, bytes: &[u8]) -> std::result::Result<(), String> {
-        let chunk = RoaringBitmap::deserialize_from(bytes)
-            .map_err(|e| format!("invalid roaring chunk {hi}: {e}"))?;
+        let chunk = crate::validate_and_deserialize_roaring(bytes)
+            .map_err(|reason| format!("invalid roaring chunk {hi}: {reason}"))?;
         if chunk.is_empty() {
             if let Some(old) = self.chunks.remove(&hi) {
                 self.len -= old.len();
@@ -639,8 +639,10 @@ impl Candidates {
         let min = ids.min().unwrap_or(0);
         for hi in (min >> 16)..=(max_id >> 16) {
             let base = hi << 16;
-            let los = ids.range(base..=base | 0xFFFF).map(|id| id & 0xFFFF);
-            let chunk = RoaringBitmap::from_sorted_iter(los).expect("ascending ids");
+            let chunk: RoaringBitmap = ids
+                .range(base..=base | 0xFFFF)
+                .map(|id| id & 0xFFFF)
+                .collect();
             if !chunk.is_empty() {
                 chunks.insert(u64::from(hi), chunk);
             }

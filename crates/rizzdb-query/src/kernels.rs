@@ -367,15 +367,21 @@ fn column_literal<'a>(
 }
 
 /// The rows where the filter is `TRUE`, ascending.
-pub(crate) fn select(filter: Option<&BoundExpr>, batch: &Batch, layout: &Layout<'_>) -> Vec<usize> {
-    match filter {
+pub(crate) fn select(
+    filter: Option<&BoundExpr>,
+    batch: &Batch,
+    layout: &Layout<'_>,
+) -> rizzdb_core::Result<Vec<usize>> {
+    let out = match filter {
         None => (0..batch.len()).collect(),
         Some(f) => eval(f, batch, layout)
             .into_iter()
             .enumerate()
             .filter_map(|(i, t)| (t == Some(true)).then_some(i))
             .collect(),
-    }
+    };
+    crate::budget::check_cancel()?;
+    Ok(out)
 }
 
 /// Per-group typed accumulation of `COUNT`/`SUM` inputs over the selected rows.

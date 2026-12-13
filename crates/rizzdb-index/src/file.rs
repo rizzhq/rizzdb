@@ -37,7 +37,6 @@ use rizzdb_log::codec::{
 use rizzdb_log::files::{
     FileId, FileKind, FileRef, SmallFileWriter, VerifiedSmallFile, corrupted, open_small_file,
 };
-use roaring::RoaringBitmap;
 
 use crate::pbitmap::PBitmap;
 use crate::root::IndexRoot;
@@ -418,19 +417,23 @@ impl Body {
             last = Some(key);
             let len = usize::try_from(self.u32(what)?).expect("u32 fits in usize");
             let bytes = self.take(len, what)?;
-            let mut slice = bytes;
-            let chunk = RoaringBitmap::deserialize_from(&mut slice);
-            let consumed = slice.is_empty();
             let one_container = one_container_of_key_zero(bytes);
-            let chunk = match chunk {
-                Ok(c) if consumed => c,
-                Ok(_) => {
+            let chunk = match crate::validate_and_deserialize_roaring(bytes) {
+                Ok(c) => c,
+                Err(
+                    "trailing bytes in roaring bitmap" | "trailing bytes in empty roaring bitmap",
+                ) => {
                     return Err(self.fail(format!(
                         "X7: {what}: chunk {key}: Roaring bytes not consumed exactly"
                     )));
                 }
-                Err(e) => {
-                    return Err(self.fail(format!("X7: {what}: chunk {key}: {e}")));
+                Err("roaring container keys not strictly ascending") if !one_container => {
+                    return Err(self.fail(format!(
+                        "X7: {what}: chunk {key}: not one Roaring container of key 0"
+                    )));
+                }
+                Err(reason) => {
+                    return Err(self.fail(format!("X7: {what}: chunk {key}: {reason}")));
                 }
             };
             let Some(max) = chunk.max() else {

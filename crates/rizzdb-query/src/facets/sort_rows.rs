@@ -194,7 +194,7 @@ fn facet_rows_inner(
         let mut within = rizzdb_txn::RoaringBitmap::new();
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
-            for r in plan_select(&plan, &batch, &layout) {
+            for r in plan_select(&plan, &batch, &layout)? {
                 total += 1;
                 if let Ok(doc) = u32::try_from(batch.row_ids[r].sequence) {
                     within.insert(doc);
@@ -215,7 +215,7 @@ fn facet_rows_inner(
     } else if take_n == 0 {
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
-            total += plan_select(&plan, &batch, &layout).len();
+            total += plan_select(&plan, &batch, &layout)?.len();
             crate::budget::check()?;
         }
         Vec::new()
@@ -225,7 +225,7 @@ fn facet_rows_inner(
             std::collections::BinaryHeap::with_capacity(take_n.min(256));
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
-            for r in plan_select(&plan, &batch, &layout) {
+            for r in plan_select(&plan, &batch, &layout)? {
                 total += 1;
                 let key: Vec<Value> = keys
                     .iter()
@@ -274,7 +274,7 @@ fn facet_rows_inner(
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
             let mut batch_bytes = 0usize;
-            for r in plan_select(&plan, &batch, &layout) {
+            for r in plan_select(&plan, &batch, &layout)? {
                 total += 1;
                 let key: Vec<Value> = keys
                     .iter()
@@ -984,8 +984,12 @@ impl PartialOrd for FacetSortItem {
 }
 
 /// The rows of `batch` the plan selects: the filter, every selection and the full-text match.
-pub(super) fn plan_select(plan: &FacetPlan, batch: &Batch, layout: &Layout<'_>) -> Vec<usize> {
-    let mut rows = select(plan.filter.as_ref(), batch, layout);
+pub(super) fn plan_select(
+    plan: &FacetPlan,
+    batch: &Batch,
+    layout: &Layout<'_>,
+) -> Result<Vec<usize>> {
+    let mut rows = select(plan.filter.as_ref(), batch, layout)?;
     if let Some(set) = &plan.rows {
         rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
     }
@@ -1003,7 +1007,7 @@ pub(super) fn plan_select(plan: &FacetPlan, batch: &Batch, layout: &Layout<'_>) 
                 match_json_row_values(&layout.column(batch, *c).get(r), path, values)
             })
     });
-    rows
+    Ok(rows)
 }
 
 /// A bitmap request for the rows `rows` of the plan's table alone: the lowest position of its

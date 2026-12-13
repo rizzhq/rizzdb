@@ -56,6 +56,7 @@ pub fn execute_logical_with_config(
     config: ExecConfig,
 ) -> Result<ResultSet> {
     let opt = optimize(plan.clone());
+    crate::budget::check_cancel()?;
     eval_node(reader, &opt, config)
 }
 
@@ -204,8 +205,10 @@ fn eval_expr_with<'a>(e: &BoundExpr, get_col: &impl Fn(ColumnId) -> &'a Value) -
 }
 
 /// Evaluates a bound expression on a single combined row (positional `ColumnId`).
-fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
-    eval_expr_with(e, &|c| &row[c.index()])
+fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Result<Value> {
+    let val = eval_expr_with(e, &|c| &row[c.index()]);
+    crate::budget::check_cancel()?;
+    Ok(val)
 }
 
 /// Returns `true` when every predicate in `filters` evaluates to `Value::Bool(true)` on a
@@ -214,16 +217,21 @@ pub(super) fn row_matches_filters(
     filters: &[BoundExpr],
     cols: &[ColumnId],
     vals: &[Value],
-) -> bool {
-    filters.iter().all(|f| {
-        eval_expr_with(f, &|c| {
+) -> Result<bool> {
+    for f in filters {
+        let ok = eval_expr_with(f, &|c| {
             let idx = cols
                 .iter()
                 .position(|&id| id == c)
                 .expect("filter column fetched in projection");
             &vals[idx]
-        }) == Value::Bool(true)
-    })
+        }) == Value::Bool(true);
+        crate::budget::check_cancel()?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Charges `rs`, a materialized intermediate result, to the query memory pool.
@@ -266,7 +274,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                     row_ids: (0..rb.len() as u64).map(RowId::new).collect(),
                     columns: rb.columns().to_vec(),
                 };
-                let sel = select(Some(predicate), &batch, &layout);
+                let sel = select(Some(predicate), &batch, &layout)?;
                 let len = batch.len();
                 if let (Some(filtered), _) = emit(batch.columns, len, &positions, &sel) {
                     out_batches.push(filtered);
@@ -959,18 +967,19 @@ fn lookup_by_keys(
         }
     }
     // The rows of all the keys in one read (batched and projected by the storage).
-    let rows: Vec<Vec<Value>> = reader
+    let mut rows = Vec::new();
+    for item in reader
         .get_many_by_pk_projected(target.table, &distinct, &fetch_cols)?
         .into_iter()
         .flatten()
-        .filter_map(|(_, mut values)| {
-            if !row_matches_filters(target.filters, &fetch_cols, &values) {
-                return None;
-            }
-            values.truncate(proj.len());
-            Some(values)
-        })
-        .collect();
+    {
+        let (_, mut values) = item;
+        if !row_matches_filters(target.filters, &fetch_cols, &values)? {
+            continue;
+        }
+        values.truncate(proj.len());
+        rows.push(values);
+    }
     Ok(Some((rows_to_result_set(&schema, &rows), map)))
 }
 
@@ -1592,7 +1601,11 @@ fn hash_join(
                     combined.clear();
                     combined.extend_from_slice(&left_rows[l_idx]);
                     combined.extend_from_slice(r);
-                    if filter.is_none_or(|f| eval_row_expr(f, &combined) == Value::Bool(true)) {
+                    let keep = match filter {
+                        Some(f) => eval_row_expr(f, &combined)? == Value::Bool(true),
+                        None => true,
+                    };
+                    if keep {
                         out_budget.add(estimate_row_bytes(&combined))?;
                         out.push(combined.clone());
                     }
@@ -1650,7 +1663,11 @@ fn hash_join(
                 combined.clear();
                 combined.extend_from_slice(l);
                 combined.extend_from_slice(&right_rows[r_idx]);
-                if filter.is_none_or(|f| eval_row_expr(f, &combined) == Value::Bool(true)) {
+                let keep = match filter {
+                    Some(f) => eval_row_expr(f, &combined)? == Value::Bool(true),
+                    None => true,
+                };
+                if keep {
                     matched = true;
                     match kind {
                         JoinKind::Inner | JoinKind::Left => {
@@ -1764,7 +1781,11 @@ fn cross_join(
             combined.clear();
             combined.extend_from_slice(l);
             combined.extend_from_slice(r);
-            if filter.is_none_or(|f| eval_row_expr(f, &combined) == Value::Bool(true)) {
+            let keep = match filter {
+                Some(f) => eval_row_expr(f, &combined)? == Value::Bool(true),
+                None => true,
+            };
+            if keep {
                 matched = true;
                 match kind {
                     JoinKind::Inner | JoinKind::Left => {

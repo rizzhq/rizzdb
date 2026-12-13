@@ -183,6 +183,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &plan.needed,
                     &mut pred,
                 )?;
+                crate::budget::check_cancel()?;
                 FETCHED.with(|f| f.set(batch.row_ids.len()));
                 batch
             } else {
@@ -232,7 +233,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 };
                 let mut pred_columns = Vec::new();
                 res.columns(&mut pred_columns);
-                reader.index_range_filter_limit_columns(
+                let b = reader.index_range_filter_limit_columns(
                     t,
                     index.id,
                     range,
@@ -244,7 +245,9 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &pred_columns,
                     &plan.needed,
                     &mut pred,
-                )?
+                )?;
+                crate::budget::check_cancel()?;
+                b
             } else {
                 // Read only the needed columns from the storage's projected read.
                 reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?
@@ -286,6 +289,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 let mut combined: Option<Batch> = None;
                 let mut total_fetched = 0usize;
                 for range in ranges {
+                    crate::budget::check_cancel()?;
                     if range.is_empty() {
                         continue;
                     }
@@ -302,6 +306,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                         &plan.needed,
                         &mut pred,
                     )?;
+                    crate::budget::check_cancel()?;
                     total_fetched += batch.row_ids.len();
                     if batch.row_ids.is_empty() {
                         continue;
@@ -720,7 +725,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
             Input::One(Some(batch)) => {
                 profile::count(Counter::AggregateRows, batch.len() as u64);
                 let (out, moves) = if plan.residual.is_some() {
-                    let sel = select(plan.residual.as_ref(), &batch, &layout);
+                    let sel = select(plan.residual.as_ref(), &batch, &layout)?;
                     aggregate(q, &layout, &batch, &sel)?
                 } else {
                     let mut a = Aggregator::new(q);
@@ -738,7 +743,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
                     batches += 1;
                     profile::count(Counter::AggregateRows, batch.len() as u64);
                     if plan.residual.is_some() {
-                        let sel = select(plan.residual.as_ref(), &batch, &layout);
+                        let sel = select(plan.residual.as_ref(), &batch, &layout)?;
                         a.fold(&layout, &batch, &sel);
                     } else {
                         a.fold_all(&layout, &batch);
@@ -810,7 +815,7 @@ pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<
             return Ok(());
         }
         let added = if plan.residual.is_some() {
-            let sel = select(plan.residual.as_ref(), &batch, &layout);
+            let sel = select(plan.residual.as_ref(), &batch, &layout)?;
             let n = sel.len();
             crate::budget::charge_checked(n.saturating_mul(std::mem::size_of::<RowId>()))?;
             out.reserve(n);

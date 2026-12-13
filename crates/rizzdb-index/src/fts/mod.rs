@@ -79,6 +79,24 @@ const MAX_TYPO_EXPANSIONS: usize = 16;
 /// cannot force gigabyte allocations.
 pub(super) const MAX_DENSE_DOC_LENGTHS: usize = 4 * 1024 * 1024;
 
+/// Upper bound on sparse `doc_lengths` entries read from a `.fts` sidecar (`4M * 6 B = 24 MiB`).
+pub(super) const MAX_SPARSE_DOC_LENGTHS: usize = 4 * 1024 * 1024;
+
+/// Upper bound on the sparse dictionary index section read on `.fts` open (`64 MiB`).
+pub(super) const MAX_DICT_INDEX_LEN: usize = 64 * 1024 * 1024;
+
+/// Upper bound on a single lazy dictionary block (`128` terms; `2 MiB` is ~100x realistic max).
+pub(super) const MAX_DICT_BLOCK_LEN: usize = 2 * 1024 * 1024;
+
+/// Upper bound on a single lazy posting blob read on demand (`64 MiB`).
+pub(super) const MAX_POSTING_BLOB_LEN: usize = 64 * 1024 * 1024;
+
+/// Upper bound on a single lazy position-list blob read on demand (`64 MiB`).
+pub(super) const MAX_POSITIONS_BLOB_LEN: usize = 64 * 1024 * 1024;
+
+/// Upper bound on total `.fts` sidecar file size accepted by `open_reader` (`1 GiB`).
+pub(super) const MAX_FTS_FILE_LEN: u64 = 1024 * 1024 * 1024;
+
 mod automaton;
 mod bulk;
 mod disk;
@@ -972,6 +990,9 @@ impl FtsIndex {
         if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
             return Err(corrupt(0, "truncated fts file"));
         }
+        if file_len > MAX_FTS_FILE_LEN {
+            return Err(corrupt(0, "fts file exceeds maximum supported size"));
+        }
 
         // 1. Verify leading magic & format version.
         let hdr = reader.read_at(0, HEADER_LEN)?;
@@ -1044,6 +1065,9 @@ impl FtsIndex {
         // 3b. Read & verify optional sparse doc_lengths section.
         let mut sparse_doc_lengths = HashMap::new();
         if sparse_dl_count > 0 {
+            if sparse_dl_count > MAX_SPARSE_DOC_LENGTHS {
+                return Err(corrupt(dl_end, "sparse doc_lengths exceeds cap"));
+            }
             let sp_bytes = sparse_dl_count
                 .checked_mul(6)
                 .and_then(|n| n.checked_add(4))
@@ -1075,6 +1099,9 @@ impl FtsIndex {
         }
 
         // 4. Read & verify sparse dictionary block index (including per-block 1024-bit Bloom).
+        if dict_index_len > MAX_DICT_INDEX_LEN {
+            return Err(corrupt(dict_index_offset, "dict_index exceeds cap"));
+        }
         if dict_index_len < 4
             || dict_index_offset < HEADER_LEN as u64
             || dict_index_offset.checked_add(dict_index_len as u64) != Some(footer_off)

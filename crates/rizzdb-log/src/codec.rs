@@ -768,6 +768,14 @@ pub enum RowSlotFilter<'a> {
 
 impl RowSlotFilter<'_> {
     #[inline]
+    fn expected_type(&self) -> DataType {
+        match self {
+            RowSlotFilter::Range(_, dt) => *dt,
+            RowSlotFilter::Text(_) => DataType::Text,
+        }
+    }
+
+    #[inline]
     fn matches_value(&self, v: &Value) -> bool {
         match self {
             RowSlotFilter::Range(range, _) => range.matches(v),
@@ -794,7 +802,7 @@ impl RowSlotFilter<'_> {
 ///
 /// # Errors
 ///
-/// The rule that failed while decoding a filtered slot (e.g. invalid UTF-8).
+/// The rule that failed while decoding a filtered slot (e.g. invalid UTF-8 or type mismatch).
 pub fn eval_walked_row_filters(
     r: &mut Reader<'_>,
     filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
@@ -834,6 +842,14 @@ pub fn eval_walked_row_filters(
                 false
             }
             Some(1) if rest >= 2 && data[p + 1] <= 1 => {
+                for item in &filters[f..end] {
+                    let expected = item.1.expected_type();
+                    if expected != DataType::Bool {
+                        return Err(format!(
+                            "row slot Bool does not match column type {expected:?}"
+                        ));
+                    }
+                }
                 let b = data[p + 1] != 0;
                 r.pos = p + 2;
                 let mut ok = true;
@@ -847,6 +863,14 @@ pub fn eval_walked_row_filters(
                 ok
             }
             Some(2) if rest >= 9 => {
+                for item in &filters[f..end] {
+                    let expected = item.1.expected_type();
+                    if expected != DataType::Int64 {
+                        return Err(format!(
+                            "row slot Int64 does not match column type {expected:?}"
+                        ));
+                    }
+                }
                 let x = i64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
                 r.pos = p + 9;
                 let mut ok = true;
@@ -860,6 +884,14 @@ pub fn eval_walked_row_filters(
                 ok
             }
             Some(3) if rest >= 9 => {
+                for item in &filters[f..end] {
+                    let expected = item.1.expected_type();
+                    if expected != DataType::Float64 {
+                        return Err(format!(
+                            "row slot Float64 does not match column type {expected:?}"
+                        ));
+                    }
+                }
                 let bits = u64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
                 let fl = F64::new(f64::from_bits(bits));
                 if fl.get().to_bits() != bits {
@@ -877,6 +909,14 @@ pub fn eval_walked_row_filters(
                 ok
             }
             Some(4) if rest >= 5 => {
+                for item in &filters[f..end] {
+                    let expected = item.1.expected_type();
+                    if expected != DataType::Text {
+                        return Err(format!(
+                            "row slot Text does not match column type {expected:?}"
+                        ));
+                    }
+                }
                 let len =
                     u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
                 if len <= rest - 5 {
@@ -894,6 +934,14 @@ pub fn eval_walked_row_filters(
                     ok
                 } else {
                     let v = get_value(r)?;
+                    for item in &filters[f..end] {
+                        let expected = item.1.expected_type();
+                        if v != Value::Null && !expected.admits(&v) {
+                            return Err(format!(
+                                "row slot value {v:?} does not match column type {expected:?}"
+                            ));
+                        }
+                    }
                     let mut ok = true;
                     for item in &filters[f..end] {
                         *evals += 1;
@@ -907,6 +955,14 @@ pub fn eval_walked_row_filters(
             }
             _ => {
                 let v = get_value(r)?;
+                for item in &filters[f..end] {
+                    let expected = item.1.expected_type();
+                    if v != Value::Null && !expected.admits(&v) {
+                        return Err(format!(
+                            "row slot value {v:?} does not match column type {expected:?}"
+                        ));
+                    }
+                }
                 let mut ok = true;
                 for item in &filters[f..end] {
                     *evals += 1;
@@ -3719,6 +3775,101 @@ mod tests {
                 "{label}: expected decode error for mismatched slot type, got Ok"
             );
         }
+    }
+
+    #[test]
+    fn eval_walked_row_filters_rejects_physical_and_logical_type_mismatches() {
+        use std::ops::Bound;
+
+        let cases: &[(&str, Value, DataType, Value)] = &[
+            (
+                "int64 into text",
+                Value::Int64(42),
+                DataType::Text,
+                Value::text("a"),
+            ),
+            (
+                "int64 into date",
+                Value::Int64(42),
+                DataType::Date,
+                Value::date_ymd(2025, 1, 1).expect("date"),
+            ),
+            (
+                "int64 into timestamp",
+                Value::Int64(42),
+                DataType::Timestamp,
+                Value::timestamp_micros(0).expect("ts"),
+            ),
+            (
+                "int64 into decimal",
+                Value::Int64(42),
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Value::Decimal(rizzdb_core::Decimal::new(100, 2).expect("dec")),
+            ),
+            (
+                "bool into int64",
+                Value::Bool(true),
+                DataType::Int64,
+                Value::Int64(1),
+            ),
+            (
+                "float64 into text",
+                Value::float(1.5),
+                DataType::Text,
+                Value::text("a"),
+            ),
+            (
+                "text into int64",
+                Value::text("oops"),
+                DataType::Int64,
+                Value::Int64(1),
+            ),
+            (
+                "wrong decimal scale",
+                Value::Decimal(rizzdb_core::Decimal::new(123, 3).expect("dec")),
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Value::Decimal(rizzdb_core::Decimal::new(100, 2).expect("dec")),
+            ),
+        ];
+        for (label, val, expected, bound_val) in cases {
+            let mut w = Writer::new();
+            put_row(&mut w, &Row::new(vec![val.clone()]));
+            let bytes = w.into_bytes();
+            let mut r = Reader::new(&bytes);
+            let range = rizzdb_core::ValueRange {
+                column: rizzdb_core::ColumnId::ZERO,
+                lower: Bound::Included(bound_val.clone()),
+                upper: Bound::Unbounded,
+            };
+            let filters = [(
+                0usize,
+                RowSlotFilter::Range(&range, *expected),
+                false,
+                &Value::Null,
+            )];
+            let mut evals = 0u64;
+            let res = eval_walked_row_filters(&mut r, &filters, &mut evals);
+            assert!(
+                res.is_err(),
+                "{label}: expected decode error in eval_walked_row_filters, got {res:?}"
+            );
+        }
+
+        // TextFilter on a non-Text Int64 slot must also return Err instead of false/panic.
+        let mut w = Writer::new();
+        put_row(&mut w, &Row::new(vec![Value::Int64(7)]));
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        let tf = rizzdb_core::TextFilter::like(rizzdb_core::ColumnId::ZERO, "%a%", false);
+        let filters = [(0usize, RowSlotFilter::Text(&tf), false, &Value::Null)];
+        let mut evals = 0u64;
+        assert!(eval_walked_row_filters(&mut r, &filters, &mut evals).is_err());
     }
 
     proptest! {

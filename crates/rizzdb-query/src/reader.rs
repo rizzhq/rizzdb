@@ -740,16 +740,17 @@ pub trait Reader {
             return self.table_columns(t, columns, filter);
         }
         let def = self.table_def(t)?;
-        let rows: Vec<(RowId, Row)> = self
-            .scan(t)?
-            .into_iter()
-            .filter(|(_, row)| {
-                filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
-                    && text_filters
-                        .iter()
-                        .all(|f| f.matches(row.slot(&def, f.column)))
-            })
-            .collect();
+        let mut rows = Vec::new();
+        for (rid, row) in self.scan(t)? {
+            let keep = filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
+                && text_filters
+                    .iter()
+                    .all(|f| f.matches(row.slot(&def, f.column)));
+            crate::budget::check_cancel()?;
+            if keep {
+                rows.push((rid, row));
+            }
+        }
         Ok(Box::new(std::iter::once(Ok(rows_batch(
             &def, &rows, columns,
         )))))
@@ -773,19 +774,20 @@ pub trait Reader {
             return self.table_columns_filtered(t, columns, filter, text_filters);
         }
         let def = self.table_def(t)?;
-        let rows: Vec<(RowId, Row)> = self
-            .scan(t)?
-            .into_iter()
-            .filter(|(_, row)| {
-                filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
-                    && text_filters
-                        .iter()
-                        .all(|f| f.matches(row.slot(&def, f.column)))
-                    && json_filters
-                        .iter()
-                        .all(|f| f.matches(row.slot(&def, f.column)))
-            })
-            .collect();
+        let mut rows = Vec::new();
+        for (rid, row) in self.scan(t)? {
+            let keep = filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
+                && text_filters
+                    .iter()
+                    .all(|f| f.matches(row.slot(&def, f.column)))
+                && json_filters
+                    .iter()
+                    .all(|f| f.matches(row.slot(&def, f.column)));
+            crate::budget::check_cancel()?;
+            if keep {
+                rows.push((rid, row));
+            }
+        }
         let mut batch = rows_batch(&def, &rows, columns);
         for jp in json_projs {
             let mut col = rizzdb_core::Column::with_capacity(jp.target_type, rows.len());

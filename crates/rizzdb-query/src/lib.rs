@@ -111,5 +111,7 @@ pub fn logical_plan(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<
 
 /// Optimized logical plan tree formatted as a multi-line `EXPLAIN (LOGICAL)` string.
 pub fn explain_logical(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<String> {
-    Ok(rewrite::optimize(logical_plan(reader, query)?).to_string())
+    let opt = rewrite::optimize(logical_plan(reader, query)?);
+    crate::budget::check_cancel()?;
+    Ok(opt.to_string())
 }

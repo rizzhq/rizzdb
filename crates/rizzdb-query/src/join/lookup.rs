@@ -274,7 +274,7 @@ pub(super) fn try_eval_limit_pk_lookup_join(
             let mut next_row = 0usize;
             for item in fetched {
                 if let Some((_, vals)) = item
-                    && row_matches_filters(step.target.filters, fetch_cols, &vals)
+                    && row_matches_filters(step.target.filters, fetch_cols, &vals)?
                 {
                     for (col, val) in parent_cols.iter_mut().zip(&vals) {
                         col.push(val);

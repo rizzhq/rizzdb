@@ -621,13 +621,14 @@ impl Decimal {
         self.scale
     }
 
-    /// Approximate conversion to `f64`.
+    /// Approximate conversion to `f64`, canonicalized by stripping trailing fractional zeros so
+    /// equal decimals of different scales convert identically.
     #[allow(clippy::cast_precision_loss)]
     pub fn to_f64(self) -> f64 {
-        let u = self.units();
-        match POW10.get(usize::from(self.scale)) {
+        let (scale, u) = self.canonical_key();
+        match POW10.get(usize::from(scale)) {
             Some(&p) => u as f64 / p as f64,
-            None => u as f64 / 10_f64.powi(i32::from(self.scale)),
+            None => u as f64 / 10_f64.powi(i32::from(scale)),
         }
     }
 
@@ -2877,12 +2878,12 @@ impl Value {
             Value::Bool(true) => Some("t".to_owned()),
             Value::Bool(false) => Some("f".to_owned()),
             Value::Int64(n) => Some(n.to_string()),
-            Value::Float64(f) => Some(f.get().to_string()),
+            Value::Float64(f) => Some(format_pg_f64(f.get())),
             Value::Text(s) => Some(s.as_ref().to_owned()),
             Value::Json(j) => Some(j.as_str().to_owned()),
             Value::Decimal(d) => Some(d.to_string()),
             Value::Date(d) => Some(d.to_string()),
-            Value::Timestamp(t) => Some(t.to_string()),
+            Value::Timestamp(t) => Some(t.format_pg()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
         }
     }
@@ -4207,13 +4208,8 @@ fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal) -> Result<Value> {
     .map(Value::Decimal)
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn canonical_dec_to_f64(d: Decimal) -> f64 {
-    let (scale, units) = d.canonical_key();
-    match POW10.get(usize::from(scale)) {
-        Some(&p) => units as f64 / p as f64,
-        None => units as f64 / 10_f64.powi(i32::from(scale)),
-    }
+    d.to_f64()
 }
 
 fn cmp_i64_f64(i: i64, f: f64) -> Option<std::cmp::Ordering> {

@@ -1374,3 +1374,114 @@ fn wand_top_k_with_ties_matches_brute_force_cutoff() {
         }
     }
 }
+
+#[test]
+fn fts_open_reader_enforces_section_caps_and_bounded_cache_bounds() {
+    use rizzdb_log::VfsReadFile;
+
+    struct SyntheticFtsReader {
+        virtual_len: u64,
+        header: [u8; HEADER_LEN],
+        footer: [u8; FOOTER_LEN],
+        dl_offset: u64,
+        dl_raw: Vec<u8>,
+    }
+
+    impl VfsReadFile for SyntheticFtsReader {
+        fn len(&self) -> rizzdb_core::Result<u64> {
+            Ok(self.virtual_len)
+        }
+        fn read_at(&self, offset: u64, len: usize) -> rizzdb_core::Result<Vec<u8>> {
+            if offset == 0 && len == HEADER_LEN {
+                return Ok(self.header.to_vec());
+            }
+            if offset == self.virtual_len - FOOTER_LEN as u64 && len == FOOTER_LEN {
+                return Ok(self.footer.to_vec());
+            }
+            if offset == self.dl_offset && len == self.dl_raw.len() {
+                return Ok(self.dl_raw.clone());
+            }
+            panic!("unexpected read_at(offset={offset}, len={len}) bypassed section cap!");
+        }
+    }
+
+    let make_footer = |dl_offset: u64,
+                       dict_index_offset: u64,
+                       dict_index_len: u32,
+                       sparse_dl_count: u32|
+     -> [u8; FOOTER_LEN] {
+        let mut f = [0u8; FOOTER_LEN];
+        f[0..8].copy_from_slice(&1u64.to_le_bytes()); // persisted_ts
+        f[24..28].copy_from_slice(&0u32.to_le_bytes()); // dl_len = 0
+        f[28..36].copy_from_slice(&dl_offset.to_le_bytes());
+        f[44..52].copy_from_slice(&dict_index_offset.to_le_bytes());
+        f[52..56].copy_from_slice(&dict_index_len.to_le_bytes());
+        f[56..64].copy_from_slice(MAGIC_V5);
+        f[64..68].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        f[68..72].copy_from_slice(&sparse_dl_count.to_le_bytes());
+        let crc = rizzdb_log::crc32c(&f[..72]);
+        f[72..76].copy_from_slice(&crc.to_le_bytes());
+        f
+    };
+
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..8].copy_from_slice(MAGIC_V5);
+    hdr[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    let empty_dl_crc = rizzdb_log::crc32c(&[]).to_le_bytes().to_vec();
+
+    // 1. Oversized file (> MAX_FTS_FILE_LEN) rejected before any read_at.
+    let err = FtsIndex::open_reader(
+        "huge.fts",
+        Box::new(SyntheticFtsReader {
+            virtual_len: MAX_FTS_FILE_LEN + 1,
+            header: hdr,
+            footer: make_footer(12, 16, 4, 0),
+            dl_offset: 12,
+            dl_raw: empty_dl_crc.clone(),
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::StorageCorrupted { .. }));
+
+    // 2. Oversized sparse_dl_count (> MAX_SPARSE_DOC_LENGTHS) rejected before read_at.
+    let bad_sparse = (MAX_SPARSE_DOC_LENGTHS as u32) + 1;
+    let virtual_len = 512 * 1024 * 1024u64;
+    let footer_off = virtual_len - FOOTER_LEN as u64;
+    let err = FtsIndex::open_reader(
+        "sparse.fts",
+        Box::new(SyntheticFtsReader {
+            virtual_len,
+            header: hdr,
+            footer: make_footer(12, footer_off - 4, 4, bad_sparse),
+            dl_offset: 12,
+            dl_raw: empty_dl_crc.clone(),
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::StorageCorrupted { .. }));
+
+    // 3. Oversized dict_index_len (> MAX_DICT_INDEX_LEN) rejected before read_at.
+    let bad_dict_len = (MAX_DICT_INDEX_LEN as u32) + 4;
+    let err = FtsIndex::open_reader(
+        "dict.fts",
+        Box::new(SyntheticFtsReader {
+            virtual_len,
+            header: hdr,
+            footer: make_footer(12, footer_off - u64::from(bad_dict_len), bad_dict_len, 0),
+            dl_offset: 12,
+            dl_raw: empty_dl_crc,
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err, rizzdb_core::Error::StorageCorrupted { .. }));
+
+    // 4. BoundedCache::insert skips entries exceeding max_bytes without evicting valid entries.
+    let mut cache: BoundedCache<u32, u32> = BoundedCache::new(8, 100);
+    cache.insert(1, 10, 40);
+    cache.insert(2, 20, 40);
+    cache.insert(3, 30, 101); // oversized -> must be ignored, keeping 1 and 2 intact!
+    assert_eq!(cache.get(&1), Some(10));
+    assert_eq!(cache.get(&2), Some(20));
+    assert_eq!(cache.get(&3), None);
+    assert_eq!(cache.total_bytes(), 80);
+}
