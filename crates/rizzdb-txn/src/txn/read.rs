@@ -212,9 +212,8 @@ impl<'e> Txn<'e> {
     ) -> Result<Option<RowId>> {
         self.guarded(Some(t), || {
             let store = self.catalog_view();
-            let def = store
-                .catalog
-                .table_def(self.effective_catalog_version(), t)?;
+            let ver = self.effective_catalog_version();
+            let def = store.catalog.table_def(ver, t)?;
             let ixs = self.ordered_of(t)?;
             let ix = ixs
                 .iter()
@@ -228,7 +227,12 @@ impl<'e> Txn<'e> {
                 return Ok(Some(own));
             }
             let authority = store.table(t);
-            if authority.sink.index_complete(ix.id) {
+            let complete_for_snapshot = !self.is_staged_index(ix.id)
+                && authority
+                    .sink
+                    .index_complete_since(ix.id)
+                    .is_some_and(|since| self.snapshot.read_ts >= since);
+            if complete_for_snapshot {
                 let probed =
                     match authority
                         .reader
@@ -239,7 +243,9 @@ impl<'e> Txn<'e> {
                     };
                 return Ok(probed.filter(|owner| !self.writes.contains_key(&(t, *owner))));
             }
-            // Index is still backfilling: scan visible rows so conflict detection stays exact.
+            // Index is still backfilling, completed after our snapshot, or staged in this txn:
+            // scan visible rows so snapshot isolation stays exact and virtual staged IndexIds
+            // never probe shared tables.
             let mut found = None;
             let rows = self.scan_unguarded(t)?;
             for (rid, existing) in rows {
@@ -307,9 +313,8 @@ impl<'e> Txn<'e> {
     ) -> Result<bool> {
         let matched_prefix = self.guarded(Some(t), || {
             let store = self.catalog_view();
-            let def = store
-                .catalog
-                .table_def(self.effective_catalog_version(), t)?;
+            let ver = self.effective_catalog_version();
+            let def = store.catalog.table_def(ver, t)?;
             let ixs = self.ordered_of(t)?;
             let ix = ixs
                 .iter()
@@ -336,7 +341,12 @@ impl<'e> Txn<'e> {
                 return Ok(Some(prefix));
             }
             let authority = store.table(t);
-            if authority.sink.index_complete(ix.id) {
+            let complete_for_snapshot = !self.is_staged_index(ix.id)
+                && authority
+                    .sink
+                    .index_complete_since(ix.id)
+                    .is_some_and(|since| self.snapshot.read_ts >= since);
+            if complete_for_snapshot {
                 match authority
                     .reader
                     .index_probe(self.snapshot.read_ts, ix.id, &prefix)
@@ -347,7 +357,7 @@ impl<'e> Txn<'e> {
                             .is_some();
                         return Ok(exists.then_some(prefix));
                     }
-                    // Concurrent DROP INDEX / IndexFailed detached the tree between the complete
+                    // Concurrent DROP INDEX / IndexFailed detached the tree between the ready
                     // check and probe: fall through to the snapshot scan so commit validation can
                     // report `SchemaChanged` rather than raising a spurious `ForeignKeyViolation`.
                     Err(Error::UnknownIndex { .. }) => {}

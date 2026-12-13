@@ -639,28 +639,33 @@ pub trait ApplySink: Send + Sync {
         true
     }
 
-    /// Sets ordered index `index`'s **completion flag** (ADR-0030 decision 4), an in-memory
-    /// set never persisted. The build sets it in an O(1) hold of the commit section after the
-    /// tree is `Backfilled` (its `Flag` step, unique indexes only), so every commit validated
-    /// after the hold sees it and every one before is in the snapshot the validation reads; at
-    /// open it is set for a `Ready` index (`start_index_builds`), and on the test-only empty
-    /// create. It exists beside the tree state because the tree becomes `Backfilled` in a
-    /// manifest edit outside the commit section, while commits are validated inside it: the
-    /// flag flipped there is the point every commit's uniqueness probe is ordered against, and
-    /// `F` bounds what the validation must see. Nothing sets it for an index the table no
-    /// longer holds. Default: nothing (a storage whose flag is always set).
+    /// Sets ordered index `index`'s **completion flag** with snapshot floor `since` (ADR-0030
+    /// decision 4): transactions with `read_ts >= since` may safely probe the index with exact
+    /// snapshot isolation (all backfilled rows stamped at `T0` were already committed at or before
+    /// `since`), whereas earlier snapshots (`read_ts < since`) must not probe backfilled entries.
+    fn set_index_complete_at(&self, index: IndexId, since: Timestamp) {
+        let _ = (index, since);
+    }
+
+    /// Sets ordered index `index`'s **completion flag** with floor [`Timestamp::ZERO`] (used for
+    /// synchronously built or already-`Ready` indexes).
     fn set_index_complete(&self, index: IndexId) {
+        self.set_index_complete_at(index, Timestamp::ZERO);
+    }
+
+    /// Returns `Some(since)` once ordered index `index`'s completion flag is set, giving the
+    /// minimum `read_ts` at which `index_probe` is MVCC-exact (ADR-0030 decision 4). Default:
+    /// `Some(Timestamp::ZERO)` (a storage whose indexes are complete and MVCC-exact from creation).
+    fn index_complete_since(&self, index: IndexId) -> Option<Timestamp> {
         let _ = index;
+        Some(Timestamp::ZERO)
     }
 
     /// Whether ordered index `index`'s completion flag is set (ADR-0030 decision 4;
-    /// [`ApplySink::set_index_complete`]). Read by `Txn`'s write path before a unique index's
-    /// probe (a probe taken before the flag never counts as complete) and by `commit`, which
-    /// refuses a tuple taken by such a probe once the flag is set (`SchemaChanged`). Default:
-    /// `true` (an index created complete).
+    /// [`ApplySink::set_index_complete`]). Read by `commit`, which refuses a tuple taken by a
+    /// pre-complete probe once the flag is set (`SchemaChanged`).
     fn index_complete(&self, index: IndexId) -> bool {
-        let _ = index;
-        true
+        self.index_complete_since(index).is_some()
     }
 }
 

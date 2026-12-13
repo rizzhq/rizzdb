@@ -733,3 +733,298 @@ fn concurrent_checkpoint_and_multi_table_commits_never_drop_fts_or_json_bitmap_r
         "reopened JSON bitmap sidecar must contain all committed docs"
     );
 }
+
+#[test]
+fn skip_index_update_then_staged_create_index_preserves_existing_ordered_index_pre_images() {
+    use rizzdb_core::{IndexColumn, KeyRange};
+    use std::ops::Bound;
+
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(44));
+        let engine = Engine::create(vfs, config(storage)).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("a", DataType::Int64, false),
+                    col("b", DataType::Int64, false),
+                    col("c", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let (ix_a, _) = engine
+            .create_ordered_index("ix_a", t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        engine
+            .wait_index_ready(ix_a, Duration::from_secs(10))
+            .unwrap();
+
+        let mut seed = engine.begin();
+        let r1 = seed
+            .insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::Int64(10),
+                    Value::Int64(100),
+                    Value::Int64(1),
+                ]),
+            )
+            .unwrap();
+        let r2 = seed
+            .insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(2),
+                    Value::Int64(20),
+                    Value::Int64(200),
+                    Value::Int64(2),
+                ]),
+            )
+            .unwrap();
+        seed.commit().unwrap();
+
+        // Update non-indexed column `c` (`skip_index`), then stage a new ordered index `ix_b`,
+        // then DELETE r1 and UPDATE r2's indexed column `a`. Pre-images for `ix_a` must still
+        // be captured so `ix_a` emits OldEntry tombstones for a=10 and a=20.
+        let mut tx = engine.begin();
+        tx.update(
+            t,
+            r1,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::Int64(10),
+                Value::Int64(100),
+                Value::Int64(11),
+            ]),
+        )
+        .unwrap();
+        tx.update(
+            t,
+            r2,
+            Row::new(vec![
+                Value::Int64(2),
+                Value::Int64(20),
+                Value::Int64(200),
+                Value::Int64(22),
+            ]),
+        )
+        .unwrap();
+        let ix_b = tx
+            .create_index_def(
+                "ix_b",
+                t,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(2)],
+                    desc: vec![false],
+                    unique: false,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        tx.delete(t, r1).unwrap();
+        tx.update(
+            t,
+            r2,
+            Row::new(vec![
+                Value::Int64(2),
+                Value::Int64(25),
+                Value::Int64(200),
+                Value::Int64(22),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let all = KeyRange::index(
+            &[IndexColumn {
+                data_type: DataType::Int64,
+                nullable: false,
+                desc: false,
+            }],
+            &[],
+            Bound::Unbounded,
+            Bound::Unbounded,
+        )
+        .unwrap();
+        let ro = engine.begin_read_only();
+        let got_a: Vec<(Vec<Value>, _)> = ro.index_entries(ix_a, &all, None).unwrap();
+        assert_eq!(
+            got_a,
+            vec![(vec![Value::Int64(25)], r2)],
+            "[{storage:?}] ix_a must not retain stale entries for deleted/updated rows"
+        );
+        let range_a = ro.index_range(ix_a, &all, None).unwrap();
+        assert_eq!(range_a.len(), 1, "[{storage:?}] ix_a range len");
+        assert_eq!(range_a[0].0, r2);
+        let got_b: Vec<(Vec<Value>, _)> = ro.index_entries(ix_b, &all, None).unwrap();
+        assert_eq!(
+            got_b,
+            vec![(vec![Value::Int64(200)], r2)],
+            "[{storage:?}] ix_b must reflect only surviving row"
+        );
+    }
+}
+
+#[test]
+fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isolation() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(45));
+        let engine = Engine::create(vfs, config(storage)).unwrap();
+
+        // Part A: online unique index backfill stamped at T0 from S > T0 must not leak future
+        // committed rows into a transaction whose snapshot predates IndexReady.
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t_online".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("u", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let mut init = engine.begin();
+        init.insert(t, Row::new(vec![Value::Int64(1), Value::Int64(10)]))
+            .unwrap();
+        init.commit().unwrap();
+
+        let (u_idx, _) = engine
+            .create_ordered_index("t_online_u", t, vec![ColumnId::new(1)], true)
+            .unwrap();
+
+        let mut ro_before = engine.begin();
+        let mut rw_before = engine.begin();
+
+        let mut future = engine.begin();
+        future
+            .insert(t, Row::new(vec![Value::Int64(2), Value::Int64(20)]))
+            .unwrap();
+        future.commit().unwrap();
+
+        // Advance online build past backfill completion (phase >= 4 flips `index_complete`)
+        // before committing IndexReady.
+        for _ in 0..1_000 {
+            if engine.index_build_state(u_idx).is_none_or(|s| s.phase >= 4) {
+                break;
+            }
+            engine.build_step(u_idx);
+        }
+
+        let probe_future = Row::new(vec![Value::Int64(99), Value::Int64(20)]);
+        assert_eq!(
+            ro_before
+                .row_id_by_unique_index(t, u_idx, &probe_future)
+                .unwrap(),
+            None,
+            "[{storage:?}] snapshot before T1 must not observe future row via backfilled index"
+        );
+        assert!(
+            !ro_before
+                .assert_unique_index_exists(t, u_idx, &probe_future)
+                .unwrap(),
+            "[{storage:?}] assert_unique_index_exists must respect snapshot isolation"
+        );
+        // Local insert of u=20 does not prematurely see future T1 row, and conflicts via FCW at
+        // commit on all storages.
+        rw_before
+            .insert(t, Row::new(vec![Value::Int64(3), Value::Int64(20)]))
+            .unwrap();
+        assert!(
+            matches!(
+                rw_before.commit(),
+                Err(Error::WriteConflict { .. } | Error::UniqueViolation { .. })
+            ),
+            "[{storage:?}] duplicate unique insert must conflict at commit"
+        );
+
+        // A non-conflicting insert opened before `Flag` (read_ts < F) records `complete = false`
+        // and must be rejected with `SchemaChanged` on Lsm/Column once `index_complete` flips.
+        if storage != RowStorage::Reference {
+            let mut rw_clean = ro_before;
+            rw_clean
+                .insert(t, Row::new(vec![Value::Int64(4), Value::Int64(30)]))
+                .unwrap();
+            assert_eq!(
+                rw_clean.commit().unwrap_err(),
+                Error::SchemaChanged { table: t },
+                "[{storage:?}] commit must reject pre-Flag probe after index_complete flips"
+            );
+        } else {
+            drop(ro_before);
+        }
+        engine
+            .wait_index_ready(u_idx, Duration::from_secs(10))
+            .unwrap();
+
+        // Part B: staged CREATE UNIQUE INDEX virtual IndexId collides numerically with a
+        // concurrently committed unique index on the same table; lookups/inserts inside the
+        // staging txn must never probe the concurrent committed index.
+        let (t2, _) = engine
+            .create_table(TableDefInput {
+                name: "t_staged".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("a", DataType::Int64, false),
+                    col("b", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        let mut s0 = engine.begin();
+        s0.insert(
+            t2,
+            Row::new(vec![Value::Int64(1), Value::Int64(10), Value::Int64(99)]),
+        )
+        .unwrap();
+        s0.commit().unwrap();
+
+        let mut tx_staged = engine.begin();
+
+        // Concurrent committed unique index on column `a` claims the next IndexId in shared Table.
+        let (ix_a, _) = engine
+            .create_ordered_index("t_staged_a", t2, vec![ColumnId::new(1)], true)
+            .unwrap();
+        engine
+            .wait_index_ready(ix_a, Duration::from_secs(10))
+            .unwrap();
+
+        // Stage a unique index on column `b` inside `tx_staged` (gets same virtual IndexId).
+        let ix_b = tx_staged
+            .create_index_def(
+                "t_staged_b",
+                t2,
+                IndexKind::Ordered {
+                    columns: vec![ColumnId::new(2)],
+                    desc: vec![false],
+                    unique: true,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ix_b, ix_a, "expected virtual IndexId collision scenario");
+
+        // b=10 collides with ix_a's key a=10 on the shared table, NOT with b=99.
+        let probe_b10 = Row::new(vec![Value::Int64(2), Value::Int64(20), Value::Int64(10)]);
+        assert_eq!(
+            tx_staged
+                .row_id_by_unique_index(t2, ix_b, &probe_b10)
+                .unwrap(),
+            None,
+            "[{storage:?}] staged unique lookup must not probe concurrent committed index"
+        );
+        assert!(
+            !tx_staged
+                .assert_unique_index_exists(t2, ix_b, &probe_b10)
+                .unwrap(),
+            "[{storage:?}] staged unique existence check must not probe concurrent committed index"
+        );
+        tx_staged
+            .insert(t2, probe_b10)
+            .expect("staged unique insert must not falsely collide with concurrent ix_a");
+    }
+}

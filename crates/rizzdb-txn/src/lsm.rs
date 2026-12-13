@@ -161,7 +161,9 @@ pub struct LsmAuthority {
     >,
     /// ADR-0030 decision 4: the indexes whose completion flag is set
     /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
-    complete: rizzdb_base::sync::EngineMutex<std::collections::BTreeSet<rizzdb_core::IndexId>>,
+    complete: rizzdb_base::sync::EngineMutex<
+        std::collections::BTreeMap<rizzdb_core::IndexId, rizzdb_core::Timestamp>,
+    >,
     any_corrupt: AtomicBool,
     /// ADR-0037 rule 4: per tree, the WAL append counter at its last run-writing
     /// flush install (absent: 0, the open's start); with the traffic flag, the idle mark. A

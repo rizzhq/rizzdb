@@ -778,9 +778,14 @@ pub(crate) fn write_portal_suspended(stream: &mut impl Write) -> io::Result<()> 
 }
 
 pub(crate) fn write_copy_in_response(stream: &mut impl Write, num_cols: usize) -> io::Result<()> {
+    let count = i16::try_from(num_cols).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("COPY column count {num_cols} exceeds wire limit"),
+        )
+    })?;
     let mut buf = Vec::with_capacity(3 + 2 * num_cols);
     buf.push(0u8); // overall format: 0 = text
-    let count = i16::try_from(num_cols).expect("column count fits in i16");
     buf.extend_from_slice(&count.to_be_bytes());
     for _ in 0..num_cols {
         buf.extend_from_slice(&0_i16.to_be_bytes()); // text format per column

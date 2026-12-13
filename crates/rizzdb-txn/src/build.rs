@@ -641,14 +641,14 @@ impl EngineInner {
                 {
                     return Err(Error::UnknownIndex { index: job.index });
                 }
+                let f = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
                 section
                     .catalog
                     .tables
                     .get(&job.table)
                     .ok_or(Error::UnknownTable { table: job.table })?
                     .sink
-                    .set_index_complete(job.index);
-                let f = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
+                    .set_index_complete_at(job.index, f);
                 drop(section);
                 job.phase = Phase::Validate {
                     f,

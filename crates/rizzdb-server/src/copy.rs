@@ -298,6 +298,11 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
             message: "COPY DELIMITER cannot be the same as QUOTE".to_owned(),
         });
     }
+    if format == CopyFormat::Text && delimiter == b'\\' {
+        return Err(Error::InvalidQuery {
+            message: "COPY DELIMITER cannot be '\\' in text format".to_owned(),
+        });
+    }
 
     Ok(CopySpec {
         table,
@@ -392,8 +397,13 @@ impl<'a> CopySqlParser<'a> {
 
     fn try_kw(&mut self, kw: &str) -> bool {
         self.skip_ws();
-        let end = self.pos + kw.len();
-        if end > self.bytes.len() || !self.src[self.pos..end].eq_ignore_ascii_case(kw) {
+        let Some(end) = self.pos.checked_add(kw.len()) else {
+            return false;
+        };
+        let Some(slice) = self.bytes.get(self.pos..end) else {
+            return false;
+        };
+        if !slice.eq_ignore_ascii_case(kw.as_bytes()) {
             return false;
         }
         if let Some(&next) = self.bytes.get(end)
@@ -496,19 +506,19 @@ impl<'a> CopySqlParser<'a> {
                 }
             } else if escaped && b == b'\\' {
                 self.pos += 1;
-                let Some(next) = self.peek() else {
+                let Some(ch) = self.src[self.pos..].chars().next() else {
                     return Err(Error::InvalidQuery {
                         message: "unterminated escape in COPY string literal".to_owned(),
                     });
                 };
-                self.pos += 1;
-                match next {
-                    b't' => out.push('\t'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b'\\' => out.push('\\'),
-                    b'\'' => out.push('\''),
-                    other => out.push(other as char),
+                self.pos += ch.len_utf8();
+                match ch {
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    other => out.push(other),
                 }
             } else {
                 let ch = self.src[self.pos..].chars().next().expect("valid utf8");
@@ -1047,6 +1057,9 @@ struct CopyRecordParser {
     scan_offset: usize,
     /// Persisted CSV quote state at `pos + scan_offset` so multi-chunk records parse in O(N).
     csv_in_quotes: bool,
+    /// Whether `pos + scan_offset` is at the start of a CSV field (only field-start quotes open
+    /// a quoted field; embedded unquoted quotes are rejected).
+    csv_at_field_start: bool,
     saw_eof_marker: bool,
     scratch: Vec<u8>,
     line_num: usize,
@@ -1066,6 +1079,7 @@ impl CopyRecordParser {
             pos: 0,
             scan_offset: 0,
             csv_in_quotes: false,
+            csv_at_field_start: true,
             saw_eof_marker: false,
             scratch: Vec::with_capacity(256),
             line_num: 0,
@@ -1081,6 +1095,7 @@ impl CopyRecordParser {
         self.pos = 0;
         self.scan_offset = 0;
         self.csv_in_quotes = false;
+        self.csv_at_field_start = true;
         self.buf_reservation = None;
     }
 
@@ -1095,6 +1110,7 @@ impl CopyRecordParser {
             self.pos = 0;
             self.scan_offset = 0;
             self.csv_in_quotes = false;
+            self.csv_at_field_start = true;
             if self.buf.capacity() > 1024 * 1024 {
                 self.buf.shrink_to(64 * 1024);
             }
@@ -1197,10 +1213,25 @@ impl CopyRecordParser {
             let mut field_idx = 0usize;
             let mut start = line_start;
             loop {
-                let end = self.buf[start..line_end]
-                    .iter()
-                    .position(|&b| b == self.delimiter)
-                    .map_or(line_end, |p| start + p);
+                let mut end = start;
+                while end < line_end {
+                    let b = self.buf[end];
+                    if b == b'\\' {
+                        if end + 1 >= line_end {
+                            return Err(Error::InvalidValue {
+                                message: format!(
+                                    "COPY line {}: trailing backslash at end of line",
+                                    self.line_num
+                                ),
+                            });
+                        }
+                        end += 2;
+                    } else if b == self.delimiter {
+                        break;
+                    } else {
+                        end += 1;
+                    }
+                }
                 if field_idx >= expected {
                     return Err(Error::InvalidValue {
                         message: format!(
@@ -1257,13 +1288,16 @@ impl CopyRecordParser {
                 }
                 self.scan_offset = 0;
                 self.csv_in_quotes = false;
+                self.csv_at_field_start = true;
                 return Ok(None);
             }
             // Locate complete CSV record respecting quotes and escapes, resuming from
-            // `scan_offset` / `csv_in_quotes` across chunks for strictly O(N) scanning.
+            // `scan_offset` / `csv_in_quotes` / `csv_at_field_start` across chunks for strictly
+            // O(N) scanning while rejecting unquoted embedded quotes.
             let rec_start = self.pos;
             let mut i = (rec_start + self.scan_offset).min(self.buf.len());
             let mut in_quotes = self.csv_in_quotes;
+            let mut at_field_start = self.csv_at_field_start;
             let mut rec_end: Option<(usize, usize)> = None;
             while i < self.buf.len() {
                 let b = self.buf[i];
@@ -1276,6 +1310,7 @@ impl CopyRecordParser {
                                     continue;
                                 }
                                 in_quotes = false;
+                                at_field_start = false;
                                 i += 1;
                                 continue;
                             } else {
@@ -1287,6 +1322,7 @@ impl CopyRecordParser {
                             break;
                         } else if self.escape == self.quote {
                             in_quotes = false;
+                            at_field_start = false;
                             i += 1;
                             continue;
                         } else {
@@ -1299,12 +1335,25 @@ impl CopyRecordParser {
                         }
                     } else if b == self.quote {
                         in_quotes = false;
+                        at_field_start = false;
                         i += 1;
                     } else {
                         i += 1;
                     }
                 } else if b == self.quote {
+                    if !at_field_start {
+                        return Err(Error::InvalidValue {
+                            message: format!(
+                                "COPY CSV line {}: unquoted quote character in field",
+                                self.line_num + 1
+                            ),
+                        });
+                    }
                     in_quotes = true;
+                    at_field_start = false;
+                    i += 1;
+                } else if b == self.delimiter {
+                    at_field_start = true;
                     i += 1;
                 } else if b == b'\n' {
                     let end_excl_cr = if i > rec_start && self.buf[i - 1] == b'\r' {
@@ -1315,6 +1364,7 @@ impl CopyRecordParser {
                     rec_end = Some((end_excl_cr, i + 1));
                     break;
                 } else {
+                    at_field_start = false;
                     i += 1;
                 }
             }
@@ -1323,12 +1373,14 @@ impl CopyRecordParser {
                 Some(pair) => {
                     self.scan_offset = 0;
                     self.csv_in_quotes = false;
+                    self.csv_at_field_start = true;
                     pair
                 }
                 None => {
                     if !eof {
                         self.scan_offset = i - rec_start;
                         self.csv_in_quotes = in_quotes;
+                        self.csv_at_field_start = at_field_start;
                         if self.pos > 0 {
                             self.buf.drain(..self.pos);
                             self.pos = 0;
@@ -1337,6 +1389,7 @@ impl CopyRecordParser {
                     }
                     self.scan_offset = 0;
                     self.csv_in_quotes = false;
+                    self.csv_at_field_start = true;
                     if in_quotes {
                         return Err(Error::InvalidValue {
                             message: format!(
@@ -1436,6 +1489,14 @@ impl CopyRecordParser {
                 } else {
                     let f_start = cur;
                     while cur < end && self.buf[cur] != self.delimiter {
+                        if self.buf[cur] == self.quote {
+                            return Err(Error::InvalidValue {
+                                message: format!(
+                                    "COPY CSV line {}: unquoted quote character in field",
+                                    self.line_num
+                                ),
+                            });
+                        }
                         cur += 1;
                     }
                     (false, Some((f_start, cur)))
@@ -1489,8 +1550,9 @@ fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         }
         i += 1;
         if i >= raw.len() {
-            out.push(b'\\');
-            break;
+            return Err(Error::InvalidValue {
+                message: "trailing backslash escape in COPY text".to_owned(),
+            });
         }
         match raw[i] {
             b'b' => {

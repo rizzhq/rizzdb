@@ -1214,19 +1214,29 @@ impl<'e> Txn<'e> {
             }
             let held = current.is_some_and(|c| ix.prefix(def, c).0 == prefix);
             if !held {
-                // The flag before the probe: a probe that may have missed backfilled entries
-                // never counts as complete (ADR-0030 decision 4).
-                let complete = authority.sink.index_complete(ix.id);
-                // ADR-0030 decision 7: the probe of an index dropped since
-                // the snapshot is skipped (the drop's `index_version` refuses the commit).
-                let probed =
+                // Only probe the shared table's ordered index when it is not a virtual staged
+                // IndexId and its completion floor `since` is at or before our snapshot `read_ts`
+                // (never probing a backfill stamped at T0 from S > read_ts). ADR-0030 decision 4
+                // still rejects commits with `SchemaChanged` if `index_complete` flips while
+                // `complete` was recorded false.
+                let complete = !self.is_staged_index(ix.id)
+                    && authority
+                        .sink
+                        .index_complete_since(ix.id)
+                        .is_some_and(|since| self.snapshot.read_ts >= since);
+                let probed = if complete {
+                    // ADR-0030 decision 7: the probe of an index dropped since
+                    // the snapshot is skipped (the drop's `index_version` refuses the commit).
                     match authority
                         .reader
                         .index_probe(self.snapshot.read_ts, ix.id, &prefix)
                     {
                         Err(Error::UnknownIndex { .. }) => None,
                         r => r?,
-                    };
+                    }
+                } else {
+                    None
+                };
                 let committed_owner = probed
                     .or_else(|| self.staged_unique_owner(ix.id, &prefix))
                     .filter(|owner| Some(*owner) != id && !self.writes.contains_key(&(t, *owner)));

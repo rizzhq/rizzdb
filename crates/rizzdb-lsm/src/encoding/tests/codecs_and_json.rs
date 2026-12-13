@@ -1293,3 +1293,35 @@ fn select_text_and_codes_at_rank_slots_multiples() {
         }
     }
 }
+
+/// A crafted `JsonShredded` chunk whose residual bytes begin with `Encoding::JsonShredded` must
+/// be rejected before recursing into `ValueChunk::structural`, preventing stack overflow.
+#[test]
+fn json_shredded_nested_residual_rejected_before_recursion() {
+    let s = spec(DataType::Json, false);
+    let vals: Vec<Value> = (0..64)
+        .map(|i| Value::Json(Json::parse(&format!(r#"{{"a":{i},"b":"v{}"}}"#, i % 4)).unwrap()))
+        .collect();
+    let (enc, base) = encode(s, &vals);
+    assert_eq!(enc, Encoding::JsonShredded);
+    // Base has zero residual: trailing 8 bytes are `residual_len = 0u32` + `crc32c`.
+    let body_without_residual = &base[..base.len() - 8];
+    assert_eq!(&base[base.len() - 8..base.len() - 4], &0u32.to_le_bytes());
+
+    // Wrap 32 levels deep with valid headers & CRCs; pre-recursion check rejects at level 0.
+    let mut nested = base.to_vec();
+    for _ in 0..32 {
+        let mut outer = Vec::with_capacity(body_without_residual.len() + 4 + nested.len() + 4);
+        outer.extend_from_slice(body_without_residual);
+        outer.extend_from_slice(&(nested.len() as u32).to_le_bytes());
+        outer.extend_from_slice(&nested);
+        let crc = rizzdb_log::crc32c(&outer);
+        outer.extend_from_slice(&crc.to_le_bytes());
+        nested = outer;
+    }
+    let err = ValueChunk::structural(Arc::from(nested), s, 64).unwrap_err();
+    assert!(
+        err.contains("residual cannot be JsonShredded"),
+        "unexpected error: {err}"
+    );
+}
