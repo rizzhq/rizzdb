@@ -322,6 +322,12 @@ fn item_8_harnesses_complete_at_small_scale() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn rizzdb_memory_bin() -> String {
+    std::env::var("NEXTEST_BIN_EXE_rizzdb-memory")
+        .or_else(|_| std::env::var("CARGO_BIN_EXE_rizzdb-memory"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_rizzdb-memory").to_string())
+}
+
 /// The `rizzdb-memory build-transient` self-test (handover builds, the live heap's peak kept by
 /// the counting allocator during each (ADR-0028), at `N / 4` and `N` rows) finds each build's
 /// transient heap within two measured scan chunks plus the builder's computed terms, and the
@@ -335,7 +341,7 @@ fn handover_builds_stream_within_two_chunks() {
     } else {
         "200000"
     };
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rizzdb-memory"))
+    let out = std::process::Command::new(rizzdb_memory_bin())
         .args(["build-transient", "--rows", rows])
         .output()
         .expect("rizzdb-memory runs");
@@ -354,7 +360,7 @@ fn handover_builds_stream_within_two_chunks() {
 #[test]
 #[allow(clippy::disallowed_methods)] // runs the measurement binary
 fn representation_bytes_match_the_allocator() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rizzdb-memory"))
+    let out = std::process::Command::new(rizzdb_memory_bin())
         .args(["rep-bytes", "--rows", "100000"])
         .output()
         .expect("rizzdb-memory runs");

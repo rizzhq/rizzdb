@@ -1916,9 +1916,11 @@ fn pgwire_rejects_simple_split_control_and_lexer_amplification_under_pool() {
     handle.shutdown().expect("shutdown");
 
     // 5. CLI rejects missing values for --password and --password-file with exit code 2.
-    let bin = env!("CARGO_BIN_EXE_rizzdb-server");
+    let bin = std::env::var("NEXTEST_BIN_EXE_rizzdb-server")
+        .or_else(|_| std::env::var("CARGO_BIN_EXE_rizzdb-server"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_rizzdb-server").to_string());
     for flag in ["--password", "--password-file"] {
-        let out = std::process::Command::new(bin)
+        let out = std::process::Command::new(&bin)
             .arg(flag)
             .output()
             .expect("spawn rizzdb-server");

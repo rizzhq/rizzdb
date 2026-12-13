@@ -28,3 +28,6 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-13 (ISS-d78s): First nightly.yml archive run failed on compile-time env!("CARGO_BIN_EXE_*") in relocated nextest archives (fixed across all 3 sites); consider an xtask lint requiring runtime NEXTEST_BIN_EXE_* lookup.
+- 2026-12-13 (MS-0030): Non-daemon run_command hits the 600s runtime cap on >10 min nightly.yml watches despite watch-ci.py --timeout 1800 and AGENTS.md NotificationTimeoutSeconds: 1800.
