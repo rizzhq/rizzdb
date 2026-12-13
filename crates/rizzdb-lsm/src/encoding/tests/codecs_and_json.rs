@@ -1601,3 +1601,116 @@ fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
         assert_eq!(kept, [0]);
     }
 }
+
+#[test]
+fn json_shredded_tiled_cap_and_o1_float_zone_check() {
+    // 1. 128 empty-string Dict subcolumns over 100k rows (~4 KiB chunk): tiled check_all,
+    //    decode_range, and gather must all reject past MAX_DECOMPRESSED_BYTES without materializing
+    //    all 100k rows across all 128 subcolumns up front.
+    let n: usize = 100_000;
+    let num_subs: usize = 128;
+    let mut sub_chunk = Vec::with_capacity(32);
+    sub_chunk.push(Encoding::Dict as u8);
+    sub_chunk.push(0u8); // nulls = 0
+    sub_chunk.extend_from_slice(&1u32.to_le_bytes()); // k = 1
+    put_for_u64(&[0u64, 0u64], &mut sub_chunk); // single "" entry
+    sub_chunk.push(0u8); // code width = 0
+    let sub_crc = rizzdb_log::crc32c(&sub_chunk);
+    sub_chunk.extend_from_slice(&sub_crc.to_le_bytes());
+    let sub_zone = zone_of(DataType::Text, &[Value::text("")]).expect("zone");
+    let mut sub_zone_bytes = Vec::new();
+    sub_zone.encode(&mut sub_zone_bytes);
+
+    let res_json = b"{}";
+    let mut res_chunk = Vec::with_capacity(32);
+    res_chunk.push(Encoding::Dict as u8);
+    res_chunk.push(0u8);
+    res_chunk.extend_from_slice(&1u32.to_le_bytes());
+    put_for_u64(&[0u64, res_json.len() as u64], &mut res_chunk);
+    res_chunk.extend_from_slice(res_json);
+    res_chunk.push(0u8);
+    let res_crc = rizzdb_log::crc32c(&res_chunk);
+    res_chunk.extend_from_slice(&res_crc.to_le_bytes());
+
+    let mut body = Vec::with_capacity(8192);
+    body.push(Encoding::JsonShredded as u8);
+    body.push(0u8); // nulls = 0
+    body.extend_from_slice(&(num_subs as u16).to_le_bytes());
+    for idx in 0..num_subs {
+        let path = format!("k{idx:03}");
+        body.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        body.extend_from_slice(path.as_bytes());
+        body.push(4u8); // DataType::Text tag
+        body.extend_from_slice(&sub_zone_bytes);
+        body.extend_from_slice(&(sub_chunk.len() as u32).to_le_bytes());
+        body.extend_from_slice(&sub_chunk);
+    }
+    body.extend_from_slice(&(res_chunk.len() as u32).to_le_bytes());
+    body.extend_from_slice(&res_chunk);
+    let body_crc = rizzdb_log::crc32c(&body);
+    body.extend_from_slice(&body_crc.to_le_bytes());
+    let bomb: Arc<[u8]> = Arc::from(body);
+
+    let json_spec = spec(DataType::Json, false);
+    let err_full = ValueChunk::full(Arc::clone(&bomb), json_spec, n as u32).unwrap_err();
+    assert!(
+        err_full.contains("MAX_DECOMPRESSED_BYTES"),
+        "tiled check_all must reject 128-subcol bomb, got: {err_full}"
+    );
+    let vc = ValueChunk::structural(bomb, json_spec, n as u32).unwrap();
+    let mut out_dec = Column::empty(DataType::Json);
+    let err_dec = vc.decode_range(0..n, &mut out_dec, None).unwrap_err();
+    assert!(
+        err_dec.contains("MAX_DECOMPRESSED_BYTES"),
+        "tiled decode_range must reject 128-subcol bomb, got: {err_dec}"
+    );
+    let sel: Vec<u32> = (0..n as u32).collect();
+    let mut out_g = Column::empty(DataType::Json);
+    let err_g = vc.gather(&sel, &mut out_g).unwrap_err();
+    assert!(
+        err_g.contains("MAX_DECOMPRESSED_BYTES"),
+        "tiled gather must reject 128-subcol bomb, got: {err_g}"
+    );
+
+    // 2. JsonShredded with FloatXor Float64 subcolumn: O(1) tight-zone check accepts finite
+    //    FloatXor chunks quickly and rejects non-finite (+inf) subcolumns with G12.
+    let build_float_shredded = |vals: &[Value]| -> Arc<[u8]> {
+        let fspec = spec(DataType::Float64, true);
+        let (_, fbytes) = encode(fspec, vals);
+        let fzone = zone_of(DataType::Float64, vals).expect("zone");
+        let mut fzone_bytes = Vec::new();
+        fzone.encode(&mut fzone_bytes);
+
+        let mut b = Vec::with_capacity(fbytes.len() + 64);
+        b.push(Encoding::JsonShredded as u8);
+        b.push(0u8);
+        b.extend_from_slice(&1u16.to_le_bytes()); // 1 subcol
+        let path = "v";
+        b.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        b.extend_from_slice(path.as_bytes());
+        b.push(2u8); // DataType::Float64 tag
+        b.extend_from_slice(&fzone_bytes);
+        b.extend_from_slice(&(fbytes.len() as u32).to_le_bytes());
+        b.extend_from_slice(&fbytes);
+        b.extend_from_slice(&0u32.to_le_bytes()); // no residual
+        let crc = rizzdb_log::crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        Arc::from(b)
+    };
+
+    let finite_vals: Vec<Value> = (0..4_096)
+        .map(|i| Value::Float64(F64::new(1.0 + (i as f64) * 0.001)))
+        .collect();
+    let ok_chunk = build_float_shredded(&finite_vals);
+    ValueChunk::full(ok_chunk, json_spec, finite_vals.len() as u32)
+        .expect("finite FloatXor JsonShredded must validate cleanly via O(1) zone check");
+
+    let mut nonfinite_vals = vec![Value::Float64(F64::new(1.0)); 256];
+    nonfinite_vals[123] = Value::Float64(F64::new(f64::INFINITY));
+    let bad_chunk = build_float_shredded(&nonfinite_vals);
+    let err_inf = ValueChunk::full(bad_chunk, json_spec, nonfinite_vals.len() as u32).unwrap_err();
+    assert!(
+        err_inf.contains("non-finite"),
+        "non-finite Float64 subcolumn must be rejected with G12, got: {err_inf}"
+    );
+}
