@@ -142,8 +142,6 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ### Hardening & red-team loop
 
-Distilled from `MS-0028`, keep hardening simple and high-signal:
-
 - **Sweep the whole class before patching:** when a P0 defect surfaces (e.g., an unchecked
   decoder allocation, an ambiguous sync path, or a typing/scoping bug), spend two minutes
   grepping all sibling paths in the same subsystem and fix the entire class in one commit,
