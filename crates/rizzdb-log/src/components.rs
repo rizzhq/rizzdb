@@ -137,6 +137,9 @@ pub fn read_system_file(
     let f = open_small_file(vfs, names, FileKind::System, file)?;
     let body = f.read_body()?;
     let sys = decode_system_body(&body, f.footer.count).map_err(|e| corrupted(&f.name, e))?;
+    if sys.replay_from.get() == u64::MAX {
+        return Err(corrupted(&f.name, "replay_from at u64::MAX cannot advance"));
+    }
     if sys.replay_from != checkpoint_ts {
         return Err(corrupted(
             &f.name,

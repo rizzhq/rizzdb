@@ -398,12 +398,18 @@ fn validate_single_catalog_change(
 /// The meta rules shared by [`DurableMeta::validate`] and `crate::DurableState::validate`.
 pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<(), String> {
     let ts = record.commit_ts();
+    if view.visible_ts().get() == u64::MAX || ts.get() == u64::MAX {
+        return Err(format!("commit_ts {ts} overflows Timestamp::MAX"));
+    }
     let expected = view.visible_ts().next();
     if ts != expected {
         return Err(format!("commit_ts {ts}, expected {expected}"));
     }
     match record {
         Record::Commit(c) => {
+            if c.txn_id.get() == u64::MAX {
+                return Err("txn_id u64::MAX overflows next_txn_id".to_owned());
+            }
             if c.catalog_version != view.catalog_version() {
                 return Err(format!(
                     "catalog version {}, current {}",
@@ -425,6 +431,12 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 ));
             }
             for m in &c.mutations {
+                if m.row_id.sequence == u64::MAX {
+                    return Err(format!(
+                        "table {}, {:?}: row_id sequence u64::MAX overflows next_sequence",
+                        m.table, m.row_id
+                    ));
+                }
                 let (def, _) = view
                     .table(m.table)
                     .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;

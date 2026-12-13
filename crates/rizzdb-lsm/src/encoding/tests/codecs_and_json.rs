@@ -1325,3 +1325,25 @@ fn json_shredded_nested_residual_rejected_before_recursion() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn plain_ends_wrapping_offset_rejected() {
+    // 31-byte Dict body + 4-byte CRC where `last = 0u64.wrapping_sub(31)` would wrap `at + len`
+    // to 0 in release mode and panic on unchecked addition in debug mode.
+    let mut body = Vec::with_capacity(35);
+    body.push(Encoding::Dict as u8);
+    body.push(0u8); // nulls = 0
+    body.extend_from_slice(&1u32.to_le_bytes()); // k = 1
+    body.extend_from_slice(&0u64.to_le_bytes()); // ForHdr base = 0
+    body.push(64u8); // ForHdr width = 64
+    body.extend_from_slice(&0u64.to_le_bytes()); // first = 0
+    body.extend_from_slice(&0u64.wrapping_sub(31).to_le_bytes()); // last wraps at + len -> 0
+    assert_eq!(body.len(), 31);
+    let crc = rizzdb_log::crc32c(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    let err = ValueChunk::structural(Arc::from(body), spec(DataType::Text, false), 60).unwrap_err();
+    assert!(
+        err.contains("overflows") || err.contains("beyond"),
+        "unexpected error: {err}"
+    );
+}

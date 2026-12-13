@@ -144,8 +144,18 @@ impl Txn<'_> {
     /// when the engine closes during the wait.
     pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let ts = self.snapshot.read_ts;
-        // ADR-0030 decision 7: an index of the snapshot's catalog without state
-        // was dropped since: `NotCovered` at every snapshot.
+        // ADR-0030 decision 7: a dropped index (committed or staged in this txn) is `NotCovered`.
+        if self
+            .catalog_view()
+            .catalog
+            .index_dropped(self.effective_catalog_version(), def.id)
+        {
+            return Err(Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage: None,
+            });
+        }
         let shared = self.engine.index_state(def.id).ok_or(Error::NotCovered {
             table: def.table,
             requested: ts,

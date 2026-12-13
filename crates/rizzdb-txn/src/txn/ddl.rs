@@ -72,6 +72,9 @@ impl StagedCatalog {
     pub(crate) fn is_staged_unique_index(&self, index: IndexId) -> bool {
         self.ops.iter().any(|op| match op {
             CatalogChange::CreateIndex(d) => d.id == index && d.is_unique(),
+            CatalogChange::CreateTableWithIndexes { indexes, .. } => {
+                indexes.iter().any(|d| d.id == index && d.is_unique())
+            }
             _ => false,
         })
     }
@@ -991,6 +994,10 @@ impl<'e> Txn<'e> {
 
     fn drop_column_inner(&mut self, table: TableId, column: ColumnId) -> Result<()> {
         let _ = self.stage_alter_table(table, SchemaChange::DropColumn { column })?;
+        let table_def = self.table_def_unguarded(table)?;
+        let ordered_ixs = self.ordered_of(table)?;
+        let mut patch_to_update_old: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
+            Vec::new();
         let rows: Vec<(RowId, WriteOp)> = self
             .writes
             .range((table, RowId::new(0))..)
@@ -1019,7 +1026,21 @@ impl<'e> Txn<'e> {
                         let next_changed: Vec<ColumnId> =
                             changed.iter().copied().filter(|c| *c != column).collect();
                         if next_changed.is_empty() {
-                            WriteOp::Update(Row::new(vals), *prev_len)
+                            let next_row = Row::new(vals);
+                            if !ordered_ixs.is_empty() && !self.indexes.has_old(table, *rid) {
+                                // `Patch` took `skip_index`, so none of `ordered_ixs`'s columns
+                                // changed; `next_row` holds the exact committed indexed values.
+                                let old = rizzdb_index::ordered::old_entries(
+                                    &ordered_ixs,
+                                    &table_def,
+                                    &next_row,
+                                    *rid,
+                                );
+                                if !old.is_empty() {
+                                    patch_to_update_old.push((*rid, old));
+                                }
+                            }
+                            WriteOp::Update(next_row, *prev_len)
                         } else {
                             WriteOp::Patch(Row::new(vals), next_changed, *prev_len, *base_ts)
                         }
@@ -1029,6 +1050,11 @@ impl<'e> Txn<'e> {
                 Some((*rid, next_op))
             })
             .collect();
+        let record_undo = !self.savepoints.is_empty();
+        for (rid, old) in patch_to_update_old {
+            self.indexes
+                .merge_old_entries_with_undo(table, rid, old, record_undo);
+        }
         for (rid, next_op) in rows {
             self.insert_write(table, rid, next_op)?;
         }
@@ -1846,6 +1872,17 @@ impl<'e> Txn<'e> {
             }
             let ixs = &ordered[t];
             if ixs.is_empty() {
+                deltas.push(Vec::new());
+                continue;
+            }
+            // A non-indexed patch took the `skip_index` fast path (no pre-image recorded in
+            // `self.indexes`): emit zero index deltas rather than synthesizing spurious adds.
+            if let WriteOp::Patch(_, changed, _, _) = op
+                && !self.indexes.has_old(*t, *id)
+                && ixs
+                    .iter()
+                    .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
+            {
                 deltas.push(Vec::new());
                 continue;
             }

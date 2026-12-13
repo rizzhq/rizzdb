@@ -274,7 +274,12 @@ pub(super) fn plain_ends(b: &[u8], offsets: &ForHdr, what: &str) -> Result<usize
         return Err(format!("G9: {what}: first offset {first}"));
     }
     let len = usize::try_from(last).map_err(|_| format!("G9: {what}: last offset {last}"))?;
-    if b.len() < offsets.at + packed_len(offsets.n, offsets.width) + len {
+    let end = offsets
+        .at
+        .checked_add(packed_len(offsets.n, offsets.width))
+        .and_then(|start| start.checked_add(len))
+        .ok_or_else(|| format!("G9: {what}: last offset {last} overflows chunk length"))?;
+    if b.len() < end {
         return Err(format!("G9: {what}: last offset {last} beyond the chunk"));
     }
     Ok(len)

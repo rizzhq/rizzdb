@@ -415,6 +415,9 @@ pub(super) fn check_component(c: &TableComponent) -> std::result::Result<(), Str
 impl ManifestV2 {
     /// The rules an in-memory manifest can break (every rule but the byte-level ones).
     pub(super) fn validate(&self) -> std::result::Result<(), String> {
+        if self.checkpoint_ts.get() == u64::MAX {
+            return Err("checkpoint_ts at u64::MAX cannot advance".to_owned());
+        }
         if self.system.replay_from != self.checkpoint_ts {
             return Err(format!(
                 "system replay_from {} differs from checkpoint_ts {}",

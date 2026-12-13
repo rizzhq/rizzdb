@@ -248,6 +248,17 @@ impl Block {
                 .ok_or_else(|| "entry kind truncated".to_owned())?;
             pos += 1;
 
+            let entry_bytes = 4usize
+                .saturating_add(cur_full_key.len())
+                .saturating_add(8)
+                .saturating_add(1)
+                .saturating_add(if kind == 1 { 12 } else { 0 });
+            if raw.len().saturating_add(entry_bytes) > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                return Err(format!(
+                    "expanded block exceeds {} bytes",
+                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                ));
+            }
             let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
             offsets.push(entry_start);
             let klen = u32::try_from(cur_full_key.len()).map_err(|_| "key too long")?;
@@ -384,6 +395,16 @@ impl Block {
                 .ok_or_else(|| "entry kind truncated".to_owned())?;
             pos += 1;
 
+            let base_bytes = 4usize
+                .saturating_add(cur_key.len())
+                .saturating_add(8)
+                .saturating_add(1);
+            if raw.len().saturating_add(base_bytes) > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                return Err(format!(
+                    "expanded block exceeds {} bytes",
+                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                ));
+            }
             let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
             offsets.push(entry_start);
             let klen = u32::try_from(cur_key.len()).map_err(|_| "key too long")?;
@@ -396,6 +417,12 @@ impl Block {
                     raw.push(1);
                     match tree {
                         Tree::Index(_) => {
+                            if raw.len().saturating_add(12) > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                return Err(format!(
+                                    "expanded block exceeds {} bytes",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                            }
                             let owner = u64::from_be_bytes(
                                 cur_key[cur_key.len() - 8..].try_into().expect("8 bytes"),
                             );
@@ -403,6 +430,12 @@ impl Block {
                             raw.extend_from_slice(&owner.to_le_bytes());
                         }
                         Tree::Keys => {
+                            if raw.len().saturating_add(12) > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                return Err(format!(
+                                    "expanded block exceeds {} bytes",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                            }
                             let owner = get_varint_u64(src, &mut pos)?;
                             raw.extend_from_slice(&8u32.to_le_bytes());
                             raw.extend_from_slice(&owner.to_le_bytes());
@@ -416,6 +449,14 @@ impl Block {
                                 .get(pos..vend)
                                 .ok_or_else(|| "value truncated".to_owned())?;
                             pos = vend;
+                            if raw.len().saturating_add(4usize.saturating_add(vlen))
+                                > crate::lz4::MAX_DECOMPRESSED_BYTES
+                            {
+                                return Err(format!(
+                                    "expanded block exceeds {} bytes",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                            }
                             let mut vr = Reader::new(vbytes);
                             skip_row_framing(&mut vr)?;
                             vr.finish()?;
@@ -1404,5 +1445,53 @@ impl RowBlockScratch {
     #[inline]
     pub fn encoded_len(&self) -> usize {
         self.encoded_len
+    }
+}
+
+#[cfg(test)]
+mod round3_bounds_tests {
+    use super::*;
+
+    fn push_varint_u32(out: &mut Vec<u8>, mut v: u32) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    #[test]
+    fn decode_v4_rejects_prefix_expansion_bomb() {
+        // 1 MiB base key reused 70 times -> > 70 MiB expanded (> 64 MiB MAX_DECOMPRESSED_BYTES)
+        // while LZ4 payload is only a few kilobytes.
+        let key_len = 1024 * 1024;
+        let count = 70u32;
+        let mut src = Vec::with_capacity(key_len + 1024);
+        // Entry 0: shared=0, unshared=key_len, zeros, d_ts=0, kind=0
+        push_varint_u32(&mut src, 0);
+        push_varint_u32(&mut src, key_len as u32);
+        src.resize(src.len() + key_len, 0u8);
+        src.push(0); // d_ts = 0
+        src.push(0); // kind = tombstone
+        for idx in 1..count {
+            push_varint_u32(&mut src, (key_len - 1) as u32);
+            push_varint_u32(&mut src, 1);
+            src.push(idx as u8); // strictly ascending
+            src.push(0); // d_ts = 0
+            src.push(0); // kind = tombstone
+        }
+        let mut compressed = Vec::new();
+        crate::lz4::compress_block(&src, &mut compressed);
+        let raw_len = src.len() as u32;
+        compressed.extend_from_slice(&raw_len.to_le_bytes());
+        compressed.extend_from_slice(&(count | BLOCK_LZ4_FLAG).to_le_bytes());
+        let crc = rizzdb_log::crc32c(&compressed);
+        compressed.extend_from_slice(&crc.to_le_bytes());
+
+        let err = Block::decode_v4_owned(compressed, Tree::Keys).unwrap_err();
+        assert!(
+            err.contains("expanded block exceeds"),
+            "unexpected error: {err}"
+        );
     }
 }

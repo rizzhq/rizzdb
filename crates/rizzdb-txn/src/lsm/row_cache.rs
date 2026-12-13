@@ -392,7 +392,7 @@ impl RowCache {
     pub(crate) fn get_batch(
         &self,
         arena: &[u8],
-        specs: &[(u32, u32, u64)],
+        specs: &[(usize, usize, u64)],
         read_ts: Timestamp,
         out: &mut [Option<(RowId, Row)>],
     ) -> usize {
@@ -403,7 +403,7 @@ impl RowCache {
         }
         if n == 1 {
             let (start, len, seq) = specs[0];
-            let key = &arena[start as usize..(start + len) as usize];
+            let key = &arena[start..start + len];
             if let Some(hit) = self.shard(key).get_no_lru(key, read_ts, seq) {
                 out[0] = Some(hit);
                 return 1;
@@ -413,7 +413,7 @@ impl RowCache {
         let mut counts = [0usize; SHARDS];
         let mut shard_of = Vec::with_capacity(n);
         for &(start, len, _) in specs {
-            let key = &arena[start as usize..(start + len) as usize];
+            let key = &arena[start..start + len];
             let s = shard_index(key);
             counts[s] += 1;
             shard_of.push(s as u8);
@@ -440,7 +440,7 @@ impl RowCache {
             let shard = lock(&self.shards[s]);
             for &i in &order[starts[s]..end] {
                 let (start, len, seq) = specs[i];
-                let key = &arena[start as usize..(start + len) as usize];
+                let key = &arena[start..start + len];
                 if let Some(hit) = shard.get_no_lru(key, read_ts, seq) {
                     out[i] = Some(hit);
                     hits += 1;
@@ -575,11 +575,11 @@ mod tests {
                     0,
                 );
             }
-            let start = arena.len() as u32;
+            let start = arena.len();
             arena.extend_from_slice(&key);
             // Request wrong seq for i == 4 to verify seq check.
             let expected_seq = if i == 4 { 999 } else { i + 1 };
-            specs.push((start, key.len() as u32, expected_seq));
+            specs.push((start, key.len(), expected_seq));
         }
         // Snapshot ts = 25: even keys with 10 + i <= 25 (i in 0,2,4,6,8,10,12,14) except i==4 (wrong seq).
         let mut out = vec![None; specs.len()];

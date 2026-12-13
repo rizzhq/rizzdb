@@ -1425,14 +1425,14 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         // without touching row_tree, and batch-fetch only misses.
         let use_cache = !self.row_cache.is_empty();
         let mut keys_arena: Vec<u8> = Vec::new();
-        let mut key_specs: Vec<(u32, u32, u64)> = Vec::new();
+        let mut key_specs: Vec<(usize, usize, u64)> = Vec::new();
         let mut miss_seqs: Vec<u64> = Vec::new();
         let mut ascending = true;
         let mut prev_seq: Option<u64> = None;
         let last_key = Self::walk_owners(&root, ts, range, after, max, |key, seq| {
             if use_cache {
-                let start = u32::try_from(keys_arena.len()).unwrap_or(u32::MAX);
-                let len = u32::try_from(key.len()).unwrap_or(u32::MAX);
+                let start = keys_arena.len();
+                let len = key.len();
                 keys_arena.extend_from_slice(key);
                 key_specs.push((start, len, seq));
             } else {
@@ -1701,7 +1701,8 @@ pub(crate) fn clean_group_doc_ids(
     }
     if g.last_seq.saturating_sub(g.first_seq) + 1 == u64::from(g.puts) {
         let start = g.first_seq as u32;
-        out.extend(start..start + g.puts);
+        let end = g.last_seq as u32;
+        out.extend(start..=end);
         return Ok(());
     }
     let chunk = run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Sequences)?;

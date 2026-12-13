@@ -1209,6 +1209,13 @@ pub fn finish(
         }
         quarantine(fs, first, replayed.lost_segment.unwrap_or(first))?;
     }
+    if replayed.visible_ts.get() == u64::MAX {
+        return Err(Error::WalCorrupted {
+            file: "wal".to_owned(),
+            offset: 0,
+            reason: "recovered visible_ts at u64::MAX cannot open next WAL segment".to_owned(),
+        });
+    }
     let wal = WalWriter::create_with(
         vfs.clone(),
         replayed.visible_ts.next(),

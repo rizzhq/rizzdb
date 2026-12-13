@@ -890,6 +890,13 @@ impl<'a> WalReader<'a> {
         after: Timestamp,
         window_size: usize,
     ) -> Result<Self> {
+        if after.get() == u64::MAX {
+            return Err(Error::WalCorrupted {
+                file: "wal".to_owned(),
+                offset: 0,
+                reason: "WAL replay point at u64::MAX cannot advance".to_owned(),
+            });
+        }
         Ok(Self {
             vfs,
             after,

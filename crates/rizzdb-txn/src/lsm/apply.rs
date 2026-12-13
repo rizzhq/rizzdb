@@ -178,8 +178,9 @@ impl ApplySink for LsmAuthority {
             let m = a.mutation;
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
             let seq = m.row_id.sequence;
-            self.next_sequence.fetch_max(seq + 1, Ordering::Relaxed);
-            self.committed_next.fetch_max(seq + 1, Ordering::Relaxed);
+            let next_seq = seq.saturating_add(1);
+            self.next_sequence.fetch_max(next_seq, Ordering::Relaxed);
+            self.committed_next.fetch_max(next_seq, Ordering::Relaxed);
             let prev = a.prev.map_or(0, |p| u64::from(p.len));
             // The after-image (a put's row or a patch's resolved image); an update or
             // a patch writes no key-tree entry (its key is unchanged).
