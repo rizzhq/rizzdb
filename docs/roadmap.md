@@ -13,17 +13,17 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-(no active milestone — `MS-0030` closed; `MS-0029` is next)
+- [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
+  by-construction resource/cancel bounds (`BoundedDecodeSink`, `ExecCtx`, `EnsureCooperative`,
+  `ISS-7rva`), unified transactional DDL + shared `CommitFence` (`ISS-8zvs`), canonical
+  value/coercion/cast semantics (`ISS-eacx`), unified SQL `Binder` (`SlotId`) and single
+  `TypeCoercion` analyzer pass (`ISS-17np`), IR-level subquery decorrelation & SQL execution
+  monolith split (`ISS-9b60`), physical-plan fast-path rules with sanity checker (`ISS-gkpt`),
+  generic `SidecarIndexStore` lifecycle (`ISS-k7nq`), 64-bit FTS `Candidates` (`ISS-xctj`), and
+  `rizzdb-base` → `rizzdb-sync` rename (`ISS-b4a6`) — laying a clean foundation ahead of
+  `MS-0023`.
 
 ## Next
-- [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
-  centralize canonical value/coercion/cast semantics (`ISS-eacx`), unified SQL `Binder` (`SlotId`)
-  and single `TypeCoercion` analyzer pass (`ISS-17np`), IR-level subquery decorrelation & SQL
-  execution monolith split (`ISS-9b60`), physical-plan fast-path rules with sanity checker
-  (`ISS-gkpt`), by-construction resource/cancel bounds (`BoundedDecodeSink`, `ExecCtx`,
-  `EnsureCooperative`, `ISS-7rva`), generic `SidecarIndexStore` lifecycle (`ISS-k7nq`), and
-  unified transactional DDL + shared `CommitFence` (`ISS-8zvs`) — laying a clean foundation ahead
-  of `MS-0023`.
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
   (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),

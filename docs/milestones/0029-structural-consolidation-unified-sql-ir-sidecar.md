@@ -1,7 +1,7 @@
 ---
 id: MS-0029
 title: "Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds"
-status: planned
+status: active
 created: 2026-12-13
 ---
 
@@ -42,7 +42,7 @@ serving, FTS, JSON, or OLAP performance and while preparing a clean foundation f
      is bounded and cancellable by construction (inspired by
      `refs/datafusion/datafusion/execution/src/memory_pool/mod.rs` and
      `refs/datafusion/datafusion/physical-optimizer/src/ensure_coop.rs`).
-3. **Generic Sidecar Index Lifecycle** (`ISS-k7nq`):
+3. **Generic Sidecar Index Lifecycle & 64-bit FTS Candidates** (`ISS-k7nq` → `ISS-xctj`):
    - Extract a single `SidecarIndexStore<I>` state machine (`Building → Live → Persisting →
      Fallback → Closed`) tested with `loom`/`shuttle` for atomic `apply_commit`, budgeted
      `build_buffer`/`persist_buffer` with rebase, `scan_fallback`, and `CloseState`/checkpoint/DDL
@@ -51,6 +51,9 @@ serving, FTS, JSON, or OLAP performance and while preparing a clean foundation f
      `refs/tantivy/src/indexer/segment_updater.rs`; evaluate per-run ClickHouse-style
      `refs/clickhouse/src/Storages/MergeTree/MergeTreeIndices.h` integration as a documented ADR
      alternative).
+   - Replace 32-bit `RoaringBitmap` in `FtsHits.matched`, FTS `within` filters, SQL FTS pushdown,
+     and faceted text search with 64-bit `Candidates` (`PBitmap`) so tables with `RowId` sequences
+     above `u32::MAX` never suffer silent false negatives (`ISS-xctj`).
 4. **Unified DDL & Write Commit Fence** (`ISS-8zvs`):
    - Collapse autocommit DDL (`ddl.rs`) into a thin wrapper over transactional DDL (`txn/ddl.rs`,
      `ADR-0060`; inspired by `refs/duckdb/src/catalog/catalog_set.cpp`) and extract a shared
@@ -61,17 +64,57 @@ serving, FTS, JSON, or OLAP performance and while preparing a clean foundation f
      `rizzdb-log` and depended on only by `rizzdb-index` and `rizzdb-txn`) to `crates/rizzdb-sync`,
      updating `tools/xtask` lints, living docs, and amending `ADR-0041`.
 
-## Draft Exit Criteria (to finalize with the user before activation)
+## Exit criteria
 
-1. All 8 issues (`ISS-eacx`, `ISS-17np`, `ISS-9b60`, `ISS-gkpt`, `ISS-7rva`, `ISS-k7nq`,
-   `ISS-xctj`, `ISS-8zvs`) are `done`, with ADRs documenting the unified SQL IR, `SidecarIndexStore`
-   lifecycle, and `CommitFence` contracts.
-2. Zero functional regressions across the full test suite, live PG 16 differential & ORM suites
-   (`scripts/verify-pg-compat.py`, `scripts/verify-orm-compat.py`), SLT corpora, `loom`/`shuttle`,
-   and `nightly.yml`.
-3. Zero performance regressions (within measurement noise) on PK point/range serving, FTS BM25 +
-   facets, JSON pushdown, and OLAP scan benchmarks compared against pre-`MS-0029` baselines.
-4. One 4-domain Red-Team audit round over the refactored subsystems completes with zero
-   confirmed P0 defects.
+1. **All 9 issues `done`** (`ISS-7rva`, `ISS-8zvs`, `ISS-eacx`, `ISS-17np`, `ISS-9b60`,
+   `ISS-gkpt`, `ISS-k7nq`, `ISS-xctj`, `ISS-b4a6`), with accepted ADRs documenting the unified
+   SQL typed IR & binding contract, `SidecarIndexStore` lifecycle, and `CommitFence` / unified
+   DDL boundary, plus an `ADR-0041` amendment for `rizzdb-sync`.
+2. **Zero functional regressions** across push `ci.yml`, full `nightly.yml` (including live PG 16
+   `verify-pg-compat.py`, `verify-orm-compat.py`, `pg-drivers`, SLT corpora, `lsm-tiny`,
+   `storage-column`, `differentials`, `fuzz-smoke`, and `macos-smoke`), and `loom`/`shuttle`
+   concurrency models.
+3. **Zero performance regressions** (within `<= 10%` measurement noise on the same host) on PK
+   point/range serving (`oltp-embedded`), FTS BM25 + facets (`fts-probe`), JSON pushdown & SQL
+   fast-paths (`rizzdb-sqlbench`), and column-primary OLAP scans (`eshop-analytics`) compared
+   against the pre-`MS-0029` baseline recorded below.
+4. **Zero-P0 4-domain Red-Team audit:** one fresh blind 4-domain Red-Team audit round
+   (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics, Server/pgwire) over the
+   refactored subsystems completes with zero confirmed P0 defects.
 
-Exit criteria and a protocol are finalized with the user before the milestone becomes active.
+## Protocol
+
+- **Pre-`MS-0029` performance baseline (`83ca031`, plain `--release`, 2-vCPU Ubuntu 24.04 devbox):**
+  - `rizzdb-experiment oltp-embedded --rows 50000 --reads 50000 --scans 5000 --sync-ops 1000 --async-ops 10000 --seed 1`:
+    - Point read (proj API): `602,172 ops/s`, `p50 0.7 us`
+    - Point read (prepared SQL): `370,105 ops/s`, `p50 1.7 us`
+    - Range scan 100 rows (RO API / prep SQL): `11,453 ops/s` (`p50 82.4 us`) / `7,795 ops/s` (`p50 119.5 us`)
+    - Mixed OLTP 50/40/10 (Async): `86,119 ops/s`, `p50 10.0 us`
+  - `rizzdb-experiment fts-probe --rows 50000 --reps 15 --updates 50`:
+    - `fts_rare_single`: `0.079 ms`, `fts_broad_single`: `0.055 ms`, `fts_2term_and`: `0.077 ms`,
+      `fts_plus_facets_counts`: `0.082 ms`, `sql_fts_topk_bm25`: `0.051 ms`,
+      `fts_update_docs`: `0.102 ms/doc`
+  - `rizzdb-experiment eshop-analytics --storage column --lines 200000 --reps 7`:
+    - `Q1-Q3 warm median`: `0.946 ms`, `1.794 ms`, `1.349 ms`
+  - `rizzdb-sqlbench` (50k `items` with `FULLTEXT (title)`, `BITMAP (attrs)` JSON, `(cat, price)`, `warmups=3, repeats=15`):
+    - `sql_pk_point`: `0.022 ms`, `sql_pk_in_50`: `0.235 ms`, `sql_pk_range_100`: `0.083 ms`,
+      `sql_json_attr_filter`: `2.444 ms`, `sql_json_agg`: `4.162 ms`,
+      `sql_fts_bm25_top20`: `0.548 ms`, `sql_olap_group_by`: `8.550 ms`
+  - Re-run identically on the same host at milestone closeout.
+- **Per-issue gate:** every issue closes with `scripts/check-closeout.py --pre-push`, targeted
+  `loom`/`shuttle` models and `--differentials` / live PG 16 checks for affected subsystems,
+  `scripts/records.py check`, and green push `ci.yml`.
+- **Closeout audit & CI:** after all 9 issues are `done`, run the fresh 4-domain blind Red-Team
+  audit (fixing any confirmed P0 before sign-off), re-run the same-host release benchmark suite
+  against the recorded baseline, obtain a green full `nightly.yml` run on the closing commit,
+  audit `docs/suggestions.md`, and move `MS-0029` to `in-review` for user sign-off.
+
+## Scope
+
+**In scope:** `rizzdb-core`, `rizzdb-base` (`rizzdb-sync`), `rizzdb-lsm`, `rizzdb-index`,
+`rizzdb-txn`, `rizzdb-sql`, `rizzdb-query`, `rizzdb-server`, `tools/xtask`, ADRs, and living
+docs affected by the consolidations above.
+
+**Out of scope:** New SQL surface features (`VIEW`, `UNION`/`INTERSECT`/`EXCEPT` expansion,
+`WITH RECURSIVE`, window functions, sequences — `MS-0023`), GCP hosted ops (`MS-0024`),
+single-node analytical scaling (`MS-0010`), and replication/PITR (`MS-0025`).
