@@ -101,6 +101,7 @@ pub(crate) struct ClientStream {
     write_buf: Vec<u8>,
     shutdown: Option<Arc<AtomicBool>>,
     cancel: Option<Arc<AtomicBool>>,
+    statement_deadline: Option<Instant>,
     write_timeout: Duration,
 }
 
@@ -114,6 +115,7 @@ impl ClientStream {
             write_buf: Vec::with_capacity(WRITE_BUF_CAP),
             shutdown: None,
             cancel: None,
+            statement_deadline: None,
             write_timeout: Duration::from_secs(30),
         }
     }
@@ -130,6 +132,7 @@ impl ClientStream {
             write_buf: Vec::with_capacity(1024),
             shutdown: None,
             cancel: None,
+            statement_deadline: None,
             write_timeout: Duration::from_secs(30),
         }
     }
@@ -160,6 +163,10 @@ impl ClientStream {
 
     pub(crate) fn set_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
         self.cancel = cancel;
+    }
+
+    pub(crate) fn set_statement_deadline(&mut self, deadline: Option<Instant>) {
+        self.statement_deadline = deadline;
     }
 
     pub(crate) fn into_memory_output(mut self) -> Vec<u8> {
@@ -326,6 +333,7 @@ impl ClientStream {
                     write_buf: self.write_buf,
                     shutdown: self.shutdown,
                     cancel: self.cancel,
+                    statement_deadline: self.statement_deadline,
                     write_timeout,
                 })
             }
@@ -362,7 +370,16 @@ impl ClientStream {
                 format!("statement cancelled during {kind_label}"),
             ));
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if let Some(stmt_dl) = self.statement_deadline
+            && now >= stmt_dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("statement timeout exceeded during {kind_label}"),
+            ));
+        }
+        if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("socket {kind_label} timed out"),
@@ -376,8 +393,12 @@ impl ClientStream {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.write_all(buf);
         }
-        let deadline = Instant::now() + self.write_timeout;
-        let check_ctrl = self.shutdown.is_some() || self.cancel.is_some();
+        let mut deadline = Instant::now() + self.write_timeout;
+        if let Some(stmt_dl) = self.statement_deadline {
+            deadline = deadline.min(stmt_dl);
+        }
+        let check_ctrl =
+            self.shutdown.is_some() || self.cancel.is_some() || self.statement_deadline.is_some();
         while !buf.is_empty() {
             if check_ctrl {
                 self.check_write_abort(deadline, "write")?;
@@ -455,8 +476,12 @@ impl ClientStream {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.flush();
         }
-        let deadline = Instant::now() + self.write_timeout;
-        let check_ctrl = self.shutdown.is_some() || self.cancel.is_some();
+        let mut deadline = Instant::now() + self.write_timeout;
+        if let Some(stmt_dl) = self.statement_deadline {
+            deadline = deadline.min(stmt_dl);
+        }
+        let check_ctrl =
+            self.shutdown.is_some() || self.cancel.is_some() || self.statement_deadline.is_some();
         loop {
             if check_ctrl {
                 self.check_write_abort(deadline, "flush")?;

@@ -211,13 +211,13 @@ impl EngineInner {
                         .to_owned(),
                 }),
                 BulkLoadMode::Atomic => self
-                    .bulk_load_single_txn(table, expected_catalog_version, rows)
+                    .bulk_load_single_txn(table, expected_catalog_version, cancel, rows)
                     .map(|rows| BulkLoadReport {
                         rows,
                         path: BulkLoadPath::SingleTxnAtomic,
                     }),
                 BulkLoadMode::BestEffort => self
-                    .bulk_load_batched(table, expected_catalog_version, rows)
+                    .bulk_load_batched(table, expected_catalog_version, cancel, rows)
                     .map(|rows| BulkLoadReport {
                         rows,
                         path: BulkLoadPath::BatchedNonAtomic,
@@ -236,13 +236,13 @@ impl EngineInner {
                     target: rizzdb_core::ConflictTarget::Key(rizzdb_core::Key::from_bytes(&[])),
                 }),
                 BulkLoadMode::Atomic => self
-                    .bulk_load_single_txn(table, expected_catalog_version, rows)
+                    .bulk_load_single_txn(table, expected_catalog_version, cancel, rows)
                     .map(|rows| BulkLoadReport {
                         rows,
                         path: BulkLoadPath::SingleTxnAtomic,
                     }),
                 BulkLoadMode::BestEffort => self
-                    .bulk_load_batched(table, expected_catalog_version, rows)
+                    .bulk_load_batched(table, expected_catalog_version, cancel, rows)
                     .map(|rows| BulkLoadReport {
                         rows,
                         path: BulkLoadPath::BatchedNonAtomic,
@@ -309,14 +309,14 @@ impl EngineInner {
             }
             if mode == BulkLoadMode::Atomic {
                 return self
-                    .bulk_load_single_txn(table, expected_catalog_version, rows)
+                    .bulk_load_single_txn(table, expected_catalog_version, cancel, rows)
                     .map(|rows| BulkLoadReport {
                         rows,
                         path: BulkLoadPath::SingleTxnAtomic,
                     });
             }
             return self
-                .bulk_load_batched(table, expected_catalog_version, rows)
+                .bulk_load_batched(table, expected_catalog_version, cancel, rows)
                 .map(|rows| BulkLoadReport {
                     rows,
                     path: BulkLoadPath::BatchedNonAtomic,
@@ -495,6 +495,7 @@ impl EngineInner {
                         expected_catalog_version,
                         &version,
                         load_ts,
+                        cancel,
                     ),
                     BulkLoadPath::SingleTxnAtomic,
                 )
@@ -505,6 +506,7 @@ impl EngineInner {
                         expected_catalog_version,
                         &version,
                         load_ts,
+                        cancel,
                     ),
                     BulkLoadPath::BatchedNonAtomic,
                 )
@@ -790,6 +792,7 @@ impl EngineInner {
                     expected_catalog_version,
                     &installed_entry,
                     load_ts,
+                    cancel,
                 ),
                 BulkLoadPath::SingleTxnAtomic,
             )
@@ -800,6 +803,7 @@ impl EngineInner {
                     expected_catalog_version,
                     &installed_entry,
                     load_ts,
+                    cancel,
                 ),
                 BulkLoadPath::BatchedNonAtomic,
             )
@@ -816,6 +820,7 @@ impl EngineInner {
         expected_catalog_version: Option<CatalogVersion>,
         version: &rizzdb_lsm::Version,
         load_ts: Timestamp,
+        cancel: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<usize> {
         const CHUNK: usize = 5_000;
         let mut tx = self.begin();
@@ -825,11 +830,19 @@ impl EngineInner {
         let mut total = 0usize;
         crate::lsm::LsmAuthority::read_bulk_rows(version, load_ts, CHUNK, |batch| {
             for row in batch {
+                if total.is_multiple_of(1024)
+                    && let Some(check) = cancel
+                {
+                    check()?;
+                }
                 tx.insert(table, row)?;
                 total += 1;
             }
             Ok(())
         })?;
+        if let Some(check) = cancel {
+            check()?;
+        }
         if total > 0 {
             tx.commit()?;
         }
@@ -840,6 +853,7 @@ impl EngineInner {
         &self,
         table: TableId,
         expected_catalog_version: Option<CatalogVersion>,
+        cancel: Option<&dyn Fn() -> Result<()>>,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
     ) -> Result<usize> {
         let mut tx = self.begin();
@@ -848,8 +862,16 @@ impl EngineInner {
         }
         let mut total = 0usize;
         for row in rows {
+            if total.is_multiple_of(1024)
+                && let Some(check) = cancel
+            {
+                check()?;
+            }
             tx.insert(table, row?)?;
             total += 1;
+        }
+        if let Some(check) = cancel {
+            check()?;
         }
         if total > 0 {
             tx.commit()?;
@@ -863,16 +885,25 @@ impl EngineInner {
         expected_catalog_version: Option<CatalogVersion>,
         version: &rizzdb_lsm::Version,
         load_ts: Timestamp,
+        cancel: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<usize> {
         const BATCH: usize = 5_000;
         let mut total = 0usize;
         crate::lsm::LsmAuthority::read_bulk_rows(version, load_ts, BATCH, |batch| {
+            if let Some(check) = cancel {
+                check()?;
+            }
             let n = batch.len();
             let mut tx = self.begin();
             if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp) {
                 return Err(Error::SchemaChanged { table });
             }
-            for row in batch {
+            for (i, row) in batch.into_iter().enumerate() {
+                if i.is_multiple_of(1024)
+                    && let Some(check) = cancel
+                {
+                    check()?;
+                }
                 tx.insert(table, row)?;
             }
             tx.commit()?;
@@ -886,12 +917,16 @@ impl EngineInner {
         &self,
         table: TableId,
         expected_catalog_version: Option<CatalogVersion>,
+        cancel: Option<&dyn Fn() -> Result<()>>,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
     ) -> Result<usize> {
         const BATCH: usize = 5_000;
         let mut iter = rows.into_iter().peekable();
         let mut total = 0usize;
         while iter.peek().is_some() {
+            if let Some(check) = cancel {
+                check()?;
+            }
             let mut tx = self.begin();
             if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp) {
                 return Err(Error::SchemaChanged { table });
@@ -900,6 +935,11 @@ impl EngineInner {
             while in_batch < BATCH
                 && let Some(row) = iter.next()
             {
+                if in_batch.is_multiple_of(1024)
+                    && let Some(check) = cancel
+                {
+                    check()?;
+                }
                 tx.insert(table, row?)?;
                 in_batch += 1;
             }

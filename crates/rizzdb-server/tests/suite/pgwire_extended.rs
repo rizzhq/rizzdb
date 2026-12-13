@@ -2342,3 +2342,177 @@ fn create_table_column_and_constraint_caps_and_linear_unique_naming() {
         assert!(conn.execute("INSERT INTO many_uniques VALUES (1)").is_err());
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_wire_write() {
+    use std::io::Read as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // 24 MiB shared pool; one ~16 MiB materialized ResultSet exceeds loopback TCP buffers so the
+    // server stalls mid-write while retaining its pool reservation, causing a 2nd concurrent
+    // connection running the same query to fail with SQLSTATE 53200.
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            query_memory_limit: Some(24 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            max_connections: Some(8),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+
+    let mut setup = ExtClient::connect_plain(addr, "postgres", None).expect("setup");
+    let (msgs, _) =
+        setup.simple_query("CREATE TABLE big_res (id BIGINT PRIMARY KEY, tag BIGINT, pad TEXT)");
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    let pad = "a".repeat(8 * 1024);
+    for batch in 0..2i64 {
+        let mut insert_sql = String::from("INSERT INTO big_res VALUES ");
+        for j in 0..100i64 {
+            let i = batch * 100 + j;
+            if j > 0 {
+                insert_sql.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(insert_sql, "({i}, 0, '{pad}')");
+        }
+        let (msgs, _) = setup.simple_query(&insert_sql);
+        assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    }
+    setup.terminate();
+
+    // 1. Non-suspended Extended Query `Execute(max_rows = i32::MAX)` materializes ~16 MiB and
+    //    stalls mid-write while client 1 pauses reading. The shared QueryMemoryPool must stay
+    //    charged, rejecting a 2nd concurrent connection with SQLSTATE 53200.
+    let mut c1 = ExtClient::connect_plain(addr, "postgres", None).expect("c1");
+    c1.send_parse("q1", "SELECT id, REPEAT(pad, 10) FROM big_res", &[]);
+    c1.send_bind("p1", "q1", &[], &[], &[]);
+    c1.send_execute("p1", i32::MAX);
+    c1.send_sync();
+
+    let wait_start = std::time::Instant::now();
+    while handle.database_metrics().query_memory_used_bytes < 12 * 1024 * 1024 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(3),
+            "expected stalled non-suspended Execute to hold QueryMemoryPool reservation, used={}",
+            handle.database_metrics().query_memory_used_bytes
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut c2 = ExtClient::connect_plain(addr, "postgres", None).expect("c2");
+    c2.send_parse("q2", "SELECT id, REPEAT(pad, 10) FROM big_res", &[]);
+    c2.send_bind("p2", "q2", &[], &[], &[]);
+    c2.send_execute("p2", i32::MAX);
+    c2.send_sync();
+    let (msgs2, _) = c2.read_until_ready();
+    let err2 = msgs2
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| parse_error_code_and_msg(&m.body))
+        .expect("2nd concurrent materialized query must fail 53200 while 1st holds pool");
+    assert!(err2.contains("53200"), "expected 53200, got {err2}");
+    c2.terminate();
+
+    // Drain c1 and verify reservation returns cleanly to 0.
+    let (msgs1, status1) = c1.read_until_ready();
+    assert_eq!(status1, b'I');
+    assert!(msgs1.iter().all(|m| m.tag != b'E'), "{msgs1:?}");
+    c1.terminate();
+
+    let drain_start = std::time::Instant::now();
+    while handle.database_metrics().query_memory_used_bytes != 0 {
+        assert!(
+            drain_start.elapsed() < Duration::from_secs(2),
+            "expected pool used_bytes to return to 0 after c1 drained, got {}",
+            handle.database_metrics().query_memory_used_bytes
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    handle.shutdown().expect("shutdown");
+
+    // 2. `ServerConfig::statement_timeout = 150ms` must abort BOTH materialized
+    //    (`UPDATE ... RETURNING`) and streaming (`SELECT`) wire writes when a client stalls
+    //    reading, well before the 30s socket write_timeout.
+    let db2 = Database::in_memory().expect("db2");
+    let handle2 = Server::start(
+        db2,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            max_connections: Some(4),
+            statement_timeout: Some(Duration::from_millis(120)),
+            ..Default::default()
+        },
+    )
+    .expect("server2");
+    let addr2 = handle2.local_addr();
+    let mut setup2 = ExtClient::connect_plain(addr2, "postgres", None).expect("setup2");
+    let (msgs, _) =
+        setup2.simple_query("CREATE TABLE big_res (id BIGINT PRIMARY KEY, tag BIGINT, pad TEXT)");
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    for batch in 0..2i64 {
+        let mut insert_sql = String::from("INSERT INTO big_res VALUES ");
+        for j in 0..100i64 {
+            let i = batch * 100 + j;
+            if j > 0 {
+                insert_sql.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(insert_sql, "({i}, 0, '{pad}')");
+        }
+        let (msgs, _) = setup2.simple_query(&insert_sql);
+        assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    }
+    setup2.terminate();
+
+    for (label, sql) in [
+        (
+            "materialized_returning",
+            "UPDATE big_res SET tag = 1 RETURNING id, REPEAT(pad, 10)",
+        ),
+        (
+            "streaming_select",
+            "SELECT id, REPEAT(pad, 10) FROM big_res",
+        ),
+    ] {
+        let mut slow = ExtClient::connect_plain(addr2, "postgres", None).expect(label);
+        let mut qbody = sql.as_bytes().to_vec();
+        qbody.push(0);
+        slow.send_msg(b'Q', &qbody);
+        slow.flush();
+
+        // Pause reading until after the 120ms statement_timeout elapses so the server hits the
+        // statement deadline mid-write and closes the connection rather than hanging 30s.
+        std::thread::sleep(Duration::from_millis(180));
+        let started = std::time::Instant::now();
+        let mut saw_eof_or_err = false;
+        let mut sink = [0u8; 64 * 1024];
+        while started.elapsed() < Duration::from_secs(2) {
+            match slow.stream.read(&mut sink) {
+                Ok(0) | Err(_) => {
+                    saw_eof_or_err = true;
+                    break;
+                }
+                Ok(_) => continue,
+            }
+        }
+        assert!(
+            saw_eof_or_err,
+            "{label}: server did not abort slow wire write after statement_timeout"
+        );
+    }
+
+    handle2.shutdown().expect("shutdown2");
+}
