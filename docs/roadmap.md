@@ -21,8 +21,8 @@ scripts/records.py issue next                       # what to work on
   `RIZZDB_SEED=` reproduction paths (`ISS-mag3`), scope `nightly.yml` `storage-column`/`lsm-tiny`
   and add a fast cross-mode smoke target (`ISS-3a3a`), trim slow `[profile.ci]` tests under 65 s
   warm `--pre-push` (`ISS-kfde`), promote black-box adversarial checks and remove CPU-speed test
-  flakes (`ISS-n7jd`), and unify test/CI CLI tooling + `docs/testing.md` (`ISS-j2c4`) — establishing
-  a fast, reliable verification base before `MS-0029`.
+  flakes (`ISS-n7jd`), and unify test/CI CLI tooling, docs, and agent instructions (`ISS-j2c4`) —
+  establishing a fast, reliable verification base before `MS-0029`.
 - [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
   centralize canonical value/coercion/cast semantics (`ISS-eacx`), unified SQL `Binder` (`SlotId`)
   and single `TypeCoercion` analyzer pass (`ISS-17np`), IR-level subquery decorrelation & SQL

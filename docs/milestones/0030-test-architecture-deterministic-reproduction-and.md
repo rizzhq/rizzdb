@@ -32,10 +32,11 @@ architecture ahead of `MS-0029`:
    high-signal adversarial checks (server liveness/limits, `pgwire` fuzz, DDL crash atomicity,
    `UNIQUE` backfill race) into maintained regression suites and audit wall-clock/timeout tests so
    they cannot race memory budgets or fast CI CPUs.
-6. **Unified test & CI CLI tooling (`ISS-j2c4`):** expose a coherent tier/verification CLI in
-   `scripts/check-closeout.py`, add `--run` / `--nightly` watch mode to `scripts/watch-ci.py`, add
-   `--goal-file` to `scripts/records.py issue new`, and update `docs/testing.md` as the single
-   current map of tiers and commands.
+6. **Unified test & CI CLI tooling, docs & agent instructions (`ISS-j2c4`):** expose a coherent
+   tier/verification CLI in `scripts/check-closeout.py`, add `--run` / `--nightly` watch mode to
+   `scripts/watch-ci.py`, add `--goal-file` to `scripts/records.py issue new`, and synchronize
+   `AGENTS.md`, `docs/development-process.md`, `docs/testing.md`, and `README.md` so agent
+   instructions and living docs accurately reflect the unified tiers, workflows, and commands.
 
 ## Exit criteria
 
@@ -53,7 +54,10 @@ architecture ahead of `MS-0029`:
    - Hosted `nightly.yml` `storage-column` and `lsm-tiny` run only storage/LSM-dependent packages
      (no redundant runs of storage-independent crates), and the new cross-mode smoke target passes
      locally and in CI.
-5. **Green closeout & triage:** Push CI green on every commit, full `nightly.yml` green on the
+5. **Aligned documentation & agent instructions:** `AGENTS.md`, `docs/development-process.md`,
+   `docs/testing.md`, and `README.md` match the new test tiers, CI workflows, and unified CLI with
+   zero stale or contradictory commands or legacy phase/decision-log references.
+6. **Green closeout & triage:** Push CI green on every commit, full `nightly.yml` green on the
    milestone-closing commit, and `docs/suggestions.md` audited and triaged before close.
 
 ## Protocol
@@ -70,7 +74,8 @@ architecture ahead of `MS-0029`:
 
 **In scope:** `.config/nextest.toml`, `.github/workflows/` (`ci.yml`, `nightly.yml`,
 `pg-drivers.yml`, `crash-campaign.yml`), test placement & fixtures across `crates/*/tests/`,
-`tests/seed`, `scripts/{check-closeout,watch-ci,records,verify-*}.py`, and `docs/testing.md`.
+`tests/seed`, `scripts/{check-closeout,watch-ci,records,verify-*}.py`, and living docs / agent
+instructions (`AGENTS.md`, `docs/development-process.md`, `docs/testing.md`, `README.md`).
 
 **Out of scope:** Engine architecture refactors (`MS-0029`), new SQL features (`MS-0023`), GCP
 deployment ops (`MS-0024`), and analytical scaling (`MS-0010`).

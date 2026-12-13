@@ -24,6 +24,10 @@ Three workflow-tooling gaps fragment test execution, review filing, and mileston
    `scripts/watch-ci.py` with clean non-polling status reporting and unit tests in
    `scripts/tests/watch_ci_test.py`.
 3. Verification suites (`check-closeout.py`, `verify-pg-compat.py`, `verify-orm-compat.py`,
-   `fuzz-smoke.py`, `crash-campaign.py`, `test-pg-drivers.py`) have separate ad-hoc entry points.
-   Expose a coherent tier/suite dispatch interface in `scripts/check-closeout.py` and refresh
-   `docs/testing.md` so it serves as the single concise map of all tiers, workflows, and commands.
+   `fuzz-smoke.py`, `crash-campaign.py`, `test-pg-drivers.py`) have separate ad-hoc entry points,
+   and test/CI instructions are scattered across `AGENTS.md`, `docs/development-process.md`, and
+   `docs/testing.md`. Expose a coherent tier/suite dispatch interface in
+   `scripts/check-closeout.py`, and synchronize all living documentation and agent instructions
+   (`AGENTS.md`, `docs/development-process.md`, `docs/testing.md`, and `README.md` where relevant)
+   so every command, tier boundary, workflow trigger, and closeout rule matches the new
+   architecture with zero stale or duplicate commands.
