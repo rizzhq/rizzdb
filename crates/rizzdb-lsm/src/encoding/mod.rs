@@ -903,6 +903,7 @@ impl ValueChunk {
                     let mut prev_buf: Vec<u8> = Vec::new();
                     let mut scratch: Vec<u8> = Vec::new();
                     let mut have_prev = false;
+                    let mut decompressed_bytes: usize = 0;
                     for_each_offset(b, offsets, |hi_u64| {
                         if hi_u64 < lo as u64 || hi_u64 > total {
                             return Err(format!(
@@ -911,6 +912,13 @@ impl ValueChunk {
                         }
                         let hi = hi_u64 as usize;
                         let cur = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                        decompressed_bytes = decompressed_bytes.saturating_add(cur.len().max(1));
+                        if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                            return Err(format!(
+                                "G9: DICT decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                crate::lz4::MAX_DECOMPRESSED_BYTES
+                            ));
+                        }
                         check_text_bytes(t, cur)?;
                         if have_prev {
                             if !slice_lt(&prev_buf, cur) {

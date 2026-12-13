@@ -12,19 +12,22 @@ use super::for_pack::{ForHdr, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, i64_ok, rle_run_of, slice_at, text_value};
 use super::{Checked, ChunkDict, Data, DictEntries, FusedCheck, ValueChunk};
 
-/// Per-call memo table for `Data::DictText` decoding (`decode_range` and `gather`).
-/// Uses a flat `Vec` when `k <= 4 * expected_slots` and a sparse `HashMap` otherwise so every
-/// dictionary code referenced in a batch is decoded at most once and shared via `Arc::clone`
-/// without allocating an oversized dense table.
-enum DictMemo {
-    Dense(Vec<Option<Value>>),
-    Sparse(std::collections::HashMap<usize, Value>),
+/// Per-call memo table for `Data::DictText` decoding and predicate evaluation.
+/// Uses an inline zero-allocation slot when `expected_slots <= 1`, a flat `Vec` when
+/// `k <= 4 * expected_slots`, and a sparse `HashMap` otherwise so every dictionary code
+/// referenced in a batch is decoded at most once without allocating an oversized dense table.
+pub(super) enum DictMemo<T> {
+    Single(Option<(usize, T)>),
+    Dense(Vec<Option<T>>),
+    Sparse(std::collections::HashMap<usize, T>),
 }
 
-impl DictMemo {
-    fn new(k: usize, expected_slots: usize) -> Self {
-        if k <= expected_slots.saturating_mul(4) {
-            Self::Dense(vec![None; k])
+impl<T> DictMemo<T> {
+    pub(super) fn new(k: usize, expected_slots: usize) -> Self {
+        if expected_slots <= 1 {
+            Self::Single(None)
+        } else if k <= expected_slots.saturating_mul(4) {
+            Self::Dense(std::iter::repeat_with(|| None).take(k).collect())
         } else {
             Self::Sparse(std::collections::HashMap::with_capacity(
                 expected_slots.min(k),
@@ -32,12 +35,18 @@ impl DictMemo {
         }
     }
 
-    fn get_or_try_insert(
+    pub(super) fn get_or_try_insert(
         &mut self,
         code: usize,
-        decode: impl FnOnce() -> Result<Value, String>,
-    ) -> Result<&Value, String> {
+        decode: impl FnOnce() -> Result<T, String>,
+    ) -> Result<&T, String> {
         match self {
+            Self::Single(slot) => {
+                if !matches!(slot, Some((c, _)) if *c == code) {
+                    *slot = Some((code, decode()?));
+                }
+                Ok(&slot.as_ref().expect("populated").1)
+            }
             Self::Dense(vec) => {
                 if vec[code].is_none() {
                     vec[code] = Some(decode()?);
@@ -953,7 +962,7 @@ impl ValueChunk {
             out.debug_assert_parts();
             return result;
         }
-        let check_expansion = matches!(&self.data, Data::Fsst { .. });
+        let check_expansion = matches!(&self.data, Data::Fsst { .. } | Data::Plain { .. });
         // Mutate the column parts in place; debug builds verify the column before the return.
         let (data, validity) = out.raw_parts_mut();
         let mut expanded_bytes: usize = 0;

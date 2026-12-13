@@ -7,6 +7,7 @@ use rizzdb_core::{Column, ColumnVec, DataType, Physical, TextFilter, Value, Valu
 
 use crate::colblock::{packed_len, unpack_one};
 
+use super::decode::DictMemo;
 use super::for_pack::{bias, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, for_each_offset, for_each_offset_range, slice_at};
 use super::{Checked, ChunkDict, Data, FusedCheck, ValueChunk};
@@ -232,6 +233,7 @@ impl ValueChunk {
         let mut lo = 0usize;
         if let Some(table) = fsst {
             let mut scratch = Vec::new();
+            let mut decompressed_bytes: usize = 0;
             for_each_offset(b, offsets, |hi_u64| {
                 if hi_u64 < lo as u64 || hi_u64 > total {
                     return Err(format!(
@@ -240,6 +242,13 @@ impl ValueChunk {
                 }
                 let hi = hi_u64 as usize;
                 let dec = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                decompressed_bytes = decompressed_bytes.saturating_add(dec.len().max(1));
+                if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                    return Err(format!(
+                        "G9: DICT decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                        crate::lz4::MAX_DECOMPRESSED_BYTES
+                    ));
+                }
                 let s = std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
                 entry_pass.push(filter.matches_str(s));
                 lo = hi;
@@ -382,12 +391,16 @@ impl ValueChunk {
                 }
 
                 let need_out = out.is_some();
-                let mut entry_arcs: Vec<Option<Arc<str>>> = if need_out && any_pass {
-                    vec![None; *k]
-                } else {
-                    Vec::new()
-                };
+                let mut entry_arcs: DictMemo<Arc<str>> = DictMemo::new(
+                    *k,
+                    if need_out && any_pass {
+                        p_end - p_start
+                    } else {
+                        0
+                    },
+                );
                 let mut scratch = Vec::new();
+                let mut decoded_bytes: usize = 0;
                 let f = if folding { fused.as_deref_mut() } else { None };
                 if self.validity.is_none() {
                     let w = usize::from(*width);
@@ -406,25 +419,26 @@ impl ValueChunk {
                         if entry_pass[c] {
                             kept.push(slot - r.start);
                             if let Some(col) = out.as_deref_mut() {
-                                let s = match &entry_arcs[c] {
-                                    Some(s) => Arc::clone(s),
-                                    None => {
-                                        let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                                        let arc: Arc<str> = if let Some(table) = fsst {
-                                            let dec = table.decompress_slice(raw, &mut scratch)?;
-                                            let st = std::str::from_utf8(dec)
-                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                                            Arc::from(st)
-                                        } else {
-                                            let st = std::str::from_utf8(raw)
-                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                                            Arc::from(st)
-                                        };
-                                        entry_arcs[c] = Some(Arc::clone(&arc));
-                                        arc
+                                let s = entry_arcs.get_or_try_insert(c, || {
+                                    let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+                                    let slice = if let Some(table) = fsst {
+                                        table.decompress_slice(raw, &mut scratch)?
+                                    } else {
+                                        raw
+                                    };
+                                    decoded_bytes =
+                                        decoded_bytes.saturating_add(slice.len().max(1));
+                                    if decoded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                        return Err(format!(
+                                            "G9: DICT decompressed bytes {decoded_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                                        ));
                                     }
-                                };
-                                col.push(&Value::Text(s));
+                                    let st = std::str::from_utf8(slice)
+                                        .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                    Ok(Arc::from(st))
+                                })?;
+                                col.push(&Value::Text(Arc::clone(s)));
                             }
                         }
                         Ok(())
@@ -467,25 +481,26 @@ impl ValueChunk {
                         if entry_pass[c] {
                             kept.push(i - r.start);
                             if let Some(col) = out.as_deref_mut() {
-                                let s = match &entry_arcs[c] {
-                                    Some(s) => Arc::clone(s),
-                                    None => {
-                                        let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                                        let arc: Arc<str> = if let Some(table) = fsst {
-                                            let dec = table.decompress_slice(raw, &mut scratch)?;
-                                            let st = std::str::from_utf8(dec)
-                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                                            Arc::from(st)
-                                        } else {
-                                            let st = std::str::from_utf8(raw)
-                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                                            Arc::from(st)
-                                        };
-                                        entry_arcs[c] = Some(Arc::clone(&arc));
-                                        arc
+                                let s = entry_arcs.get_or_try_insert(c, || {
+                                    let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+                                    let slice = if let Some(table) = fsst {
+                                        table.decompress_slice(raw, &mut scratch)?
+                                    } else {
+                                        raw
+                                    };
+                                    decoded_bytes =
+                                        decoded_bytes.saturating_add(slice.len().max(1));
+                                    if decoded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                        return Err(format!(
+                                            "G9: DICT decompressed bytes {decoded_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                                        ));
                                     }
-                                };
-                                col.push(&Value::Text(s));
+                                    let st = std::str::from_utf8(slice)
+                                        .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                    Ok(Arc::from(st))
+                                })?;
+                                col.push(&Value::Text(Arc::clone(s)));
                             }
                         }
                     }
@@ -690,6 +705,7 @@ impl ValueChunk {
                     ));
                 }
                 let mut scratch = Vec::new();
+                let mut decompressed_bytes: usize = 0;
                 let skip_nonempty = self.checked == Checked::Full && filter.is_exact_empty();
                 if self.validity.is_none() {
                     let mut p = p_start;
@@ -709,6 +725,14 @@ impl ValueChunk {
                             }
                         } else if !skip_nonempty {
                             let dec = table.decompress_slice(raw, &mut scratch)?;
+                            decompressed_bytes =
+                                decompressed_bytes.saturating_add(dec.len().max(1));
+                            if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                return Err(format!(
+                                    "G9: FSST decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                            }
                             let s = std::str::from_utf8(dec)
                                 .map_err(|_| "G12: invalid UTF-8".to_owned())?;
                             if filter.matches_str(s) {
@@ -743,6 +767,14 @@ impl ValueChunk {
                             }
                         } else if !skip_nonempty {
                             let dec = table.decompress_slice(raw, &mut scratch)?;
+                            decompressed_bytes =
+                                decompressed_bytes.saturating_add(dec.len().max(1));
+                            if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                return Err(format!(
+                                    "G9: FSST decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                            }
                             let s = std::str::from_utf8(dec)
                                 .map_err(|_| "G12: invalid UTF-8".to_owned())?;
                             if filter.matches_str(s) {
@@ -829,9 +861,11 @@ impl ValueChunk {
                 codes,
                 ..
             } => {
-                // Lazy per-entry cache: `None` = untested, `Some((pass, opt_arc))`.
-                let mut cache: Vec<Option<(bool, Option<Arc<str>>)>> = vec![None; *k];
+                // Adaptive per-entry cache: inline single-slot for `sel.len() <= 1`, dense Vec
+                // when `k <= 4 * sel.len()`, sparse HashMap otherwise.
+                let mut cache: DictMemo<(bool, Option<Arc<str>>)> = DictMemo::new(*k, sel.len());
                 let mut scratch = Vec::new();
+                let mut decoded_bytes: usize = 0;
                 for (x, &slot) in sel.iter().enumerate() {
                     let i = slot as usize;
                     if !self.is_valid(i) {
@@ -840,23 +874,26 @@ impl ValueChunk {
                     evaluated += 1;
                     let p = self.data_index(i);
                     let c = self.code(b, *codes, *width, p, *k)?;
-                    let entry = match &mut cache[c] {
-                        Some(e) => e,
-                        slot_ref @ None => {
-                            let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                            let s = if let Some(table) = fsst {
-                                let dec = table.decompress_slice(raw, &mut scratch)?;
-                                std::str::from_utf8(dec)
-                                    .map_err(|_| "G12: invalid UTF-8".to_owned())?
-                            } else {
-                                std::str::from_utf8(raw)
-                                    .map_err(|_| "G12: invalid UTF-8".to_owned())?
-                            };
-                            let pass = filter.matches_str(s);
-                            let arc = (pass && out.is_some()).then(|| Arc::from(s));
-                            slot_ref.insert((pass, arc))
+                    let entry = cache.get_or_try_insert(c, || {
+                        let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+                        let slice = if let Some(table) = fsst {
+                            table.decompress_slice(raw, &mut scratch)?
+                        } else {
+                            raw
+                        };
+                        decoded_bytes = decoded_bytes.saturating_add(slice.len().max(1));
+                        if decoded_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                            return Err(format!(
+                                "G9: DICT decompressed bytes {decoded_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                crate::lz4::MAX_DECOMPRESSED_BYTES
+                            ));
                         }
-                    };
+                        let s = std::str::from_utf8(slice)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                        let pass = filter.matches_str(s);
+                        let arc = (pass && out.is_some()).then(|| Arc::from(s));
+                        Ok((pass, arc))
+                    })?;
                     if entry.0 {
                         kept.push(x);
                         if let Some(col) = out.as_deref_mut()
@@ -868,6 +905,7 @@ impl ValueChunk {
                 }
             }
             Data::Plain { offsets, bytes } => {
+                let mut scanned_bytes: usize = 0;
                 for (x, &slot) in sel.iter().enumerate() {
                     let i = slot as usize;
                     if !self.is_valid(i) {
@@ -878,6 +916,13 @@ impl ValueChunk {
                     let raw = slice_at(b, offsets, bytes, p, "PLAIN offsets")?;
                     if skip_nonempty && !raw.is_empty() {
                         continue;
+                    }
+                    scanned_bytes = scanned_bytes.saturating_add(raw.len().max(1));
+                    if scanned_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                        return Err(format!(
+                            "G12: PLAIN scanned bytes {scanned_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                        ));
                     }
                     let s =
                         std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
@@ -895,6 +940,7 @@ impl ValueChunk {
                 bytes,
             } => {
                 let mut scratch = Vec::new();
+                let mut decompressed_bytes: usize = 0;
                 for (x, &slot) in sel.iter().enumerate() {
                     let i = slot as usize;
                     if !self.is_valid(i) {
@@ -916,6 +962,13 @@ impl ValueChunk {
                         continue;
                     }
                     let dec = table.decompress_slice(raw, &mut scratch)?;
+                    decompressed_bytes = decompressed_bytes.saturating_add(dec.len().max(1));
+                    if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                        return Err(format!(
+                            "G9: FSST decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                            crate::lz4::MAX_DECOMPRESSED_BYTES
+                        ));
+                    }
                     let s =
                         std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
                     if filter.matches_str(s) {

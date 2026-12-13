@@ -1487,3 +1487,117 @@ fn json_shredded_decompression_bomb_bounded_and_dict_text_always_shares_arcs() {
         }
     }
 }
+
+#[test]
+fn structural_plain_and_dict_select_bounds_and_single_candidate_memo() {
+    use rizzdb_core::TextFilter;
+
+    // 1. Crafted Checked::Structural Plain chunk with odd q and alternating offsets [0, L, 0, L, ...].
+    //    Visiting sparse even slots must hit MAX_DECOMPRESSED_BYTES in both `gather` and
+    //    `select_text_candidates` (with and without `out`) instead of amplifying O(q * L).
+    let l: usize = 1024 * 1024; // 1 MiB payload
+    let q_plain: usize = 141; // 71 even slots => 71 MiB > 64 MiB MAX_DECOMPRESSED_BYTES
+    let mut alt_offsets = Vec::with_capacity(q_plain + 1);
+    for idx in 0..=q_plain {
+        alt_offsets.push(if idx % 2 == 0 { 0u64 } else { l as u64 });
+    }
+    let payload = vec![b'a'; l];
+    let mut plain_body = Vec::with_capacity(l + 1024);
+    plain_body.push(Encoding::Plain as u8);
+    plain_body.push(0u8); // nulls = 0
+    put_for_u64(&alt_offsets, &mut plain_body);
+    plain_body.extend_from_slice(&payload);
+    let crc = rizzdb_log::crc32c(&plain_body);
+    plain_body.extend_from_slice(&crc.to_le_bytes());
+
+    let text_spec = spec(DataType::Text, false);
+    let plain_vc = ValueChunk::structural(Arc::from(plain_body), text_spec, q_plain as u32)
+        .expect("structural accepts valid ends");
+    let even_sel: Vec<u32> = (0..q_plain as u32).step_by(2).collect();
+
+    let mut out_gather = Column::empty(DataType::Text);
+    let err_gather = plain_vc.gather(&even_sel, &mut out_gather).unwrap_err();
+    assert!(
+        err_gather.contains("MAX_DECOMPRESSED_BYTES"),
+        "Plain gather must enforce MAX_DECOMPRESSED_BYTES, got: {err_gather}"
+    );
+
+    let filter = TextFilter::like(rizzdb_core::ColumnId::new(0), "%a%", false);
+    let mut kept = Vec::new();
+    let err_sel_none = plain_vc
+        .select_text_candidates(&even_sel, &filter, &mut kept, None)
+        .unwrap_err();
+    assert!(
+        err_sel_none.contains("MAX_DECOMPRESSED_BYTES"),
+        "Plain select_text_candidates(out=None) must enforce MAX_DECOMPRESSED_BYTES, got: {err_sel_none}"
+    );
+    kept.clear();
+    let mut out_sel = Column::empty(DataType::Text);
+    let err_sel_some = plain_vc
+        .select_text_candidates(&even_sel, &filter, &mut kept, Some(&mut out_sel))
+        .unwrap_err();
+    assert!(
+        err_sel_some.contains("MAX_DECOMPRESSED_BYTES"),
+        "Plain select_text_candidates(out=Some) must enforce MAX_DECOMPRESSED_BYTES, got: {err_sel_some}"
+    );
+
+    // 2. Crafted Checked::Structural DictText chunk with alternating dictionary offsets over odd k:
+    //    sparse even codes [0, 2, 4, ...] must also hit MAX_DECOMPRESSED_BYTES in
+    //    `select_text_candidates`.
+    let k_alt: usize = 141;
+    let mut dict_body = Vec::with_capacity(l + 1024);
+    dict_body.push(Encoding::Dict as u8);
+    dict_body.push(0u8); // nulls = 0
+    dict_body.extend_from_slice(&(k_alt as u32).to_le_bytes());
+    put_for_u64(&alt_offsets, &mut dict_body);
+    dict_body.extend_from_slice(&payload);
+    let code_w = crate::colblock::width_of((k_alt - 1) as u64);
+    dict_body.push(code_w);
+    crate::colblock::pack(0..k_alt as u64, code_w, &mut dict_body);
+    let crc = rizzdb_log::crc32c(&dict_body);
+    dict_body.extend_from_slice(&crc.to_le_bytes());
+
+    let dict_alt_vc = ValueChunk::structural(Arc::from(dict_body), text_spec, k_alt as u32)
+        .expect("structural accepts valid dict ends");
+    kept.clear();
+    let err_dict = dict_alt_vc
+        .select_text_candidates(&even_sel, &filter, &mut kept, None)
+        .unwrap_err();
+    assert!(
+        err_dict.contains("MAX_DECOMPRESSED_BYTES"),
+        "DictText select_text_candidates must enforce MAX_DECOMPRESSED_BYTES, got: {err_dict}"
+    );
+
+    // 3. Large-k DictText chunk evaluated 1 candidate at a time (as in LsmColumnScan merge path):
+    //    `DictMemo::Single` avoids allocating `vec![None; k]` per call, finishing in milliseconds.
+    let k_big: usize = 50_000;
+    let mut big_offsets = Vec::with_capacity(k_big + 1);
+    big_offsets.push(0u64);
+    let mut big_payload = Vec::with_capacity(k_big * 2);
+    for idx in 0..k_big {
+        big_payload.push(if idx == 0 { b'z' } else { b'x' });
+        big_offsets.push(big_payload.len() as u64);
+    }
+    let mut big_dict = Vec::with_capacity(k_big * 8);
+    big_dict.push(Encoding::Dict as u8);
+    big_dict.push(0u8);
+    big_dict.extend_from_slice(&(k_big as u32).to_le_bytes());
+    put_for_u64(&big_offsets, &mut big_dict);
+    big_dict.extend_from_slice(&big_payload);
+    let big_w = crate::colblock::width_of((k_big - 1) as u64);
+    big_dict.push(big_w);
+    crate::colblock::pack(0..k_big as u64, big_w, &mut big_dict);
+    let crc = rizzdb_log::crc32c(&big_dict);
+    big_dict.extend_from_slice(&crc.to_le_bytes());
+
+    let big_vc = ValueChunk::structural(Arc::from(big_dict), text_spec, k_big as u32)
+        .expect("valid large-k DictText");
+    let z_filter = TextFilter::like(rizzdb_core::ColumnId::new(0), "z", false);
+    for _ in 0..2_000 {
+        kept.clear();
+        big_vc
+            .select_text_candidates(&[0], &z_filter, &mut kept, None)
+            .unwrap();
+        assert_eq!(kept, [0]);
+    }
+}
