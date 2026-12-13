@@ -746,6 +746,9 @@ fn structural_rules_are_named() {
     let mut m = base();
     lsm_mut(&mut m).keys.levels = vec![Vec::new(); 8];
     rejects_struct(&m, "LSM table 4 keys tree: level_count 8 outside 1..=7");
+    let mut m = base();
+    lsm_mut(&mut m).replay_from = Timestamp::new(u64::MAX);
+    rejects_struct(&m, "table 4 replay_from at u64::MAX cannot advance");
 
     // Empty and equal keys are valid; a full-state `replay_from` above `checkpoint_ts` too
     // (13b flushes raise LSM entries past it; no rule bounds it).

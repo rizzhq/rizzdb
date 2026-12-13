@@ -154,10 +154,12 @@ pub(crate) struct CommitSection {
     /// before the cell. The publish step and the sequence step's schema check read it, never
     /// the transaction's own snapshot.
     pub catalog: Arc<CatalogSnapshot>,
-    /// Existing tables currently finishing a synchronous transactional `CREATE UNIQUE INDEX`
-    /// backfill after WAL commit (`ADR-0060`): concurrent writers to these tables receive
-    /// `SchemaChanged` until the backfill completes so no duplicate can race `Phase::Flag`.
-    pub staged_unique_building: std::collections::HashMap<TableId, usize>,
+    /// Existing tables with in-flight staged or FK-referenced `CREATE UNIQUE INDEX` backfills
+    /// after WAL commit (`ADR-0060`): concurrent writers to these tables receive `SchemaChanged`
+    /// until every tracked index reaches `IndexReady` or is dropped/failed, so no duplicate can
+    /// race `Phase::Flag` (including across crash recovery or when background workers are 0).
+    pub staged_unique_building:
+        std::collections::HashMap<TableId, std::collections::HashSet<rizzdb_core::IndexId>>,
 }
 
 impl CommitSection {
@@ -169,6 +171,32 @@ impl CommitSection {
                 .push(c)
                 .expect("engine bug: a validated DDL record does not extend the history");
         }
+    }
+
+    /// Fences concurrent DML writers to `table` until unique index `index` finishes building.
+    pub(crate) fn fence_unique_build(&mut self, table: TableId, index: rizzdb_core::IndexId) {
+        self.staged_unique_building
+            .entry(table)
+            .or_default()
+            .insert(index);
+    }
+
+    /// Releases the unique-build fence for `index` on `table` (when it becomes ready, fails, or is
+    /// dropped).
+    pub(crate) fn unfence_unique_build(&mut self, table: TableId, index: rizzdb_core::IndexId) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.staged_unique_building.entry(table)
+        {
+            e.get_mut().remove(&index);
+            if e.get().is_empty() {
+                e.remove();
+            }
+        }
+    }
+
+    /// Releases all unique-build fences for `table` (when the table is dropped or truncated).
+    pub(crate) fn unfence_table_unique_builds(&mut self, table: TableId) {
+        self.staged_unique_building.remove(&table);
     }
 }
 

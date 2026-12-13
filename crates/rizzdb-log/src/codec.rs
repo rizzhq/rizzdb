@@ -674,6 +674,7 @@ fn push_walked_value(
     let data = r.data;
     let p = r.pos;
     let rest = data.len() - p;
+    let expected_type = cols[first].data_type();
     match data.get(p) {
         Some(0) => {
             r.pos = p + 1;
@@ -684,6 +685,11 @@ fn push_walked_value(
             return Ok(());
         }
         Some(1) if rest >= 2 && data[p + 1] <= 1 => {
+            if expected_type != DataType::Bool {
+                return Err(format!(
+                    "row slot Bool does not match column type {expected_type:?}"
+                ));
+            }
             let b = data[p + 1] != 0;
             r.pos = p + 2;
             cols[first].push_bool(b);
@@ -693,6 +699,11 @@ fn push_walked_value(
             return Ok(());
         }
         Some(2) if rest >= 9 => {
+            if expected_type != DataType::Int64 {
+                return Err(format!(
+                    "row slot Int64 does not match column type {expected_type:?}"
+                ));
+            }
             let x = i64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
             r.pos = p + 9;
             cols[first].push_i64(x);
@@ -702,6 +713,11 @@ fn push_walked_value(
             return Ok(());
         }
         Some(3) if rest >= 9 => {
+            if expected_type != DataType::Float64 {
+                return Err(format!(
+                    "row slot Float64 does not match column type {expected_type:?}"
+                ));
+            }
             let bits = u64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
             let f = F64::new(f64::from_bits(bits));
             if f.get().to_bits() != bits {
@@ -715,6 +731,11 @@ fn push_walked_value(
             return Ok(());
         }
         Some(4) if rest >= 5 => {
+            if expected_type != DataType::Text {
+                return Err(format!(
+                    "row slot Text does not match column type {expected_type:?}"
+                ));
+            }
             let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
             if len <= rest - 5 {
                 let s = std::str::from_utf8(&data[p + 5..p + 5 + len])
@@ -730,9 +751,9 @@ fn push_walked_value(
         _ => {}
     }
     let v = get_value(r)?;
-    cols[first].push(&v);
+    cols[first].try_push(&v)?;
     for &(_, c) in dups {
-        cols[c].push(&v);
+        cols[c].try_push(&v)?;
     }
     Ok(())
 }
@@ -3657,6 +3678,47 @@ mod tests {
         let mut truncated = alter_bytes;
         truncated.pop();
         assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn append_walked_row_slots_rejects_physical_and_logical_type_mismatches() {
+        let cases: &[(&str, Value, DataType)] = &[
+            ("text into int64", Value::text("oops"), DataType::Int64),
+            ("int64 into text", Value::Int64(42), DataType::Text),
+            ("int64 into date", Value::Int64(42), DataType::Date),
+            (
+                "int64 into timestamp",
+                Value::Int64(42),
+                DataType::Timestamp,
+            ),
+            (
+                "wrong decimal scale",
+                Value::Decimal(rizzdb_core::Decimal::new(123, 3).expect("valid decimal")),
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+            ),
+            (
+                "bytes into text",
+                Value::Bytes(vec![1, 2, 3].into()),
+                DataType::Text,
+            ),
+            ("bool into float64", Value::Bool(true), DataType::Float64),
+        ];
+        for (label, val, expected) in cases {
+            let mut w = Writer::new();
+            put_row(&mut w, &Row::new(vec![val.clone()]));
+            let bytes = w.into_bytes();
+            let mut r = Reader::new(&bytes);
+            let mut cols = vec![Column::empty(*expected)];
+            let mut missing = Vec::new();
+            let res = append_walked_row_slots(&mut r, &[(0, 0)], &mut cols, &mut missing);
+            assert!(
+                res.is_err(),
+                "{label}: expected decode error for mismatched slot type, got Ok"
+            );
+        }
     }
 
     proptest! {

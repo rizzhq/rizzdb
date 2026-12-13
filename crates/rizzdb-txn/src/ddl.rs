@@ -740,6 +740,15 @@ impl EngineInner {
                 let store = section.catalog.clone();
                 let latest = store.catalog.latest_catalog_version();
                 let table_def = store.catalog.table_def(latest, table)?.clone();
+                if store.catalog.ordered_indexes_of(latest, table).len() >= usize::from(u16::MAX) {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "table {:?} already has the maximum number of ordered indexes ({})",
+                            table_def.name,
+                            u16::MAX
+                        ),
+                    });
+                }
                 let id =
                     IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
                         Error::InvalidSchema {
@@ -849,10 +858,10 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let version = {
+        let (version, table_id) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
-            store.catalog.index_def(latest, i)?;
+            let def = store.catalog.index_def(latest, i)?;
             if store.catalog.index_dropped(latest, i) {
                 return Err(Error::UnknownIndex { index: i });
             }
@@ -865,7 +874,7 @@ impl EngineInner {
             if let Some(t1) = store.catalog.index_ready(latest, i) {
                 return Ok(t1);
             }
-            latest.next()
+            (latest.next(), def.table)
         };
         let ready_ts = section.durable.meta().visible_ts.next();
         let ready = Record::Catalog(CatalogRecord {
@@ -886,7 +895,10 @@ impl EngineInner {
                     change: crate::catalog::Lifecycle::IndexReady(i),
                 });
             },
-            |section| section.publish(&ready, &[]),
+            |section| {
+                section.unfence_unique_build(table_id, i);
+                section.publish(&ready, &[]);
+            },
         );
         drop(section);
         drop(previous);
@@ -910,7 +922,7 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (version, table) = {
+        let (version, table_id, table) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
             let Ok(def) = store.catalog.index_def(latest, i) else {
@@ -923,10 +935,18 @@ impl EngineInner {
             {
                 return Ok(None);
             }
+            if def.is_unique()
+                && unique_index_has_fk_dependent(&store.catalog, latest, def).is_some()
+            {
+                // Never commit `IndexFailed` for a unique index that is the sole backing index of
+                // a live FOREIGN KEY constraint; poison rather than leaving an orphaned FK.
+                self.poisoned.store(true, Ordering::Release);
+                return Err(Error::Poisoned);
+            }
             let Some(table) = store.tables.get(&def.table).cloned() else {
                 return Ok(None);
             };
-            (latest.next(), table)
+            (latest.next(), def.table, table)
         };
         let reason = err.to_string();
         let fail_ts = section.durable.meta().visible_ts.next();
@@ -954,6 +974,7 @@ impl EngineInner {
                 });
             },
             |section| {
+                section.unfence_unique_build(table_id, i);
                 self.builds
                     .build_failures
                     .lock()
@@ -1001,59 +1022,23 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (version, change, ordered) = {
+        let (version, table_id, change, ordered) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
             let def = store.catalog.index_def(latest, i)?;
             if store.catalog.index_dropped(latest, i) {
                 return Err(Error::UnknownIndex { index: i });
             }
-            if auto_failure.is_none() && def.is_unique() {
-                let parent_def = store.catalog.table_def(latest, def.table)?;
-                let mut target_sorted = def.columns().to_vec();
-                target_sorted.sort();
-                let mut pk_sorted = parent_def.primary_key.clone();
-                pk_sorted.sort();
-                let backed_by_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
-                let backed_by_other_unique = !backed_by_pk
-                    && store
-                        .catalog
-                        .ordered_indexes_of(latest, def.table)
-                        .into_iter()
-                        .any(|other| {
-                            if other.id == i
-                                || !other.is_unique()
-                                || store.catalog.index_ready(latest, other.id).is_none()
-                            {
-                                return false;
-                            }
-                            let mut cols = other.columns().to_vec();
-                            cols.sort();
-                            cols == target_sorted
-                        });
-                if !backed_by_pk && !backed_by_other_unique {
-                    for t in store.catalog.live_tables(latest) {
-                        for fk in &t.constraints.foreign_keys {
-                            if fk.parent_table == def.table {
-                                let mut pcols = fk.parent_columns.clone();
-                                pcols.sort();
-                                if pcols == target_sorted {
-                                    return Err(Error::ForeignKeyViolation {
-                                        table: t.name.clone(),
-                                        constraint: fk
-                                            .name
-                                            .clone()
-                                            .unwrap_or_else(|| format!("{}_fkey", t.name)),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+            if def.is_unique()
+                && let Some((table, constraint)) =
+                    unique_index_has_fk_dependent(&store.catalog, latest, def)
+            {
+                return Err(Error::ForeignKeyViolation { table, constraint });
             }
             let ordered = def.is_ordered().then(|| store.table(def.table).clone());
             (
                 latest.next(),
+                def.table,
                 CatalogChange::DropIndex { index: i },
                 ordered,
             )
@@ -1084,6 +1069,7 @@ impl EngineInner {
                 });
             },
             |section| {
+                section.unfence_unique_build(table_id, i);
                 // A representation's writer leaves the commit section with the drop; its root
                 // empties and its epoch moves, so a build in progress cannot attach.
                 section.sync.retire(rep);
@@ -1252,6 +1238,7 @@ impl EngineInner {
                 }
             },
             |section| {
+                section.unfence_table_unique_builds(table);
                 let mut failures = self
                     .builds
                     .build_failures
@@ -1758,6 +1745,7 @@ impl EngineInner {
                 }
             },
             |section| {
+                section.unfence_table_unique_builds(table);
                 {
                     let mut failures = self
                         .builds
@@ -1814,4 +1802,55 @@ impl EngineInner {
         self.reconcile_memory_budget();
         Ok((new_table_id, approx_rows, final_ts))
     }
+}
+
+/// Returns `Some((child_table, constraint_name))` if unique index `def` is the sole unique backing
+/// index (neither covered by the parent table's primary key nor by another ready unique index) for
+/// at least one live foreign key constraint at `version`.
+pub(crate) fn unique_index_has_fk_dependent(
+    catalog: &crate::catalog::Catalog,
+    version: rizzdb_core::CatalogVersion,
+    def: &IndexDef,
+) -> Option<(String, String)> {
+    let parent_def = catalog.table_def(version, def.table).ok()?;
+    let mut target_sorted = def.columns().to_vec();
+    target_sorted.sort();
+    let mut pk_sorted = parent_def.primary_key.clone();
+    pk_sorted.sort();
+    let backed_by_pk = parent_def.has_primary_key() && pk_sorted == target_sorted;
+    let backed_by_other_unique = !backed_by_pk
+        && catalog
+            .ordered_indexes_of(version, def.table)
+            .into_iter()
+            .any(|other| {
+                if other.id == def.id
+                    || !other.is_unique()
+                    || catalog.index_ready(version, other.id).is_none()
+                {
+                    return false;
+                }
+                let mut cols = other.columns().to_vec();
+                cols.sort();
+                cols == target_sorted
+            });
+    if backed_by_pk || backed_by_other_unique {
+        return None;
+    }
+    for t in catalog.live_tables(version) {
+        for fk in &t.constraints.foreign_keys {
+            if fk.parent_table == def.table {
+                let mut pcols = fk.parent_columns.clone();
+                pcols.sort();
+                if pcols == target_sorted {
+                    return Some((
+                        t.name.clone(),
+                        fk.name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_fkey", t.name)),
+                    ));
+                }
+            }
+        }
+    }
+    None
 }

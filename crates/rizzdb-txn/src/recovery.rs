@@ -220,7 +220,15 @@ impl<'a> EngineReplay<'a> {
                     .map(|(d, _, c)| (d.id, *c))
                     .collect();
             }
-            table.attach_pending(Some(replay_from.next()))?;
+            let next_replay =
+                replay_from
+                    .checked_next()
+                    .ok_or_else(|| Error::StorageCorrupted {
+                        file: "MANIFEST".to_owned(),
+                        offset: 0,
+                        reason: format!("table {} replay_from at u64::MAX", table.def.id.get()),
+                    })?;
+            table.attach_pending(Some(next_replay))?;
             // The tree of an index dropped or failed at or below the checkpoint leaves the table
             // (the entry may still list it: the detach came after its last edit). An index the
             // checkpoint's catalog does not list at all was created after the checkpoint, and

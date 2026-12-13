@@ -270,6 +270,29 @@ impl EngineInner {
             .bitmap_indexes()
             .map(|(i, _)| (RepId::Index(*i), std::sync::Arc::default()))
             .collect();
+        let mut staged_unique_building: std::collections::HashMap<
+            TableId,
+            std::collections::HashSet<rizzdb_core::IndexId>,
+        > = std::collections::HashMap::new();
+        {
+            let latest = catalog.catalog.latest_catalog_version();
+            for entry in &catalog.catalog.indexes {
+                let def = &entry.def;
+                if def.is_ordered()
+                    && def.is_unique()
+                    && !catalog.catalog.index_dropped(latest, def.id)
+                    && catalog.catalog.index_ready(latest, def.id).is_none()
+                    && catalog.catalog.index_failed(latest, def.id).is_none()
+                    && crate::ddl::unique_index_has_fk_dependent(&catalog.catalog, latest, def)
+                        .is_some()
+                {
+                    staged_unique_building
+                        .entry(def.table)
+                        .or_default()
+                        .insert(def.id);
+                }
+            }
+        }
         Self {
             config,
             tasks: crate::Tasks {
@@ -317,7 +340,7 @@ impl EngineInner {
                     history,
                     queue: std::collections::VecDeque::new(),
                     catalog: catalog.clone(),
-                    staged_unique_building: std::collections::HashMap::new(),
+                    staged_unique_building,
                 }),
                 visible_ts: AtomicU64::new(visible),
                 assigned_ts: AtomicU64::new(visible),

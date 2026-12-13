@@ -392,6 +392,12 @@ fn check_tree(tree: &LsmTree, replay_from: Timestamp) -> std::result::Result<(),
 
 /// Checks the rules local to one table component.
 pub(super) fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
+    if c.replay_from().get() == u64::MAX {
+        return Err(format!(
+            "table {} replay_from at u64::MAX cannot advance",
+            c.table()
+        ));
+    }
     match c {
         TableComponent::FullState(e) => {
             if e.file.is_none() {

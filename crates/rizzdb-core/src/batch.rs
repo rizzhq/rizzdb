@@ -462,6 +462,22 @@ impl Column {
         self.validity.push(valid);
     }
 
+    /// Fallible variant of [`Self::push`] for decoding untrusted on-disk row blocks: validates
+    /// that `value` is `NULL` or admitted by this column's logical [`DataType`] (catching both
+    /// cross-physical-type and same-width logical mismatches without panicking).
+    #[inline]
+    pub fn try_push(&mut self, value: &Value) -> std::result::Result<(), String> {
+        if *value != Value::Null && !self.data_type.admits(value) {
+            return Err(format!(
+                "row slot value {value:?} does not match column type {:?}",
+                self.data_type
+            ));
+        }
+        let valid = self.data.push_value(value);
+        self.validity.push(valid);
+        Ok(())
+    }
+
     /// Appends SQL `NULL` directly without building a `Value`.
     #[inline]
     pub fn push_null(&mut self) {
