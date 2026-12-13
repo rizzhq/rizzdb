@@ -248,6 +248,7 @@ pub(crate) struct LiveFts {
     pub(crate) dirty: AtomicBool,
     pub(crate) dropped: AtomicBool,
     pub(crate) last_ts: AtomicU64,
+    apply_gen: AtomicU64,
     cached_bytes: AtomicU64,
     updates: AtomicU64,
     pub(crate) persist_lock: Mutex<()>,
@@ -360,6 +361,7 @@ impl FtsStore {
             dirty: AtomicBool::new(dirty),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(ts.get()),
+            apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(init_bytes),
             updates: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
@@ -385,6 +387,7 @@ impl FtsStore {
             dirty: AtomicBool::new(true),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(build_ts.get()),
+            apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(0),
             updates: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
@@ -421,6 +424,9 @@ impl FtsStore {
     }
 
     /// Applies committed row mutations to any fulltext indexes on the touched tables.
+    ///
+    /// Acquires `write(&live.inner)` at most once per affected index per commit so a concurrent
+    /// `persist_one` can never observe a torn half-applied commit.
     pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
         if self.count.load(Ordering::Acquire) == 0 || commit.mutations.is_empty() {
             return;
@@ -429,25 +435,35 @@ impl FtsStore {
         if by_t.is_empty() {
             return;
         }
+        let mut touched_tables: Vec<TableId> = Vec::new();
+        for m in &commit.mutations {
+            if by_t.contains_key(&m.table) && !touched_tables.contains(&m.table) {
+                touched_tables.push(m.table);
+            }
+        }
+        if touched_tables.is_empty() {
+            return;
+        }
         let mut title = String::new();
         let mut body = String::new();
         let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
         let commit_ts = commit.commit_ts.get();
 
-        // Common fast path: all mutations in the commit target a single table (e.g. batched
-        // inserts), so lock each live full-text index once for the entire commit.
-        let first_table = commit.mutations[0].table;
-        if commit.mutations.iter().all(|m| m.table == first_table) {
-            let Some(indexes) = by_t.get(&first_table) else {
-                return;
+        for table in touched_tables {
+            let Some(indexes) = by_t.get(&table) else {
+                continue;
             };
             for live in indexes {
-                let any_touches = commit.mutations.iter().any(|m| match &m.op {
-                    MutationOp::Patch { slots, .. } => {
-                        slots.iter().any(|(c, _)| live.columns.contains(c))
-                    }
-                    MutationOp::Put(_) | MutationOp::Delete => true,
-                });
+                let any_touches = commit
+                    .mutations
+                    .iter()
+                    .filter(|m| m.table == table)
+                    .any(|m| match &m.op {
+                        MutationOp::Patch { slots, .. } => {
+                            slots.iter().any(|(c, _)| live.columns.contains(c))
+                        }
+                        MutationOp::Put(_) | MutationOp::Delete => true,
+                    });
                 if !any_touches {
                     continue;
                 }
@@ -455,7 +471,12 @@ impl FtsStore {
                 if let Some(buf) = state.build_buffer.as_mut() {
                     let mut ops = Vec::new();
                     let mut saw_u64 = false;
-                    for (m, img) in commit.mutations.iter().zip(images.iter()) {
+                    for (m, img) in commit
+                        .mutations
+                        .iter()
+                        .zip(images.iter())
+                        .filter(|(m, _)| m.table == table)
+                    {
                         let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
                             saw_u64 = true;
                             continue;
@@ -497,6 +518,7 @@ impl FtsStore {
                         buf.push((commit_ts, ops));
                         live.dirty.store(true, Ordering::Release);
                         live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                        live.apply_gen.fetch_add(1, Ordering::AcqRel);
                         live.maybe_refresh_cached_bytes(&state, n_ops);
                     }
                     if saw_u64 {
@@ -506,7 +528,12 @@ impl FtsStore {
                 }
 
                 let mut touched_docs = Vec::new();
-                for (m, img) in commit.mutations.iter().zip(images.iter()) {
+                for (m, img) in commit
+                    .mutations
+                    .iter()
+                    .zip(images.iter())
+                    .filter(|(m, _)| m.table == table)
+                {
                     let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
                         state.has_u64_row_ids = true;
                         continue;
@@ -548,81 +575,9 @@ impl FtsStore {
                     state.record_commit(commit_ts, touched_docs);
                     live.dirty.store(true, Ordering::Release);
                     live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                    live.apply_gen.fetch_add(1, Ordering::AcqRel);
                     live.maybe_refresh_cached_bytes(&state, n_touched);
                 }
-            }
-            return;
-        }
-
-        for (m, img) in commit.mutations.iter().zip(images.iter()) {
-            let Some(indexes) = by_t.get(&m.table) else {
-                continue;
-            };
-            for live in indexes {
-                if let MutationOp::Patch { slots, .. } = &m.op
-                    && !slots.iter().any(|(c, _)| live.columns.contains(c))
-                {
-                    continue;
-                }
-                let mut state = write(&live.inner);
-                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                    state.has_u64_row_ids = true;
-                    continue;
-                };
-                if let Some(buf) = state.build_buffer.as_mut() {
-                    let op = match &m.op {
-                        MutationOp::Delete => Some(BufferedFtsOp::Delete(doc_id)),
-                        MutationOp::Put(row) => {
-                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                            Some(BufferedFtsOp::Put {
-                                doc_id,
-                                title: std::mem::take(&mut title),
-                                body: std::mem::take(&mut body),
-                            })
-                        }
-                        MutationOp::Patch { .. } => img.as_ref().map(|row| {
-                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                            BufferedFtsOp::Put {
-                                doc_id,
-                                title: std::mem::take(&mut title),
-                                body: std::mem::take(&mut body),
-                            }
-                        }),
-                    };
-                    if let Some(op) = op {
-                        buf.push((commit_ts, vec![op]));
-                        live.dirty.store(true, Ordering::Release);
-                        live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                        live.maybe_refresh_cached_bytes(&state, 1);
-                    }
-                    continue;
-                }
-                match &m.op {
-                    MutationOp::Delete => {
-                        state.index.remove_doc(doc_id);
-                    }
-                    MutationOp::Put(row) => {
-                        extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                        state
-                            .index
-                            .insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
-                    }
-                    MutationOp::Patch { .. } => {
-                        if let Some(row) = img {
-                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                            state.index.insert_doc_with_scratch(
-                                doc_id,
-                                &title,
-                                &body,
-                                &mut scratch,
-                            );
-                        }
-                    }
-                }
-                state.record_commit(commit_ts, vec![doc_id]);
-                live.dirty.store(true, Ordering::Release);
-                live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                live.maybe_refresh_cached_bytes(&state, 1);
             }
         }
     }
@@ -641,9 +596,9 @@ impl FtsStore {
         if live.dropped.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Snapshot the index and capture `snap_ts` under a brief read lock, then release the lock
-        // before WAL sync and disk streaming so concurrent commits never stall on disk I/O.
-        let (snap, snap_ts) = {
+        // Snapshot the index and capture `(snap_ts, snap_gen)` under a brief read lock, then
+        // release the lock before WAL sync and disk streaming so concurrent commits never stall.
+        let (snap, snap_ts, snap_gen) = {
             let state = read(&live.inner);
             if state.is_building() {
                 return Ok(());
@@ -651,6 +606,7 @@ impl FtsStore {
             (
                 state.index.snapshot_for_persist(),
                 live.last_ts.load(Ordering::Acquire),
+                live.apply_gen.load(Ordering::Acquire),
             )
         };
         let ts = through_ts.get().max(snap_ts);
@@ -683,24 +639,23 @@ impl FtsStore {
             let _ = vfs.sync_dir();
             return Ok(());
         }
-        if let Ok(rf) = vfs.open_read(&final_name)
-            && let Ok((_, disk_fts)) = FtsIndex::open_reader(&final_name, rf)
+        let disk_fts = vfs
+            .open_read(&final_name)
+            .ok()
+            .and_then(|rf| FtsIndex::open_reader(&final_name, rf).ok())
+            .map(|(_, idx)| idx);
+        let mut state = write(&live.inner);
+        if !live.dropped.load(Ordering::Acquire)
+            && !state.is_building()
+            && live.apply_gen.load(Ordering::Acquire) == snap_gen
         {
-            let mut state = write(&live.inner);
-            if !live.dropped.load(Ordering::Acquire)
-                && !state.is_building()
-                && live.last_ts.load(Ordering::Acquire) == snap_ts
-            {
+            if let Some(disk_fts) = disk_fts {
                 state.index = disk_fts;
-                live.dirty.store(false, Ordering::Release);
                 live.refresh_cached_bytes(&state);
             }
-        } else if !live.dropped.load(Ordering::Acquire)
-            && live.last_ts.load(Ordering::Acquire) == snap_ts
-        {
             live.dirty.store(false, Ordering::Release);
+            live.last_ts.fetch_max(ts, Ordering::AcqRel);
         }
-        live.last_ts.fetch_max(ts, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1327,14 +1282,18 @@ impl EngineInner {
                 }
             }
             live.dirty.store(replayed_count > 0, Ordering::Release);
+            live.apply_gen.fetch_add(1, Ordering::AcqRel);
             live.refresh_cached_bytes(&state);
             replayed_count
         };
 
         if replayed > 0 && !live.dropped.load(Ordering::Acquire) {
-            FtsStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
+            // The live index is already consistent in memory and the catalog DDL is durable in the
+            // WAL; treat optional disk-cache refresh as best-effort so an I/O error leaves
+            // `live.dirty = true` for the next checkpoint/close instead of evicting the live index.
+            let _ = FtsStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
                 self.lsm_env.make_durable(t)
-            })?;
+            });
         }
         self.reconcile_memory_budget();
         Ok(())

@@ -1197,7 +1197,12 @@ impl<'e> Txn<'e> {
             && committed
             && !self.indexes.has_old(t, id)
         {
-            w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, current, id));
+            if !self.writes.contains_key(&(t, id)) {
+                w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, current, id));
+            } else if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, id)? {
+                let conformed = def.conform(&base_row);
+                w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, &conformed, id));
+            }
         }
         let Some(after) = after else {
             return Ok(w);

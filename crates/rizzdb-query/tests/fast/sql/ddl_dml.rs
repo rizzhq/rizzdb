@@ -3794,6 +3794,59 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
         // column `amount` succeeds.
         assert!(execute_sql(&reopened_ckpt, "ALTER TABLE ledger DROP COLUMN total").is_err());
         execute_sql(&reopened_ckpt, "ALTER TABLE ledger DROP COLUMN amount").unwrap();
+
+        // Mixed-case quoted identifier (`"Cost"`) alongside lowercase `cost`, and SQL keyword
+        // (`"select"`): RENAME COLUMN must double-quote both so CHECK never binds to lowercase
+        // `cost` or fails to parse.
+        execute_sql(
+            &reopened_ckpt,
+            "CREATE TABLE quote_ck (id INT PRIMARY KEY, x INT CHECK (x > 0), cost INT)",
+        )
+        .unwrap();
+        execute_sql(
+            &reopened_ckpt,
+            "ALTER TABLE quote_ck RENAME COLUMN x TO \"Cost\"",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                execute_sql(
+                    &reopened_ckpt,
+                    "INSERT INTO quote_ck (id, \"Cost\", cost) VALUES (1, -999, 10)"
+                ),
+                Err(Error::CheckViolation { .. })
+            ),
+            "[{storage:?}] CHECK on renamed mixed-case \"Cost\" must not bind to lowercase cost"
+        );
+        execute_sql(
+            &reopened_ckpt,
+            "INSERT INTO quote_ck (id, \"Cost\", cost) VALUES (1, 5, -999)",
+        )
+        .unwrap();
+        assert!(
+            execute_sql(&reopened_ckpt, "ALTER TABLE quote_ck DROP COLUMN \"Cost\"").is_err(),
+            "[{storage:?}] DROP COLUMN \"Cost\" must be blocked by CHECK"
+        );
+        execute_sql(
+            &reopened_ckpt,
+            "ALTER TABLE quote_ck RENAME COLUMN \"Cost\" TO \"select\"",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                execute_sql(
+                    &reopened_ckpt,
+                    "INSERT INTO quote_ck (id, \"select\", cost) VALUES (2, -1, 10)"
+                ),
+                Err(Error::CheckViolation { .. })
+            ),
+            "[{storage:?}] CHECK on renamed keyword \"select\" must still enforce"
+        );
+        execute_sql(
+            &reopened_ckpt,
+            "INSERT INTO quote_ck (id, \"select\", cost) VALUES (2, 7, -1)",
+        )
+        .unwrap();
     }
 }
 

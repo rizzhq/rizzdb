@@ -1,7 +1,7 @@
 ---
 id: ISS-ppnd
 title: "Iterative independent Red-Team audit rounds and zero-P0 verification gate"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0028
 depends: [ISS-ef80, ISS-acg9, ISS-htvw, ISS-x22a, ISS-xzwx, ISS-1mns, ISS-j1x4, ISS-vaqg, ISS-3y66, ISS-fb58, ISS-6v2t, ISS-gann]

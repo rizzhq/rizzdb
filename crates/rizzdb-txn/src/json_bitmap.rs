@@ -186,6 +186,7 @@ pub(crate) struct LiveJsonBitmap {
     pub(crate) dirty: AtomicBool,
     pub(crate) dropped: AtomicBool,
     pub(crate) last_ts: AtomicU64,
+    apply_gen: AtomicU64,
     cached_bytes: AtomicU64,
     updates: AtomicU64,
     pub(crate) persist_lock: Mutex<()>,
@@ -297,6 +298,7 @@ impl JsonBitmapStore {
             dirty: AtomicBool::new(dirty),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(ts.get()),
+            apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(init_bytes),
             updates: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
@@ -321,6 +323,7 @@ impl JsonBitmapStore {
             dirty: AtomicBool::new(true),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(build_ts.get()),
+            apply_gen: AtomicU64::new(0),
             cached_bytes: AtomicU64::new(0),
             updates: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
@@ -357,6 +360,9 @@ impl JsonBitmapStore {
     }
 
     /// Applies committed row mutations to any JSON bitmap indexes on the touched tables.
+    ///
+    /// Acquires `write(&live.inner)` at most once per affected index per commit so a concurrent
+    /// `persist_one` can never observe a torn half-applied commit.
     pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
         if self.count.load(Ordering::Acquire) == 0 || commit.mutations.is_empty() {
             return;
@@ -365,73 +371,132 @@ impl JsonBitmapStore {
         if by_t.is_empty() {
             return;
         }
+        let mut touched_tables: Vec<TableId> = Vec::new();
+        for m in &commit.mutations {
+            if by_t.contains_key(&m.table) && !touched_tables.contains(&m.table) {
+                touched_tables.push(m.table);
+            }
+        }
+        if touched_tables.is_empty() {
+            return;
+        }
         let commit_ts = commit.commit_ts.get();
-        for (m, img) in commit.mutations.iter().zip(images.iter()) {
-            let Some(indexes) = by_t.get(&m.table) else {
+        for table in touched_tables {
+            let Some(indexes) = by_t.get(&table) else {
                 continue;
             };
             for live in indexes {
-                if let MutationOp::Patch { slots, .. } = &m.op
-                    && !slots.iter().any(|(c, _)| *c == live.column)
-                {
+                let any_touches = commit
+                    .mutations
+                    .iter()
+                    .filter(|m| m.table == table)
+                    .any(|m| match &m.op {
+                        MutationOp::Patch { slots, .. } => {
+                            slots.iter().any(|(c, _)| *c == live.column)
+                        }
+                        MutationOp::Put(_) | MutationOp::Delete => true,
+                    });
+                if !any_touches {
                     continue;
                 }
                 let mut state = write(&live.inner);
-                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                    state.has_u64_row_ids = true;
-                    continue;
-                };
                 if let Some(buf) = state.build_buffer.as_mut() {
-                    let op = match &m.op {
-                        MutationOp::Delete => Some(BufferedJbmOp::Delete(doc_id)),
-                        MutationOp::Put(row) => {
-                            let json = match row.get(live.column) {
-                                Some(Value::Json(j)) => Some(j.clone()),
-                                _ => None,
-                            };
-                            Some(BufferedJbmOp::Put { doc_id, json })
+                    let mut ops = Vec::new();
+                    let mut saw_u64 = false;
+                    for (m, img) in commit
+                        .mutations
+                        .iter()
+                        .zip(images.iter())
+                        .filter(|(m, _)| m.table == table)
+                    {
+                        let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                            saw_u64 = true;
+                            continue;
+                        };
+                        if let MutationOp::Patch { slots, .. } = &m.op
+                            && !slots.iter().any(|(c, _)| *c == live.column)
+                        {
+                            continue;
                         }
-                        MutationOp::Patch { .. } => img.as_ref().map(|row| {
-                            let json = match row.get(live.column) {
-                                Some(Value::Json(j)) => Some(j.clone()),
-                                _ => None,
-                            };
-                            BufferedJbmOp::Put { doc_id, json }
-                        }),
-                    };
-                    if let Some(op) = op {
-                        buf.push((commit_ts, vec![op]));
+                        match &m.op {
+                            MutationOp::Delete => ops.push(BufferedJbmOp::Delete(doc_id)),
+                            MutationOp::Put(row) => {
+                                let json = match row.get(live.column) {
+                                    Some(Value::Json(j)) => Some(j.clone()),
+                                    _ => None,
+                                };
+                                ops.push(BufferedJbmOp::Put { doc_id, json });
+                            }
+                            MutationOp::Patch { .. } => {
+                                if let Some(row) = img {
+                                    let json = match row.get(live.column) {
+                                        Some(Value::Json(j)) => Some(j.clone()),
+                                        _ => None,
+                                    };
+                                    ops.push(BufferedJbmOp::Put { doc_id, json });
+                                }
+                            }
+                        }
+                    }
+                    if !ops.is_empty() {
+                        buf.push((commit_ts, ops));
                         live.dirty.store(true, Ordering::Release);
                         live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                        live.apply_gen.fetch_add(1, Ordering::AcqRel);
                         live.maybe_refresh_cached_bytes(&state);
+                    }
+                    if saw_u64 {
+                        state.has_u64_row_ids = true;
                     }
                     continue;
                 }
-                match &m.op {
-                    MutationOp::Delete => {
-                        state.index.remove_doc(doc_id);
+
+                let mut touched_docs = Vec::new();
+                for (m, img) in commit
+                    .mutations
+                    .iter()
+                    .zip(images.iter())
+                    .filter(|(m, _)| m.table == table)
+                {
+                    let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                        state.has_u64_row_ids = true;
+                        continue;
+                    };
+                    if let MutationOp::Patch { slots, .. } = &m.op
+                        && !slots.iter().any(|(c, _)| *c == live.column)
+                    {
+                        continue;
                     }
-                    MutationOp::Put(row) => {
-                        let json = match row.get(live.column) {
-                            Some(Value::Json(j)) => Some(j),
-                            _ => None,
-                        };
-                        state.index.insert_doc_json(doc_id, json);
-                    }
-                    MutationOp::Patch { .. } => {
-                        if let Some(row) = img {
+                    match &m.op {
+                        MutationOp::Delete => {
+                            state.index.remove_doc(doc_id);
+                        }
+                        MutationOp::Put(row) => {
                             let json = match row.get(live.column) {
                                 Some(Value::Json(j)) => Some(j),
                                 _ => None,
                             };
                             state.index.insert_doc_json(doc_id, json);
                         }
+                        MutationOp::Patch { .. } => {
+                            if let Some(row) = img {
+                                let json = match row.get(live.column) {
+                                    Some(Value::Json(j)) => Some(j),
+                                    _ => None,
+                                };
+                                state.index.insert_doc_json(doc_id, json);
+                            }
+                        }
                     }
+                    touched_docs.push(doc_id);
                 }
-                state.record_commit(commit_ts, vec![doc_id]);
-                live.dirty.store(true, Ordering::Release);
-                live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                live.maybe_refresh_cached_bytes(&state);
+                if !touched_docs.is_empty() {
+                    state.record_commit(commit_ts, touched_docs);
+                    live.dirty.store(true, Ordering::Release);
+                    live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                    live.apply_gen.fetch_add(1, Ordering::AcqRel);
+                    live.maybe_refresh_cached_bytes(&state);
+                }
             }
         }
     }
@@ -448,14 +513,19 @@ impl JsonBitmapStore {
         if live.dropped.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Snapshot the index and capture `snap_ts` under a brief read lock, then release the lock
-        // before WAL sync, serialization, and disk I/O so concurrent commits never stall.
-        let (snap, snap_ts) = {
+        // Snapshot the index and capture `(snap_ts, snap_gen)` under a brief read lock, then
+        // release the lock before WAL sync, serialization, and disk I/O so concurrent commits
+        // never stall.
+        let (snap, snap_ts, snap_gen) = {
             let state = read(&live.inner);
             if state.is_building() {
                 return Ok(());
             }
-            (state.index.clone(), live.last_ts.load(Ordering::Acquire))
+            (
+                state.index.clone(),
+                live.last_ts.load(Ordering::Acquire),
+                live.apply_gen.load(Ordering::Acquire),
+            )
         };
         let ts = through_ts.get().max(snap_ts);
         make_durable(Timestamp::new(ts))?;
@@ -484,10 +554,14 @@ impl JsonBitmapStore {
             let _ = vfs.sync_dir();
             return Ok(());
         }
-        if live.last_ts.load(Ordering::Acquire) == snap_ts {
+        let state = write(&live.inner);
+        if !live.dropped.load(Ordering::Acquire)
+            && !state.is_building()
+            && live.apply_gen.load(Ordering::Acquire) == snap_gen
+        {
             live.dirty.store(false, Ordering::Release);
+            live.last_ts.fetch_max(ts, Ordering::AcqRel);
         }
-        live.last_ts.fetch_max(ts, Ordering::AcqRel);
         Ok(())
     }
 
@@ -915,13 +989,17 @@ impl EngineInner {
                 }
             }
             live.dirty.store(true, Ordering::Release);
+            live.apply_gen.fetch_add(1, Ordering::AcqRel);
             live.refresh_cached_bytes(&state);
         }
 
         if !live.dropped.load(Ordering::Acquire) {
-            JsonBitmapStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
+            // The live index is already consistent in memory and the catalog DDL is durable in the
+            // WAL; treat optional disk-cache write as best-effort so an I/O error leaves
+            // `live.dirty = true` for the next checkpoint/close instead of evicting the live index.
+            let _ = JsonBitmapStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
                 self.lsm_env.make_durable(t)
-            })?;
+            });
         }
         self.reconcile_memory_budget();
         Ok(())
