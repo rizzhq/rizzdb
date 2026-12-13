@@ -192,7 +192,10 @@ impl Block {
         let mut prev_owner = 0u64;
         let mut prev_ts = 0u64;
 
-        let mut raw = Vec::with_capacity(src.len().saturating_add(count * 24));
+        let mut raw = crate::decode_sink::BoundedByteSink::with_capacity_hint(
+            src.len().saturating_add(count * 24),
+            "expanded block",
+        );
         let mut offsets = Vec::with_capacity(count);
         let is_index = matches!(tree, Tree::Index(_));
 
@@ -253,22 +256,17 @@ impl Block {
                 .saturating_add(8)
                 .saturating_add(1)
                 .saturating_add(if kind == 1 { 12 } else { 0 });
-            if raw.len().saturating_add(entry_bytes) > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                return Err(format!(
-                    "expanded block exceeds {} bytes",
-                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                ));
-            }
+            raw.check_add(entry_bytes)?;
             let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
             offsets.push(entry_start);
             let klen = u32::try_from(cur_full_key.len()).map_err(|_| "key too long")?;
-            raw.extend_from_slice(&klen.to_le_bytes());
-            raw.extend_from_slice(&cur_full_key);
-            raw.extend_from_slice(&t.get().to_le_bytes());
+            raw.extend_from_slice(&klen.to_le_bytes())?;
+            raw.extend_from_slice(&cur_full_key)?;
+            raw.extend_from_slice(&t.get().to_le_bytes())?;
             match kind {
-                0 => raw.push(0),
+                0 => raw.push(0)?,
                 1 => {
-                    raw.push(1);
+                    raw.push(1)?;
                     let owner = if let Some(o) = owner_from_key {
                         o
                     } else {
@@ -277,8 +275,8 @@ impl Block {
                         prev_owner = o;
                         o
                     };
-                    raw.extend_from_slice(&8u32.to_le_bytes());
-                    raw.extend_from_slice(&owner.to_le_bytes());
+                    raw.extend_from_slice(&8u32.to_le_bytes())?;
+                    raw.extend_from_slice(&owner.to_le_bytes())?;
                 }
                 k => return Err(format!("entry kind {k}")),
             }
@@ -376,7 +374,10 @@ impl Block {
 
         // Reconstruct standard Format-0 entry layout (`key_len | key | ts | kind | [val_len | val]`)
         // into `raw` + `offsets` so every downstream zero-copy Block method works unchanged.
-        let mut raw = Vec::with_capacity(src.len().saturating_add(count * 16));
+        let mut raw = crate::decode_sink::BoundedByteSink::with_capacity_hint(
+            src.len().saturating_add(count * 16),
+            "expanded block",
+        );
         let mut offsets = Vec::with_capacity(count);
         for idx in 0..count {
             read_v3_key(src, &mut pos, idx, &prev_key, &mut cur_key)?;
@@ -399,46 +400,29 @@ impl Block {
                 .saturating_add(cur_key.len())
                 .saturating_add(8)
                 .saturating_add(1);
-            if raw.len().saturating_add(base_bytes) > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                return Err(format!(
-                    "expanded block exceeds {} bytes",
-                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                ));
-            }
+            raw.check_add(base_bytes)?;
             let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
             offsets.push(entry_start);
             let klen = u32::try_from(cur_key.len()).map_err(|_| "key too long")?;
-            raw.extend_from_slice(&klen.to_le_bytes());
-            raw.extend_from_slice(&cur_key);
-            raw.extend_from_slice(&t.get().to_le_bytes());
+            raw.extend_from_slice(&klen.to_le_bytes())?;
+            raw.extend_from_slice(&cur_key)?;
+            raw.extend_from_slice(&t.get().to_le_bytes())?;
             match kind {
-                0 => raw.push(0),
+                0 => raw.push(0)?,
                 1 => {
-                    raw.push(1);
+                    raw.push(1)?;
                     match tree {
                         Tree::Index(_) => {
-                            if raw.len().saturating_add(12) > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                                return Err(format!(
-                                    "expanded block exceeds {} bytes",
-                                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                                ));
-                            }
                             let owner = u64::from_be_bytes(
                                 cur_key[cur_key.len() - 8..].try_into().expect("8 bytes"),
                             );
-                            raw.extend_from_slice(&8u32.to_le_bytes());
-                            raw.extend_from_slice(&owner.to_le_bytes());
+                            raw.extend_from_slice(&8u32.to_le_bytes())?;
+                            raw.extend_from_slice(&owner.to_le_bytes())?;
                         }
                         Tree::Keys => {
-                            if raw.len().saturating_add(12) > crate::lz4::MAX_DECOMPRESSED_BYTES {
-                                return Err(format!(
-                                    "expanded block exceeds {} bytes",
-                                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                                ));
-                            }
                             let owner = get_varint_u64(src, &mut pos)?;
-                            raw.extend_from_slice(&8u32.to_le_bytes());
-                            raw.extend_from_slice(&owner.to_le_bytes());
+                            raw.extend_from_slice(&8u32.to_le_bytes())?;
+                            raw.extend_from_slice(&owner.to_le_bytes())?;
                         }
                         Tree::Rows => {
                             let vlen = get_varint_u32(src, &mut pos)? as usize;
@@ -449,19 +433,12 @@ impl Block {
                                 .get(pos..vend)
                                 .ok_or_else(|| "value truncated".to_owned())?;
                             pos = vend;
-                            if raw.len().saturating_add(4usize.saturating_add(vlen))
-                                > crate::lz4::MAX_DECOMPRESSED_BYTES
-                            {
-                                return Err(format!(
-                                    "expanded block exceeds {} bytes",
-                                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                                ));
-                            }
+                            raw.check_add(4usize.saturating_add(vlen))?;
                             let mut vr = Reader::new(vbytes);
                             skip_row_framing(&mut vr)?;
                             vr.finish()?;
-                            raw.extend_from_slice(&(vlen as u32).to_le_bytes());
-                            raw.extend_from_slice(vbytes);
+                            raw.extend_from_slice(&(vlen as u32).to_le_bytes())?;
+                            raw.extend_from_slice(vbytes)?;
                         }
                     }
                 }

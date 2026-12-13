@@ -26,7 +26,7 @@ use crate::logical::LogicalPlan;
 use crate::plan::plan_logical;
 use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
-use crate::{CmpOp, ResultSet, run};
+use crate::{CmpOp, ResultSet};
 
 pub use fk::check_row_foreign_keys;
 pub use rizzdb_sql::{
@@ -444,6 +444,7 @@ pub struct SqlQueryStats {
 
 thread_local! {
     static LAST_SQL_PLAN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LAST_SQL_ROWS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The plans of the plain selects an `EXPLAIN ANALYZE` on this thread has run
     /// (`None`: no `EXPLAIN ANALYZE` is running).
     static ANALYZE_PLANS: std::cell::RefCell<Option<Vec<String>>> =
@@ -476,6 +477,7 @@ pub fn execute_sql_query_with_stats(
     sql: &str,
 ) -> Result<(ResultSet, SqlQueryStats)> {
     LAST_SQL_PLAN.with(|p| p.borrow_mut().clear());
+    LAST_SQL_ROWS_FETCHED.with(|f| f.set(0));
     let rs = execute_sql_query(reader, sql)?;
     let plan = LAST_SQL_PLAN.with(|p| {
         let s = p.borrow();
@@ -487,7 +489,7 @@ pub fn execute_sql_query_with_stats(
     });
     let stats = SqlQueryStats {
         plan,
-        rows_fetched: crate::exec::last_rows_fetched(),
+        rows_fetched: LAST_SQL_ROWS_FETCHED.with(std::cell::Cell::get),
         ordered_entries_asked: 0,
         rows_out: rs.row_count(),
     };
@@ -1314,7 +1316,10 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
             .trim()
             .to_owned();
         LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
-        run(reader, &physical)
+        let ctx = crate::ExecCtx::current();
+        let res = crate::run_with_ctx(reader, &physical, &ctx);
+        LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
+        res
     } else {
         LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
         execute_logical(reader, &opt)
@@ -1547,7 +1552,9 @@ impl PlainPlan {
                     }
                 });
             }
-            let mut rs = run(reader, &physical)?;
+            let ctx = crate::ExecCtx::current();
+            let mut rs = crate::run_with_ctx(reader, &physical, &ctx)?;
+            LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
             if self.distinct || self.offset > 0 {
                 rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
             }
@@ -3795,6 +3802,7 @@ fn try_exec_fast_path(
     fp: &SelectFastPath,
     params: &[Value],
 ) -> Result<Option<ResultSet>> {
+    crate::ExecCtx::current().check_cancel()?;
     match fp {
         SelectFastPath::Point(p) => try_exec_pk_select(reader, p, params),
         SelectFastPath::InList(l) => try_exec_pk_in_list(reader, l, params),

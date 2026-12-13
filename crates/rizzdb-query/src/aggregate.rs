@@ -83,6 +83,7 @@ enum DenseGroups {
 /// minimum and the last maximum, as `Iterator::min`/`max` do.
 pub(crate) struct Aggregator<'q> {
     q: &'q BoundQuery,
+    ctx: crate::budget::ExecCtx,
     /// The groups by the hash of their keys ([`crate::kernels::key_hash`]). Group indexes
     /// are in first-seen order.
     table: crate::kernels::GroupTable,
@@ -696,8 +697,13 @@ impl SparseGroups {
 
 impl<'q> Aggregator<'q> {
     pub(crate) fn new(q: &'q BoundQuery) -> Self {
+        Self::new_with_ctx(q, crate::budget::ExecCtx::current())
+    }
+
+    pub(crate) fn new_with_ctx(q: &'q BoundQuery, ctx: crate::budget::ExecCtx) -> Self {
         let mut a = Self {
             q,
+            ctx,
             table: crate::kernels::GroupTable::default(),
             direct: false,
             strings: Default::default(),
@@ -906,7 +912,8 @@ impl<'q> Aggregator<'q> {
             }
         }
         crate::kernels::count_group_keys(1);
-        crate::budget::charge(crate::budget::GROUP_BYTES.saturating_add(key_bytes));
+        self.ctx
+            .charge(crate::budget::GROUP_BYTES.saturating_add(key_bytes));
         let made = self.table.insert(hash);
         debug_assert_eq!(made, g);
         self.counts.push(0);
@@ -2322,7 +2329,7 @@ impl<'q> Aggregator<'q> {
 
     /// The output: groups in key order, then `ORDER BY` and `LIMIT`; one slot per group.
     pub(crate) fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
-        crate::budget::check()?;
+        self.ctx.check()?;
         let q = self.q;
         let (columns, n) = if self.counts.is_empty()
             && !q.group_by.is_empty()
@@ -2331,7 +2338,7 @@ impl<'q> Aggregator<'q> {
             self.finish_sparse_columns()?
         } else {
             self.merge_kernel();
-            crate::budget::check()?;
+            self.ctx.check()?;
             let n = self.counts.len();
             // Output columns in output order: group keys (per group, not per row), then aggregates.
             let mut columns: Vec<Column> = Vec::with_capacity(q.output.len());

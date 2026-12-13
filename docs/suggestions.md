@@ -29,3 +29,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-13 (ISS-7rva): xtask ADR-0041 hidden-method lint matches bare token '.cancel' in rizzdb-query, causing false positives on local ExecCtx/BudgetGuard fields and methods unrelated to rizzdb-txn.

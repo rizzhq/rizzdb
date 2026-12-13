@@ -10,6 +10,8 @@ use rizzdb_core::{
     Batch, Column, ColumnVec, DataType, Error, Result, ResultBatch, Row, RowId, Value,
 };
 
+use crate::budget::{ExecCtx, VecAllocExt as _};
+use crate::coop::{CooperativeInput, CooperativeOp};
 use crate::kernels::{Layout, select};
 use crate::operators::{FilterProjectOp, Operator, SortOp, TOP_K_MAX_LIMIT, TopKOp};
 use crate::plan::{ExtremeSource, Plan, Scan, plan};
@@ -112,10 +114,17 @@ fn pk_filter_limit_match(
     crate::plan::match_pk_order(&plan.def, lower, upper, &order)
 }
 
-/// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
-fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
+/// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied, wrapped
+/// in a [`CooperativeInput`] enforcing batch-boundary cancellation by construction.
+fn scan<'r, R: Reader>(
+    reader: &'r R,
+    plan: &'r Plan,
+    ctx: &ExecCtx,
+) -> Result<CooperativeInput<'r>> {
+    ctx.check_cancel()?;
     let t = plan.table;
-    Ok(Input::One(Some(match &plan.scan {
+    let wrap = |input| CooperativeInput::new(input, ctx.clone());
+    Ok(wrap(Input::One(Some(match &plan.scan {
         Scan::RowPoint { key } => {
             let mut columns: Vec<Column> = plan
                 .needed
@@ -131,12 +140,12 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     col.push(v);
                 }
             }
-            FETCHED.with(|f| f.set(row_ids.len()));
+            ctx.set_rows_fetched(row_ids.len());
             Batch { row_ids, columns }
         }
         Scan::RowPoints { keys } => {
             let batch = reader.get_many_by_pk_batch(t, keys, &plan.needed)?;
-            FETCHED.with(|f| f.set(batch.row_ids.len()));
+            ctx.set_rows_fetched(batch.row_ids.len());
             batch
         }
         Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
@@ -148,8 +157,8 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
         } => {
             if !matches!(keep, rizzdb_txn::IndexKeep::All) {
                 let batch = reader.scan_range_keep_columns(t, range, keep, &plan.needed)?;
-                FETCHED.with(|f| f.set(batch.row_ids.len()));
-                return Ok(Input::One(Some(batch)));
+                ctx.set_rows_fetched(batch.row_ids.len());
+                return Ok(wrap(Input::One(Some(batch))));
             }
             if !plan.query.is_aggregate()
                 && !plan.query.order_by.is_empty()
@@ -183,8 +192,8 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &plan.needed,
                     &mut pred,
                 )?;
-                crate::budget::check_cancel()?;
-                FETCHED.with(|f| f.set(batch.row_ids.len()));
+                ctx.check_cancel()?;
+                ctx.set_rows_fetched(batch.row_ids.len());
                 batch
             } else {
                 match reader.scan_range_columns(t, range, &plan.needed)? {
@@ -193,7 +202,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 }
             }
         }
-        Scan::RowFull => return Ok(Input::Stream(reader.rows(t, &plan.needed)?)),
+        Scan::RowFull => return Ok(wrap(Input::Stream(reader.rows(t, &plan.needed)?))),
         Scan::Bitmap { .. } if plan.forced => {
             let scan = plan.scan.bitmap_scan(t).expect("a bitmap scan");
             reader.bitmap_scan(&scan, &plan.needed)?
@@ -246,14 +255,14 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &plan.needed,
                     &mut pred,
                 )?;
-                crate::budget::check_cancel()?;
+                ctx.check_cancel()?;
                 b
             } else {
                 // Read only the needed columns from the storage's projected read.
                 reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?
             };
-            FETCHED.with(|f| f.set(batch.row_ids.len()));
-            return Ok(Input::One(Some(batch)));
+            ctx.set_rows_fetched(batch.row_ids.len());
+            return Ok(wrap(Input::One(Some(batch))));
         }
         Scan::OrderedIndexIn { ranges, .. } if ranges.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::OrderedIndexIn {
@@ -289,7 +298,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 let mut combined: Option<Batch> = None;
                 let mut total_fetched = 0usize;
                 for range in ranges {
-                    crate::budget::check_cancel()?;
+                    ctx.check_cancel()?;
                     if range.is_empty() {
                         continue;
                     }
@@ -306,7 +315,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                         &plan.needed,
                         &mut pred,
                     )?;
-                    crate::budget::check_cancel()?;
+                    ctx.check_cancel()?;
                     total_fetched += batch.row_ids.len();
                     if batch.row_ids.is_empty() {
                         continue;
@@ -324,12 +333,12 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                         }
                     }
                 }
-                FETCHED.with(|f| f.set(total_fetched));
+                ctx.set_rows_fetched(total_fetched);
                 let out = match combined {
                     Some(b) => by_row_id(b),
                     None => rows_to_batch(plan, Vec::new()),
                 };
-                return Ok(Input::One(Some(out)));
+                return Ok(wrap(Input::One(Some(out))));
             } else {
                 let limit_total = match keep {
                     rizzdb_txn::IndexKeep::First { n, .. }
@@ -339,6 +348,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 let mut combined: Option<Batch> = None;
                 let mut total_fetched = 0usize;
                 for range in ranges {
+                    ctx.check_cancel()?;
                     if range.is_empty() {
                         continue;
                     }
@@ -372,6 +382,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                         &range_keep,
                         &plan.needed,
                     )?;
+                    ctx.check_cancel()?;
                     total_fetched += batch.row_ids.len();
                     if batch.row_ids.is_empty() {
                         continue;
@@ -389,12 +400,12 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                         }
                     }
                 }
-                FETCHED.with(|f| f.set(total_fetched));
+                ctx.set_rows_fetched(total_fetched);
                 let out = match combined {
                     Some(b) => by_row_id(b),
                     None => rows_to_batch(plan, Vec::new()),
                 };
-                return Ok(Input::One(Some(out)));
+                return Ok(wrap(Input::One(Some(out))));
             }
         }
         Scan::Empty => rows_to_batch(plan, Vec::new()),
@@ -407,14 +418,14 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             pushdown,
             text_pushdown,
         } => {
-            return Ok(Input::Stream(reader.table_columns_filtered(
+            return Ok(wrap(Input::Stream(reader.table_columns_filtered(
                 t,
                 &plan.needed,
                 pushdown,
                 text_pushdown,
-            )?));
+            )?)));
         }
-    })))
+    }))))
 }
 
 /// `sel` stably sorted by the sort keys (output position → `outputs[position]`) with the typed
@@ -569,8 +580,9 @@ fn aggregate(
     layout: &Layout<'_>,
     batch: &Batch,
     rows: &[usize],
+    ctx: &ExecCtx,
 ) -> Result<(Option<ResultBatch>, Moves)> {
-    let mut a = Aggregator::new(q);
+    let mut a = Aggregator::new_with_ctx(q, ctx.clone());
     a.fold(layout, batch, rows);
     a.finish()
 }
@@ -586,31 +598,30 @@ pub(crate) fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
 }
 
 /// Drains a pull-based [`Operator`] into its emitted [`ResultBatch`]es, moves and batch count.
-fn drain_operator(op: &mut impl Operator) -> Result<(Vec<ResultBatch>, Moves, usize)> {
+fn drain_operator(
+    op: &mut impl Operator,
+    ctx: &ExecCtx,
+) -> Result<(Vec<ResultBatch>, Moves, usize)> {
     let mut out = Vec::new();
     while let Some(batch) = op.next_batch()? {
         // Collected output counts against the query memory pool.
-        crate::budget::charge_result(&batch);
-        crate::budget::check()?;
+        ctx.charge_result(&batch);
+        ctx.check()?;
         out.push(batch);
     }
     Ok((out, op.moves(), op.batches_consumed()))
 }
 
-thread_local! {
-    /// Rows the last ordered-index scan of this thread fetched (`Trace::rows_fetched`).
-    static FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn last_rows_fetched() -> usize {
-    FETCHED.with(std::cell::Cell::get)
-}
-
 /// Runs a plan to a result set, with how its output columns were built. The plan must have been
 /// made under `reader`'s definition of its table ([`run`] checks a retained plan;
 /// [`execute_traced`] plans under the same snapshot).
-fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, usize)> {
-    FETCHED.with(|f| f.set(0));
+fn run_counted(
+    reader: &impl Reader,
+    plan: &Plan,
+    ctx: &ExecCtx,
+) -> Result<(ResultSet, Moves, usize)> {
+    ctx.set_rows_fetched(0);
+    ctx.check_cancel()?;
     if let Scan::IndexExtremes { sources } = &plan.scan {
         let _t = profile::timer(Phase::Aggregate);
         let q = &plan.query;
@@ -623,6 +634,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
         }
         let mut columns = Vec::with_capacity(sources.len());
         for (source, (_, ty)) in sources.iter().zip(&q.output) {
+            ctx.check_cancel()?;
             let val = match source {
                 ExtremeSource::Pk { range, max, slot } => reader
                     .pk_extreme(plan.table, range, *max)?
@@ -679,6 +691,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
             } => {
                 let mut total = 0u64;
                 for r in ranges {
+                    ctx.check_cancel()?;
                     if !r.is_empty() {
                         total = total.saturating_add(reader.index_range_count(index.id, r)?);
                     }
@@ -713,58 +726,59 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
         }
     }
     let layout = Layout(&plan.needed);
-    let input = scan(reader, plan)?;
+    let mut input = scan(reader, plan, ctx)?;
     // A scan batch held whole counts against the query memory pool.
-    if let Input::One(Some(batch)) = &input {
-        crate::budget::charge_batch(batch);
-        crate::budget::check()?;
+    if let Some(batch) = input.one_batch() {
+        ctx.charge_batch(batch);
+        ctx.check()?;
     }
     let (out_batches, moves, batches) = if q.is_aggregate() {
         let _t = profile::timer(Phase::Aggregate);
-        match input {
-            Input::One(Some(batch)) => {
-                profile::count(Counter::AggregateRows, batch.len() as u64);
-                let (out, moves) = if plan.residual.is_some() {
-                    let sel = select(plan.residual.as_ref(), &batch, &layout)?;
-                    aggregate(q, &layout, &batch, &sel)?
-                } else {
-                    let mut a = Aggregator::new(q);
-                    a.fold_all(&layout, &batch);
-                    a.finish()?
-                };
-                (out.into_iter().collect(), moves, 1)
-            }
-            Input::One(None) => (Vec::new(), Moves::default(), 1),
-            Input::Stream(stream) => {
-                let mut a = Aggregator::new(q);
-                let mut batches = 0;
-                for batch in stream {
-                    let batch = batch?;
-                    batches += 1;
+        if !input.is_stream() {
+            match input.next_batch()? {
+                Some(batch) => {
                     profile::count(Counter::AggregateRows, batch.len() as u64);
-                    if plan.residual.is_some() {
+                    let (out, moves) = if plan.residual.is_some() {
                         let sel = select(plan.residual.as_ref(), &batch, &layout)?;
-                        a.fold(&layout, &batch, &sel);
+                        aggregate(q, &layout, &batch, &sel, ctx)?
                     } else {
+                        let mut a = Aggregator::new_with_ctx(q, ctx.clone());
                         a.fold_all(&layout, &batch);
-                    }
-                    crate::budget::check()?;
+                        a.finish()?
+                    };
+                    (out.into_iter().collect(), moves, 1)
                 }
-                let (out, moves) = a.finish()?;
-                (out.into_iter().collect(), moves, batches.max(1))
+                None => (Vec::new(), Moves::default(), 1),
             }
+        } else {
+            let mut a = Aggregator::new_with_ctx(q, ctx.clone());
+            let mut batches = 0;
+            while let Some(batch) = input.next_batch()? {
+                batches += 1;
+                profile::count(Counter::AggregateRows, batch.len() as u64);
+                if plan.residual.is_some() {
+                    let sel = select(plan.residual.as_ref(), &batch, &layout)?;
+                    a.fold(&layout, &batch, &sel);
+                } else {
+                    a.fold_all(&layout, &batch);
+                }
+                ctx.check()?;
+            }
+            let (out, moves) = a.finish()?;
+            (out.into_iter().collect(), moves, batches.max(1))
         }
     } else if q.order_by.is_empty() {
-        let mut op = FilterProjectOp::new(input, plan);
-        drain_operator(&mut op)?
+        let mut op =
+            CooperativeOp::new(FilterProjectOp::new(input, plan, ctx.clone()), ctx.clone());
+        drain_operator(&mut op, ctx)?
     } else if let Some(k) = q.limit.filter(|&k| k > 0 && k <= TOP_K_MAX_LIMIT)
-        && matches!(input, Input::Stream(_))
+        && input.is_stream()
     {
-        let mut op = TopKOp::new(input, plan, k);
-        drain_operator(&mut op)?
+        let mut op = CooperativeOp::new(TopKOp::new(input, plan, k, ctx.clone()), ctx.clone());
+        drain_operator(&mut op, ctx)?
     } else {
-        let mut op = SortOp::new(input, plan);
-        drain_operator(&mut op)?
+        let mut op = CooperativeOp::new(SortOp::new(input, plan, ctx.clone()), ctx.clone());
+        drain_operator(&mut op, ctx)?
     };
     let mut out_cols = q.output.clone();
     if let Some(first) = out_batches.first() {
@@ -783,21 +797,32 @@ pub(crate) fn run_each(
     plan: &Plan,
     mut sink: impl FnMut(ResultBatch) -> Result<()>,
 ) -> Result<()> {
+    let ctx = ExecCtx::current();
+    run_each_with_ctx(reader, plan, &ctx, &mut sink)
+}
+
+/// Like [`run_each`], using an explicit [`ExecCtx`].
+pub(crate) fn run_each_with_ctx(
+    reader: &impl Reader,
+    plan: &Plan,
+    ctx: &ExecCtx,
+    sink: &mut impl FnMut(ResultBatch) -> Result<()>,
+) -> Result<()> {
     if reader.table_def(plan.table)? != plan.def {
         return Err(Error::SchemaChanged { table: plan.table });
     }
     debug_assert!(!plan.query.is_aggregate() && plan.query.order_by.is_empty());
-    let input = scan(reader, plan)?;
-    if let Input::One(Some(batch)) = &input {
-        crate::budget::charge_batch(batch);
-        crate::budget::check()?;
+    let input = scan(reader, plan, ctx)?;
+    if let Some(batch) = input.one_batch() {
+        ctx.charge_batch(batch);
+        ctx.check()?;
     }
-    let mut op = FilterProjectOp::new(input, plan);
+    let mut op = CooperativeOp::new(FilterProjectOp::new(input, plan, ctx.clone()), ctx.clone());
     while let Some(batch) = op.next_batch()? {
         if !batch.is_empty() {
             sink(batch)?;
         }
-        crate::budget::check()?;
+        ctx.check()?;
     }
     Ok(())
 }
@@ -805,11 +830,13 @@ pub(crate) fn run_each(
 /// Runs `plan`'s scan and residual predicate, collecting only matching `RowId`s without
 /// materializing projected output columns.
 pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<RowId>> {
+    let ctx = ExecCtx::current();
     if reader.table_def(plan.table)? != plan.def {
         return Err(Error::SchemaChanged { table: plan.table });
     }
     let layout = Layout(&plan.needed);
     let mut out = Vec::new();
+    let mut out_guard = ctx.budget_guard();
     let mut consume = |batch: Batch| -> Result<()> {
         if batch.row_ids.is_empty() {
             return Ok(());
@@ -817,39 +844,28 @@ pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<
         let added = if plan.residual.is_some() {
             let sel = select(plan.residual.as_ref(), &batch, &layout)?;
             let n = sel.len();
-            crate::budget::charge_checked(n.saturating_mul(std::mem::size_of::<RowId>()))?;
-            out.reserve(n);
+            out.try_reserve_budgeted(n, &mut out_guard)?;
             for i in sel {
                 out.push(batch.row_ids[i]);
             }
             n
         } else {
-            crate::budget::charge_checked(
-                batch
-                    .row_ids
-                    .len()
-                    .saturating_mul(std::mem::size_of::<RowId>()),
-            )?;
+            out.try_reserve_budgeted(batch.row_ids.len(), &mut out_guard)?;
             out.extend_from_slice(&batch.row_ids);
             batch.row_ids.len()
         };
         if added == 0 {
-            crate::budget::check()?;
+            ctx.check()?;
         }
         Ok(())
     };
-    match scan(reader, plan)? {
-        Input::One(Some(batch)) => {
-            crate::budget::charge_batch(&batch);
-            crate::budget::check()?;
-            consume(batch)?;
-        }
-        Input::One(None) => {}
-        Input::Stream(stream) => {
-            for batch in stream {
-                consume(batch?)?;
-            }
-        }
+    let mut input = scan(reader, plan, &ctx)?;
+    if let Some(batch) = input.one_batch() {
+        ctx.charge_batch(batch);
+        ctx.check()?;
+    }
+    while let Some(batch) = input.next_batch()? {
+        consume(batch)?;
     }
     Ok(out)
 }
@@ -859,32 +875,58 @@ pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<
 /// it was made under (a column added, dropped or renamed since) returns `SchemaChanged`: its
 /// column ids and types are bound to that definition; plan again.
 pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
+    let ctx = ExecCtx::current();
+    run_with_ctx(reader, plan, &ctx)
+}
+
+/// Like [`run`], executing under an explicit [`ExecCtx`].
+pub fn run_with_ctx(reader: &impl Reader, plan: &Plan, ctx: &ExecCtx) -> Result<ResultSet> {
     if reader.table_def(plan.table)? != plan.def {
         return Err(Error::SchemaChanged { table: plan.table });
     }
-    run_counted(reader, plan).map(|(r, _, _)| r)
+    run_counted(reader, plan, ctx).map(|(r, _, _)| r)
 }
 
 /// Plans and runs a query; automatic selection falls back to the row store on `NotCovered`.
 pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet, Trace)> {
+    let ctx = ExecCtx::current();
+    execute_traced_with_ctx(reader, query, &ctx)
+}
+
+/// Like [`execute_traced`], executing under an explicit [`ExecCtx`].
+pub fn execute_traced_with_ctx(
+    reader: &impl Reader,
+    query: &Query,
+    ctx: &ExecCtx,
+) -> Result<(ResultSet, Trace)> {
     let plan = profile::timed(Phase::Plan, || plan(reader, query))?;
     let path = plan.scan.path();
-    let trace = |path, fallback, m: Moves, batches| Trace {
+    let trace = |path, fallback, m: Moves, batches, rows_fetched| Trace {
         path,
         fallback,
         moved_columns: m.moved,
         gathered_columns: m.gathered,
         batches,
-        rows_fetched: FETCHED.with(std::cell::Cell::get),
+        rows_fetched,
     };
-    match run_counted(reader, &plan) {
+    match run_counted(reader, &plan, ctx) {
         Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {
             // The fallback's own path: the row store, or a column table's table-columns scan.
             let fallback = plan.on_rows()?;
-            let (result, moves, batches) = run_counted(reader, &fallback)?;
-            Ok((result, trace(fallback.scan.path(), true, moves, batches)))
+            let (result, moves, batches) = run_counted(reader, &fallback, ctx)?;
+            Ok((
+                result,
+                trace(
+                    fallback.scan.path(),
+                    true,
+                    moves,
+                    batches,
+                    ctx.rows_fetched(),
+                ),
+            ))
         }
-        other => other.map(|(r, moves, batches)| (r, trace(path, false, moves, batches))),
+        other => other
+            .map(|(r, moves, batches)| (r, trace(path, false, moves, batches, ctx.rows_fetched()))),
     }
 }
 
@@ -892,6 +934,11 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
 /// (`ResultSet` equality, ADR-0021: batch boundaries and text's physical form do not count).
 pub fn execute(reader: &impl Reader, query: &Query) -> Result<ResultSet> {
     execute_traced(reader, query).map(|(r, _)| r)
+}
+
+/// Plans and runs a query under an explicit [`ExecCtx`].
+pub fn execute_with_ctx(reader: &impl Reader, query: &Query, ctx: &ExecCtx) -> Result<ResultSet> {
+    execute_traced_with_ctx(reader, query, ctx).map(|(r, _)| r)
 }
 
 #[cfg(test)]
@@ -1072,7 +1119,7 @@ mod tests {
         let copy = batch.clone();
         let sel = sel.unwrap_or_else(|| (0..batch.len()).collect());
         let (out, moves) = if b.is_aggregate() {
-            aggregate(&b, &layout, &batch, &sel).unwrap()
+            aggregate(&b, &layout, &batch, &sel, &ExecCtx::unbounded()).unwrap()
         } else {
             project(batch, &layout, &b, sel)
         };
