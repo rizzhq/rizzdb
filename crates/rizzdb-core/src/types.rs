@@ -162,6 +162,24 @@ impl fmt::Debug for Decimal {
     }
 }
 
+impl Decimal {
+    /// Canonical `(scale, units)` with trailing fractional zeros stripped so numerically equal
+    /// decimals (`1.0`, `1.00`, `1`) share identical equality and hash keys (`0.00 -> (0, 0)`).
+    #[inline]
+    pub fn canonical_key(self) -> (u8, i128) {
+        let mut units = self.units();
+        let mut scale = self.scale;
+        if units == 0 {
+            return (0, 0);
+        }
+        while scale > 0 && units % 10 == 0 {
+            units /= 10;
+            scale -= 1;
+        }
+        (scale, units)
+    }
+}
+
 impl PartialOrd for Decimal {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -2258,10 +2276,60 @@ impl DataType {
         })
     }
 
+    /// Parses a PostgreSQL `bytea` text literal (`byteain`): `\x<hex>` hex format or escape format
+    /// (`\\`, `\OOO` octal, and raw bytes). Rejects odd-length hex, invalid hex digits, or invalid
+    /// backslash escapes with [`Error::InvalidValue`] (`SQLSTATE 22P02`).
+    pub fn parse_pg_bytea(text: &str) -> Result<Value> {
+        let bad = || invalid_value(format!("invalid input syntax for type bytea: {text:?}"));
+        if let Some(hex) = text.strip_prefix("\\x") {
+            if !hex.len().is_multiple_of(2) {
+                return Err(bad());
+            }
+            let mut out = Vec::with_capacity(hex.len() / 2);
+            for pair in hex.as_bytes().as_chunks::<2>().0 {
+                let hi = hex_nibble(pair[0]).ok_or_else(bad)?;
+                let lo = hex_nibble(pair[1]).ok_or_else(bad)?;
+                out.push((hi << 4) | lo);
+            }
+            return Ok(Value::bytes(out));
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return Err(bad());
+                }
+                if bytes[i + 1] == b'\\' {
+                    out.push(b'\\');
+                    i += 2;
+                } else if i + 3 < bytes.len()
+                    && (b'0'..=b'3').contains(&bytes[i + 1])
+                    && (b'0'..=b'7').contains(&bytes[i + 2])
+                    && (b'0'..=b'7').contains(&bytes[i + 3])
+                {
+                    let val = ((bytes[i + 1] - b'0') << 6)
+                        | ((bytes[i + 2] - b'0') << 3)
+                        | (bytes[i + 3] - b'0');
+                    out.push(val);
+                    i += 4;
+                } else {
+                    return Err(bad());
+                }
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Ok(Value::bytes(out))
+    }
+
     /// Parses `text` for SQL assignment, `COPY`, `DEFAULT`, or explicit `CAST` (`ADR-0026`).
     /// For `Decimal(precision, scale)`, rounds excess fractional digits half away from zero and
     /// rejects integer overflow with [`Error::NumericOverflow`]; for `Bool`, accepts PostgreSQL
-    /// boolean text literals via [`Self::parse_pg_bool`]; delegates to [`Self::parse_value`] for
+    /// boolean text literals via [`Self::parse_pg_bool`]; for `Bytes`, parses PostgreSQL `bytea`
+    /// hex/escape syntax via [`Self::parse_pg_bytea`]; delegates to [`Self::parse_value`] for
     /// all other types.
     pub fn parse_assignment_value(self, text: &str) -> Result<Value> {
         match self {
@@ -2269,6 +2337,7 @@ impl DataType {
                 Decimal::parse_rounded(text, precision, scale).map(Value::Decimal)
             }
             DataType::Bool => Self::parse_pg_bool(text).map(Value::Bool),
+            DataType::Bytes => Self::parse_pg_bytea(text),
             _ => self.parse_value(text),
         }
     }
@@ -2476,6 +2545,9 @@ impl DataType {
         if oid == 1700 {
             return Some(Decimal::parse_untyped(text).map(Value::Decimal));
         }
+        if oid == 17 {
+            return Some(Self::parse_pg_bytea(text));
+        }
         Self::from_pg_oid(oid).map(|dt| dt.parse_value(text))
     }
 
@@ -2487,6 +2559,7 @@ impl DataType {
     pub fn parse_pg_text_param(self, text: &str) -> Result<Value> {
         match self {
             DataType::Decimal { .. } => Decimal::parse_untyped(text).map(Value::Decimal),
+            DataType::Bytes => Self::parse_pg_bytea(text),
             _ => self.parse_value(text),
         }
     }
@@ -2992,6 +3065,38 @@ impl Value {
             });
         }
         Ok(self.sql_cmp(other))
+    }
+
+    /// Total ordering for `ORDER BY` over non-NULL values, comparing mixed-scale `Decimal`s
+    /// numerically (`1.00 < 1.5 < 2.0`) while falling back to `Ord::cmp` for all other variants
+    /// (`ADR-0026`).
+    pub fn sql_order_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Value::Decimal(dx), Value::Decimal(dy)) => dx.cmp_mixed(*dy),
+            _ => self.cmp(other),
+        }
+    }
+
+    /// Scale-invariant SQL set equality for `DISTINCT` and `UNION` deduplication (`1.0 == 1.00`,
+    /// `NULL == NULL` in set semantics; `ADR-0026`).
+    pub fn sql_set_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
+            _ => self == other,
+        }
+    }
+
+    /// Scale-invariant hash consistent with [`Self::sql_set_eq`] for `DISTINCT` / `UNION` hash
+    /// tables (`ADR-0026`).
+    pub fn sql_set_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        match self {
+            Value::Decimal(d) => {
+                0xDE_u8.hash(state);
+                d.canonical_key().hash(state);
+            }
+            other => other.hash(state),
+        }
     }
 
     /// Coerces `self` to `target` along the numeric promotion lattice (`Int64 -> Decimal -> Float64`,
@@ -5078,5 +5183,61 @@ mod tests {
             TimestampMicros::parse("garbage"),
             Err(Error::InvalidDatetimeFormat { .. })
         ));
+    }
+
+    #[test]
+    fn decimal_canonical_key_and_pg_bytea_parsing() {
+        let d_zero_0 = Decimal::parse("0", 0).unwrap();
+        let d_zero_2 = Decimal::parse("0.00", 2).unwrap();
+        assert_eq!(d_zero_0.canonical_key(), (0, 0));
+        assert_eq!(d_zero_2.canonical_key(), (0, 0));
+
+        let d_one_0 = Decimal::parse("1", 0).unwrap();
+        let d_one_1 = Decimal::parse("1.0", 1).unwrap();
+        let d_one_2 = Decimal::parse("1.00", 2).unwrap();
+        assert_eq!(d_one_0.canonical_key(), d_one_1.canonical_key());
+        assert_eq!(d_one_1.canonical_key(), d_one_2.canonical_key());
+
+        let d_neg_1 = Decimal::parse("-1.5", 1).unwrap();
+        let d_neg_3 = Decimal::parse("-1.500", 3).unwrap();
+        assert_eq!(d_neg_1.canonical_key(), d_neg_3.canonical_key());
+        assert_ne!(
+            Decimal::parse("10", 0).unwrap().canonical_key(),
+            d_one_0.canonical_key()
+        );
+        assert_ne!(
+            Decimal::parse("1.05", 2).unwrap().canonical_key(),
+            Decimal::parse("1.5", 1).unwrap().canonical_key()
+        );
+
+        assert_eq!(
+            DataType::parse_pg_bytea("\\xdead00ff").unwrap(),
+            Value::bytes(vec![0xde, 0xad, 0x00, 0xff])
+        );
+        assert_eq!(
+            DataType::parse_pg_bytea("\\xDEADBEEF").unwrap(),
+            Value::bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            DataType::parse_pg_bytea("\\x").unwrap(),
+            Value::bytes(Vec::new())
+        );
+        assert_eq!(
+            DataType::parse_pg_bytea("a\\\\b\\000c\\377").unwrap(),
+            Value::bytes(vec![b'a', b'\\', b'b', 0, b'c', 0xff])
+        );
+        assert_eq!(
+            DataType::parse_pg_bytea("hello").unwrap(),
+            Value::bytes(b"hello".to_vec())
+        );
+        for bad in ["\\x1", "\\xzz", "\\xde ad", "\\", "\\q", "\\400", "\\00"] {
+            assert!(
+                matches!(
+                    DataType::parse_pg_bytea(bad),
+                    Err(Error::InvalidValue { .. })
+                ),
+                "expected InvalidValue for {bad:?}"
+            );
+        }
     }
 }

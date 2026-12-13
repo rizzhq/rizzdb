@@ -1335,6 +1335,22 @@ impl PlainPlan {
     }
 }
 
+/// Scale-invariant SQL row equality for `DISTINCT` / `UNION` deduplication.
+pub(super) fn sql_row_eq(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.sql_set_eq(y))
+}
+
+/// Scale-invariant hash consistent with [`sql_row_eq`] for `DISTINCT` / `UNION` hash tables.
+pub(super) fn sql_row_hash(row: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::kernels::FxHasher::default();
+    row.len().hash(&mut h);
+    for v in row {
+        v.sql_set_hash(&mut h);
+    }
+    h.finish()
+}
+
 fn apply_distinct_and_offset(
     rs: ResultSet,
     distinct: bool,
@@ -1351,8 +1367,8 @@ fn apply_distinct_and_offset(
         let mut table = crate::kernels::GroupTable::default();
         let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         for row in rows {
-            let h = crate::kernels::key_hash(&row);
-            if table.find(h, |i| unique[i] == row).is_none() {
+            let h = sql_row_hash(&row);
+            if table.find(h, |i| sql_row_eq(&unique[i], &row)).is_none() {
                 let idx = table.insert(h) as usize;
                 debug_assert_eq!(idx, unique.len());
                 unique.push(row);
@@ -3439,6 +3455,38 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
             || !col.column.eq_ignore_ascii_case(&key_col)
         {
             return None;
+        }
+        // PostgreSQL resolves unqualified `ORDER BY <name>` against SELECT output aliases before
+        // base-table columns (`SELECT v AS id FROM t WHERE id >= 1 ORDER BY id`). Decline the
+        // PK-order fast path whenever an output alias matches `col.column` unless it uniquely
+        // names the PK column itself.
+        if col.table.is_none() {
+            let mut alias_matches = 0usize;
+            for item in &select.items {
+                match item {
+                    SelectItem::Column {
+                        col: src,
+                        alias: Some(a),
+                    } if a.eq_ignore_ascii_case(&col.column) => {
+                        alias_matches += 1;
+                        if !col_matches_table(src, from)
+                            || !src.column.eq_ignore_ascii_case(&key_col)
+                        {
+                            return None;
+                        }
+                    }
+                    SelectItem::Expr { alias: Some(a), .. }
+                    | SelectItem::Agg { alias: Some(a), .. }
+                        if a.eq_ignore_ascii_case(&col.column) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            if alias_matches > 1 {
+                return None;
+            }
         }
     }
     let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {

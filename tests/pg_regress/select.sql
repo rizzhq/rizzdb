@@ -57,6 +57,15 @@ SELECT id, f1 FROM int4_tbl WHERE f1 > 0 OR f1 < -100000 ORDER BY id;
 SELECT id, q1, q2 FROM int8_tbl WHERE q1 = 123 AND q2 > 500 ORDER BY id;
 SELECT id, f1 FROM float8_tbl WHERE f1 BETWEEN -100.0 AND 200.0 ORDER BY id;
 
+-- Output alias shadowing PK column must sort by the alias, not the PK
+DROP TABLE IF EXISTS pg_sel_alias;
+CREATE TABLE pg_sel_alias (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO pg_sel_alias VALUES (1, 30), (2, 20), (3, 10);
+SELECT v AS id FROM pg_sel_alias WHERE id >= 1 ORDER BY id LIMIT 1;
+SELECT v AS id FROM pg_sel_alias WHERE id >= 1 AND id < 3 ORDER BY id LIMIT 1 OFFSET 1;
+SELECT v AS id FROM pg_sel_alias WHERE id >= 1 ORDER BY pg_sel_alias.id LIMIT 1;
+DROP TABLE pg_sel_alias;
+
 DROP TABLE pg_sel_nulls;
 
 -- @include _test_teardown.sql

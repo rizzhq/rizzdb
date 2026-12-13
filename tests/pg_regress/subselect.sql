@@ -69,6 +69,11 @@ SELECT a.unique1, b.max_u1
     ON a.four = b.four AND a.unique1 = b.max_u1
   ORDER BY a.four;
 
+-- Inner derived-table column must shadow outer column of the same name
+SELECT (SELECT COUNT(*) FROM (SELECT 1 AS id) d WHERE id = 1) AS inner_shadow
+  FROM pg_sub_a
+  WHERE id = 1;
+
 DROP TABLE pg_sub_b;
 DROP TABLE pg_sub_a;
 

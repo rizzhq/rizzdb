@@ -4,7 +4,7 @@
 
 -- @skip[non-goal:pg-internal-funcs]: CURRENT_CATALOG/CURRENT_ROLE/SESSION_USER/CURRENT_USER, pg_typeof, regclass
 -- @skip[planned:ISS-bkqg]: ARRAY[...] constructors, ANY(ARRAY[...]), row constructors (a, b) = (c, d)
--- @skip[non-goal:pg-escape-string-syntax]: E'...' escape sequences and bytea hex literals \x...
+-- @skip[non-goal:pg-escape-string-syntax]: E'...' escape string literals
 
 -- Operator precedence & parenthesization
 SELECT 1 + 2 * 3, (1 + 2) * 3, -2 * 3 + 4, 10 - 3 - 2;
@@ -29,6 +29,11 @@ SELECT 1 IS DISTINCT FROM 1, 1 IS DISTINCT FROM 2;
 SELECT 1 IS DISTINCT FROM NULL, NULL IS DISTINCT FROM 1, NULL IS DISTINCT FROM NULL;
 SELECT 1 IS NOT DISTINCT FROM 1, 1 IS NOT DISTINCT FROM 2;
 SELECT 1 IS NOT DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM 1, NULL IS NOT DISTINCT FROM NULL;
+
+-- PostgreSQL bytea hex and escape literal decoding
+SELECT octet_length('\xdead00ff'::bytea), octet_length('a\\b\000c'::bytea);
+-- @sqlstate
+SELECT '\xzz'::bytea;
 
 -- Nested arithmetic, string, and conditional expressions over table rows
 DROP TABLE IF EXISTS pg_expr_tbl;
