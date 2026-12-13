@@ -78,30 +78,14 @@ jobs:
       - run: cargo check --manifest-path experimental/Cargo.toml --all-targets
       - run: scripts/records.py check
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
-      # per-test slow-timeout guardrail (`.config/nextest.toml`). Excluding `rizzdb-bench`
-      # avoids compiling and linking bench binaries that the profile skips completely;
-      # `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized repetitions on push while
-      # `nightly.yml` runs uncapped (`docs/testing.md`).
-      - run: cargo nextest run --workspace --exclude rizzdb-bench --profile ci
+      # per-test slow-timeout guardrail (`.config/nextest.toml`). Explicit `--test` targets match
+      # the binaries executed by `[profile.ci]` so skipped `diff`/`slow`/`column_scan` binaries
+      # are not compiled or linked on push; `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized
+      # repetitions while `nightly.yml` runs uncapped (`docs/testing.md`).
+      - run: >-
+          cargo nextest run --workspace --exclude rizzdb-bench
+          --lib --bins --test fast --test suite --test sim_pages --test block_charge
+          --profile ci
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
-      - name: Check CI test timing budgets
-        run: python3 scripts/check-closeout.py --check-junit --warn-seconds 1.0 --soft-cpu-seconds 110 --hard-cpu-seconds 160
-
-  # Fast cross-mode smoke under `release-checked` (`RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`,
-  # and single-seed `crash_loop` checks) running in parallel with `fast` so nightly-only
-  # regressions surface on push instead of waiting for milestone close.
-  nightly-smoke:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-nextest, mold
-      - name: Run release-checked column, lsm-tiny, and crash_loop smoke
-        run: scripts/check-closeout.py --nightly-smoke

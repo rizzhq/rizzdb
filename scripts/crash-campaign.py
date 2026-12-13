@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Phase 28 (spec, "Crash campaign"): the 300-run crash campaign of Phase 26 note 63, as one
-script. 50 seeds from FIRST_SEED x storage {reference, lsm, column} x {0 %, 50 %} `Async`
-commits, each `rizzdb-experiment crash --rows 300 --iterations 2` with the backup stream on (the
-binary's default), built with `--profile release-checked` (debug assertions on) and
-`--features verify` (Phase 29a: `crash` needs the test machinery). Runs are
-sequential, each under a timeout (a run still going after the limit is terminated, and killed
-10 s later if it ignores that; it counts as failed, "timed out"). Writes one output file per
-run and `summary.txt` (passed and failed counts, each failing run's command line) into
-OUT_DIR, and exits non-zero if any run failed. `summary.txt` is rewritten after every seed
-(its status line says "in progress" until the end), so a campaign cut off from outside leaves
-the counts so far; a build failure writes it too. The build and the runs use the same target
+"""Run a 300-case randomized crash-recovery campaign (`rizzdb-experiment crash`).
+
+Executes 50 seeds from FIRST_SEED x storage {reference, lsm, column} x {0 %, 50 %} `Async`
+commits, each running `rizzdb-experiment crash --rows 300 --iterations 2` with the backup stream
+on, built with `--profile release-checked` (debug assertions on) and `--features verify` (for
+fault-injection hooks). Runs are sequential, each under a timeout (a run still going after the
+limit is terminated, and killed 10 s later if it ignores that; it counts as failed, "timed out").
+Writes one output file per run and `summary.txt` (passed and failed counts, each failing run's
+command line) into OUT_DIR, and exits non-zero if any run failed. `summary.txt` is rewritten after
+every seed (its status line says "in progress" until the end), so a campaign cut off from outside
+leaves the counts so far; a build failure writes it too. The build and the runs use the same target
 directory (`CARGO_TARGET_DIR`, else `target/`, passed to cargo as `--target-dir`), so a stale
 binary is never run.
 

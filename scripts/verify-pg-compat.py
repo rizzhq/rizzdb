@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Repeatable live PostgreSQL 16 differential, TLP/4-way, isolation, and pgwire compatibility suite.
+"""Repeatable live PostgreSQL 19 differential, TLP/4-way, isolation, and pgwire compatibility suite.
 
-Launches an isolated temporary PostgreSQL 16 instance (`initdb` + `postgres` on a free loopback
+Launches an isolated temporary PostgreSQL 19 instance (`initdb` + `postgres` on a free loopback
 port) alongside a `rizzdb-server` binary and verifies four suites with zero allowed failures:
-  - `pg-regress`: curated PostgreSQL 16 differential across scalars (`NUMERIC` up to 38 digits,
+  - `pg-regress`: curated PostgreSQL differential across scalars (`NUMERIC` up to 38 digits,
     `BIGINT`, `FLOAT8`, 3VL, `IS [NOT] DISTINCT FROM`, strings, POSIX regex + `2201B`, `LTRIM`/
     `RTRIM`/`BTRIM`, `POSITION`, `DATE`/`TIMESTAMP`, `JSON` objects + signed array indexing),
     `row` and `column` tables (`CHECK`, `UNIQUE`, `DEFAULT`, `FOREIGN KEY`, `TRUNCATE` and
@@ -11,7 +11,7 @@ port) alongside a `rizzdb-server` binary and verifies four suites with zero allo
     aggregates, subqueries, `UNION`, CTEs, `LIMIT`/`OFFSET`, `ORDER BY` defaults & `NULLS FIRST`/
     `LAST`, `ON CONFLICT` including `21000` batch duplicates, `RETURNING`), and `COPY FROM STDIN`.
   - `tlp-4way`: `--seed`-reproducible SQLancer-style TLP partition invariance (`T + F + NULL = all`)
-    plus 4-way differential agreement (`PostgreSQL 16`, RizzDB `row` plain, `row` indexed, and
+    plus 4-way differential agreement (`PostgreSQL 19`, RizzDB `row` plain, `row` indexed, and
     `column` indexed).
   - `isolation`: Hermitage Snapshot Isolation (`G1a`, `G1b`, `P4` with `40001`, `G-single`),
     concurrent parent `DELETE` vs. child `INSERT` (`RESTRICT`, `CASCADE`, `SET NULL` across `row`
@@ -19,7 +19,7 @@ port) alongside a `rizzdb-server` binary and verifies four suites with zero allo
     `SAVEPOINT` rollback after error.
   - `pgwire`: `25P02` aborted-transaction rollback semantics, multi-column `binary=True` round-trip
     across all supported SQL types (including narrow and 38-digit `NUMERIC` and `NULL`), `psycopg`
-    v3 pipelining, and exact `SQLSTATE` parity against PostgreSQL 16.
+    v3 pipelining, and exact `SQLSTATE` parity against PostgreSQL 19.
 """
 
 from __future__ import annotations
