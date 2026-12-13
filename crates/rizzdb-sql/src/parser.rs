@@ -71,6 +71,58 @@ fn cmp_op_tag(op: CmpOp) -> &'static str {
     }
 }
 
+fn cast_array_element(
+    expr: SqlExpr,
+    data_type: DataType,
+    bound: Option<ColumnTypeBound>,
+    is_bare_numeric: bool,
+) -> SqlExpr {
+    if is_bare_numeric {
+        SqlExpr::Func {
+            name: "PG_CAST_NUMERIC".to_owned(),
+            args: vec![expr],
+        }
+    } else {
+        SqlExpr::Cast {
+            expr: Box::new(expr),
+            data_type,
+            bound,
+        }
+    }
+}
+
+fn apply_array_cast(
+    expr: SqlExpr,
+    data_type: DataType,
+    bound: Option<ColumnTypeBound>,
+    is_bare_numeric: bool,
+) -> SqlExpr {
+    match expr {
+        SqlExpr::Func { name, args } if name == "PG_ARRAY" => SqlExpr::Func {
+            name,
+            args: args
+                .into_iter()
+                .map(|a| cast_array_element(a, data_type, bound, is_bare_numeric))
+                .collect(),
+        },
+        other if is_bare_numeric => SqlExpr::Func {
+            name: "PG_CAST_ARRAY_NUMERIC".to_owned(),
+            args: vec![other],
+        },
+        other => SqlExpr::Func {
+            name: "PG_CAST_ARRAY".to_owned(),
+            args: vec![
+                other,
+                SqlExpr::Cast {
+                    expr: Box::new(SqlExpr::Literal(Value::Null)),
+                    data_type,
+                    bound,
+                },
+            ],
+        },
+    }
+}
+
 /// A parsed SQL statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
@@ -2870,12 +2922,34 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&Token::RBracket)?;
-            // Consume optional `::type[]` cast on the ARRAY literal.
-            if self.consume_if(&Token::DoubleColon) {
-                let _ = self.parse_data_type()?;
+            // Apply optional `::type[]` cast(s) on the ARRAY literal to every element so
+            // element coercion and validation match PostgreSQL (`1 = ANY(ARRAY[1.4, 2.6]::int[])`).
+            while self.consume_if(&Token::DoubleColon) {
+                let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
+                    && self.peek_next() != Some(&Token::LParen))
+                    || (self.is_kw("PG_CATALOG")
+                        && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                        && matches!(
+                            self.tokens.get(self.pos + 2),
+                            Some(Token::Ident(s))
+                                if s.eq_ignore_ascii_case("NUMERIC")
+                                    || s.eq_ignore_ascii_case("DECIMAL")
+                        )
+                        && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
+                let (elem_dt, elem_bound) = self.parse_data_type_with_bound()?;
                 if self.consume_if(&Token::LBracket) {
                     self.expect(&Token::RBracket)?;
+                } else {
+                    return Err(
+                        self.err("ANY/ALL array cast requires an array target type (`type[]`)")
+                    );
                 }
+                self.bump_nodes(elems.len())?;
+                elems = elems
+                    .into_iter()
+                    .map(|e| cast_array_element(e, elem_dt, elem_bound, is_bare_numeric))
+                    .collect();
+                max_h += 1;
             }
             self.expect(&Token::RParen)?;
             if elems.is_empty() {
@@ -3266,7 +3340,7 @@ impl<'a> Parser<'a> {
                         )
                         && self.tokens.get(self.pos + 3) != Some(&Token::LBracket));
                 let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
-                    && !matches!(self.peek_next(), Some(Token::LParen | Token::LBracket)))
+                    && self.peek_next() != Some(&Token::LParen))
                     || (self.is_kw("PG_CATALOG")
                         && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
                         && matches!(
@@ -3275,20 +3349,11 @@ impl<'a> Parser<'a> {
                                 if s.eq_ignore_ascii_case("NUMERIC")
                                     || s.eq_ignore_ascii_case("DECIMAL")
                         )
-                        && !matches!(
-                            self.tokens.get(self.pos + 3),
-                            Some(Token::LParen | Token::LBracket)
-                        ));
+                        && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
                 if is_regclass {
                     let _ = self.parse_data_type()?;
                     lhs = SqlExpr::Func {
                         name: "PG_REGCLASS".to_owned(),
-                        args: vec![lhs],
-                    };
-                } else if is_bare_numeric {
-                    let _ = self.parse_data_type()?;
-                    lhs = SqlExpr::Func {
-                        name: "PG_CAST_NUMERIC".to_owned(),
                         args: vec![lhs],
                     };
                 } else {
@@ -3299,10 +3364,24 @@ impl<'a> Parser<'a> {
                     } else {
                         false
                     };
-                    lhs = SqlExpr::Cast {
-                        expr: Box::new(lhs),
-                        data_type: if is_array { DataType::Text } else { data_type },
-                        bound: if is_array { None } else { bound },
+                    lhs = if is_array {
+                        if let SqlExpr::Func { name, args } = &lhs
+                            && name == "PG_ARRAY"
+                        {
+                            self.bump_nodes(args.len())?;
+                        }
+                        apply_array_cast(lhs, data_type, bound, is_bare_numeric)
+                    } else if is_bare_numeric {
+                        SqlExpr::Func {
+                            name: "PG_CAST_NUMERIC".to_owned(),
+                            args: vec![lhs],
+                        }
+                    } else {
+                        SqlExpr::Cast {
+                            expr: Box::new(lhs),
+                            data_type,
+                            bound,
+                        }
                     };
                 }
             } else if self.consume_if(&Token::LBracket) {
@@ -3506,8 +3585,22 @@ impl<'a> Parser<'a> {
                 )
                 && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
         let (data_type, bound) = self.parse_data_type_with_bound()?;
+        let is_array = if self.consume_if(&Token::LBracket) {
+            self.expect(&Token::RBracket)?;
+            true
+        } else {
+            false
+        };
         self.expect(&Token::RParen)?;
         self.check_height(h)?;
+        if is_array {
+            if let SqlExpr::Func { name, args } = &expr
+                && name == "PG_ARRAY"
+            {
+                self.bump_nodes(args.len())?;
+            }
+            return Ok(apply_array_cast(expr, data_type, bound, is_bare_numeric));
+        }
         if is_regclass {
             return Ok(SqlExpr::Func {
                 name: "PG_REGCLASS".to_owned(),

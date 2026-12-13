@@ -1321,17 +1321,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     };
     let rs = match plain_res {
         Ok(rs) => rs,
-        Err(Error::NumericOverflow)
-            if select.items.iter().any(|it| {
-                matches!(
-                    it,
-                    SelectItem::Agg {
-                        func: crate::AggFunc::Sum | crate::AggFunc::SumDistinct,
-                        ..
-                    }
-                )
-            }) =>
-        {
+        Err(Error::NumericOverflow) if select_has_sum_agg(select) => {
             return expr_eval::exec_agg_widening(reader, select, &|s| exec_select_plain(reader, s));
         }
         Err(e) => return Err(e),
@@ -1345,6 +1335,63 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
         select.offset.unwrap_or(0),
         select.limit,
     )
+}
+
+fn expr_has_sum_agg(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Agg { func, arg } => {
+            matches!(func, crate::AggFunc::Sum | crate::AggFunc::SumDistinct)
+                || arg.as_deref().is_some_and(expr_has_sum_agg)
+        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => expr_has_sum_agg(a) || expr_has_sum_agg(b),
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_has_sum_agg(a),
+        SqlExpr::Like { expr, pattern, .. } => expr_has_sum_agg(expr) || expr_has_sum_agg(pattern),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_sum_agg)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_sum_agg(w) || expr_has_sum_agg(t))
+                || else_expr.as_deref().is_some_and(expr_has_sum_agg)
+        }
+        SqlExpr::Func { args, .. } => args.iter().any(expr_has_sum_agg),
+        SqlExpr::Column(_)
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
+    }
+}
+
+fn select_has_sum_agg(select: &SelectStmt) -> bool {
+    select.items.iter().any(|it| match it {
+        SelectItem::Agg {
+            func: crate::AggFunc::Sum | crate::AggFunc::SumDistinct,
+            ..
+        } => true,
+        SelectItem::Expr { expr, .. } => expr_has_sum_agg(expr),
+        _ => false,
+    }) || select.having.as_ref().is_some_and(expr_has_sum_agg)
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Agg {
+                func: crate::AggFunc::Sum | crate::AggFunc::SumDistinct,
+                ..
+            } => true,
+            OrderTarget::Expr(e) => expr_has_sum_agg(e),
+            _ => false,
+        })
 }
 
 fn exec_select_stream(

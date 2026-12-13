@@ -652,6 +652,28 @@ fn eval_scalar_func(
         }
         return Ok(Value::Null);
     }
+    if name == "PG_CAST_ARRAY" || name == "PG_CAST_ARRAY_NUMERIC" {
+        let is_bare_numeric = name == "PG_CAST_ARRAY_NUMERIC";
+        let (target_dt, target_bound) = if is_bare_numeric {
+            if args.len() != 1 {
+                return Err(invalid("CAST to NUMERIC[] requires 1 argument"));
+            }
+            (DataType::Text, None)
+        } else {
+            if args.len() != 2 {
+                return Err(invalid("array CAST requires 2 operands"));
+            }
+            let SqlExpr::Cast {
+                data_type, bound, ..
+            } = &args[1]
+            else {
+                return Err(invalid("array CAST missing target element type"));
+            };
+            (*data_type, *bound)
+        };
+        let v = eval_sql_expr_with(&args[0], resolve_col, resolve_agg, resolve_group)?;
+        return eval_pg_cast_array(v, target_dt, target_bound, is_bare_numeric);
+    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_sql_expr_with(
@@ -662,6 +684,68 @@ fn eval_scalar_func(
         )?);
     }
     eval_strict_scalar_func(name, &vals)
+}
+
+fn eval_pg_cast_array(
+    v: Value,
+    target_dt: DataType,
+    target_bound: Option<rizzdb_core::ColumnTypeBound>,
+    is_bare_numeric: bool,
+) -> Result<Value> {
+    if v == Value::Null {
+        return Ok(Value::Null);
+    }
+    let raw = match v {
+        Value::Text(s) => s,
+        other => {
+            return Err(invalid(format!(
+                "cannot CAST {:?} to array",
+                value_data_type(&other)
+            )));
+        }
+    };
+    let (elems, _parse_guard) = parse_pg_array(&raw)?;
+    let mut out = String::from("{");
+    let mut guard = crate::budget::BudgetGuard::new();
+    for (idx, elem) in elems.into_iter().enumerate() {
+        crate::budget::check_cancel()?;
+        let piece = match elem {
+            None => "NULL".to_owned(),
+            Some(s) => {
+                let casted = if is_bare_numeric {
+                    Value::text(&s).cast_unbounded_numeric()?
+                } else {
+                    let c = eval_cast(Value::text(&s), target_dt)?;
+                    if let Some(b) = target_bound {
+                        b.enforce_cast(c)?
+                    } else {
+                        c
+                    }
+                };
+                match casted {
+                    Value::Null => "NULL".to_owned(),
+                    Value::Text(ts) => format_pg_array_element(Some(&ts)),
+                    other => {
+                        format_pg_array_element(Some(&other.format_text().unwrap_or_default()))
+                    }
+                }
+            }
+        };
+        let added = piece.len().saturating_add(usize::from(idx > 0));
+        let projected = out.len().saturating_add(added).saturating_add(1);
+        if projected > MAX_SCALAR_STRING_BYTES {
+            return Err(invalid(format!(
+                "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
+            )));
+        }
+        guard.reserve(added)?;
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&piece);
+    }
+    out.push('}');
+    Ok(Value::text(&out))
 }
 
 #[inline(never)]
@@ -2918,7 +3002,8 @@ fn exec_scan_with_exprs(
         } else {
             let (pushable_filter, where_post) =
                 split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-            let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
+            let (base_joins, join_post) =
+                split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
             let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
             let mut extra_cols = Vec::new();
@@ -3372,7 +3457,9 @@ fn exec_agg_with_exprs(
     let all_plain_group_by = select.group_by.iter().all(|g| {
         matches!(g, SqlExpr::Column(c) if !(c.table.is_none() && select.items.iter().any(|it| matches!(
             it,
-            SelectItem::Expr { alias: Some(a), .. } if *a == c.column
+            SelectItem::Expr { alias: Some(a), .. }
+                | SelectItem::Column { alias: Some(a), .. }
+                if *a == c.column
         ))))
     });
     if !all_plain_aggs
@@ -3814,7 +3901,8 @@ fn exec_agg_from_rows(
         } else {
             let (pushable_filter, where_post) =
                 split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-            let (base_joins, join_post) = split_complex_inner_join_on(&select.joins, &scan_schema);
+            let (base_joins, join_post) =
+                split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
             let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
             let mut extra_cols: Vec<ColRef> = Vec::new();
@@ -4705,49 +4793,58 @@ fn combine_sql_and(mut exprs: Vec<SqlExpr>) -> Option<SqlExpr> {
 /// Returns `true` if `expr` contains a cross-numeric comparison (`Int64` vs `Float64` / `Decimal`,
 /// `Decimal` vs `Float64`, etc.) that cannot be losslessly coerced to a single column type for
 /// index/zone-map pushdown (e.g. `int_col > 1.5`, `int_col = float_col`, `float_col = 2^53 + 1`).
+fn infer_plain_operand_dt(
+    expr: &SqlExpr,
+    schema: &[(String, String, DataType)],
+) -> Option<DataType> {
+    match expr {
+        SqlExpr::Column(c) => resolve_col_in_schema(c, schema).map(|idx| schema[idx].2),
+        SqlExpr::Literal(v) => DataType::of_literal(v),
+        SqlExpr::Agg { func, arg } => match func {
+            AggFunc::Count | AggFunc::CountDistinct => Some(DataType::Int64),
+            AggFunc::Avg | AggFunc::AvgDistinct => Some(DataType::Float64),
+            AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Min | AggFunc::Max => arg
+                .as_deref()
+                .and_then(|a| infer_plain_operand_dt(a, schema)),
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn expr_has_non_coercible_mixed_cmp(
     expr: &SqlExpr,
     schema: &[(String, String, DataType)],
 ) -> bool {
     match expr {
-        SqlExpr::Cmp(_, a, b) => match (a.as_ref(), b.as_ref()) {
-            (SqlExpr::Column(c), SqlExpr::Literal(v))
-            | (SqlExpr::Literal(v), SqlExpr::Column(c)) => {
-                if *v == Value::Null {
-                    return false;
+        SqlExpr::Cmp(_, a, b) => {
+            let mixed = match (a.as_ref(), b.as_ref()) {
+                (other, SqlExpr::Literal(v)) | (SqlExpr::Literal(v), other) => {
+                    if *v == Value::Null {
+                        false
+                    } else if let (Some(other_dt), Some(lit_dt)) = (
+                        infer_plain_operand_dt(other, schema),
+                        DataType::of_literal(v),
+                    ) {
+                        DataType::is_mixed_comparable(other_dt, lit_dt)
+                            && v.try_coerce_cmp_literal(other_dt).is_none()
+                    } else {
+                        false
+                    }
                 }
-                let Some(idx) = resolve_col_in_schema(c, schema) else {
-                    return false;
-                };
-                let col_dt = schema[idx].2;
-                let Some(lit_dt) = DataType::of_literal(v) else {
-                    return false;
-                };
-                DataType::is_mixed_comparable(col_dt, lit_dt)
-                    && v.try_coerce_cmp_literal(col_dt).is_none()
-            }
-            (SqlExpr::Column(c1), SqlExpr::Column(c2)) => {
-                let (Some(i1), Some(i2)) = (
-                    resolve_col_in_schema(c1, schema),
-                    resolve_col_in_schema(c2, schema),
-                ) else {
-                    return false;
-                };
-                let (t1, t2) = (schema[i1].2, schema[i2].2);
-                DataType::is_mixed_comparable(t1, t2) && !DataType::comparable(t1, t2)
-            }
-            (SqlExpr::Literal(v1), SqlExpr::Literal(v2)) => {
-                let (Some(t1), Some(t2)) = (DataType::of_literal(v1), DataType::of_literal(v2))
-                else {
-                    return false;
-                };
-                DataType::is_mixed_comparable(t1, t2) && !DataType::comparable(t1, t2)
-            }
-            _ => {
-                expr_has_non_coercible_mixed_cmp(a, schema)
-                    || expr_has_non_coercible_mixed_cmp(b, schema)
-            }
-        },
+                _ => match (
+                    infer_plain_operand_dt(a, schema),
+                    infer_plain_operand_dt(b, schema),
+                ) {
+                    (Some(t1), Some(t2)) => {
+                        DataType::is_mixed_comparable(t1, t2) && !DataType::comparable(t1, t2)
+                    }
+                    _ => false,
+                },
+            };
+            mixed
+                || expr_has_non_coercible_mixed_cmp(a, schema)
+                || expr_has_non_coercible_mixed_cmp(b, schema)
+        }
         SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
             expr_has_non_coercible_mixed_cmp(a, schema)
                 || expr_has_non_coercible_mixed_cmp(b, schema)
@@ -4756,16 +4853,12 @@ pub(crate) fn expr_has_non_coercible_mixed_cmp(
             expr_has_non_coercible_mixed_cmp(a, schema)
         }
         SqlExpr::InSet { expr, values, .. } => {
-            if let SqlExpr::Column(c) = expr.as_ref()
-                && let Some(idx) = resolve_col_in_schema(c, schema)
+            if let Some(lhs_dt) = infer_plain_operand_dt(expr, schema)
                 && let Some(set_dt) = values.data_type()
+                && DataType::is_mixed_comparable(lhs_dt, set_dt)
+                && !DataType::comparable(lhs_dt, set_dt)
             {
-                let col_dt = schema[idx].2;
-                if DataType::is_mixed_comparable(col_dt, set_dt)
-                    && !DataType::comparable(col_dt, set_dt)
-                {
-                    return true;
-                }
+                return true;
             }
             expr_has_non_coercible_mixed_cmp(expr, schema)
         }
@@ -5019,19 +5112,132 @@ fn exec_joins_with_expr_on(
     Ok((rows_to_result_set(cur_cols, cur_rows)?, cur_quals))
 }
 
+fn table_ref_qualifier(tr: &rizzdb_sql::TableRef) -> String {
+    tr.alias.clone().unwrap_or_else(|| {
+        tr.name
+            .rsplit_once('.')
+            .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
+    })
+}
+
+fn qualify_expr_cols(expr: SqlExpr, scope: &[(String, String, DataType)]) -> SqlExpr {
+    match expr {
+        SqlExpr::Column(c) if c.table.is_none() => {
+            if let Some(idx) = resolve_col_in_schema(&c, scope) {
+                SqlExpr::Column(ColRef {
+                    table: Some(scope[idx].0.clone()),
+                    column: c.column,
+                })
+            } else {
+                SqlExpr::Column(c)
+            }
+        }
+        SqlExpr::Column(c) => SqlExpr::Column(c),
+        SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => expr,
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+            op,
+            Box::new(qualify_expr_cols(*a, scope)),
+            Box::new(qualify_expr_cols(*b, scope)),
+        ),
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(qualify_expr_cols(*a, scope)),
+            Box::new(qualify_expr_cols(*b, scope)),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(qualify_expr_cols(*a, scope)),
+            Box::new(qualify_expr_cols(*b, scope)),
+        ),
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            op,
+            Box::new(qualify_expr_cols(*a, scope)),
+            Box::new(qualify_expr_cols(*b, scope)),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(qualify_expr_cols(*a, scope))),
+        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(qualify_expr_cols(*a, scope))),
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(qualify_expr_cols(*a, scope))),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlExpr::Like {
+            expr: Box::new(qualify_expr_cols(*expr, scope)),
+            pattern: Box::new(qualify_expr_cols(*pattern, scope)),
+            negated,
+        },
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
+            expr: Box::new(qualify_expr_cols(*expr, scope)),
+            data_type,
+            bound,
+        },
+        SqlExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::InSet {
+            expr: Box::new(qualify_expr_cols(*expr, scope)),
+            values,
+            negated,
+        },
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => SqlExpr::Case {
+            operand: operand.map(|o| Box::new(qualify_expr_cols(*o, scope))),
+            branches: branches
+                .into_iter()
+                .map(|(w, t)| (qualify_expr_cols(w, scope), qualify_expr_cols(t, scope)))
+                .collect(),
+            else_expr: else_expr.map(|e| Box::new(qualify_expr_cols(*e, scope))),
+        },
+        SqlExpr::Func { name, args } => SqlExpr::Func {
+            name,
+            args: args
+                .into_iter()
+                .map(|a| qualify_expr_cols(a, scope))
+                .collect(),
+        },
+        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
+            func,
+            arg: arg.map(|a| Box::new(qualify_expr_cols(*a, scope))),
+        },
+    }
+}
+
 fn split_complex_inner_join_on(
+    from: Option<&rizzdb_sql::TableRef>,
     joins: &[JoinClause],
     schema: &[(String, String, DataType)],
 ) -> (Vec<JoinClause>, Option<SqlExpr>) {
     let mut out_joins = Vec::with_capacity(joins.len());
     let mut post_parts = Vec::new();
+    let mut visible_quals: Vec<String> = Vec::with_capacity(joins.len() + 1);
+    if let Some(tr) = from {
+        visible_quals.push(table_ref_qualifier(tr));
+    }
     for jc in joins {
+        visible_quals.push(table_ref_qualifier(&jc.table));
         if jc.kind == crate::JoinKind::Inner
             && let Some(on_expr) = jc.on.as_ref()
         {
-            let (plain_on, post_on) = split_pushable_filter_with_schema(Some(on_expr), schema);
+            let prefix_schema: Vec<(String, String, DataType)> = schema
+                .iter()
+                .filter(|(q, _, _)| visible_quals.iter().any(|vq| vq == q))
+                .cloned()
+                .collect();
+            let (plain_on, post_on) =
+                split_pushable_filter_with_schema(Some(on_expr), &prefix_schema);
             if let Some(p) = post_on {
-                post_parts.push(p);
+                post_parts.push(qualify_expr_cols(p, &prefix_schema));
                 out_joins.push(JoinClause {
                     kind: jc.kind,
                     table: jc.table.clone(),
@@ -5936,7 +6142,10 @@ fn infer_scan_expr_dt(expr: &SqlExpr, col_dt: &impl Fn(&ColRef) -> Option<DataTy
                 .chain(else_expr.as_deref().map(|e| infer_scan_expr_dt(e, col_dt))),
         ),
         SqlExpr::Func { name, args } => match name.as_str() {
-            "COALESCE" | "NULLIF" | "GREATEST" | "LEAST" | "ABS" | "ROUND" | "FLOOR" | "CEIL" => {
+            "NULLIF" => args
+                .first()
+                .map_or(InferredDt::Unknown, |a| infer_scan_expr_dt(a, col_dt)),
+            "COALESCE" | "GREATEST" | "LEAST" | "ABS" | "ROUND" | "FLOOR" | "CEIL" => {
                 fold_inferred_common_dt(args.iter().map(|a| infer_scan_expr_dt(a, col_dt)))
             }
             "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
