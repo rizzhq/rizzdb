@@ -5842,3 +5842,264 @@ fn numeric_set_transitivity_case_group_key_unification_and_correlated_outer_agg_
         );
     }
 }
+
+#[test]
+fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_inference() {
+    use rizzdb_core::TimestampMicros;
+    use rizzdb_log::Vfs;
+    use rizzdb_txn::RowStorage;
+
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(0x14_0003));
+        let engine = Engine::create(
+            vfs,
+            EngineConfig {
+                row_storage: storage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. JSON `null` passed to math functions (`SQRT`/`EXP`/`LN`/`POWER`/`POW`) returns SQL
+        //    NULL cleanly without hitting an `unreachable!` panic.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT SQRT('null'::json), EXP('null'::json), LN('null'::json), POWER('null'::json, 2), POW(2, 'null'::json)"
+            ),
+            vec![vec![
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]],
+            "{storage:?}: math functions on 'null'::json must return NULL"
+        );
+        execute_sql(&engine, "CREATE TABLE jdocs (id INT PRIMARY KEY, doc JSON)").unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO jdocs VALUES (1, '{"x": null}'), (2, '{"x": 9}'), (3, '{}')"#,
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id, SQRT(doc -> 'x') FROM jdocs ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Null],
+                vec![Value::Int64(2), Value::float(3.0)],
+                vec![Value::Int64(3), Value::Null],
+            ],
+            "{storage:?}: SQRT(doc -> 'x') must handle JSON null cleanly"
+        );
+
+        // 2. UNION promotes DATE + TIMESTAMP to TIMESTAMP (deduplicating midnight equality),
+        //    lets untyped NULL adopt concrete types, and rejects incompatible types.
+        let ts_mid = Value::Timestamp(TimestampMicros::parse("2024-01-01T00:00:00").unwrap());
+        let ts_noon = Value::Timestamp(TimestampMicros::parse("2024-01-01T12:30:00").unwrap());
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT DATE '2024-01-01' UNION SELECT TIMESTAMP '2024-01-01 00:00:00'"
+            ),
+            vec![vec![ts_mid.clone()]],
+            "{storage:?}: DATE UNION midnight TIMESTAMP must deduplicate to 1 TIMESTAMP row"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT DATE '2024-01-01' UNION SELECT TIMESTAMP '2024-01-01 12:30:00' ORDER BY 1"
+            ),
+            vec![vec![ts_mid.clone()], vec![ts_noon.clone()]],
+            "{storage:?}: DATE UNION non-midnight TIMESTAMP must produce 2 TIMESTAMP rows"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT NULL UNION SELECT 1 ORDER BY 1"),
+            vec![vec![Value::Int64(1)], vec![Value::Null]],
+            "{storage:?}: untyped NULL UNION INT must adopt INT"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT 1 UNION SELECT NULL ORDER BY 1"),
+            vec![vec![Value::Int64(1)], vec![Value::Null]],
+            "{storage:?}: INT UNION untyped NULL must stay INT"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT NULL UNION SELECT 'a' ORDER BY 1"),
+            vec![vec![Value::text("a")], vec![Value::Null]],
+            "{storage:?}: untyped NULL UNION TEXT must adopt TEXT"
+        );
+        for bad_union in [
+            "SELECT 10 UNION SELECT '2'",
+            "SELECT 'a' UNION SELECT 1",
+            "SELECT CAST(NULL AS INT) UNION SELECT 'x'",
+            "SELECT id FROM jdocs WHERE 1 = 0 UNION SELECT 'x'",
+        ] {
+            let err = execute_sql(&engine, bad_union).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidQuery { .. }),
+                "{storage:?}: `{bad_union}` must reject incompatible UNION types, got {err:?}"
+            );
+        }
+
+        // 3. `IN (SELECT ...)` / `NOT IN (SELECT ...)` matches `=` / PostgreSQL for Decimal vs
+        //    Float64, and supports Date vs Timestamp cross-kind comparisons across `=` and `IN`.
+        execute_sql(
+            &engine,
+            "CREATE TABLE mix_num (id INT PRIMARY KEY, dec_v DECIMAL(38, 0), f_v DOUBLE PRECISION)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO mix_num VALUES (1, 9007199254740993, 9007199254740992.0), (2, 10, 20.0)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM mix_num WHERE dec_v = f_v"),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: baseline Decimal = Float64"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM mix_num WHERE dec_v IN (SELECT f_v FROM mix_num)"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: Decimal IN (SELECT Float64) must match `=`"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM mix_num WHERE dec_v NOT IN (SELECT f_v FROM mix_num)"
+            ),
+            vec![vec![Value::Int64(2)]],
+            "{storage:?}: Decimal NOT IN (SELECT Float64) must match `=`"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM mix_num WHERE f_v IN (SELECT dec_v FROM mix_num)"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: Float64 IN (SELECT Decimal) must match `=`"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM mix_num WHERE f_v NOT IN (SELECT dec_v FROM mix_num)"
+            ),
+            vec![vec![Value::Int64(2)]],
+            "{storage:?}: Float64 NOT IN (SELECT Decimal) must match `=`"
+        );
+
+        execute_sql(
+            &engine,
+            "CREATE TABLE temporal_t (id INT PRIMARY KEY, d DATE, ts TIMESTAMP)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO temporal_t VALUES (1, DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00'), (2, DATE '2024-01-02', TIMESTAMP '2024-01-02 12:00:00')",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM temporal_t WHERE d = ts"),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: DATE = TIMESTAMP"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM temporal_t WHERE d IN (SELECT ts FROM temporal_t)"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: DATE IN (SELECT TIMESTAMP)"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM temporal_t WHERE ts IN (SELECT d FROM temporal_t)"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: TIMESTAMP IN (SELECT DATE)"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM temporal_t WHERE ts = DATE '2024-01-01'"
+            ),
+            vec![vec![Value::Int64(1)]],
+            "{storage:?}: TIMESTAMP = DATE literal"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM temporal_t WHERE d = TIMESTAMP '2024-01-02 12:00:00'"
+            ),
+            Vec::<Vec<Value>>::new(),
+            "{storage:?}: DATE = non-midnight TIMESTAMP literal"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT DISTINCT CASE WHEN id = 1 THEN d ELSE ts END FROM temporal_t WHERE id = 1 OR ts = TIMESTAMP '2024-01-01 00:00:00'"
+            ),
+            vec![vec![ts_mid]],
+            "{storage:?}: CASE mixing DATE and TIMESTAMP unifies to TIMESTAMP"
+        );
+
+        // 4. `unify_float_branch_exprs` must NOT silently cast unknown/string branches (`UPPER`,
+        //    scalar subqueries, `$1` params) to Float64.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE UPPER('42') END"
+            ),
+            vec![vec![Value::text("42")]],
+            "{storage:?}: CASE with UPPER('42') branch must not coerce Text to Float64"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT COALESCE(NULL::float8, UPPER('42'))"),
+            vec![vec![Value::text("42")]],
+            "{storage:?}: COALESCE with UPPER('42') must not coerce Text to Float64"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE (SELECT '42') END"
+            ),
+            vec![vec![Value::text("42")]],
+            "{storage:?}: CASE with scalar subquery returning Text must not coerce to Float64"
+        );
+        let err = execute_sql(
+            &engine,
+            "SELECT CASE WHEN id = 1 THEN 1.5::float8 ELSE UPPER('42') END FROM mix_num",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidQuery { .. }),
+            "{storage:?}: mixed Float64 and Text CASE output must error, got {err:?}"
+        );
+        let prep = rizzdb_query::prepare_sql("SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE $1 END")
+            .unwrap();
+        let param_res = prep.execute(&engine, &[Value::text("42")]).unwrap();
+        let rizzdb_query::SqlResult::Query(rs) = param_res else {
+            panic!("expected query result");
+        };
+        assert_eq!(
+            rs.to_rows(),
+            vec![vec![Value::text("42")]],
+            "{storage:?}: CASE with $1 text parameter must not coerce Text to Float64"
+        );
+        // Valid numeric + NULL CASE still unifies to Float64.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT DISTINCT CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN 1.0::float8 ELSE NULL END FROM mix_num"
+            ),
+            vec![vec![Value::float(1.0)]],
+            "{storage:?}: CASE with Int64, Float64, and NULL must still unify to Float64"
+        );
+    }
+}
