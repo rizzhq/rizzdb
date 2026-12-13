@@ -37,11 +37,15 @@ architecture ahead of `MS-0029`:
    `scripts/watch-ci.py`, add `--goal-file` to `scripts/records.py issue new`, and synchronize
    `AGENTS.md`, `docs/development-process.md`, `docs/testing.md`, and `README.md` so agent
    instructions and living docs accurately reflect the unified tiers, workflows, and commands.
+7. **Shared compiled artifacts in `nightly.yml` (`ISS-d78s`):** eliminate 3× duplicate
+   `release-checked` builds across `full`/`lsm-tiny`/`storage-column` via `cargo nextest archive`
+   and 3× duplicate `rizzdb-server` builds across `pg-drivers`/`pg-compat`/`orm-compat` via a
+   shared binary artifact.
 
 ## Exit criteria
 
-1. **All 6 issues `done` (`ISS-fs8r`, `ISS-mag3`, `ISS-3a3a`, `ISS-kfde`, `ISS-n7jd`, `ISS-j2c4`)**
-   with unit tests for every script change (`scripts/check-scripts.py` green).
+1. **All 7 issues `done` (`ISS-fs8r`, `ISS-mag3`, `ISS-3a3a`, `ISS-kfde`, `ISS-n7jd`, `ISS-j2c4`,
+   `ISS-d78s`)** with unit tests for every script change (`scripts/check-scripts.py` green).
 2. **Structural profiles & zero workflow duplication:** `.config/nextest.toml` uses structural
    filters with zero per-test name lists in `[profile.differentials]`, and no CI job runs the same
    suite redundantly across push and nightly without an explicit scope difference.
