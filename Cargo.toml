@@ -28,7 +28,7 @@ rizzdb-server = { path = "crates/rizzdb-server" }
 rizzdb-model = { path = "tests/model" }
 rizzdb-seed = { path = "tests/seed" }
 crc-fast = { version = "1", default-features = false, features = ["std"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 rand = "0.10"
 rand_chacha = "0.10"
 proptest = { version = "1", default-features = false, features = ["std"] }

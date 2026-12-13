@@ -231,13 +231,13 @@ impl Value {
         Some(match self {
             Self::Null | Self::Bytes(_) => return None,
             Self::Int64(n) => n.to_string(),
-            Self::Float64(f) => f.get().to_string(),
+            Self::Float64(f) => crate::types::format_pg_f64(f.get()),
             Self::Bool(b) => (if *b { "true" } else { "false" }).to_owned(),
             Self::Text(s) => s.to_string(),
             Self::Json(j) => j.as_str().to_owned(),
             Self::Decimal(d) => d.to_string(),
             Self::Date(d) => d.to_string(),
-            Self::Timestamp(t) => t.to_string(),
+            Self::Timestamp(t) => t.format_pg(),
         })
     }
 }

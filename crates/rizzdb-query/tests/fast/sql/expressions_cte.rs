@@ -2206,8 +2206,8 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
             Value::decimal(250, 2).unwrap(),
         ]]
     );
-    // Mixed Int64 + Float64 and Decimal + Float64 promote to Float64; Int64 * fixed-point literal
-    // stays exact Decimal, while scientific-notation float literal promotes to Float64.
+    // Mixed Int64 + Float64 and Decimal + Float64 promote to Float64; Int64 * fixed-point or
+    // scientific-notation decimal literal stays exact Decimal (PostgreSQL semantics).
     let promoted = query_rows(
         &engine,
         "SELECT qty + rate, price + rate, qty * 0.5, qty * 5e-1 FROM ledger WHERE id = 2",
@@ -2218,7 +2218,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
             Value::float(6.5),
             Value::float(21.5),
             Value::decimal(25, 1).unwrap(),
-            Value::float(2.5),
+            Value::decimal(25, 1).unwrap(),
         ]]
     );
     // Division/modulo by zero rejected cleanly.
@@ -2354,8 +2354,8 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
         query_rows(
             &engine,
             "SELECT ROUND(DECIMAL '2.50'), ROUND(DECIMAL '-2.50'), ROUND(DECIMAL '123.456', 2),
-                    ROUND(125, -1), ROUND(1.23456, 2), ROUND(1.23456e0, 2), FLOOR(DECIMAL '-1.20'),
-                    CEIL(DECIMAL '1.20'), CEILING(-1.2), CEILING(-1.2e0)"
+                    ROUND(125, -1), ROUND(1.23456, 2), ROUND(1.23456::float8, 2), FLOOR(DECIMAL '-1.20'),
+                    CEIL(DECIMAL '1.20'), CEILING(-1.2), CEILING((-1.2)::float8)"
         ),
         vec![vec![
             Value::decimal(3, 0).unwrap(),
@@ -3464,5 +3464,287 @@ fn pk_alias_order_correlated_derived_union_dedup_and_bytea_literals() {
                 "expected InvalidValue for {bad} on storage={storage}"
             );
         }
+    }
+}
+
+#[test]
+fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(6301));
+        let cfg = EngineConfig {
+            row_storage: if storage == "column" {
+                rizzdb_txn::RowStorage::Column
+            } else {
+                rizzdb_txn::RowStorage::Lsm
+            },
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(vfs, cfg).unwrap();
+
+        // 1. Structured PG ARRAYs: commas, quotes, backslashes, NULL vs "NULL", 3VL ANY/ALL, typed comparison.
+        assert_eq!(
+            query_rows(
+                &engine,
+                r#"SELECT
+                    (ARRAY['a,b','c'])[1],
+                    (ARRAY['a,b','c'])[2],
+                    (ARRAY['a', NULL, 'NULL'])[2],
+                    (ARRAY['a', NULL, 'NULL'])[3],
+                    (ARRAY['a"b', 'c\d'])[1],
+                    (ARRAY['a"b', 'c\d'])[2]"#
+            ),
+            vec![vec![
+                Value::text("a,b"),
+                Value::text("c"),
+                Value::Null,
+                Value::text("NULL"),
+                Value::text("a\"b"),
+                Value::text("c\\d"),
+            ]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT
+                    array_to_string(ARRAY['a,b','c'], '|'),
+                    array_to_string(ARRAY['a', NULL, 'b'], ','),
+                    array_to_string(ARRAY['a', NULL, 'b'], ',', 'N')"
+            ),
+            vec![vec![
+                Value::text("a,b|c"),
+                Value::text("a,b"),
+                Value::text("a,N,b"),
+            ]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                r#"SELECT
+                    'a' = ANY('{"a,b",c}'::text[]),
+                    'a,b' = ANY(ARRAY['a,b','c']),
+                    2 <> ALL('{1,NULL}'::int[]),
+                    1 <> ALL('{1,NULL}'::int[]),
+                    2 = ANY('{1,NULL}'::int[]),
+                    1 = ANY('{1,NULL}'::int[]),
+                    10 = ANY('{010}'::int[]),
+                    5 < ALL('{6,7}'::int[]),
+                    NULL = ANY('{}'::int[]),
+                    NULL <> ALL('{}'::int[])"#
+            ),
+            vec![vec![
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Null,
+                Value::Bool(false),
+                Value::Null,
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(true),
+            ]],
+            "storage={storage}"
+        );
+
+        // 2. Scientific-notation NUMERIC literals (`1e-1 + 2e-1 = 3e-1` exact).
+        assert_eq!(
+            query_rows(&engine, "SELECT 1e-1 + 2e-1 = 3e-1, 1e-1 + 2e-1"),
+            vec![vec![Value::Bool(true), Value::decimal(3, 1).unwrap(),]],
+            "storage={storage}"
+        );
+
+        // 3. Untyped string literals for BYTEA, JSON (exact number precision), and FLOAT8 (NaN/±Infinity).
+        execute_sql(
+            &engine,
+            "CREATE TABLE jby (id INT PRIMARY KEY, b BYTEA, j JSON, f DOUBLE)",
+        )
+        .unwrap();
+        execute_sql(&engine, r"INSERT INTO jby (id, b) VALUES (1, '\xdead00ff')").unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO jby (id, j) VALUES (2, '{"a":1,"b":12345678901234567890123,"d":0.10}')"#,
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO jby (id, f) VALUES (3, 'NaN'), (4, 'Infinity'), (5, '-Infinity')",
+        )
+        .unwrap();
+
+        assert_eq!(
+            query_rows(&engine, "SELECT octet_length(b) FROM jby WHERE id = 1"),
+            vec![vec![Value::Int64(4)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT j->>'b', j->>'d' FROM jby WHERE id = 2"),
+            vec![vec![
+                Value::text("12345678901234567890123"),
+                Value::text("0.10"),
+            ]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                r#"SELECT ('{"n": 1.50}'::jsonb ->> 'n')::numeric + 1"#
+            ),
+            vec![vec![Value::decimal(250, 2).unwrap()]],
+            "storage={storage}"
+        );
+
+        // Special float8 comparisons, ordering (-Infinity < Infinity < NaN), and round_ties_even.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT
+                    'NaN'::float8 = 'NaN'::float8,
+                    'NaN'::float8 > 1e308,
+                    'Infinity'::float8 > 1,
+                    '-Infinity'::float8 < -1e308,
+                    1 < 'NaN'::float8"
+            ),
+            vec![vec![
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+            ]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM jby WHERE f IS NOT NULL ORDER BY f ASC"
+            ),
+            vec![
+                vec![Value::Int64(5)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(3)],
+            ],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT round(2.5), round(-2.5), round(2.5::float8), round(0.5::float8), round(3.5::float8)"
+            ),
+            vec![vec![
+                Value::decimal(3, 0).unwrap(),
+                Value::decimal(-3, 0).unwrap(),
+                Value::float(2.0),
+                Value::float(0.0),
+                Value::float(4.0),
+            ]],
+            "storage={storage}"
+        );
+        assert!(matches!(
+            execute_sql(&engine, "SELECT 1e308 * 10.0"),
+            Err(Error::NumericOverflow)
+        ));
+
+        // 4. SUM(int) widens to exact NUMERIC on i64 overflow (both subquery and real table).
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 1) t"
+            ),
+            vec![vec![Value::decimal(9_223_372_036_854_775_808, 0).unwrap()]],
+            "storage={storage}"
+        );
+        execute_sql(&engine, "CREATE TABLE bigs (id INT PRIMARY KEY, x BIGINT)").unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO bigs VALUES (1, 9223372036854775807), (2, 1)",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT sum(x) FROM bigs"),
+            vec![vec![Value::decimal(9_223_372_036_854_775_808, 0).unwrap()]],
+            "storage={storage}"
+        );
+
+        // 5. Timestamp space separator, date-only timestamp cast, and Date vs Timestamp comparison.
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT
+                    '2024-01-01 10:00:00'::timestamp::text,
+                    '2024-01-01 10:00:00'::timestamp || '',
+                    '2024-01-01'::date < '2024-01-01 00:00:01'::timestamp,
+                    '2024-01-31'::timestamp::date"
+            ),
+            vec![vec![
+                Value::text("2024-01-01 10:00:00"),
+                Value::text("2024-01-01 10:00:00"),
+                Value::Bool(true),
+                Value::Date(rizzdb_core::Date::from_ymd(2024, 1, 31).unwrap()),
+            ]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT ' 42 '::int, '+7'::int, '0x10'::int"),
+            vec![vec![Value::Int64(42), Value::Int64(7), Value::Int64(16)]],
+            "storage={storage}"
+        );
+
+        // 6. Query edge cases: DISTINCT ORDER BY 42P10, GROUP BY alias, t.*, short INSERT VALUES.
+        execute_sql(
+            &engine,
+            "CREATE TABLE qe (id INT PRIMARY KEY, a INT DEFAULT 99, b TEXT DEFAULT 'def')",
+        )
+        .unwrap();
+        // Short INSERT pads omitted trailing columns with DEFAULTs / NULL.
+        execute_sql(&engine, "INSERT INTO qe VALUES (1), (2, 10)").unwrap();
+        execute_sql(&engine, "INSERT INTO qe VALUES (3, 10, 'x')").unwrap();
+        // Explicit column list with mismatched arity still errors.
+        assert!(execute_sql(&engine, "INSERT INTO qe (id, a) VALUES (4)").is_err());
+        assert_eq!(
+            query_rows(&engine, "SELECT id, a, b FROM qe ORDER BY id"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(99), Value::text("def")],
+                vec![Value::Int64(2), Value::Int64(10), Value::text("def")],
+                vec![Value::Int64(3), Value::Int64(10), Value::text("x")],
+            ],
+            "storage={storage}"
+        );
+
+        // GROUP BY output alias.
+        assert_eq!(
+            query_rows(&engine, "SELECT a AS z FROM qe GROUP BY z ORDER BY z"),
+            vec![vec![Value::Int64(10)], vec![Value::Int64(99)]],
+            "storage={storage}"
+        );
+
+        // SELECT DISTINCT ... ORDER BY non-projected column must fail.
+        assert!(matches!(
+            execute_sql(&engine, "SELECT DISTINCT a FROM qe ORDER BY id"),
+            Err(Error::InvalidQuery { .. })
+        ));
+        assert!(matches!(
+            execute_sql(&engine, "SELECT DISTINCT a + 1 FROM qe ORDER BY id"),
+            Err(Error::InvalidQuery { .. })
+        ));
+        // Valid SELECT DISTINCT ... ORDER BY projected column succeeds.
+        assert_eq!(
+            query_rows(&engine, "SELECT DISTINCT a FROM qe ORDER BY a"),
+            vec![vec![Value::Int64(10)], vec![Value::Int64(99)]],
+            "storage={storage}"
+        );
+
+        // Qualified wildcard `t.*` on derived tables and joined tables.
+        assert_eq!(
+            query_rows(&engine, "SELECT t.* FROM (SELECT 1 AS a, 2 AS b) t"),
+            vec![vec![Value::Int64(1), Value::Int64(2)]],
+            "storage={storage}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT q.* FROM qe q WHERE q.id = 2"),
+            vec![vec![Value::Int64(2), Value::Int64(10), Value::text("def")]],
+            "storage={storage}"
+        );
     }
 }

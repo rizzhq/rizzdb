@@ -1467,19 +1467,6 @@ fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Result<Value> 
                     message: format!("COPY line {line_num}: {text:?} is not a valid Bool"),
                 })
         }
-        DataType::Float64 => {
-            let f: f64 = text.parse().map_err(|_| Error::InvalidValue {
-                message: format!("COPY line {line_num}: {text:?} is not a valid Float64"),
-            })?;
-            if !f.is_finite() {
-                return Err(Error::InvalidValue {
-                    message: format!(
-                        "COPY line {line_num}: non-finite float {text:?} is not permitted"
-                    ),
-                });
-            }
-            Ok(Value::float(f))
-        }
         other => other.parse_assignment_value(text).map_err(|e| match e {
             Error::InvalidValue { message } => Error::InvalidValue {
                 message: format!("COPY line {line_num}: {message}"),

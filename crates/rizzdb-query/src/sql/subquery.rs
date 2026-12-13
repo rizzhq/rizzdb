@@ -1072,7 +1072,9 @@ fn item_has_agg(item: &SelectItem) -> bool {
     match item {
         SelectItem::Agg { .. } => true,
         SelectItem::Expr { expr, .. } => expr_has_agg(expr),
-        SelectItem::Wildcard | SelectItem::Column { .. } => false,
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) | SelectItem::Column { .. } => {
+            false
+        }
     }
 }
 
@@ -1245,16 +1247,17 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         .items
         .iter()
         .map(|item| match item {
-            SelectItem::Wildcard => None,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => None,
             SelectItem::Column { col, alias } => Some(alias.as_deref().unwrap_or(&col.column)),
             SelectItem::Agg { alias, .. } | SelectItem::Expr { alias, .. } => alias.as_deref(),
         })
         .collect();
-    if inner
-        .items
-        .iter()
-        .any(|item| matches!(item, SelectItem::Wildcard))
-        || renames.is_some_and(|r| r.len() != own.len())
+    if inner.items.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+        )
+    }) || renames.is_some_and(|r| r.len() != own.len())
     {
         return None;
     }
@@ -1523,7 +1526,9 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         let expr = match item {
             SelectItem::Column { col, .. } => SqlExpr::Column(col.clone()),
             SelectItem::Expr { expr, .. } => expr.clone(),
-            SelectItem::Wildcard | SelectItem::Agg { .. } => return None,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) | SelectItem::Agg { .. } => {
+                return None;
+            }
         };
         let name: &str = match renames {
             Some(r) => r[i].as_str(),
@@ -1560,7 +1565,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         .map(|it| match it {
             SelectItem::Column { col, alias } => Some(alias.as_deref().unwrap_or(&col.column)),
             SelectItem::Agg { alias, .. } | SelectItem::Expr { alias, .. } => alias.as_deref(),
-            SelectItem::Wildcard => None,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => None,
         })
         .collect();
     let is_unique_outer_alias = |name: &str| {
@@ -1575,7 +1580,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
     let mut items = Vec::with_capacity(select.items.len());
     for item in &select.items {
         match item {
-            SelectItem::Wildcard => return None,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return None,
             SelectItem::Column { col, alias } => {
                 let resolved = resolve_inner(col)?;
                 let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
@@ -2105,6 +2110,34 @@ fn select_output_column_names<R: Reader>(
                     expand_tr(&j.table);
                 }
             }
+            SelectItem::QualifiedWildcard(qual) => {
+                let mut expand_tr = |tr: &TableRef| {
+                    if table_ref_qualifier(tr) != *qual {
+                        return;
+                    }
+                    if tr.table_func.is_some() {
+                        out.push(table_ref_qualifier(tr));
+                    } else if let Some(sub) = &tr.subquery {
+                        out.extend(select_output_column_names(vreader, sub, &ctes));
+                    } else if let Some((_, cte_cols)) =
+                        ctes.iter().rev().find(|(n, _)| *n == tr.name)
+                    {
+                        out.extend(cte_cols.iter().cloned());
+                    } else if let Ok(tid) = vreader.table_id(&tr.name)
+                        && let Ok(def) = vreader.table_def(tid)
+                    {
+                        for (_, col) in def.live_columns() {
+                            out.push(col.name.clone());
+                        }
+                    }
+                };
+                if let Some(f) = &select.from {
+                    expand_tr(f);
+                }
+                for j in &select.joins {
+                    expand_tr(&j.table);
+                }
+            }
             SelectItem::Column { col, alias } => {
                 out.push(alias.clone().unwrap_or_else(|| col.column.clone()));
             }
@@ -2289,7 +2322,7 @@ fn select_refs_outer<R: Reader>(
     inner_cols: &[String],
 ) -> bool {
     sub.items.iter().any(|it| match it {
-        SelectItem::Wildcard => false,
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
         SelectItem::Column { col, .. } => {
             col_is_outer(col, outer_schema, inner_quals, inner_cols).is_some()
         }
@@ -2704,6 +2737,7 @@ fn subst_outer_in_select<R: Reader>(
         .iter()
         .map(|it| match it {
             SelectItem::Wildcard => SelectItem::Wildcard,
+            SelectItem::QualifiedWildcard(q) => SelectItem::QualifiedWildcard(q.clone()),
             SelectItem::Column { col, alias } => {
                 if let Some(idx) = col_is_outer(col, outer_schema, inner_quals, inner_cols) {
                     SelectItem::Expr {
@@ -3134,6 +3168,24 @@ fn try_exec_correlated<R: Reader>(
                         },
                         alias: Some(cname.clone()),
                     });
+                }
+            }
+            SelectItem::QualifiedWildcard(qual) => {
+                let mut found = false;
+                for (i, (q, cname, _)) in outer_schema.iter().enumerate() {
+                    if q == qual {
+                        found = true;
+                        new_items.push(SelectItem::Column {
+                            col: ColRef {
+                                table: None,
+                                column: format!("__col_{i}"),
+                            },
+                            alias: Some(cname.clone()),
+                        });
+                    }
+                }
+                if !found {
+                    return Err(Error::UnknownTableName { name: qual.clone() });
                 }
             }
             SelectItem::Column { col, alias } => {

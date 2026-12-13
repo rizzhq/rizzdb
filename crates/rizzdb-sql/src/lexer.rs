@@ -315,13 +315,17 @@ pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> 
                 }
                 let text = &sql[start..i];
                 if has_exp {
-                    let f: f64 = text
-                        .parse()
-                        .map_err(|_| lex_err(format!("invalid float literal {text:?}")))?;
-                    if !f.is_finite() {
-                        return Err(lex_err(format!("float literal {text:?} out of range")));
+                    if rizzdb_core::Value::parse_decimal_untyped(text).is_ok() {
+                        Token::Decimal(text.to_owned())
+                    } else {
+                        let f: f64 = text
+                            .parse()
+                            .map_err(|_| lex_err(format!("invalid float literal {text:?}")))?;
+                        if !f.is_finite() {
+                            return Err(lex_err(format!("float literal {text:?} out of range")));
+                        }
+                        Token::Float(f)
                     }
-                    Token::Float(f)
                 } else if has_dot {
                     Token::Decimal(text.to_owned())
                 } else {

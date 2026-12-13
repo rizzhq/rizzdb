@@ -38,6 +38,10 @@ SELECT DISTINCT ten FROM onek ORDER BY ten ASC LIMIT 4 OFFSET 2;
 -- DISTINCT on empty result set
 SELECT DISTINCT two FROM onek WHERE unique1 < 0;
 
+-- SELECT DISTINCT requires ORDER BY expressions in select list (SQLSTATE 42P10)
+-- @sqlstate
+SELECT DISTINCT a FROM pg_dist_tbl ORDER BY id;
+
 DROP TABLE pg_dist_tbl;
 
 -- @include _test_teardown.sql

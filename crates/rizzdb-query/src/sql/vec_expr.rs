@@ -778,10 +778,8 @@ fn arith_f64(op: SqlArithOp, a: f64, b: f64) -> Result<F64> {
             a % b
         }
     };
-    if !res.is_finite() {
-        return Err(Error::InvalidValue {
-            message: "non-finite float arithmetic result".to_owned(),
-        });
+    if a.is_finite() && b.is_finite() && !res.is_finite() {
+        return Err(Error::NumericOverflow);
     }
     Ok(F64::new(res))
 }
@@ -1771,6 +1769,7 @@ fn compile_vec_scan(
                 compiled_items.push(CompiledScanItem::Wildcard);
                 out_meta.extend_from_slice(&base_schema);
             }
+            SelectItem::QualifiedWildcard(_) => return None,
             SelectItem::Column { col, alias } => {
                 let idx = resolve_col_in_meta(col, &base_schema, col_qualifiers).ok()?;
                 let dt = base_schema[idx].1;
@@ -2138,7 +2137,7 @@ fn build_direct_agg_projection(
     let mut out_meta = Vec::with_capacity(select.items.len());
     for (i, item) in select.items.iter().enumerate() {
         let pos = match item {
-            SelectItem::Wildcard => return None,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return None,
             SelectItem::Column { col, .. } => effective_group_by
                 .iter()
                 .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))?,

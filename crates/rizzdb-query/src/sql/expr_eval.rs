@@ -474,33 +474,11 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
                 }
                 Ok(Value::Int64(r as i64))
             }
-            Value::Text(s) => s.trim().parse::<i64>().map(Value::Int64).map_err(|e| {
-                if matches!(
-                    e.kind(),
-                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-                ) {
-                    Error::NumericOverflow
-                } else {
-                    Error::InvalidValue {
-                        message: format!("invalid integer in CAST: {:?}", s.as_ref()),
-                    }
-                }
-            }),
+            Value::Text(s) => DataType::parse_pg_int(&s).map(Value::Int64),
             Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Int64(n)) => Ok(Value::Int64(n)),
-                Some(Value::Text(s)) => s.trim().parse::<i64>().map(Value::Int64).map_err(|e| {
-                    if matches!(
-                        e.kind(),
-                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-                    ) {
-                        Error::NumericOverflow
-                    } else {
-                        Error::InvalidValue {
-                            message: format!("invalid integer in CAST: {:?}", s.as_ref()),
-                        }
-                    }
-                }),
+                Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
                 _ => Err(invalid(format!("cannot CAST JSON {} to INT", j.as_str()))),
             },
             other => Err(invalid(format!(
@@ -511,30 +489,12 @@ fn eval_cast(v: Value, target: DataType) -> Result<Value> {
         DataType::Float64 => match v {
             Value::Float64(f) => Ok(Value::Float64(f)),
             Value::Int64(n) => Ok(Value::float(n as f64)),
-            Value::Text(s) => {
-                let f = s.trim().parse::<f64>().map_err(|_| Error::InvalidValue {
-                    message: format!("invalid float in CAST: {:?}", s.as_ref()),
-                })?;
-                if !f.is_finite() {
-                    return Err(Error::InvalidValue {
-                        message: "CAST to FLOAT produced non-finite value".to_owned(),
-                    });
-                }
-                Ok(Value::float(f))
-            }
+            Value::Text(s) => DataType::parse_pg_float(&s).map(Value::float),
             Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
                 Some(Value::Null) => Ok(Value::Null),
                 Some(Value::Int64(n)) => Ok(Value::float(n as f64)),
                 Some(Value::Float64(f)) => Ok(Value::Float64(f)),
-                Some(Value::Text(s)) => s
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .map(Value::float)
-                    .ok_or_else(|| Error::InvalidValue {
-                        message: format!("invalid float in CAST: {:?}", s.as_ref()),
-                    }),
+                Some(Value::Text(s)) => DataType::parse_pg_float(&s).map(Value::float),
                 _ => Err(invalid(format!("cannot CAST JSON {} to FLOAT", j.as_str()))),
             },
             other => Err(invalid(format!(
@@ -1659,8 +1619,10 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             for a in args {
                 let piece = match eval(a)? {
                     Value::Null => "NULL".to_owned(),
-                    Value::Text(s) => s.to_string(),
-                    other => other.format_text().unwrap_or_default(),
+                    Value::Text(s) => format_pg_array_element(Some(&s)),
+                    other => {
+                        format_pg_array_element(Some(&other.format_text().unwrap_or_default()))
+                    }
                 };
                 if !parts.is_empty() {
                     total_bytes = total_bytes.saturating_add(1);
@@ -1678,13 +1640,16 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             match eval(&args[0])? {
                 Value::Null => Ok(Value::text("{}")),
                 Value::Text(s) => {
-                    let _guard = reserve_scalar_bytes(s.len().saturating_add(2))?;
-                    Ok(Value::text(&format!("{{{s}}}")))
+                    let elem = format_pg_array_element(Some(&s));
+                    let _guard = reserve_scalar_bytes(elem.len().saturating_add(2))?;
+                    Ok(Value::text(&format!("{{{elem}}}")))
                 }
-                other => Ok(Value::text(&format!(
-                    "{{{}}}",
-                    other.format_text().unwrap_or_default()
-                ))),
+                other => {
+                    let elem =
+                        format_pg_array_element(Some(&other.format_text().unwrap_or_default()));
+                    let _guard = reserve_scalar_bytes(elem.len().saturating_add(2))?;
+                    Ok(Value::text(&format!("{{{elem}}}")))
+                }
             }
         }
         "ARRAY_TO_STRING" => {
@@ -1693,9 +1658,10 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             }
             let arr = eval(&args[0])?;
             let delim = eval(&args[1])?;
-            if let Some(a2) = args.get(2) {
-                let _ = eval(a2)?;
-            }
+            let null_str_val = match args.get(2) {
+                Some(a2) => eval(a2)?,
+                None => Value::Null,
+            };
             if arr == Value::Null || delim == Value::Null {
                 return Ok(Value::Null);
             }
@@ -1708,38 +1674,46 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                     )));
                 }
             };
+            let null_replacement: Option<&str> = match &null_str_val {
+                Value::Null => None,
+                Value::Text(s) => Some(s.as_ref()),
+                other => {
+                    return Err(invalid(format!(
+                        "ARRAY_TO_STRING null_string must be Text, found {:?}",
+                        value_data_type(other)
+                    )));
+                }
+            };
             let raw = match &arr {
                 Value::Text(s) => s.as_ref(),
                 other => {
                     return Ok(Value::text(&other.format_text().unwrap_or_default()));
                 }
             };
-            let trimmed = raw.trim();
-            let elems: Vec<&str> = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                let inner = &trimmed[1..trimmed.len() - 1];
-                if inner.is_empty() {
-                    Vec::new()
-                } else {
-                    inner
-                        .split(',')
-                        .map(|e| e.trim().trim_matches('"'))
-                        .collect()
+            let parsed = parse_pg_array(raw)?;
+            let mut out_elems: Vec<&str> = Vec::with_capacity(parsed.len());
+            for elem in &parsed {
+                match elem {
+                    Some(s) => out_elems.push(s.as_str()),
+                    None => {
+                        if let Some(repl) = null_replacement {
+                            out_elems.push(repl);
+                        }
+                    }
                 }
-            } else {
-                trimmed.split_whitespace().collect()
-            };
-            let total_bytes = elems
+            }
+            let total_bytes = out_elems
                 .iter()
                 .map(|e| e.len())
                 .fold(0usize, usize::saturating_add)
                 .saturating_add(
-                    elems
+                    out_elems
                         .len()
                         .saturating_sub(1)
                         .saturating_mul(delim_str.len()),
                 );
             let _guard = reserve_scalar_bytes(total_bytes)?;
-            Ok(Value::text(&elems.join(delim_str)))
+            Ok(Value::text(&out_elems.join(delim_str)))
         }
         "PG_ANY_EQ" => {
             if args.len() != 2 {
@@ -1747,37 +1721,34 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             }
             let lhs = eval(&args[0])?;
             let rhs = eval(&args[1])?;
-            if lhs == Value::Null || rhs == Value::Null {
-                return Ok(Value::Null);
+            eval_pg_array_cmp(CmpOp::Eq, false, lhs, rhs)
+        }
+        "PG_CMP_ANY_ARRAY" | "PG_CMP_ALL_ARRAY" => {
+            if args.len() != 3 {
+                return Err(invalid(format!("{name} requires 3 operands")));
             }
-            let lhs_str = match &lhs {
-                Value::Text(s) => s.to_string(),
-                other => other.format_text().unwrap_or_default(),
+            let op_val = eval(&args[0])?;
+            let Value::Text(tag) = op_val else {
+                return Err(invalid(format!("{name} expects operator tag")));
             };
-            let rhs_str = match &rhs {
-                Value::Text(s) => s.as_ref(),
-                other => {
-                    return Ok(Value::Bool(
-                        safe_sql_cmp(&lhs, other)? == Some(Ordering::Equal),
-                    ));
-                }
+            let op = match tag.as_ref() {
+                "=" => CmpOp::Eq,
+                "<>" => CmpOp::Ne,
+                "<" => CmpOp::Lt,
+                "<=" => CmpOp::Le,
+                ">" => CmpOp::Gt,
+                ">=" => CmpOp::Ge,
+                other => return Err(invalid(format!("unknown comparison operator {other:?}"))),
             };
-            let trimmed = rhs_str.trim();
-            let elems: Vec<&str> = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                let inner = &trimmed[1..trimmed.len() - 1];
-                if inner.is_empty() {
-                    Vec::new()
-                } else {
-                    inner
-                        .split(',')
-                        .map(|e| e.trim().trim_matches('"'))
-                        .collect()
-                }
-            } else {
-                // Space-separated int2vector (e.g. `pg_index.indkey` = `"1 2"`).
-                trimmed.split_whitespace().collect()
-            };
-            Ok(Value::Bool(elems.iter().any(|e| *e == lhs_str)))
+            let lhs = eval(&args[1])?;
+            let rhs = eval(&args[2])?;
+            eval_pg_array_cmp(op, name == "PG_CMP_ALL_ARRAY", lhs, rhs)
+        }
+        "PG_CAST_NUMERIC" => {
+            if args.len() != 1 {
+                return Err(invalid("CAST to NUMERIC requires 1 argument"));
+            }
+            eval(&args[0])?.cast_unbounded_numeric()
         }
         "PG_REGEX_MATCH" | "PG_REGEX_IMATCH" => {
             if args.len() != 2 {
@@ -2022,7 +1993,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             let Value::Text(raw) = arr else {
                 return Ok(Value::Null);
             };
-            let elems = split_pg_array(&raw);
+            let elems = parse_pg_array(&raw)?;
             if elems.is_empty() {
                 Ok(Value::Null)
             } else {
@@ -2041,11 +2012,11 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             if i < 1 {
                 return Ok(Value::Null);
             }
-            let elems = split_pg_array(&raw);
-            Ok(elems
-                .get((i - 1) as usize)
-                .map(|s| Value::text(s))
-                .unwrap_or(Value::Null))
+            let elems = parse_pg_array(&raw)?;
+            Ok(match elems.get((i - 1) as usize) {
+                Some(Some(s)) => Value::text(s),
+                _ => Value::Null,
+            })
         }
         "STRING_AGG" => {
             if args.len() != 2 {
@@ -2186,20 +2157,194 @@ fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<b
     Ok(pi == pat.len())
 }
 
-fn split_pg_array(raw: &str) -> Vec<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        if inner.is_empty() {
-            Vec::new()
-        } else {
-            inner
-                .split(',')
-                .map(|e| e.trim().trim_matches('"'))
-                .collect()
+fn format_pg_array_element(val: Option<&str>) -> String {
+    let Some(s) = val else {
+        return "NULL".to_owned();
+    };
+    let needs_quote = s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.chars()
+            .any(|c| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_whitespace());
+    if !needs_quote {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
         }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Parses a PostgreSQL array literal (`{...}`) preserving commas, escaped quotes/backslashes,
+/// and distinguishing unquoted `NULL` (`None`) from quoted `"NULL"` (`Some("NULL")`).
+/// Non-brace strings fall back to whitespace splitting for `int2vector` (`pg_index.indkey`).
+fn parse_pg_array(raw: &str) -> Result<Vec<Option<String>>> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return Ok(trimmed
+            .split_whitespace()
+            .map(|s| Some(s.to_owned()))
+            .collect());
+    }
+    if !trimmed.ends_with('}') {
+        return Err(Error::InvalidValue {
+            message: format!("malformed array literal: {raw:?}"),
+        });
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut elems = Vec::new();
+    let mut chars = inner.chars().peekable();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            Some('"') => {
+                chars.next();
+                let mut buf = String::new();
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        let Some(esc) = chars.next() else {
+                            return Err(Error::InvalidValue {
+                                message: format!("malformed array literal: {raw:?}"),
+                            });
+                        };
+                        buf.push(esc);
+                    } else if c == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        buf.push(c);
+                    }
+                }
+                if !closed {
+                    return Err(Error::InvalidValue {
+                        message: format!("malformed array literal: {raw:?}"),
+                    });
+                }
+                elems.push(Some(buf));
+                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                    chars.next();
+                }
+                match chars.next() {
+                    Some(',') => continue,
+                    None => break,
+                    Some(_) => {
+                        return Err(Error::InvalidValue {
+                            message: format!("malformed array literal: {raw:?}"),
+                        });
+                    }
+                }
+            }
+            Some(',') | None => {
+                return Err(Error::InvalidValue {
+                    message: format!("malformed array literal: {raw:?}"),
+                });
+            }
+            Some(_) => {
+                let mut buf = String::new();
+                let mut saw_comma = false;
+                while let Some(c) = chars.next() {
+                    if c == ',' {
+                        saw_comma = true;
+                        break;
+                    }
+                    if c == '\\' {
+                        let Some(esc) = chars.next() else {
+                            return Err(Error::InvalidValue {
+                                message: format!("malformed array literal: {raw:?}"),
+                            });
+                        };
+                        buf.push(esc);
+                    } else if c == '{' || c == '}' || c == '"' {
+                        return Err(Error::InvalidValue {
+                            message: format!("malformed array literal: {raw:?}"),
+                        });
+                    } else {
+                        buf.push(c);
+                    }
+                }
+                let tok = buf.trim();
+                if tok.is_empty() {
+                    return Err(Error::InvalidValue {
+                        message: format!("malformed array literal: {raw:?}"),
+                    });
+                }
+                if tok.eq_ignore_ascii_case("null") {
+                    elems.push(None);
+                } else {
+                    elems.push(Some(tok.to_owned()));
+                }
+                if saw_comma {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Ok(elems)
+}
+
+fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<Value> {
+    if rhs == Value::Null {
+        return Ok(Value::Null);
+    }
+    let rhs_str = match &rhs {
+        Value::Text(s) => s.as_ref(),
+        other => {
+            if lhs == Value::Null {
+                return Ok(Value::Null);
+            }
+            return Ok(match safe_sql_cmp(&lhs, other)? {
+                None => Value::Null,
+                Some(ord) => Value::Bool(op.holds(ord)),
+            });
+        }
+    };
+    let elems = parse_pg_array(rhs_str)?;
+    if elems.is_empty() {
+        return Ok(Value::Bool(is_all));
+    }
+    if lhs == Value::Null {
+        return Ok(Value::Null);
+    }
+    let lhs_dt = value_data_type(&lhs);
+    let mut saw_null = false;
+    for elem in elems {
+        let Some(elem_str) = elem else {
+            saw_null = true;
+            continue;
+        };
+        let elem_val = match lhs_dt {
+            Some(DataType::Text) | None => Value::text(&elem_str),
+            Some(dt) => dt.parse_assignment_value(&elem_str)?,
+        };
+        match safe_sql_cmp(&lhs, &elem_val)? {
+            None => saw_null = true,
+            Some(ord) => {
+                let holds = op.holds(ord);
+                if !is_all && holds {
+                    return Ok(Value::Bool(true));
+                }
+                if is_all && !holds {
+                    return Ok(Value::Bool(false));
+                }
+            }
+        }
+    }
+    if saw_null {
+        Ok(Value::Null)
     } else {
-        trimmed.split_whitespace().collect()
+        Ok(Value::Bool(is_all))
     }
 }
 
@@ -2364,7 +2509,9 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
     let mut row = Vec::with_capacity(select.items.len());
     for item in &select.items {
         let val = match item {
-            SelectItem::Wildcard => return Err(invalid("SELECT * requires a FROM clause")),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                return Err(invalid("SELECT * requires a FROM clause"));
+            }
             SelectItem::Column { col, .. } => no_col(col)?,
             SelectItem::Agg { func, col, .. } => {
                 let arg = col.clone().map(SqlExpr::Column);
@@ -2501,6 +2648,13 @@ fn exec_scan_with_exprs(
                         out_row.push(val.clone());
                     }
                 }
+                SelectItem::QualifiedWildcard(qual) => {
+                    for (ci, val) in row.iter().enumerate() {
+                        if col_qualifiers.get(ci).is_some_and(|q| q == qual) {
+                            out_row.push(val.clone());
+                        }
+                    }
+                }
                 SelectItem::Column { col, .. } => {
                     let idx = resolve_col_in_meta(col, &base_cols, &col_qualifiers)?;
                     out_row.push(row[idx].clone());
@@ -2542,6 +2696,7 @@ fn exec_scan_with_exprs(
     }
 
     if !pushed_order_limit {
+        validate_distinct_order_by(select, &meta)?;
         apply_post_ops_with_keys(
             &mut out_rows,
             eval_order_keys.then_some(sort_keys),
@@ -2701,12 +2856,8 @@ pub(super) fn default_agg_type(func: AggFunc) -> DataType {
     }
 }
 
-fn exec_agg_with_exprs(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
-) -> Result<ResultSet> {
-    // Collect every aggregate call referenced in SELECT items and HAVING.
+fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<(AggFunc, Option<SqlExpr>)>> {
+    // Collect every aggregate call referenced in SELECT items, HAVING, and ORDER BY.
     let mut aggs: Vec<(AggFunc, Option<SqlExpr>)> = Vec::new();
     for item in &select.items {
         match item {
@@ -2717,7 +2868,7 @@ fn exec_agg_with_exprs(
                 }
             }
             SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs)?,
-            SelectItem::Wildcard => {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 return Err(invalid("SELECT * cannot be used with aggregates"));
             }
             SelectItem::Column { .. } => {}
@@ -2741,6 +2892,24 @@ fn exec_agg_with_exprs(
             OrderTarget::Col(_) | OrderTarget::Ordinal(_) => {}
         }
     }
+    Ok(aggs)
+}
+
+pub(super) fn exec_agg_widening(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
+) -> Result<ResultSet> {
+    let aggs = collect_select_aggs(select)?;
+    exec_agg_from_rows(reader, select, &aggs, exec_plain)
+}
+
+fn exec_agg_with_exprs(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
+) -> Result<ResultSet> {
+    let aggs = collect_select_aggs(select)?;
 
     let all_plain_aggs = aggs
         .iter()
@@ -2808,7 +2977,17 @@ fn exec_agg_with_exprs(
         offset_expr: None,
         unions: Vec::new(),
     };
-    let base_rs = exec_plain(&base_stmt)?;
+    let base_rs = match exec_plain(&base_stmt) {
+        Ok(rs) => rs,
+        Err(Error::NumericOverflow)
+            if aggs
+                .iter()
+                .any(|(f, _)| matches!(f, AggFunc::Sum | AggFunc::SumDistinct)) =>
+        {
+            return exec_agg_from_rows(reader, select, &aggs, exec_plain);
+        }
+        Err(e) => return Err(e),
+    };
     let base_cols = base_rs.columns().to_vec();
     let base_rows = base_rs.to_rows();
 
@@ -2971,7 +3150,7 @@ fn exec_scan_with_json_pushdown(
             let mut out_row = Vec::new();
             for item in &select.items {
                 match item {
-                    SelectItem::Wildcard => {
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                         for ci in 0..needed_src.len() {
                             out_row.push(get_needed(ci));
                         }
@@ -3052,7 +3231,7 @@ fn exec_scan_with_json_pushdown(
                 let mut out_row = Vec::new();
                 for item in &select.items {
                     match item {
-                        SelectItem::Wildcard => {
+                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                             for ci in 0..plan.needed_meta.len() {
                                 out_row.push(batch.columns[ci].get(ri));
                             }
@@ -3104,6 +3283,7 @@ fn exec_scan_with_json_pushdown(
         crate::budget::charge_checked(pending_bytes)?;
     }
 
+    validate_distinct_order_by(select, &meta)?;
     apply_post_ops_with_keys(
         &mut out_rows,
         eval_order_keys.then_some(sort_keys),
@@ -3181,15 +3361,21 @@ fn exec_agg_from_rows(
         offset_expr: None,
         unions: Vec::new(),
     };
-    if let Some(rs) = super::vec_expr::try_exec_agg_vectorized(
+    match super::vec_expr::try_exec_agg_vectorized(
         reader,
         select,
         &base_stmt,
         post_filter.as_ref(),
         aggs,
         &col_qualifiers,
-    )? {
-        return Ok(rs);
+    ) {
+        Ok(Some(rs)) => return Ok(rs),
+        Ok(None) => {}
+        Err(Error::NumericOverflow)
+            if aggs
+                .iter()
+                .any(|(f, _)| matches!(f, AggFunc::Sum | AggFunc::SumDistinct)) => {}
+        Err(e) => return Err(e),
     }
 
     let base_rs = exec_plain(&base_stmt)?;
@@ -3420,6 +3606,9 @@ fn infer_agg_expr_dt(
             | "PG_IN_LIST"
             | "PG_CMP_ANY_LIST"
             | "PG_CMP_ALL_LIST"
+            | "PG_CMP_ANY_ARRAY"
+            | "PG_CMP_ALL_ARRAY"
+            | "PG_ANY_EQ"
             | "PG_REGEX_MATCH"
             | "PG_REGEX_IMATCH"
             | "FTS_MATCH"
@@ -3432,6 +3621,7 @@ fn infer_agg_expr_dt(
                 args.iter()
                     .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
             ),
+            "PG_CAST_NUMERIC" => DataType::decimal(38, 0).ok(),
             "ABS" | "NULLIF" => args
                 .first()
                 .and_then(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
@@ -3468,7 +3658,7 @@ fn infer_agg_select_meta(
                     infer_agg_expr_dt(expr, effective_group_by, aggs, base_cols)
                         .unwrap_or(DataType::Int64)
                 }
-                SelectItem::Wildcard => DataType::Int64,
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => DataType::Int64,
             };
             (select_item_name(it, i), dt)
         })
@@ -3742,7 +3932,7 @@ pub(super) fn finish_agg_rows(
     // (empty input or restrictive HAVING) still fail with the same error as non-empty ones.
     for item in &select.items {
         match item {
-            SelectItem::Wildcard => {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 return Err(invalid("SELECT * cannot be used with aggregates"));
             }
             SelectItem::Column { col, .. } => {
@@ -3860,7 +4050,9 @@ pub(super) fn finish_agg_rows(
                             SelectItem::Expr { expr, .. } => {
                                 eval_sql_expr_with(expr, &resolve_col, &resolve_agg, &resolve_group)
                             }
-                            SelectItem::Wildcard => unreachable!(),
+                            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                                unreachable!()
+                            }
                         };
                     }
                 }
@@ -3880,7 +4072,7 @@ pub(super) fn finish_agg_rows(
         let mut out_row = Vec::with_capacity(select.items.len());
         for item in &select.items {
             let val = match item {
-                SelectItem::Wildcard => unreachable!(),
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => unreachable!(),
                 SelectItem::Column { col, .. } => resolve_col(col)?,
                 SelectItem::Agg { func, col, .. } => {
                     let arg = col.clone().map(SqlExpr::Column);
@@ -3905,6 +4097,7 @@ pub(super) fn finish_agg_rows(
         out_rows.push(out_row);
     }
 
+    validate_distinct_order_by(select, &meta)?;
     apply_post_ops_with_keys(
         &mut out_rows,
         eval_order_keys.then_some(sort_keys),
@@ -4141,7 +4334,7 @@ fn select_item_output_name(item: &SelectItem) -> Option<&str> {
     match item {
         SelectItem::Column { col, alias } => Some(alias.as_deref().unwrap_or(&col.column)),
         SelectItem::Expr { alias, .. } | SelectItem::Agg { alias, .. } => alias.as_deref(),
-        SelectItem::Wildcard => None,
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => None,
     }
 }
 
@@ -4241,7 +4434,7 @@ fn build_pruned_base(
         || select
             .items
             .iter()
-            .any(|it| matches!(it, SelectItem::Wildcard))
+            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)))
     {
         return Ok((vec![SelectItem::Wildcard], all_quals(), None, schema));
     }
@@ -4253,7 +4446,9 @@ fn build_pruned_base(
                 SelectItem::Column { col, .. } => refs.push(col.clone()),
                 SelectItem::Expr { expr, .. } => collect_expr_cols(expr, &mut refs),
                 SelectItem::Agg { col: Some(c), .. } => refs.push(c.clone()),
-                SelectItem::Agg { col: None, .. } | SelectItem::Wildcard => {}
+                SelectItem::Agg { col: None, .. }
+                | SelectItem::Wildcard
+                | SelectItem::QualifiedWildcard(_) => {}
             }
         }
     }
@@ -4309,7 +4504,7 @@ fn try_push_order_limit(
     let has_wildcard = select
         .items
         .iter()
-        .any(|it| matches!(it, SelectItem::Wildcard));
+        .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
     let base_pos_of = |schema_idx: usize| -> Option<usize> {
         match kept {
             Some(k) => k.iter().position(|&idx| idx == schema_idx),
@@ -4405,6 +4600,7 @@ pub(super) fn col_ref_matches(a: &ColRef, b: &ColRef) -> bool {
 pub(super) fn select_item_name(item: &SelectItem, idx: usize) -> String {
     match item {
         SelectItem::Wildcard => "*".to_owned(),
+        SelectItem::QualifiedWildcard(q) => format!("{q}.*"),
         SelectItem::Column { col, alias } => alias.clone().unwrap_or_else(|| col.column.clone()),
         SelectItem::Agg { func, col, alias } => alias
             .clone()
@@ -4422,6 +4618,18 @@ pub(super) fn infer_empty_meta(
     for (i, item) in items.iter().enumerate() {
         match item {
             SelectItem::Wildcard => meta.extend(base_cols.iter().cloned()),
+            SelectItem::QualifiedWildcard(qual) => {
+                let mut found = false;
+                for (ci, col) in base_cols.iter().enumerate() {
+                    if quals.get(ci).is_some_and(|q| q == qual) {
+                        found = true;
+                        meta.push(col.clone());
+                    }
+                }
+                if !found {
+                    return Err(Error::UnknownTableName { name: qual.clone() });
+                }
+            }
             SelectItem::Column { col, alias } => {
                 let idx = resolve_col_in_meta(col, base_cols, quals)?;
                 let name = alias.clone().unwrap_or_else(|| base_cols[idx].0.clone());
@@ -4446,6 +4654,70 @@ pub(super) fn infer_empty_meta(
         }
     }
     Ok(meta)
+}
+
+/// PostgreSQL rule (`SQLSTATE 42P10`): under `SELECT DISTINCT`, every `ORDER BY` expression must
+/// appear in the `SELECT` list.
+fn validate_distinct_order_by(select: &SelectStmt, meta: &[(String, DataType)]) -> Result<()> {
+    if !select.distinct || select.order_by.is_empty() {
+        return Ok(());
+    }
+    let col_in_select = |c: &ColRef| -> bool {
+        select.items.iter().any(|it| match it {
+            SelectItem::Wildcard => true,
+            SelectItem::QualifiedWildcard(q) => {
+                c.table.as_deref() == Some(q.as_str())
+                    || (c.table.is_none() && meta.iter().any(|(n, _)| *n == c.column))
+            }
+            SelectItem::Column { col, alias } => {
+                (c.table.is_none() && alias.as_deref().unwrap_or(&col.column) == c.column)
+                    || col_ref_matches(c, col)
+            }
+            SelectItem::Agg { alias: Some(a), .. } => c.table.is_none() && *a == c.column,
+            SelectItem::Expr { expr, alias } => {
+                (c.table.is_none() && alias.as_deref() == Some(c.column.as_str()))
+                    || matches!(expr, SqlExpr::Column(ec) if col_ref_matches(c, ec))
+            }
+            _ => false,
+        })
+    };
+    for item in &select.order_by {
+        let ok = match &item.target {
+            OrderTarget::Ordinal(n) => *n >= 1 && *n <= meta.len(),
+            OrderTarget::Col(c) => col_in_select(c),
+            OrderTarget::Agg { func, col } => select.items.iter().any(|it| match it {
+                SelectItem::Agg {
+                    func: f, col: c, ..
+                } => f == func && c == col,
+                SelectItem::Expr {
+                    expr: SqlExpr::Agg { func: f, arg },
+                    ..
+                } => {
+                    f == func
+                        && match (arg.as_deref(), col) {
+                            (None, None) => true,
+                            (Some(SqlExpr::Column(a)), Some(b)) => col_ref_matches(a, b),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            }),
+            OrderTarget::Expr(e) => match e {
+                SqlExpr::Literal(_) => true,
+                SqlExpr::Column(c) => col_in_select(c),
+                _ => select.items.iter().any(|it| match it {
+                    SelectItem::Expr { expr, .. } => group_expr_matches(e, expr),
+                    _ => false,
+                }),
+            },
+        };
+        if !ok {
+            return Err(invalid(
+                "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn eval_row_order_keys(

@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t]
+issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -106,3 +106,25 @@ Layer 2 (`rizzdb-server` `COPY` and `pg_catalog`/`information_schema`):
   standard PostgreSQL classes (`22001`, `42P01`, `42701`, `42704`, `42804`, `42601`, `42P16`,
   `2BP01`, `25006`, `0A000`, `54000`, `53000`) instead of `XX000`.
 
+### 2026-12-13, ISS-gann
+
+Closed Layer 1 & Layer 2 PostgreSQL semantic parity gaps across arrays, numeric/JSON/float8 types,
+and query edge cases:
+- **PostgreSQL array literal encoding & 3VL:** SQL `ARRAY[...]` values serialize using canonical
+  PostgreSQL `{...}` array syntax with double-quoting and backslash escaping for commas, quotes,
+  backslashes, braces, whitespace, empty strings, and literal `"NULL"` (while SQL `NULL` emits
+  unquoted `NULL`). Array indexing (`[1]`), `ARRAY_TO_STRING` (including optional 3rd `null_string`),
+  and all six quantified comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=` with `ANY`/`SOME`/`ALL`)
+  parse structured elements via a dedicated state-machine parser and evaluate typed three-valued
+  logic (`2 <> ALL('{1,NULL}')` -> `NULL`, `1 = ANY('{NULL,1}')` -> `true`).
+- **Exact `NUMERIC`, JSON precision, and IEEE-754 `float8`:** Scientific-notation numeric literals
+  (`1e-1`) lex as exact `Decimal` when representable (falling back to `Float` for large exponents),
+  bare `::numeric` preserves natural scale (`PG_CAST_NUMERIC`), `serde_json` uses
+  `arbitrary_precision` so JSON preserves exact integer/decimal lexemes, `float8` accepts and
+  formats PostgreSQL `'NaN'`/`'Infinity'`/`'-Infinity'` across SQL and `COPY` with IEEE-754
+  propagation and `round_ties_even()`, `SUM(int)` widens to exact `Decimal` on `i64` overflow in
+  SQL, untyped string literals parse through `DataType::parse_assignment_value` for `bytea`/`json`/
+  `timestamp`/`float8` in `INSERT`/`UPDATE`, and `timestamp::text` formats with a space separator.
+- **Query & DML edge cases:** Enforced `SELECT DISTINCT` `ORDER BY` select-list validation
+  (`SQLSTATE 42P10`), added `GROUP BY` output-alias resolution, added `SELECT t.*` qualified
+  wildcards, and padded omitted trailing columns with `DEFAULT`/`NULL` in short columnless `INSERT`.

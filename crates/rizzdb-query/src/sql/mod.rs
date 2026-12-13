@@ -1163,7 +1163,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
             });
         }
     });
-    let rs = if let Some(physical) = physical {
+    let plain_res = if let Some(physical) = physical {
         let scan_line = format!("{physical}")
             .lines()
             .last()
@@ -1171,10 +1171,27 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
             .trim()
             .to_owned();
         LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
-        run(reader, &physical)?
+        run(reader, &physical)
     } else {
         LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
-        execute_logical(reader, &opt)?
+        execute_logical(reader, &opt)
+    };
+    let rs = match plain_res {
+        Ok(rs) => rs,
+        Err(Error::NumericOverflow)
+            if select.items.iter().any(|it| {
+                matches!(
+                    it,
+                    SelectItem::Agg {
+                        func: crate::AggFunc::Sum | crate::AggFunc::SumDistinct,
+                        ..
+                    }
+                )
+            }) =>
+        {
+            return expr_eval::exec_agg_widening(reader, select, &|s| exec_select_plain(reader, s));
+        }
+        Err(e) => return Err(e),
     };
     if !select.distinct && select.offset.unwrap_or(0) == 0 {
         return Ok(rs);
@@ -1463,13 +1480,6 @@ fn parse_finite_float_text(text: &str) -> Result<Value> {
 }
 
 fn check_finite_float(v: Value) -> Result<Value> {
-    if let Value::Float64(f) = &v
-        && !f.get().is_finite()
-    {
-        return Err(Error::InvalidValue {
-            message: "non-finite float value is not permitted in SQL".to_owned(),
-        });
-    }
     Ok(v)
 }
 
@@ -1934,6 +1944,11 @@ fn resolve_insert_value(
         }
         InsertValue::Expr(expr) => {
             validate_expr_restrictions(expr, "VALUES expression", None, true)?;
+            if let SqlExpr::Literal(Value::Text(s)) = expr
+                && target != DataType::Text
+            {
+                return target.parse_assignment_value(s);
+            }
             let bound = subst_expr(expr, params)?;
             let evaluated = check_finite_float(eval_no_row_expr(&bound)?)?;
             evaluated.coerce_numeric_literal(target)
@@ -2097,6 +2112,13 @@ fn bind_conflict_update_expr(
             Ok(BoundUpdateExpr::Literal(parse_finite_float_text(s)?))
         }
         SqlUpdateExpr::Expr(e) => {
+            if let SqlExpr::Literal(Value::Text(s)) = e
+                && target_type != DataType::Text
+            {
+                return Ok(BoundUpdateExpr::Literal(
+                    target_type.parse_assignment_value(s)?,
+                ));
+            }
             let bound = subst_expr(e, params)?;
             validate_conflict_row_expr(&bound, def, "ON CONFLICT DO UPDATE SET")?;
             if let SqlExpr::Literal(v) = &bound {
@@ -2259,6 +2281,17 @@ fn project_returning_rows(
     for item in items {
         match item {
             SelectItem::Wildcard => bound_items.push(BoundReturningItem::Wildcard),
+            SelectItem::QualifiedWildcard(qual) => {
+                if qual != &def.name {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "table qualifier {qual:?} does not match target table {:?} in RETURNING",
+                            def.name
+                        ),
+                    });
+                }
+                bound_items.push(BoundReturningItem::Wildcard);
+            }
             SelectItem::Column { col, .. } => {
                 if let Some(t) = &col.table
                     && t != &def.name
@@ -2480,7 +2513,9 @@ fn exec_insert(
     match source {
         InsertSource::Values(rows) => {
             for row_vals in rows {
-                if row_vals.len() != target_slots.len() {
+                if row_vals.len() > target_slots.len()
+                    || (columns.is_some() && row_vals.len() != target_slots.len())
+                {
                     return Err(Error::InvalidQuery {
                         message: format!(
                             "INSERT expected {} values, got {}",
@@ -2489,7 +2524,15 @@ fn exec_insert(
                         ),
                     });
                 }
-                let mut full = init_insert_row(&def, &compiled, &specified)?;
+                let mut full = if row_vals.len() < target_slots.len() {
+                    let mut row_specified = vec![false; def.columns.len()];
+                    for &slot in &target_slots[..row_vals.len()] {
+                        row_specified[slot.index()] = true;
+                    }
+                    init_insert_row(&def, &compiled, &row_specified)?
+                } else {
+                    init_insert_row(&def, &compiled, &specified)?
+                };
                 for (&slot, item) in target_slots.iter().zip(row_vals) {
                     full[slot.index()] = resolve_insert_value(
                         item,
@@ -2597,6 +2640,13 @@ fn bind_update_expr(
             Ok(BoundUpdateExpr::Literal(parse_finite_float_text(s)?))
         }
         SqlUpdateExpr::Expr(e) => {
+            if let SqlExpr::Literal(Value::Text(s)) = e
+                && target_type != DataType::Text
+            {
+                return Ok(BoundUpdateExpr::Literal(
+                    target_type.parse_assignment_value(s)?,
+                ));
+            }
             let bound = subst_expr(e, params)?;
             validate_live_row_expr(&bound, def, "UPDATE SET expression")?;
             if let SqlExpr::Literal(v) = &bound {
