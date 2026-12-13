@@ -788,7 +788,29 @@ impl<'e> Txn<'e> {
         default: Value,
     ) -> Result<ColumnId> {
         let sp = self.savepoint();
-        match self.add_column_inner(table, column, default) {
+        match self.add_column_inner(table, column, default, None) {
+            Ok(cid) => {
+                self.release_savepoint(sp);
+                Ok(cid)
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Stages `ALTER TABLE ADD COLUMN` with an optional persisted [`rizzdb_core::ColumnTypeBound`]
+    /// inside this transaction (`ADR-0056` amendment, `ADR-0060`).
+    pub fn add_column_with_bound(
+        &mut self,
+        table: TableId,
+        column: ColumnDef,
+        default: Value,
+        type_bound: Option<rizzdb_core::ColumnTypeBound>,
+    ) -> Result<ColumnId> {
+        let sp = self.savepoint();
+        match self.add_column_inner(table, column, default, type_bound) {
             Ok(cid) => {
                 self.release_savepoint(sp);
                 Ok(cid)
@@ -805,13 +827,19 @@ impl<'e> Txn<'e> {
         table: TableId,
         column: ColumnDef,
         default: Value,
+        type_bound: Option<rizzdb_core::ColumnTypeBound>,
     ) -> Result<ColumnId> {
-        let change = SchemaChange::AddColumn {
-            column,
-            default: default.clone(),
+        let change = match type_bound {
+            Some(type_bound) => SchemaChange::AddColumnBounded {
+                column,
+                default,
+                type_bound,
+            },
+            None => SchemaChange::AddColumn { column, default },
         };
         let def = self.stage_alter_table(table, change)?;
         let new_cid = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("col fits u16"));
+        let normalized_default = def.default_of(new_cid).clone();
         let rows: Vec<(RowId, WriteOp)> = self
             .writes
             .range((table, RowId::new(0))..)
@@ -820,17 +848,17 @@ impl<'e> Txn<'e> {
                 let next_op = match op {
                     WriteOp::Insert(row) => {
                         let mut vals = row.values().to_vec();
-                        vals.push(default.clone());
+                        vals.push(normalized_default.clone());
                         WriteOp::Insert(Row::new(vals))
                     }
                     WriteOp::Update(row, prev_len) => {
                         let mut vals = row.values().to_vec();
-                        vals.push(default.clone());
+                        vals.push(normalized_default.clone());
                         WriteOp::Update(Row::new(vals), *prev_len)
                     }
                     WriteOp::Patch(row, changed, prev_len, base_ts) => {
                         let mut vals = row.values().to_vec();
-                        vals.push(default.clone());
+                        vals.push(normalized_default.clone());
                         WriteOp::Patch(Row::new(vals), changed.clone(), *prev_len, *base_ts)
                     }
                     WriteOp::Delete(..) => return None,

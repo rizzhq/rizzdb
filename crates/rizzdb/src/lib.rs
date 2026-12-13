@@ -523,8 +523,8 @@ impl Database {
             let mut count = 0usize;
             let mut deferred_rows: Vec<rizzdb_core::Row> = Vec::new();
             for vals in rows {
-                let row = if all_live {
-                    rizzdb_core::Row::new(vals)
+                let mut full = if all_live {
+                    vals
                 } else {
                     if vals.len() != live_slots.len() {
                         return Err(Error::ArityMismatch {
@@ -536,8 +536,10 @@ impl Database {
                     for (&slot, v) in live_slots.iter().zip(vals) {
                         full[slot] = v;
                     }
-                    rizzdb_core::Row::new(full)
+                    full
                 };
+                def.apply_type_bounds(&mut full)?;
+                let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
                     compiled.check_row(&def, &row)?;
@@ -564,12 +566,13 @@ impl Database {
 
         let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
         let has_checks = !def.constraints.checks.is_empty();
+        let has_bounds = !def.constraints.type_bounds.is_empty();
         let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
         let total_slots = def.columns.len();
         let all_live =
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
 
-        if all_live && !has_checks {
+        if all_live && !has_checks && !has_bounds {
             self.engine.bulk_load_with_mode(
                 table_id,
                 rows.into_iter().map(rizzdb_core::Row::new),
@@ -577,8 +580,8 @@ impl Database {
             )
         } else {
             let map_row = |vals: Vec<Value>| -> Result<rizzdb_core::Row> {
-                let row = if all_live {
-                    rizzdb_core::Row::new(vals)
+                let mut full = if all_live {
+                    vals
                 } else {
                     if vals.len() != live_slots.len() {
                         return Err(Error::ArityMismatch {
@@ -590,8 +593,10 @@ impl Database {
                     for (&slot, v) in live_slots.iter().zip(vals) {
                         full[slot] = v;
                     }
-                    rizzdb_core::Row::new(full)
+                    full
                 };
+                def.apply_type_bounds(&mut full)?;
+                let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
                     compiled.check_row(&def, &row)?;
@@ -642,26 +647,33 @@ impl Database {
         let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
         let has_checks = !def.constraints.checks.is_empty();
         let has_fks = !def.constraints.foreign_keys.is_empty();
+        let has_bounds = !def.constraints.type_bounds.is_empty();
         let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
         let total_slots = def.columns.len();
         let all_live =
             live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
         let count = if !has_checks && !has_fks {
-            if all_live {
+            if all_live && !has_bounds {
                 tx.insert_batch(table_id, rows.into_iter().map(rizzdb_core::Row::new))?
             } else {
                 let mut mapped = Vec::new();
                 for vals in rows {
-                    if vals.len() != live_slots.len() {
-                        return Err(Error::ArityMismatch {
-                            expected: live_slots.len(),
-                            actual: vals.len(),
-                        });
-                    }
-                    let mut full = vec![Value::Null; total_slots];
-                    for (&slot, v) in live_slots.iter().zip(vals) {
-                        full[slot] = v;
-                    }
+                    let mut full = if all_live {
+                        vals
+                    } else {
+                        if vals.len() != live_slots.len() {
+                            return Err(Error::ArityMismatch {
+                                expected: live_slots.len(),
+                                actual: vals.len(),
+                            });
+                        }
+                        let mut full = vec![Value::Null; total_slots];
+                        for (&slot, v) in live_slots.iter().zip(vals) {
+                            full[slot] = v;
+                        }
+                        full
+                    };
+                    def.apply_type_bounds(&mut full)?;
                     mapped.push(rizzdb_core::Row::new(full));
                 }
                 tx.insert_batch(table_id, mapped)?
@@ -675,8 +687,8 @@ impl Database {
             let mut count = 0usize;
             let mut deferred_rows: Vec<rizzdb_core::Row> = Vec::new();
             for vals in rows {
-                let row = if all_live {
-                    rizzdb_core::Row::new(vals)
+                let mut full = if all_live {
+                    vals
                 } else {
                     if vals.len() != live_slots.len() {
                         return Err(Error::ArityMismatch {
@@ -688,8 +700,10 @@ impl Database {
                     for (&slot, v) in live_slots.iter().zip(vals) {
                         full[slot] = v;
                     }
-                    rizzdb_core::Row::new(full)
+                    full
                 };
+                def.apply_type_bounds(&mut full)?;
+                let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
                     compiled.check_row(&def, &row)?;

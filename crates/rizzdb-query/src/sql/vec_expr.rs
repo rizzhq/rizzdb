@@ -2170,9 +2170,7 @@ fn build_direct_agg_projection(
             OrderTarget::Col(c) => {
                 // Match output alias first, then GROUP BY column.
                 if c.table.is_none()
-                    && let Some(out_i) = out_meta
-                        .iter()
-                        .position(|(name, _)| name.eq_ignore_ascii_case(&c.column))
+                    && let Some(out_i) = out_meta.iter().position(|(name, _)| *name == c.column)
                 {
                     positions[out_i]
                 } else {

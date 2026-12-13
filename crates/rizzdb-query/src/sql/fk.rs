@@ -60,7 +60,7 @@ pub(super) fn resolve_create_table_fks(
         for col_name in &pfk.columns {
             let pos = columns
                 .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                .position(|c| c.name == *col_name)
                 .ok_or_else(|| Error::UnknownColumnName {
                     name: col_name.clone(),
                 })?;
@@ -73,7 +73,7 @@ pub(super) fn resolve_create_table_fks(
             child_cols.push(cid);
         }
 
-        let is_self_ref = pfk.parent_table.eq_ignore_ascii_case(table_name);
+        let is_self_ref = pfk.parent_table == table_name;
         let (parent_table, parent_cols, parent_types) = if is_self_ref {
             let pcols = match &pfk.parent_columns {
                 None => {
@@ -95,12 +95,13 @@ pub(super) fn resolve_create_table_fks(
                     }
                     let mut ids = Vec::with_capacity(names.len());
                     for pname in names {
-                        let pos = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(pname))
-                            .ok_or_else(|| Error::UnknownColumnName {
-                                name: pname.clone(),
-                            })?;
+                        let pos =
+                            columns
+                                .iter()
+                                .position(|c| c.name == *pname)
+                                .ok_or_else(|| Error::UnknownColumnName {
+                                    name: pname.clone(),
+                                })?;
                         let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
                         if ids.contains(&cid) {
                             return Err(Error::InvalidQuery {

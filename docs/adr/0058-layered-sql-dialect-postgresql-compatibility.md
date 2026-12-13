@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm, ISS-fdw8]
+issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -90,3 +90,19 @@ Decision 2's Layer-2 ORM compatibility for non-transactional catalog DDL inside 
   `BEGIN; CREATE TABLE ...; CREATE INDEX ...; COMMIT;` or `BEGIN; SELECT ...; CREATE TABLE ...;`),
   the read-only snapshot is dropped without committing, the auto-commit catalog DDL executes, and a
   fresh snapshot is opened only if the DDL succeeds.
+
+### 2026-12-13, ISS-6v2t
+
+Unified PostgreSQL identifier case-folding across Layer 1 (`rizzdb-sql`, `rizzdb-query`) and
+Layer 2 (`rizzdb-server` `COPY` and `pg_catalog`/`information_schema`):
+- Unquoted identifiers fold to ASCII lowercase at parse time (`parse_ident` in `rizzdb-sql` and
+  `rizzdb-server/src/copy.rs`), while double-quoted identifiers preserve exact case (rejecting
+  empty `""`).
+- Catalog lookups, column uniqueness, `CHECK` column references, SQL binding, aliases, CTEs, and
+  index names all compare with exact (`==`) matching so `CREATE TABLE Foo (ID INT)` resolves
+  unquoted `foo`/`FOO` and `id`/`ID`, rejects `"Foo"` (`42P01`) and `"ID"` (`42703`), and allows
+  quoted `"Mixed"` / `"Col"` to coexist with lowercase `col`.
+- Expanded `pgwire` `SQLSTATE` mapping so user-facing schema, DML, type, and limit errors map to
+  standard PostgreSQL classes (`22001`, `42P01`, `42701`, `42704`, `42804`, `42601`, `42P16`,
+  `2BP01`, `25006`, `0A000`, `54000`, `53000`) instead of `XX000`.
+

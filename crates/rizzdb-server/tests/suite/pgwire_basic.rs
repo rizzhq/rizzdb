@@ -2724,6 +2724,8 @@ fn pgwire_ast_blowup_scalar_memory_and_per_row_cancellation() {
 
     // Re-open with a tight 50 ms statement_timeout and run a per-row heavy replace() aggregate.
     let db2 = Database::in_memory().unwrap();
+    db2.execute("CREATE TABLE h (id INT PRIMARY KEY)").unwrap();
+    db2.execute(&ins).unwrap();
     let handle2 = Server::start(
         db2,
         ServerConfig {
@@ -2735,12 +2737,6 @@ fn pgwire_ast_blowup_scalar_memory_and_per_row_cancellation() {
     )
     .unwrap();
     let mut c2 = PgClient::connect(handle2.local_addr(), false);
-    assert!(
-        c2.query("CREATE TABLE h (id INT PRIMARY KEY)")
-            .errors
-            .is_empty()
-    );
-    assert!(c2.query(&ins).errors.is_empty());
     let slow =
         c2.query("SELECT sum(length(replace(repeat('a', 100000), 'a', repeat('b', 20)))) FROM h");
     assert_eq!(slow.errors.len(), 1, "{slow:?}");
@@ -2969,6 +2965,111 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
     let cnt3 = c.query("SELECT count(*) FROM b3");
     assert!(cnt3.errors.is_empty(), "{cnt3:?}");
     assert_eq!(cnt3.rows, vec![vec![Some("0".to_owned())]]);
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_type_bounds_case_folding_copy_and_sqlstates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let mut c = PgClient::connect(addr, false);
+
+    assert!(
+        c.query("CREATE TABLE Bounded (ID SMALLINT PRIMARY KEY, N INT, VC VARCHAR(4), CH CHAR(3))")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query("CREATE INDEX idx_bounded_n ON bounded (n)")
+            .errors
+            .is_empty()
+    );
+
+    // 1. COPY enforces SMALLINT, INT, VARCHAR(4), CHAR(3) and trims/pads like PostgreSQL.
+    let ok = c.copy_in(
+        "COPY BOUNDED (id, n, vc, ch) FROM STDIN",
+        &[b"1\t100\tabcd  \tx\n"],
+        None,
+    );
+    assert!(ok.errors.is_empty(), "{ok:?}");
+    let rows = c.query("SELECT id, n, vc, ch FROM bounded");
+    assert!(rows.errors.is_empty(), "{rows:?}");
+    assert_eq!(
+        rows.rows,
+        vec![vec![
+            Some("1".to_owned()),
+            Some("100".to_owned()),
+            Some("abcd".to_owned()),
+            Some("x  ".to_owned()),
+        ]]
+    );
+
+    let bad_smallint = c.copy_in("COPY bounded FROM STDIN", &[b"40000\t1\ta\ta\n"], None);
+    assert_eq!(bad_smallint.errors.len(), 1, "{bad_smallint:?}");
+    assert_eq!(bad_smallint.errors[0].0, "22003", "{bad_smallint:?}");
+
+    let bad_varchar = c.copy_in("COPY bounded FROM STDIN", &[b"2\t1\tabcde\ta\n"], None);
+    assert_eq!(bad_varchar.errors.len(), 1, "{bad_varchar:?}");
+    assert_eq!(bad_varchar.errors[0].0, "22001", "{bad_varchar:?}");
+
+    // 2. Quoted vs unquoted identifier SQLSTATEs (42P01, 42703) and quoted COPY target.
+    let missing_tbl = c.query(r#"SELECT * FROM "Bounded""#);
+    assert_eq!(missing_tbl.errors.len(), 1, "{missing_tbl:?}");
+    assert_eq!(missing_tbl.errors[0].0, "42P01", "{missing_tbl:?}");
+
+    let missing_col = c.query(r#"SELECT "ID" FROM bounded"#);
+    assert_eq!(missing_col.errors.len(), 1, "{missing_col:?}");
+    assert_eq!(missing_col.errors[0].0, "42703", "{missing_col:?}");
+
+    assert!(
+        c.query(r#"CREATE TABLE "MixedCopy" ("Id" INT PRIMARY KEY, "Tag" VARCHAR(3))"#)
+            .errors
+            .is_empty()
+    );
+    let quoted_copy = c.copy_in(
+        r#"COPY "MixedCopy" ("Id", "Tag") FROM STDIN"#,
+        &[b"7\tok\n"],
+        None,
+    );
+    assert!(quoted_copy.errors.is_empty(), "{quoted_copy:?}");
+    let quoted_rows = c.query(r#"SELECT "Id", "Tag" FROM "MixedCopy""#);
+    assert!(quoted_rows.errors.is_empty(), "{quoted_rows:?}");
+    assert_eq!(
+        quoted_rows.rows,
+        vec![vec![Some("7".to_owned()), Some("ok".to_owned())]]
+    );
+
+    // 3. User-error SQLSTATE parity: never XX000.
+    let pk_upd = c.query("UPDATE bounded SET id = 2 WHERE id = 1");
+    assert_eq!(pk_upd.errors.len(), 1, "{pk_upd:?}");
+    assert_eq!(pk_upd.errors[0].0, "0A000", "{pk_upd:?}");
+
+    let drop_indexed = c.query("ALTER TABLE bounded DROP COLUMN n");
+    assert_eq!(drop_indexed.errors.len(), 1, "{drop_indexed:?}");
+    assert_eq!(drop_indexed.errors[0].0, "2BP01", "{drop_indexed:?}");
+
+    let dup_col = c.query("CREATE TABLE dup_c (a INT PRIMARY KEY, A INT)");
+    assert_eq!(dup_col.errors.len(), 1, "{dup_col:?}");
+    assert_eq!(dup_col.errors[0].0, "42701", "{dup_col:?}");
+
+    let bad_vc = c.query("INSERT INTO bounded VALUES (3, 1, 'toolong', 'a')");
+    assert_eq!(bad_vc.errors.len(), 1, "{bad_vc:?}");
+    assert_eq!(bad_vc.errors[0].0, "22001", "{bad_vc:?}");
+
+    let bad_int = c.query("INSERT INTO bounded VALUES (3, 3000000000, 'ok', 'a')");
+    assert_eq!(bad_int.errors.len(), 1, "{bad_int:?}");
+    assert_eq!(bad_int.errors[0].0, "22003", "{bad_int:?}");
 
     c.terminate();
     handle.shutdown().unwrap();

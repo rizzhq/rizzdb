@@ -6,6 +6,7 @@ use rizzdb_core::{
 
 /// One WAL record: a committed transaction or a DDL statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Record {
     /// Row mutations of one transaction.
     Commit(CommitRecord),

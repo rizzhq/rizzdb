@@ -364,6 +364,11 @@ pub enum Error {
         /// What argument was invalid.
         message: String,
     },
+    /// String value exceeds a `VARCHAR(n)` or `CHAR(n)` character length bound (SQLSTATE `22001`).
+    StringDataRightTruncation {
+        /// Human-readable description of the violated length bound.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -538,6 +543,7 @@ impl std::fmt::Display for Error {
             Self::InvalidArgumentForPower { message } => {
                 write!(f, "invalid argument for power function: {message}")
             }
+            Self::StringDataRightTruncation { message } => f.write_str(message),
         }
     }
 }

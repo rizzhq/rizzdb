@@ -867,12 +867,21 @@ pub(super) fn lookup_regclass(oid: i64) -> Option<String> {
 }
 
 pub(super) fn lookup_regclass_oid(name: &str) -> Option<i64> {
-    let bare = name.strip_prefix("public.").unwrap_or(name);
+    let trimmed = name.trim();
+    let bare = trimmed
+        .strip_prefix("public.")
+        .or_else(|| trimmed.strip_prefix("PUBLIC."))
+        .unwrap_or(trimmed);
+    let target = if bare.len() >= 2 && bare.starts_with('"') && bare.ends_with('"') {
+        bare[1..bare.len() - 1].replace("\"\"", "\"")
+    } else {
+        bare.to_ascii_lowercase()
+    };
     CATALOG_FN_SNAPSHOT.with(|cell| {
         cell.borrow().as_ref().and_then(|snap| {
             snap.table_names
                 .iter()
-                .find(|(_, v)| v.eq_ignore_ascii_case(bare))
+                .find(|(_, v)| **v == target)
                 .map(|(k, _)| *k)
         })
     })
@@ -1513,7 +1522,34 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                                 .format_text()
                                 .map_or(Value::Null, |s| Value::text(&s))
                         };
-                        let (num_prec, num_scale) = col.data_type.pg_numeric_precision_scale();
+                        let bound = def.constraints.type_bounds.get(&cid).copied();
+                        let (data_type_str, char_max_len, (num_prec, num_scale), udt_name) =
+                            match bound {
+                                Some(rizzdb_core::ColumnTypeBound::SmallInt) => {
+                                    ("smallint", Value::Null, (Some(16), Some(0)), "int2")
+                                }
+                                Some(rizzdb_core::ColumnTypeBound::Int) => {
+                                    ("integer", Value::Null, (Some(32), Some(0)), "int4")
+                                }
+                                Some(rizzdb_core::ColumnTypeBound::Varchar(n)) => (
+                                    "character varying",
+                                    Value::Int64(i64::from(n)),
+                                    (None, None),
+                                    "varchar",
+                                ),
+                                Some(rizzdb_core::ColumnTypeBound::Char(n)) => (
+                                    "character",
+                                    Value::Int64(i64::from(n)),
+                                    (None, None),
+                                    "bpchar",
+                                ),
+                                None => (
+                                    col.data_type.pg_info_schema_type(),
+                                    Value::Null,
+                                    col.data_type.pg_numeric_precision_scale(),
+                                    col.data_type.pg_type_name(),
+                                ),
+                            };
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text("public"),
@@ -1522,13 +1558,13 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Int64((pos as i64) + 1),
                             col_default,
                             Value::text(if col.nullable { "YES" } else { "NO" }),
-                            Value::text(col.data_type.pg_info_schema_type()),
-                            Value::Null,
+                            Value::text(data_type_str),
+                            char_max_len,
                             num_prec.map_or(Value::Null, Value::Int64),
                             num_scale.map_or(Value::Null, Value::Int64),
                             Value::text("rizzdb"),
                             Value::text("pg_catalog"),
-                            Value::text(col.data_type.pg_type_name()),
+                            Value::text(udt_name),
                             Value::text("NO"),
                             Value::text("NEVER"),
                         ]);
@@ -2637,9 +2673,14 @@ fn coerce_oid_expr(expr: &SqlExpr) -> SqlExpr {
         SqlExpr::Not(a) => SqlExpr::Not(Box::new(coerce_oid_expr(a))),
         SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(coerce_oid_expr(a))),
         SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(coerce_oid_expr(a))),
-        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
             expr: Box::new(coerce_oid_expr(expr)),
             data_type: *data_type,
+            bound: *bound,
         },
         SqlExpr::Like {
             expr,

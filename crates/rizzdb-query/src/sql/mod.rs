@@ -520,6 +520,7 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             checks,
             unique_constraints,
             foreign_keys,
+            type_bounds,
         } => with_stmt_savepoint(txn, |txn| {
             let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
                 txn,
@@ -530,6 +531,7 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
                 checks,
                 unique_constraints,
                 foreign_keys,
+                type_bounds,
             )?;
             let _ = txn.create_table_with_unique_indexes(
                 input,
@@ -627,10 +629,19 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             let table_id = txn.table(table)?;
             let def = txn.table_def(table_id)?;
             match op {
-                AlterTableOp::AddColumn { column, default } => {
+                AlterTableOp::AddColumn {
+                    column,
+                    default,
+                    type_bound,
+                } => {
                     let coerced_default =
                         default.clone().coerce_numeric_literal(column.data_type)?;
-                    let _ = txn.add_column(table_id, column.clone(), coerced_default)?;
+                    let _ = txn.add_column_with_bound(
+                        table_id,
+                        column.clone(),
+                        coerced_default,
+                        *type_bound,
+                    )?;
                 }
                 AlterTableOp::DropColumn { name } => {
                     let cid = live_col_ci(&def, name)
@@ -690,6 +701,7 @@ fn prepare_create_table_ddl(
     checks: &[CheckConstraint],
     unique_constraints: &[(Option<String>, Vec<String>)],
     foreign_keys: &[rizzdb_sql::ParsedForeignKey],
+    type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
     let mut pk_ids = Vec::with_capacity(primary_key.len());
     for pk_name in primary_key {
@@ -718,7 +730,7 @@ fn prepare_create_table_ddl(
         for col_name in cols {
             let pos = columns
                 .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                .position(|c| c.name == *col_name)
                 .ok_or_else(|| Error::UnknownColumnName {
                     name: col_name.clone(),
                 })?;
@@ -749,7 +761,14 @@ fn prepare_create_table_ddl(
     }
     let resolved_fks =
         fk::resolve_create_table_fks(ro, name, columns, &pk_ids, &resolved_uniques, foreign_keys)?;
-    let constraints = build_table_constraints(name, columns, default_exprs, checks, resolved_fks)?;
+    let constraints = build_table_constraints(
+        name,
+        columns,
+        default_exprs,
+        checks,
+        resolved_fks,
+        type_bounds,
+    )?;
     let input = TableDefInput {
         name: name.to_owned(),
         columns: columns.to_vec(),
@@ -842,6 +861,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             checks,
             unique_constraints,
             foreign_keys,
+            type_bounds,
         } => {
             let ro = engine.begin_read_only();
             let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
@@ -853,6 +873,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                 checks,
                 unique_constraints,
                 foreign_keys,
+                type_bounds,
             )?;
             drop(ro);
             let _ = engine.create_table_with_unique_indexes(
@@ -989,11 +1010,20 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             let table_id = ro.table(table)?;
             let def = ro.table_def(table_id)?;
             match op {
-                AlterTableOp::AddColumn { column, default } => {
+                AlterTableOp::AddColumn {
+                    column,
+                    default,
+                    type_bound,
+                } => {
                     drop(ro);
                     let coerced_default =
                         default.clone().coerce_numeric_literal(column.data_type)?;
-                    let _ = engine.add_column(table_id, column.clone(), coerced_default)?;
+                    let _ = engine.add_column_with_bound(
+                        table_id,
+                        column.clone(),
+                        coerced_default,
+                        *type_bound,
+                    )?;
                 }
                 AlterTableOp::DropColumn { name } => {
                     let cid = live_col_ci(&def, name)
@@ -1064,11 +1094,10 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
     }
 }
 
-/// Case-insensitive live column lookup shared across SQL DML/DDL and fast-path planners.
+/// Live column lookup shared across SQL DML/DDL and fast-path planners (exact post-folding
+/// PostgreSQL identity; ADR-0058 amendment).
 pub(super) fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<ColumnId> {
-    def.live_columns()
-        .find(|(_, col)| col.name.eq_ignore_ascii_case(name))
-        .map(|(id, _)| id)
+    def.live_column_named(name)
 }
 
 fn contains_join(plan: &LogicalPlan) -> bool {
@@ -1500,22 +1529,32 @@ impl CompiledTableConstraints {
         }
         if let Some((raw_sql, expr)) = self.defaults.get(&cid) {
             let dt = def.columns[cid.index()].data_type;
-            if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
-                return Ok(v);
-            }
-            let val = check_finite_float(eval_no_row_expr(expr)?)?;
-            if let Value::Text(s) = &val
-                && dt != rizzdb_core::DataType::Text
-            {
-                match dt.parse_assignment_value(s) {
-                    Ok(parsed_val) => return Ok(parsed_val),
-                    Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
-                    Err(_) => {}
+            let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
+                v
+            } else {
+                let val = check_finite_float(eval_no_row_expr(expr)?)?;
+                if let Value::Text(s) = &val
+                    && dt != rizzdb_core::DataType::Text
+                {
+                    match dt.parse_assignment_value(s) {
+                        Ok(parsed_val) => parsed_val,
+                        Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
+                        Err(_) => val.coerce_numeric_literal(dt)?,
+                    }
+                } else {
+                    val.coerce_numeric_literal(dt)?
                 }
+            };
+            if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
+                return bound.enforce_assignment(raw_val);
             }
-            return val.coerce_numeric_literal(dt);
+            return Ok(raw_val);
         }
-        Ok(def.default_of(cid).clone())
+        let stored = def.default_of(cid).clone();
+        if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
+            return bound.enforce_assignment(stored);
+        }
+        Ok(stored)
     }
 
     /// Validates all table `CHECK` constraints against `row` using SQL three-valued logic
@@ -1565,7 +1604,7 @@ fn validate_expr_restrictions(
             }
             Some((table_name, cols)) => {
                 if let Some(t) = &c.table
-                    && !t.eq_ignore_ascii_case(table_name)
+                    && t != table_name
                 {
                     return Err(Error::InvalidQuery {
                         message: format!(
@@ -1573,10 +1612,7 @@ fn validate_expr_restrictions(
                         ),
                     });
                 }
-                if !cols
-                    .iter()
-                    .any(|col| col.name.eq_ignore_ascii_case(&c.column))
-                {
+                if !cols.iter().any(|col| col.name == c.column) {
                     return Err(Error::UnknownColumnName {
                         name: c.column.clone(),
                     });
@@ -1646,7 +1682,7 @@ fn validate_live_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Result<(
     match expr {
         SqlExpr::Column(c) => {
             if let Some(t) = &c.table
-                && !t.eq_ignore_ascii_case(&def.name)
+                && t != &def.name
             {
                 return Err(Error::InvalidQuery {
                     message: format!(
@@ -1717,7 +1753,7 @@ fn validate_live_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Result<(
 
 fn expr_references_col(expr: &SqlExpr, col_name: &str) -> bool {
     match expr {
-        SqlExpr::Column(c) => c.column.eq_ignore_ascii_case(col_name),
+        SqlExpr::Column(c) => c.column == col_name,
         SqlExpr::Literal(_)
         | SqlExpr::Param(_)
         | SqlExpr::Agg { .. }
@@ -1778,7 +1814,7 @@ fn eval_table_row_sql_expr(expr: &SqlExpr, def: &TableDef, row: &Row) -> Result<
         expr,
         &|c| {
             if let Some(t) = &c.table
-                && !t.eq_ignore_ascii_case(&def.name)
+                && t != &def.name
             {
                 return Err(Error::InvalidQuery {
                     message: format!(
@@ -1806,13 +1842,25 @@ fn build_table_constraints(
     default_exprs: &[(String, String)],
     checks: &[CheckConstraint],
     foreign_keys: Vec<ForeignKeyConstraint>,
+    type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<TableConstraints> {
     let _clock = expr_eval::StatementClockGuard::enter();
+    let mut bounds_map = BTreeMap::new();
+    for (col_name, bound) in type_bounds {
+        let pos = columns
+            .iter()
+            .position(|c| c.name == *col_name)
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: col_name.clone(),
+            })?;
+        let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+        bounds_map.insert(cid, *bound);
+    }
     let mut map = BTreeMap::new();
     for (col_name, expr_sql) in default_exprs {
         let pos = columns
             .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(col_name))
+            .position(|c| c.name == *col_name)
             .ok_or_else(|| Error::UnknownColumnName {
                 name: col_name.clone(),
             })?;
@@ -1844,6 +1892,9 @@ fn build_table_constraints(
                 ),
             });
         }
+        if let Some(&bound) = bounds_map.get(&cid) {
+            let _ = bound.enforce_assignment(sample)?;
+        }
         map.insert(cid, expr_sql.clone());
     }
     let mut validated_checks = Vec::with_capacity(checks.len());
@@ -1861,6 +1912,7 @@ fn build_table_constraints(
         default_exprs: map,
         checks: validated_checks,
         foreign_keys,
+        type_bounds: bounds_map,
     })
 }
 
@@ -1910,8 +1962,8 @@ fn validate_conflict_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Resu
     match expr {
         SqlExpr::Column(c) => {
             if let Some(t) = &c.table
-                && !t.eq_ignore_ascii_case(&def.name)
-                && !t.eq_ignore_ascii_case("EXCLUDED")
+                && t != &def.name
+                && t != "excluded"
             {
                 return Err(Error::InvalidQuery {
                     message: format!(
@@ -1993,10 +2045,8 @@ fn eval_conflict_row_sql_expr(
                 name: c.column.clone(),
             })?;
             match c.table.as_deref() {
-                Some(t) if t.eq_ignore_ascii_case("EXCLUDED") => {
-                    Ok(excluded.slot(def, cid).clone())
-                }
-                Some(t) if !t.eq_ignore_ascii_case(&def.name) => Err(Error::InvalidQuery {
+                Some("excluded") => Ok(excluded.slot(def, cid).clone()),
+                Some(t) if t != def.name => Err(Error::InvalidQuery {
                     message: format!(
                         "table qualifier {t:?} does not match target table {:?} or EXCLUDED",
                         def.name
@@ -2211,7 +2261,7 @@ fn project_returning_rows(
             SelectItem::Wildcard => bound_items.push(BoundReturningItem::Wildcard),
             SelectItem::Column { col, .. } => {
                 if let Some(t) = &col.table
-                    && !t.eq_ignore_ascii_case(&def.name)
+                    && t != &def.name
                 {
                     return Err(Error::InvalidQuery {
                         message: format!(
@@ -2393,6 +2443,7 @@ fn exec_insert(
                         values[cid.index()] =
                             v.coerce_numeric_literal(def.columns[cid.index()].data_type)?;
                     }
+                    def.apply_type_bounds(&mut values)?;
                     let updated = Row::new(values);
                     def.check_row(&updated)?;
                     compiled.check_row(&def, &updated)?;
@@ -2449,6 +2500,7 @@ fn exec_insert(
                         params,
                     )?;
                 }
+                def.apply_type_bounds(&mut full)?;
                 insert_one(txn, Row::new(full))?;
             }
         }
@@ -2474,6 +2526,7 @@ fn exec_insert(
                     full[slot.index()] =
                         v.coerce_numeric_literal(def.columns[slot.index()].data_type)?;
                 }
+                def.apply_type_bounds(&mut full)?;
                 insert_one(txn, Row::new(full))?;
             }
         }
@@ -2513,7 +2566,7 @@ fn single_pk_eq_literal(def: &TableDef, filter: Option<&SqlExpr>) -> Option<Valu
         _ => return None,
     };
     if col_ref.table.is_none()
-        && col_ref.column.eq_ignore_ascii_case(&pk_col.name)
+        && col_ref.column == pk_col.name
         && !matches!(lit, Value::Null)
         && pk_col.data_type.admits(lit)
     {
@@ -2925,7 +2978,12 @@ fn exec_update(
         let eval_and_check = |row: &Row, out: &mut [Value]| -> Result<()> {
             for ((id, expr), &pos) in updates.iter().zip(&slot_pos) {
                 let v = eval_bound_update_expr(expr, &def, &compiled, *id, row)?;
-                out[pos] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+                let coerced = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+                out[pos] = if let Some(&bound) = def.constraints.type_bounds.get(id) {
+                    bound.enforce_assignment(coerced)?
+                } else {
+                    coerced
+                };
             }
             if compiled.has_checks() || collect_returning {
                 let mut candidate: Vec<Value> = (0..def.columns.len())
@@ -2992,6 +3050,7 @@ fn exec_update(
             let v = eval_bound_update_expr(expr, &def, &compiled, *id, &row)?;
             values[id.index()] = v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
         }
+        def.apply_type_bounds(&mut values)?;
         let new_row = Row::new(values);
         compiled.check_row(&def, &new_row)?;
         if returning.is_some() {
@@ -3160,7 +3219,7 @@ fn try_exec_pk_select(
         return Ok(None);
     }
     let pk_col = &def.columns[def.primary_key[0].index()];
-    if !pk_col.name.eq_ignore_ascii_case(&fp.key_col) {
+    if pk_col.name != fp.key_col {
         return Ok(None);
     }
     let key_val = resolve_arg(&fp.key_arg, params)?;
@@ -3300,7 +3359,7 @@ fn try_exec_pk_in_list(
         return Ok(None);
     }
     let pk_col = &def.columns[def.primary_key[0].index()];
-    if !pk_col.name.eq_ignore_ascii_case(&fp.key_col) {
+    if pk_col.name != fp.key_col {
         return Ok(None);
     }
     let mut keys = Vec::with_capacity(fp.key_args.len());
@@ -3355,7 +3414,7 @@ fn col_matches_table(col: &ColRef, from: &TableRef) -> bool {
         None => true,
         Some(t) => {
             let alias = from.alias.as_deref().unwrap_or(&from.name);
-            t == alias || t == &from.name
+            t == alias
         }
     }
 }
@@ -3450,10 +3509,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         let OrderTarget::Col(ref col) = o.target else {
             return None;
         };
-        if o.order.is_desc()
-            || !col_matches_table(col, from)
-            || !col.column.eq_ignore_ascii_case(&key_col)
-        {
+        if o.order.is_desc() || !col_matches_table(col, from) || col.column != key_col {
             return None;
         }
         // PostgreSQL resolves unqualified `ORDER BY <name>` against SELECT output aliases before
@@ -3467,17 +3523,15 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
                     SelectItem::Column {
                         col: src,
                         alias: Some(a),
-                    } if a.eq_ignore_ascii_case(&col.column) => {
+                    } if *a == col.column => {
                         alias_matches += 1;
-                        if !col_matches_table(src, from)
-                            || !src.column.eq_ignore_ascii_case(&key_col)
-                        {
+                        if !col_matches_table(src, from) || src.column != key_col {
                             return None;
                         }
                     }
                     SelectItem::Expr { alias: Some(a), .. }
                     | SelectItem::Agg { alias: Some(a), .. }
-                        if a.eq_ignore_ascii_case(&col.column) =>
+                        if *a == col.column =>
                     {
                         return None;
                     }
@@ -3529,7 +3583,7 @@ fn try_exec_pk_range(
         return Ok(None);
     }
     let pk_col = &def.columns[def.primary_key[0].index()];
-    if !pk_col.name.eq_ignore_ascii_case(&fp.key_col) {
+    if pk_col.name != fp.key_col {
         return Ok(None);
     }
     let encode_bound = |b: &ArgBound| -> Result<Option<Option<Bound<Key>>>> {
@@ -3928,9 +3982,14 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
                 .map(|a| subst_expr(a, params))
                 .collect::<Result<Vec<_>>>()?,
         },
-        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
             expr: Box::new(subst_expr(expr, params)?),
             data_type: *data_type,
+            bound: *bound,
         },
         SqlExpr::InSubquery {
             expr,

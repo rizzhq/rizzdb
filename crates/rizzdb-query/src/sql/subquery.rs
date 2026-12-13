@@ -981,27 +981,28 @@ fn exec_union_in_virtual<R: Reader>(
     if !select.order_by.is_empty() {
         let mut keys: Vec<(usize, crate::Order)> = Vec::with_capacity(select.order_by.len());
         for o in &select.order_by {
-            let idx = match &o.target {
-                OrderTarget::Ordinal(pos) => {
-                    if *pos == 0 || *pos > schema.len() {
-                        return Err(invalid(format!(
-                            "ORDER BY position {pos} is not in select list"
-                        )));
+            let idx =
+                match &o.target {
+                    OrderTarget::Ordinal(pos) => {
+                        if *pos == 0 || *pos > schema.len() {
+                            return Err(invalid(format!(
+                                "ORDER BY position {pos} is not in select list"
+                            )));
+                        }
+                        pos - 1
                     }
-                    pos - 1
-                }
-                OrderTarget::Col(c) => schema
-                    .iter()
-                    .position(|(n, _)| n.eq_ignore_ascii_case(&c.column))
-                    .ok_or_else(|| Error::UnknownColumnName {
-                        name: c.column.clone(),
-                    })?,
-                _ => {
-                    return Err(invalid(
-                        "UNION ORDER BY supports column names and ordinal positions",
-                    ));
-                }
-            };
+                    OrderTarget::Col(c) => schema
+                        .iter()
+                        .position(|(n, _)| *n == c.column)
+                        .ok_or_else(|| Error::UnknownColumnName {
+                            name: c.column.clone(),
+                        })?,
+                    _ => {
+                        return Err(invalid(
+                            "UNION ORDER BY supports column names and ordinal positions",
+                        ));
+                    }
+                };
             keys.push((idx, o.order));
         }
         rows.sort_by(|a, b| {
@@ -1144,9 +1145,14 @@ fn rewrite_filter_expr(
                 .map(|a| rewrite_filter_expr(a, resolve))
                 .collect::<Option<Vec<_>>>()?,
         },
-        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
             expr: Box::new(rewrite_filter_expr(expr, resolve)?),
             data_type: *data_type,
+            bound: *bound,
         },
         SqlExpr::InSet {
             expr,
@@ -1180,9 +1186,7 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
     }
     let (inner, renames) = match (select.ctes.as_slice(), &from.subquery) {
         ([], Some(sub)) => (sub.as_ref(), None),
-        ([cte], None) if cte.name.eq_ignore_ascii_case(&from.name) => {
-            (&cte.query, cte.columns.as_deref())
-        }
+        ([cte], None) if cte.name == from.name => (&cte.query, cte.columns.as_deref()),
         _ => return None,
     };
     if !inner.order_by.is_empty()
@@ -1196,15 +1200,10 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
     if select.filter.is_some() && (inner.distinct || inner.from.is_none()) {
         return None;
     }
-    // A reference of the outer select to the table: unqualified, or by its name or alias.
+    // A reference of the outer select to the table: unqualified, or by its effective alias/name.
     let of_table = |col: &ColRef| {
-        col.table.as_ref().is_none_or(|t| {
-            t.eq_ignore_ascii_case(&from.name)
-                || from
-                    .alias
-                    .as_ref()
-                    .is_some_and(|a| t.eq_ignore_ascii_case(a))
-        })
+        let qual = from.alias.as_deref().unwrap_or(&from.name);
+        col.table.as_deref().is_none_or(|t| t == qual)
     };
     if !select.order_by.iter().all(|o| match &o.target {
         OrderTarget::Col(c) => of_table(c),
@@ -1268,7 +1267,7 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         let mut at = names
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.is_some_and(|s| s.eq_ignore_ascii_case(name)));
+            .filter(|(_, n)| n.is_some_and(|s| s == name));
         let (i, _) = at.next()?;
         at.next().is_none().then_some(i)
     };
@@ -1462,9 +1461,14 @@ fn rewrite_outer_expr(
                 .map(|a| rewrite_outer_expr(a, resolve, allow_aggs))
                 .collect::<Option<Vec<_>>>()?,
         },
-        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
             expr: Box::new(rewrite_outer_expr(expr, resolve, allow_aggs)?),
             data_type: *data_type,
+            bound: *bound,
         },
         SqlExpr::InSet {
             expr,
@@ -1491,9 +1495,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
     }
     let (inner, renames) = match (select.ctes.as_slice(), &from.subquery) {
         ([], Some(sub)) => (sub.as_ref(), None),
-        ([cte], None) if cte.name.eq_ignore_ascii_case(&from.name) => {
-            (&cte.query, cte.columns.as_deref())
-        }
+        ([cte], None) if cte.name == from.name => (&cte.query, cte.columns.as_deref()),
         _ => return None,
     };
     if inner.from.is_none()
@@ -1531,23 +1533,15 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                 _ => return None,
             },
         };
-        if inner_cols
-            .iter()
-            .any(|(prev, _)| prev.eq_ignore_ascii_case(name))
-        {
+        if inner_cols.iter().any(|(prev, _)| *prev == name) {
             return None;
         }
         inner_cols.push((name, expr));
     }
 
     let of_table = |col: &ColRef| {
-        col.table.as_ref().is_none_or(|t| {
-            t.eq_ignore_ascii_case(&from.name)
-                || from
-                    .alias
-                    .as_ref()
-                    .is_some_and(|a| t.eq_ignore_ascii_case(a))
-        })
+        let qual = from.alias.as_deref().unwrap_or(&from.name);
+        col.table.as_deref().is_none_or(|t| t == qual)
     };
     let resolve_inner = |col: &ColRef| -> Option<SqlExpr> {
         if !of_table(col) {
@@ -1555,7 +1549,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
         }
         inner_cols
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&col.column))
+            .find(|(n, _)| *n == col.column)
             .map(|(_, e)| e.clone())
     };
 
@@ -1572,7 +1566,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
     let is_unique_outer_alias = |name: &str| {
         outer_aliases
             .iter()
-            .filter(|a| a.is_some_and(|s| s.eq_ignore_ascii_case(name)))
+            .filter(|a| a.is_some_and(|s| s == name))
             .count()
             == 1
     };
@@ -1587,9 +1581,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                 let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
                 match resolved {
                     SqlExpr::Column(inner_col) => {
-                        let keep_alias = if alias.is_some()
-                            || !inner_col.column.eq_ignore_ascii_case(&out_name)
-                        {
+                        let keep_alias = if alias.is_some() || inner_col.column != out_name {
                             Some(out_name)
                         } else {
                             None
@@ -1925,9 +1917,14 @@ fn materialize_expr<R: Reader>(
                 .map(|a| materialize_expr(vreader, a))
                 .collect::<Result<Vec<_>>>()?,
         },
-        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
             expr: Box::new(materialize_expr(vreader, expr)?),
             data_type: *data_type,
+            bound: *bound,
         },
         SqlExpr::InSet {
             expr,
@@ -2055,11 +2052,7 @@ fn collect_scope_schema<R: Reader>(
             let rdef = vreader.table_def(rtid)?;
             let rq = table_ref_qualifier(&jc.table);
             for (_, col) in rdef.live_columns() {
-                if jc.natural
-                    && schema
-                        .iter()
-                        .any(|(_, name, _)| name.eq_ignore_ascii_case(&col.name))
-                {
+                if jc.natural && schema.iter().any(|(_, name, _)| *name == col.name) {
                     continue;
                 }
                 schema.push((rq.clone(), col.name.clone(), col.data_type));
@@ -2093,10 +2086,8 @@ fn select_output_column_names<R: Reader>(
                         out.push(table_ref_qualifier(tr));
                     } else if let Some(sub) = &tr.subquery {
                         out.extend(select_output_column_names(vreader, sub, &ctes));
-                    } else if let Some((_, cte_cols)) = ctes
-                        .iter()
-                        .rev()
-                        .find(|(n, _)| n.eq_ignore_ascii_case(&tr.name))
+                    } else if let Some((_, cte_cols)) =
+                        ctes.iter().rev().find(|(n, _)| *n == tr.name)
                     {
                         out.extend(cte_cols.iter().cloned());
                     } else if let Ok(tid) = vreader.table_id(&tr.name)
@@ -2161,11 +2152,7 @@ fn inner_scope_tables<R: Reader>(
             col_names.push(qual);
         } else if let Some(derived) = &tr.subquery {
             col_names.extend(select_output_column_names(vreader, derived, &local_ctes));
-        } else if let Some((_, cte_cols)) = local_ctes
-            .iter()
-            .rev()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&tr.name))
-        {
+        } else if let Some((_, cte_cols)) = local_ctes.iter().rev().find(|(n, _)| *n == tr.name) {
             col_names.extend(cte_cols.iter().cloned());
         } else if let Ok(tid) = vreader.table_id(&tr.name)
             && let Ok(def) = vreader.table_def(tid)
@@ -2207,23 +2194,20 @@ fn col_is_outer(
     inner_cols: &[String],
 ) -> Option<usize> {
     if let Some(t) = &col.table {
-        if inner_quals.iter().any(|iq| iq.eq_ignore_ascii_case(t)) {
+        if inner_quals.iter().any(|iq| iq == t) {
             return None;
         }
-        return outer_schema.iter().position(|(q, n, _)| {
-            q.eq_ignore_ascii_case(t) && n.eq_ignore_ascii_case(&col.column)
-        });
+        return outer_schema
+            .iter()
+            .position(|(q, n, _)| q == t && *n == col.column);
     }
-    if inner_cols
-        .iter()
-        .any(|ic| ic.eq_ignore_ascii_case(&col.column))
-    {
+    if inner_cols.contains(&col.column) {
         return None;
     }
     let matches: Vec<usize> = outer_schema
         .iter()
         .enumerate()
-        .filter(|(_, (_, n, _))| n.eq_ignore_ascii_case(&col.column))
+        .filter(|(_, (_, n, _))| *n == col.column)
         .map(|(i, _)| i)
         .collect();
     if matches.len() == 1 {
@@ -2621,7 +2605,11 @@ fn subst_outer_in_expr<R: Reader>(
                 })
                 .collect(),
         },
-        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+        SqlExpr::Cast {
+            expr,
+            data_type,
+            bound,
+        } => SqlExpr::Cast {
             expr: Box::new(subst_outer_in_expr(
                 vreader,
                 expr,
@@ -2631,6 +2619,7 @@ fn subst_outer_in_expr<R: Reader>(
                 inner_cols,
             )),
             data_type: *data_type,
+            bound: *bound,
         },
         SqlExpr::InSet {
             expr,
@@ -2879,14 +2868,14 @@ fn try_exec_correlated<R: Reader>(
     let mut corr_nodes: Vec<CorrelatedNode> = Vec::new();
     let resolve_outer_col = |c: &ColRef| -> Result<String> {
         let idx = if let Some(t) = &c.table {
-            outer_schema.iter().position(|(q, n, _)| {
-                q.eq_ignore_ascii_case(t) && n.eq_ignore_ascii_case(&c.column)
-            })
+            outer_schema
+                .iter()
+                .position(|(q, n, _)| q == t && *n == c.column)
         } else {
             let m: Vec<usize> = outer_schema
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, n, _))| n.eq_ignore_ascii_case(&c.column))
+                .filter(|(_, (_, n, _))| *n == c.column)
                 .map(|(i, _)| i)
                 .collect();
             if m.len() == 1 { Some(m[0]) } else { None }
@@ -3100,7 +3089,11 @@ fn try_exec_correlated<R: Reader>(
                     .map(|a| extract_corr(vreader, a, outer_schema, resolve_col, corr_nodes))
                     .collect::<Result<Vec<_>>>()?,
             },
-            SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+            SqlExpr::Cast {
+                expr,
+                data_type,
+                bound,
+            } => SqlExpr::Cast {
                 expr: Box::new(extract_corr(
                     vreader,
                     expr,
@@ -3109,6 +3102,7 @@ fn try_exec_correlated<R: Reader>(
                     corr_nodes,
                 )?),
                 data_type: *data_type,
+                bound: *bound,
             },
             SqlExpr::InSet {
                 expr,

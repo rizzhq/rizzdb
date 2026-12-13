@@ -322,14 +322,11 @@ fn json_func_target_type(name: &str) -> Option<DataType> {
 
 fn resolve_table_col(c: &ColRef, def: &TableDef, qualifier: &str) -> Option<ColumnId> {
     if let Some(t) = &c.table
-        && !t.eq_ignore_ascii_case(qualifier)
-        && !t.eq_ignore_ascii_case(&def.name)
+        && t != qualifier
     {
         return None;
     }
-    def.live_columns()
-        .find(|(_, col)| col.name.eq_ignore_ascii_case(&c.column))
-        .map(|(id, _)| id)
+    def.live_column_named(&c.column)
 }
 
 fn parse_json_extract_call(
@@ -1008,7 +1005,7 @@ fn resolve_plain_order_cols(
         let cid = match &item.target {
             OrderTarget::Col(col) => {
                 if let Some(t) = &col.table {
-                    if !t.eq_ignore_ascii_case(qualifier) {
+                    if t != qualifier {
                         return None;
                     }
                     def.live_column_named(&col.column)?
@@ -1016,7 +1013,7 @@ fn resolve_plain_order_cols(
                     let matches: Vec<usize> = expanded
                         .iter()
                         .enumerate()
-                        .filter(|(_, (n, _))| n.eq_ignore_ascii_case(&col.column))
+                        .filter(|(_, (n, _))| *n == col.column)
                         .map(|(i, _)| i)
                         .collect();
                     match matches.as_slice() {
@@ -1029,7 +1026,7 @@ fn resolve_plain_order_cols(
             OrderTarget::Ordinal(n) => expanded.get(n.checked_sub(1)?)?.1?,
             OrderTarget::Expr(SqlExpr::Column(c)) => {
                 if let Some(t) = &c.table
-                    && !t.eq_ignore_ascii_case(qualifier)
+                    && t != qualifier
                 {
                     return None;
                 }

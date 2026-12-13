@@ -386,6 +386,14 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 .engine
                 .add_column(table, column.clone(), default.clone())
                 .map(|(_, ts)| ts),
+            SchemaChange::AddColumnBounded {
+                column,
+                default,
+                type_bound,
+            } => self
+                .engine
+                .add_column_with_bound(table, column.clone(), default.clone(), Some(*type_bound))
+                .map(|(_, ts)| ts),
             SchemaChange::RenameColumn { column, name } => {
                 self.engine.rename_column(table, *column, name)
             }

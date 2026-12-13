@@ -99,7 +99,218 @@ impl ForeignKeyConstraint {
     pub const SELF_TABLE_SENTINEL: TableId = TableId::new(u32::MAX);
 }
 
-/// Persisted SQL table defaults and constraints (ADR-0056).
+/// Persisted PostgreSQL-compatible column range or character-length modifier (ADR-0056 amendment).
+///
+/// Underlying storage stays [`DataType::Int64`] (for `SmallInt`/`Int`) or [`DataType::Text`] (for
+/// `Varchar`/`Char`), while every write path and explicit `CAST` enforces the declared bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnTypeBound {
+    /// `SMALLINT` / `INT2` / `SMALLSERIAL`: signed 16-bit range (`i16::MIN..=i16::MAX`, SQLSTATE `22003`).
+    SmallInt,
+    /// `INT` / `INTEGER` / `INT4` / `SERIAL`: signed 32-bit range (`i32::MIN..=i32::MAX`, SQLSTATE `22003`).
+    Int,
+    /// `VARCHAR(n)` / `CHARACTER VARYING(n)`: at most `n` Unicode scalar values (SQLSTATE `22001`).
+    Varchar(u32),
+    /// `CHAR(n)` / `CHARACTER(n)` / `BPCHAR(n)`: fixed `n` Unicode scalar values, blank-padded (SQLSTATE `22001`).
+    Char(u32),
+}
+
+impl ColumnTypeBound {
+    /// Whether this bound is structurally valid (positive character length for `Varchar`/`Char`).
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::SmallInt | Self::Int => true,
+            Self::Varchar(n) | Self::Char(n) => n >= 1,
+        }
+    }
+
+    /// Whether this bound applies to `data_type`.
+    pub const fn compatible_with(self, data_type: DataType) -> bool {
+        matches!(
+            (self, data_type),
+            (Self::SmallInt | Self::Int, DataType::Int64)
+                | (Self::Varchar(_) | Self::Char(_), DataType::Text)
+        )
+    }
+
+    /// Encodes the bound kind as a stable catalog tag byte.
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::SmallInt => 1,
+            Self::Int => 2,
+            Self::Varchar(_) => 3,
+            Self::Char(_) => 4,
+        }
+    }
+
+    /// Enforces this bound on SQL assignment (`INSERT`, `UPDATE`, `COPY`, `DEFAULT`, `ADD COLUMN`).
+    ///
+    /// Matches PostgreSQL rules: integer range violations return [`Error::NumericOverflow`]
+    /// (`22003`); `VARCHAR(n)` / `CHAR(n)` trim trailing ASCII spaces beyond `n` and reject any
+    /// non-space excess with [`Error::StringDataRightTruncation`] (`22001`); `CHAR(n)` right-pads
+    /// shorter strings with ASCII spaces to `n` characters.
+    pub fn enforce_assignment(self, value: Value) -> Result<Value> {
+        let Value::Null = value else {
+            return match (self, value) {
+                (Self::SmallInt, Value::Int64(n)) => {
+                    if i16::try_from(n).is_err() {
+                        Err(Error::NumericOverflow)
+                    } else {
+                        Ok(Value::Int64(n))
+                    }
+                }
+                (Self::Int, Value::Int64(n)) => {
+                    if i32::try_from(n).is_err() {
+                        Err(Error::NumericOverflow)
+                    } else {
+                        Ok(Value::Int64(n))
+                    }
+                }
+                (Self::Varchar(max), Value::Text(s)) => {
+                    let limit = max as usize;
+                    if let Some((cut, _)) = s.char_indices().nth(limit) {
+                        if s[cut..].bytes().all(|b| b == b' ') {
+                            Ok(Value::text(&s[..cut]))
+                        } else {
+                            Err(Error::StringDataRightTruncation {
+                                message: format!(
+                                    "value too long for type character varying({max})"
+                                ),
+                            })
+                        }
+                    } else {
+                        Ok(Value::Text(s))
+                    }
+                }
+                (Self::Char(max), Value::Text(s)) => {
+                    let limit = max as usize;
+                    let mut count = 0usize;
+                    let mut cut = None;
+                    for (idx, _) in s.char_indices() {
+                        if count == limit {
+                            cut = Some(idx);
+                            break;
+                        }
+                        count += 1;
+                    }
+                    if let Some(byte_cut) = cut {
+                        if s[byte_cut..].bytes().all(|b| b == b' ') {
+                            Ok(Value::text(&s[..byte_cut]))
+                        } else {
+                            Err(Error::StringDataRightTruncation {
+                                message: format!("value too long for type character({max})"),
+                            })
+                        }
+                    } else if count < limit {
+                        let pad = limit - count;
+                        let mut out = String::with_capacity(s.len() + pad);
+                        out.push_str(&s);
+                        for _ in 0..pad {
+                            out.push(' ');
+                        }
+                        Ok(Value::text(&out))
+                    } else {
+                        Ok(Value::Text(s))
+                    }
+                }
+                (_, other) => Ok(other),
+            };
+        };
+        Ok(Value::Null)
+    }
+
+    /// Enforces this bound on an explicit SQL `CAST` (`x::smallint`, `x::int`, `x::varchar(n)`,
+    /// `x::char(n)`).
+    ///
+    /// Matches PostgreSQL rules: integer range violations still return [`Error::NumericOverflow`]
+    /// (`22003`), while explicit `VARCHAR(n)` / `CHAR(n)` casts silently truncate to `n`
+    /// characters (and `CHAR(n)` right-pads shorter values with spaces).
+    pub fn enforce_cast(self, value: Value) -> Result<Value> {
+        let Value::Null = value else {
+            return match (self, value) {
+                (Self::SmallInt | Self::Int, v) => self.enforce_assignment(v),
+                (Self::Varchar(max), Value::Text(s)) => {
+                    let limit = max as usize;
+                    if let Some((cut, _)) = s.char_indices().nth(limit) {
+                        Ok(Value::text(&s[..cut]))
+                    } else {
+                        Ok(Value::Text(s))
+                    }
+                }
+                (Self::Char(max), Value::Text(s)) => {
+                    let limit = max as usize;
+                    let mut count = 0usize;
+                    let mut cut = None;
+                    for (idx, _) in s.char_indices() {
+                        if count == limit {
+                            cut = Some(idx);
+                            break;
+                        }
+                        count += 1;
+                    }
+                    if let Some(byte_cut) = cut {
+                        Ok(Value::text(&s[..byte_cut]))
+                    } else if count < limit {
+                        let pad = limit - count;
+                        let mut out = String::with_capacity(s.len() + pad);
+                        out.push_str(&s);
+                        for _ in 0..pad {
+                            out.push(' ');
+                        }
+                        Ok(Value::text(&out))
+                    } else {
+                        Ok(Value::Text(s))
+                    }
+                }
+                (_, other) => Ok(other),
+            };
+        };
+        Ok(Value::Null)
+    }
+
+    /// Validates that an already-normalized stored value satisfies this bound (called from
+    /// [`TableDef::check_row`] so raw write APIs cannot bypass persisted bounds).
+    pub fn check_stored(self, value: &Value) -> Result<()> {
+        match (self, value) {
+            (_, Value::Null) => Ok(()),
+            (Self::SmallInt, Value::Int64(n)) => {
+                if i16::try_from(*n).is_err() {
+                    Err(Error::NumericOverflow)
+                } else {
+                    Ok(())
+                }
+            }
+            (Self::Int, Value::Int64(n)) => {
+                if i32::try_from(*n).is_err() {
+                    Err(Error::NumericOverflow)
+                } else {
+                    Ok(())
+                }
+            }
+            (Self::Varchar(max), Value::Text(s)) => {
+                if s.chars().count() > max as usize {
+                    Err(Error::StringDataRightTruncation {
+                        message: format!("value too long for type character varying({max})"),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            (Self::Char(max), Value::Text(s)) => {
+                if s.chars().count() > max as usize {
+                    Err(Error::StringDataRightTruncation {
+                        message: format!("value too long for type character({max})"),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Persisted SQL table defaults, type bounds, and constraints (ADR-0056).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableConstraints {
     /// Per-column SQL `DEFAULT <expr>` text keyed by [`ColumnId`].
@@ -108,12 +319,17 @@ pub struct TableConstraints {
     pub checks: Vec<CheckConstraint>,
     /// Table-level and column-level `FOREIGN KEY (...) REFERENCES ...` constraints.
     pub foreign_keys: Vec<ForeignKeyConstraint>,
+    /// Per-column persisted range or length bounds (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`).
+    pub type_bounds: BTreeMap<ColumnId, ColumnTypeBound>,
 }
 
 impl TableConstraints {
-    /// Whether this table defines neither SQL default expressions nor constraints.
+    /// Whether this table defines neither SQL default expressions, type bounds, nor constraints.
     pub fn is_empty(&self) -> bool {
-        self.default_exprs.is_empty() && self.checks.is_empty() && self.foreign_keys.is_empty()
+        self.default_exprs.is_empty()
+            && self.checks.is_empty()
+            && self.foreign_keys.is_empty()
+            && self.type_bounds.is_empty()
     }
 }
 
@@ -163,6 +379,15 @@ pub enum SchemaChange {
         column: ColumnDef,
         /// What rows stored before the change read in the slot.
         default: Value,
+    },
+    /// `ADD COLUMN` with a default and a persisted [`ColumnTypeBound`] (ADR-0056 amendment).
+    AddColumnBounded {
+        /// The new slot's definition.
+        column: ColumnDef,
+        /// What rows stored before the change read in the slot.
+        default: Value,
+        /// Persisted range or length bound enforced on writes to the new column.
+        type_bound: ColumnTypeBound,
     },
     /// `RENAME COLUMN`.
     RenameColumn {
@@ -285,7 +510,7 @@ impl TableDef {
             !name.is_empty()
                 && self
                     .live_columns()
-                    .all(|(c, d)| Some(c) == except || !d.name.eq_ignore_ascii_case(name))
+                    .all(|(c, d)| Some(c) == except || d.name != name)
         };
         match change {
             SchemaChange::AddColumn { column, default } => {
@@ -311,6 +536,41 @@ impl TableDef {
                 let c = ColumnId::new(u16::try_from(self.columns.len()).expect("checked"));
                 next.columns.push(column.clone());
                 next.evolution.defaults.insert(c, default.clone());
+            }
+            SchemaChange::AddColumnBounded {
+                column,
+                default,
+                type_bound,
+            } => {
+                if !name_free(&column.name, None) {
+                    return invalid(format!("column name {:?} empty or taken", column.name));
+                }
+                if !column.data_type.is_valid() {
+                    return invalid(format!("invalid type {:?}", column.data_type));
+                }
+                if !type_bound.is_valid() || !type_bound.compatible_with(column.data_type) {
+                    return invalid(format!(
+                        "invalid type bound {type_bound:?} for column type {:?}",
+                        column.data_type
+                    ));
+                }
+                let normalized_default = match default {
+                    Value::Null if !column.nullable => {
+                        return invalid("NOT NULL column added with a NULL default".into());
+                    }
+                    Value::Null => Value::Null,
+                    v if !column.data_type.admits(v) => {
+                        return invalid("default of another type".into());
+                    }
+                    v => type_bound.enforce_assignment(v.clone())?,
+                };
+                if self.columns.len() >= usize::from(u16::MAX) {
+                    return invalid("too many columns".into());
+                }
+                let c = ColumnId::new(u16::try_from(self.columns.len()).expect("checked"));
+                next.columns.push(column.clone());
+                next.evolution.defaults.insert(c, normalized_default);
+                next.constraints.type_bounds.insert(c, *type_bound);
             }
             SchemaChange::RenameColumn { column, name } => {
                 if !live(*column) {
@@ -345,6 +605,7 @@ impl TableDef {
                 }
                 next.evolution.dropped.insert(*column, ts);
                 next.constraints.default_exprs.remove(column);
+                next.constraints.type_bounds.remove(column);
             }
         }
         if change.changes_shape() {
@@ -377,7 +638,7 @@ impl TableDef {
             if column.name.is_empty() {
                 return invalid("empty column name");
             }
-            if !names.insert(column.name.to_ascii_lowercase()) {
+            if !names.insert(column.name.as_str()) {
                 return invalid("duplicate column name");
             }
         }
@@ -433,10 +694,31 @@ impl TableDef {
                 }
             }
         }
+        for (&col, &bound) in &self.constraints.type_bounds {
+            if col.index() >= self.columns.len() || self.is_dropped(col) {
+                return invalid("type bound references invalid or dropped column");
+            }
+            if !bound.is_valid() || !bound.compatible_with(self.columns[col.index()].data_type) {
+                return invalid("invalid or incompatible column type bound");
+            }
+        }
         Ok(())
     }
 
-    /// Checks a row's arity, types and nullability against this table.
+    /// Normalizes and validates every column with a persisted [`ColumnTypeBound`] on assignment
+    /// (`INSERT`, `UPDATE`, `COPY`, `DEFAULT`, `insert_rows`, `bulk_load`).
+    pub fn apply_type_bounds(&self, values: &mut [Value]) -> Result<()> {
+        for (&col, &bound) in &self.constraints.type_bounds {
+            if let Some(slot) = values.get_mut(col.index()) {
+                let taken = std::mem::replace(slot, Value::Null);
+                *slot = bound.enforce_assignment(taken)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks a row's arity, types, nullability, and persisted column type bounds against this
+    /// table.
     pub fn check_row(&self, row: &Row) -> Result<()> {
         if row.values().len() != self.columns.len() {
             return Err(Error::ArityMismatch {
@@ -459,7 +741,11 @@ impl TableDef {
                 v if !column.data_type.admits(v) => {
                     return Err(Error::TypeMismatch { column: column_id });
                 }
-                _ => {}
+                v => {
+                    if let Some(&bound) = self.constraints.type_bounds.get(&column_id) {
+                        bound.check_stored(v)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1112,7 +1398,12 @@ fn check_column_token_spans(expr: &str, table_name: &str, target_col: &str) -> V
             CheckTokKind::QuotedIdent(s) => (s.as_str(), true),
             _ => continue,
         };
-        if !ident.eq_ignore_ascii_case(target_col) {
+        let matches_col = if quoted {
+            ident == target_col
+        } else {
+            ident.to_ascii_lowercase() == target_col
+        };
+        if !matches_col {
             continue;
         }
         if !quoted && is_check_sql_keyword(ident) {
@@ -1132,9 +1423,8 @@ fn check_column_token_spans(expr: &str, table_name: &str, target_col: &str) -> V
         // For qualified references (`qual.col`), only match when `qual` is this table.
         if matches!(prev, Some(CheckTokKind::Dot)) {
             let matches_table = match prev2 {
-                Some(CheckTokKind::Ident(t) | CheckTokKind::QuotedIdent(t)) => {
-                    t.eq_ignore_ascii_case(table_name)
-                }
+                Some(CheckTokKind::Ident(t)) => t.to_ascii_lowercase() == table_name,
+                Some(CheckTokKind::QuotedIdent(t)) => t == table_name,
                 _ => false,
             };
             if !matches_table {
@@ -1846,6 +2136,7 @@ mod tests {
             evolution: Default::default(),
             constraints: TableConstraints {
                 default_exprs: BTreeMap::new(),
+                type_bounds: BTreeMap::new(),
                 checks: vec![
                     CheckConstraint {
                         name: Some("ck_amount".to_owned()),

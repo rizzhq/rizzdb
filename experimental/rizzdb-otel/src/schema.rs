@@ -11,16 +11,16 @@ use rizzdb::{Database, Result};
 pub fn ensure_schema(db: &Database) -> Result<()> {
     let statements = [
         "CREATE TABLE IF NOT EXISTS otel_spans (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             trace_id TEXT NOT NULL,
             span_id TEXT NOT NULL,
             parent_span_id TEXT NOT NULL,
             service TEXT NOT NULL,
             name TEXT NOT NULL,
             kind INT NOT NULL,
-            start_ns INT NOT NULL,
-            end_ns INT NOT NULL,
-            duration_us INT NOT NULL,
+            start_ns BIGINT NOT NULL,
+            end_ns BIGINT NOT NULL,
+            duration_us BIGINT NOT NULL,
             status_code INT NOT NULL,
             http_method TEXT NOT NULL,
             http_route TEXT NOT NULL,
@@ -30,8 +30,8 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             attributes_json TEXT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS otel_logs (
-            id INT PRIMARY KEY,
-            timestamp_ns INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            timestamp_ns BIGINT NOT NULL,
             service TEXT NOT NULL,
             severity_num INT NOT NULL,
             severity_text TEXT NOT NULL,
@@ -41,14 +41,14 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             attributes_json TEXT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS otel_metrics (
-            id INT PRIMARY KEY,
-            timestamp_ns INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            timestamp_ns BIGINT NOT NULL,
             service TEXT NOT NULL,
             name TEXT NOT NULL,
             metric_type TEXT NOT NULL,
             unit TEXT NOT NULL,
             value_f64 FLOAT NOT NULL,
-            count INT NOT NULL,
+            count BIGINT NOT NULL,
             attributes_json TEXT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE INDEX IF NOT EXISTS idx_otel_spans_time ON otel_spans USING ORDERED (start_ns)",

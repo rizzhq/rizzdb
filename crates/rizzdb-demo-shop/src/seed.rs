@@ -257,9 +257,9 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             id INT PRIMARY KEY,
             user_id INT NOT NULL,
             status TEXT NOT NULL,
-            total_cents INT NOT NULL,
+            total_cents BIGINT NOT NULL,
             week INT NOT NULL,
-            created_at_ms INT NOT NULL
+            created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS order_items (
             id INT PRIMARY KEY,
@@ -267,8 +267,8 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             product_id INT NOT NULL,
             category_id INT NOT NULL,
             qty INT NOT NULL,
-            unit_price_cents INT NOT NULL,
-            line_total_cents INT NOT NULL
+            unit_price_cents BIGINT NOT NULL,
+            line_total_cents BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS user_profiles (
             user_id INT PRIMARY KEY,
@@ -292,7 +292,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             delta_qty INT NOT NULL,
             reason TEXT NOT NULL,
             ref_order_id INT NOT NULL,
-            created_at_ms INT NOT NULL
+            created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS shipments (
             id INT PRIMARY KEY,
@@ -301,9 +301,9 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             carrier TEXT NOT NULL,
             tracking_no TEXT NOT NULL,
             status TEXT NOT NULL,
-            shipped_at_ms INT NOT NULL,
-            delivered_at_ms INT NOT NULL,
-            updated_at_ms INT NOT NULL
+            shipped_at_ms BIGINT NOT NULL,
+            delivered_at_ms BIGINT NOT NULL,
+            updated_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS order_events (
             id INT PRIMARY KEY,
@@ -312,7 +312,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             to_status TEXT NOT NULL,
             actor TEXT NOT NULL,
             note TEXT NOT NULL,
-            created_at_ms INT NOT NULL
+            created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS reviews (
             id INT PRIMARY KEY,
@@ -323,14 +323,14 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             body TEXT NOT NULL,
             verified_purchase BOOL NOT NULL,
             status TEXT NOT NULL,
-            created_at_ms INT NOT NULL
+            created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS cart_items (
             id INT PRIMARY KEY,
             user_id INT NOT NULL,
             product_id INT NOT NULL,
             qty INT NOT NULL,
-            updated_at_ms INT NOT NULL
+            updated_at_ms BIGINT NOT NULL
         )",
         "CREATE TABLE IF NOT EXISTS product_events (
             id INT PRIMARY KEY,
@@ -342,7 +342,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             product_id INT NOT NULL,
             order_id INT NOT NULL,
             detail_json TEXT NOT NULL,
-            created_at_ms INT NOT NULL
+            created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
     ];
     for ddl in tables {

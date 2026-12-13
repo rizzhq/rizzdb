@@ -483,7 +483,12 @@ impl<'e> Txn<'e> {
                     v if !def.columns[c.index()].data_type.admits(v) => {
                         Err(Error::TypeMismatch { column: *c })
                     }
-                    _ => Ok(()),
+                    v => {
+                        if let Some(&bound) = def.constraints.type_bounds.get(c) {
+                            bound.check_stored(v)?;
+                        }
+                        Ok(())
+                    }
                 }
             });
             Ok(values)
@@ -611,7 +616,11 @@ impl<'e> Txn<'e> {
                 v if !plan.def.columns[c.index()].data_type.admits(v) => {
                     return Err(Error::TypeMismatch { column: c });
                 }
-                _ => {}
+                v => {
+                    if let Some(&bound) = plan.def.constraints.type_bounds.get(&c) {
+                        bound.check_stored(v)?;
+                    }
+                }
             }
         }
         let mut values = current.values().to_vec();

@@ -112,6 +112,44 @@ INSERT INTO pg_nn_tbl VALUES (2, NULL);
 UPDATE pg_nn_tbl SET name = NULL WHERE id = 1;
 SELECT id, name FROM pg_nn_tbl ORDER BY id;
 
+-- Type bounds: SMALLINT, INT, VARCHAR(n), CHAR(n) enforcement and CAST semantics
+DROP TABLE IF EXISTS pg_bounds_tbl;
+CREATE TABLE pg_bounds_tbl (
+    id SMALLINT PRIMARY KEY,
+    n INT,
+    vc VARCHAR(4),
+    ch CHAR(3)
+);
+INSERT INTO pg_bounds_tbl VALUES (-32768, -2147483648, 'abcd  ', 'x');
+INSERT INTO pg_bounds_tbl VALUES (32767, 2147483647, 'ok', 'yz   ');
+-- @sqlstate
+INSERT INTO pg_bounds_tbl VALUES (32768, 1, 'ok', 'a');
+-- @sqlstate
+INSERT INTO pg_bounds_tbl VALUES (1, 2147483648, 'ok', 'a');
+-- @sqlstate
+INSERT INTO pg_bounds_tbl VALUES (1, 1, 'abcde', 'a');
+-- @sqlstate
+INSERT INTO pg_bounds_tbl VALUES (1, 1, 'ok', 'abcd');
+SELECT id, n, vc, ch FROM pg_bounds_tbl ORDER BY id;
+SELECT 'abcdef'::varchar(3), 'a'::char(4), 'abcdef'::char(4);
+
+-- Unified PostgreSQL identifier case-folding (unquoted folds to lowercase, quoted preserves case)
+DROP TABLE IF EXISTS pg_case_tbl;
+DROP TABLE IF EXISTS "PgMixedCase";
+CREATE TABLE Pg_Case_Tbl (Id INT PRIMARY KEY, Val TEXT);
+INSERT INTO PG_CASE_TBL (id, VAL) VALUES (1, 'ok');
+SELECT ID, val FROM pg_case_tbl;
+-- @sqlstate
+SELECT * FROM "Pg_Case_Tbl";
+-- @sqlstate
+SELECT "Id" FROM pg_case_tbl;
+CREATE TABLE "PgMixedCase" ("Col" INT PRIMARY KEY, col INT);
+INSERT INTO "PgMixedCase" ("Col", col) VALUES (10, 20);
+SELECT "Col", col, COL FROM "PgMixedCase";
+
+DROP TABLE "PgMixedCase";
+DROP TABLE pg_case_tbl;
+DROP TABLE pg_bounds_tbl;
 DROP TABLE pg_nn_tbl;
 DROP TABLE pg_unique_tbl;
 DROP TABLE pg_pk_tbl;
