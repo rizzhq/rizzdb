@@ -1400,10 +1400,15 @@ impl<'e> Txn<'e> {
         // Build the atomic `CatalogRecord` (all staged ops at one `cat_ts` and `cat_version`).
         let cat_ts = section.durable.meta().visible_ts.next();
         let cat_version = latest_ver.next();
-        let change = if staged.ops.len() == 1 {
-            staged.ops[0].clone()
-        } else {
+        let keep_batch = staged.ops.len() > 1
+            || matches!(
+                staged.ops.as_slice(),
+                [CatalogChange::CreateIndex(def)] if def.is_ordered() && def.is_unique()
+            );
+        let change = if keep_batch {
             CatalogChange::Batch(staged.ops.clone())
+        } else {
+            staged.ops[0].clone()
         };
         let cat_rec = CatalogRecord {
             commit_ts: cat_ts,

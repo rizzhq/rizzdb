@@ -1955,16 +1955,18 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
     }
     db.insert_rows("big", rows).unwrap();
 
-    // Heavy 225M-pair streaming cross-join must be interrupted promptly by statement_timeout.
+    // Heavy 225M-pair cross-join (zero matching rows -> O(1) output memory) must be interrupted
+    // promptly by statement_timeout with QueryCancelled.
     let err = db
-        .query("SELECT COUNT(*) FROM big a CROSS JOIN big b")
+        .query("SELECT COUNT(*) FROM big a CROSS JOIN big b WHERE a.id + b.id < 0")
         .unwrap_err();
     assert!(
         matches!(err, rizzdb::Error::QueryCancelled { .. }),
         "expected QueryCancelled on cross-join statement_timeout, got {err:?}"
     );
 
-    // Skewed 225M-pair streaming equi-join (hash join inner match loop) must also abort on timeout.
+    // Skewed 225M-pair streaming equi-join (hash join inner match loop, streamed in bounded
+    // chunks into COUNT(*)) must also abort promptly on timeout.
     let err_eq = db
         .query("SELECT COUNT(*) FROM big a INNER JOIN big b ON a.k = b.k")
         .unwrap_err();
