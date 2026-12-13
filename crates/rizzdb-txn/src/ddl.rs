@@ -36,6 +36,38 @@ impl EngineInner {
         previous
     }
 
+    /// Enters the drained DDL commit section, rejecting poisoned or closed engines inside the
+    /// section so no DDL record can append to a sealed WAL (`ADR-0039`).
+    pub(crate) fn ddl_section(&self) -> Result<crate::CommitGuard<'_>> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        self.close.check()?;
+        Ok(section)
+    }
+
+    /// Removes a dropped FTS index from memory and, while the engine is open, deletes its sidecar
+    /// files under [`CloseState::gate`](crate::close::CloseState) so sidecar I/O cannot race
+    /// `Engine::close()`.
+    pub(crate) fn remove_fts_index(&self, id: IndexId) {
+        let gate = self.close.enter().ok();
+        self.fts
+            .remove_index(id, gate.as_ref().map(|_| self.vfs.as_ref()));
+    }
+
+    /// Removes a dropped JSON bitmap index from memory and, while the engine is open, deletes its
+    /// sidecar files under [`CloseState::gate`](crate::close::CloseState) so sidecar I/O cannot
+    /// race `Engine::close()`.
+    pub(crate) fn remove_jbm_index(&self, id: IndexId) {
+        let gate = self.close.enter().ok();
+        self.json_bitmaps
+            .remove_index(id, gate.as_ref().map(|_| self.vfs.as_ref()));
+    }
+
     /// Appends a DDL record durably in a drained section (append and sync: DDL drains, ADR
     /// 0023 scope), then lets the watermarks follow the WAL. An unknown outcome poisons.
     pub(crate) fn ddl_append(
@@ -44,6 +76,7 @@ impl EngineInner {
         record: &Record,
         what: &str,
     ) -> Result<()> {
+        self.close.check()?;
         match section.durable.commit(record) {
             Ok(()) => {
                 self.note_durable_append(section, record.commit_ts());
@@ -125,13 +158,7 @@ impl EngineInner {
         unique_indexes: Vec<(String, Vec<ColumnId>)>,
         if_not_exists: bool,
     ) -> Result<Option<(TableId, Timestamp)>> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let mut constraints = constraints;
         // The section's snapshot for the id, version and name checks (stable: DDL drains).
         let (def, index_defs, version) = {
@@ -439,13 +466,7 @@ impl EngineInner {
         table: TableId,
         change: rizzdb_core::SchemaChange,
     ) -> Result<(TableDef, Timestamp)> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version, table_handle) =
             {
@@ -560,13 +581,7 @@ impl EngineInner {
         table: TableId,
         columns: &[BitmapColumn],
     ) -> Result<(IndexId, Timestamp)> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let (def, version, default) =
             {
                 let store = section.catalog.clone();
@@ -736,13 +751,7 @@ impl EngineInner {
         unique: bool,
         empty: bool,
     ) -> Result<(IndexDef, TableDef, Timestamp)> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version, handle, table_def) =
             {
@@ -860,13 +869,7 @@ impl EngineInner {
     ///
     /// `UnknownIndex` (also once dropped), `Poisoned`, `CommitOutcomeUnknown`.
     pub(crate) fn index_ready(&self, i: IndexId) -> Result<Timestamp> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let (version, table_id) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
@@ -924,13 +927,7 @@ impl EngineInner {
     ///
     /// Returns `Ok(None)` if the index was concurrently dropped, marked ready, or already failed.
     pub(crate) fn index_failed(&self, i: IndexId, err: Error) -> Result<Option<Timestamp>> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let (version, table_id, table) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
@@ -1024,13 +1021,7 @@ impl EngineInner {
         auto_failure: Option<Error>,
     ) -> Result<Timestamp> {
         let rep = RepId::Index(i);
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let (version, table_id, change, ordered) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
@@ -1126,8 +1117,8 @@ impl EngineInner {
         }
         self.remove_rep(rep);
         self.end_dropped_build(i);
-        self.fts.remove_index(i, self.vfs.as_ref());
-        self.json_bitmaps.remove_index(i, self.vfs.as_ref());
+        self.remove_fts_index(i);
+        self.remove_jbm_index(i);
         self.reconcile_memory_budget();
         self.lsm_env.progress.bump();
         Ok(commit_ts)
@@ -1143,13 +1134,7 @@ impl EngineInner {
     ///
     /// `UnknownTable` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
     pub fn drop_table(&self, table: TableId) -> Result<Timestamp> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
         let (old_table_handle, old_indexes) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
@@ -1277,9 +1262,8 @@ impl EngineInner {
             }
             self.remove_rep(RepId::Index(old_idx.id));
             self.end_dropped_build(old_idx.id);
-            self.fts.remove_index(old_idx.id, self.vfs.as_ref());
-            self.json_bitmaps
-                .remove_index(old_idx.id, self.vfs.as_ref());
+            self.remove_fts_index(old_idx.id);
+            self.remove_jbm_index(old_idx.id);
         }
         self.lsm_env.progress.bump();
         self.reap_dropped_tables();
@@ -1309,7 +1293,7 @@ impl EngineInner {
         let Some(mut section) = self.committer_section() else {
             return;
         };
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.poisoned.load(Ordering::Acquire) || self.close.is_closed() {
             return;
         }
         // Re-read the version horizon inside the drained section after `visible_ts` is stable.
@@ -1403,13 +1387,7 @@ impl EngineInner {
             }
         };
 
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
+        let mut section = self.ddl_section()?;
 
         // Snapshot old table, old live indexes, and build remapped new table + new indexes.
         let (old_table_handle, old_indexes, new_def, new_indexes) = {
@@ -1798,9 +1776,8 @@ impl EngineInner {
             }
             self.remove_rep(RepId::Index(old_idx.id));
             self.end_dropped_build(old_idx.id);
-            self.fts.remove_index(old_idx.id, self.vfs.as_ref());
-            self.json_bitmaps
-                .remove_index(old_idx.id, self.vfs.as_ref());
+            self.remove_fts_index(old_idx.id);
+            self.remove_jbm_index(old_idx.id);
         }
         // Start background tasks for recreated bitmap indexes and new LSM table.
         for (id, _) in &new_bitmap_reps {

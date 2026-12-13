@@ -439,7 +439,7 @@ impl MergeCursor {
                 }
             }
         }
-        Ok(Self::from_sources(sources))
+        Self::from_sources(sources)
     }
 
     /// A merge of `mems` and the runs of `levels` that may hold an entry starting with `prefix`
@@ -472,7 +472,7 @@ impl MergeCursor {
                 sources.push(Source::Level(LevelCursor::new(runs, from)?));
             }
         }
-        Ok(Self::from_sources(sources))
+        Self::from_sources(sources)
     }
 
     /// A merge of single runs (newest first, e.g. level-0 inputs) followed by sorted levels
@@ -500,23 +500,23 @@ impl MergeCursor {
                 )?));
             }
         }
-        Ok(Self::from_sources(sources))
+        Self::from_sources(sources)
     }
 
-    fn from_sources(sources: Vec<Source>) -> Self {
+    fn from_sources(sources: Vec<Source>) -> Result<Self> {
         let mut m = Self {
             sources,
             min: None,
             read: 0,
         };
-        m.find_min();
-        m
+        m.find_min()?;
+        Ok(m)
     }
 
-    fn find_min(&mut self) {
+    fn find_min(&mut self) -> Result<()> {
         if self.sources.len() == 1 {
             self.min = self.sources[0].entry().map(|_| 0);
-            return;
+            return Ok(());
         }
         let mut min: Option<(usize, EntryRef<'_>)> = None;
         for (s, src) in self.sources.iter().enumerate() {
@@ -525,8 +525,18 @@ impl MergeCursor {
                 None => true,
                 Some((_, m)) => {
                     let order = entry_cmp((e.key, e.ts), (m.key, m.ts));
-                    // Equal (key, ts) in two sources breaks the source order invariant.
-                    debug_assert_ne!(order, Ordering::Equal, "one (key, ts) in two sources");
+                    // Equal (key, ts) in two sources breaks the source order invariant and would
+                    // otherwise feed duplicate (key, ts) entries into compaction in release builds.
+                    if order == Ordering::Equal {
+                        return Err(rizzdb_core::Error::StorageCorrupted {
+                            file: "merge".to_owned(),
+                            offset: 0,
+                            reason: format!(
+                                "duplicate (key, ts) at ts {} across overlapping sources",
+                                e.ts.get()
+                            ),
+                        });
+                    }
                     order == Ordering::Less
                 }
             };
@@ -535,6 +545,7 @@ impl MergeCursor {
             }
         }
         self.min = min.map(|(s, _)| s);
+        Ok(())
     }
 
     /// The current entry, `None` at the end.
@@ -551,7 +562,7 @@ impl MergeCursor {
         if let Some(s) = self.min {
             self.sources[s].advance()?;
             self.read += 1;
-            self.find_min();
+            self.find_min()?;
         }
         Ok(())
     }
@@ -657,7 +668,7 @@ impl MergeCursor {
                 }
             }
         }
-        Ok(Self::from_sources(sources))
+        Self::from_sources(sources)
     }
 
     /// Like [`MergeCursor::next_key_into`], evaluating `pred` on the newest visible put before

@@ -570,10 +570,13 @@ impl ValueChunk {
                         .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
                         .ok_or_else(|| "G14: JsonShredded chunk_len truncated".to_owned())?;
                     at += 4;
-                    let chunk_bytes = body
-                        .get(at..at + chunk_len)
+                    let chunk_end = at
+                        .checked_add(chunk_len)
                         .ok_or_else(|| "G14: JsonShredded subcolumn truncated".to_owned())?;
-                    at += chunk_len;
+                    let chunk_bytes = body
+                        .get(at..chunk_end)
+                        .ok_or_else(|| "G14: JsonShredded subcolumn truncated".to_owned())?;
+                    at = chunk_end;
                     let chunk = ValueChunk::structural(
                         Arc::from(chunk_bytes),
                         ColumnSpec {
@@ -597,10 +600,13 @@ impl ValueChunk {
                 let residual = if residual_len == 0 {
                     None
                 } else {
-                    let res_bytes = body
-                        .get(at..at + residual_len)
+                    let res_end = at
+                        .checked_add(residual_len)
                         .ok_or_else(|| "G14: JsonShredded residual truncated".to_owned())?;
-                    at += residual_len;
+                    let res_bytes = body
+                        .get(at..res_end)
+                        .ok_or_else(|| "G14: JsonShredded residual truncated".to_owned())?;
+                    at = res_end;
                     if res_bytes.first() == Some(&(Encoding::JsonShredded as u8)) {
                         return Err("G6: JsonShredded residual cannot be JsonShredded".to_owned());
                     }

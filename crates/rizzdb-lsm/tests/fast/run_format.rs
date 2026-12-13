@@ -1024,3 +1024,125 @@ fn footer_offset_overflow_is_rejected_without_panic() {
         );
     }
 }
+
+/// Forged `.run` timestamps outside `[props.min_ts, props.max_ts]` are rejected cleanly at open
+/// (index `last_ts`) and at block decode (`decode_block` and `decode_row_block_into`), and
+/// overlapping runs carrying a duplicate `(key, ts)` return `StorageCorrupted` during merge /
+/// compaction instead of panicking in release builds.
+#[test]
+fn run_rejects_forged_entry_timestamps_and_merge_rejects_duplicate_key_ts() {
+    use rizzdb_lsm::{Compaction, CompactionConfig, MergeCursor};
+
+    // 1. Single-block row run where entry 0 has ts=500 and entry 1 (last_ts) has ts=100.
+    // Recrafting `props.max_ts = 200` leaves `index.last_ts = 100` inside `[100, 200]`, so open
+    // passes and block decode must catch entry 0's forged ts=500.
+    let entries = vec![
+        (row_key(1).to_vec(), 500, Some(RunValue::Row(row(1, "hi")))),
+        (row_key(2).to_vec(), 100, Some(RunValue::Row(row(2, "lo")))),
+    ];
+    let vfs = SimVfs::new(71);
+    let run = write(&vfs, 5, Tree::Rows, &entries, 64 * 1024);
+    let data = content(&vfs);
+
+    // Case 1a: `index.last_ts` outside `[props.min_ts, props.max_ts]` rejected at open.
+    let (bad_open_data, mut bad_open_run) = recraft(&data, &run, |_, props| {
+        props.min_ts = Timestamp::new(200);
+        props.max_ts = Timestamp::new(500);
+    });
+    bad_open_run.min_ts = Timestamp::new(200);
+    bad_open_run.max_ts = Timestamp::new(500);
+    let err = RunHandle::open(
+        &with_content(&bad_open_data),
+        &bad_open_run,
+        Tree::Rows,
+        TABLE,
+    )
+    .unwrap_err();
+    assert!(
+        reason(&err).contains("outside properties"),
+        "expected index last_ts corruption at open, got {err:?}"
+    );
+
+    // Case 1b: interior entry `ts=500 > props.max_ts=200` rejected in both `decode_block` and
+    // `decode_row_block_into`.
+    let (bad_block_data, mut bad_block_run) = recraft(&data, &run, |_, props| {
+        props.min_ts = Timestamp::new(100);
+        props.max_ts = Timestamp::new(200);
+    });
+    bad_block_run.min_ts = Timestamp::new(100);
+    bad_block_run.max_ts = Timestamp::new(200);
+    let h = Arc::new(
+        RunHandle::open(
+            &with_content(&bad_block_data),
+            &bad_block_run,
+            Tree::Rows,
+            TABLE,
+        )
+        .unwrap(),
+    );
+    let err = h.read_block(0).unwrap_err();
+    assert!(
+        reason(&err).contains("outside run [min_ts, max_ts]"),
+        "expected decode_block timestamp bound error, got {err:?}"
+    );
+    let mut span = Vec::new();
+    let ranges = h.read_block_span(0, 1 << 20, &mut span).unwrap();
+    let mut scratch = rizzdb_lsm::run::RowBlockScratch::default();
+    let err = h
+        .decode_row_block_into(0, &span[ranges[0].clone()], &mut scratch)
+        .unwrap_err();
+    assert!(
+        reason(&err).contains("outside run [min_ts, max_ts]"),
+        "expected decode_row_block_into timestamp bound error, got {err:?}"
+    );
+
+    // 2. Two overlapping runs across L0 (`[50, 60]`) and L1 (`[40, 50]`) sharing the exact same
+    // `(key, ts=50)` with `ts > horizon`: `Levels::new` accepts non-decreasing level ranges, so
+    // `MergeCursor::over_runs` and `Compaction::step` must return `StorageCorrupted` rather than
+    // panicking in `RunWriter::push_any`.
+    let l0_entries = vec![
+        (row_key(10).to_vec(), 60, Some(RunValue::Row(row(10, "a")))),
+        (
+            row_key(10).to_vec(),
+            50,
+            Some(RunValue::Row(row(10, "dup"))),
+        ),
+    ];
+    let l1_entries = vec![
+        (
+            row_key(10).to_vec(),
+            50,
+            Some(RunValue::Row(row(10, "dup"))),
+        ),
+        (row_key(10).to_vec(), 40, Some(RunValue::Row(row(10, "b")))),
+    ];
+    let vfs2 = SimVfs::new(72);
+    let r1 = write(&vfs2, 10, Tree::Rows, &l0_entries, 4096);
+    let r2 = write(&vfs2, 11, Tree::Rows, &l1_entries, 4096);
+    let h1 = Arc::new(RunHandle::open(&vfs2, &r1, Tree::Rows, TABLE).unwrap());
+    let h2 = Arc::new(RunHandle::open(&vfs2, &r2, Tree::Rows, TABLE).unwrap());
+    let mut mc = MergeCursor::over_runs(std::slice::from_ref(&h1), &[vec![h2.clone()]]).unwrap();
+    // Entry 0 is (k10, ts=60); advancing exposes duplicate (k10, ts=50) in both L0 and L1.
+    let err = mc.advance().unwrap_err();
+    assert!(
+        matches!(err, Error::StorageCorrupted { .. }),
+        "expected StorageCorrupted from MergeCursor on duplicate (key, ts), got {err:?}"
+    );
+    let mut vecs: Vec<Vec<Arc<RunHandle>>> = vec![Vec::new(); rizzdb_lsm::LEVELS];
+    vecs[0] = vec![h1];
+    vecs[1] = vec![h2];
+    let levels = rizzdb_lsm::Levels::new(Tree::Rows, TABLE, vecs).unwrap();
+    let plan = rizzdb_lsm::Picker::level0(&levels, Timestamp::new(10)).unwrap();
+    let mut comp = Compaction::new(plan, &CompactionConfig::default());
+    let mut next_id = 20u64;
+    let err = comp
+        .step(&vfs2, &mut || {
+            next_id += 1;
+            Ok(FileId(next_id))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::StorageCorrupted { .. }),
+        "expected StorageCorrupted from Compaction on duplicate (key, ts), got {err:?}"
+    );
+}

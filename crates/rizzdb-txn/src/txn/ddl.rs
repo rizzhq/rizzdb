@@ -29,7 +29,7 @@ use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, Lifec
 use crate::open::lsm_unsupported;
 use crate::ordered::ordered_of_table;
 use crate::table::Table;
-use crate::{EngineInner, RepId, RowStorage, anatomy, index};
+use crate::{EngineInner, RepId, RowStorage, index};
 use rizzdb_base::sync::{Ordering, write};
 
 use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
@@ -552,30 +552,125 @@ impl<'e> Txn<'e> {
         };
 
         // For ordered indexes, validate key length bounds (and uniqueness when unique) over all
-        // visible rows (committed snapshot overlaid with uncommitted writes in this transaction).
+        // visible rows (committed snapshot overlaid with uncommitted writes in this transaction)
+        // by streaming only the indexed columns in bounded chunks rather than materializing the
+        // full table in memory.
         let mut committed_unique_tuples: Vec<(Key, RowId)> = Vec::new();
         if idx_def.is_ordered() {
             let ix = OrderedIx::new(&idx_def, &table_def);
             if idx_def.is_unique() || ix.has_variable_key_column() {
-                let visible = self.scan(table)?;
+                let unique_budget = usize::try_from(
+                    self.engine
+                        .config
+                        .lsm
+                        .write_buffer_bytes()
+                        .min(64 * 1024 * 1024),
+                )
+                .unwrap_or(64 * 1024 * 1024);
+                let mut unique_used: usize = 0;
                 let mut seen: HashSet<Key> = HashSet::new();
-                for (rid, row) in visible {
-                    ix.check_row_key_len(&table_def, &row)?;
+
+                if !is_created_in_txn {
+                    let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(ix.columns().len());
+                    let mut pos_to_col: Vec<usize> = Vec::with_capacity(ix.columns().len());
+                    for &c in ix.columns() {
+                        if let Some(pos) = unique_cols.iter().position(|&u| u == c) {
+                            pos_to_col.push(pos);
+                        } else {
+                            pos_to_col.push(unique_cols.len());
+                            unique_cols.push(c);
+                        }
+                    }
+                    let reader = self.reader_of(table);
+                    let mut cursor = reader.scan(
+                        self.snapshot.read_ts,
+                        crate::RowIdRange::all(),
+                        crate::table::Projection::Columns {
+                            def: &table_def,
+                            columns: &unique_cols,
+                        },
+                        &[],
+                    )?;
+                    let batch_size = self.engine.work_batch().max(1_024);
+                    let mut tuple: Vec<Value> = Vec::with_capacity(ix.columns().len());
+                    loop {
+                        let chunk = cursor.next_chunk(batch_size)?;
+                        let batch = chunk
+                            .fetched
+                            .into_batch()
+                            .expect("a projected scan returns a batch");
+                        for (j, &rid) in batch.row_ids.iter().enumerate() {
+                            if self.writes.contains_key(&(table, rid)) {
+                                continue;
+                            }
+                            tuple.clear();
+                            for &col_idx in &pos_to_col {
+                                tuple.push(batch.columns[col_idx].get(j));
+                            }
+                            if ix.has_variable_key_column() {
+                                Key::check_index_entry_len(ix.cols(), &tuple)?;
+                            }
+                            if !idx_def.is_unique()
+                                || tuple.iter().any(|v| matches!(v, Value::Null))
+                            {
+                                continue;
+                            }
+                            let prefix = Key::encode_index_prefix(ix.cols(), &tuple)
+                                .expect("a checked row encodes");
+                            let entry_bytes = prefix.as_bytes().len().saturating_mul(2) + 128;
+                            unique_used = unique_used.saturating_add(entry_bytes);
+                            if unique_used > unique_budget {
+                                return Err(Error::MemoryBudgetExceeded {
+                                    used: unique_used,
+                                    budget: unique_budget,
+                                });
+                            }
+                            if !seen.insert(prefix.clone()) {
+                                return Err(Error::UniqueViolation {
+                                    table,
+                                    index: idx_def.id,
+                                });
+                            }
+                            committed_unique_tuples.push((prefix, rid));
+                        }
+                        if !chunk.more {
+                            break;
+                        }
+                    }
+                }
+
+                for ((_, _), op) in self
+                    .writes
+                    .range((table, RowId::new(0))..)
+                    .take_while(|((wt, _), _)| *wt == table)
+                {
+                    let row = match op {
+                        WriteOp::Insert(row)
+                        | WriteOp::Update(row, _)
+                        | WriteOp::Patch(row, ..) => row,
+                        WriteOp::Delete(..) => continue,
+                    };
+                    ix.check_row_key_len(&table_def, row)?;
                     if !idx_def.is_unique() {
                         continue;
                     }
-                    let (prefix, null) = ix.prefix(&table_def, &row);
+                    let (prefix, null) = ix.prefix(&table_def, row);
                     if null {
                         continue;
                     }
-                    if !seen.insert(prefix.clone()) {
+                    let entry_bytes = prefix.as_bytes().len() + 64;
+                    unique_used = unique_used.saturating_add(entry_bytes);
+                    if unique_used > unique_budget {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: unique_used,
+                            budget: unique_budget,
+                        });
+                    }
+                    if !seen.insert(prefix) {
                         return Err(Error::UniqueViolation {
                             table,
                             index: idx_def.id,
                         });
-                    }
-                    if !is_created_in_txn && !self.writes.contains_key(&(table, rid)) {
-                        committed_unique_tuples.push((prefix, rid));
                     }
                 }
             }
@@ -674,14 +769,17 @@ impl<'e> Txn<'e> {
         }
         let mut added_unique_table = None;
         let mut added_unique_index = None;
-        if !is_created_in_txn && idx_def.is_ordered() && idx_def.is_unique() {
-            if s.unique_index_tables.insert(table) {
-                added_unique_table = Some(table);
-            }
-            if !committed_unique_tuples.is_empty() {
-                added_unique_index = Some(idx_def.id);
-                for (prefix, owner) in committed_unique_tuples {
-                    s.staged_unique_existing.insert((idx_def.id, prefix), owner);
+        if !is_created_in_txn && idx_def.is_ordered() {
+            let ix = OrderedIx::new(&idx_def, &table_def);
+            if idx_def.is_unique() || ix.has_variable_key_column() {
+                if s.unique_index_tables.insert(table) {
+                    added_unique_table = Some(table);
+                }
+                if idx_def.is_unique() && !committed_unique_tuples.is_empty() {
+                    added_unique_index = Some(idx_def.id);
+                    for (prefix, owner) in committed_unique_tuples {
+                        s.staged_unique_existing.insert((idx_def.id, prefix), owner);
+                    }
                 }
             }
         }
@@ -1206,16 +1304,10 @@ impl<'e> Txn<'e> {
             }
         };
 
-        let Some(mut section) = engine.committer_section() else {
-            return (Err(Error::Poisoned), None);
+        let mut section = match engine.ddl_section() {
+            Ok(s) => s,
+            Err(e) => return (Err(e), None),
         };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if engine.poisoned.load(Ordering::Acquire) {
-            return (Err(Error::Poisoned), None);
-        }
-        if let Err(e) = engine.close.check() {
-            return (Err(e), None);
-        }
         let trace = CommitTrace {
             assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
             visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
@@ -1743,12 +1835,10 @@ impl<'e> Txn<'e> {
             engine.remove_rep(RepId::Index(old_idx.id));
             engine.end_dropped_build(old_idx.id);
             if matches!(old_idx.kind, IndexKind::Fulltext { .. }) {
-                engine.fts.remove_index(old_idx.id, engine.vfs.as_ref());
+                engine.remove_fts_index(old_idx.id);
             }
             if matches!(old_idx.kind, IndexKind::JsonBitmap { .. }) {
-                engine
-                    .json_bitmaps
-                    .remove_index(old_idx.id, engine.vfs.as_ref());
+                engine.remove_jbm_index(old_idx.id);
             }
         }
         if had_dropped_tables {
@@ -1773,59 +1863,37 @@ impl<'e> Txn<'e> {
         }
 
         // Register ALL pending ordered builds before waiting on any of them so no build is
-        // orphaned even if an earlier FTS/JsonBitmap/ordered step returns an error.
+        // orphaned even if an earlier FTS/JsonBitmap/ordered step hits a transient error.
         for (idx_def, table_def) in &pending_ordered_builds {
             engine.register_build(idx_def, table_def, cat_ts);
         }
 
-        // Complete ALL FTS / JsonBitmap builds synchronously while `build_pin` holds `final_ts`,
-        // ensuring every registered `Building` slot is either published or removed on failure.
-        let mut first_build_err: Option<Error> = None;
+        // Complete ALL FTS / JsonBitmap builds synchronously while `build_pin` holds `final_ts`.
+        // The catalog and DML records are already durably committed and published at `final_ts`,
+        // so post-commit catch-up degrades cleanly to in-memory or scan-fallback rather than
+        // detaching committed indexes or falsely reporting commit failure.
         for (idx_id, table_id, columns, live) in pending_fts_builds {
-            if let Err(e) =
-                engine.finish_staged_fts_build(idx_id, table_id, &columns, final_ts, &live)
-            {
-                engine.fts.remove_index(idx_id, engine.vfs.as_ref());
-                if first_build_err.is_none() {
-                    first_build_err = Some(e);
-                }
-            }
+            let _ = engine.finish_staged_fts_build(idx_id, table_id, &columns, final_ts, &live);
         }
         for (idx_id, table_id, column, live) in pending_jbm_builds {
-            if let Err(e) =
-                engine.finish_staged_jbm_build(idx_id, table_id, column, final_ts, &live)
-            {
-                engine
-                    .json_bitmaps
-                    .remove_index(idx_id, engine.vfs.as_ref());
-                if first_build_err.is_none() {
-                    first_build_err = Some(e);
-                }
-            }
+            let _ = engine.finish_staged_jbm_build(idx_id, table_id, column, final_ts, &live);
         }
         drop(build_pin);
 
         // Wait synchronously for ordered builds when this thread or a worker pool can advance
-        // them (avoiding deadlock under single-threaded deterministic test executors).
+        // them (avoiding deadlock under single-threaded deterministic test executors). Because
+        // the transaction has already durably committed and published `final_ts`, never turn a
+        // post-commit wait error (e.g. concurrent `Engine::close()`) into a definite commit error.
         if can_help_ordered {
             for (idx_def, _) in &pending_ordered_builds {
                 loop {
                     match engine.wait_index_ready(idx_def.id, Duration::from_millis(50)) {
                         Ok(_) => break,
                         Err(Error::NotCovered { .. }) => continue,
-                        Err(e) => {
-                            if first_build_err.is_none() {
-                                first_build_err = Some(e);
-                            }
-                            break;
-                        }
+                        Err(_) => break,
                     }
                 }
             }
-        }
-
-        if let Some(e) = first_build_err {
-            return (Err(e), Some(trace));
         }
 
         // `self.pin` drops here, after all index builds have completed.

@@ -348,9 +348,11 @@ impl EngineInner {
             BuildStepAction::Done(step, failure) => (step, failure),
             BuildStepAction::DropWithFailure(e) => {
                 if let Err(ddl_err) = self.drop_index_with_failure(i, Some(e))
-                    && !matches!(ddl_err, Error::UnknownIndex { .. })
+                    && !matches!(ddl_err, Error::UnknownIndex { .. } | Error::Closed)
                 {
                     self.record_build_failure(i, ddl_err);
+                    self.end_build(i);
+                } else if self.close.is_closed() {
                     self.end_build(i);
                 }
                 (Step::Done, None)
@@ -361,7 +363,9 @@ impl EngineInner {
                 Err(e) => (Step::Idle, Some(e)),
             },
             BuildStepAction::MarkFailed(e) => {
-                if let Err(ddl_err) = self.index_failed(i, e) {
+                if let Err(ddl_err) = self.index_failed(i, e)
+                    && !matches!(ddl_err, Error::Closed)
+                {
                     self.record_build_failure(i, ddl_err);
                 }
                 self.end_build(i);
@@ -754,9 +758,7 @@ impl EngineInner {
                 // ADR-0030 decision 4: an O(1) hold of the commit section sets the flag and
                 // notes `F`, the last assigned commit timestamp. Every commit validated after
                 // it sees the flag; every one up to `F` is in a snapshot at `F`.
-                let Some(section) = self.committer_section() else {
-                    return Err(Error::Poisoned);
-                };
+                let section = self.ddl_section()?;
                 // Review of 8, 7b, 9 (L2): a drop is a section too; one before this hold ends
                 // the build here.
                 if section

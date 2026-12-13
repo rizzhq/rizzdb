@@ -182,3 +182,190 @@ fn close_finishes_a_compaction_in_progress_and_reopen_finds_no_orphaned_output()
     assert_eq!(e.begin().scan(t).unwrap().len(), 6_000);
     e.close().unwrap();
 }
+
+/// Once `Engine::close` starts, concurrent auto-commit DDL and FTS/JSON-bitmap index creation
+/// either finish before WAL seal or fail with `Error::Closed` — never appending to a sealed WAL
+/// segment or racing `.fts`/`.jbm` sidecar persistence during shutdown.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn post_close_ddl_and_sidecar_ops_return_closed_and_keep_wal_clean() {
+    use std::sync::Barrier;
+
+    let events = Arc::new(Events::default());
+    let vfs = SimVfs::new(91);
+    let e = Arc::new(Engine::create(Arc::new(vfs.clone()), config(&events)).unwrap());
+    let (base_t, _) = e
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "meta".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    {
+        let mut tx = e.begin();
+        tx.insert(
+            base_t,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::Text("rust storage engine".into()),
+                Value::Json(rizzdb_core::Json::parse(r#"{"kind":"db"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let e1 = Arc::clone(&e);
+    let b1 = Arc::clone(&barrier);
+    let t_ddl = std::thread::spawn(move || {
+        b1.wait();
+        for i in 0..8 {
+            let res = e1.create_table(TableDefInput {
+                name: format!("race_tbl_{i}"),
+                columns: vec![ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                }],
+                primary_key: vec![ColumnId::ZERO],
+            });
+            if let Err(err) = res {
+                assert_eq!(err, Error::Closed, "unexpected DDL error during close");
+                break;
+            }
+        }
+    });
+    let e2 = Arc::clone(&e);
+    let b2 = Arc::clone(&barrier);
+    let t_fts = std::thread::spawn(move || {
+        b2.wait();
+        if let Err(err) = e2.create_fulltext_index("race_fts", base_t, vec![ColumnId::new(1)]) {
+            assert_eq!(err, Error::Closed, "unexpected FTS error during close");
+        }
+    });
+    let e3 = Arc::clone(&e);
+    let b3 = Arc::clone(&barrier);
+    let t_jbm = std::thread::spawn(move || {
+        b3.wait();
+        if let Err(err) = e3.create_json_bitmap_index("race_jbm", base_t, ColumnId::new(2)) {
+            assert_eq!(err, Error::Closed, "unexpected JBM error during close");
+        }
+    });
+
+    barrier.wait();
+    // Shut down concurrently with the DDL workers, then verify every post-close DDL rejects with
+    // `Error::Closed` and does not touch the sealed WAL.
+    let close_res = e.close_shared();
+    t_ddl.join().unwrap();
+    t_fts.join().unwrap();
+    t_jbm.join().unwrap();
+    close_res.unwrap();
+
+    assert_eq!(e.create_table(items()), Err(Error::Closed));
+    assert_eq!(
+        e.create_ordered_index("post_close_idx", base_t, vec![ColumnId::new(1)], false),
+        Err(Error::Closed)
+    );
+    assert_eq!(
+        e.create_fulltext_index("post_close_fts", base_t, vec![ColumnId::new(1)]),
+        Err(Error::Closed)
+    );
+    assert_eq!(
+        e.create_json_bitmap_index("post_close_jbm", base_t, ColumnId::new(2)),
+        Err(Error::Closed)
+    );
+    assert_eq!(e.drop_table(base_t), Err(Error::Closed));
+    drop(e);
+
+    // Reopening from the same VFS must recover cleanly with zero WAL corruption or torn frames.
+    let reopened = Engine::open(Arc::new(vfs), config(&events)).unwrap();
+    assert_eq!(reopened.begin().scan(base_t).unwrap().len(), 1);
+    reopened.close().unwrap();
+}
+
+/// A transient VFS write error while persisting a new `.fts` sidecar after WAL commit must keep
+/// the committed fulltext index live and searchable in memory (and persist cleanly on close)
+/// rather than detaching it with `remove_index`.
+#[test]
+fn fts_transient_disk_persist_error_keeps_committed_index_live_and_searchable() {
+    let events = Arc::new(Events::default());
+    let vfs = SimVfs::new(92);
+    let e = Engine::create(Arc::new(vfs.clone()), config(&events)).unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "articles".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "title".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    {
+        let mut tx = e.begin();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::Text("mvcc snapshot isolation".into()),
+            ]),
+        )
+        .unwrap();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(2),
+                Value::Text("lsm compaction tuning".into()),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Fail `.fts` sidecar syncs during creation; WAL commit still succeeds and the FTS index must
+    // stay live via the in-memory fallback instead of being detached.
+    vfs.fail_syncs_matching("fts-");
+    let (_, _) = e
+        .create_fulltext_index("articles_fts", t, vec![ColumnId::new(1)])
+        .unwrap();
+    let hits = e.fts_search("articles_fts", "compaction", 10).unwrap();
+    assert_eq!(hits.rows.len(), 1);
+    assert_eq!(hits.rows[0].1.values()[0], Value::Int64(2));
+
+    // Clear the transient fault, close cleanly (persisting the dirty FTS index), and verify after
+    // reopen.
+    vfs.clear_faults();
+    e.close().unwrap();
+    let reopened = Engine::open(Arc::new(vfs), config(&events)).unwrap();
+    let hits = reopened
+        .fts_search("articles_fts", "compaction", 10)
+        .unwrap();
+    assert_eq!(hits.rows.len(), 1);
+    assert_eq!(hits.rows[0].1.values()[0], Value::Int64(2));
+    reopened.close().unwrap();
+}
