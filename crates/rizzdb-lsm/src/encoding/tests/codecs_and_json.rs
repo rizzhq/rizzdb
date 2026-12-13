@@ -1347,3 +1347,143 @@ fn plain_ends_wrapping_offset_rejected() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn json_shredded_decompression_bomb_bounded_and_dict_text_always_shares_arcs() {
+    use rizzdb_core::ColumnVec;
+
+    // 1. Crafted `Encoding::JsonShredded` decompression bomb: a 1-entry DictText subcolumn
+    //    holding a 1 MiB string across 100 rows (~1 MiB encoded, 100 MiB reconstructed > 64 MiB
+    //    MAX_DECOMPRESSED_BYTES) must be rejected cleanly by `decode_range`, `gather`, and
+    //    `full` (with residual) without amplifying memory.
+    let n = 100usize;
+    let big_str = "x".repeat(1 << 20);
+    let mut sub_bytes = Vec::with_capacity(big_str.len() + 64);
+    sub_bytes.push(Encoding::Dict as u8);
+    sub_bytes.push(0u8); // nulls = 0
+    sub_bytes.extend_from_slice(&1u32.to_le_bytes()); // k = 1
+    put_for_u64(&[0u64, big_str.len() as u64], &mut sub_bytes);
+    sub_bytes.extend_from_slice(big_str.as_bytes());
+    sub_bytes.push(0u8); // code width = 0 (all n rows point to dict entry 0)
+    let sub_crc = rizzdb_log::crc32c(&sub_bytes);
+    sub_bytes.extend_from_slice(&sub_crc.to_le_bytes());
+    let sub_zone = zone_of(DataType::Text, &[Value::text(&big_str)]).expect("zone");
+
+    let build_shredded = |residual: Option<&[u8]>| -> Arc<[u8]> {
+        let mut body = Vec::new();
+        body.push(Encoding::JsonShredded as u8);
+        body.push(0u8); // nulls = 0
+        body.extend_from_slice(&1u16.to_le_bytes()); // subcol_count = 1
+        body.extend_from_slice(&1u16.to_le_bytes()); // path_len = 1
+        body.push(b'a'); // path = "a"
+        body.push(4u8); // DataType::Text tag
+        sub_zone.encode(&mut body);
+        body.extend_from_slice(&(sub_bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(&sub_bytes);
+        match residual {
+            Some(res) => {
+                body.extend_from_slice(&(res.len() as u32).to_le_bytes());
+                body.extend_from_slice(res);
+            }
+            None => body.extend_from_slice(&0u32.to_le_bytes()),
+        }
+        let crc = rizzdb_log::crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        Arc::from(body)
+    };
+
+    let json_spec = spec(DataType::Json, false);
+    let bomb_no_res = build_shredded(None);
+    assert!(bomb_no_res.len() < 2 << 20, "encoded chunk stays ~1 MiB");
+    let chunk = ValueChunk::structural(bomb_no_res, json_spec, n as u32).unwrap();
+
+    let mut out_col = Column::empty(DataType::Json);
+    let err = chunk.decode_range(0..n, &mut out_col, None).unwrap_err();
+    assert!(
+        err.contains("MAX_DECOMPRESSED_BYTES"),
+        "decode_range must reject JsonShredded amplification bomb, got: {err}"
+    );
+
+    let sel: Vec<u32> = (0..n as u32).collect();
+    let mut out_gather = Column::empty(DataType::Json);
+    let err_g = chunk.gather(&sel, &mut out_gather).unwrap_err();
+    assert!(
+        err_g.contains("MAX_DECOMPRESSED_BYTES"),
+        "gather must reject JsonShredded amplification bomb, got: {err_g}"
+    );
+
+    // With a non-shredded Dict residual chunk present, `ValueChunk::full` (`check_all`) must also
+    // abort at the cap without reconstructing all rows.
+    let res_json = br#"{"r":1}"#;
+    let mut res_bytes = Vec::with_capacity(64);
+    res_bytes.push(Encoding::Dict as u8);
+    res_bytes.push(0u8); // nulls = 0
+    res_bytes.extend_from_slice(&1u32.to_le_bytes()); // k = 1
+    put_for_u64(&[0u64, res_json.len() as u64], &mut res_bytes);
+    res_bytes.extend_from_slice(res_json);
+    res_bytes.push(0u8); // code width = 0
+    let res_crc = rizzdb_log::crc32c(&res_bytes);
+    res_bytes.extend_from_slice(&res_crc.to_le_bytes());
+    let bomb_with_res = build_shredded(Some(&res_bytes));
+    let err_full = ValueChunk::full(bomb_with_res, json_spec, n as u32).unwrap_err();
+    assert!(
+        err_full.contains("MAX_DECOMPRESSED_BYTES"),
+        "full/check_all must reject JsonShredded residual bomb, got: {err_full}"
+    );
+
+    // 2. `Data::DictText` sparse memoization (`k > r.len()` and `k > 4 * sel.len()`): repeated
+    //    references to a large dictionary entry must share one `Arc` in both `decode_range` and
+    //    `gather` for `Bytes` and `Text` columns.
+    for dt in [DataType::Bytes, DataType::Text] {
+        let mut vals = Vec::with_capacity(600);
+        let big_payload = format!("zzzz_{}", "b".repeat(8 * 1024));
+        for _ in 0..100 {
+            vals.push(if dt == DataType::Bytes {
+                Value::Bytes(Arc::from(big_payload.as_bytes()))
+            } else {
+                Value::text(&big_payload)
+            });
+        }
+        for i in 0..500 {
+            let s = format!("k{i:04}");
+            vals.push(if dt == DataType::Bytes {
+                Value::Bytes(Arc::from(s.as_bytes()))
+            } else {
+                Value::text(&s)
+            });
+        }
+        let s = spec(dt, false);
+        let (enc, bytes) = encode(s, &vals);
+        assert!(
+            matches!(enc, Encoding::Dict | Encoding::DictFsst),
+            "{dt:?} must choose Dict/DictFsst, got {enc:?}"
+        );
+        let vc = ValueChunk::full(bytes, s, vals.len() as u32).unwrap();
+
+        // Range of 100 slots with k = 501 (> r.len() = 100 and > 4 * 100 = 400).
+        let mut col_range = Column::empty(dt);
+        vc.decode_range(0..100, &mut col_range, None).unwrap();
+        let sel_100: Vec<u32> = (0..100).collect();
+        let mut col_gather = Column::empty(dt);
+        vc.gather(&sel_100, &mut col_gather).unwrap();
+
+        for (label, col) in [("decode_range", &col_range), ("gather", &col_gather)] {
+            assert_eq!(col.len(), 100);
+            match col.data() {
+                ColumnVec::Bytes(v) => {
+                    assert!(
+                        v.iter().all(|a| Arc::ptr_eq(&v[0], a)),
+                        "{dt:?} {label} must share a single Arc across all 100 repeated codes"
+                    );
+                }
+                ColumnVec::Text(v) => {
+                    assert!(
+                        v.iter().all(|a| Arc::ptr_eq(&v[0], a)),
+                        "{dt:?} {label} must share a single Arc across all 100 repeated codes"
+                    );
+                }
+                other => panic!("unexpected ColumnVec: {other:?}"),
+            }
+        }
+    }
+}

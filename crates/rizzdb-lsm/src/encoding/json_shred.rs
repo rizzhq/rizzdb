@@ -199,12 +199,22 @@ impl ValueChunk {
                     if self.validity.is_none() && sc.data_type == target {
                         return sc.chunk.gather(sel, out);
                     }
+                    let mut data_sel = Vec::with_capacity(sel.len());
                     for &slot in sel {
                         let i = slot as usize;
-                        if !self.is_valid(i) {
+                        if self.is_valid(i) {
+                            data_sel.push(u32::try_from(self.data_index(i)).expect("fits u32"));
+                        }
+                    }
+                    let mut tmp = Column::with_capacity(sc.data_type, data_sel.len());
+                    sc.chunk.gather(&data_sel, &mut tmp)?;
+                    let mut lj = 0usize;
+                    for &slot in sel {
+                        if !self.is_valid(slot as usize) {
                             out.push(&Value::Null);
                         } else {
-                            let v = sc.chunk.get(self.data_index(i))?;
+                            let v = tmp.get(lj);
+                            lj += 1;
                             if sc.data_type == target {
                                 out.push(&v);
                             } else {
@@ -221,12 +231,23 @@ impl ValueChunk {
                         }
                         return Ok(());
                     };
+                    let mut data_sel = Vec::with_capacity(sel.len());
                     for &slot in sel {
                         let i = slot as usize;
-                        if !self.is_valid(i) {
+                        if self.is_valid(i) {
+                            data_sel.push(u32::try_from(self.data_index(i)).expect("fits u32"));
+                        }
+                    }
+                    let mut tmp = Column::with_capacity(DataType::Json, data_sel.len());
+                    res_chunk.gather(&data_sel, &mut tmp)?;
+                    let mut lj = 0usize;
+                    for &slot in sel {
+                        if !self.is_valid(slot as usize) {
                             out.push(&Value::Null);
                         } else {
-                            match res_chunk.get(self.data_index(i))? {
+                            let v = tmp.get(lj);
+                            lj += 1;
+                            match v {
                                 Value::Json(j) => {
                                     let ext = json_extract_normalized_typed(&j, norm, target)
                                         .map_err(|e| format!("G12: {e}"))?;
@@ -239,12 +260,14 @@ impl ValueChunk {
                     return Ok(());
                 }
                 // `norm` is a parent of one or more shredded subcolumns: fall through to full
-                // canonical JSON reconstruction via `self.get(slot)`.
+                // canonical JSON reconstruction via `self.gather(...)`.
                 Err(_) => {}
             }
         }
-        for &slot in sel {
-            match self.get(slot as usize)? {
+        let mut raw = Column::with_capacity(DataType::Json, sel.len());
+        self.gather(sel, &mut raw)?;
+        for idx in 0..raw.len() {
+            match raw.get(idx) {
                 Value::Json(j) => {
                     let ext = json_extract_normalized_typed(&j, norm, target)
                         .map_err(|e| format!("G12: {e}"))?;

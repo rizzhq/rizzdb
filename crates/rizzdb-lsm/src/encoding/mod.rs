@@ -1079,6 +1079,7 @@ impl ValueChunk {
                 let mut max_buf: Vec<u8> = Vec::new();
                 let mut have_minmax = false;
                 let mut scratch: Vec<u8> = Vec::new();
+                let mut decompressed_bytes: usize = 0;
                 if self.q > 0 {
                     let mut lo = 0usize;
                     for_each_offset(b, offsets, |hi_u64| {
@@ -1089,6 +1090,13 @@ impl ValueChunk {
                         }
                         let hi = hi_u64 as usize;
                         let cur = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                        decompressed_bytes = decompressed_bytes.saturating_add(cur.len());
+                        if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                            return Err(format!(
+                                "G9: FSST decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                crate::lz4::MAX_DECOMPRESSED_BYTES
+                            ));
+                        }
                         check_text_bytes(t, cur)?;
                         if need_zone {
                             if have_minmax {
@@ -1143,17 +1151,62 @@ impl ValueChunk {
                 if let Some(res) = residual {
                     res.check_all(None, false)?;
                     // Verify no row has a non-object residual alongside shredded values or
-                    // overlapping keys between residual and shredded subcolumns (G12).
-                    let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
+                    // overlapping keys between residual and shredded subcolumns (G12), capping
+                    // cumulative reconstructed bytes to prevent decompression-bomb CPU/RAM DoS.
+                    let mut decoded_res = Column::with_capacity(DataType::Json, self.q);
+                    res.decode_range(0..self.q, &mut decoded_res, None)?;
+                    let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
+                    for sc in subcols.iter() {
+                        let mut c = Column::with_capacity(sc.data_type, self.q);
+                        sc.chunk.decode_range(0..self.q, &mut c, None)?;
+                        decoded_subs.push(c);
+                    }
+                    let mut min_total: usize = 0;
                     for j in 0..self.q {
-                        let res_v = res.get(j)?;
-                        if let Value::Json(rj) = res_v {
-                            sub_vals.clear();
-                            for sc in subcols.iter() {
-                                sub_vals.push((sc.path.as_ref(), sc.chunk.get(j)?));
+                        if !decoded_res.validity()[j] {
+                            continue;
+                        }
+                        if let Value::Json(rj) = decoded_res.get(j) {
+                            min_total =
+                                min_total.saturating_add(rj.as_str().len().saturating_sub(2));
+                        }
+                        for col in &decoded_subs {
+                            if col.validity()[j]
+                                && let ColumnVec::Text(v) = col.data()
+                            {
+                                min_total = min_total.saturating_add(v[j].len());
                             }
-                            reconstruct_json_row(&sub_vals, Some(&rj))
+                        }
+                        if min_total > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                            return Err(format!(
+                                "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                crate::lz4::MAX_DECOMPRESSED_BYTES
+                            ));
+                        }
+                    }
+                    let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
+                    let mut reconstructed_bytes: usize = 0;
+                    for j in 0..self.q {
+                        if !decoded_res.validity()[j] {
+                            continue;
+                        }
+                        if let Value::Json(rj) = decoded_res.get(j) {
+                            sub_vals.clear();
+                            for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                                if col.validity()[j] {
+                                    sub_vals.push((sc.path.as_ref(), col.get(j)));
+                                }
+                            }
+                            let json = reconstruct_json_row(&sub_vals, Some(&rj))
                                 .map_err(|e| format!("G12: JsonShredded row {j}: {e}"))?;
+                            reconstructed_bytes =
+                                reconstructed_bytes.saturating_add(json.as_str().len().max(1));
+                            if reconstructed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                                return Err(format!(
+                                    "G12: JsonShredded reconstructed bytes exceed MAX_DECOMPRESSED_BYTES {}",
+                                    crate::lz4::MAX_DECOMPRESSED_BYTES
+                                ));
+                            }
                         }
                     }
                 }
@@ -1936,6 +1989,7 @@ impl ValueChunk {
                     let mut prev_buf = Vec::new();
                     let mut cur_buf = Vec::new();
                     let mut have_prev = false;
+                    let mut decompressed_bytes: usize = 0;
                     for_each_offset(b, offsets, |hi_u64| {
                         if hi_u64 < lo as u64 || hi_u64 > total {
                             return Err(format!(
@@ -1944,6 +1998,13 @@ impl ValueChunk {
                         }
                         let hi = hi_u64 as usize;
                         table.decompress_into(&data_bytes[lo..hi], &mut cur_buf)?;
+                        decompressed_bytes = decompressed_bytes.saturating_add(cur_buf.len());
+                        if decompressed_bytes > crate::lz4::MAX_DECOMPRESSED_BYTES {
+                            return Err(format!(
+                                "G9: DICT decompressed bytes {decompressed_bytes} exceed MAX_DECOMPRESSED_BYTES {}",
+                                crate::lz4::MAX_DECOMPRESSED_BYTES
+                            ));
+                        }
                         if have_prev && !slice_lt(&prev_buf, &cur_buf) {
                             return Err("G8: dictionary entries not strictly ascending".to_owned());
                         }
