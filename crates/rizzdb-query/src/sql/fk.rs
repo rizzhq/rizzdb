@@ -64,7 +64,9 @@ pub(super) fn resolve_create_table_fks(
                 .ok_or_else(|| Error::UnknownColumnName {
                     name: col_name.clone(),
                 })?;
-            let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+            let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+                message: format!("table {table_name:?} has too many columns"),
+            })?);
             if child_cols.contains(&cid) {
                 return Err(Error::InvalidQuery {
                     message: format!("column {col_name:?} specified more than once in FOREIGN KEY"),
@@ -102,7 +104,11 @@ pub(super) fn resolve_create_table_fks(
                                 .ok_or_else(|| Error::UnknownColumnName {
                                     name: pname.clone(),
                                 })?;
-                        let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+                        let cid = ColumnId::new(u16::try_from(pos).map_err(|_| {
+                            Error::InvalidSchema {
+                                message: format!("table {table_name:?} has too many columns"),
+                            }
+                        })?);
                         if ids.contains(&cid) {
                             return Err(Error::InvalidQuery {
                                 message: format!(

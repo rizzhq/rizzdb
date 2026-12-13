@@ -799,23 +799,43 @@ fn prepare_create_table_ddl(
     foreign_keys: &[rizzdb_sql::ParsedForeignKey],
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
+    if columns.len() > rizzdb_sql::MAX_COLUMNS {
+        return Err(Error::InvalidSchema {
+            message: format!(
+                "table {name:?} has {} columns (maximum is {})",
+                columns.len(),
+                rizzdb_sql::MAX_COLUMNS
+            ),
+        });
+    }
+    let col_index: HashMap<&str, ColumnId> = columns
+        .iter()
+        .enumerate()
+        .map(|(pos, c)| {
+            let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+                message: format!("table {name:?} has too many columns"),
+            })?);
+            Ok((c.name.as_str(), cid))
+        })
+        .collect::<Result<_>>()?;
     let mut pk_ids = Vec::with_capacity(primary_key.len());
     for pk_name in primary_key {
-        let pos = columns
-            .iter()
-            .position(|c| c.name == *pk_name)
+        let &cid = col_index
+            .get(pk_name.as_str())
             .ok_or_else(|| Error::UnknownColumnName {
                 name: pk_name.clone(),
             })?;
-        pk_ids.push(ColumnId::new(
-            u16::try_from(pos).expect("columns fit in u16"),
-        ));
+        pk_ids.push(cid);
     }
     // Validate UNIQUE constraints before creating the table so invalid column lists never
     // leave a partial table behind.
     let mut resolved_uniques: Vec<(String, Vec<ColumnId>)> =
         Vec::with_capacity(unique_constraints.len());
+    let mut used_unique_names: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(unique_constraints.len());
+    let mut base_counters: HashMap<String, usize> = HashMap::new();
     for (opt_name, cols) in unique_constraints {
+        crate::budget::check_cancel()?;
         if cols.is_empty() {
             return Err(Error::InvalidQuery {
                 message: "UNIQUE constraint must specify at least one column".to_owned(),
@@ -824,13 +844,12 @@ fn prepare_create_table_ddl(
         let mut col_ids = Vec::with_capacity(cols.len());
         let mut canonical_names = Vec::with_capacity(cols.len());
         for col_name in cols {
-            let pos = columns
-                .iter()
-                .position(|c| c.name == *col_name)
-                .ok_or_else(|| Error::UnknownColumnName {
-                    name: col_name.clone(),
-                })?;
-            let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+            let &cid =
+                col_index
+                    .get(col_name.as_str())
+                    .ok_or_else(|| Error::UnknownColumnName {
+                        name: col_name.clone(),
+                    })?;
             if col_ids.contains(&cid) {
                 return Err(Error::InvalidQuery {
                     message: format!(
@@ -839,19 +858,25 @@ fn prepare_create_table_ddl(
                 });
             }
             col_ids.push(cid);
-            canonical_names.push(columns[pos].name.as_str());
+            canonical_names.push(columns[cid.index()].name.as_str());
         }
         let idx_name = if let Some(explicit) = opt_name {
+            used_unique_names.insert(explicit.clone());
             explicit.clone()
         } else {
             let base_name = format!("{name}_{}_key", canonical_names.join("_"));
-            let mut candidate = base_name.clone();
-            let mut suffix = 1usize;
-            while resolved_uniques.iter().any(|(prev, _)| prev == &candidate) {
-                candidate = format!("{base_name}_{suffix}");
-                suffix += 1;
+            if used_unique_names.insert(base_name.clone()) {
+                base_name
+            } else {
+                let counter = base_counters.entry(base_name.clone()).or_insert(1);
+                loop {
+                    let candidate = format!("{base_name}_{}", *counter);
+                    *counter += 1;
+                    if used_unique_names.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                }
             }
-            candidate
         };
         resolved_uniques.push((idx_name, col_ids));
     }
@@ -1529,9 +1554,12 @@ fn apply_distinct_and_offset(
     if distinct {
         let mut table = crate::kernels::GroupTable::default();
         let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (i, row) in rows.into_iter().enumerate() {
+            if (i & 4095) == 0 {
+                crate::budget::check_cancel()?;
+            }
             let h = sql_row_hash(&row);
-            if table.find(h, |i| sql_row_eq(&unique[i], &row)).is_none() {
+            if table.find(h, |j| sql_row_eq(&unique[j], &row)).is_none() {
                 let idx = table.insert(h) as usize;
                 debug_assert_eq!(idx, unique.len());
                 unique.push(row);
@@ -1988,7 +2016,9 @@ fn build_table_constraints(
             .ok_or_else(|| Error::UnknownColumnName {
                 name: col_name.clone(),
             })?;
-        let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+        let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+            message: format!("table {table_name:?} has too many columns"),
+        })?);
         bounds_map.insert(cid, *bound);
     }
     let mut map = BTreeMap::new();
@@ -1999,7 +2029,9 @@ fn build_table_constraints(
             .ok_or_else(|| Error::UnknownColumnName {
                 name: col_name.clone(),
             })?;
-        let cid = ColumnId::new(u16::try_from(pos).expect("columns fit in u16"));
+        let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+            message: format!("table {table_name:?} has too many columns"),
+        })?);
         let col = &columns[pos];
         let parsed = parse_sql_expr(expr_sql)?;
         validate_expr_restrictions(&parsed, "DEFAULT expression", None, false)?;

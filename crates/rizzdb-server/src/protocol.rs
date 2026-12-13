@@ -2509,8 +2509,9 @@ fn stream_prepared_select(
     } = state;
 
     let mut formats: Vec<i16> = Vec::new();
-    stream.set_cancel_flag(Some(Arc::clone(&cancel_flag)));
     let run_res = {
+        let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag));
+        let stream: &mut ClientStream = &mut guarded;
         let run = || {
             let mut exec = || {
                 let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
@@ -2545,10 +2546,40 @@ fn stream_prepared_select(
         };
         rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)
     };
-    stream.set_cancel_flag(None);
     let row_count = run_res?;
     write_command_complete(stream, &prepared.command_tag(Some(row_count)))
         .map_err(|e| crate::io_err("pgwire_write", e))
+}
+
+/// RAII guard that attaches a query cancel flag to `ClientStream` and guarantees clearing it on
+/// normal exit, early `?`, or panic unwind.
+struct CancelFlagGuard<'a>(&'a mut ClientStream);
+
+impl<'a> CancelFlagGuard<'a> {
+    fn new(stream: &'a mut ClientStream, flag: Arc<AtomicBool>) -> Self {
+        stream.set_cancel_flag(Some(flag));
+        Self(stream)
+    }
+}
+
+impl std::ops::Deref for CancelFlagGuard<'_> {
+    type Target = ClientStream;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for CancelFlagGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl Drop for CancelFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_cancel_flag(None);
+    }
 }
 
 #[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
@@ -3411,16 +3442,13 @@ fn handle_execute(
                     }
                     *result_bytes = suspended_bytes;
                 }
-                stream.set_cancel_flag(Some(Arc::clone(&state.cancel_flag)));
-                let write_res = (|| -> Result<()> {
+                {
+                    let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&state.cancel_flag));
                     for row in rs.rows().skip(*cursor).take(take) {
-                        write_row_view(stream, row, formats, &mut state.row_scratch)
+                        write_row_view(&mut *guarded, row, formats, &mut state.row_scratch)
                             .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
-                    Ok(())
-                })();
-                stream.set_cancel_flag(None);
-                write_res?;
+                }
                 *cursor += take;
                 if will_suspend {
                     done = false;
