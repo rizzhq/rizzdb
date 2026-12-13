@@ -184,11 +184,28 @@ impl CloseState {
         self.outermost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether the calling thread currently holds this engine's close gate.
+    pub(crate) fn is_held_here(&self) -> bool {
+        depth(self.key()) > 0
+    }
+
     /// **Test only:** whether this thread holds this engine's gate (is inside one of its entry
     /// points).
     #[cfg(all(test, not(loom)))]
     pub(crate) fn held_here(&self) -> bool {
-        depth(self.key()) > 0
+        self.is_held_here()
+    }
+
+    /// Asserts that the calling thread does not currently hold this engine's close gate.
+    /// Calling `TaskHandle::stop()` while holding the shared side of the writer-preferring
+    /// `RwLock` can 3-way deadlock with `Engine::close()` (waiting for the exclusive side) and
+    /// a running task attempting to call `CloseState::enter()`.
+    pub(crate) fn assert_not_held(&self) {
+        debug_assert_eq!(
+            depth(self.key()),
+            0,
+            "engine bug: TaskHandle::stop() called while holding CloseState::gate"
+        );
     }
 
     /// The close (steps 1 and 2 of the algorithm): sets `closed`, then takes the gate's

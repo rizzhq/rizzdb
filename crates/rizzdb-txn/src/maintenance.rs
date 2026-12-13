@@ -121,6 +121,7 @@ impl EngineInner {
             .as_mut()
             .and_then(|t| t.remove(&rep));
         if let Some(mut task) = task {
+            self.close.assert_not_held();
             task.stop();
         }
         self.reps
@@ -215,6 +216,7 @@ impl EngineInner {
             .as_mut()
             .and_then(|t| t.remove(&StorageTask::Table(table)));
         if let Some(mut task) = task {
+            self.close.assert_not_held();
             task.stop();
         }
     }

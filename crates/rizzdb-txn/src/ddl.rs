@@ -1282,6 +1282,10 @@ impl EngineInner {
     /// `DropTable` commit timestamp is at or below the current version horizon (so no active
     /// snapshot can ever read them).
     pub(crate) fn reap_dropped_tables(&self) {
+        self.close.assert_not_held();
+        if self.close.is_closed() {
+            return;
+        }
         let horizon = self.horizons().version;
         let has_reapable = {
             let snap = self.catalog_snapshot();

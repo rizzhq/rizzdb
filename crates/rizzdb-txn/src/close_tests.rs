@@ -633,3 +633,40 @@ fn session_read_at_sync_and_metrics_follow_close_and_gc() {
     assert!(matches!(s.read_at(ts2), Err(Error::Closed)));
     assert!(matches!(s.sync(), Err(Error::Closed)));
 }
+
+#[test]
+fn reap_dropped_tables_and_close_never_deadlock_under_background_workers() {
+    for round in 0..8 {
+        let vfs = SimVfs::new(9900 + round);
+        let e = Engine::create(
+            shared(&vfs),
+            EngineConfig {
+                maintenance: crate::Maintenance::Background { workers: 2 },
+                gc_interval: std::time::Duration::from_millis(1),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let (t1, _) = e.create_table(table("t1")).unwrap();
+        let (t2, _) = e.create_table(table("t2")).unwrap();
+        insert(&e, t1, 1..20);
+        insert(&e, t2, 1..20);
+
+        // Hold an older snapshot so DROP TABLE defers table reaping to GC / checkpoint tasks.
+        let snap = e.begin_read_only();
+        e.drop_table(t1).unwrap();
+        e.drop_table(t2).unwrap();
+        drop(snap);
+
+        // Race checkpoint/gc reaping against background storage workers and immediate Engine::close().
+        let s = e.session();
+        let racer = std::thread::spawn(move || {
+            let _ = s.inner().checkpoint();
+            let _ = s.inner().checkpoint_flushing();
+            s.inner().gc();
+        });
+        std::thread::yield_now();
+        e.close().unwrap();
+        racer.join().unwrap();
+    }
+}

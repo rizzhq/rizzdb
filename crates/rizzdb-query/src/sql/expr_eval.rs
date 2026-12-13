@@ -742,23 +742,67 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                     value_data_type(&src)
                 )));
             };
-            let set = match chars {
-                None => " ".to_owned(),
-                Some(Value::Text(c)) => c.to_string(),
+            let set_str: &str = match &chars {
+                None => " ",
+                Some(Value::Text(c)) => c.as_ref(),
                 Some(other) => {
                     return Err(invalid(format!(
                         "{name} second argument must be Text, found {:?}",
-                        value_data_type(&other)
+                        value_data_type(other)
                     )));
                 }
             };
-            let pred = |ch: char| set.contains(ch);
-            let out = match name {
-                "LTRIM" => s.trim_start_matches(pred),
-                "RTRIM" => s.trim_end_matches(pred),
-                _ => s.trim_matches(pred),
+            let mut ascii_mask = 0u128;
+            let mut non_ascii: std::collections::HashSet<char> = std::collections::HashSet::new();
+            let mut set_guard = crate::budget::BudgetGuard::new();
+            for (idx, ch) in set_str.chars().enumerate() {
+                if (idx & 0x3ff) == 0 {
+                    crate::budget::check_cancel()?;
+                }
+                let code = ch as u32;
+                if code < 128 {
+                    ascii_mask |= 1u128 << code;
+                } else if non_ascii.insert(ch) && crate::budget::metered() {
+                    set_guard.reserve(std::mem::size_of::<char>() + 24)?;
+                }
+            }
+            let in_set = |ch: char| -> bool {
+                let code = ch as u32;
+                if code < 128 {
+                    (ascii_mask & (1u128 << code)) != 0
+                } else {
+                    non_ascii.contains(&ch)
+                }
             };
-            Ok(Value::text(out))
+            let mut start = 0usize;
+            let mut end = s.len();
+            if name == "LTRIM" || name == "BTRIM" {
+                start = s.len();
+                for (step, (byte_idx, ch)) in s.char_indices().enumerate() {
+                    if (step & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
+                    if !in_set(ch) {
+                        start = byte_idx;
+                        break;
+                    }
+                }
+            }
+            if (name == "RTRIM" || name == "BTRIM") && start < end {
+                let tail = &s[start..end];
+                let mut rel_end = 0usize;
+                for (step, (byte_idx, ch)) in tail.char_indices().rev().enumerate() {
+                    if (step & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
+                    if !in_set(ch) {
+                        rel_end = byte_idx + ch.len_utf8();
+                        break;
+                    }
+                }
+                end = start + rel_end;
+            }
+            Ok(Value::text(&s[start..end]))
         }
         "POSITION" => {
             if args.len() != 2 {
@@ -1158,49 +1202,66 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             let Value::Int64(start_i) = start else {
                 return Err(invalid(format!("{name} start argument must be Int64")));
             };
-            let chars: Vec<char> = text.chars().collect();
             // 1-based SQL indexing (PostgreSQL/SQLite): start <= 0 begins before character 1, so
             // any explicit length consumes positions [start, start + len - 1] intersected with
-            // [1, chars.len()].
-            let slice = if start_i <= 0 {
+            // [1, char_count]. Slice `&str` directly via `char_indices` with zero intermediate
+            // `Vec<char>` allocation.
+            let (begin_char, end_char_opt): (usize, Option<usize>) = if start_i <= 0 {
                 match len {
-                    None => &chars[..],
+                    None => (0, None),
                     Some(Value::Int64(n)) => {
                         let end_1based = i128::from(start_i) + i128::from(n) - 1;
                         if end_1based <= 0 {
-                            &[]
-                        } else {
-                            let end = usize::try_from(end_1based)
-                                .unwrap_or(chars.len())
-                                .min(chars.len());
-                            &chars[..end]
+                            return Ok(Value::text(""));
                         }
+                        (0, usize::try_from(end_1based).ok())
                     }
                     Some(_) => {
                         return Err(invalid(format!("{name} length argument must be Int64")));
                     }
                 }
             } else {
-                let begin = usize::try_from(start_i - 1).unwrap_or(chars.len());
-                if begin >= chars.len() {
-                    &[]
-                } else {
-                    match len {
-                        None => &chars[begin..],
-                        Some(Value::Int64(n)) if n <= 0 => &[],
-                        Some(Value::Int64(n)) => {
-                            let take = usize::try_from(n).unwrap_or(chars.len());
-                            let end = begin.saturating_add(take).min(chars.len());
-                            &chars[begin..end]
-                        }
-                        Some(_) => {
-                            return Err(invalid(format!("{name} length argument must be Int64")));
-                        }
+                let Some(begin) = usize::try_from(start_i - 1).ok() else {
+                    return Ok(Value::text(""));
+                };
+                match len {
+                    None => (begin, None),
+                    Some(Value::Int64(n)) if n <= 0 => return Ok(Value::text("")),
+                    Some(Value::Int64(n)) => {
+                        let end = usize::try_from(n)
+                            .ok()
+                            .and_then(|take| begin.checked_add(take));
+                        (begin, end)
+                    }
+                    Some(_) => {
+                        return Err(invalid(format!("{name} length argument must be Int64")));
                     }
                 }
             };
-            let out: String = slice.iter().collect();
-            Ok(Value::text(&out))
+            let mut start_byte: Option<usize> = (begin_char == 0).then_some(0);
+            let mut end_byte: usize = text.len();
+            if begin_char > 0 || end_char_opt.is_some() {
+                for (idx, (b_idx, _)) in text.char_indices().enumerate() {
+                    if (idx & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
+                    if idx == begin_char {
+                        start_byte = Some(b_idx);
+                        if end_char_opt.is_none() {
+                            break;
+                        }
+                    }
+                    if end_char_opt == Some(idx) {
+                        end_byte = b_idx;
+                        break;
+                    }
+                }
+            }
+            let Some(sb) = start_byte else {
+                return Ok(Value::text(""));
+            };
+            let eb = end_byte.max(sb);
+            Ok(Value::text(&text[sb..eb]))
         }
         "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"
         | "JSON_FLOAT" | "JSON_BOOL" => {
@@ -1799,9 +1860,12 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                     return Ok(Value::text(&other.format_text().unwrap_or_default()));
                 }
             };
-            let parsed = parse_pg_array(raw)?;
+            let (parsed, _parse_guard) = parse_pg_array(raw)?;
             let mut out_elems: Vec<&str> = Vec::with_capacity(parsed.len());
-            for elem in &parsed {
+            for (idx, elem) in parsed.iter().enumerate() {
+                if (idx & 0x3ff) == 0 {
+                    crate::budget::check_cancel()?;
+                }
                 match elem {
                     Some(s) => out_elems.push(s.as_str()),
                     None => {
@@ -1899,6 +1963,13 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 ));
             }
             let ci = name == "PG_ILIKE_ESCAPE";
+            let mut work_guard = crate::budget::BudgetGuard::new();
+            let est_bytes = text
+                .len()
+                .saturating_add(pat.len())
+                .saturating_mul(std::mem::size_of::<char>() + usize::from(ci) * 2)
+                .saturating_add(pat.len().saturating_mul(std::mem::size_of::<LikeToken>()));
+            work_guard.reserve(est_bytes)?;
             let (t, p, esc_ch): (Vec<char>, Vec<char>, Option<char>) = if ci {
                 let folded_esc = raw_esc.and_then(|c| c.to_lowercase().next());
                 (
@@ -1909,7 +1980,9 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             } else {
                 (text.chars().collect(), pat.chars().collect(), raw_esc)
             };
-            Ok(Value::Bool(like_match_escape(&t, &p, esc_ch)?))
+            let matched = like_match_escape(&t, &p, esc_ch)?;
+            drop(work_guard);
+            Ok(Value::Bool(matched))
         }
         "PG_REGCLASS" => {
             if args.len() != 1 {
@@ -2052,38 +2125,40 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
                 }
                 let k = eval(&pair[0])?;
                 let v = eval(&pair[1])?;
-                let k_str = match k {
-                    Value::Text(s) => s.to_string(),
+                let k_owned;
+                let k_str: &str = match &k {
+                    Value::Text(s) => s.as_ref(),
                     Value::Null => return Err(invalid("JSON_BUILD_OBJECT key must not be NULL")),
-                    other => other.format_text().unwrap_or_default(),
+                    other => {
+                        k_owned = other.format_text().unwrap_or_default();
+                        &k_owned
+                    }
                 };
-                let before = out.len();
-                out.push_str(&serde_json_quote(&k_str));
+                push_json_quoted_checked(&mut out, k_str, &mut guard)?;
                 out.push(':');
                 match v {
-                    Value::Null => out.push_str("null"),
-                    Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
-                    Value::Json(j) => out.push_str(j.as_str()),
+                    Value::Null => push_scalar_str_checked(&mut out, "null", &mut guard)?,
+                    Value::Bool(b) => push_scalar_str_checked(
+                        &mut out,
+                        if b { "true" } else { "false" },
+                        &mut guard,
+                    )?,
+                    Value::Json(j) => push_scalar_str_checked(&mut out, j.as_str(), &mut guard)?,
+                    Value::Text(s) => push_json_quoted_checked(&mut out, &s, &mut guard)?,
                     other => {
                         if let Some(num) = other.format_json_number() {
-                            out.push_str(&num);
+                            push_scalar_str_checked(&mut out, &num, &mut guard)?;
                         } else {
-                            out.push_str(&serde_json_quote(
-                                &other.format_text().unwrap_or_default(),
-                            ));
+                            let s = other.format_text().unwrap_or_default();
+                            push_json_quoted_checked(&mut out, &s, &mut guard)?;
                         }
                     }
                 }
-                guard.reserve(out.len().saturating_sub(before))?;
-                if out.len() > MAX_SCALAR_STRING_BYTES {
-                    return Err(Error::MemoryBudgetExceeded {
-                        used: out.len(),
-                        budget: MAX_SCALAR_STRING_BYTES,
-                    });
-                }
             }
             out.push('}');
-            rizzdb_core::Json::parse(&out).map(Value::Json)
+            let parsed = rizzdb_core::Json::parse(&out).map(Value::Json);
+            drop(guard);
+            parsed
         }
         "PG_RELATION_IS_PUBLISHABLE" => {
             if args.len() != 1 {
@@ -2113,7 +2188,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             if d != 1 {
                 return Ok(Value::Null);
             }
-            let elems = parse_pg_array(&raw)?;
+            let (elems, _parse_guard) = parse_pg_array(&raw)?;
             if elems.is_empty() {
                 Ok(Value::Null)
             } else {
@@ -2132,7 +2207,7 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             if i < 1 {
                 return Ok(Value::Null);
             }
-            let elems = parse_pg_array(&raw)?;
+            let (elems, _parse_guard) = parse_pg_array(&raw)?;
             Ok(match elems.get((i - 1) as usize) {
                 Some(Some(s)) => Value::text(s),
                 _ => Value::Null,
@@ -2238,25 +2313,107 @@ fn bounded_replace(s: &str, from: &str, to: &str) -> Result<String> {
     Ok(out)
 }
 
-fn serde_json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
+fn push_scalar_str_checked(
+    out: &mut String,
+    s: &str,
+    guard: &mut crate::budget::BudgetGuard,
+) -> Result<()> {
+    let next_len = out.len().saturating_add(s.len());
+    if next_len > MAX_SCALAR_STRING_BYTES {
+        return Err(Error::MemoryBudgetExceeded {
+            used: next_len,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
+    }
+    guard.reserve(s.len())?;
+    out.push_str(s);
+    Ok(())
+}
+
+fn push_json_quoted_checked(
+    out: &mut String,
+    s: &str,
+    guard: &mut crate::budget::BudgetGuard,
+) -> Result<()> {
+    push_scalar_str_checked(out, "\"", guard)?;
+    let mut pending = 0usize;
+    let mut chunk_start = out.len();
+    for (idx, ch) in s.chars().enumerate() {
+        if (idx & 0x3ff) == 0 {
+            crate::budget::check_cancel()?;
+        }
+        let added = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        let next_len = out.len().saturating_add(added).saturating_add(1);
+        if next_len > MAX_SCALAR_STRING_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: next_len,
+                budget: MAX_SCALAR_STRING_BYTES,
+            });
+        }
+        pending = pending.saturating_add(added);
+        if pending >= 4096 {
+            guard.reserve(pending)?;
+            pending = 0;
+            chunk_start = out.len();
+        }
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
-    out.push('"');
-    out
+    let _ = chunk_start;
+    if pending > 0 {
+        guard.reserve(pending)?;
+    }
+    push_scalar_str_checked(out, "\"", guard)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LikeToken {
+    AnySeq,
+    AnyChar,
+    Literal(char),
 }
 
 fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<bool> {
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut i = 0usize;
+    while i < pat.len() {
+        if (i & 0x3ff) == 0 {
+            crate::budget::check_cancel()?;
+        }
+        if esc == Some(pat[i]) {
+            if i + 1 >= pat.len() {
+                return Err(invalid("LIKE pattern must not end with escape character"));
+            }
+            tokens.push(LikeToken::Literal(pat[i + 1]));
+            i += 2;
+        } else if pat[i] == '%' {
+            if !matches!(tokens.last(), Some(LikeToken::AnySeq)) {
+                tokens.push(LikeToken::AnySeq);
+            }
+            i += 1;
+        } else if pat[i] == '_' {
+            tokens.push(LikeToken::AnyChar);
+            i += 1;
+        } else {
+            tokens.push(LikeToken::Literal(pat[i]));
+            i += 1;
+        }
+    }
     let mut ti = 0usize;
     let mut pi = 0usize;
     let mut star_pi: Option<usize> = None;
@@ -2267,22 +2424,25 @@ fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<b
         if steps & 0x3ff == 0 {
             crate::budget::check_cancel()?;
         }
-        if pi < pat.len() {
-            if esc == Some(pat[pi]) && pi + 1 < pat.len() {
-                if text[ti] == pat[pi + 1] {
-                    ti += 1;
-                    pi += 2;
+        if pi < tokens.len() {
+            match tokens[pi] {
+                LikeToken::AnySeq => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
                     continue;
                 }
-            } else if pat[pi] == '%' {
-                star_pi = Some(pi);
-                star_ti = ti;
-                pi += 1;
-                continue;
-            } else if pat[pi] == '_' || pat[pi] == text[ti] {
-                ti += 1;
-                pi += 1;
-                continue;
+                LikeToken::AnyChar => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeToken::Literal(ch) if text[ti] == ch => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeToken::Literal(_) => {}
             }
         }
         if let Some(sp) = star_pi {
@@ -2293,10 +2453,10 @@ fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<b
             return Ok(false);
         }
     }
-    while pi < pat.len() && pat[pi] == '%' {
+    while pi < tokens.len() && matches!(tokens[pi], LikeToken::AnySeq) {
         pi += 1;
     }
-    Ok(pi == pat.len())
+    Ok(pi == tokens.len())
 }
 
 fn format_pg_array_element(val: Option<&str>) -> String {
@@ -2325,26 +2485,60 @@ fn format_pg_array_element(val: Option<&str>) -> String {
 /// Parses a PostgreSQL array literal (`{...}`) preserving commas, escaped quotes/backslashes,
 /// and distinguishing unquoted `NULL` (`None`) from quoted `"NULL"` (`Some("NULL")`).
 /// Non-brace strings fall back to whitespace splitting for `int2vector` (`pg_index.indkey`).
-fn parse_pg_array(raw: &str) -> Result<Vec<Option<String>>> {
+/// Returns the elements together with a [`crate::budget::BudgetGuard`] metering their footprint.
+fn parse_pg_array(raw: &str) -> Result<(Vec<Option<String>>, crate::budget::BudgetGuard)> {
+    const ELEM_BASE_BYTES: usize = std::mem::size_of::<Option<String>>() + 32;
+    let malformed = || {
+        let preview: String = raw.chars().take(64).collect();
+        Error::InvalidValue {
+            message: format!("malformed array literal: {preview:?}"),
+        }
+    };
+    crate::budget::check_cancel()?;
+    let mut guard = crate::budget::BudgetGuard::new();
+    let metered = crate::budget::metered();
+    let mut pending_bytes = 0usize;
+    let mut charge_elem = |extra: usize, guard: &mut crate::budget::BudgetGuard| -> Result<()> {
+        if !metered {
+            return Ok(());
+        }
+        pending_bytes = pending_bytes.saturating_add(ELEM_BASE_BYTES.saturating_add(extra));
+        if pending_bytes >= 4096 {
+            guard.reserve(pending_bytes)?;
+            pending_bytes = 0;
+        }
+        Ok(())
+    };
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
-        return Ok(trimmed
-            .split_whitespace()
-            .map(|s| Some(s.to_owned()))
-            .collect());
+        let mut elems = Vec::new();
+        for (idx, s) in trimmed.split_whitespace().enumerate() {
+            if (idx & 0xff) == 0 {
+                crate::budget::check_cancel()?;
+            }
+            charge_elem(s.len(), &mut guard)?;
+            elems.push(Some(s.to_owned()));
+        }
+        if pending_bytes > 0 {
+            guard.reserve(pending_bytes)?;
+        }
+        return Ok((elems, guard));
     }
     if !trimmed.ends_with('}') {
-        return Err(Error::InvalidValue {
-            message: format!("malformed array literal: {raw:?}"),
-        });
+        return Err(malformed());
     }
     let inner = &trimmed[1..trimmed.len() - 1];
     if inner.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), guard));
     }
     let mut elems = Vec::new();
     let mut chars = inner.chars().peekable();
+    let mut elem_idx = 0usize;
     loop {
+        if (elem_idx & 0xff) == 0 {
+            crate::budget::check_cancel()?;
+        }
+        elem_idx = elem_idx.wrapping_add(1);
         while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
             chars.next();
         }
@@ -2353,12 +2547,15 @@ fn parse_pg_array(raw: &str) -> Result<Vec<Option<String>>> {
                 chars.next();
                 let mut buf = String::new();
                 let mut closed = false;
+                let mut steps = 0usize;
                 while let Some(c) = chars.next() {
+                    steps = steps.wrapping_add(1);
+                    if (steps & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
                     if c == '\\' {
                         let Some(esc) = chars.next() else {
-                            return Err(Error::InvalidValue {
-                                message: format!("malformed array literal: {raw:?}"),
-                            });
+                            return Err(malformed());
                         };
                         buf.push(esc);
                     } else if c == '"' {
@@ -2369,10 +2566,9 @@ fn parse_pg_array(raw: &str) -> Result<Vec<Option<String>>> {
                     }
                 }
                 if !closed {
-                    return Err(Error::InvalidValue {
-                        message: format!("malformed array literal: {raw:?}"),
-                    });
+                    return Err(malformed());
                 }
+                charge_elem(buf.len(), &mut guard)?;
                 elems.push(Some(buf));
                 while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
                     chars.next();
@@ -2380,50 +2576,43 @@ fn parse_pg_array(raw: &str) -> Result<Vec<Option<String>>> {
                 match chars.next() {
                     Some(',') => continue,
                     None => break,
-                    Some(_) => {
-                        return Err(Error::InvalidValue {
-                            message: format!("malformed array literal: {raw:?}"),
-                        });
-                    }
+                    Some(_) => return Err(malformed()),
                 }
             }
-            Some(',') | None => {
-                return Err(Error::InvalidValue {
-                    message: format!("malformed array literal: {raw:?}"),
-                });
-            }
+            Some(',') | None => return Err(malformed()),
             Some(_) => {
                 let mut buf = String::new();
                 let mut saw_comma = false;
+                let mut steps = 0usize;
                 while let Some(c) = chars.next() {
+                    steps = steps.wrapping_add(1);
+                    if (steps & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
                     if c == ',' {
                         saw_comma = true;
                         break;
                     }
                     if c == '\\' {
                         let Some(esc) = chars.next() else {
-                            return Err(Error::InvalidValue {
-                                message: format!("malformed array literal: {raw:?}"),
-                            });
+                            return Err(malformed());
                         };
                         buf.push(esc);
                     } else if c == '{' || c == '}' || c == '"' {
-                        return Err(Error::InvalidValue {
-                            message: format!("malformed array literal: {raw:?}"),
-                        });
+                        return Err(malformed());
                     } else {
                         buf.push(c);
                     }
                 }
                 let tok = buf.trim();
                 if tok.is_empty() {
-                    return Err(Error::InvalidValue {
-                        message: format!("malformed array literal: {raw:?}"),
-                    });
+                    return Err(malformed());
                 }
                 if tok.eq_ignore_ascii_case("null") {
+                    charge_elem(0, &mut guard)?;
                     elems.push(None);
                 } else {
+                    charge_elem(tok.len(), &mut guard)?;
                     elems.push(Some(tok.to_owned()));
                 }
                 if saw_comma {
@@ -2433,7 +2622,10 @@ fn parse_pg_array(raw: &str) -> Result<Vec<Option<String>>> {
             }
         }
     }
-    Ok(elems)
+    if pending_bytes > 0 {
+        guard.reserve(pending_bytes)?;
+    }
+    Ok((elems, guard))
 }
 
 fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<Value> {
@@ -2452,7 +2644,7 @@ fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<
             });
         }
     };
-    let elems = parse_pg_array(rhs_str)?;
+    let (elems, _parse_guard) = parse_pg_array(rhs_str)?;
     if elems.is_empty() {
         return Ok(Value::Bool(is_all));
     }
@@ -2461,7 +2653,10 @@ fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<
     }
     let lhs_dt = value_data_type(&lhs);
     let mut saw_null = false;
-    for elem in elems {
+    for (idx, elem) in elems.into_iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            crate::budget::check_cancel()?;
+        }
         let Some(elem_str) = elem else {
             saw_null = true;
             continue;

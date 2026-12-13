@@ -1084,7 +1084,13 @@ fn read_reports(vfs: &dyn Vfs, names: &[String]) -> Result<Reports> {
     for name in names.iter().filter(|n| n.starts_with("lost-")) {
         match parse_report_name(name) {
             Some((first_lost, k, "report")) => {
-                match decode_report(&vfs.open_read(name)?.read_all()?) {
+                const MAX_REPORT_LEN: u64 = 16 * 1024 * 1024;
+                let rf = vfs.open_read(name)?;
+                if rf.len()? > MAX_REPORT_LEN {
+                    torn.push(name.clone());
+                    continue;
+                }
+                match decode_report(&rf.read_all()?) {
                     Ok(truncation) if truncation.first_lost == first_lost => {
                         pending.push(PendingReport {
                             name: name.clone(),

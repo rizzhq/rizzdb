@@ -113,6 +113,15 @@ enum Advance {
     Failed(Error),
 }
 
+/// Action returned by `build_step_inner` so follow-up DDL/checkpoint operations that may call
+/// `TaskHandle::stop()` execute strictly outside `CloseState::gate`.
+enum BuildStepAction {
+    Done(Step, Option<Error>),
+    DropWithFailure(Error),
+    NeedsCheckpoint,
+    MarkFailed(Error),
+}
+
 enum Phase {
     Start,
     Scan {
@@ -238,6 +247,7 @@ impl EngineInner {
             .as_mut()
             .and_then(|t| t.remove(&crate::StorageTask::Build(i)));
         if let Some(mut task) = task {
+            self.close.assert_not_held();
             task.stop();
         }
     }
@@ -308,13 +318,41 @@ impl EngineInner {
     /// entry point (`crate::close`): `Done` after the close (the build resumes at the
     /// next open).
     pub fn build_step(&self, i: IndexId) -> Step {
-        let Ok(_gate) = self.close.enter() else {
-            return Step::Done;
+        let action = {
+            let Ok(_gate) = self.close.enter() else {
+                return Step::Done;
+            };
+            self.build_step_inner(i)
+        };
+        // Follow-up DDL/checkpoint actions that may call `TaskHandle::stop()` run strictly
+        // outside `CloseState::gate` so they cannot 3-way deadlock with `Engine::close()`.
+        let (step, failure) = match action {
+            BuildStepAction::Done(step, failure) => (step, failure),
+            BuildStepAction::DropWithFailure(e) => {
+                if let Err(ddl_err) = self.drop_index_with_failure(i, Some(e))
+                    && !matches!(ddl_err, Error::UnknownIndex { .. })
+                {
+                    self.record_build_failure(i, ddl_err);
+                    self.end_build(i);
+                }
+                (Step::Done, None)
+            }
+            BuildStepAction::NeedsCheckpoint => match self.checkpoint_flushing() {
+                Ok(()) => (Step::Progress, None),
+                Err(Error::Poisoned | Error::Closed) => (Step::Done, None),
+                Err(e) => (Step::Idle, Some(e)),
+            },
+            BuildStepAction::MarkFailed(e) => {
+                if let Err(ddl_err) = self.index_failed(i, e) {
+                    self.record_build_failure(i, ddl_err);
+                }
+                self.end_build(i);
+                (Step::Done, None)
+            }
         };
         // A failed attempt records its error; a step that advances clears it,
         // and an ended build forgets it (a permanent failure goes to `wait_index_ready`).
         let task = crate::TaskName::Build(i);
-        let (step, failure) = self.build_step_inner(i);
         match (step, failure) {
             (_, Some(e)) => self.record_failure(task, e, 0),
             (Step::Progress, None) => self.record_success(task, || true),
@@ -324,27 +362,29 @@ impl EngineInner {
         step
     }
 
-    /// [`EngineInner::build_step`] without the recording: the step, and the error of a failed
-    /// attempt that will be retried.
-    fn build_step_inner(&self, i: IndexId) -> (Step, Option<Error>) {
+    /// [`EngineInner::build_step`] without the recording: the step, or a follow-up action that
+    /// must run outside `CloseState::gate`.
+    fn build_step_inner(&self, i: IndexId) -> BuildStepAction {
         let Some(job) = self.build_job(i) else {
-            return (Step::Done, None);
+            return BuildStepAction::Done(Step::Done, None);
         };
         let _rank = ranked(locks::rank::MAINTENANCE);
         let mut job = match job.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return (Step::Idle, None),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return BuildStepAction::Done(Step::Idle, None);
+            }
         };
         if self.poisoned() {
-            return (Step::Done, None);
+            return BuildStepAction::Done(Step::Done, None);
         }
         let latest = self.catalog_snapshot();
         let version = latest.catalog.latest_catalog_version();
         if latest.catalog.index_ready(version, i).is_some() {
             drop(job);
             self.end_build(i);
-            return (Step::Done, None);
+            return BuildStepAction::Done(Step::Done, None);
         }
         if latest.catalog.index_dropped(version, i)
             || latest.catalog.index_failed(version, i).is_some()
@@ -355,45 +395,35 @@ impl EngineInner {
             }
             drop(job);
             self.end_build(i);
-            return (Step::Done, None);
+            return BuildStepAction::Done(Step::Done, None);
         }
         drop(latest);
         if job.failures > 0 && self.clock().now() < job.retry_at {
-            return (Step::Idle, None);
+            return BuildStepAction::Done(Step::Idle, None);
         }
         match self.build_advance(&mut job) {
             Ok(Advance::Ready) => {
                 drop(job);
                 self.end_build(i);
-                (Step::Done, None)
+                BuildStepAction::Done(Step::Done, None)
             }
-            Ok(Advance::Stepped) => (Step::Progress, None),
-            Ok(Advance::Waiting) => (Step::Idle, None),
+            Ok(Advance::Stepped) => BuildStepAction::Done(Step::Progress, None),
+            Ok(Advance::Waiting) => BuildStepAction::Done(Step::Idle, None),
             Ok(Advance::Failed(e)) => {
                 // ADR-0030 decision 5: drop the index (`DropIndex`) and publish `e` into
-                // `build_failures` atomically inside `publish_ddl`, outside the job's mutex and
-                // the maintenance rank.
+                // `build_failures` atomically inside `publish_ddl`, outside the job's mutex,
+                // the maintenance rank, and `CloseState::gate`.
                 drop(job);
                 drop(_rank);
-                if let Err(ddl_err) = self.drop_index_with_failure(i, Some(e))
-                    && !matches!(ddl_err, Error::UnknownIndex { .. })
-                {
-                    self.record_build_failure(i, ddl_err);
-                    self.end_build(i);
-                }
-                (Step::Done, None)
+                BuildStepAction::DropWithFailure(e)
             }
             Ok(Advance::NeedsCheckpoint) => {
-                // Outside the job's mutex and the maintenance rank (a checkpoint ranks first).
+                // Outside the job's mutex, the maintenance rank, and `CloseState::gate`.
                 drop(job);
                 drop(_rank);
-                match self.checkpoint_flushing() {
-                    Ok(()) => (Step::Progress, None),
-                    Err(Error::Poisoned | Error::Closed) => (Step::Done, None),
-                    Err(e) => (Step::Idle, Some(e)),
-                }
+                BuildStepAction::NeedsCheckpoint
             }
-            Err(Error::Poisoned | Error::Closed) => (Step::Done, None),
+            Err(Error::Poisoned | Error::Closed) => BuildStepAction::Done(Step::Done, None),
             Err(e) if !retryable(&e) => {
                 // ADR-0030: a permanent error ends the build and commits `IndexFailed` (publishing
                 // `e` into `build_failures` atomically after the index tree is detached and the
@@ -408,13 +438,9 @@ impl EngineInner {
                 drop(_rank);
                 if matches!(e, Error::UnknownIndex { .. } | Error::UnknownTable { .. }) {
                     self.end_build(i);
-                    return (Step::Done, None);
+                    return BuildStepAction::Done(Step::Done, None);
                 }
-                if let Err(ddl_err) = self.index_failed(i, e) {
-                    self.record_build_failure(i, ddl_err);
-                }
-                self.end_build(i);
-                (Step::Done, None)
+                BuildStepAction::MarkFailed(e)
             }
             Err(e) => {
                 // Restart the whole build after the backoff (ADR-0030 consequences).
@@ -427,7 +453,7 @@ impl EngineInner {
                 job.retry_at =
                     crate::lsm::retry_after(self.clock().now(), self.lsm_env.backoff, job.failures);
                 drop(job);
-                (Step::Idle, Some(e))
+                BuildStepAction::Done(Step::Idle, Some(e))
             }
         }
     }

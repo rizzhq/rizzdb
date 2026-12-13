@@ -822,11 +822,15 @@ impl EngineInner {
             let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
                 // Exact equality `persisted_ts == visible_ts` rejects both stale sidecars and
                 // future/uncommitted sidecars from a crash before WAL durability.
+                const MAX_JBM_FILE_LEN: usize = 256 * 1024 * 1024;
                 self.vfs
                     .open_read(&file_name)
                     .ok()
                     .and_then(|rf| {
                         let len = usize::try_from(rf.len().ok()?).ok()?;
+                        if len > MAX_JBM_FILE_LEN {
+                            return None;
+                        }
                         rf.read_at(0, len).ok()
                     })
                     .and_then(|bytes| JsonBitmapIndex::decode_with_ts(&bytes).ok())
