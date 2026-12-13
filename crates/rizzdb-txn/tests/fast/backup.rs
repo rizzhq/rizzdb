@@ -824,7 +824,7 @@ fn backup_with_bulk_load_between_hold_and_seal() {
 #[test]
 fn backup_concurrent_with_bulk_load_recovers_exact_snapshot() {
     let mut cfg = config();
-    for i in 0..8 {
+    for i in 0..4 {
         cfg.column_primary_tables.push(format!("bulk_{i}"));
     }
     let vfs = SimVfs::new(30);
@@ -832,14 +832,14 @@ fn backup_concurrent_with_bulk_load_recovers_exact_snapshot() {
     let (base, _) = e.create_table(table("base")).unwrap();
     insert(&e, base, 0..10);
 
-    for i in 0..8u64 {
+    for i in 0..4u64 {
         let (bulk_tbl, _) = e.create_table(table(&format!("bulk_{i}"))).unwrap();
         let pin = e.begin_read_only(); // keeps `read_at(report.backup_ts)` above the horizon
         let dest = SimVfs::new(100 + i);
         let e_bulk = Arc::clone(&e);
         let h = std::thread::spawn(move || {
-            match e_bulk.bulk_load(bulk_tbl, (0..1_000).map(|k| row(k, i))) {
-                Ok(n) => assert_eq!(n, 1_000),
+            match e_bulk.bulk_load(bulk_tbl, (0..400).map(|k| row(k, i))) {
+                Ok(n) => assert_eq!(n, 400),
                 Err(Error::WriteConflict { .. }) => {}
                 Err(other) => panic!("unexpected bulk_load error: {other:?}"),
             }

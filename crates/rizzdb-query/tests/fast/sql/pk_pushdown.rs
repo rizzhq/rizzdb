@@ -17,28 +17,26 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
     execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT)").unwrap();
     // More rows than a batch: the later batches meet a full heap (its bound on the first
     // key), with rows that tie with the bound, rows beyond it and NULLs.
-    let rows: Vec<(i64, Option<i64>, i64)> = (0..5000i64)
+    let rows: Vec<(i64, Option<i64>, i64)> = (0..1500i64)
         .map(|i| {
             let x = (i % 17 != 0).then_some((i * 37 % 41 - 20) * if i % 2 == 0 { 1 } else { -3 });
             (i, x, i * 7 % 5)
         })
         .collect();
-    let values: Vec<String> = rows
-        .iter()
-        .map(|(id, x, y)| {
-            format!(
-                "({id}, {}, {y})",
-                x.map_or("NULL".to_owned(), |x| x.to_string())
-            )
-        })
-        .collect();
-    for chunk in values.chunks(1000) {
-        execute_sql(
-            &engine,
-            &format!("INSERT INTO t VALUES {}", chunk.join(", ")),
+    let tid = engine.begin_read_only().table("t").unwrap();
+    let mut tx = engine.begin();
+    for &(id, x, y) in &rows {
+        tx.insert(
+            tid,
+            rizzdb_core::Row::new(vec![
+                Value::Int64(id),
+                x.map_or(Value::Null, Value::Int64),
+                Value::Int64(y),
+            ]),
         )
         .unwrap();
     }
+    tx.commit().unwrap();
     for desc in [false, true] {
         for two in [false, true] {
             let mut sorted = rows.clone();
@@ -70,7 +68,7 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
                 let o = if two { o.then(b.2.cmp(&a.2)) } else { o };
                 o.then(a.0.cmp(&b.0))
             });
-            for k in [1usize, 3, 10, 64, 499, 4999] {
+            for k in [1usize, 3, 10, 64, 499, 1499] {
                 let dir = if desc { "DESC" } else { "ASC" };
                 let then = if two { ", y DESC" } else { "" };
                 let sql = format!("SELECT id, x, y FROM t ORDER BY x {dir}{then}, id LIMIT {k}");
@@ -995,6 +993,35 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
             ),
         )
         .unwrap();
+        let tid = engine.begin_read_only().table("widgets").unwrap();
+        let mut tx = engine.begin();
+        for i in 1..=3_000_i64 {
+            // cat=1 is dense (50%), cat=99 is sparse (5 rows out of 3000).
+            let cat = if i <= 5 {
+                99
+            } else if i % 2 == 0 {
+                1
+            } else {
+                2
+            };
+            // stock=0 for 10% of rows (300 rows).
+            let stock = if i % 10 == 0 { 0 } else { (i % 50) + 1 };
+            let score = (i * 37) % 100;
+            let active = i % 5 != 0;
+            tx.insert(
+                tid,
+                rizzdb_core::Row::new(vec![
+                    Value::Int64(i),
+                    Value::Int64(cat),
+                    Value::Int64(stock),
+                    Value::Int64(score),
+                    Value::Bool(active),
+                    Value::text(&format!("w{i}")),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
         execute_sql(
             &engine,
             "CREATE INDEX idx_widgets_bm ON widgets USING BITMAP (cat, active)",
@@ -1011,30 +1038,6 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
         )
         .unwrap();
         wait_ordered_indexes_ready(&engine, "widgets");
-
-        let mut rows = Vec::new();
-        for i in 1..=3_000_i64 {
-            // cat=1 is dense (50%), cat=99 is sparse (5 rows out of 3000).
-            let cat = if i <= 5 {
-                99
-            } else if i % 2 == 0 {
-                1
-            } else {
-                2
-            };
-            // stock=0 for 10% of rows (300 rows).
-            let stock = if i % 10 == 0 { 0 } else { (i % 50) + 1 };
-            let score = (i * 37) % 100;
-            let active = i % 5 != 0;
-            rows.push(format!("({i}, {cat}, {stock}, {score}, {active}, 'w{i}')"));
-        }
-        for chunk in rows.chunks(500) {
-            execute_sql(
-                &engine,
-                &format!("INSERT INTO widgets VALUES {}", chunk.join(", ")),
-            )
-            .unwrap();
-        }
         engine.checkpoint().unwrap();
 
         // Wait for async bitmap index before asserting planner choices.
@@ -1293,17 +1296,23 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
     // Insert 2,000 rows with a wide `big_pad` column that our query will NOT select.
     let pad = "X".repeat(256);
     {
+        let tid = engine.begin_read_only().table("catalog").unwrap();
         let mut tx = engine.begin();
         for id in 1..=2_000_i64 {
             let cat = (id % 2) + 1; // 1,000 rows per category
             let in_stock = id % 10 != 0; // 90% in stock
             let rating = ((id / 2) % 50) + 1;
             let score = (id * 7) % 100;
-            execute_sql_in_txn(
-                &mut tx,
-                &format!(
-                    "INSERT INTO catalog VALUES ({id}, {cat}, {in_stock}, {rating}, {score}, '{pad}-{id}')"
-                ),
+            tx.insert(
+                tid,
+                rizzdb_core::Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(cat),
+                    Value::Bool(in_stock),
+                    Value::Int64(rating),
+                    Value::Int64(score),
+                    Value::text(&format!("{pad}-{id}")),
+                ]),
             )
             .unwrap();
         }

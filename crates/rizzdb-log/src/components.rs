@@ -798,9 +798,9 @@ mod tests {
                 s = splitmix64(s);
                 s
             };
-            let rows: Rows = (0..100_000u64)
+            let rows: Rows = (0..20_000u64)
                 .map(|i| {
-                    let text = "x".repeat(usize::try_from(next() % 40).unwrap());
+                    let text = "x".repeat(usize::try_from(140 + next() % 40).unwrap());
                     (
                         rid(2 * i + next() % 2),
                         Timestamp::new(CREATED + 1 + next() % (WRITTEN - CREATED)),

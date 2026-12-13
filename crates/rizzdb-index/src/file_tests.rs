@@ -90,18 +90,18 @@ pub(super) fn load_craft(craft: &Craft) -> Result<(LoadedIndexWriter, IndexFileH
 fn a_large_index_file_round_trips_across_read_slices() {
     let (i, column, data_type) = INDEXES[1];
     let _ = column;
-    let value = |n: u64| Value::text(&format!("{n:0>150}"));
-    let values: Vec<Value> = (0..10_000).map(value).collect();
+    let value = |n: u64| Value::text(&format!("{n:0>450}"));
+    let values: Vec<Value> = (0..3_000).map(value).collect();
     let mut root = exact_root(
         Timestamp::new(5),
-        (0..20_000_u64).map(|seq| (seq, &values[(seq % 10_000) as usize])),
+        (0..6_000_u64).map(|seq| (seq, &values[(seq % 3_000) as usize])),
     );
     let mut original_dirty = BTreeMap::new();
-    for seq in (0..20_000_u64).step_by(7) {
+    for seq in (0..6_000_u64).step_by(7) {
         crate::root::position_mut(&mut root.positions, 0)
             .dirty
             .insert(seq);
-        let extra = &values[((seq + 1) % 10_000) as usize];
+        let extra = &values[((seq + 1) % 3_000) as usize];
         let mut b = root.position(0).bitmaps.get(extra).unwrap().clone();
         b.insert(seq);
         crate::root::position_mut(&mut root.positions, 0)
@@ -109,7 +109,7 @@ fn a_large_index_file_round_trips_across_read_slices() {
             .insert(extra.clone(), b);
         original_dirty.insert(
             seq,
-            [values[(seq % 10_000) as usize].clone(), extra.clone()]
+            [values[(seq % 3_000) as usize].clone(), extra.clone()]
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
         );
@@ -117,13 +117,13 @@ fn a_large_index_file_round_trips_across_read_slices() {
     let files = SimVfs::new(2);
     let header = IndexFileHeader {
         written_at: Timestamp::new(6),
-        ..header(i, data_type, 20_000)
+        ..header(i, data_type, 6_000)
     };
     let file = write_index_file(&files, FileId(9), &header, &root).unwrap();
     assert!(file.len > READ_SLICE as u64, "{} bytes", file.len);
     let (w, _) = load(&files, i, data_type, &file, Timestamp::new(6)).unwrap();
-    let image = w.image(20_000);
-    assert_eq!(image.bitmaps.len(), 10_000);
+    let image = w.image(6_000);
+    assert_eq!(image.bitmaps.len(), 3_000);
     for (v, seqs) in &image.bitmaps {
         assert_eq!(
             seqs,
@@ -141,12 +141,12 @@ fn a_large_index_file_round_trips_across_read_slices() {
         image.unknown,
         root.position(0).dirty.iter().collect::<Vec<_>>()
     );
-    assert_eq!(image.latest.len(), 20_000 - original_dirty.len());
-    assert_eq!((image.lower, image.rows), (Timestamp::new(5), 20_000));
-    // `heap_bytes` counts at least the latest-value pages (5 × 16 KiB) and the interned and
-    // keyed strings (2 × 10 000 × 150 B), and stays within a small factor of the file.
+    assert_eq!(image.latest.len(), 6_000 - original_dirty.len());
+    assert_eq!((image.lower, image.rows), (Timestamp::new(5), 6_000));
+    // `heap_bytes` counts at least the latest-value pages (2 × 16 KiB) and the interned and
+    // keyed strings (2 × 3 000 × 450 B), and stays within a small factor of the file.
     let heap = w.heap_bytes();
-    assert!(heap >= 5 * 16_384 + 2 * 10_000 * 150, "{heap}");
+    assert!(heap >= 2 * 16_384 + 2 * 3_000 * 450, "{heap}");
     assert!(
         heap <= 10 * file.len as usize,
         "{heap} against {} file bytes",

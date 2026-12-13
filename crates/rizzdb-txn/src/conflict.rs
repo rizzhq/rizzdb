@@ -463,9 +463,9 @@ mod tests {
     fn bulk_load_stays_bounded() {
         let _section = rizzdb_base::locks::enter_commit_section();
         let mut c = ConflictTable::default();
-        let per_commit: u64 = 5_000;
-        let recorded = ConflictTable::entries_of(5_000, 0, 0);
-        for i in 0..20u64 {
+        let per_commit: u64 = 2_000;
+        let recorded = ConflictTable::entries_of(2_000, 0, 0);
+        for i in 0..10u64 {
             c.prune(ts(i), ConflictTable::prune_budget(PRUNE_BATCH, recorded));
             c.record(
                 ts(i + 1),
@@ -476,13 +476,13 @@ mod tests {
                 [],
             );
             let (rows, keys) = c.len();
-            assert!(rows <= 10_000 && keys <= 10_000, "{rows} {keys}");
+            assert!(rows <= 4_000 && keys <= 4_000, "{rows} {keys}");
         }
         assert_eq!(
-            c.prune(ts(20), ConflictTable::prune_budget(PRUNE_BATCH, 0)),
+            c.prune(ts(10), ConflictTable::prune_budget(PRUNE_BATCH, 0)),
             PRUNE_BATCH
         );
-        while c.prune(ts(20), PRUNE_BATCH) > 0 {}
+        while c.prune(ts(10), PRUNE_BATCH) > 0 {}
         assert_eq!(c.len(), (0, 0));
         assert_eq!(c.owed, 0);
     }

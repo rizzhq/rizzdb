@@ -1307,6 +1307,27 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
             ),
         )
         .unwrap();
+        let n = 3_000i64;
+        let tid = engine.begin_read_only().table("listings").unwrap();
+        let mut tx = engine.begin();
+        for i in 1..=n {
+            let cat = i % 5;
+            let in_stock = i % 10 != 0;
+            let rating = 30 + (i % 21); // 30..=50
+            let price = 100 + ((i * 37) % 5000);
+            tx.insert(
+                tid,
+                rizzdb_core::Row::new(vec![
+                    Value::Int64(i),
+                    Value::Int64(cat),
+                    Value::Bool(in_stock),
+                    Value::Int64(rating),
+                    Value::Int64(price),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
         execute_sql(
             &engine,
             "CREATE INDEX idx_listings_facets ON listings USING BITMAP (cat, in_stock, rating)",
@@ -1318,21 +1339,6 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         )
         .unwrap();
         wait_ordered_indexes_ready(&engine, "listings");
-
-        let n = 3_000i64;
-        let mut vals = Vec::with_capacity(n as usize);
-        for i in 1..=n {
-            let cat = i % 5;
-            let in_stock = i % 10 != 0;
-            let rating = 30 + (i % 21); // 30..=50
-            let price = 100 + ((i * 37) % 5000);
-            vals.push(format!("({i}, {cat}, {in_stock}, {rating}, {price})"));
-        }
-        execute_sql(
-            &engine,
-            &format!("INSERT INTO listings VALUES {}", vals.join(", ")),
-        )
-        .unwrap();
         engine.checkpoint_flushing().unwrap();
 
         let ro = engine.begin_read_only();

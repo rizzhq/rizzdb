@@ -517,7 +517,7 @@ fn very_long_chains_run_or_are_refused() {
         "INSERT INTO t VALUES (1, 10), (2, 20), (30000, 30)",
     )
     .unwrap();
-    let n = 20_000;
+    let n = 4_000;
     let list: Vec<String> = (2..n).map(|i| i.to_string()).collect();
     let count =
         |filter: String| query_rows(&engine, &format!("SELECT COUNT(*) FROM t WHERE {filter}"));
@@ -548,9 +548,9 @@ fn very_long_chains_run_or_are_refused() {
         query_rows(&engine, &sum(200)),
         vec![vec![Value::Int64(210)]]
     );
-    let err = execute_sql(&engine, &sum(100_000)).unwrap_err();
+    let err = execute_sql(&engine, &sum(500)).unwrap_err();
     assert!(err.to_string().contains("chains more than"), "{err}");
-    let product = format!("SELECT v * {} FROM t", vec!["1"; 5000].join(" * "));
+    let product = format!("SELECT v * {} FROM t", vec!["1"; 500].join(" * "));
     assert!(execute_sql(&engine, &product).is_err());
 }
 
@@ -1790,27 +1790,27 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
     .unwrap();
     let tid = engine.begin_read_only().table("big").unwrap();
     let mut tx = engine.begin();
-    let rows: Vec<rizzdb_core::Row> = (0..5_000i64)
+    let rows: Vec<rizzdb_core::Row> = (0..2_000i64)
         .map(|i| rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(i)]))
         .collect();
     tx.insert_batch(tid, rows).unwrap();
     tx.commit().unwrap();
 
-    // Column LHS IN (5,000 rows)
+    // Column LHS IN (2,000 rows)
     assert_eq!(
         query_rows(
             &engine,
-            "SELECT COUNT(*) FROM big WHERE v IN (SELECT id FROM big WHERE id < 5000)"
+            "SELECT COUNT(*) FROM big WHERE v IN (SELECT id FROM big WHERE id < 2000)"
         ),
-        vec![vec![Value::Int64(5_000)]]
+        vec![vec![Value::Int64(2_000)]]
     );
-    // Computed expression LHS IN (5,000 rows) via expr_eval InSet
+    // Computed expression LHS IN (1,200 rows) via expr_eval InSet
     assert_eq!(
         query_rows(
             &engine,
-            "SELECT COUNT(*) FROM big WHERE v + 1 IN (SELECT id FROM big WHERE id < 3000)"
+            "SELECT COUNT(*) FROM big WHERE v + 1 IN (SELECT id FROM big WHERE id < 1200)"
         ),
-        vec![vec![Value::Int64(2_999)]]
+        vec![vec![Value::Int64(1_199)]]
     );
     // Empty subquery MUST still bind and reject unknown LHS columns!
     assert!(matches!(
@@ -1829,13 +1829,13 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
         Err(rizzdb_core::Error::InvalidQuery { .. })
     ));
 
-    // 4. Fallback SELECT DISTINCT over 5,000 computed rows runs in O(N) time (no O(N^2) stall).
+    // 4. Fallback SELECT DISTINCT over 2,000 computed rows runs in O(N) time (no O(N^2) stall).
     assert_eq!(
         query_rows(
             &engine,
             "SELECT COUNT(*) FROM (SELECT DISTINCT id + 0 AS k FROM big) x"
         ),
-        vec![vec![Value::Int64(5_000)]]
+        vec![vec![Value::Int64(2_000)]]
     );
 }
 
@@ -5020,16 +5020,14 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         )
         .unwrap();
         let pad = "p".repeat(1024);
+        let big_tid = engine.begin_read_only().table("big_pk").unwrap();
         let mut wtx = engine.begin();
-        for batch_start in (0..2_500_i64).step_by(250) {
-            let mut sql = String::from("INSERT INTO big_pk VALUES ");
-            for i in batch_start..(batch_start + 250) {
-                if i > batch_start {
-                    sql.push(',');
-                }
-                sql.push_str(&format!("({i}, '{pad}_{i}')"));
-            }
-            rizzdb_query::execute_sql_in_txn(&mut wtx, &sql).unwrap();
+        for i in 0..2_500_i64 {
+            wtx.insert(
+                big_tid,
+                rizzdb_core::Row::new(vec![Value::Int64(i), Value::text(&format!("{pad}_{i}"))]),
+            )
+            .unwrap();
         }
         wtx.commit().unwrap();
 

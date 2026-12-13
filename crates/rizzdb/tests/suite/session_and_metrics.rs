@@ -257,7 +257,7 @@ fn embedded_quoted_savepoint_case_identity_row_and_column() -> rizzdb::Result<()
     use rizzdb::Value;
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::create(dir.path())?;
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded())?;
         let mut conn = db.connect();
         let mut obs = db.connect();
         for layout in ["row", "column"] {
@@ -311,7 +311,7 @@ fn embedded_quoted_savepoint_case_identity_row_and_column() -> rizzdb::Result<()
         db.close()?;
     }
 
-    let db = Database::open(dir.path())?;
+    let db = Database::open_with(dir.path(), DatabaseConfig::embedded())?;
     for layout in ["row", "column"] {
         assert_eq!(
             db.query(&format!("SELECT id FROM emb_sp_{layout} ORDER BY id"))?
@@ -402,7 +402,7 @@ fn embedded_connection_transactional_ddl_rollback_savepoint_and_commit() -> rizz
     use rizzdb::Value;
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::create(dir.path())?;
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded())?;
         let mut conn = db.connect();
 
         for (layout, with_clause) in [("row", ""), ("column", " WITH (storage = 'column')")] {
@@ -456,7 +456,7 @@ fn embedded_connection_transactional_ddl_rollback_savepoint_and_commit() -> rizz
     }
 
     // Reopen and confirm committed mixed DDL+DML survived recovery.
-    let db = Database::open(dir.path())?;
+    let db = Database::open_with(dir.path(), DatabaseConfig::embedded())?;
     for layout in ["row", "column"] {
         assert_eq!(
             db.query(&format!("SELECT id, v FROM emb_t2_{layout}"))?

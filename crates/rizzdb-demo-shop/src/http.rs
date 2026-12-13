@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -199,7 +198,7 @@ fn missing_asset_text(path: &Path) -> (u16, &'static str, ResponseBody) {
 pub struct DemoHttpServer {
     inner: Option<HttpServer>,
     addr: SocketAddr,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
     retention_thread: Option<JoinHandle<()>>,
     _telemetry_sink: Arc<crate::otel::LocalTelemetrySink>,
 }
@@ -269,7 +268,7 @@ impl DemoHttpServer {
             )
         })?;
         let local_addr = inner.local_addr();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
 
         // Bound embedded OTel storage growth on the 512 MiB container with a periodic TTL sweep.
         let otel_store = Arc::clone(app.otel_store());
@@ -278,16 +277,23 @@ impl DemoHttpServer {
             let stop_ret = Arc::clone(&shutdown);
             Some(thread::spawn(move || {
                 let sweep_every = Duration::from_secs(60);
-                let mut waited = Duration::ZERO;
-                while !stop_ret.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(250));
-                    waited += Duration::from_millis(250);
-                    if waited >= sweep_every {
-                        waited = Duration::ZERO;
+                let (lock, cvar) = &*stop_ret;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (guard, timeout) = cvar
+                        .wait_timeout(stopped, sweep_every)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    if timeout.timed_out() {
+                        drop(stopped);
                         let ttl_ns =
                             i64::try_from(retention_secs).unwrap_or(86_400) * 1_000_000_000;
                         let cutoff = rizzdb_otel::now_unix_ns().saturating_sub(ttl_ns);
                         let _ = otel_store.enforce_retention(cutoff);
+                        stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 }
             }))
@@ -309,9 +315,16 @@ impl DemoHttpServer {
         self.addr
     }
 
+    fn signal_shutdown(&self) {
+        let (lock, cvar) = &*self.shutdown;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cvar.notify_all();
+    }
+
     /// Signals shutdown and joins the accept thread, retention sweeper, and active workers.
     pub fn shutdown(mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(srv) = self.inner.take() {
             srv.shutdown();
         }
@@ -323,7 +336,7 @@ impl DemoHttpServer {
 
 impl Drop for DemoHttpServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(srv) = self.inner.take() {
             srv.shutdown();
         }

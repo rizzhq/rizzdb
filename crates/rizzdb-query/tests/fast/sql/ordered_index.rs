@@ -279,29 +279,41 @@ fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
             .unwrap();
         }
         // Populate first 300 rows BEFORE creating indexes so online backfill is exercised on DESC keys.
+        let ro = engine.begin_read_only();
+        let tids = [ro.table("items").unwrap(), ro.table("oracle").unwrap()];
+        drop(ro);
+        let alpha = Value::text("alpha");
+        let beta = Value::text("beta");
         let mut txn = engine.begin();
         for id in 1..=300_i64 {
             let cat = id % 3;
-            let brand = if id % 2 == 0 { "alpha" } else { "beta" };
+            let brand = if id % 2 == 0 {
+                alpha.clone()
+            } else {
+                beta.clone()
+            };
             let in_stock = i64::from(id % 5 != 0);
-            let rating_sql = if id % 17 == 0 {
-                "NULL".to_owned()
+            let rating = if id % 17 == 0 {
+                Value::Null
             } else {
-                format!("{}", 30 + (id % 11))
+                Value::Int64(30 + (id % 11))
             };
-            let tag_sql = if id % 13 == 0 {
-                "NULL".to_owned()
+            let tag = if id % 13 == 0 {
+                Value::Null
             } else {
-                format!("'t{:02}'", id % 20)
+                Value::text(&format!("t{:02}", id % 20))
             };
-            for tbl in ["items", "oracle"] {
-                execute_sql_in_txn(
-                    &mut txn,
-                    &format!(
-                        "INSERT INTO {tbl} VALUES ({id}, {cat}, '{brand}', {in_stock}, {rating_sql}, {tag_sql}, 'sku-{id:04}')"
-                    ),
-                )
-                .unwrap();
+            let row = rizzdb_core::Row::new(vec![
+                Value::Int64(id),
+                Value::Int64(cat),
+                brand,
+                Value::Int64(in_stock),
+                rating,
+                tag,
+                Value::text(&format!("sku-{id:04}")),
+            ]);
+            for tid in tids {
+                txn.insert(tid, row.clone()).unwrap();
             }
         }
         txn.commit().unwrap();
@@ -541,6 +553,31 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
             ),
         )
         .unwrap();
+        // Insert 5,000 rows across 10 dim values (500 rows per dim; 90% = 4,500 > 4,096
+        // RANGE_ESTIMATE_MIN_ENTRIES even under RIZZDB_LSM_TINY=1), then build indexes and
+        // checkpoint so run metadata exists.
+        let tid = e.begin_read_only().table("ev").unwrap();
+        let eu = Value::text("eu");
+        let us = Value::text("us");
+        let mut tx = e.begin();
+        for i in 1..=5_000i64 {
+            let dim = (i % 10) + 1;
+            let reg = if i % 2 == 0 { eu.clone() } else { us.clone() };
+            let ts = (i * 7919) % 100_000;
+            let amt = (i * 31) % 1000;
+            tx.insert(
+                tid,
+                rizzdb_core::Row::new(vec![
+                    Value::Int64(i),
+                    Value::Int64(dim),
+                    reg,
+                    Value::Int64(ts),
+                    Value::Int64(amt),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
         execute_sql(&e, "CREATE INDEX idx_dim_ts ON ev (dim, ts DESC)").unwrap();
         execute_sql(
             &e,
@@ -556,20 +593,6 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
         for id in wait_ids {
             e.wait_index_ready(id, std::time::Duration::from_secs(10))
                 .unwrap();
-        }
-        // Insert 5,000 rows across 10 dim values (500 rows per dim; 90% = 4,500 > 4,096
-        // RANGE_ESTIMATE_MIN_ENTRIES even under RIZZDB_LSM_TINY=1) and checkpoint so run metadata exists.
-        for chunk_start in (1..=5_000i64).step_by(1_000) {
-            let vals: Vec<String> = (chunk_start..(chunk_start + 1_000).min(5_001))
-                .map(|i| {
-                    let dim = (i % 10) + 1;
-                    let reg = if i % 2 == 0 { "eu" } else { "us" };
-                    let ts = (i * 7919) % 100_000;
-                    let amt = (i * 31) % 1000;
-                    format!("({i},{dim},'{reg}',{ts},{amt})")
-                })
-                .collect();
-            execute_sql(&e, &format!("INSERT INTO ev VALUES {}", vals.join(","))).unwrap();
         }
         e.checkpoint_flushing().unwrap();
 

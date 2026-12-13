@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import functools
 import json
 import os
@@ -114,7 +115,7 @@ def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
 
 # Target wall-time budgets from docs/testing.md (2-vCPU cloud devbox with mold): (warm_s, cold_s).
 BUDGETS_SECONDS: dict[str, tuple[float, float]] = {
-    "pre-push": (75.0, 330.0),
+    "pre-push": (65.0, 330.0),
     "fast": (85.0, 450.0),
 }
 COLD_CLIPPY_THRESHOLD_SECONDS = 15.0
@@ -246,9 +247,10 @@ def differentials_targets(
     """
     text = config_path.read_text(encoding="utf-8")
     marker = "[profile.differentials]"
-    if marker not in text:
+    header = re.search(r"^\[profile\.differentials\]\s*$", text, re.MULTILINE)
+    if header is None:
         raise ValueError(f"{marker} not found in {config_path}")
-    section = text.split(marker, 1)[1]
+    section = text[header.end() :]
     next_header = re.search(r"^\[", section, re.MULTILINE)
     if next_header is not None:
         section = section[: next_header.start()]
@@ -915,6 +917,77 @@ def check_junit(
     return 0
 
 
+def split_parallel_static_prefix(plan: list[Step]) -> tuple[list[list[Step]], list[Step]]:
+    """Split a leading `(fmt, records check, xtask check-disallowed)` prefix into 2 parallel lanes.
+
+    `fmt` (`rustfmt --check`) and `records check` never acquire Cargo's build lock, so running
+    `fmt` concurrently with `records check` + `xtask check-disallowed` overlaps single-core static
+    checks safely on multi-core hosts without lock contention.
+    """
+    if (
+        len(plan) >= 3
+        and plan[0][0] == "fmt"
+        and plan[1][0] == "records check"
+        and plan[2][0] == "xtask check-disallowed"
+    ):
+        return ([[plan[0]], [plan[1], plan[2]]], plan[3:])
+    return ([], plan)
+
+
+def run_parallel_static_lanes(
+    lanes: list[list[Step]],
+    step_times: dict[str, float],
+    *,
+    root: Path = ROOT,
+    base_env: Mapping[str, str] | None = None,
+) -> int:
+    """Execute independent static check lanes concurrently and emit deterministic output."""
+    caller_env = os.environ if base_env is None else base_env
+    for lane in lanes:
+        for label, cmd, extra_env in lane:
+            linker_env, _ = detect_fast_linker_env(caller_env, extra_env)
+            effective_extra = {**linker_env, **extra_env}
+            prefix = " ".join(f"{k}={v!r}" for k, v in effective_extra.items())
+            shown = f"{prefix} {' '.join(cmd)}".strip()
+            print(f"==> {label}: {shown}", flush=True)
+
+    def _run_lane(lane: list[Step]) -> list[tuple[str, int, float, str, str]]:
+        results: list[tuple[str, int, float, str, str]] = []
+        for label, cmd, extra_env in lane:
+            linker_env, _ = detect_fast_linker_env(caller_env, extra_env)
+            env = dict(caller_env)
+            env.update(linker_env)
+            env.update(extra_env)
+            t0 = time.monotonic()
+            res = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
+            elapsed = time.monotonic() - t0
+            results.append((label, res.returncode, elapsed, res.stdout, res.stderr))
+            if res.returncode != 0:
+                break
+        return results
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+        lane_results = list(pool.map(_run_lane, lanes))
+
+    failed_rc = 0
+    for results in lane_results:
+        for label, rc, elapsed, out, err in results:
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            if err:
+                sys.stderr.write(err)
+                sys.stderr.flush()
+            if rc != 0:
+                print(f"FAILED: {label} (exit {rc}, {elapsed:.1f}s)", file=sys.stderr)
+                if failed_rc == 0:
+                    failed_rc = rc
+                continue
+            step_times[label] = elapsed
+            print(f"OK: {label} ({elapsed:.1f}s)", flush=True)
+    return failed_rc
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
@@ -1075,7 +1148,14 @@ def main(argv: list[str]) -> int:
     total_start = time.monotonic()
     step_times: dict[str, float] = {}
     ran_ci_nextest = False
-    for label, cmd, extra_env in plan:
+    parallel_lanes, remaining_plan = (
+        ([], plan) if args.dry_run else split_parallel_static_prefix(plan)
+    )
+    if parallel_lanes:
+        rc = run_parallel_static_lanes(parallel_lanes, step_times)
+        if rc != 0:
+            return rc
+    for label, cmd, extra_env in remaining_plan:
         linker_env, _ = detect_fast_linker_env(os.environ, extra_env)
         effective_extra = {**linker_env, **extra_env}
         prefix = " ".join(f"{k}={v!r}" for k, v in effective_extra.items())

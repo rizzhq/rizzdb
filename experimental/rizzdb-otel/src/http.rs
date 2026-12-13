@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -102,7 +101,7 @@ pub enum OtelResponseBody {
 pub struct OtelHttpServer {
     inner: Option<HttpServer>,
     addr: SocketAddr,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
     retention_thread: Option<JoinHandle<()>>,
 }
 
@@ -160,7 +159,7 @@ impl OtelHttpServer {
             to_http_response(status, reason, resp_body)
         })?;
         let local_addr = inner.local_addr();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
 
         let retention_secs = store.config().retention_secs;
         let retention_thread = if retention_secs > 0 {
@@ -168,16 +167,23 @@ impl OtelHttpServer {
             let ret_store = Arc::clone(&store);
             Some(thread::spawn(move || {
                 let sweep_every = Duration::from_secs(60);
-                let mut waited = Duration::ZERO;
-                while !stop_ret.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(250));
-                    waited += Duration::from_millis(250);
-                    if waited >= sweep_every {
-                        waited = Duration::ZERO;
+                let (lock, cvar) = &*stop_ret;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (guard, timeout) = cvar
+                        .wait_timeout(stopped, sweep_every)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    if timeout.timed_out() {
+                        drop(stopped);
                         let ttl_ns =
                             i64::try_from(retention_secs).unwrap_or(86_400) * 1_000_000_000;
                         let cutoff = now_unix_ns().saturating_sub(ttl_ns);
                         let _ = ret_store.enforce_retention(cutoff);
+                        stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 }
             }))
@@ -199,9 +205,16 @@ impl OtelHttpServer {
         self.addr
     }
 
+    fn signal_shutdown(&self) {
+        let (lock, cvar) = &*self.shutdown;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cvar.notify_all();
+    }
+
     /// Signals shutdown and joins accept and retention threads.
     pub fn shutdown(mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(srv) = self.inner.take() {
             srv.shutdown();
         }
@@ -213,7 +226,7 @@ impl OtelHttpServer {
 
 impl Drop for OtelHttpServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(srv) = self.inner.take() {
             srv.shutdown();
         }

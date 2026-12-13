@@ -156,8 +156,9 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     // 1. Analytics overview (zero-ETL live HTAP dashboard).
     let (st, ov) = http_json(addr, "GET", "/api/analytics/overview", None);
     assert_eq!(st, 200, "{ov}");
-    assert_eq!(ov["kpis"]["total_orders"], 100);
-    assert_eq!(ov["kpis"]["total_users"], 60);
+    let (_, tiny_users, tiny_orders) = Scale::Tiny.counts();
+    assert_eq!(ov["kpis"]["total_orders"], tiny_orders);
+    assert_eq!(ov["kpis"]["total_users"], tiny_users);
     assert_eq!(ov["warehouses"].as_array().unwrap().len(), 3);
     assert!(!ov["carriers"].as_array().unwrap().is_empty());
 
@@ -519,7 +520,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
 }
 
 #[test]
-fn admin_keyset_pagination() {
+fn admin_keyset_pagination_and_dashboard_drilldowns() {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
@@ -619,35 +620,6 @@ fn admin_keyset_pagination() {
         );
     }
 
-    KEEP_ALIVE.with(|s| *s.borrow_mut() = None);
-    srv.shutdown();
-    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
-}
-
-#[test]
-fn admin_dashboard_drilldowns() {
-    let (db, events) = crate::open_in_memory();
-    seed_database(&db, &events, Scale::Tiny).unwrap();
-    let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = bind_admin_test_server(Arc::clone(&app));
-    let addr = srv.local_addr();
-
-    let (st_ev, _) = http_json(
-        addr,
-        "POST",
-        "/api/events/track",
-        Some(&json!({
-            "session_id": "test_sess_drilldown",
-            "user_id": 42,
-            "event_type": "filter_apply",
-            "page_path": "/c/laptops",
-            "category_id": 1,
-            "product_id": 1,
-            "detail": {"filter": "brand", "value": "NordTech"},
-        })),
-    );
-    assert_eq!(st_ev, 200);
-
     // PATCH /api/products/1 & GET /api/customers/42
     let (st, p_upd) = http_json(
         addr,
@@ -745,21 +717,7 @@ fn admin_dashboard_drilldowns() {
 }
 
 #[test]
-fn admin_dashboard_parity_24h() {
-    check_dashboard_parity_window("24h", true);
-}
-
-#[test]
-fn admin_dashboard_parity_7d() {
-    check_dashboard_parity_window("7d", false);
-}
-
-#[test]
-fn admin_dashboard_parity_30d() {
-    check_dashboard_parity_window("30d", false);
-}
-
-fn check_dashboard_parity_window(win: &str, all_funnel_stages: bool) {
+fn admin_dashboard_parity_windows() {
     let (db, events) = crate::open_in_memory();
     seed_database(&db, &events, Scale::Tiny).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
@@ -790,6 +748,16 @@ fn check_dashboard_parity_window(win: &str, all_funnel_stages: bool) {
         assert_eq!(st, 200, "track {et}: {res}");
     }
 
+    for (win, all_funnel_stages) in [("24h", true), ("7d", false), ("30d", false)] {
+        check_dashboard_parity_window(addr, win, all_funnel_stages);
+    }
+
+    KEEP_ALIVE.with(|s| *s.borrow_mut() = None);
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
+}
+
+fn check_dashboard_parity_window(addr: std::net::SocketAddr, win: &str, all_funnel_stages: bool) {
     // 1. Exact Dashboard-to-detail numeric parity across windows (aligned to CET midnight / clock hours).
     let tz_offset_min: i32 = -60;
     let tz_offset_ms: i64 = i64::from(tz_offset_min) * 60_000;
@@ -1011,10 +979,6 @@ fn check_dashboard_parity_window(win: &str, all_funnel_stages: bool) {
             "{win}: low_stock_count must fetch 0 table rows on exact band boundary stock < 11: {low_stock_trace}"
         );
     }
-
-    KEEP_ALIVE.with(|s| *s.borrow_mut() = None);
-    srv.shutdown();
-    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
 
 #[test]
@@ -1185,7 +1149,13 @@ fn admin_full_editing_and_category_facets() {
 #[test]
 fn admin_write_auth_bounds_url_validation_and_sql_limits() {
     let (db, events) = crate::open_in_memory();
-    seed_database(&db, &events, Scale::Tiny).unwrap();
+    rizzdb_demo_shop::seed::ensure_tables(&db).unwrap();
+    db.execute("INSERT INTO categories VALUES (1, 'laptops', 'Laptops')")
+        .unwrap();
+    db.execute(
+        "INSERT INTO products VALUES (1, 'SKU-1', 'Test Laptop', 1, 'NordTech', 'Black', 24, 99900, 10, true, 45, JSON '{}', 'laptops')",
+    )
+    .unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
 
     // 1. Fail-closed when no admin token is configured: every admin write route returns 403.

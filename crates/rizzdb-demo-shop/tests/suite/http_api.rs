@@ -123,8 +123,8 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     // 2. Health endpoint.
     let (st, v) = http_json(&mut reader, &mut writer, "GET", "/api/health", None);
     assert_eq!(st, 200);
-    assert_eq!(v["stats"]["products"], 320);
-    assert_eq!(v["stats"]["orders"], 100);
+    assert_eq!(v["stats"]["products"], Scale::Tiny.counts().0);
+    assert_eq!(v["stats"]["orders"], Scale::Tiny.counts().2);
 
     // 3. Categories endpoint: all 8 categories have 17 facets (>= 10) across mixed widget types.
     let (st, cats) = http_json(&mut reader, &mut writer, "GET", "/api/categories", None);
@@ -162,26 +162,28 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let cnt_nord = brands1.iter().find(|b| b["value"] == "NordTech").unwrap()["count"]
         .as_u64()
         .unwrap();
-    let cnt_aether = brands1.iter().find(|b| b["value"] == "Aether").unwrap()["count"]
-        .as_u64()
-        .unwrap();
+    let (sibling_brand, cnt_sibling) = brands1
+        .iter()
+        .filter_map(|b| {
+            let name = b["value"].as_str()?;
+            let cnt = b["count"].as_u64()?;
+            (name != "NordTech" && cnt > 0).then_some((name.to_owned(), cnt))
+        })
+        .next()
+        .expect("disjunctive brand facet must retain non-zero sibling counts");
     assert_eq!(cnt_nord, v1["total"].as_u64().unwrap());
-    assert!(
-        cnt_aether > 0,
-        "disjunctive brand facet must retain non-zero sibling counts"
-    );
 
-    //    (b) Selecting brand=NordTech,Aether unions them (OR within facet) so total == cnt_nord + cnt_aether!
+    //    (b) Selecting brand=NordTech,<sibling> unions them (OR within facet) so total == cnt_nord + cnt_sibling!
     let (st, v2) = http_json(
         &mut reader,
         &mut writer,
         "GET",
-        "/api/products?category=1&brand=NordTech,Aether&limit=50",
+        &format!("/api/products?category=1&brand=NordTech,{sibling_brand}&limit=50"),
         None,
     );
     assert_eq!(st, 200);
     assert_eq!(v2["facet_path"], "Bitmap");
-    assert_eq!(v2["total"].as_u64().unwrap(), cnt_nord + cnt_aether);
+    assert_eq!(v2["total"].as_u64().unwrap(), cnt_nord + cnt_sibling);
 
     //    (c) Cross-facet AND + multi-select chips (s2) + numeric range (min_n1/max_n1) + bool (b1).
     let (st, v3) = http_json(
@@ -243,14 +245,17 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let id_items = v_id["items"].as_array().unwrap();
     assert!(id_items.len() >= 2);
     assert!(id_items[0]["id"].as_i64().unwrap() < id_items[1]["id"].as_i64().unwrap());
-    // Disjunctive check on s2: "16 GB" must still have a non-zero count even though 32 GB & 64 GB are selected!
+    // Disjunctive check on s2: unselected sibling RAM values (e.g. "8 GB" / "16 GB" / "128 GB")
+    // must still have non-zero counts even though 32 GB & 64 GB are selected!
     let s2_counts = v3["facets"]["text"]["s2"].as_array().unwrap();
-    let cnt_16gb = s2_counts.iter().find(|x| x["value"] == "16 GB").unwrap()["count"]
-        .as_u64()
-        .unwrap();
+    let sibling_total: u64 = s2_counts
+        .iter()
+        .filter(|x| !matches!(x["value"].as_str(), Some("32 GB" | "64 GB")))
+        .filter_map(|x| x["count"].as_u64())
+        .sum();
     assert!(
-        cnt_16gb > 0,
-        "disjunctive s2 facet must still count sibling RAM values"
+        sibling_total > 0,
+        "disjunctive s2 facet must still count sibling RAM values: {s2_counts:?}"
     );
 
     // 5. Grouped typeahead / autocomplete (/api/suggest).
@@ -366,23 +371,38 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     assert!(sug_products.iter().all(|p| p["category_id"] == 5));
 
     // Category-scoped typeahead intersects FTS with the category bitmap inside RizzDB.
+    let (st, cat8_sample) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?category=8&limit=1",
+        None,
+    );
+    assert_eq!(st, 200);
+    let cat8_brand = cat8_sample["items"][0]["brand"]
+        .as_str()
+        .expect("category 8 must have at least one seeded product")
+        .to_owned();
     let (st, sug_scoped) = http_json(
         &mut reader,
         &mut writer,
         "GET",
-        "/api/suggest?q=nordtech&category=8",
+        &format!(
+            "/api/suggest?q={}&category=8",
+            cat8_brand.to_ascii_lowercase()
+        ),
         None,
     );
     assert_eq!(st, 200);
     let scoped_products = sug_scoped["products"].as_array().unwrap();
     assert!(
         !scoped_products.is_empty(),
-        "category-scoped typeahead must find matching products in category 8"
+        "category-scoped typeahead must find matching {cat8_brand} products in category 8"
     );
     assert!(
         scoped_products
             .iter()
-            .all(|p| p["category_id"] == 8 && p["brand"] == "NordTech")
+            .all(|p| p["category_id"] == 8 && p["brand"] == cat8_brand)
     );
 
     // "Featured" lists in-stock products first, then sold-out ones, each part by rating DESC,
@@ -513,9 +533,9 @@ fn demo_shop_keyset_sorts_reviews_checkout_analytics_and_sql() {
         "/api/products?category=1&sort=id&limit=7",
         "/api/products?category=1&s2=32+GB,64+GB&sort=price&limit=4",
         "/api/products?category=1&s2=32+GB,64+GB&sort=featured&limit=4",
-        "/api/products?q=wireless&limit=5",
-        "/api/products?q=wireless&sort=price&limit=5",
-        "/api/products?q=wireless&sort=id&limit=5",
+        "/api/products?q=pro&limit=5",
+        "/api/products?q=pro&sort=price&limit=5",
+        "/api/products?q=pro&sort=id&limit=5",
     ] {
         let (st, p1) = http_json(&mut reader, &mut writer, "GET", query, None);
         assert_eq!(st, 200, "query={query}");
@@ -667,7 +687,7 @@ fn demo_shop_keyset_sorts_reviews_checkout_analytics_and_sql() {
     );
     assert_eq!(st, 200);
     let new_order_id = v["order_id"].as_i64().unwrap();
-    assert!(new_order_id > 100);
+    assert!(new_order_id > Scale::Tiny.counts().2 as i64);
 
     let (st, v) = http_json(
         &mut reader,
