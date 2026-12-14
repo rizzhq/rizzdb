@@ -6,6 +6,7 @@
 
 pub mod binder;
 pub mod coercion;
+pub mod decorrelate;
 pub mod describe;
 pub mod ir;
 pub(crate) mod lexer;
@@ -17,6 +18,10 @@ use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use binder::bind_select;
 pub use coercion::{TypeCoercer, bind_and_coerce_select, coerce_select_branches_in_meta};
+pub use decorrelate::{
+    CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg, expr_has_outer_refs,
+    try_decorrelate_filter, try_decorrelate_scalar_agg,
+};
 pub use describe::{
     PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
     infer_expr_type_in_meta, rewrite_json_dot_paths,

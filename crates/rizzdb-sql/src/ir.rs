@@ -1141,16 +1141,27 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         }
                     }
                     OrderTarget::Col(col) => {
-                        // Try input scope first; fall back to unambiguous SELECT output alias.
+                        // PostgreSQL rule: an unqualified ORDER BY name resolves to an
+                        // unambiguous SELECT output column/alias before falling back to FROM.
+                        if col.table.is_none() {
+                            let alias_hits: Vec<usize> = projections
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.name == col.column)
+                                .map(|(i, _)| i)
+                                .collect();
+                            if let [pos] = alias_hits.as_slice() {
+                                order_by.push(BoundOrderItem {
+                                    target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
+                                    order: *order,
+                                });
+                                continue;
+                            }
+                        }
                         match self.resolve_col(col) {
                             Ok(Some(b)) => BoundOrderTarget::Expr(TypedExpr::Column(b)),
                             Ok(None) | Err(Error::UnknownColumnName { .. }) => {
-                                if col.table.is_none()
-                                    && let Some(pos) =
-                                        projections.iter().position(|p| p.name == col.column)
-                                {
-                                    BoundOrderTarget::OutputSlot(SlotId(pos))
-                                } else if self.mode == BindMode::Permissive {
+                                if self.mode == BindMode::Permissive {
                                     BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
                                 } else {
                                     return Err(Error::UnknownColumnName {
