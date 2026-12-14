@@ -42,6 +42,12 @@ scripts/records.py issue next                       # what to work on
   `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
   `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), and window functions
   (`ISS-tqcm`).
+- [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
+  seeded deterministic executor (`ISS-z1aa`) and whole-engine simulator (`ISS-5twg`), stateful &
+  configuration-metamorphic tests (`ISS-fv1n`), Hegel pilot (`ISS-hktr`), continuous fuzzing
+  (`ISS-m21t`), real-filesystem crash validation (`ISS-aysw`), mutation/coverage (`ISS-stkb`),
+  Miri/sanitizers/Kani (`ISS-pgq2`), hostile-environment faults (`ISS-cc21`), and online
+  `verify`/scrub (`ISS-spb0`); precedes `MS-0025`.
 - [MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):
   primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving, PITR,
   cross-host restore, RPO/RTO & compaction-pressure drills (`ISS-8ytk`), and on-disk format
