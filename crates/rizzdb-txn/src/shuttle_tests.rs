@@ -600,3 +600,136 @@ fn shuttle_concurrent_fk_parent_delete_and_child_insert() {
         },
     );
 }
+
+/// Concurrent online `CREATE FULLTEXT INDEX` / `CREATE INDEX ... USING BITMAP`, row mutations,
+/// and `checkpoint()` persistence must never lose a committed document or leave stale sidecar
+/// results after reopen (`ADR-0063`).
+#[test]
+fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
+    check_pct("sidecar_fts_jbm_concurrent_commits_persist", 3, 16, || {
+        let vfs = SimVfs::new(0x51DE_CA20);
+        let engine =
+            Arc::new(Engine::create(shared(&vfs), lsm_config(LsmConfig::default())).unwrap());
+        let (tid, _) = engine
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "title".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "meta".to_owned(),
+                        data_type: DataType::Json,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+
+        let mut tx = engine.begin();
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::text("rust engine"),
+                Value::Json(rizzdb_core::Json::parse(r#"{"tag":"alpha"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let (drop_fts_id, _) = engine
+            .create_fulltext_index("idx_docs_fts_drop", tid, vec![ColumnId::new(1)])
+            .unwrap();
+
+        let e_fts = Arc::clone(&engine);
+        let t_fts = thread::spawn(move || {
+            e_fts
+                .create_fulltext_index("idx_docs_fts", tid, vec![ColumnId::new(1)])
+                .unwrap();
+        });
+        let e_jbm = Arc::clone(&engine);
+        let t_jbm = thread::spawn(move || {
+            e_jbm
+                .create_json_bitmap_index("idx_docs_jbm", tid, ColumnId::new(2))
+                .unwrap();
+        });
+        let e_drop = Arc::clone(&engine);
+        let t_drop = thread::spawn(move || {
+            let _ = e_drop.drop_index(drop_fts_id);
+        });
+        let e_w = Arc::clone(&engine);
+        let t_writer = thread::spawn(move || {
+            for id in 2..=4i64 {
+                let mut tx = e_w.begin();
+                tx.insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(id),
+                        Value::text("rust sidecar"),
+                        Value::Json(rizzdb_core::Json::parse(r#"{"tag":"alpha"}"#).unwrap()),
+                    ]),
+                )
+                .unwrap();
+                let _ = tx.commit();
+            }
+        });
+        let e_cp = Arc::clone(&engine);
+        let t_cp = thread::spawn(move || {
+            e_cp.checkpoint().unwrap();
+        });
+
+        t_fts.join().unwrap();
+        t_jbm.join().unwrap();
+        t_drop.join().unwrap();
+        t_writer.join().unwrap();
+        t_cp.join().unwrap();
+
+        // Verify FTS and JSON bitmap match exact table scan at the same snapshot, and the
+        // concurrently dropped FTS index left no orphaned `.fts` file after checkpoint.
+        let ro = engine.begin_read_only();
+        let expected_rows = ro.scan(tid).unwrap().len();
+        let hits = ro.fts_search("idx_docs_fts", "rust", None, 100).unwrap();
+        assert_eq!(hits.total_hits as usize, expected_rows);
+        let jbm_id = ro.index("idx_docs_jbm").unwrap();
+        let cands = ro
+            .json_bitmap_eval(
+                jbm_id,
+                &[crate::JsonBitmapPred::Values {
+                    path: "tag",
+                    values: &[Value::text("alpha")],
+                }],
+            )
+            .unwrap();
+        assert_eq!(cands.len() as usize, expected_rows);
+        drop(ro);
+
+        // Checkpoint and reopen must preserve exact sidecar parity.
+        engine.checkpoint().unwrap();
+        assert!(!vfs.exists(&crate::fts::fts_filename(drop_fts_id)).unwrap());
+        drop(engine);
+        let reopened = Engine::open(shared(&vfs), lsm_config(LsmConfig::default())).unwrap();
+        let ro2 = reopened.begin_read_only();
+        let hits2 = ro2.fts_search("idx_docs_fts", "rust", None, 100).unwrap();
+        assert_eq!(hits2.total_hits as usize, expected_rows);
+        let jbm_id2 = ro2.index("idx_docs_jbm").unwrap();
+        let cands2 = ro2
+            .json_bitmap_eval(
+                jbm_id2,
+                &[crate::JsonBitmapPred::Values {
+                    path: "tag",
+                    values: &[Value::text("alpha")],
+                }],
+            )
+            .unwrap();
+        assert_eq!(cands2.len() as usize, expected_rows);
+    });
+}

@@ -13,27 +13,26 @@
 //! `total_doc_len`, and top-K refill) and falls back to an exact snapshot scan while an index
 //! build is in progress or for snapshots older than the retained commit history.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
+use std::collections::{HashMap, HashSet};
 
-use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, lock, read, write};
+use rizzdb_base::sync::Arc;
 use rizzdb_core::{
     Column, ColumnId, ColumnVec, Error, IndexDef, IndexId, IndexKind, Json, Result, Row, RowId,
     TableDef, TableId, Timestamp, Value,
 };
 use rizzdb_index::RoaringBitmap;
 use rizzdb_index::fts::{FtsBulkBuilder, FtsIndex};
-use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, Vfs};
+use rizzdb_log::{CatalogChange, CatalogRecord, MutationOp, Record, Vfs};
 
 use crate::catalog::IndexEntry;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
+use crate::sidecar::{
+    BuildInstallOutcome, LiveSidecar, SidecarBudget, SidecarIndex, SidecarIndexStore,
+    sweep_orphan_sidecars,
+};
 use crate::table::{Projection, RowIdRange};
 use crate::txn::WriteOp;
 use crate::{Engine, EngineInner};
-
-/// Maximum number of recent commit entries retained per [`LiveFts`] for MVCC overlay reads.
-/// Snapshots older than the oldest retained commit fall back to an exact snapshot scan.
-const MAX_RECENT_COMMITS: usize = 4_096;
 
 /// Summary statistics for a live [`IndexKind::Fulltext`] index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,7 +132,7 @@ fn extract_title_body_into(row: &Row, columns: &[ColumnId], title: &mut String, 
     }
 }
 
-enum BufferedFtsOp {
+pub(crate) enum BufferedFtsOp {
     Delete(u32),
     Put {
         doc_id: u32,
@@ -142,200 +141,186 @@ enum BufferedFtsOp {
     },
 }
 
-struct LiveFtsState {
-    index: FtsIndex,
-    /// `Some(buf)` while `CREATE FULLTEXT INDEX` is scanning the table outside `CommitSection`:
-    /// concurrent commits append here and readers fall back to an exact snapshot scan until the
-    /// build installs and replays `buf`.
-    build_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
-    /// Approximate heap bytes currently held in `build_buffer`.
-    build_buffer_bytes: usize,
-    /// `Some(buf)` while [`FtsStore::persist_one`] is streaming a snapshot to disk outside the
-    /// lock: concurrent commits apply to `index` immediately *and* record their ops here so
-    /// `persist_one` can rebase them onto the newly persisted lazy disk-backed segment without
-    /// discarding the compaction under continuous writes.
-    persist_buffer: Option<Vec<(u64, Vec<BufferedFtsOp>)>>,
-    /// Approximate heap bytes currently held in `persist_buffer`.
-    persist_buffer_bytes: usize,
-    /// Set if concurrent writes during `persist_one` overflowed `persist_buffer`'s budget; tells
-    /// `persist_one` not to replace `state.index` with a disk segment missing unbuffered commits.
-    persist_overflow: bool,
-    /// Minimum snapshot `read_ts` covered by `recent_commits`.
-    min_covered_ts: u64,
-    /// Commit timestamp -> doc IDs mutated by that commit.
-    recent_commits: BTreeMap<u64, Vec<u32>>,
-    /// True if any row with `row_id.sequence > u32::MAX` was observed on this index's table.
-    has_u64_row_ids: bool,
-    /// True if the initial backfill failed or `build_buffer` exceeded the memory budget; commits
-    /// are not buffered and searches fall back to exact table scans until reopen rebuilds the
-    /// index.
-    scan_fallback: bool,
+#[derive(Default)]
+pub(crate) struct FtsApplyScratch {
+    title: String,
+    body: String,
+    insert: rizzdb_index::fts::FtsInsertScratch,
 }
 
-fn fts_ops_bytes(ops: &[BufferedFtsOp]) -> usize {
-    32 + ops
-        .iter()
-        .map(|op| match op {
-            BufferedFtsOp::Delete(_) => 24,
-            BufferedFtsOp::Put { title, body, .. } => 56 + title.capacity() + body.capacity(),
-        })
-        .sum::<usize>()
-}
+impl SidecarIndex for FtsIndex {
+    type Meta = Vec<ColumnId>;
+    type Op = BufferedFtsOp;
+    type Scratch = FtsApplyScratch;
+    const REBASE_ON_PERSIST: bool = true;
 
-impl LiveFtsState {
-    fn ready(index: FtsIndex, min_covered_ts: u64, has_u64_row_ids: bool) -> Self {
-        Self {
-            index,
-            build_buffer: None,
-            build_buffer_bytes: 0,
-            persist_buffer: None,
-            persist_buffer_bytes: 0,
-            persist_overflow: false,
-            min_covered_ts,
-            recent_commits: BTreeMap::new(),
-            has_u64_row_ids,
-            scan_fallback: false,
+    fn empty(_max_index_bytes: usize) -> Self {
+        Self::new()
+    }
+
+    fn filename(id: IndexId) -> String {
+        fts_filename(id)
+    }
+
+    fn touches_mutation(columns: &Vec<ColumnId>, op: &MutationOp) -> bool {
+        match op {
+            MutationOp::Patch { slots, .. } => slots.iter().any(|(c, _)| columns.contains(c)),
+            MutationOp::Put(_) | MutationOp::Delete => true,
         }
     }
 
-    fn building(min_covered_ts: u64) -> Self {
-        Self {
-            index: FtsIndex::new(),
-            build_buffer: Some(Vec::new()),
-            build_buffer_bytes: 0,
-            persist_buffer: None,
-            persist_buffer_bytes: 0,
-            persist_overflow: false,
-            min_covered_ts,
-            recent_commits: BTreeMap::new(),
-            has_u64_row_ids: false,
-            scan_fallback: false,
-        }
-    }
-
-    fn scan_fallback(min_covered_ts: u64) -> Self {
-        Self {
-            index: FtsIndex::new(),
-            build_buffer: None,
-            build_buffer_bytes: 0,
-            persist_buffer: None,
-            persist_buffer_bytes: 0,
-            persist_overflow: false,
-            min_covered_ts,
-            recent_commits: BTreeMap::new(),
-            has_u64_row_ids: false,
-            scan_fallback: true,
-        }
-    }
-
-    fn is_building(&self) -> bool {
-        self.build_buffer.is_some()
-    }
-
-    fn uses_scan_fallback(&self) -> bool {
-        self.is_building() || self.scan_fallback
-    }
-
-    /// Drops resident in-memory FTS state and transitions the index to bounded snapshot-scan
-    /// fallback so live delta growth cannot exceed `max_build_bytes`.
-    fn enter_scan_fallback(&mut self, ts: u64) {
-        self.index = FtsIndex::new();
-        self.build_buffer = None;
-        self.build_buffer_bytes = 0;
-        self.persist_buffer = None;
-        self.persist_buffer_bytes = 0;
-        self.persist_overflow = false;
-        self.recent_commits.clear();
-        self.min_covered_ts = self.min_covered_ts.max(ts);
-        self.scan_fallback = true;
-    }
-
-    fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
-        if read_ts < self.min_covered_ts {
-            return None;
-        }
-        let mut dirty = RoaringBitmap::new();
-        for (_, docs) in self
-            .recent_commits
-            .range((Bound::Excluded(read_ts), Bound::Unbounded))
-        {
-            for &doc in docs {
-                dirty.insert(doc);
+    fn extract_op(
+        columns: &Vec<ColumnId>,
+        doc_id: u32,
+        op: &MutationOp,
+        post_image: Option<&Row>,
+        scratch: &mut FtsApplyScratch,
+    ) -> Option<BufferedFtsOp> {
+        match op {
+            MutationOp::Delete => Some(BufferedFtsOp::Delete(doc_id)),
+            MutationOp::Put(row) => {
+                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
+                Some(BufferedFtsOp::Put {
+                    doc_id,
+                    title: std::mem::take(&mut scratch.title),
+                    body: std::mem::take(&mut scratch.body),
+                })
             }
+            MutationOp::Patch { .. } => post_image.map(|row| {
+                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
+                BufferedFtsOp::Put {
+                    doc_id,
+                    title: std::mem::take(&mut scratch.title),
+                    body: std::mem::take(&mut scratch.body),
+                }
+            }),
         }
-        Some(dirty)
     }
 
-    fn record_commit(&mut self, commit_ts: u64, docs: Vec<u32>) {
-        if docs.is_empty() {
-            return;
-        }
-        self.recent_commits
-            .entry(commit_ts)
-            .or_default()
-            .extend(docs);
-        while self.recent_commits.len() > MAX_RECENT_COMMITS {
-            if let Some((oldest_ts, _)) = self.recent_commits.pop_first() {
-                self.min_covered_ts = self.min_covered_ts.max(oldest_ts);
+    fn apply_live_mutation(
+        &mut self,
+        columns: &Vec<ColumnId>,
+        doc_id: u32,
+        op: &MutationOp,
+        post_image: Option<&Row>,
+        scratch: &mut FtsApplyScratch,
+        persist_ops: Option<&mut Vec<BufferedFtsOp>>,
+    ) -> Option<usize> {
+        match op {
+            MutationOp::Delete => {
+                self.remove_doc(doc_id);
+                if let Some(ops) = persist_ops {
+                    ops.push(BufferedFtsOp::Delete(doc_id));
+                }
+                Some(32)
+            }
+            MutationOp::Put(row) => {
+                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
+                self.insert_doc_with_scratch(
+                    doc_id,
+                    &scratch.title,
+                    &scratch.body,
+                    &mut scratch.insert,
+                );
+                let hint = 64usize
+                    .saturating_add(scratch.title.len())
+                    .saturating_add(scratch.body.len());
+                if let Some(ops) = persist_ops {
+                    ops.push(BufferedFtsOp::Put {
+                        doc_id,
+                        title: scratch.title.clone(),
+                        body: scratch.body.clone(),
+                    });
+                }
+                Some(hint)
+            }
+            MutationOp::Patch { .. } => {
+                if let Some(row) = post_image {
+                    extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
+                    self.insert_doc_with_scratch(
+                        doc_id,
+                        &scratch.title,
+                        &scratch.body,
+                        &mut scratch.insert,
+                    );
+                    let hint = 64usize
+                        .saturating_add(scratch.title.len())
+                        .saturating_add(scratch.body.len());
+                    if let Some(ops) = persist_ops {
+                        ops.push(BufferedFtsOp::Put {
+                            doc_id,
+                            title: scratch.title.clone(),
+                            body: scratch.body.clone(),
+                        });
+                    }
+                    Some(hint)
+                } else {
+                    None
+                }
             }
         }
     }
-    fn heap_bytes(&self) -> usize {
-        let commits: usize = self
-            .recent_commits
-            .values()
-            .map(|docs| 32 + docs.capacity() * std::mem::size_of::<u32>())
-            .sum();
-        let buffered = self
-            .build_buffer_bytes
-            .saturating_add(self.persist_buffer_bytes);
-        self.index
-            .memory_bytes()
-            .saturating_add(commits)
-            .saturating_add(buffered)
-    }
-}
 
-/// One live full-text index managed by the engine.
-pub(crate) struct LiveFts {
-    pub(crate) id: IndexId,
-    pub(crate) table: TableId,
-    pub(crate) columns: Vec<ColumnId>,
-    inner: RwLock<LiveFtsState>,
-    pub(crate) dirty: AtomicBool,
-    pub(crate) dropped: AtomicBool,
-    pub(crate) last_ts: AtomicU64,
-    apply_gen: AtomicU64,
-    cached_bytes: AtomicU64,
-    updates: AtomicU64,
-    max_build_bytes: usize,
-    pub(crate) persist_lock: Mutex<()>,
-}
-
-impl LiveFts {
-    fn refresh_cached_bytes(&self, state: &LiveFtsState) -> usize {
-        let bytes = state.heap_bytes();
-        self.cached_bytes.store(bytes as u64, Ordering::Relaxed);
-        bytes
-    }
-
-    fn maybe_refresh_cached_bytes(&self, state: &LiveFtsState, touched_docs: usize) {
-        let u = self.updates.fetch_add(1, Ordering::Relaxed);
-        if touched_docs >= 16 || state.index.vocab_size() <= 2_048 || (u & 255) == 0 {
-            self.refresh_cached_bytes(state);
+    fn replay_op(&mut self, op: BufferedFtsOp, scratch: &mut FtsApplyScratch) -> u32 {
+        match op {
+            BufferedFtsOp::Delete(doc_id) => {
+                self.remove_doc(doc_id);
+                doc_id
+            }
+            BufferedFtsOp::Put {
+                doc_id,
+                title,
+                body,
+            } => {
+                self.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch.insert);
+                doc_id
+            }
         }
     }
+
+    fn ops_bytes(ops: &[BufferedFtsOp]) -> usize {
+        32 + ops
+            .iter()
+            .map(|op| match op {
+                BufferedFtsOp::Delete(_) => 24,
+                BufferedFtsOp::Put { title, body, .. } => 56 + title.capacity() + body.capacity(),
+            })
+            .sum::<usize>()
+    }
+
+    fn index_memory_bytes(&self) -> usize {
+        self.memory_bytes()
+    }
+
+    fn eager_refresh_bytes(&self, touched_docs: usize) -> bool {
+        touched_docs >= 16 || self.vocab_size() <= 2_048
+    }
+
+    fn snapshot_for_persist(&self) -> Self {
+        self.snapshot_for_persist()
+    }
+
+    fn write_with_ts(
+        &self,
+        ts: u64,
+        write_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.write_with_ts(ts, write_chunk)
+    }
+
+    fn reopen_persisted(final_name: &str, vfs: &dyn Vfs) -> Option<Self> {
+        vfs.open_read(final_name)
+            .ok()
+            .and_then(|rf| Self::open_reader(final_name, rf).ok())
+            .map(|(_, idx)| idx)
+    }
 }
 
-/// Registry of all live [`IndexKind::Fulltext`] indexes on an [`EngineInner`].
-pub(crate) struct FtsStore {
-    /// Fast-path count so commits on databases without fulltext indexes take zero locks.
-    count: AtomicU64,
-    by_index: RwLock<HashMap<IndexId, Arc<LiveFts>>>,
-    by_table: RwLock<HashMap<TableId, Vec<Arc<LiveFts>>>>,
-    max_buffer_bytes: usize,
-    max_build_bytes: usize,
-}
+/// One live full-text index managed by the engine (`ADR-0063`).
+pub(crate) type LiveFts = LiveSidecar<FtsIndex>;
+
+/// Registry of all live [`IndexKind::Fulltext`] indexes on an [`EngineInner`] (`ADR-0063`).
+pub(crate) type FtsStore = SidecarIndexStore<FtsIndex>;
 
 impl Default for FtsStore {
     fn default() -> Self {
@@ -353,568 +338,15 @@ impl FtsStore {
     pub(crate) fn with_budget(memory_budget: usize) -> Self {
         let max_buffer_bytes = (memory_budget / 4).clamp(64 * 1024, 32 * 1024 * 1024);
         let max_build_bytes = (memory_budget / 2).clamp(256 * 1024, 64 * 1024 * 1024);
-        Self {
-            count: AtomicU64::new(0),
-            by_index: RwLock::new(HashMap::new()),
-            by_table: RwLock::new(HashMap::new()),
+        Self::with_sidecar_budget(SidecarBudget {
             max_buffer_bytes,
-            max_build_bytes,
-        }
+            max_index_bytes: 0,
+            max_resident_bytes: Some(max_build_bytes),
+        })
     }
 
     pub(crate) fn max_build_bytes(&self) -> usize {
-        self.max_build_bytes
-    }
-
-    pub(crate) fn register_scan_fallback(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: Vec<ColumnId>,
-        ts: Timestamp,
-    ) -> Arc<LiveFts> {
-        let live = Arc::new(LiveFts {
-            id,
-            table,
-            columns,
-            inner: RwLock::new(LiveFtsState::scan_fallback(ts.get())),
-            dirty: AtomicBool::new(false),
-            dropped: AtomicBool::new(false),
-            last_ts: AtomicU64::new(ts.get()),
-            apply_gen: AtomicU64::new(0),
-            cached_bytes: AtomicU64::new(0),
-            updates: AtomicU64::new(0),
-            max_build_bytes: self.max_build_bytes,
-            persist_lock: Mutex::new(()),
-        });
-        self.insert_live(live)
-    }
-
-    /// Exact resident heap estimate across all live full-text indexes (also refreshing cached
-    /// byte estimates). `O(1)` when no full-text index exists.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        if self.count.load(Ordering::Acquire) == 0 {
-            return 0;
-        }
-        let map = read(&self.by_index);
-        let mut total = 0usize;
-        for live in map.values() {
-            if live.dropped.load(Ordering::Acquire) {
-                continue;
-            }
-            let state = read(&live.inner);
-            total = total.saturating_add(live.refresh_cached_bytes(&state));
-        }
-        total
-    }
-
-    /// Fast `O(indexes)` cached resident byte sum (`0` in `O(1)` when no full-text index exists).
-    pub(crate) fn cached_memory_bytes(&self) -> u64 {
-        if self.count.load(Ordering::Acquire) == 0 {
-            return 0;
-        }
-        let map = read(&self.by_index);
-        map.values()
-            .filter(|live| !live.dropped.load(Ordering::Acquire))
-            .map(|live| live.cached_bytes.load(Ordering::Relaxed))
-            .fold(0u64, u64::saturating_add)
-    }
-
-    /// True if any non-dropped full-text index has unpersisted in-memory deltas.
-    pub(crate) fn has_dirty(&self) -> bool {
-        if self.count.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let map = read(&self.by_index);
-        map.values()
-            .any(|live| !live.dropped.load(Ordering::Acquire) && live.dirty.load(Ordering::Acquire))
-    }
-
-    fn insert_live(&self, live: Arc<LiveFts>) -> Arc<LiveFts> {
-        let id = live.id;
-        let table = live.table;
-        {
-            let mut map = write(&self.by_index);
-            map.insert(id, Arc::clone(&live));
-            self.count.store(map.len() as u64, Ordering::Release);
-        }
-        {
-            let mut by_t = write(&self.by_table);
-            let list = by_t.entry(table).or_default();
-            list.retain(|x| x.id != id);
-            list.push(Arc::clone(&live));
-        }
-        live
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn register(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: Vec<ColumnId>,
-        index: FtsIndex,
-        dirty: bool,
-        ts: Timestamp,
-        min_covered_ts: Timestamp,
-        has_u64_row_ids: bool,
-    ) -> Arc<LiveFts> {
-        let init_state = LiveFtsState::ready(index, min_covered_ts.get(), has_u64_row_ids);
-        let init_bytes = init_state.heap_bytes() as u64;
-        let live = Arc::new(LiveFts {
-            id,
-            table,
-            columns,
-            inner: RwLock::new(init_state),
-            dirty: AtomicBool::new(dirty),
-            dropped: AtomicBool::new(false),
-            last_ts: AtomicU64::new(ts.get()),
-            apply_gen: AtomicU64::new(0),
-            cached_bytes: AtomicU64::new(init_bytes),
-            updates: AtomicU64::new(0),
-            max_build_bytes: self.max_build_bytes,
-            persist_lock: Mutex::new(()),
-        });
-        self.insert_live(live)
-    }
-
-    /// Registers a newly created fulltext index in `Building` state *before* leaving
-    /// `CommitSection`, so every subsequent commit is buffered and replayed once the backfill
-    /// finishes (mirroring `ADR-0030`).
-    pub(crate) fn register_building(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: Vec<ColumnId>,
-        build_ts: Timestamp,
-    ) -> Arc<LiveFts> {
-        let live = Arc::new(LiveFts {
-            id,
-            table,
-            columns,
-            inner: RwLock::new(LiveFtsState::building(build_ts.get())),
-            dirty: AtomicBool::new(true),
-            dropped: AtomicBool::new(false),
-            last_ts: AtomicU64::new(build_ts.get()),
-            apply_gen: AtomicU64::new(0),
-            cached_bytes: AtomicU64::new(0),
-            updates: AtomicU64::new(0),
-            max_build_bytes: self.max_build_bytes,
-            persist_lock: Mutex::new(()),
-        });
-        self.insert_live(live)
-    }
-
-    pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveFts>> {
-        read(&self.by_index).get(&id).cloned()
-    }
-
-    pub(crate) fn remove_index(&self, id: IndexId, vfs: Option<&dyn Vfs>) {
-        let removed = {
-            let mut map = write(&self.by_index);
-            let r = map.remove(&id);
-            self.count.store(map.len() as u64, Ordering::Release);
-            r
-        };
-        if let Some(live) = removed {
-            live.dropped.store(true, Ordering::Release);
-            let mut by_t = write(&self.by_table);
-            if let Some(list) = by_t.get_mut(&live.table) {
-                list.retain(|x| x.id != id);
-                if list.is_empty() {
-                    by_t.remove(&live.table);
-                }
-            }
-        }
-        if let Some(vfs) = vfs {
-            let name = fts_filename(id);
-            let tmp_name = format!("{name}.tmp");
-            let _ = vfs.remove(&name);
-            let _ = vfs.remove(&tmp_name);
-            let _ = vfs.sync_dir();
-        }
-    }
-
-    /// Applies committed row mutations to any fulltext indexes on the touched tables.
-    ///
-    /// Acquires `write(&live.inner)` at most once per affected index per commit so a concurrent
-    /// `persist_one` can never observe a torn half-applied commit.
-    pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
-        if self.count.load(Ordering::Acquire) == 0 || commit.mutations.is_empty() {
-            return;
-        }
-        let by_t = read(&self.by_table);
-        if by_t.is_empty() {
-            return;
-        }
-        let mut touched_tables: Vec<TableId> = Vec::new();
-        for m in &commit.mutations {
-            if by_t.contains_key(&m.table) && !touched_tables.contains(&m.table) {
-                touched_tables.push(m.table);
-            }
-        }
-        if touched_tables.is_empty() {
-            return;
-        }
-        let mut title = String::new();
-        let mut body = String::new();
-        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
-        let commit_ts = commit.commit_ts.get();
-
-        for table in touched_tables {
-            let Some(indexes) = by_t.get(&table) else {
-                continue;
-            };
-            for live in indexes {
-                let any_touches = commit
-                    .mutations
-                    .iter()
-                    .filter(|m| m.table == table)
-                    .any(|m| match &m.op {
-                        MutationOp::Patch { slots, .. } => {
-                            slots.iter().any(|(c, _)| live.columns.contains(c))
-                        }
-                        MutationOp::Put(_) | MutationOp::Delete => true,
-                    });
-                if !any_touches {
-                    continue;
-                }
-                let mut state = write(&live.inner);
-                if state.scan_fallback {
-                    continue;
-                }
-                if state.build_buffer.is_some() {
-                    let mut ops = Vec::new();
-                    let mut saw_u64 = false;
-                    for (m, img) in commit
-                        .mutations
-                        .iter()
-                        .zip(images.iter())
-                        .filter(|(m, _)| m.table == table)
-                    {
-                        let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                            saw_u64 = true;
-                            continue;
-                        };
-                        if let MutationOp::Patch { slots, .. } = &m.op
-                            && !slots.iter().any(|(c, _)| live.columns.contains(c))
-                        {
-                            continue;
-                        }
-                        match &m.op {
-                            MutationOp::Delete => ops.push(BufferedFtsOp::Delete(doc_id)),
-                            MutationOp::Put(row) => {
-                                extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                                ops.push(BufferedFtsOp::Put {
-                                    doc_id,
-                                    title: std::mem::take(&mut title),
-                                    body: std::mem::take(&mut body),
-                                });
-                            }
-                            MutationOp::Patch { .. } => {
-                                if let Some(row) = img {
-                                    extract_title_body_into(
-                                        row,
-                                        &live.columns,
-                                        &mut title,
-                                        &mut body,
-                                    );
-                                    ops.push(BufferedFtsOp::Put {
-                                        doc_id,
-                                        title: std::mem::take(&mut title),
-                                        body: std::mem::take(&mut body),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if !ops.is_empty() {
-                        let n_ops = ops.len();
-                        let added_bytes = fts_ops_bytes(&ops);
-                        let new_bytes = state.build_buffer_bytes.saturating_add(added_bytes);
-                        if new_bytes > self.max_buffer_bytes {
-                            // Concurrent commit volume during backfill exceeded budget: drop
-                            // buffered ops and degrade cleanly to exact snapshot scans.
-                            state.build_buffer = None;
-                            state.build_buffer_bytes = 0;
-                            state.scan_fallback = true;
-                            live.refresh_cached_bytes(&state);
-                        } else if let Some(buf) = state.build_buffer.as_mut() {
-                            buf.push((commit_ts, ops));
-                            state.build_buffer_bytes = new_bytes;
-                            live.dirty.store(true, Ordering::Release);
-                            live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                            live.apply_gen.fetch_add(1, Ordering::AcqRel);
-                            live.maybe_refresh_cached_bytes(&state, n_ops);
-                        }
-                    }
-                    if saw_u64 {
-                        state.has_u64_row_ids = true;
-                    }
-                    continue;
-                }
-
-                let mut touched_docs = Vec::new();
-                let record_persist = state.persist_buffer.is_some();
-                let mut persist_ops = if record_persist {
-                    Some(Vec::new())
-                } else {
-                    None
-                };
-                for (m, img) in commit
-                    .mutations
-                    .iter()
-                    .zip(images.iter())
-                    .filter(|(m, _)| m.table == table)
-                {
-                    let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                        state.has_u64_row_ids = true;
-                        continue;
-                    };
-                    if let MutationOp::Patch { slots, .. } = &m.op
-                        && !slots.iter().any(|(c, _)| live.columns.contains(c))
-                    {
-                        continue;
-                    }
-                    match &m.op {
-                        MutationOp::Delete => {
-                            state.index.remove_doc(doc_id);
-                            if let Some(ops) = persist_ops.as_mut() {
-                                ops.push(BufferedFtsOp::Delete(doc_id));
-                            }
-                        }
-                        MutationOp::Put(row) => {
-                            extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                            state.index.insert_doc_with_scratch(
-                                doc_id,
-                                &title,
-                                &body,
-                                &mut scratch,
-                            );
-                            if let Some(ops) = persist_ops.as_mut() {
-                                ops.push(BufferedFtsOp::Put {
-                                    doc_id,
-                                    title: title.clone(),
-                                    body: body.clone(),
-                                });
-                            }
-                        }
-                        MutationOp::Patch { .. } => {
-                            if let Some(row) = img {
-                                extract_title_body_into(row, &live.columns, &mut title, &mut body);
-                                state.index.insert_doc_with_scratch(
-                                    doc_id,
-                                    &title,
-                                    &body,
-                                    &mut scratch,
-                                );
-                                if let Some(ops) = persist_ops.as_mut() {
-                                    ops.push(BufferedFtsOp::Put {
-                                        doc_id,
-                                        title: title.clone(),
-                                        body: body.clone(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    touched_docs.push(doc_id);
-                }
-                if !touched_docs.is_empty() {
-                    let n_touched = touched_docs.len();
-                    if let Some(ops) = persist_ops
-                        && !ops.is_empty()
-                        && state.persist_buffer.is_some()
-                    {
-                        let added_bytes = fts_ops_bytes(&ops);
-                        let new_bytes = state.persist_buffer_bytes.saturating_add(added_bytes);
-                        if new_bytes > self.max_buffer_bytes {
-                            state.persist_buffer = None;
-                            state.persist_buffer_bytes = 0;
-                            state.persist_overflow = true;
-                        } else if let Some(buf) = state.persist_buffer.as_mut() {
-                            buf.push((commit_ts, ops));
-                            state.persist_buffer_bytes = new_bytes;
-                        }
-                    }
-                    state.record_commit(commit_ts, touched_docs);
-                    live.dirty.store(true, Ordering::Release);
-                    live.last_ts.fetch_max(commit_ts, Ordering::AcqRel);
-                    live.apply_gen.fetch_add(1, Ordering::AcqRel);
-                    live.maybe_refresh_cached_bytes(&state, n_touched);
-                    if live.cached_bytes.load(Ordering::Relaxed) as usize > self.max_build_bytes
-                        && live.refresh_cached_bytes(&state) > self.max_build_bytes
-                    {
-                        state.enter_scan_fallback(commit_ts);
-                        live.dirty.store(false, Ordering::Release);
-                        live.refresh_cached_bytes(&state);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs` using a streaming
-    /// single-pass write outside the index lock, after ensuring WAL durability up to the stamped
-    /// timestamp, then swaps the live index to the newly persisted lazy disk-backed segment and
-    /// replays any commits that landed during the I/O window so heap deltas stay bounded even
-    /// under continuous concurrent writes.
-    pub(crate) fn persist_one(
-        live: &LiveFts,
-        vfs: &dyn Vfs,
-        through_ts: Timestamp,
-        make_durable: impl Fn(Timestamp) -> Result<()>,
-    ) -> Result<()> {
-        struct PersistBufferGuard<'a> {
-            live: &'a LiveFts,
-            armed: bool,
-        }
-        impl Drop for PersistBufferGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let mut state = write(&self.live.inner);
-                    state.persist_buffer = None;
-                    state.persist_buffer_bytes = 0;
-                    state.persist_overflow = false;
-                    self.live.refresh_cached_bytes(&state);
-                }
-            }
-        }
-
-        let _persist_guard = lock(&live.persist_lock);
-        if live.dropped.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // Snapshot the index and arm `persist_buffer` under a brief write lock, then release the
-        // lock before WAL sync and disk streaming so concurrent commits never stall.
-        let (snap, snap_ts, snap_gen) = {
-            let mut state = write(&live.inner);
-            if state.uses_scan_fallback() {
-                return Ok(());
-            }
-            state.persist_buffer = Some(Vec::new());
-            state.persist_buffer_bytes = 0;
-            state.persist_overflow = false;
-            (
-                state.index.snapshot_for_persist(),
-                live.last_ts.load(Ordering::Acquire),
-                live.apply_gen.load(Ordering::Acquire),
-            )
-        };
-        let mut buf_guard = PersistBufferGuard { live, armed: true };
-
-        let ts = through_ts.get().max(snap_ts);
-        // Ensure WAL commits up to `ts` are durable before stamping `persisted_ts = ts` on disk.
-        make_durable(Timestamp::new(ts))?;
-        if live.dropped.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        let final_name = fts_filename(live.id);
-        let tmp_name = format!("{final_name}.tmp");
-        let _ = vfs.remove(&tmp_name);
-        {
-            let mut f = vfs.create(&tmp_name)?;
-            snap.write_with_ts(ts, |chunk| f.append(chunk))?;
-            f.sync()?;
-        }
-        drop(snap);
-        if live.dropped.load(Ordering::Acquire) {
-            let _ = vfs.remove(&tmp_name);
-            return Ok(());
-        }
-        vfs.rename(&tmp_name, &final_name)?;
-        vfs.sync_dir()?;
-        // Swap the live in-memory build/delta to the freshly persisted lazy disk-backed segment
-        // and rebase any commits buffered during the I/O window so heap memory is released even
-        // under continuous concurrent writes.
-        if live.dropped.load(Ordering::Acquire) {
-            let _ = vfs.remove(&final_name);
-            let _ = vfs.sync_dir();
-            return Ok(());
-        }
-        let disk_fts = vfs
-            .open_read(&final_name)
-            .ok()
-            .and_then(|rf| FtsIndex::open_reader(&final_name, rf).ok())
-            .map(|(_, idx)| idx);
-        let mut state = write(&live.inner);
-        let buffered = state.persist_buffer.take().unwrap_or_default();
-        state.persist_buffer_bytes = 0;
-        let overflowed = std::mem::take(&mut state.persist_overflow);
-        buf_guard.armed = false;
-        if !live.dropped.load(Ordering::Acquire) && !state.uses_scan_fallback() {
-            let had_concurrent = overflowed
-                || !buffered.is_empty()
-                || live.apply_gen.load(Ordering::Acquire) != snap_gen;
-            if overflowed {
-                // `persist_buffer` exceeded budget during I/O, so `disk_fts` is missing some
-                // concurrent commits. If resident delta memory already exceeds `max_build_bytes`,
-                // degrade cleanly to bounded `scan_fallback` to break any persist-overflow
-                // feedback loop; otherwise keep `dirty = true` for the next checkpoint retry.
-                if live.refresh_cached_bytes(&state) > live.max_build_bytes {
-                    state.enter_scan_fallback(live.last_ts.load(Ordering::Acquire));
-                    live.dirty.store(false, Ordering::Release);
-                    live.refresh_cached_bytes(&state);
-                } else {
-                    live.dirty.store(true, Ordering::Release);
-                }
-            } else if let Some(mut disk_fts) = disk_fts {
-                if !buffered.is_empty() {
-                    let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
-                    for (_, ops) in buffered {
-                        for op in ops {
-                            match op {
-                                BufferedFtsOp::Delete(doc_id) => disk_fts.remove_doc(doc_id),
-                                BufferedFtsOp::Put {
-                                    doc_id,
-                                    title,
-                                    body,
-                                } => disk_fts.insert_doc_with_scratch(
-                                    doc_id,
-                                    &title,
-                                    &body,
-                                    &mut scratch,
-                                ),
-                            }
-                        }
-                    }
-                }
-                state.index = disk_fts;
-                live.dirty.store(had_concurrent, Ordering::Release);
-                live.last_ts.fetch_max(ts, Ordering::AcqRel);
-            } else if !had_concurrent {
-                live.dirty.store(false, Ordering::Release);
-                live.last_ts.fetch_max(ts, Ordering::AcqRel);
-            }
-            live.refresh_cached_bytes(&state);
-        }
-        Ok(())
-    }
-
-    /// Persists all dirty (or behind-`through_ts`) fulltext indexes to disk (called on
-    /// `checkpoint()` and `close()`), so clean reopens always hit the O(1) `.fts` fast path.
-    pub(crate) fn persist_dirty(
-        &self,
-        vfs: &dyn Vfs,
-        through_ts: Timestamp,
-        make_durable: impl Fn(Timestamp) -> Result<()>,
-    ) -> Result<()> {
-        if self.count.load(Ordering::Acquire) == 0 {
-            return Ok(());
-        }
-        let all: Vec<Arc<LiveFts>> = read(&self.by_index).values().cloned().collect();
-        for live in all {
-            if live.dropped.load(Ordering::Acquire) {
-                continue;
-            }
-            if live.dirty.load(Ordering::Acquire)
-                || live.last_ts.load(Ordering::Acquire) < through_ts.get()
-            {
-                Self::persist_one(&live, vfs, through_ts, &make_durable)?;
-            }
-        }
-        Ok(())
+        self.budget().max_resident_bytes.unwrap_or(usize::MAX)
     }
 }
 
@@ -1288,12 +720,17 @@ impl EngineInner {
         let final_name = fts_filename(id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = self.vfs.remove(&tmp_name);
-        {
+        let write_res: Result<()> = (|| {
             let mut f = self.vfs.create(&tmp_name)?;
             FtsBulkBuilder::write_merged_with_ts(shards, ts.get(), |chunk| f.append(chunk))?;
             f.sync()?;
+            self.vfs.rename(&tmp_name, &final_name)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = self.vfs.remove(&tmp_name);
+            return Err(e);
         }
-        self.vfs.rename(&tmp_name, &final_name)?;
         self.vfs.sync_dir()?;
         let rf = self.vfs.open_read(&final_name)?;
         let (_, disk_fts) = FtsIndex::open_reader(&final_name, rf)?;
@@ -1320,22 +757,9 @@ impl EngineInner {
         }
         drop(cat);
 
-        // Sweep orphan `.fts` and `.fts.tmp` files left behind by a crash during CREATE/DROP
-        // using the directory listing already captured by recovery.
         let live_names: HashSet<String> =
             fulltext_defs.iter().map(|d| fts_filename(d.id)).collect();
-        let mut removed_any = false;
-        for name in dir_entries {
-            let is_fts_artifact =
-                name.starts_with("fts-") && (name.ends_with(".fts") || name.ends_with(".fts.tmp"));
-            if is_fts_artifact && !live_names.contains(name) {
-                self.vfs.remove(name)?;
-                removed_any = true;
-            }
-        }
-        if removed_any {
-            self.vfs.sync_dir()?;
-        }
+        sweep_orphan_sidecars(self.vfs.as_ref(), dir_entries, "fts-", ".fts", &live_names)?;
 
         for def in fulltext_defs {
             let cols = def.fulltext_columns().to_vec();
@@ -1529,24 +953,14 @@ impl EngineInner {
                     // committed index remains live and consistent; degrade to scan-fallback if
                     // scanning or budget fails.
                     if matches!(persist_err, Error::MemoryBudgetExceeded { .. }) {
-                        let mut state = write(&live.inner);
-                        state.build_buffer = None;
-                        state.build_buffer_bytes = 0;
-                        state.scan_fallback = true;
-                        live.refresh_cached_bytes(&state);
-                        drop(state);
+                        live.fail_build();
                         self.reconcile_memory_budget();
                         return Err(persist_err);
                     }
                     match self.build_fts_in_memory_from_table(index_id, table, columns, commit_ts) {
                         Ok((idx, u64_seen)) => (idx, u64_seen, false),
                         Err(_) => {
-                            let mut state = write(&live.inner);
-                            state.build_buffer = None;
-                            state.build_buffer_bytes = 0;
-                            state.scan_fallback = true;
-                            live.refresh_cached_bytes(&state);
-                            drop(state);
+                            live.fail_build();
                             self.reconcile_memory_budget();
                             return Err(persist_err);
                         }
@@ -1555,66 +969,25 @@ impl EngineInner {
             };
 
         // Install the built base and catch up every concurrent commit buffered during the scan.
-        let replayed = {
-            let mut state = write(&live.inner);
-            if live.dropped.load(Ordering::Acquire) || state.scan_fallback {
-                drop(state);
+        let replayed = match live.finish_build(disk_fts, saw_u64, commit_ts, persisted_base) {
+            BuildInstallOutcome::Installed { replayed_commits } => replayed_commits,
+            BuildInstallOutcome::Aborted => {
                 let name = fts_filename(index_id);
                 let _ = self.vfs.remove(&name);
                 let _ = self.vfs.sync_dir();
+                self.reconcile_memory_budget();
                 return Ok(());
             }
-            state.index = disk_fts;
-            state.has_u64_row_ids |= saw_u64;
-            let buffered = state.build_buffer.take().unwrap_or_default();
-            state.build_buffer_bytes = 0;
-            let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
-            let mut replayed_count = 0usize;
-            for (op_ts, ops) in buffered {
-                if op_ts <= commit_ts.get() {
-                    continue;
-                }
-                let mut touched_docs = Vec::with_capacity(ops.len());
-                for op in ops {
-                    match op {
-                        BufferedFtsOp::Delete(doc_id) => {
-                            state.index.remove_doc(doc_id);
-                            touched_docs.push(doc_id);
-                        }
-                        BufferedFtsOp::Put {
-                            doc_id,
-                            title,
-                            body,
-                        } => {
-                            state.index.insert_doc_with_scratch(
-                                doc_id,
-                                &title,
-                                &body,
-                                &mut scratch,
-                            );
-                            touched_docs.push(doc_id);
-                        }
-                    }
-                }
-                if !touched_docs.is_empty() {
-                    state.record_commit(op_ts, touched_docs);
-                    replayed_count += 1;
-                }
-            }
-            live.dirty
-                .store(!persisted_base || replayed_count > 0, Ordering::Release);
-            live.apply_gen.fetch_add(1, Ordering::AcqRel);
-            live.refresh_cached_bytes(&state);
-            replayed_count
         };
 
-        if replayed > 0 && persisted_base && !live.dropped.load(Ordering::Acquire) {
+        if replayed > 0 && persisted_base && !live.is_dropped() {
             // The live index is already consistent in memory and the catalog DDL is durable in the
             // WAL; treat optional disk-cache refresh as best-effort so an I/O error leaves
             // `live.dirty = true` for the next checkpoint/close instead of evicting the live index.
             let _ = FtsStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
                 self.lsm_env.make_durable(t)
             });
+            live.enforce_resident_budget();
         }
         self.reconcile_memory_budget();
         Ok(())
@@ -1663,7 +1036,7 @@ impl Engine {
             .fts
             .get(idx_id)
             .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let state = read(&live.inner);
+        let state = live.read_state();
         Ok(FtsStats {
             doc_count: state.index.doc_count(),
             vocab_size: state.index.vocab_size(),
@@ -2036,7 +1409,7 @@ impl crate::Txn<'_> {
 
         loop {
             let missing_dirty = {
-                let state = read(&live.inner);
+                let state = live.read_state();
                 if state.uses_scan_fallback() || state.has_u64_row_ids {
                     drop(state);
                     return self.fts_scan_fallback(
