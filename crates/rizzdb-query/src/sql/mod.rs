@@ -42,9 +42,9 @@ use crate::{CmpOp, ResultSet};
 pub use fk::check_row_foreign_keys;
 pub use rizzdb_sql::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InsertSource, InsertValue, JoinClause,
-    MAX_EXPR_DEPTH, OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey,
-    PreparedDescription, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr,
-    Statement, TableRef, parse_sql, parse_sql_expr,
+    OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey, PreparedDescription, SelectItem,
+    SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+    parse_sql_expr,
 };
 
 /// Runs `f` with a consistent statement-scoped UTC timestamp for SQL `CURRENT_TIMESTAMP` /
@@ -72,13 +72,13 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
     crate::budget::check_cancel()?;
     let pool_max_tokens = crate::budget::remaining_bytes().map(|rem| {
         // Each spanned token entry in the lexer + parser unzip costs ~64 bytes transiently.
-        (rem / 64).clamp(1_024, rizzdb_sql::MAX_TOKENS)
+        (rem / 64).clamp(1_024, rizzdb_sql::Limit::Tokens.max())
     });
-    let max_tokens = pool_max_tokens.unwrap_or(rizzdb_sql::MAX_TOKENS);
+    let max_tokens = pool_max_tokens.unwrap_or(rizzdb_sql::Limit::Tokens.max());
     let stmt = match rizzdb_sql::parse_sql_with_token_limit(sql, max_tokens) {
         Ok(s) => s,
         Err(Error::InvalidQuery { ref message })
-            if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::MAX_TOKENS)
+            if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::Limit::Tokens.max())
                 && message.contains("maximum token limit") =>
         {
             crate::budget::charge_checked(max_tokens.saturating_mul(64).saturating_add(64))?;

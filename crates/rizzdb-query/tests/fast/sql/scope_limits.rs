@@ -28,7 +28,7 @@ fn a_select_joins_at_most_max_joins_tables() {
     let e = engine();
     execute_sql(&e, "CREATE TABLE a (id INT PRIMARY KEY)").expect("ok");
     execute_sql(&e, "INSERT INTO a VALUES (1), (2)").expect("ok");
-    let max = rizzdb_sql::MAX_JOINS;
+    let max = rizzdb_sql::limits::MAX_JOINS;
     assert_eq!(query_rows(&e, &joins_sql(max, "JOIN")).len(), 2);
     for kind in ["JOIN", "LEFT JOIN", "LEFT SEMI JOIN", "LEFT ANTI JOIN"] {
         let err = execute_sql(&e, &joins_sql(max + 1, kind)).unwrap_err();

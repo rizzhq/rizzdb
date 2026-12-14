@@ -318,6 +318,39 @@ pub(crate) fn raw_parts_uses(src: &Source) -> BTreeSet<usize> {
     out
 }
 
+/// The `MAX_*` constants of `crates/rizzdb-sql/src/limits.rs`.
+const LIMIT_CONSTS: [&str; 9] = [
+    "MAX_TOKENS",
+    "MAX_EXPR_DEPTH",
+    "MAX_TREE_DEPTH",
+    "MAX_ARITH_CHAIN",
+    "MAX_AST_NODES",
+    "MAX_COLUMNS",
+    "MAX_TABLE_CONSTRAINTS",
+    "MAX_CTES",
+    "MAX_JOINS",
+];
+
+/// ADR-0066 (query limits): a frontend limit is named outside test code only through
+/// `Limit`, so `Limit::check` is the one place it is compared and its error worded.
+pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut out = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) {
+            return None;
+        }
+        out.extend(
+            direct(t, item.body.clone())
+                .into_iter()
+                .filter(|&i| t[i].ident().is_some_and(|id| LIMIT_CONSTS.contains(&id)))
+                .map(|i| t[i].line),
+        );
+        Some(())
+    });
+    out
+}
+
 const RETIRED_CAST_SHIMS: [&str; 3] = [
     "\"PG_CAST_ARRAY\"",
     "\"PG_CAST_ARRAY_NUMERIC\"",
@@ -1604,6 +1637,43 @@ impl Lint<'_> {
         );
         Ok(())
     }
+    /// ADR-0066: outside `crates/rizzdb-sql/src/limits.rs`, no production code names a
+    /// `MAX_*` query limit constant.
+    fn query_limits(&self) -> Res<()> {
+        let fixture = self.fixture("query-limits", &["limits/uses.rs"], &limit_uses)?;
+        let limits = self.root.join("crates/rizzdb-sql/src/limits.rs");
+        if !limits.is_file() {
+            return Err(
+                "the query-limits check's table crates/rizzdb-sql/src/limits.rs does not exist (moved? update its scope)"
+                    .to_owned(),
+            );
+        }
+        let mut dirs = Vec::new();
+        for name in ["rizzdb-sql", "rizzdb-query", "rizzdb-server"] {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the query-limits check's directory crates/{name}/src does not exist"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty(
+            "query-limits",
+            files(&dirs, &|p| is_production_name(p) && p != limits)?,
+        )?;
+        self.scan(
+            &paths,
+            "a MAX_* query limit named outside crates/rizzdb-sql/src/limits.rs (check through rizzdb_sql::Limit; ADR-0066)",
+            &limit_uses,
+        )?;
+        println!(
+            "check-disallowed: query limits ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
     /// Canonical value semantics: outside `crates/rizzdb-core/src`, engine/server production code
     /// must go through `rizzdb_core::SqlSetKey` and `CastTarget`/`CastRegistry` rather than
     /// calling `sql_set_eq`/`sql_set_hash`, retired `PG_CAST_*` shims, or ad-hoc
@@ -1664,6 +1734,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.loom()?;
     lint.raw_parts()?;
     lint.canonical_semantics()?;
+    lint.query_limits()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -1686,7 +1757,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 13] = [
+        let cases: [(&str, &[&str], Rule<'_>); 14] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1703,6 +1774,7 @@ mod tests {
                 &["semantics/canonical.rs"],
                 &canonical_semantics,
             ),
+            ("query-limits", &["limits/uses.rs"], &limit_uses),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),

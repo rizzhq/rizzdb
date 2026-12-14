@@ -2153,7 +2153,7 @@ fn verification_round4_p0_regressions() {
 
     // 2. Total CTE count is bounded by MAX_CTES in parser.
     let mut ctes = vec!["c0 AS (SELECT 1 AS a)".to_owned()];
-    for i in 1..=rizzdb_sql::parser::MAX_CTES {
+    for i in 1..=rizzdb_sql::limits::MAX_CTES {
         ctes.push(format!("c{i} AS (SELECT * FROM c0)"));
     }
     let too_many_ctes = format!("WITH {} SELECT * FROM c0", ctes.join(", "));

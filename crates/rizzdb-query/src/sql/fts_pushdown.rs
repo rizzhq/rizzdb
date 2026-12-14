@@ -591,7 +591,7 @@ fn resolve_tie_keys(
             }
             SelectItem::Agg { .. } => return None,
         }
-        if expanded.len() > rizzdb_sql::MAX_COLUMNS {
+        if rizzdb_sql::Limit::Columns.max() < expanded.len() {
             return None;
         }
     }

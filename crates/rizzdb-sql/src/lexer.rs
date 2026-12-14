@@ -2,6 +2,8 @@
 
 use rizzdb_core::{Error, Result};
 
+use crate::limits::Limit;
+
 /// A single lexical token.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Token {
@@ -80,15 +82,10 @@ fn lex_err(msg: impl Into<String>) -> Error {
     }
 }
 
-/// Hard upper bound on the number of lexical tokens produced from a single SQL statement
-/// (~24 MiB transient token vector even without a `QueryMemoryPool`; dynamically tightened by
-/// `prepare_sql` whenever a `QueryMemoryPool` is active).
-pub const MAX_TOKENS: usize = 524_288;
-
 /// Tokenizes `sql` into a flat token stream with byte spans `(token, start, end)`, capped at
-/// [`MAX_TOKENS`].
+/// [`Limit::Tokens`].
 pub(crate) fn tokenize_spanned(sql: &str) -> Result<Vec<(Token, usize, usize)>> {
-    tokenize_spanned_with_limit(sql, MAX_TOKENS)
+    tokenize_spanned_with_limit(sql, Limit::Tokens.max())
 }
 
 /// Tokenizes `sql` into a flat token stream with byte spans `(token, start, end)`, rejecting any
@@ -135,11 +132,7 @@ pub(crate) fn tokenize_spanned_with_limit(
             }
             continue;
         }
-        if out.len() >= max_tokens {
-            return Err(lex_err(format!(
-                "SQL statement exceeds maximum token limit ({max_tokens})"
-            )));
-        }
+        Limit::Tokens.check_at(out.len() + 1, max_tokens, || "SQL statement".into())?;
         let tok_start = i;
         let tok = match b {
             b'(' => {
@@ -281,18 +274,13 @@ pub(crate) fn tokenize_spanned_with_limit(
                 Token::Str(s)
             }
             b'"' => {
-                const MAX_IDENT_BYTES: usize = 256;
                 i += 1;
                 let mut s = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
                     if bytes[i] == b'"' {
                         if bytes.get(i + 1) == Some(&b'"') {
-                            if s.len() >= MAX_IDENT_BYTES {
-                                return Err(lex_err(format!(
-                                    "identifier exceeds maximum length ({MAX_IDENT_BYTES} bytes)"
-                                )));
-                            }
+                            Limit::IdentBytes.check(s.len() + 1, || "identifier".into())?;
                             s.push('"');
                             i += 2;
                         } else {
@@ -302,11 +290,9 @@ pub(crate) fn tokenize_spanned_with_limit(
                         }
                     } else {
                         let ch = sql[i..].chars().next().expect("valid utf8");
-                        if s.len().saturating_add(ch.len_utf8()) > MAX_IDENT_BYTES {
-                            return Err(lex_err(format!(
-                                "identifier exceeds maximum length ({MAX_IDENT_BYTES} bytes)"
-                            )));
-                        }
+                        Limit::IdentBytes.check(s.len().saturating_add(ch.len_utf8()), || {
+                            "identifier".into()
+                        })?;
                         s.push(ch);
                         i += ch.len_utf8();
                     }
@@ -367,16 +353,11 @@ pub(crate) fn tokenize_spanned_with_limit(
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                const MAX_IDENT_BYTES: usize = 256;
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                if i - start > MAX_IDENT_BYTES {
-                    return Err(lex_err(format!(
-                        "identifier exceeds maximum length ({MAX_IDENT_BYTES} bytes)"
-                    )));
-                }
+                Limit::IdentBytes.check(i - start, || "identifier".into())?;
                 Token::Ident(sql[start..i].to_owned())
             }
             b'$' => {
@@ -394,12 +375,7 @@ pub(crate) fn tokenize_spanned_with_limit(
                 if idx == 0 {
                     return Err(lex_err("parameter indices are 1-based (got $0)"));
                 }
-                const MAX_PARAM_INDEX: usize = 32_767;
-                if idx > MAX_PARAM_INDEX {
-                    return Err(lex_err(format!(
-                        "parameter index ${idx} exceeds maximum ({MAX_PARAM_INDEX})"
-                    )));
-                }
+                Limit::ParamIndex.check(idx, || format!("parameter index ${idx}"))?;
                 Token::Param(idx)
             }
             _ => {

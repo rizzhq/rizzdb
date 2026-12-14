@@ -1023,92 +1023,25 @@ fn table_ref_qualifier(tr: &rizzdb_sql::TableRef) -> String {
     })
 }
 
-pub(crate) fn qualify_expr_cols(expr: SqlExpr, scope: &[(String, String, DataType)]) -> SqlExpr {
-    match expr {
-        SqlExpr::Column(c) if c.table.is_none() => {
-            if let Some(idx) = resolve_col_in_schema(&c, scope) {
-                SqlExpr::Column(ColRef {
-                    table: Some(scope[idx].0.clone()),
-                    column: c.column,
-                })
-            } else {
-                SqlExpr::Column(c)
+pub(crate) fn qualify_expr_cols(
+    mut expr: SqlExpr,
+    scope: &[(String, String, DataType)],
+) -> SqlExpr {
+    fn qualify(e: &mut SqlExpr, scope: &[(String, String, DataType)]) {
+        match e {
+            SqlExpr::Column(c) => {
+                if c.table.is_none()
+                    && let Some(idx) = resolve_col_in_schema(c, scope)
+                {
+                    c.table = Some(scope[idx].0.clone());
+                }
             }
+            SqlExpr::InSubquery { .. } => {}
+            _ => e.for_each_child_mut(|c| qualify(c, scope)),
         }
-        SqlExpr::Column(c) => SqlExpr::Column(c),
-        SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => expr,
-        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
-            op,
-            Box::new(qualify_expr_cols(*a, scope)),
-            Box::new(qualify_expr_cols(*b, scope)),
-        ),
-        SqlExpr::And(a, b) => SqlExpr::And(
-            Box::new(qualify_expr_cols(*a, scope)),
-            Box::new(qualify_expr_cols(*b, scope)),
-        ),
-        SqlExpr::Or(a, b) => SqlExpr::Or(
-            Box::new(qualify_expr_cols(*a, scope)),
-            Box::new(qualify_expr_cols(*b, scope)),
-        ),
-        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
-            op,
-            Box::new(qualify_expr_cols(*a, scope)),
-            Box::new(qualify_expr_cols(*b, scope)),
-        ),
-        SqlExpr::Not(a) => SqlExpr::Not(Box::new(qualify_expr_cols(*a, scope))),
-        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(qualify_expr_cols(*a, scope))),
-        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(qualify_expr_cols(*a, scope))),
-        SqlExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => SqlExpr::Like {
-            expr: Box::new(qualify_expr_cols(*expr, scope)),
-            pattern: Box::new(qualify_expr_cols(*pattern, scope)),
-            negated,
-        },
-        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
-            expr: Box::new(qualify_expr_cols(*expr, scope)),
-            target,
-        },
-        SqlExpr::InSet {
-            expr,
-            values,
-            negated,
-        } => SqlExpr::InSet {
-            expr: Box::new(qualify_expr_cols(*expr, scope)),
-            values,
-            negated,
-        },
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => SqlExpr::Case {
-            operand: operand.map(|o| Box::new(qualify_expr_cols(*o, scope))),
-            branches: branches
-                .into_iter()
-                .map(|(w, t)| (qualify_expr_cols(w, scope), qualify_expr_cols(t, scope)))
-                .collect(),
-            else_expr: else_expr.map(|e| Box::new(qualify_expr_cols(*e, scope))),
-        },
-        SqlExpr::Func { name, args } => SqlExpr::Func {
-            name,
-            args: args
-                .into_iter()
-                .map(|a| qualify_expr_cols(a, scope))
-                .collect(),
-        },
-        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
-            func,
-            arg: arg.map(|a| Box::new(qualify_expr_cols(*a, scope))),
-        },
     }
+    qualify(&mut expr, scope);
+    expr
 }
 
 pub(super) fn split_complex_inner_join_on(
@@ -1489,23 +1422,16 @@ pub(crate) fn infer_empty_meta(
 ) -> Result<Vec<(String, DataType)>> {
     let mut meta = Vec::new();
     let check_cap = |len: usize| -> Result<()> {
-        if len >= rizzdb_sql::MAX_COLUMNS {
-            return Err(invalid(format!(
-                "SELECT projection exceeds maximum column limit ({})",
-                rizzdb_sql::MAX_COLUMNS
-            )));
-        }
+        rizzdb_sql::Limit::Columns.check(len + 1, || "SELECT projection".into())?;
         Ok(())
     };
     for (i, item) in items.iter().enumerate() {
         match item {
             SelectItem::Wildcard => {
-                if meta.len().saturating_add(base_cols.len()) > rizzdb_sql::MAX_COLUMNS {
-                    return Err(invalid(format!(
-                        "SELECT projection exceeds maximum column limit ({})",
-                        rizzdb_sql::MAX_COLUMNS
-                    )));
-                }
+                rizzdb_sql::Limit::Columns
+                    .check(meta.len().saturating_add(base_cols.len()), || {
+                        "SELECT projection".into()
+                    })?;
                 meta.extend(base_cols.iter().cloned());
             }
             SelectItem::QualifiedWildcard(qual) => {

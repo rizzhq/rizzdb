@@ -1855,7 +1855,7 @@ fn compile_vec_scan(
             }
             SelectItem::Agg { .. } => return None,
         }
-        if out_meta.len() > rizzdb_sql::MAX_COLUMNS {
+        if rizzdb_sql::Limit::Columns.max() < out_meta.len() {
             return None;
         }
     }

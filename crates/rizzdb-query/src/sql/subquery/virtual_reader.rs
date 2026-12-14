@@ -91,12 +91,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         rs: ResultSet,
     ) -> Result<()> {
         let meta = rs.columns();
-        if meta.len() > rizzdb_sql::MAX_COLUMNS {
-            return Err(invalid(format!(
-                "query exceeds maximum column limit of {}",
-                rizzdb_sql::MAX_COLUMNS
-            )));
-        }
+        rizzdb_sql::Limit::Columns.check(meta.len(), || "query".into())?;
         if let Some(cols) = rename_cols
             && cols.len() != meta.len()
         {

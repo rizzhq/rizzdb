@@ -454,14 +454,7 @@ fn describe_select_opt(
 
     let mut scope: Vec<ScopeCol> = Vec::new();
     let check_col_limit = |len: usize| -> Result<()> {
-        if len > crate::parser::MAX_COLUMNS {
-            return Err(Error::InvalidQuery {
-                message: format!(
-                    "query exceeds maximum column limit of {}",
-                    crate::parser::MAX_COLUMNS
-                ),
-            });
-        }
+        crate::Limit::Columns.check(len, || "query".into())?;
         Ok(())
     };
     if let Some(from) = &select.from {
@@ -649,14 +642,7 @@ pub fn describe_returning_items(
     let mut out = Vec::new();
     // Each wildcard adds the whole table: check the width before expanding it.
     let check_width = |len: usize, add: usize| -> Result<()> {
-        if len.saturating_add(add) > crate::parser::MAX_COLUMNS {
-            return Err(Error::InvalidQuery {
-                message: format!(
-                    "RETURNING projection exceeds maximum column limit ({})",
-                    crate::parser::MAX_COLUMNS
-                ),
-            });
-        }
+        crate::Limit::Columns.check(len.saturating_add(add), || "RETURNING projection".into())?;
         Ok(())
     };
     for (i, item) in items.iter().enumerate() {

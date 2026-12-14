@@ -959,14 +959,7 @@ fn project_returning_rows(
     let mut param_types: Vec<Option<DataType>> =
         params.iter().map(expr_eval::value_data_type).collect();
     let mut meta = describe::describe_returning_items(def, items, &mut param_types)?;
-    if meta.len() > rizzdb_sql::MAX_COLUMNS {
-        return Err(Error::InvalidQuery {
-            message: format!(
-                "RETURNING projection exceeds maximum column limit ({})",
-                rizzdb_sql::MAX_COLUMNS
-            ),
-        });
-    }
+    rizzdb_sql::Limit::Columns.check(meta.len(), || "RETURNING projection".into())?;
     let mut bound_items = Vec::with_capacity(items.len());
     for item in items {
         match item {

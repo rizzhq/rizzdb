@@ -10,6 +10,7 @@ pub mod decorrelate;
 pub mod describe;
 pub mod ir;
 pub(crate) mod lexer;
+pub mod limits;
 pub mod logical;
 pub mod parser;
 
@@ -34,13 +35,13 @@ pub use ir::{
     BoundSelect, BoundUnionBranch, ColumnBinding, ExprType, ScopeEntry, ScopeId, SlotId, SqlBinder,
     TypedExpr, bind_expr_in_meta, bind_expr_in_meta_permissive,
 };
-pub use lexer::MAX_TOKENS;
+pub use limits::Limit;
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
 pub use parser::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
-    JoinClause, MAX_COLUMNS, MAX_EXPR_DEPTH, MAX_JOINS, MAX_TABLE_CONSTRAINTS, OnConflictClause,
-    OrderItem, OrderTarget, ParsedForeignKey, SelectItem, SelectStmt, SqlArg, SqlArithOp, SqlExpr,
-    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr, parse_sql_with_token_limit,
+    JoinClause, OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey, SelectItem, SelectStmt,
+    SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
+    parse_sql_with_token_limit,
 };
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.
@@ -54,17 +55,18 @@ pub trait CatalogLookup {
     fn table_def(&self, table: TableId) -> Result<TableDef>;
 }
 
-/// Folds a list of boolean conjuncts into one left-associated `AND` expression (`None` if empty).
+/// Folds a list of boolean conjuncts into one `AND` expression (`None` if empty), as a balanced
+/// tree in their order, so its height grows with the logarithm of their number.
 pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
-    if exprs.is_empty() {
-        return None;
+    match exprs.len() {
+        0 => None,
+        1 => exprs.pop(),
+        n => {
+            let right = exprs.split_off(n.div_ceil(2));
+            let (left, right) = (combine_conjuncts(exprs)?, combine_conjuncts(right)?);
+            Some(BoundExpr::And(Box::new(left), Box::new(right)))
+        }
     }
-    let first = exprs.remove(0);
-    Some(
-        exprs
-            .into_iter()
-            .fold(first, |acc, e| BoundExpr::And(Box::new(acc), Box::new(e))),
-    )
 }
 
 /// Formats a literal [`Value`] for `EXPLAIN` output.

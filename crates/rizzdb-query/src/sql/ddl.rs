@@ -323,15 +323,7 @@ fn prepare_create_table_ddl(
     foreign_keys: &[rizzdb_sql::ParsedForeignKey],
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
-    if columns.len() > rizzdb_sql::MAX_COLUMNS {
-        return Err(Error::InvalidSchema {
-            message: format!(
-                "table {name:?} has {} columns (maximum is {})",
-                columns.len(),
-                rizzdb_sql::MAX_COLUMNS
-            ),
-        });
-    }
+    rizzdb_sql::Limit::Columns.check(columns.len(), || format!("table {name:?}"))?;
     let col_index: HashMap<&str, ColumnId> = columns
         .iter()
         .enumerate()

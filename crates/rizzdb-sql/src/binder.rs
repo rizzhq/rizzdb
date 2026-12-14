@@ -82,12 +82,7 @@ fn invalid(msg: impl Into<String>) -> Error {
 }
 
 fn col_id_from_usize(pos: usize) -> Result<ColumnId> {
-    if pos >= crate::parser::MAX_COLUMNS {
-        return Err(invalid(format!(
-            "query exceeds maximum column limit of {}",
-            crate::parser::MAX_COLUMNS
-        )));
-    }
+    crate::Limit::Columns.check(pos + 1, || "query".into())?;
     u16::try_from(pos)
         .map(ColumnId::new)
         .map_err(|_| invalid("query exceeds maximum column limit"))
@@ -394,12 +389,9 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
         }
 
         // Combined scope for binding the ON clause: left at 0..L, right at L..L+R.
-        if left_len.saturating_add(right_scope_raw.cols.len()) > crate::parser::MAX_COLUMNS {
-            return Err(invalid(format!(
-                "query exceeds maximum column limit of {}",
-                crate::parser::MAX_COLUMNS
-            )));
-        }
+        crate::Limit::Columns.check(left_len.saturating_add(right_scope_raw.cols.len()), || {
+            "query".into()
+        })?;
         let mut combined_cols = scope.cols.clone();
         for (r_idx, mut rc) in right_scope_raw.cols.into_iter().enumerate() {
             rc.col_id = col_id_from_usize(left_len + rc.col_id.index())?;
@@ -808,12 +800,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
     let mut proj_cols = Vec::new();
     let mut proj_schema: Schema = Vec::new();
     let check_col_cap = |len: usize| -> Result<()> {
-        if len >= crate::parser::MAX_COLUMNS {
-            return Err(invalid(format!(
-                "SELECT projection exceeds maximum column limit ({})",
-                crate::parser::MAX_COLUMNS
-            )));
-        }
+        crate::Limit::Columns.check(len + 1, || "SELECT projection".into())?;
         Ok(())
     };
     for item in &stmt.items {
