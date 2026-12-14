@@ -614,6 +614,16 @@ fn exec_agg_from_rows(
                     Err(e) => return Err(e),
                 }
             }
+            if let Some(rs) = super::super::vec_expr::try_exec_agg_states(
+                reader,
+                select,
+                &base_stmt,
+                post_filter.as_ref(),
+                aggs,
+                &col_qualifiers,
+            )? {
+                return Ok(rs);
+            }
             (exec_plain(&base_stmt)?, col_qualifiers, post_filter)
         };
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Aggregate);
