@@ -1,10 +1,7 @@
 //! Grouped and streaming aggregate expression execution (`ADR-0062`).
 
 use super::super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
-use super::scan::{
-    build_pruned_base, build_scan_schema, collect_expr_cols, resolve_col_in_meta,
-    split_pushable_filter_with_schema,
-};
+use super::scan::resolve_col_in_meta;
 use super::*;
 use crate::reader::Reader;
 use crate::{AggFunc, ResultSet};
@@ -287,12 +284,10 @@ pub(crate) fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<AggSpec>> {
 }
 
 pub(crate) fn exec_agg_widening(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let aggs = collect_select_aggs(select)?;
-    exec_agg_from_rows(reader, select, &aggs)
+    exec_agg_rows(reader, select)
 }
 
 pub(crate) fn exec_agg_with_exprs(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let aggs = collect_select_aggs(select)?;
     let plain_input = select
         .filter
         .as_ref()
@@ -301,7 +296,15 @@ pub(crate) fn exec_agg_with_exprs(reader: &impl Reader, select: &SelectStmt) -> 
     if plain_input && let Some(rs) = super::super::vec_agg::exec_aggregate_native(reader, select)? {
         return Ok(rs);
     }
-    exec_agg_from_rows(reader, select, &aggs)
+    exec_agg_rows(reader, select)
+}
+
+/// The aggregate fold over the compiled scan, else the row executor.
+fn exec_agg_rows(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    if let Some(rs) = super::super::vec_agg::exec_aggregate(reader, select)? {
+        return Ok(rs);
+    }
+    super::super::subquery::bound_exec::exec_bound(reader, select)
 }
 
 pub(crate) fn expand_group_by_aliases(
@@ -365,60 +368,6 @@ pub(crate) fn expand_group_by_aliases(
             g.clone()
         })
         .collect()
-}
-
-fn exec_agg_from_rows(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    aggs: &[AggSpec],
-) -> Result<ResultSet> {
-    let scan_schema = build_scan_schema(reader, select)?;
-    {
-        let (pushable_filter, where_post) =
-            split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-        let post_filter = where_post;
-
-        let mut extra_cols: Vec<ColRef> = Vec::new();
-        for expr in &select.group_by {
-            collect_expr_cols(expr, &mut extra_cols);
-        }
-        for spec in aggs {
-            match spec {
-                AggSpec::Std(_, Some(expr)) => collect_expr_cols(expr, &mut extra_cols),
-                AggSpec::Std(_, None) => {}
-                AggSpec::StringAgg { expr, delim, .. } => {
-                    collect_expr_cols(expr, &mut extra_cols);
-                    collect_expr_cols(delim, &mut extra_cols);
-                }
-            }
-        }
-        let (base_items, col_qualifiers, _, _) =
-            build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, false)?;
-
-        let base_stmt = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items: base_items,
-            from: select.from.clone(),
-            joins: Vec::new(),
-            filter: pushable_filter,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-        let input = super::super::vec_agg::AggInput {
-            base_stmt: &base_stmt,
-            post_filter: post_filter.as_ref(),
-            col_qualifiers: &col_qualifiers,
-        };
-        super::super::vec_agg::exec_aggregate(reader, select, &input)?
-            .ok_or_else(|| invalid("aggregate input reads outside its FROM clause"))
-    }
 }
 
 pub(crate) fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {

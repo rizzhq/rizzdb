@@ -23,7 +23,7 @@ use rizzdb_core::{
 use crate::reader::Reader;
 use crate::{CmpOp, ResultSet};
 
-use super::parser::{SelectStmt, SqlArithOp, SqlExpr};
+use super::parser::{SelectStmt, SqlArithOp};
 
 /// A compiled expression bound to positional column indices of an incoming [`ResultBatch`].
 #[derive(Clone, Debug, PartialEq)]
@@ -240,19 +240,6 @@ enum CompileSkip {
     /// Subtree uses an operation unsupported by the vectorized evaluator; retrying with a hint
     /// cannot succeed.
     Unsupported,
-}
-
-/// Compiles `expr` against the input batch schema `(cols, quals)` via the unified SQL binder and
-/// `TypeCoercer` (`ADR-0062`), returning `None` if `expr` uses constructs not handled by the
-/// vectorized evaluator so the caller falls back cleanly to the row-based interpreter.
-pub(super) fn compile_expr(
-    expr: &SqlExpr,
-    cols: &[(String, DataType)],
-    quals: &[String],
-) -> Option<CompiledExpr> {
-    let bound = rizzdb_sql::bind_expr_in_meta(expr, cols, quals).ok()?;
-    let coerced = rizzdb_sql::TypeCoercer::coerce_expr(bound);
-    compile_typed_expr(&coerced)
 }
 
 /// Compiles an already-bound and type-coerced [`rizzdb_sql::TypedExpr`] directly using integer
@@ -2122,6 +2109,143 @@ fn compile_vec_scan(reader: &impl Reader, select: &SelectStmt) -> Option<Compile
         out_meta,
         post_ops,
     })
+}
+
+/// The scan of a bound single-table statement: its `WHERE` conjuncts the plain plan evaluates
+/// filter the plan, which reads the input slots `reads` and the remaining conjuncts read.
+pub(super) struct BoundTableScan {
+    /// Scan, filter and projection of the kept columns.
+    pub(super) logical: rizzdb_sql::LogicalPlan,
+    /// The input slots the scan returns, in its column order.
+    pub(super) kept: Vec<usize>,
+    /// The `WHERE` conjuncts left for after the scan, over the kept columns.
+    pub(super) post: Option<CompiledExpr>,
+}
+
+/// The base-table scan of `bound` filtered by its `WHERE` conjuncts the plain plan evaluates;
+/// `None` when it reads no base table or no conjunct lowers.
+pub(super) fn pushed_filter_scan(
+    bound: &rizzdb_sql::BoundSelect,
+) -> Option<rizzdb_sql::LogicalPlan> {
+    let Some(rizzdb_sql::BoundFrom::Table { table_id, def, .. }) = &bound.from else {
+        return None;
+    };
+    if !bound.joins.is_empty() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    if let Some(f) = &bound.filter {
+        typed_conjuncts(f, &mut conjuncts);
+    }
+    let predicate = conjuncts
+        .into_iter()
+        .filter_map(|c| rizzdb_sql::lower_table_predicate(c, def).ok())
+        .reduce(|a, b| crate::ast::BoundExpr::And(Box::new(a), Box::new(b)))?;
+    Some(rizzdb_sql::LogicalPlan::Filter {
+        predicate,
+        input: Box::new(rizzdb_sql::LogicalPlan::TableScan {
+            table: *table_id,
+            def: def.clone(),
+            projection: None,
+            filters: Vec::new(),
+            force: None,
+        }),
+    })
+}
+
+impl BoundTableScan {
+    /// `None` when `bound` is not one base table, or a remaining conjunct does not compile.
+    pub(super) fn plan(
+        bound: &rizzdb_sql::BoundSelect,
+        reads: &[&rizzdb_sql::TypedExpr],
+    ) -> Option<Self> {
+        use rizzdb_sql::{BoundFrom, TypedExpr};
+        if !bound.joins.is_empty() || !bound.ctes.is_empty() || !bound.unions.is_empty() {
+            return None;
+        }
+        let Some(BoundFrom::Table { table_id, def, .. }) = &bound.from else {
+            return None;
+        };
+        let mut conjuncts = Vec::new();
+        if let Some(f) = &bound.filter {
+            typed_conjuncts(f, &mut conjuncts);
+        }
+        let mut pushed = Vec::new();
+        let mut post = Vec::new();
+        for c in conjuncts {
+            match rizzdb_sql::lower_table_predicate(c, def) {
+                Ok(p) => pushed.push(p),
+                Err(_) => post.push(c),
+            }
+        }
+        let mut kept = Vec::new();
+        for e in reads.iter().copied().chain(post.iter().copied()) {
+            typed_input_slots(e, &mut kept);
+        }
+        kept.sort_unstable();
+        kept.dedup();
+        if kept.is_empty() {
+            // Reading no column still reads one, to keep the row count.
+            kept.push(0);
+        }
+        let live: Vec<(rizzdb_core::ColumnId, &rizzdb_core::ColumnDef)> =
+            def.live_columns().collect();
+        let schema: Vec<(String, DataType)> = kept
+            .iter()
+            .map(|&s| live.get(s).map(|(_, c)| (c.name.clone(), c.data_type)))
+            .collect::<Option<_>>()?;
+        let mut logical = rizzdb_sql::LogicalPlan::TableScan {
+            table: *table_id,
+            def: def.clone(),
+            projection: None,
+            filters: Vec::new(),
+            force: None,
+        };
+        if let Some(predicate) = pushed
+            .into_iter()
+            .reduce(|a, b| crate::ast::BoundExpr::And(Box::new(a), Box::new(b)))
+        {
+            logical = rizzdb_sql::LogicalPlan::Filter {
+                predicate,
+                input: Box::new(logical),
+            };
+        }
+        logical = rizzdb_sql::LogicalPlan::Project {
+            columns: kept.iter().map(|&s| live[s].0).collect(),
+            schema,
+            input: Box::new(logical),
+        };
+        let post = match post
+            .into_iter()
+            .cloned()
+            .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)))
+        {
+            Some(f) => {
+                let mut f = f;
+                let mut ok = true;
+                remap_input_slots(&mut f, &kept, &mut ok);
+                match ok.then(|| compile_typed_expr(&f)).flatten() {
+                    Some(c) if c.data_type() == DataType::Bool => Some(c),
+                    _ => return None,
+                }
+            }
+            None => None,
+        };
+        Some(Self {
+            logical,
+            kept,
+            post,
+        })
+    }
+
+    /// `e` over the scanned columns, compiled. `None` when it reads a slot the scan does not
+    /// return or does not compile.
+    pub(super) fn compile(&self, e: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
+        let mut e = e.clone();
+        let mut ok = true;
+        remap_input_slots(&mut e, &self.kept, &mut ok);
+        if ok { compile_typed_expr(&e) } else { None }
+    }
 }
 
 fn typed_conjuncts<'a>(e: &'a rizzdb_sql::TypedExpr, out: &mut Vec<&'a rizzdb_sql::TypedExpr>) {

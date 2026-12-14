@@ -14,7 +14,7 @@ use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::reader::Reader;
 use crate::{AggFunc, CmpOp, Order, Scan, optimize, plan_logical};
 
-use super::expr_eval::{select_item_name, split_pushable_filter};
+use super::expr_eval::select_item_name;
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
 /// Pre-ordered Top-N selection produced by walking a readable ordered index (or PK) intersected
@@ -913,29 +913,19 @@ pub(crate) fn try_plan_json_subcol_scan(
     // Respect index plans when plain pushable WHERE conjuncts can use an index. When the plain
     // filter selects a scalar `BitmapScan`, retain it so we can intersect it with any live
     // `JsonBitmap` index rather than discarding the JSON index.
-    let (pushable_filter, _) = split_pushable_filter(select.filter.as_ref());
+    let pushed_scan = rizzdb_sql::bind_and_coerce_select(
+        &crate::reader::ReaderCatalog(reader),
+        select,
+        rizzdb_sql::BindMode::Strict,
+        &mut [],
+    )
+    .ok()
+    .and_then(|bound| super::vec_expr::pushed_filter_scan(&bound));
     let mut scalar_bitmap_scan: Option<rizzdb_txn::BitmapScan> = None;
     let mut scalar_bitmap_est: Option<u64> = None;
     let mut scalar_bitmap_exact = false;
     let mut plain_used_ordered_index = false;
-    if pushable_filter.is_some() {
-        let probe = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items: vec![SelectItem::Wildcard],
-            from: select.from.clone(),
-            joins: Vec::new(),
-            filter: pushable_filter,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-        if let Ok(logical) = rizzdb_sql::plan_select(&crate::reader::ReaderCatalog(reader), &probe)
+    if let Some(logical) = pushed_scan {
         {
             let opt = optimize(logical);
             crate::budget::check_cancel().ok()?;

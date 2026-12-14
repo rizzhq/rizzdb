@@ -14,13 +14,10 @@ use rizzdb_core::{
 };
 use rizzdb_txn::Candidates;
 
+use crate::Order;
 use crate::reader::Reader;
-use crate::{AggFunc, Order};
 
-use super::expr_eval::{
-    cmp_order_val, eval_sql_expr_with, expr_contains_agg, reconcile_sort_keys, resolve_col_in_meta,
-    select_item_name,
-};
+use super::expr_eval::{cmp_order_val, expr_contains_agg, reconcile_sort_keys, select_item_name};
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -1092,24 +1089,23 @@ fn select_by_tie_keys(
         return Ok(Vec::new());
     }
     let take = take.min(rows.len());
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("aggregate functions are not allowed here"))
-    };
-    let no_fts = |_: &SqlExpr| -> Option<Value> { None };
+    // Each expression key bound once over the tie columns (in `tie_cols` order).
+    let bound_keys: Vec<Option<rizzdb_sql::TypedExpr>> = tk
+        .tie_keys
+        .iter()
+        .map(|(expr, _)| match expr {
+            TieKeyExpr::Col(_) => Ok(None),
+            TieKeyExpr::Expr(e) => rizzdb_sql::bind_expr_in_meta(e, &tk.tie_meta, &tk.tie_quals)
+                .map(|b| Some(rizzdb_sql::TypeCoercer::coerce_expr(b))),
+        })
+        .collect::<Result<_>>()?;
 
     // Constant-only tie-breakers require no table fetch; evaluate once for validation.
     if tk.tie_cols.is_empty() {
-        let no_col = |c: &ColRef| -> Result<Value> {
-            Err(Error::UnknownColumnName {
-                name: c.column.clone(),
-            })
-        };
-        for (expr, _) in &tk.tie_keys {
-            if let TieKeyExpr::Expr(e) = expr {
-                let v = eval_sql_expr_with(e, &no_col, &no_agg, &no_fts)?;
-                if matches!(v, Value::Json(_)) {
-                    return Err(invalid("ORDER BY on Json"));
-                }
+        for e in bound_keys.iter().flatten() {
+            let v = super::expr_eval::eval_typed_expr(e, &[], &[])?;
+            if matches!(v, Value::Json(_)) {
+                return Err(invalid("ORDER BY on Json"));
             }
         }
         return Ok(rows[..take].to_vec());
@@ -1161,18 +1157,17 @@ fn select_by_tie_keys(
             let Some(&score) = score_by_id.get(&row_id) else {
                 continue;
             };
-            let resolve_col = |c: &ColRef| -> Result<Value> {
-                let idx = resolve_col_in_meta(c, &tk.tie_meta, &tk.tie_quals)?;
-                Ok(batch.columns[idx].get(ri))
+            let tie_row: Vec<Value> = if bound_keys.iter().any(Option::is_some) {
+                batch.columns.iter().map(|c| c.get(ri)).collect()
+            } else {
+                Vec::new()
             };
             let mut keys = Vec::with_capacity(tk.tie_keys.len());
-            for (ki, (expr, _)) in tk.tie_keys.iter().enumerate() {
-                let v = match (expr, col_pos[ki]) {
-                    (TieKeyExpr::Col(_), Some(pos)) => batch.columns[pos].get(ri),
-                    (TieKeyExpr::Expr(e), _) => {
-                        eval_sql_expr_with(e, &resolve_col, &no_agg, &no_fts)?
-                    }
-                    _ => unreachable!("Col always present in tie_cols"),
+            for (ki, bound) in bound_keys.iter().enumerate() {
+                let v = match (bound, col_pos[ki]) {
+                    (Some(e), _) => super::expr_eval::eval_typed_expr(e, &tie_row, &[])?,
+                    (None, Some(pos)) => batch.columns[pos].get(ri),
+                    (None, None) => unreachable!("Col always present in tie_cols"),
                 };
                 if matches!(v, Value::Json(_)) {
                     return Err(invalid("ORDER BY on Json"));
