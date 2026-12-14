@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use rizzdb_core::{
     ColumnId, DataType, Error, IndexDef, KeyRange, Result, RowId, TableDef, TableId, Value,
 };
-use rizzdb_txn::{Candidates, RoaringBitmap};
+use rizzdb_txn::Candidates;
 
 use crate::reader::Reader;
 use crate::{AggFunc, Order, ResultSet};
@@ -1058,14 +1058,14 @@ fn eval_fts_override(
     expr: &SqlExpr,
     row_id: RowId,
     plan: &FtsSelectPlan,
-    match_sets: &HashMap<FtsSpec, RoaringBitmap>,
+    match_sets: &HashMap<FtsSpec, Candidates>,
     bm25_maps: &HashMap<FtsSpec, HashMap<RowId, f32>>,
 ) -> Option<Value> {
     if let Ok(Some(opt)) = parse_fts_match_call(expr, &plan.def, &plan.indexes) {
         let hit = match opt {
-            Some(spec) => u32::try_from(row_id.sequence)
-                .ok()
-                .is_some_and(|d| match_sets.get(&spec).is_some_and(|bm| bm.contains(d))),
+            Some(spec) => match_sets
+                .get(&spec)
+                .is_some_and(|c| c.contains(row_id.sequence)),
             None => false,
         };
         return Some(Value::Bool(hit));
@@ -1498,13 +1498,11 @@ pub(super) fn try_exec_fts_select(
             .map(|(i, &id)| (id, i))
             .collect();
 
-        let mut match_sets = HashMap::new();
-        let mut page_bm = RoaringBitmap::new();
+        let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
+        let mut page_bm = Candidates::new();
         let mut score_map = HashMap::with_capacity(page.len());
         for &(id, score) in &page {
-            if let Ok(d) = u32::try_from(id.sequence) {
-                page_bm.insert(d);
-            }
+            page_bm.insert(id.sequence);
             score_map.insert(id, score);
         }
         match_sets.insert(spec.clone(), page_bm);
@@ -1585,13 +1583,13 @@ pub(super) fn try_exec_fts_select(
     }
 
     // General FTS pushdown path: resolve all match sets + BM25 score maps.
-    let mut match_sets: HashMap<FtsSpec, RoaringBitmap> = HashMap::new();
+    let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
     for spec in &plan.all_match_specs {
         let hits = reader.fts_search(&spec.index_name, &spec.query, None, 0)?;
         match_sets.insert(spec.clone(), hits.matched);
     }
 
-    let where_matched: Option<RoaringBitmap> = if plan.where_fts.is_empty() {
+    let where_matched: Option<Candidates> = if plan.where_fts.is_empty() {
         None
     } else {
         let mut iter = plan.where_fts.iter();
@@ -1602,9 +1600,9 @@ pub(super) fn try_exec_fts_select(
                 break;
             }
             if let Some(bm) = match_sets.get(s) {
-                acc &= bm;
+                acc = acc.and(bm);
             } else {
-                acc.clear();
+                acc = Candidates::new();
             }
         }
         Some(acc)
@@ -1616,7 +1614,7 @@ pub(super) fn try_exec_fts_select(
         crate::budget::check_cancel()?;
         let within = where_matched.as_ref();
         let limit = match within {
-            Some(bm) => bm.len() as usize,
+            Some(bm) => usize::try_from(bm.len()).unwrap_or(usize::MAX),
             None => usize::MAX,
         };
         if limit == 0 {
@@ -1636,8 +1634,8 @@ pub(super) fn try_exec_fts_select(
     let batches: Vec<rizzdb_core::Batch> = if let Some(ref matched) = where_matched {
         let mut out = Vec::new();
         let mut chunk_ids: Vec<RowId> = Vec::with_capacity(4096);
-        for doc_id in matched.iter() {
-            chunk_ids.push(RowId::new(u64::from(doc_id)));
+        for seq in matched.iter() {
+            chunk_ids.push(RowId::new(seq));
             if chunk_ids.len() >= 4096 {
                 crate::budget::check_cancel()?;
                 let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
@@ -1812,7 +1810,7 @@ fn exec_fts_agg_from_batches(
     reader: &impl Reader,
     select: &SelectStmt,
     plan: &FtsSelectPlan,
-    match_sets: &HashMap<FtsSpec, RoaringBitmap>,
+    match_sets: &HashMap<FtsSpec, Candidates>,
     bm25_maps: &HashMap<FtsSpec, HashMap<RowId, f32>>,
     batches: impl Iterator<Item = rizzdb_core::Batch>,
 ) -> Result<ResultSet> {

@@ -3175,11 +3175,7 @@ pub fn multi_writer_crash_loop(
             let fts_hits = ro
                 .fts_search("items_fts", "quartz", None, 128)
                 .expect("fts_search");
-            let got_fts: Vec<RowId> = fts_hits
-                .matched
-                .iter()
-                .map(|d| RowId::new(u64::from(d)))
-                .collect();
+            let got_fts: Vec<RowId> = fts_hits.matched.iter().map(RowId::new).collect();
             let want_fts: Vec<RowId> = by_key
                 .values()
                 .filter(|(_, r)| {

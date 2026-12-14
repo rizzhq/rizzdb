@@ -34,7 +34,7 @@ use rizzdb_query::{
     Batches, QueryMemoryPool, Reader, ResultSet, execute_sql, execute_sql_in_txn,
     execute_sql_query, prepare_sql, with_query_control,
 };
-use rizzdb_txn::{Engine, EngineConfig, Maintenance, RoaringBitmap, RowStorage, Txn};
+use rizzdb_txn::{Engine, EngineConfig, Maintenance, RowStorage, Txn};
 
 const SQLITE_WORKER_PY: &str = r#"
 import json, math, sqlite3, sys
@@ -498,7 +498,7 @@ impl Reader for ScanOnlyReader<'_, '_> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
         Reader::fts_search(self.0, index, query, within, limit)

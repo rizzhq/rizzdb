@@ -841,3 +841,201 @@ fn fts_order_by_ordinal_with_wildcard_and_ambiguous_alias() {
         "ambiguous duplicate alias in FTS ORDER BY must fail instead of picking bm25(): {amb:?}"
     );
 }
+
+#[test]
+fn fts_64bit_row_ids_end_to_end() {
+    use rizzdb_query::{FacetQuery, col, execute_sql_query, facet_rows, facets, lit};
+    use rizzdb_txn::Candidates;
+
+    let vfs = Arc::new(SimVfs::new(4264));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE FULLTEXT INDEX idx_docs_fts ON docs (body)").unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_cat ON docs (cat)").unwrap();
+
+    // Two rows with 32-bit sequences (0, 1).
+    execute_sql(
+        &engine,
+        "INSERT INTO docs VALUES (1, 'a', 'quantum lattice'), (2, 'b', 'other topic')",
+    )
+    .unwrap();
+
+    // Jump the table's sequence generator past u32::MAX.
+    let high_base = u64::from(u32::MAX) + 100;
+    let table_id = engine.begin_read_only().table("docs").unwrap();
+    engine
+        .test_advance_table_sequence(table_id, high_base)
+        .unwrap();
+
+    // Three rows with strictly 64-bit sequences (> u32::MAX), equal 4-token lengths so BM25
+    // strictly orders id=3 (tf=3) > id=4 (tf=2) > id=5 (tf=1).
+    execute_sql(
+        &engine,
+        "INSERT INTO docs VALUES
+            (3, 'a', 'quantum quantum quantum lattice'),
+            (4, 'b', 'quantum quantum alpha beta'),
+            (5, 'a', 'quantum photonics alpha beta')",
+    )
+    .unwrap();
+
+    let verify = |eng: &Engine, stage: &str| {
+        let ro = eng.begin_read_only();
+
+        // 1. Direct Txn::fts_search returns 64-bit `Candidates` in `hits.matched`.
+        let all = ro.fts_search("idx_docs_fts", "quantum", None, 10).unwrap();
+        assert_eq!(all.total_hits, 4, "{stage}: total_hits");
+        assert_eq!(all.matched.len(), 4, "{stage}: matched len");
+        let high_seqs: Vec<u64> = all
+            .matched
+            .iter()
+            .filter(|&seq| seq > u64::from(u32::MAX))
+            .collect();
+        assert_eq!(
+            high_seqs.len(),
+            3,
+            "{stage}: all 3 high-64-bit matches must survive in hits.matched"
+        );
+        assert_eq!(
+            all.ids[0].sequence, high_seqs[0],
+            "{stage}: highest-TF 64-bit row (id=3) ranks #1"
+        );
+
+        // 2. `within: Some(&Candidates)` containing ONLY > u32::MAX sequences filters accurately.
+        let mut high_within = Candidates::new();
+        high_within.insert(high_seqs[1]); // id=4
+        high_within.insert(high_seqs[2]); // id=5
+
+        let restricted = ro
+            .fts_search("idx_docs_fts", "quantum", Some(&high_within), 10)
+            .unwrap();
+        assert_eq!(restricted.total_hits, 2, "{stage}: restricted total_hits");
+        assert_eq!(
+            restricted.matched, high_within,
+            "{stage}: restricted matched"
+        );
+
+        let ranked = ro
+            .fts_rank_scored("idx_docs_fts", "quantum", Some(&high_within), 10)
+            .unwrap();
+        let ranked_seqs: Vec<u64> = ranked.iter().map(|(id, _)| id.sequence).collect();
+        assert_eq!(
+            ranked_seqs,
+            vec![high_seqs[1], high_seqs[2]],
+            "{stage}: fts_rank_scored preserves 64-bit within filter and BM25 order"
+        );
+
+        // 3. SQL general WHERE fts_match pushdown.
+        let general = execute_sql_query(
+            &ro,
+            "SELECT id FROM docs WHERE fts_match('quantum') ORDER BY id ASC",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(
+            general,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(3)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(5)],
+            ],
+            "{stage}: SQL WHERE fts_match"
+        );
+
+        // 4. SQL Top-K BM25 pushdown + extra FTS match predicate (exercises `page_bm` as `within`).
+        let topk = execute_sql_query(
+            &ro,
+            "SELECT id, fts_match('photonics') FROM docs WHERE fts_match('quantum') ORDER BY bm25() DESC LIMIT 4",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(topk.len(), 4, "{stage}: SQL top-K len");
+        assert_eq!(topk[0][0], Value::Int64(3), "{stage}: SQL top-K #1");
+        for row in &topk {
+            let expected_photonics = row[0] == Value::Int64(5);
+            assert_eq!(
+                row[1],
+                Value::Bool(expected_photonics),
+                "{stage}: extra fts_match on top-K page for row {:?}",
+                row[0]
+            );
+        }
+
+        // 5. SQL SELECT-only FTS override (`match_sets` lookup on 64-bit RowId).
+        let proj = execute_sql_query(
+            &ro,
+            "SELECT id, fts_match('quantum'), bm25('quantum') > 0 FROM docs ORDER BY id ASC",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(
+            proj,
+            vec![
+                vec![Value::Int64(1), Value::Bool(true), Value::Bool(true)],
+                vec![Value::Int64(2), Value::Bool(false), Value::Bool(false)],
+                vec![Value::Int64(3), Value::Bool(true), Value::Bool(true)],
+                vec![Value::Int64(4), Value::Bool(true), Value::Bool(true)],
+                vec![Value::Int64(5), Value::Bool(true), Value::Bool(true)],
+            ],
+            "{stage}: SQL SELECT fts_match / bm25"
+        );
+
+        // 6. SQL aggregate FTS pushdown.
+        let agg = execute_sql_query(
+            &ro,
+            "SELECT cat, COUNT(*) FROM docs WHERE fts_match('quantum') GROUP BY cat ORDER BY cat ASC",
+        )
+        .unwrap()
+        .to_rows();
+        assert_eq!(
+            agg,
+            vec![
+                vec![Value::text("a"), Value::Int64(3)],
+                vec![Value::text("b"), Value::Int64(1)],
+            ],
+            "{stage}: SQL aggregate FTS pushdown"
+        );
+
+        // 7. Faceted text search (unfiltered -> Candidates-set BM25 branch in sort_rows).
+        let fq_all = FacetQuery::table("docs")
+            .matching("idx_docs_fts", "quantum")
+            .count("cat");
+        let (fc_all, _) = facets(&ro, &fq_all).unwrap();
+        assert_eq!(fc_all.matched, 4, "{stage}: facets matched");
+        let fr_all = facet_rows(&ro, &fq_all, &["id"], &[], 0, 10).unwrap();
+        assert_eq!(fr_all.total, 4, "{stage}: facet_rows total");
+        assert_eq!(
+            fr_all.rows.to_rows()[0][0],
+            Value::Int64(3),
+            "{stage}: facet_rows BM25 #1"
+        );
+
+        // 8. Faceted text search with residual filter (scan-into-Candidates BM25 branch in sort_rows).
+        let fq_high = FacetQuery::table("docs")
+            .matching("idx_docs_fts", "quantum")
+            .select("cat", vec![Value::text("a")])
+            .filter(col("id").ge(lit(3_i64)))
+            .count("cat");
+        let (fc_high, _) = facets(&ro, &fq_high).unwrap();
+        assert_eq!(fc_high.matched, 2, "{stage}: filtered facets matched");
+        let fr_high = facet_rows(&ro, &fq_high, &["id"], &[], 0, 10).unwrap();
+        assert_eq!(fr_high.total, 2, "{stage}: filtered facet_rows total");
+        assert_eq!(
+            fr_high.rows.to_rows(),
+            vec![vec![Value::Int64(3)], vec![Value::Int64(5)]],
+            "{stage}: filtered facet_rows BM25 order over 64-bit rows"
+        );
+    };
+
+    verify(&engine, "live");
+
+    // Persist via checkpoint and reopen to verify `has_u64_row_ids` survives restart.
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    verify(&reopened, "reopened");
+}

@@ -22,6 +22,7 @@ use rizzdb_core::{
 };
 use rizzdb_index::RoaringBitmap;
 use rizzdb_index::fts::{FtsBulkBuilder, FtsIndex};
+use rizzdb_index::pbitmap::Candidates;
 use rizzdb_log::{CatalogChange, CatalogRecord, MutationOp, Record, Vfs};
 
 use crate::catalog::IndexEntry;
@@ -56,8 +57,8 @@ pub struct FtsHits {
     pub table_def: TableDef,
     /// Up to `limit` visible `(bm25_score, row)` pairs in descending score order.
     pub rows: Vec<(f32, Row)>,
-    /// Every matching document (row sequence), exact at the read snapshot.
-    pub matched: RoaringBitmap,
+    /// Every matching document (64-bit row sequence), exact at the read snapshot.
+    pub matched: Candidates,
     /// The row of each of `rows`, in the same order.
     pub ids: Vec<RowId>,
 }
@@ -1060,7 +1061,7 @@ fn dedup_fts_columns(columns: &[ColumnId]) -> (Vec<ColumnId>, Vec<usize>) {
     (unique_cols, pos_to_col)
 }
 
-type FtsExecOutput = (u64, RoaringBitmap, Vec<(RowId, f32)>, bool);
+type FtsExecOutput = (u64, Candidates, Vec<(RowId, f32)>, bool);
 
 impl crate::Txn<'_> {
     /// Collects own-write `(doc_id_bm, has_u64_row_ids, u32_write_map)` for `table`.
@@ -1098,14 +1099,14 @@ impl crate::Txn<'_> {
         table_def: &TableDef,
         columns: &[ColumnId],
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
         need_matched: bool,
         include_ties: bool,
     ) -> Result<FtsExecOutput> {
         let filter = rizzdb_index::fts::FtsQueryFilter::from_query(query);
         if filter.is_empty() {
-            return Ok((0, RoaringBitmap::new(), Vec::new(), false));
+            return Ok((0, Candidates::new(), Vec::new(), false));
         }
         let max_bytes = self.engine.fts.max_build_bytes();
         let read_ts = self.snapshot.read_ts;
@@ -1201,25 +1202,32 @@ impl crate::Txn<'_> {
             )?;
         }
 
+        // All visible rows in `table` fit in `u32`, so projecting `within` to `u32` is exact.
+        let within_u32 = within.map(Candidates::to_u32);
         if need_matched {
-            let res = eph.search(query, within, limit)?;
+            let res = eph.search(query, within_u32.as_ref(), limit)?;
             let top = res
                 .top_docs
                 .into_iter()
                 .map(|(d, s)| (RowId::new(u64::from(d)), s))
                 .collect();
-            Ok((res.total_hits, res.matched, top, res.used_typo_fallback))
+            Ok((
+                res.total_hits,
+                Candidates::from_u32(&res.matched),
+                top,
+                res.used_typo_fallback,
+            ))
         } else {
             let (total, top_docs, typo) = if include_ties {
-                eph.search_top_k_with_ties(query, within, limit)?
+                eph.search_top_k_with_ties(query, within_u32.as_ref(), limit)?
             } else {
-                eph.search_top_k(query, within, limit)?
+                eph.search_top_k(query, within_u32.as_ref(), limit)?
             };
             let top = top_docs
                 .into_iter()
                 .map(|(d, s)| (RowId::new(u64::from(d)), s))
                 .collect();
-            Ok((total, RoaringBitmap::new(), top, typo))
+            Ok((total, Candidates::new(), top, typo))
         }
     }
 
@@ -1232,13 +1240,13 @@ impl crate::Txn<'_> {
         table_def: &TableDef,
         columns: &[ColumnId],
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
         include_ties: bool,
     ) -> Result<FtsExecOutput> {
         let filter = rizzdb_index::fts::FtsQueryFilter::from_query(query);
         if filter.is_empty() {
-            return Ok((0, RoaringBitmap::new(), Vec::new(), false));
+            return Ok((0, Candidates::new(), Vec::new(), false));
         }
         let max_bytes = self.engine.fts.max_build_bytes();
         let read_ts = self.snapshot.read_ts;
@@ -1274,8 +1282,7 @@ impl crate::Txn<'_> {
                 }
                 local_to_row.push(row_id);
                 if let (Some(orig_within), Some(lf)) = (within, local_filter.as_mut())
-                    && let Ok(seq32) = u32::try_from(row_id.sequence)
-                    && orig_within.contains(seq32)
+                    && orig_within.contains(row_id.sequence)
                 {
                     lf.insert(local_id);
                 }
@@ -1337,15 +1344,13 @@ impl crate::Txn<'_> {
                 .into_iter()
                 .map(|(local_id, s)| (local_to_row[local_id as usize], s))
                 .collect();
-            return Ok((total, RoaringBitmap::new(), top, typo));
+            return Ok((total, Candidates::new(), top, typo));
         }
 
         let res = eph.search(query, local_filter.as_ref(), limit)?;
-        let mut matched = RoaringBitmap::new();
+        let mut matched = Candidates::new();
         for local_id in res.matched.iter() {
-            if let Ok(seq32) = u32::try_from(local_to_row[local_id as usize].sequence) {
-                matched.insert(seq32);
-            }
+            matched.insert(local_to_row[local_id as usize].sequence);
         }
         let top = res
             .top_docs
@@ -1367,7 +1372,7 @@ impl crate::Txn<'_> {
         table_def: &TableDef,
         columns: &[ColumnId],
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
         need_matched: bool,
         include_ties: bool,
@@ -1399,6 +1404,9 @@ impl crate::Txn<'_> {
             );
         }
 
+        // Convert `within` to `u32` lazily only on the live `u32` index path (where
+        // `!state.has_u64_row_ids && !own_has_u64` guarantees every table row fits in `u32`).
+        let mut within_u32_cache: Option<Option<RoaringBitmap>> = None;
         let mut affected = RoaringBitmap::new();
         let mut overlay = FtsIndex::new();
         let mut own_inserted = false;
@@ -1437,27 +1445,38 @@ impl crate::Txn<'_> {
                     );
                 };
 
+                let within_u32 = within_u32_cache
+                    .get_or_insert_with(|| within.map(Candidates::to_u32))
+                    .as_ref();
+
                 // Fast path: clean index with zero commits after `read_ts` and zero own writes.
                 if dirty.is_empty() && own_bm.is_empty() {
                     if need_matched {
-                        let res = state.index.search(query, within, limit)?;
+                        let res = state.index.search(query, within_u32, limit)?;
                         let top = res
                             .top_docs
                             .into_iter()
                             .map(|(d, s)| (RowId::new(u64::from(d)), s))
                             .collect();
-                        return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
+                        return Ok((
+                            res.total_hits,
+                            Candidates::from_u32(&res.matched),
+                            top,
+                            res.used_typo_fallback,
+                        ));
                     } else {
                         let (total, top_docs, typo) = if include_ties {
-                            state.index.search_top_k_with_ties(query, within, limit)?
+                            state
+                                .index
+                                .search_top_k_with_ties(query, within_u32, limit)?
                         } else {
-                            state.index.search_top_k(query, within, limit)?
+                            state.index.search_top_k(query, within_u32, limit)?
                         };
                         let top = top_docs
                             .into_iter()
                             .map(|(d, s)| (RowId::new(u64::from(d)), s))
                             .collect();
-                        return Ok((total, RoaringBitmap::new(), top, typo));
+                        return Ok((total, Candidates::new(), top, typo));
                     }
                 }
 
@@ -1468,28 +1487,33 @@ impl crate::Txn<'_> {
                     if need_matched {
                         let res = state
                             .index
-                            .search_with_overlay(query, within, limit, &affected, &overlay)?;
+                            .search_with_overlay(query, within_u32, limit, &affected, &overlay)?;
                         let top = res
                             .top_docs
                             .into_iter()
                             .map(|(d, s)| (RowId::new(u64::from(d)), s))
                             .collect();
-                        return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
+                        return Ok((
+                            res.total_hits,
+                            Candidates::from_u32(&res.matched),
+                            top,
+                            res.used_typo_fallback,
+                        ));
                     } else {
                         let (total, top_docs, typo) = if include_ties {
                             state.index.search_top_k_with_ties_overlay(
-                                query, within, limit, &affected, &overlay,
+                                query, within_u32, limit, &affected, &overlay,
                             )?
                         } else {
                             state.index.search_top_k_with_overlay(
-                                query, within, limit, &affected, &overlay,
+                                query, within_u32, limit, &affected, &overlay,
                             )?
                         };
                         let top = top_docs
                             .into_iter()
                             .map(|(d, s)| (RowId::new(u64::from(d)), s))
                             .collect();
-                        return Ok((total, RoaringBitmap::new(), top, typo));
+                        return Ok((total, Candidates::new(), top, typo));
                     }
                 }
 
@@ -1547,7 +1571,7 @@ impl crate::Txn<'_> {
     /// Searches the `FULLTEXT` index `index_name` from a transaction: returns the exact match
     /// set and up to `limit` BM25-ranked rows visible at the snapshot (with uncommitted own
     /// writes overlaid and rows conformed to the snapshot's schema). With `within`, only those
-    /// documents (row sequences) match: ranked search inside a facet query's rows.
+    /// documents (64-bit row sequences) match: ranked search inside a facet query's rows.
     ///
     /// # Errors
     ///
@@ -1558,7 +1582,7 @@ impl crate::Txn<'_> {
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
     ) -> Result<FtsHits> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
@@ -1661,7 +1685,7 @@ impl crate::Txn<'_> {
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         self.fts_rank_scored_inner(index_name, query, within, limit, false)
@@ -1678,7 +1702,7 @@ impl crate::Txn<'_> {
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         self.fts_rank_scored_inner(index_name, query, within, limit, true)
@@ -1688,7 +1712,7 @@ impl crate::Txn<'_> {
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
         include_ties: bool,
     ) -> Result<Vec<(RowId, f32)>> {
@@ -1741,7 +1765,7 @@ impl crate::Txn<'_> {
         &self,
         index_name: &str,
         query: &str,
-        within: Option<&RoaringBitmap>,
+        within: Option<&Candidates>,
         limit: usize,
     ) -> Result<Vec<RowId>> {
         Ok(self
