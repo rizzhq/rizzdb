@@ -3,7 +3,7 @@ id: ADR-0074
 title: "Correlated subqueries run from their one bound statement"
 status: accepted
 created: 2026-12-14
-issues: [ISS-4k7w, ISS-xdq4]
+issues: [ISS-4k7w, ISS-xdq4, ISS-zkp7]
 ---
 
 # ADR-0074 — Correlated subqueries run from their one bound statement
@@ -85,3 +85,16 @@ own column-alias and scoping rules.
   its item's columns (a shorter list renames the leading columns), as PostgreSQL does.
 - The binder resolves the JSON dot-path sugar (`col.key`) of ADR-0049 at every level, so a
   subquery no longer needs an AST rewrite for it.
+
+### 2026-12-14, ISS-zkp7
+
+Flattening a derived table or single-use `WITH` item into its outer statement is a rewrite of
+the bound statement (`subquery/flatten.rs`), no longer of the SQL AST. The outer statement's
+columns of the relation are replaced by the inner items' bound expressions, the inner filter
+is conjoined with the outer one, and the inner `FROM`, joins and scope are taken over, so the
+outer filter reaches the base table's keys and indexes. It applies at every level, before
+the relation would be materialized, when the inner statement reads no outer row, has a `FROM`
+and does not group, aggregate, deduplicate, order or cut its rows, and the outer statement has
+no join, `UNION`, subquery or full-text predicate. A grouped or deduplicated relation is
+materialized and the outer statement filters, orders and limits its rows; pushing an outer
+filter into its `HAVING` is not done.
