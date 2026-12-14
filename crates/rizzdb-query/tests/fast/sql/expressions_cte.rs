@@ -754,10 +754,20 @@ fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
         format!("WITH t AS ({inner}) SELECT k FROM t ORDER BY v LIMIT 3"),
         format!("WITH t AS ({inner}) SELECT f.k FROM t LIMIT 3"),
         format!("WITH t (a, b, c) AS ({inner}) SELECT k FROM t LIMIT 3"),
-        format!("WITH t (a, b) AS ({inner}) SELECT a FROM t LIMIT 3"),
     ] {
         assert!(execute_sql(&engine, &sql).is_err(), "{sql}");
     }
+    // A shorter alias list renames the leading columns and keeps the rest, as in PostgreSQL.
+    assert_eq!(
+        query_rows(
+            &engine,
+            &format!("WITH t (a, b) AS ({inner}) SELECT a, s FROM t ORDER BY a LIMIT 3")
+        ),
+        query_rows(
+            &engine,
+            &format!("WITH t AS ({inner}) SELECT k, s FROM t ORDER BY k LIMIT 3")
+        )
+    );
 }
 
 /// `LIKE` and `NOT LIKE` pushdown on `TableColumnsScan` drops the predicate from the residual

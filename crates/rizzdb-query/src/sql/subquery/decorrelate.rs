@@ -10,9 +10,8 @@ use std::collections::{HashMap, HashSet};
 use rizzdb_core::ast::AggFunc;
 use rizzdb_core::{DataType, Result, SqlSetKey, Value};
 use rizzdb_sql::{
-    BindMode, BoundOrderTarget, BoundSelect, CorrEquiKey, DecorrelatedFilter,
-    DecorrelatedScalarAgg, InValueSet, SelectItem, SelectStmt, TypedExpr, bind_and_coerce_select,
-    expr_has_outer_refs, try_decorrelate_filter, try_decorrelate_scalar_agg,
+    BoundOrderTarget, BoundSelect, CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg,
+    InValueSet, TypedExpr, expr_has_outer_refs, try_decorrelate_filter, try_decorrelate_scalar_agg,
 };
 
 use crate::ResultSet;
@@ -22,7 +21,6 @@ use super::super::expr_eval::{
     ExprAggState, apply_post_ops_with_keys, eval_typed_expr, expect_bool_condition, orders,
     rows_to_result_set,
 };
-use super::super::parser::{JoinClause, TableRef};
 use super::virtual_reader::VirtualReader;
 
 /// Attempts to execute a correlated `SELECT` via pure `SlotId` IR decorrelation (`O(outer + inner)`
@@ -34,35 +32,24 @@ use super::virtual_reader::VirtualReader;
 /// correlated execution.
 pub(super) fn try_exec_decorrelated<R: Reader>(
     vreader: &mut VirtualReader<'_, R>,
-    select: &SelectStmt,
-    outer_from: &TableRef,
-    outer_joins: &[JoinClause],
+    bound: &BoundSelect,
 ) -> Result<Option<ResultSet>> {
-    if !select.group_by.is_empty()
-        || select.having.is_some()
-        || !select.unions.is_empty()
-        || select.limit_expr.is_some()
-        || select.offset_expr.is_some()
+    let tables = std::iter::once(bound.from.as_ref())
+        .flatten()
+        .chain(bound.joins.iter().map(|j| &j.right))
+        .all(|f| matches!(f, rizzdb_sql::BoundFrom::Table { .. }));
+    if !bound.group_by.is_empty()
+        || bound.having.is_some()
+        || !bound.unions.is_empty()
+        || bound.limit_expr.is_some()
+        || bound.offset_expr.is_some()
+        || bound.from.is_none()
+        || !tables
         // scope: a decorrelation bail-out, not a scoping rule.
-        || outer_joins.iter().any(|j| j.natural)
+        || bound.joins.iter().any(|j| j.natural || j.on.as_ref().is_some_and(typed_expr_has_subquery))
     {
         return Ok(None);
     }
-
-    // Bind and type-coerce the full query tree into integer `SlotId` IR.
-    // `exec_in_virtual` already materialized `select.ctes` into `vreader`; clear `ctes` here so a
-    // CTE that shadows a base table is not re-bound against its own materialized virtual table.
-    let mut no_ctes = select.clone();
-    no_ctes.ctes.clear();
-    let bound = match bind_and_coerce_select(
-        &super::super::ReaderCatalog(vreader),
-        &no_ctes,
-        BindMode::Strict,
-        &mut [],
-    ) {
-        Ok(b) => b,
-        Err(_) => return Ok(None),
-    };
 
     // 1. Classify WHERE conjuncts into uncorrelated local predicates vs. decorrelated filters.
     let mut local_filters: Vec<TypedExpr> = Vec::new();
@@ -135,23 +122,8 @@ pub(super) fn try_exec_decorrelated<R: Reader>(
     }
 
     // 3. Scan outer relation ONCE.
-    let outer_base = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items: vec![SelectItem::Wildcard],
-        from: Some(outer_from.clone()),
-        joins: outer_joins.to_vec(),
-        filter: None,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    let mut outer_rows = super::super::exec_select_core(vreader, &outer_base)?.to_rows();
+    let outer_base = super::bound_exec::input_statement(bound);
+    let mut outer_rows = super::super::exec_bound_unpushed(vreader, &outer_base)?.to_rows();
 
     // Apply uncorrelated local WHERE predicates via `SlotId`-indexed `eval_typed_expr`.
     if !local_filters.is_empty() {
@@ -281,28 +253,9 @@ fn scan_uncorrelated_inner<R: Reader>(
     vreader: &mut VirtualReader<'_, R>,
     inner: &BoundSelect,
 ) -> Result<Vec<Vec<Value>>> {
-    let Some(original) = inner.original.as_deref() else {
-        return Err(rizzdb_core::Error::InvalidQuery {
-            message: "a decorrelated subquery keeps its parsed statement".into(),
-        });
-    };
-    let inner_scan = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items: vec![SelectItem::Wildcard],
-        from: original.from.clone(),
-        joins: original.joins.clone(),
-        filter: None,
-        group_by: Vec::new(),
-        having: None,
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    Ok(super::exec_in_virtual(vreader, &inner_scan)?.to_rows())
+    let mut scan = super::bound_exec::input_statement(inner);
+    scan.ctes.clone_from(&inner.ctes);
+    Ok(super::exec_bound_in_virtual(vreader, &scan)?.to_rows())
 }
 
 fn eval_key_tuple(

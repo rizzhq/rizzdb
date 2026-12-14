@@ -15,15 +15,16 @@ use crate::reader::{Batches, Reader};
 
 pub(super) struct VirtualTable {
     def: std::sync::Arc<TableDef>,
-    batches: Vec<Batch>,
+    batches: std::sync::Arc<Vec<Batch>>,
     row_count: usize,
-    _budget: crate::budget::BudgetGuard,
+    /// What the rows hold; a renamed copy shares the rows and the charge.
+    _budget: std::rc::Rc<crate::budget::BudgetGuard>,
 }
 
 impl VirtualTable {
     fn to_rows(&self) -> Vec<(RowId, Row)> {
         let mut out = Vec::with_capacity(self.row_count);
-        for b in &self.batches {
+        for b in self.batches.iter() {
             for (row_id, vals) in b.rows() {
                 out.push((row_id, Row::new(vals)));
             }
@@ -171,6 +172,51 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         }
     }
 
+    /// Registers the materialized table `id` again, under a fresh internal synthetic name and with
+    /// its columns named `names` (an item's column alias list); the rows are shared. Returns the
+    /// new table's id.
+    pub(super) fn renamed(&mut self, id: TableId, names: &[String]) -> Result<TableId> {
+        let Some(vt) = self.by_id.get(&id) else {
+            return Err(invalid(
+                "internal error: only a materialized table can be renamed",
+            ));
+        };
+        if names.len() != vt.def.columns.len() {
+            return Err(invalid(format!(
+                "table {:?} has {} columns available but {} columns specified",
+                vt.def.name,
+                vt.def.columns.len(),
+                names.len()
+            )));
+        }
+        let mut def = (*vt.def).clone();
+        let copy = VirtualTable {
+            def: std::sync::Arc::new(def.clone()),
+            batches: std::sync::Arc::clone(&vt.batches),
+            row_count: vt.row_count,
+            _budget: std::rc::Rc::clone(&vt._budget),
+        };
+        let new_id = TableId::new(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_sub(1)
+            .ok_or_else(|| invalid("too many virtual tables"))?;
+        def.id = new_id;
+        for (c, n) in def.columns.iter_mut().zip(names) {
+            c.name.clone_from(n);
+        }
+        let synth = format!("__rizzdb_derived_{}", new_id.get());
+        self.by_name.insert(synth, new_id);
+        self.by_id.insert(
+            new_id,
+            VirtualTable {
+                def: std::sync::Arc::new(def),
+                ..copy
+            },
+        );
+        Ok(new_id)
+    }
+
     /// Registers a materialized derived table or table function under a fresh internal synthetic
     /// name so its SQL alias never shadows sibling base tables, CTEs, or subqueries in `by_name`.
     pub(super) fn register_derived(
@@ -267,9 +313,9 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             id,
             VirtualTable {
                 def: std::sync::Arc::new(def),
-                batches,
+                batches: std::sync::Arc::new(batches),
                 row_count,
-                _budget: guard,
+                _budget: std::rc::Rc::new(guard),
             },
         );
         Ok(())
@@ -769,7 +815,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
             if set.is_empty() {
                 return Ok(out);
             }
-            for b in &vt.batches {
+            for b in vt.batches.iter() {
                 let keep: Vec<usize> = b
                     .row_ids
                     .iter()

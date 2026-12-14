@@ -111,9 +111,14 @@ impl TypeCoercer {
 
     fn coerce_from(from: BoundFrom) -> BoundFrom {
         match from {
-            BoundFrom::Subquery { query, qualifier } => BoundFrom::Subquery {
+            BoundFrom::Subquery {
+                query,
+                qualifier,
+                columns,
+            } => BoundFrom::Subquery {
                 query: Box::new(Self::coerce_select(*query)),
                 qualifier,
+                columns,
             },
             BoundFrom::TableFunc {
                 name,

@@ -4,12 +4,12 @@
 
 use rizzdb_core::{Error, Result, Value};
 
+use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, InValueSet, TypedExpr};
+
 use crate::ResultSet;
 use crate::reader::Reader;
 
-use super::parser::{
-    ColRef, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef,
-};
+use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -130,220 +130,434 @@ fn exec_in_virtual<R: Reader>(
             return exec_in_virtual(vreader, &flattened);
         }
     }
+    let bound = super::bind_select(vreader, select)?;
+    exec_bound_in_virtual(vreader, &bound)
+}
+
+/// Runs the bound statement `b` over `vreader` (ADR-0074): its `WITH` items, derived tables,
+/// table functions and uncorrelated subqueries run first, each from its own bound statement,
+/// and their results take their place in `b` (a registered table for a `FROM` item, a value or
+/// a value set for an expression). What still reads an outer row runs on the row executor.
+pub(super) fn exec_bound_in_virtual<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    b: &BoundSelect,
+) -> Result<ResultSet> {
     let saved_names = vreader.by_name.clone();
     let saved_next_id = vreader.next_id;
-    let res = (|| {
-        // 1. Materialize WITH CTEs in order (later CTEs can reference earlier ones).
-        for cte in &select.ctes {
-            let rs = exec_in_virtual(vreader, &cte.query)?;
-            vreader.register(&cte.name, cte.columns.as_deref(), rs)?;
-        }
-
-        // 1b. Execute UNION [ALL] branches if present.
-        if !select.unions.is_empty() {
-            return exec_union_in_virtual(vreader, select);
-        }
-
-        // 2. Materialize derived tables in FROM and JOINs.
-        let from = match &select.from {
-            Some(tr) => Some(materialize_table_ref(vreader, tr)?),
-            None => None,
-        };
-        let mut joins = Vec::with_capacity(select.joins.len());
-        for jc in &select.joins {
-            let table = materialize_table_ref(vreader, &jc.table)?;
-            let on = jc
-                .on
-                .as_ref()
-                .map(|e| materialize_expr(vreader, e))
-                .transpose()?;
-            joins.push(JoinClause {
-                kind: jc.kind,
-                natural: jc.natural,
-                table,
-                on,
-            });
-        }
-
-        // 2b. If any expression subquery references columns from the outer FROM/JOIN scope,
-        // evaluate it per outer row and execute the outer projection/order/limit over the result.
-        if let Some(ref outer_from) = from
-            && let Some(rs) = bound_exec::exec_correlated(vreader, select, outer_from, &joins)?
-        {
-            return Ok(rs);
-        }
-
-        // 3. Materialize expression subqueries in SELECT items, WHERE, and HAVING.
-        let mut items = Vec::with_capacity(select.items.len());
-        for item in &select.items {
-            match item {
-                SelectItem::Expr { expr, alias } => items.push(SelectItem::Expr {
-                    expr: materialize_expr(vreader, expr)?,
-                    alias: alias.clone(),
-                }),
-                other => items.push(other.clone()),
-            }
-        }
-        let filter = select
-            .filter
-            .as_ref()
-            .map(|e| materialize_expr(vreader, e))
-            .transpose()?;
-        let having = select
-            .having
-            .as_ref()
-            .map(|e| materialize_expr(vreader, e))
-            .transpose()?;
-
-        let mut order_by = Vec::with_capacity(select.order_by.len());
-        for o in &select.order_by {
-            let target = match &o.target {
-                OrderTarget::Expr(e) => OrderTarget::Expr(materialize_expr(vreader, e)?),
-                other => other.clone(),
-            };
-            order_by.push(OrderItem {
-                target,
-                order: o.order,
-            });
-        }
-
-        let group_by = select
-            .group_by
-            .iter()
-            .map(|g| materialize_expr(vreader, g))
-            .collect::<Result<Vec<_>>>()?;
-
-        let (limit, offset) = resolve_limit_offset_in_virtual(vreader, select)?;
-        let resolved = SelectStmt {
-            ctes: Vec::new(),
-            distinct: select.distinct,
-            items,
-            from,
-            joins,
-            filter,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-
-        super::exec_select_core(vreader, &resolved)
-    })();
+    let res = exec_bound_registered(vreader, b);
     vreader.by_name = saved_names;
     vreader.prune_since(saved_next_id);
     res
 }
 
-fn resolve_limit_offset_in_virtual<R: Reader>(
+fn exec_bound_registered<R: Reader>(
     vreader: &mut VirtualReader<'_, R>,
-    select: &SelectStmt,
-) -> Result<(Option<usize>, Option<usize>)> {
-    let limit = if let Some(le) = &select.limit_expr {
-        let mat = materialize_expr(vreader, le)?;
-        super::eval_limit_offset_expr(&mat, &[], "LIMIT")?
-    } else {
-        select.limit
-    };
-    let offset = if let Some(oe) = &select.offset_expr {
-        let mat = materialize_expr(vreader, oe)?;
-        super::eval_limit_offset_expr(&mat, &[], "OFFSET")?
-    } else {
-        select.offset
-    };
-    Ok((limit, offset))
+    b: &BoundSelect,
+) -> Result<ResultSet> {
+    crate::budget::check_cancel()?;
+    for (name, cte) in &b.ctes {
+        let rs = exec_bound_in_virtual(vreader, cte)?;
+        vreader.register(name, None, rs)?;
+    }
+    if !b.unions.is_empty() {
+        return exec_union_bound(vreader, b);
+    }
+    let mut b = statement_copy(b, false);
+    if let Some(f) = b.from.as_mut() {
+        resolve_relation(vreader, f)?;
+    }
+    for j in &mut b.joins {
+        resolve_relation(vreader, &mut j.right)?;
+    }
+    let mut res = Ok(());
+    for_each_clause_mut(&mut b, &mut |e| {
+        if res.is_ok() {
+            res = resolve_subqueries(vreader, e);
+        }
+    });
+    res?;
+    fold_limit_offset(&mut b)?;
+    if bound_exec::needs_row_executor(&b) {
+        bound_exec::check_outer_aggregates(&b)?;
+        if let Some(rs) = decorrelate::try_exec_decorrelated(vreader, &b)? {
+            return Ok(rs);
+        }
+        return bound_exec::exec_correlated(vreader, &b);
+    }
+    super::exec_bound_select(vreader, &b)
 }
 
-fn exec_union_in_virtual<R: Reader>(
-    vreader: &mut VirtualReader<'_, R>,
-    select: &SelectStmt,
-) -> Result<ResultSet> {
-    let first_branch = SelectStmt {
+/// `b` without its `WITH` items (and without its `UNION` arms unless `unions`), dropping its
+/// parsed statement.
+pub(super) fn statement_copy(b: &BoundSelect, unions: bool) -> BoundSelect {
+    BoundSelect {
+        input_scope: b.input_scope.clone(),
         ctes: Vec::new(),
-        distinct: select.distinct,
-        items: select.items.clone(),
-        from: select.from.clone(),
-        joins: select.joins.clone(),
-        filter: select.filter.clone(),
-        group_by: select.group_by.clone(),
-        having: select.having.clone(),
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
+        distinct: b.distinct,
+        from: b.from.clone(),
+        joins: b.joins.clone(),
+        filter: b.filter.clone(),
+        group_by: b.group_by.clone(),
+        having: b.having.clone(),
+        projections: b.projections.clone(),
+        order_by: b.order_by.clone(),
+        limit: b.limit,
+        offset: b.offset,
+        limit_expr: b.limit_expr.clone(),
+        offset_expr: b.offset_expr.clone(),
+        unions: if unions { b.unions.clone() } else { Vec::new() },
+        output_schema: b.output_schema.clone(),
+        outer_refs: b.outer_refs.clone(),
+        wildcard: b.wildcard,
+        original: None,
+    }
+}
+
+/// Applies `f` to each clause expression of `b` (not its `FROM` items' statements).
+fn for_each_clause_mut(b: &mut BoundSelect, f: &mut dyn FnMut(&mut TypedExpr)) {
+    for j in &mut b.joins {
+        if let Some(on) = &mut j.on {
+            f(on);
+        }
+    }
+    if let Some(e) = &mut b.filter {
+        f(e);
+    }
+    for e in &mut b.group_by {
+        f(e);
+    }
+    if let Some(e) = &mut b.having {
+        f(e);
+    }
+    for p in &mut b.projections {
+        f(&mut p.expr);
+    }
+    for o in &mut b.order_by {
+        if let BoundOrderTarget::Expr(e) = &mut o.target {
+            f(e);
+        }
+    }
+    if let Some(e) = &mut b.limit_expr {
+        f(e);
+    }
+    if let Some(e) = &mut b.offset_expr {
+        f(e);
+    }
+}
+
+/// `LIMIT` / `OFFSET` expressions with no column or subquery left, as counts.
+fn fold_limit_offset(b: &mut BoundSelect) -> Result<()> {
+    if let Some(e) = &b.limit_expr
+        && let Some(n) = constant_count(e, "LIMIT")?
+    {
+        b.limit = n;
+        b.limit_expr = None;
+    }
+    if let Some(e) = &b.offset_expr
+        && let Some(n) = constant_count(e, "OFFSET")?
+    {
+        b.offset = n;
+        b.offset_expr = None;
+    }
+    Ok(())
+}
+
+/// The count `e` evaluates to (`Some(None)` for `NULL`), when it reads no column, parameter or
+/// subquery.
+fn constant_count(e: &TypedExpr, clause: &str) -> Result<Option<Option<usize>>> {
+    fn constant(e: &TypedExpr) -> bool {
+        if matches!(
+            e,
+            TypedExpr::Column(_)
+                | TypedExpr::UnresolvedColumn(_)
+                | TypedExpr::Param { .. }
+                | TypedExpr::Agg { .. }
+                | TypedExpr::Exists { .. }
+                | TypedExpr::InSubquery { .. }
+                | TypedExpr::ScalarSubquery { .. }
+                | TypedExpr::ArraySubquery { .. }
+        ) {
+            return false;
+        }
+        let mut ok = true;
+        e.for_each_child(|c| ok = ok && constant(c));
+        ok
+    }
+    if !constant(e) {
+        return Ok(None);
+    }
+    match super::expr_eval::eval_typed_expr(e, &[], &[])? {
+        Value::Null => Ok(Some(None)),
+        Value::Int64(n) => usize::try_from(n)
+            .map(|n| Some(Some(n)))
+            .map_err(|_| invalid(format!("{clause} must not be negative (got {n})"))),
+        other => Err(invalid(format!(
+            "{clause} expression must evaluate to Int64, got {other:?}"
+        ))),
+    }
+}
+
+/// Replaces a `FROM` item that reads no outer row by a table of `vreader`: a `WITH` item's
+/// registered table, or a derived table or table function run and registered here.
+fn resolve_relation<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    item: &mut BoundFrom,
+) -> Result<()> {
+    let (qualifier, table) = match item {
+        BoundFrom::Table { .. } | BoundFrom::Virtual { .. } => return Ok(()),
+        BoundFrom::CteRef {
+            cte_name,
+            qualifier,
+            columns,
+        } => (qualifier.clone(), cte_table(vreader, cte_name, columns)?),
+        BoundFrom::Subquery {
+            query,
+            qualifier,
+            columns,
+        } => {
+            if !query.outer_refs.is_empty() {
+                return Ok(());
+            }
+            let rs = exec_bound_in_virtual(vreader, query)?;
+            (
+                qualifier.clone(),
+                derived_table(vreader, qualifier, columns, rs)?,
+            )
+        }
+        BoundFrom::TableFunc {
+            name,
+            args,
+            qualifier,
+            columns,
+            with_ordinality,
+        } => {
+            let mut values = Vec::with_capacity(args.len());
+            for a in args.iter() {
+                let mut a = a.clone();
+                resolve_subqueries(vreader, &mut a)?;
+                if bound_exec::reads_column_outer(&a) {
+                    return Ok(());
+                }
+                values.push(super::expr_eval::eval_typed_expr(&a, &[], &[])?);
+            }
+            let rs = eval_table_func(name, &values, columns, *with_ordinality)?;
+            (
+                qualifier.clone(),
+                derived_table(vreader, qualifier, columns, rs)?,
+            )
+        }
     };
+    *item = BoundFrom::Table {
+        table_id: table.0,
+        def: table.1,
+        qualifier,
+    };
+    Ok(())
+}
+
+/// The registered `WITH` item `name` as a table whose columns are named as `columns`.
+pub(super) fn cte_table<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    name: &str,
+    columns: &[(String, rizzdb_core::DataType)],
+) -> Result<(rizzdb_core::TableId, std::sync::Arc<rizzdb_core::TableDef>)> {
+    let id = vreader.table_id(name)?;
+    let def = vreader.table_def(id)?;
+    if def
+        .live_columns()
+        .map(|(_, c)| c.name.as_str())
+        .eq(columns.iter().map(|(n, _)| n.as_str()))
+    {
+        return Ok((id, def));
+    }
+    let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
+    let id = vreader.renamed(id, &names)?;
+    Ok((id, vreader.table_def(id)?))
+}
+
+/// `rs` registered as the derived table `display` whose columns are named as `columns`.
+pub(super) fn derived_table<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    display: &str,
+    columns: &[(String, rizzdb_core::DataType)],
+    rs: ResultSet,
+) -> Result<(rizzdb_core::TableId, std::sync::Arc<rizzdb_core::TableDef>)> {
+    let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
+    let synth = vreader.register_derived(display, Some(&names), rs)?;
+    let id = vreader.table_id(&synth)?;
+    Ok((id, vreader.table_def(id)?))
+}
+
+/// Replaces each subquery in `e` that reads no outer row by its result: a value, a truth value
+/// or a value set.
+fn resolve_subqueries<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    e: &mut TypedExpr,
+) -> Result<()> {
+    let resolved = match e {
+        TypedExpr::ScalarSubquery { subquery, ty } if subquery.outer_refs.is_empty() => {
+            let rs = exec_bound_in_virtual(vreader, subquery)?;
+            if rs.columns().len() != 1 {
+                return Err(invalid(format!(
+                    "scalar subquery must return 1 column, got {}",
+                    rs.columns().len()
+                )));
+            }
+            let mut rows = rs.to_rows();
+            if rows.len() > 1 {
+                return Err(Error::CardinalityViolation {
+                    message: "more than one row returned by a subquery used as an expression"
+                        .to_owned(),
+                });
+            }
+            let v = rows
+                .pop()
+                .and_then(|r| r.into_iter().next())
+                .unwrap_or(Value::Null);
+            let ty = match ty {
+                rizzdb_sql::ExprType::Known(dt) => rizzdb_sql::ExprType::Known(*dt),
+                _ => rizzdb_sql::ExprType::of_value(&v),
+            };
+            TypedExpr::Literal(v, ty)
+        }
+        TypedExpr::Exists { subquery, negated } if subquery.outer_refs.is_empty() => {
+            let mut sub = statement_copy(subquery, true);
+            sub.ctes.clone_from(&subquery.ctes);
+            if sub.limit.is_none()
+                && sub.offset.is_none()
+                && sub.limit_expr.is_none()
+                && sub.offset_expr.is_none()
+            {
+                sub.limit = Some(1);
+            }
+            let exists = exec_bound_in_virtual(vreader, &sub)?.row_count() > 0;
+            TypedExpr::Literal(
+                Value::Bool(exists ^ *negated),
+                rizzdb_sql::ExprType::Known(rizzdb_core::DataType::Bool),
+            )
+        }
+        TypedExpr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } if subquery.outer_refs.is_empty() => {
+            resolve_subqueries(vreader, expr)?;
+            let rs = exec_bound_in_virtual(vreader, subquery)?;
+            TypedExpr::InSet {
+                expr: expr.clone(),
+                values: std::sync::Arc::new(in_value_set(&rs)?),
+                negated: *negated,
+            }
+        }
+        TypedExpr::ArraySubquery { subquery } if subquery.outer_refs.is_empty() => {
+            let rs = exec_bound_in_virtual(vreader, subquery)?;
+            if rs.columns().len() != 1 {
+                return Err(invalid(format!(
+                    "subquery must return only one column, got {}",
+                    rs.columns().len()
+                )));
+            }
+            let mut vals = Vec::with_capacity(rs.row_count());
+            for rb in rs.batches() {
+                crate::budget::check_cancel()?;
+                let col = &rb.columns()[0];
+                for i in 0..rb.len() {
+                    vals.push(col.get(i));
+                }
+            }
+            let ty = e.expr_type();
+            TypedExpr::Literal(super::expr_eval::format_pg_array_values(&vals)?, ty)
+        }
+        _ => {
+            let mut res = Ok(());
+            e.for_each_child_mut(|c| {
+                if res.is_ok() {
+                    res = resolve_subqueries(vreader, c);
+                }
+            });
+            return res;
+        }
+    };
+    *e = resolved;
+    Ok(())
+}
+
+/// The values of the one column of `rs`, as the set an `IN (SELECT ...)` tests.
+fn in_value_set(rs: &ResultSet) -> Result<InValueSet> {
+    if rs.columns().len() != 1 {
+        return Err(invalid(format!(
+            "IN subquery must return 1 column, got {}",
+            rs.columns().len()
+        )));
+    }
+    let col_dt = rs.columns()[0].1;
+    let mut set = InValueSet::new((rs.row_count() > 0).then_some(col_dt));
+    let metered = crate::budget::metered();
+    let mut pending_bytes = 0usize;
+    for rb in rs.batches() {
+        crate::budget::check_cancel()?;
+        let col = &rb.columns()[0];
+        for i in 0..rb.len() {
+            if i & 0x3ff == 0 {
+                crate::budget::check_cancel()?;
+            }
+            let val = col.get(i);
+            let approx = if metered {
+                crate::budget::value_bytes(&val) * 2 + 16
+            } else {
+                0
+            };
+            if set.insert(val) && metered {
+                pending_bytes += approx;
+                if pending_bytes >= 64 * 1024 {
+                    crate::budget::charge_checked(pending_bytes)?;
+                    pending_bytes = 0;
+                }
+            }
+        }
+    }
+    if metered && pending_bytes > 0 {
+        crate::budget::charge_checked(pending_bytes)?;
+    }
+    Ok(set)
+}
+
+/// A `UNION [ALL]` statement: each arm runs from its bound statement; the rows take the
+/// statement's column types, then its `ORDER BY`, `OFFSET` and `LIMIT`.
+fn exec_union_bound<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    b: &BoundSelect,
+) -> Result<ResultSet> {
+    let mut first = statement_copy(b, false);
+    first.order_by = Vec::new();
+    first.limit = None;
+    first.offset = None;
+    first.limit_expr = None;
+    first.offset_expr = None;
     let metered = crate::budget::metered();
     let mut union_guard = crate::budget::BudgetGuard::new();
-    let first_rs = exec_in_virtual(vreader, &first_branch)?;
-    if metered {
-        union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
-    }
-    let width = first_rs.columns().len();
-    let mut names_types: Vec<(String, rizzdb_core::DataType)> = first_rs.columns().to_vec();
-    let mut same_types = true;
-    let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
-    branches.push((true, first_rs.to_rows()));
-    for (all, branch) in &select.unions {
+    let schema = b.output_schema.clone();
+    let width = schema.len();
+    let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + b.unions.len());
+    for (all, arm) in
+        std::iter::once((true, &first)).chain(b.unions.iter().map(|u| (u.all, &u.select)))
+    {
         crate::budget::check_cancel()?;
-        let br_rs = exec_in_virtual(vreader, branch)?;
-        if br_rs.columns().len() != width {
+        let rs = exec_bound_in_virtual(vreader, arm)?;
+        if rs.columns().len() != width {
             return Err(invalid(format!(
                 "each UNION query must have the same number of columns ({width} vs {})",
-                br_rs.columns().len()
+                rs.columns().len()
             )));
         }
-        same_types &= br_rs
-            .columns()
-            .iter()
-            .zip(&names_types)
-            .all(|((_, a), (_, b))| a == b);
         if metered {
-            union_guard.reserve(crate::budget::result_rows_bytes(&br_rs))?;
+            union_guard.reserve(crate::budget::result_rows_bytes(&rs))?;
         }
-        branches.push((*all, br_rs.to_rows()));
+        branches.push((all, rs.to_rows()));
     }
-    // The output types are the bound plan's (ADR-0068): the binder unifies the branches' column
-    // types (an untyped `NULL` takes its peers' type), as `DESCRIBE` reports them. When every
-    // branch returned the same types and none has a bare `NULL` item, that unification is the
-    // identity, so the binder is not run again.
-    let bare_null = |q: &SelectStmt| {
-        q.items.iter().any(|it| {
-            matches!(
-                it,
-                SelectItem::Expr {
-                    expr: SqlExpr::Literal(Value::Null),
-                    ..
-                }
-            )
-        })
-    };
-    if !same_types || bare_null(select) || select.unions.iter().any(|(_, b)| bare_null(b)) {
-        let bound = rizzdb_sql::bind_and_coerce_select(
-            &crate::reader::ReaderCatalog(&*vreader),
-            select,
-            rizzdb_sql::BindMode::Strict,
-            &mut [],
-        )?;
-        if bound.output_schema.len() != width {
-            return Err(invalid(format!(
-                "each UNION query must have the same number of columns ({} vs {width})",
-                bound.output_schema.len()
-            )));
-        }
-        for (dst, (_, ty)) in names_types.iter_mut().zip(&bound.output_schema) {
-            dst.1 = *ty;
-        }
-    }
-    let schema = names_types;
 
-    // Coerce values in every branch to the unified column types BEFORE deduplication so
-    // `SELECT 1 UNION SELECT 1.0`, `SELECT 1.0 UNION SELECT 1.00`, and `DATE UNION TIMESTAMP`
-    // collapse equal values. Propagate coercion errors instead of leaving mismatched values.
+    // Values in every arm take the unified column types before deduplication, so
+    // `SELECT 1 UNION SELECT 1.0` and `DATE UNION TIMESTAMP` collapse equal values.
     for (_, br_rows) in &mut branches {
         for (row_idx, row) in br_rows.iter_mut().enumerate() {
             if (row_idx & 1023) == 0 {
@@ -361,9 +575,8 @@ fn exec_union_in_virtual<R: Reader>(
         }
     }
 
-    // Find the last non-ALL `UNION` boundary: every row at or before that branch must be
-    // deduplicated once into a single `GroupTable`, while trailing `UNION ALL` branches append
-    // directly (matching SQL left-associative `UNION` / `UNION ALL` precedence in O(total rows)).
+    // Every row up to the last `UNION` (not `ALL`) arm is deduplicated once; the `UNION ALL`
+    // arms after it append (SQL's left-associative `UNION` / `UNION ALL`).
     let last_distinct_idx = branches.iter().rposition(|(all, _)| !*all);
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut table = crate::kernels::GroupTable::default();
@@ -389,32 +602,15 @@ fn exec_union_in_virtual<R: Reader>(
         }
     }
 
-    if !select.order_by.is_empty() {
-        let mut keys: Vec<(usize, crate::Order)> = Vec::with_capacity(select.order_by.len());
-        for o in &select.order_by {
-            let idx =
-                match &o.target {
-                    OrderTarget::Ordinal(pos) => {
-                        if *pos == 0 || *pos > schema.len() {
-                            return Err(invalid(format!(
-                                "ORDER BY position {pos} is not in select list"
-                            )));
-                        }
-                        pos - 1
-                    }
-                    OrderTarget::Col(c) => schema
-                        .iter()
-                        .position(|(n, _)| *n == c.column)
-                        .ok_or_else(|| Error::UnknownColumnName {
-                            name: c.column.clone(),
-                        })?,
-                    _ => {
-                        return Err(invalid(
-                            "UNION ORDER BY supports column names and ordinal positions",
-                        ));
-                    }
-                };
-            keys.push((idx, o.order));
+    if !b.order_by.is_empty() {
+        let mut keys: Vec<(usize, crate::Order)> = Vec::with_capacity(b.order_by.len());
+        for o in &b.order_by {
+            let BoundOrderTarget::OutputSlot(slot) = &o.target else {
+                return Err(invalid(
+                    "UNION ORDER BY supports column names and ordinal positions",
+                ));
+            };
+            keys.push((slot.0, o.order));
         }
         rows.sort_by(|a, b| {
             for &(idx, order) in &keys {
@@ -427,8 +623,17 @@ fn exec_union_in_virtual<R: Reader>(
         });
     }
 
-    let (limit, offset) = resolve_limit_offset_in_virtual(vreader, select)?;
-    let offset = offset.unwrap_or(0);
+    let mut count = |e: &Option<TypedExpr>, fixed: Option<usize>, clause: &str| match e {
+        None => Ok(fixed),
+        Some(e) => {
+            let mut e = e.clone();
+            resolve_subqueries(vreader, &mut e)?;
+            constant_count(&e, clause)?
+                .ok_or_else(|| invalid(format!("{clause} of a UNION must be a constant")))
+        }
+    };
+    let limit = count(&b.limit_expr, b.limit, "LIMIT")?;
+    let offset = count(&b.offset_expr, b.offset, "OFFSET")?.unwrap_or(0);
     if offset > 0 {
         if offset >= rows.len() {
             rows.clear();
@@ -439,7 +644,6 @@ fn exec_union_in_virtual<R: Reader>(
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
-
     Ok(ResultSet::from_rows(schema, rows))
 }
 
@@ -1224,109 +1428,24 @@ fn projected(rs: ResultSet, columns: &[(usize, String)]) -> ResultSet {
     ResultSet::new(schema, batches)
 }
 
-fn resolve_table_column_aliases(
-    tr: &TableRef,
-    cols: &[(String, rizzdb_core::DataType)],
-) -> Result<Option<Vec<String>>> {
-    if tr.column_aliases.is_empty() {
-        return Ok(None);
-    }
-    if tr.column_aliases.len() > cols.len() {
-        return Err(invalid(format!(
-            "table {:?} has {} columns available but {} columns specified",
-            tr.qualifier(),
-            cols.len(),
-            tr.column_aliases.len()
-        )));
-    }
-    Ok(Some(
-        cols.iter()
-            .enumerate()
-            .map(|(i, (name, _))| {
-                tr.column_aliases
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| name.clone())
-            })
-            .collect(),
-    ))
-}
-
-fn materialize_table_ref<R: Reader>(
-    vreader: &mut VirtualReader<'_, R>,
-    tr: &TableRef,
-) -> Result<TableRef> {
-    if let Some((func_name, args)) = &tr.table_func {
-        let rs = eval_table_func(vreader, func_name, args, &tr.name, tr.with_ordinality)?;
-        let renames = resolve_table_column_aliases(tr, rs.columns())?;
-        let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
-        let synth = vreader.register_derived(&exposed, renames.as_deref(), rs)?;
-        return Ok(TableRef {
-            name: synth,
-            alias: Some(exposed),
-            subquery: None,
-            table_func: None,
-            with_ordinality: false,
-            column_aliases: Vec::new(),
-        });
-    }
-    let Some(sub) = &tr.subquery else {
-        return Ok(tr.clone());
-    };
-    let rs = exec_in_virtual(vreader, sub)?;
-    let renames = resolve_table_column_aliases(tr, rs.columns())?;
-    let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
-    let synth = vreader.register_derived(&exposed, renames.as_deref(), rs)?;
-    Ok(TableRef {
-        name: synth,
-        alias: Some(exposed),
-        subquery: None,
-        table_func: None,
-        with_ordinality: false,
-        column_aliases: Vec::new(),
-    })
-}
-
-fn eval_table_func<R: Reader>(
-    vreader: &mut VirtualReader<'_, R>,
+/// The rows of table function `func_name` over the argument values `args`, as `columns`.
+fn eval_table_func(
     func_name: &str,
-    args: &[SqlExpr],
-    col_name: &str,
+    args: &[Value],
+    columns: &[(String, rizzdb_core::DataType)],
     with_ordinality: bool,
 ) -> Result<ResultSet> {
-    let make_schema = || {
-        let mut s = vec![(col_name.to_owned(), rizzdb_core::DataType::Int64)];
-        if with_ordinality {
-            s.push(("ordinality".to_owned(), rizzdb_core::DataType::Int64));
-        }
-        s
-    };
+    let schema = columns.to_vec();
     match func_name {
         "GENERATE_SERIES" => {
             if !(2..=3).contains(&args.len()) {
                 return Err(invalid("generate_series requires 2 or 3 arguments"));
             }
-            let mut eval_arg = |a: &SqlExpr| -> Result<Value> {
-                let mat = materialize_expr(vreader, a)?;
-                super::row_expr::RowExpr::bind_with(
-                    &mat,
-                    &super::row_expr::RowScope::Constant,
-                    &|c| invalid(format!("unknown column {:?}", c.column)),
-                    &|| invalid("aggregate not allowed in generate_series"),
-                )?
-                .eval_constant()
-            };
-            let v_start = eval_arg(&args[0])?;
-            let v_stop = eval_arg(&args[1])?;
-            let v_step = if let Some(a2) = args.get(2) {
-                eval_arg(a2)?
-            } else {
-                Value::Int64(1)
-            };
+            let step = args.get(2).cloned().unwrap_or(Value::Int64(1));
             let (Value::Int64(start), Value::Int64(stop), Value::Int64(step)) =
-                (v_start, v_stop, v_step)
+                (args[0].clone(), args[1].clone(), step)
             else {
-                return Ok(ResultSet::from_rows(make_schema(), Vec::new()));
+                return Ok(ResultSet::from_rows(schema, Vec::new()));
             };
             if step == 0 {
                 return Err(invalid("step size cannot equal zero in generate_series"));
@@ -1367,212 +1486,9 @@ fn eval_table_func<R: Reader>(
             if metered && pending_bytes > 0 {
                 gen_guard.reserve(pending_bytes)?;
             }
-            Ok(ResultSet::from_rows(make_schema(), rows))
+            Ok(ResultSet::from_rows(schema, rows))
         }
-        "PG_PARTITION_ANCESTORS" => Ok(ResultSet::from_rows(make_schema(), Vec::new())),
+        "PG_PARTITION_ANCESTORS" => Ok(ResultSet::from_rows(schema, Vec::new())),
         other => Err(invalid(format!("unknown table function {other}"))),
     }
-}
-
-fn materialize_expr<R: Reader>(
-    vreader: &mut VirtualReader<'_, R>,
-    expr: &SqlExpr,
-) -> Result<SqlExpr> {
-    Ok(match expr {
-        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
-        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
-            func: *func,
-            arg: arg
-                .as_deref()
-                .map(|a| materialize_expr(vreader, a).map(Box::new))
-                .transpose()?,
-        },
-        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
-            *op,
-            Box::new(materialize_expr(vreader, a)?),
-            Box::new(materialize_expr(vreader, b)?),
-        ),
-        SqlExpr::And(a, b) => SqlExpr::And(
-            Box::new(materialize_expr(vreader, a)?),
-            Box::new(materialize_expr(vreader, b)?),
-        ),
-        SqlExpr::Or(a, b) => SqlExpr::Or(
-            Box::new(materialize_expr(vreader, a)?),
-            Box::new(materialize_expr(vreader, b)?),
-        ),
-        SqlExpr::Not(a) => SqlExpr::Not(Box::new(materialize_expr(vreader, a)?)),
-        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(materialize_expr(vreader, a)?)),
-        SqlExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => SqlExpr::Like {
-            expr: Box::new(materialize_expr(vreader, expr)?),
-            pattern: Box::new(materialize_expr(vreader, pattern)?),
-            negated: *negated,
-        },
-        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
-            *op,
-            Box::new(materialize_expr(vreader, a)?),
-            Box::new(materialize_expr(vreader, b)?),
-        ),
-        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(materialize_expr(vreader, a)?)),
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => SqlExpr::Case {
-            operand: operand
-                .as_deref()
-                .map(|e| materialize_expr(vreader, e).map(Box::new))
-                .transpose()?,
-            branches: branches
-                .iter()
-                .map(|(w, t)| Ok((materialize_expr(vreader, w)?, materialize_expr(vreader, t)?)))
-                .collect::<Result<Vec<_>>>()?,
-            else_expr: else_expr
-                .as_deref()
-                .map(|e| materialize_expr(vreader, e).map(Box::new))
-                .transpose()?,
-        },
-        SqlExpr::Func { name, args } => SqlExpr::Func {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| materialize_expr(vreader, a))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
-            expr: Box::new(materialize_expr(vreader, expr)?),
-            target: target.clone(),
-        },
-        SqlExpr::InSet {
-            expr,
-            values,
-            negated,
-        } => SqlExpr::InSet {
-            expr: Box::new(materialize_expr(vreader, expr)?),
-            values: std::sync::Arc::clone(values),
-            negated: *negated,
-        },
-        SqlExpr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => {
-            let lhs = materialize_expr(vreader, expr)?;
-            let rs = exec_in_virtual(vreader, subquery)?;
-            if rs.columns().len() != 1 {
-                return Err(invalid(format!(
-                    "IN subquery must return 1 column, got {}",
-                    rs.columns().len()
-                )));
-            }
-            let col_dt = rs.columns()[0].1;
-            let mut set = super::parser::InValueSet::new(if rs.row_count() > 0 {
-                Some(col_dt)
-            } else {
-                None
-            });
-            let metered = crate::budget::metered();
-            let mut pending_bytes = 0usize;
-            for rb in rs.batches() {
-                crate::budget::check_cancel()?;
-                let col = &rb.columns()[0];
-                for i in 0..rb.len() {
-                    if i & 0x3ff == 0 {
-                        crate::budget::check_cancel()?;
-                    }
-                    let val = col.get(i);
-                    let approx = if metered {
-                        crate::budget::value_bytes(&val) * 2 + 16
-                    } else {
-                        0
-                    };
-                    if set.insert(val) && metered {
-                        pending_bytes += approx;
-                        if pending_bytes >= 64 * 1024 {
-                            crate::budget::charge_checked(pending_bytes)?;
-                            pending_bytes = 0;
-                        }
-                    }
-                }
-            }
-            if metered && pending_bytes > 0 {
-                crate::budget::charge_checked(pending_bytes)?;
-            }
-            SqlExpr::InSet {
-                expr: Box::new(lhs),
-                values: std::sync::Arc::new(set),
-                negated: *negated,
-            }
-        }
-        SqlExpr::Exists { subquery, negated } => {
-            let mut sub = (**subquery).clone();
-            if sub.limit.is_none() && sub.offset.is_none() {
-                sub.limit = Some(1);
-            }
-            let rs = exec_in_virtual(vreader, &sub)?;
-            let exists = !rs.to_rows().is_empty();
-            SqlExpr::Literal(Value::Bool(exists ^ *negated))
-        }
-        SqlExpr::ScalarSubquery(subquery) => {
-            let rs = exec_in_virtual(vreader, subquery)?;
-            if rs.columns().len() != 1 {
-                return Err(invalid(format!(
-                    "scalar subquery must return 1 column, got {}",
-                    rs.columns().len()
-                )));
-            }
-            let col_dt = rs.columns()[0].1;
-            // A NULL keeps the subquery's static type (`CAST(NULL AS t)`), so the expression
-            // around it (`COALESCE`, `CASE`, arithmetic) resolves its type as with the subquery.
-            let typed_null = || SqlExpr::Cast {
-                expr: Box::new(SqlExpr::Literal(Value::Null)),
-                target: rizzdb_core::CastTarget::scalar(col_dt),
-            };
-            let rows = rs.to_rows();
-            match rows.len() {
-                0 => typed_null(),
-                1 => match rows
-                    .into_iter()
-                    .next()
-                    .expect("single row")
-                    .into_iter()
-                    .next()
-                    .expect("single column")
-                {
-                    Value::Null => typed_null(),
-                    v => SqlExpr::Literal(v),
-                },
-                _ => {
-                    return Err(Error::CardinalityViolation {
-                        message: "more than one row returned by a subquery used as an expression"
-                            .to_owned(),
-                    });
-                }
-            }
-        }
-        SqlExpr::ArraySubquery(subquery) => {
-            let rs = exec_in_virtual(vreader, subquery)?;
-            if rs.columns().len() != 1 {
-                return Err(invalid(format!(
-                    "subquery must return only one column, got {}",
-                    rs.columns().len()
-                )));
-            }
-            let mut vals = Vec::with_capacity(rs.row_count());
-            for rb in rs.batches() {
-                crate::budget::check_cancel()?;
-                let col = &rb.columns()[0];
-                for i in 0..rb.len() {
-                    if (i & 255) == 0 {
-                        crate::budget::check_cancel()?;
-                    }
-                    vals.push(col.get(i));
-                }
-            }
-            SqlExpr::Literal(super::expr_eval::format_pg_array_values(&vals)?)
-        }
-    })
 }
