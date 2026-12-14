@@ -34,8 +34,8 @@ use rizzdb_core::{
 pub(crate) use rizzdb_sql::{binder, describe, parser};
 use rizzdb_txn::{Engine, Txn};
 
-use crate::join::execute_logical;
 use crate::logical::LogicalPlan;
+use crate::logical_exec::execute_logical;
 use crate::plan::plan_logical;
 use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
@@ -496,18 +496,6 @@ pub(super) fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<Col
     def.live_column_named(name)
 }
 
-fn contains_join(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Join { .. } => true,
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => contains_join(input),
-        LogicalPlan::TableScan { .. } | LogicalPlan::Empty { .. } => false,
-    }
-}
-
 fn exec_select_with_reader(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if subquery::select_has_subqueries(select) {
         return subquery::exec_select_with_subqueries(reader, select);
@@ -539,10 +527,8 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
-    if !select.joins.is_empty()
-        && let Some(rs) = join_tree::exec_select(reader, select)?
-    {
-        return Ok(rs);
+    if !select.joins.is_empty() {
+        return join_tree::exec_select(reader, select);
     }
     if expr_eval::select_needs_expr_eval(select)
         || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
@@ -556,11 +542,14 @@ pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Res
 
 fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     use rizzdb_core::profile::{self, Phase};
+    if !select.joins.is_empty() {
+        return join_tree::exec_select(reader, select);
+    }
     // Single-table queries without joins go through the fast physical planner when possible.
     let (opt, physical) = profile::timed(Phase::Plan, || {
         let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
         crate::budget::check_cancel()?;
-        let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
+        let physical = if !matches!(opt, LogicalPlan::Empty { .. }) {
             plan_logical(reader, &opt).ok()
         } else {
             None
@@ -742,33 +731,19 @@ impl PlainPlan {
 
     pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
         use rizzdb_core::profile::{self, Phase};
-        let logical = match binder::bind_select(&ReaderCatalog(reader), select) {
-            Ok(l) => l,
-            Err(e) => {
-                // A join whose `ON` the logical binder cannot express runs on the bound join
-                // tree.
-                if select.joins.is_empty() {
-                    return Err(e);
-                }
-                let Some(tree) = join_tree::JoinTree::prepare(reader, select)? else {
-                    return Err(e);
-                };
-                return Ok(Self {
-                    opt: LogicalPlan::Empty {
-                        schema: tree.schema(),
-                    },
-                    joined: Some(Box::new(tree)),
-                    physical: None,
-                    distinct: select.distinct,
-                    offset: select.offset.unwrap_or(0),
-                    limit: select.limit,
-                });
-            }
-        };
+        if !select.joins.is_empty() {
+            return Ok(Self {
+                distinct: select.distinct,
+                offset: select.offset.unwrap_or(0),
+                limit: select.limit,
+                ..Self::from_tree(join_tree::JoinTree::prepare(reader, select)?)
+            });
+        }
+        let logical = binder::bind_select(&ReaderCatalog(reader), select)?;
         let (opt, physical) = profile::timed(Phase::Plan, || {
             let opt = optimize(logical);
             crate::budget::check_cancel()?;
-            let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
+            let physical = if !matches!(opt, LogicalPlan::Empty { .. }) {
                 plan_logical(reader, &opt).ok()
             } else {
                 None
@@ -808,14 +783,17 @@ impl PlainPlan {
         reader: &impl Reader,
         mut sink: impl FnMut(rizzdb_core::ResultBatch) -> Result<()>,
     ) -> Result<()> {
-        ANALYZE_PLANS.with(|p| {
-            if let Some(plans) = p.borrow_mut().as_mut() {
-                plans.push(match &self.physical {
-                    Some(physical) => physical.to_string(),
-                    None => self.opt.to_string(),
-                });
-            }
-        });
+        // A join tree recorded its plan when it was planned.
+        if self.joined.is_none() {
+            ANALYZE_PLANS.with(|p| {
+                if let Some(plans) = p.borrow_mut().as_mut() {
+                    plans.push(match &self.physical {
+                        Some(physical) => physical.to_string(),
+                        None => self.opt.to_string(),
+                    });
+                }
+            });
+        }
         if let Some(physical) = self.physical {
             if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
                 let scan_line = format!("{physical}")
@@ -996,9 +974,14 @@ fn exec_explain(
         return Ok(plan);
     }
     let cat = pg_catalog::CatalogReader::new(reader);
+    if !select.joins.is_empty()
+        && let Some(text) = join_tree::explain_select(&cat, select)?
+    {
+        return Ok(text);
+    }
     let logical = optimize(binder::bind_select(&ReaderCatalog(&cat), select)?);
     crate::budget::check_cancel()?;
-    if logical_only || contains_join(&logical) {
+    if logical_only {
         return Ok(logical.to_string());
     }
     match plan_logical(&cat, &logical) {

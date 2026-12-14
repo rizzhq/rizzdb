@@ -1,8 +1,6 @@
 //! Computed scan, join, JSON pushdown, sort, distinct, and post-op execution (`ADR-0062`).
 
-use super::super::parser::{
-    ColRef, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr,
-};
+use super::super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 use super::agg::exec_agg_with_exprs;
 use super::*;
 use crate::reader::Reader;
@@ -247,9 +245,7 @@ fn exec_scan_with_exprs(
     let (base_rs, col_qualifiers, post_filter, pushed_order_limit) = {
         let (pushable_filter, where_post) =
             split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-        let (base_joins, join_post) =
-            split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
-        let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
+        let post_filter = where_post;
 
         let mut extra_cols = Vec::new();
         collect_order_by_cols(select, &mut extra_cols);
@@ -265,7 +261,7 @@ fn exec_scan_with_exprs(
             distinct: false,
             items: base_items,
             from: select.from.clone(),
-            joins: base_joins,
+            joins: Vec::new(),
             filter: pushable_filter,
             group_by: Vec::new(),
             having: None,
@@ -791,17 +787,14 @@ pub(crate) fn expr_has_non_coercible_mixed_cmp(
     }
 }
 
-/// Returns `true` if `select`'s `WHERE`, `HAVING`, or `JOIN ON` predicate contains a
+/// Returns `true` if `select`'s `WHERE` or `HAVING` predicate contains a
 /// cross-numeric comparison that must run via `expr_eval`'s `sql_cmp_mixed` instead of the
 /// strict same-type `BoundExpr` planner.
 pub(crate) fn select_has_non_coercible_mixed_cmp(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> bool {
-    if select.filter.is_none()
-        && select.having.is_none()
-        && select.joins.iter().all(|j| j.on.is_none())
-    {
+    if select.filter.is_none() && select.having.is_none() {
         return false;
     }
     let Ok(schema) = build_scan_schema(reader, select) else {
@@ -815,10 +808,6 @@ pub(crate) fn select_has_non_coercible_mixed_cmp(
             .having
             .as_ref()
             .is_some_and(|h| expr_has_non_coercible_mixed_cmp(h, &schema))
-        || select.joins.iter().any(|j| {
-            j.on.as_ref()
-                .is_some_and(|on| expr_has_non_coercible_mixed_cmp(on, &schema))
-        })
 }
 
 /// Splits top-level `AND` conjuncts of `filter` into plain predicates (pushable into the base
@@ -848,66 +837,6 @@ pub(crate) fn split_pushable_filter_with_schema(
         }
     }
     (combine_sql_and(plain), combine_sql_and(post))
-}
-
-pub(crate) fn qualify_expr_cols(
-    mut expr: SqlExpr,
-    scope: &[(String, String, DataType)],
-) -> SqlExpr {
-    fn qualify(e: &mut SqlExpr, scope: &[(String, String, DataType)]) {
-        match e {
-            SqlExpr::Column(c) => {
-                if c.table.is_none()
-                    && let Some(idx) = resolve_col_in_schema(c, scope)
-                {
-                    c.table = Some(scope[idx].0.clone());
-                }
-            }
-            SqlExpr::InSubquery { .. } => {}
-            _ => e.for_each_child_mut(|c| qualify(c, scope)),
-        }
-    }
-    qualify(&mut expr, scope);
-    expr
-}
-
-pub(super) fn split_complex_inner_join_on(
-    from: Option<&rizzdb_sql::TableRef>,
-    joins: &[JoinClause],
-    schema: &[(String, String, DataType)],
-) -> (Vec<JoinClause>, Option<SqlExpr>) {
-    let mut out_joins = Vec::with_capacity(joins.len());
-    let mut post_parts = Vec::new();
-    let mut visible_quals: Vec<String> = Vec::with_capacity(joins.len() + 1);
-    if let Some(tr) = from {
-        visible_quals.push(tr.qualifier());
-    }
-    for jc in joins {
-        visible_quals.push(jc.table.qualifier());
-        if jc.kind == crate::JoinKind::Inner
-            && let Some(on_expr) = jc.on.as_ref()
-        {
-            let prefix_schema: Vec<(String, String, DataType)> = schema
-                .iter()
-                .filter(|(q, _, _)| visible_quals.iter().any(|vq| vq == q))
-                .cloned()
-                .collect();
-            let (plain_on, post_on) =
-                split_pushable_filter_with_schema(Some(on_expr), &prefix_schema);
-            if let Some(p) = post_on {
-                post_parts.push(qualify_expr_cols(p, &prefix_schema));
-                out_joins.push(JoinClause {
-                    kind: jc.kind,
-                    table: jc.table.clone(),
-                    on: plain_on,
-                    natural: jc.natural,
-                });
-                continue;
-            }
-        }
-        out_joins.push(jc.clone());
-    }
-    (out_joins, combine_sql_and(post_parts))
 }
 
 pub(crate) fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {

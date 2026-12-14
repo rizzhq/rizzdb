@@ -312,6 +312,7 @@ impl CatalogView {
                 ("relreplident", Text),
                 ("relispartition", Bool),
                 ("reloptions", Text),
+                ("relpartbound", Text),
             ],
             Self::PgAttribute => &[
                 ("attrelid", Int64),
@@ -1100,6 +1101,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         Value::text("d"),
                         Value::Bool(false),
                         Value::Null,
+                        Value::Null,
                     ]);
                     // Implicit primary-key index entry (`relkind = 'i'`).
                     if def.has_primary_key() {
@@ -1831,6 +1833,7 @@ fn pg_class_index_row(oid: i64, name: &str, natts: i64, tuples: f64) -> Vec<Valu
         Value::Bool(true),
         Value::text("n"),
         Value::Bool(false),
+        Value::Null,
         Value::Null,
     ]
 }

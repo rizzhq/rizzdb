@@ -6,14 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, KeyRange, Result, Row, RowId,
-    TableDef, TableDefInput, TableId, Value, ValueRange,
+    ColumnDef, ColumnId, DataType, IndexDef, IndexId, KeyRange, Result, Row, RowId, TableDef,
+    TableDefInput, TableId, Value, ValueRange,
 };
 use rizzdb_log::SimVfs;
 use rizzdb_query::{
-    Batches, FacetPath, FacetQuery, JoinKind, LogicalPlan, Order, Query, Reader, Scan, col,
-    count_star, execute, explain, explain_facets, explain_logical, facets, lit, logical_plan,
-    plan_logical, sum,
+    Batches, FacetPath, FacetQuery, Order, Query, Reader, Scan, col, count_star, execute, explain,
+    explain_facets, explain_logical, facets, lit, logical_plan, plan_logical, sum,
 };
 use rizzdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 
@@ -399,13 +398,6 @@ fn logical_plan_api_and_join_unsupported() {
         res.to_rows(),
         vec![vec![Value::Int64(1), Value::text("hi")]]
     );
-
-    // Join logical plan is type-checked, displayable, and cleanly returns Unsupported at physical planning.
-    let join = LogicalPlan::join(JoinKind::Inner, lp.clone(), lp, vec![(0, 0)], None).unwrap();
-    assert!(matches!(
-        plan_logical(&ro, &join),
-        Err(Error::Unsupported { .. })
-    ));
 }
 
 #[test]

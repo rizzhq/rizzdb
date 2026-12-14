@@ -61,8 +61,8 @@ pub mod cost;
 mod distinct;
 mod exec;
 mod facets;
-mod join;
 mod kernels;
+mod logical_exec;
 mod operators;
 mod plan;
 mod reader;
@@ -81,12 +81,10 @@ pub use facets::{
     FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows,
     facet_rows_after, facets,
 };
-pub use join::{
-    DEFAULT_JOIN_MEMORY_BUDGET, ExecConfig, execute_logical, execute_logical_with_config,
-};
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use kernels::{group_key_values, kernel_rows};
+pub use logical_exec::execute_logical;
 pub use plan::{
     BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical, verify_plan,
 };
