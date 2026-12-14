@@ -639,8 +639,10 @@ mod tests {
         let rows: Vec<String> = (1..=64).map(|i| format!("({i}, '{big}')")).collect();
         db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
             .expect("insert");
+        // Concatenation builds new strings; a plain column pair would share the scanned
+        // dictionary and stay small.
         let plan = json!({"warmups": 0, "repeats": 1, "queries": [
-            {"name": "cross_explode", "sql": ["SELECT a.pad, b.pad FROM t a CROSS JOIN t b"]}
+            {"name": "cross_explode", "sql": ["SELECT a.pad || b.pad FROM t a CROSS JOIN t b"]}
         ]});
         let lines = run(&db, &plan).expect("run");
         assert!(
