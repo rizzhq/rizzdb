@@ -860,7 +860,6 @@ pub(super) struct JoinTree {
     steps: Vec<Step>,
     mode: Mode,
     outputs: Vec<CompiledExpr>,
-    names: Vec<String>,
     _guard: crate::budget::BudgetGuard,
 }
 
@@ -1320,7 +1319,6 @@ impl JoinTree {
                 steps,
                 mode: Mode::Window { order, want },
                 outputs,
-                names: Vec::new(),
                 _guard: guard,
             }));
         }
@@ -1467,7 +1465,6 @@ impl JoinTree {
             steps,
             mode: Mode::Hashed { source, hashed },
             outputs,
-            names: Vec::new(),
             _guard: guard,
         }))
     }
@@ -1618,31 +1615,11 @@ impl JoinTree {
 }
 
 impl JoinTree {
-    /// Plans `select`'s joined rows producing its items, named as its items are. `None` when
-    /// it does not plan as a join tree.
-    pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
-        let bound = rizzdb_sql::bind_and_coerce_select(
-            &super::ReaderCatalog(reader),
-            select,
-            BindMode::Strict,
-            &mut [],
-        )?;
-        let outputs: Vec<TypedExpr> = bound.projections.iter().map(|p| p.expr.clone()).collect();
-        Ok(Self::plan(reader, &bound, &outputs)?
-            .ok_or_else(unsupported)?
-            .named(bound.projections.iter().map(|p| p.name.clone()).collect()))
-    }
-
-    pub(super) fn named(mut self, names: Vec<String>) -> Self {
-        self.names = names;
-        self
-    }
-
+    /// The output columns, unnamed (the statement names them).
     pub(super) fn schema(&self) -> Vec<(String, DataType)> {
         self.output_types()
             .into_iter()
-            .enumerate()
-            .map(|(i, t)| (self.names.get(i).cloned().unwrap_or_default(), t))
+            .map(|t| (String::new(), t))
             .collect()
     }
 }

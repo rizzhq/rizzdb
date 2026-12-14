@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rizzdb_core::Value;
 use rizzdb_log::SimVfs;
-use rizzdb_query::{SqlResult, execute_sql, execute_sql_in_txn};
+use rizzdb_query::{SqlResult, StreamItem, execute_sql, execute_sql_in_txn, prepare_sql};
 use rizzdb_txn::{Engine, EngineConfig};
 
 use super::query_rows;
@@ -1168,4 +1168,54 @@ fn join_build_side_is_charged_to_the_query_memory_pool() {
     );
     assert_eq!(pool.used(), 0, "charges are refunded on error");
     assert_eq!(query_rows(&engine, sql).len(), 500);
+}
+
+/// The server streams statements through `PreparedSql::stream_query`; a join with aggregates
+/// must answer there as it does through `execute_sql`.
+#[test]
+fn streamed_join_aggregates_match_materialized_results() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5a91)), EngineConfig::default()).unwrap();
+    for sql in [
+        "CREATE TABLE j1 (id INT PRIMARY KEY, g INT)",
+        "CREATE TABLE j2 (id INT PRIMARY KEY, h INT)",
+        "INSERT INTO j1 VALUES (1, 1), (2, 1), (3, 2)",
+        "INSERT INTO j2 VALUES (1, 5), (2, 6)",
+    ] {
+        execute_sql(&engine, sql).unwrap();
+    }
+    for (sql, want) in [
+        (
+            "SELECT COUNT(*) FROM j1 JOIN j2 ON j1.id = j2.id",
+            vec![vec![Value::Int64(2)]],
+        ),
+        (
+            "SELECT j1.g, SUM(j2.h) FROM j1 JOIN j2 ON j1.id = j2.id GROUP BY j1.g ORDER BY 1",
+            vec![vec![Value::Int64(1), Value::Int64(11)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM j1 CROSS JOIN j2",
+            vec![vec![Value::Int64(6)]],
+        ),
+        (
+            "SELECT j1.id, j2.h FROM j1 LEFT JOIN j2 ON j1.id = j2.id ORDER BY 1 LIMIT 2",
+            vec![
+                vec![Value::Int64(1), Value::Int64(5)],
+                vec![Value::Int64(2), Value::Int64(6)],
+            ],
+        ),
+    ] {
+        assert_eq!(query_rows(&engine, sql), want, "{sql}");
+        let prepared = prepare_sql(sql).unwrap();
+        let ro = engine.begin_read_only();
+        let mut rows = Vec::new();
+        prepared
+            .stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(rb) = item {
+                    rows.extend(rb.rows().map(|r| r.to_vec()));
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, want, "{sql}");
+    }
 }

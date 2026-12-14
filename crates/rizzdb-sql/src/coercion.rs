@@ -627,7 +627,9 @@ mod tests {
         else {
             panic!("expected Case");
         };
-        assert_eq!(*ty1, ExprType::Unknown);
+        // A `$n` beside a typed branch takes its type (as in PostgreSQL), so nothing is cast.
+        assert_eq!(*ty1, ExprType::Known(DataType::Float64));
+        assert_eq!(params, [Some(DataType::Float64)]);
         assert!(matches!(b1[0].1, TypedExpr::Column(_)));
         assert!(matches!(e1.as_deref(), Some(TypedExpr::Param { .. })));
     }

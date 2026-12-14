@@ -399,6 +399,11 @@ impl Fold<'_> {
                     .map(|e| eval_column(e, &batch))
                     .collect::<Result<Vec<_>>>()?
             };
+            // The evaluated argument columns stay charged while this batch folds.
+            let mut held = crate::budget::BudgetGuard::new();
+            if held.metered() {
+                held.reserve(crate::budget::columns_bytes(&cols, len))?;
+            }
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, len as u64);
             let synth = Batch {
@@ -450,6 +455,17 @@ impl Fold<'_> {
                 .iter()
                 .map(|(a, d)| Ok((col(a)?, col(d)?)))
                 .collect::<Result<Vec<_>>>()?;
+            // The evaluated key and argument columns stay charged while this batch folds.
+            let mut held = crate::budget::BudgetGuard::new();
+            if metered {
+                let n = batch.len();
+                held.reserve(crate::budget::columns_bytes(&keys, n))?;
+                for (a, d) in &args {
+                    for c in a.iter().chain(d) {
+                        held.reserve(crate::budget::columns_bytes(std::slice::from_ref(c), n))?;
+                    }
+                }
+            }
             for i in 0..batch.len() {
                 let mut key = Vec::with_capacity(keys.len());
                 let mut key_set = Vec::with_capacity(keys.len());

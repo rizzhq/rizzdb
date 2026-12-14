@@ -4,7 +4,7 @@ use rizzdb_core::{Error, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_query::{
     Order, Query, SqlResult, col, count_star, execute_sql, execute_sql_in_txn, execute_sql_query,
-    lit, parse_sql, sum,
+    lit, parse_sql, prepare_sql, sum,
 };
 use rizzdb_txn::{Engine, EngineConfig};
 
@@ -4659,5 +4659,49 @@ fn dml_expressions_bind_and_coerce_like_select() {
     ] {
         let err = execute_sql(&engine, sql).unwrap_err().to_string();
         assert!(err.contains(needle), "{sql}: {err}");
+    }
+}
+
+/// A `$n` takes the common type of the values beside it in `COALESCE`/`CASE`/`NULLIF`/`GREATEST`,
+/// and a `$n` nothing types is `text` in the description, as the server then sends it.
+#[test]
+fn untyped_parameters_are_described_as_they_run() {
+    use rizzdb_core::DataType::{Int64, Text};
+    let engine = Engine::create(Arc::new(SimVfs::new(0x7a3e)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE up (id INT PRIMARY KEY, a INT, s TEXT)",
+    )
+    .unwrap();
+    for (sql, params, cols) in [
+        ("SELECT $1", vec![Text], vec![Text]),
+        ("SELECT $1 FROM up GROUP BY 1", vec![Text], vec![Text]),
+        ("SELECT (SELECT $1)", vec![Text], vec![Text]),
+        ("SELECT COALESCE($1, a) FROM up", vec![Int64], vec![Int64]),
+        ("SELECT COALESCE(a, $1) FROM up", vec![Int64], vec![Int64]),
+        (
+            "SELECT NULLIF(a, $1), GREATEST(id, $2) FROM up",
+            vec![Int64, Int64],
+            vec![Int64, Int64],
+        ),
+        (
+            "SELECT CASE WHEN id > 0 THEN $1 ELSE a END FROM up",
+            vec![Int64],
+            vec![Int64],
+        ),
+        (
+            "SELECT CASE WHEN id > 0 THEN $1 END FROM up",
+            vec![Text],
+            vec![Text],
+        ),
+    ] {
+        let desc = prepare_sql(sql)
+            .unwrap()
+            .describe(&engine.begin_read_only())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let params: Vec<_> = params.into_iter().map(Some).collect();
+        assert_eq!(desc.param_types, params, "{sql}");
+        let got: Vec<_> = desc.columns.unwrap().into_iter().map(|(_, t)| t).collect();
+        assert_eq!(got, cols, "{sql}");
     }
 }

@@ -16,7 +16,7 @@ use rizzdb_core::ast::BoundExpr;
 use rizzdb_core::{DataType, Error, Result, Value};
 use rizzdb_sql::{
     AggregatePlan, BindMode, BoundFrom, BoundOrderTarget, BoundSelect, ColRef, ExprType,
-    InValueSet, PlanAgg, SelectItem, SelectStmt, SqlExpr, TypedExpr,
+    InValueSet, PlanAgg, ScopeId, SelectItem, SelectStmt, SqlExpr, TypedExpr,
 };
 
 use super::super::expr_eval::{
@@ -69,6 +69,7 @@ pub(super) fn exec_correlated<R: Reader>(
         memo: HashMap::new(),
         inputs: HashMap::new(),
         guard: crate::budget::BudgetGuard::new(),
+        work: crate::budget::BudgetGuard::new(),
         registrations: Vec::new(),
         next_registration: 1,
     };
@@ -96,6 +97,7 @@ pub(in crate::sql) fn exec_bound<R: Reader>(reader: &R, select: &SelectStmt) -> 
         memo: HashMap::new(),
         inputs: HashMap::new(),
         guard: crate::budget::BudgetGuard::new(),
+        work: crate::budget::BudgetGuard::new(),
         registrations: Vec::new(),
         next_registration: 1,
     };
@@ -376,13 +378,18 @@ impl<R: Reader> Direct<'_, R> {
 
 struct BoundExec<'a, S: Relations> {
     src: &'a mut S,
-    /// Rows of a subquery by its address, the `WITH` registration it ran under, and the
-    /// values of the outer columns it reads.
-    memo: HashMap<(usize, u64, Vec<SqlSetValue>), Rc<Rows>>,
-    /// Input rows of a statement whose input reads no outer column, by its address and the
+    /// Rows of a subquery by its scope (a statement's identity in its bound tree, which a
+    /// clone keeps), the `WITH` registration it ran under, and the values of the outer
+    /// columns it reads.
+    memo: HashMap<(ScopeId, u64, Vec<SqlSetValue>), Rc<Rows>>,
+    /// Input rows of a statement whose input reads no outer column, by its scope and the
     /// `WITH` registration it ran under.
-    inputs: HashMap<(usize, u64), Rc<Rows>>,
+    inputs: HashMap<(ScopeId, u64), Rc<Rows>>,
+    /// What the caches keep (the memo and the inputs read once).
     guard: crate::budget::BudgetGuard,
+    /// What a running statement holds while it runs (its input, joined rows, groups, output
+    /// rows, `DISTINCT` keys), charged as it is made and released when the statement returns.
+    work: crate::budget::BudgetGuard,
     /// The `WITH` registrations this executor made and has not dropped yet, innermost last:
     /// what a statement reads under one is kept for that registration only.
     registrations: Vec<u64>,
@@ -392,6 +399,25 @@ struct BoundExec<'a, S: Relations> {
 impl<S: Relations> BoundExec<'_, S> {
     fn registration(&self) -> u64 {
         self.registrations.last().copied().unwrap_or(0)
+    }
+
+    /// Charges `bytes` a running statement now holds to the work it releases when it returns.
+    fn hold(&mut self, bytes: usize) -> Result<()> {
+        if self.work.metered() {
+            self.work.reserve(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn hold_rows(&mut self, rows: &Rows) -> Result<()> {
+        if self.work.metered() {
+            let bytes = rows
+                .iter()
+                .map(|r| crate::budget::row_values_bytes(r))
+                .sum();
+            self.work.reserve(bytes)?;
+        }
+        Ok(())
     }
 
     fn charge(&mut self, rows: &Rows) -> Result<()> {
@@ -408,6 +434,21 @@ impl<S: Relations> BoundExec<'_, S> {
     /// The rows of statement `b` (parsed as `ast`) under the outer rows `outer` (innermost
     /// first).
     fn run(&mut self, b: &BoundSelect, ast: &SelectStmt, outer: &[&[Value]]) -> Result<Rows> {
+        let mark = self.work.reserved();
+        let rows = self.run_scoped(b, ast, outer);
+        // What the statement held while it ran is released; the caller holds its rows.
+        self.work.release(self.work.reserved().saturating_sub(mark));
+        let rows = rows?;
+        self.hold_rows(&rows)?;
+        Ok(rows)
+    }
+
+    fn run_scoped(
+        &mut self,
+        b: &BoundSelect,
+        ast: &SelectStmt,
+        outer: &[&[Value]],
+    ) -> Result<Rows> {
         let saved = self.enter_ctes(b, ast, outer)?;
         let rows = self.run_registered(b, ast, outer);
         if let Some((next_id, by_name)) = saved {
@@ -565,6 +606,9 @@ impl<S: Relations> BoundExec<'_, S> {
                     BoundOrderTarget::Expr(e) => self.eval(e, row, row, outer),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            self.hold(
+                crate::budget::row_values_bytes(&items) + crate::budget::row_values_bytes(&keys),
+            )?;
             out.push((items, keys));
         }
         Ok(out)
@@ -609,10 +653,17 @@ impl<S: Relations> BoundExec<'_, S> {
                 ));
             }
             let mut seen: HashMap<Vec<SqlSetValue>, ()> = HashMap::new();
-            rows.retain(|(r, _)| {
-                seen.insert(r.iter().cloned().map(SqlSetValue).collect(), ())
-                    .is_none()
-            });
+            let mut kept = Vec::with_capacity(rows.len());
+            for (r, k) in rows {
+                let key: Vec<SqlSetValue> = r.iter().cloned().map(SqlSetValue).collect();
+                if seen.contains_key(&key) {
+                    continue;
+                }
+                self.hold(crate::budget::row_values_bytes(&r))?;
+                seen.insert(key, ());
+                kept.push((r, k));
+            }
+            rows = kept;
         }
         if !b.order_by.is_empty() {
             let mut keys: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
@@ -677,6 +728,11 @@ impl<S: Relations> BoundExec<'_, S> {
             let gid = match index.get(&set) {
                 Some(&g) => g,
                 None => {
+                    self.hold(
+                        2 * crate::budget::row_values_bytes(&key)
+                            + crate::budget::row_values_bytes(row)
+                            + plan.aggs.len() * std::mem::size_of::<ExprAggState>(),
+                    )?;
                     index.insert(set, groups.len());
                     let states = plan.aggs.iter().map(ExprAggState::for_plan).collect();
                     groups.push((key, states, (*row).clone()));
@@ -726,6 +782,9 @@ impl<S: Relations> BoundExec<'_, S> {
                     BoundOrderTarget::Expr(e) => self.eval(e, &agg_row, &rep, outer),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            self.hold(
+                crate::budget::row_values_bytes(&items) + crate::budget::row_values_bytes(&keys),
+            )?;
             out.push((items, keys));
         }
         Ok(out)
@@ -804,14 +863,14 @@ impl<S: Relations> BoundExec<'_, S> {
                     })
                     .collect()
             };
-            self.charge(&rows)?;
+            self.hold_rows(&rows)?;
             return Ok((Rc::new(rows), residual));
         }
         // Any other FROM: its derived tables and table functions that read the outer row run
         // under it; the rest runs as a statement, once when nothing in it reads the outer row.
         let reads_outer = from_reads_outer(b);
         let once = !reads_outer && b.ctes.is_empty();
-        let at = (std::ptr::from_ref(b) as usize, self.registration());
+        let at = (b.input_scope.scope_id, self.registration());
         if once && let Some(rows) = self.inputs.get(&at) {
             return Ok((Rc::clone(rows), all));
         }
@@ -832,9 +891,7 @@ impl<S: Relations> BoundExec<'_, S> {
             {
                 let rows = self.join_under_outer(b, tr, &joins, outer);
                 self.src.restore(saved_next);
-                let rows = rows?;
-                self.charge(&rows)?;
-                return Ok((Rc::new(rows), all));
+                return Ok((Rc::new(rows?), all));
             }
         }
         let items = b
@@ -874,7 +931,11 @@ impl<S: Relations> BoundExec<'_, S> {
             self.src.restore(saved_next);
         }
         let rows = rows?;
-        self.charge(&rows)?;
+        if once {
+            self.charge(&rows)?;
+        } else {
+            self.hold_rows(&rows)?;
+        }
         let rows = Rc::new(rows);
         if once {
             self.inputs.insert(at, Rc::clone(&rows));
@@ -937,6 +998,7 @@ impl<S: Relations> BoundExec<'_, S> {
                     if semi {
                         break;
                     }
+                    self.hold(crate::budget::row_values_bytes(&row))?;
                     out.push(row);
                 }
                 match bj.kind {
@@ -945,6 +1007,7 @@ impl<S: Relations> BoundExec<'_, S> {
                     rizzdb_sql::JoinKind::Left if !matched => {
                         let mut row = l;
                         row.resize(row.len() + width, Value::Null);
+                        self.hold(crate::budget::row_values_bytes(&row))?;
                         out.push(row);
                     }
                     _ => {}
@@ -977,7 +1040,7 @@ impl<S: Relations> BoundExec<'_, S> {
         let rs = self.src.exec(&stmt)?;
         let names = rs.columns().to_vec();
         let rows = rs.to_rows();
-        self.charge(&rows)?;
+        self.hold_rows(&rows)?;
         Ok((rows, names))
     }
 
@@ -1053,14 +1116,17 @@ impl<S: Relations> BoundExec<'_, S> {
                     .ok_or_else(|| invalid("correlated outer column out of scope"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let at = (std::ptr::from_ref(sub) as usize, self.registration(), key);
+        let at = (sub.input_scope.scope_id, self.registration(), key);
         if let Some(rows) = self.memo.get(&at) {
             return Ok(Rc::clone(rows));
         }
         let Some(ast) = sub.original.as_deref() else {
             return Err(invalid("a subquery keeps its parsed statement"));
         };
+        let mark = self.work.reserved();
         let rows = self.run(sub, ast, &stack)?;
+        // The memo keeps the rows: they move from the work to the cache charge.
+        self.work.release(self.work.reserved().saturating_sub(mark));
         self.charge(&rows)?;
         let rows = Rc::new(rows);
         self.memo.insert(at, Rc::clone(&rows));
@@ -1207,7 +1273,7 @@ impl<S: Relations> BoundExec<'_, S> {
             _ => {
                 // The node itself evaluates over its children's values.
                 let mut kids = Vec::new();
-                e.for_each_child(|c| kids.push(c.clone()));
+                e.for_each_child(|c| kids.push(c));
                 let mut vals = Vec::with_capacity(kids.len());
                 for k in &kids {
                     vals.push(literal(self.eval(k, row, sub_row, outer)?, k));

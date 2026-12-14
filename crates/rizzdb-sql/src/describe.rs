@@ -200,6 +200,26 @@ pub fn describe_stmt_with_hints(
             *dst = hint;
         }
     }
+    let first = describe_typed(reader, stmt, param_types)?;
+    if first.param_types.iter().all(Option::is_some) {
+        return Ok(first);
+    }
+    // A `$n` whose type nothing implies is `text`, as in PostgreSQL: the server sends its value
+    // as text, so the description is made again with that type to match what then runs.
+    let text: Vec<Option<DataType>> = first
+        .param_types
+        .iter()
+        .map(|t| Some(t.unwrap_or(DataType::Text)))
+        .collect();
+    describe_typed(reader, stmt, text)
+}
+
+/// The description of `stmt` with the parameter types known so far in `param_types`.
+fn describe_typed(
+    reader: &impl CatalogLookup,
+    stmt: &Statement,
+    mut param_types: Vec<Option<DataType>>,
+) -> Result<PreparedDescription> {
     match stmt {
         Statement::Select(select) => {
             let cols = describe_select(reader, select, &mut param_types)?;

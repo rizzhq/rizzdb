@@ -609,7 +609,7 @@ impl TypedExpr {
     }
 
     /// Calls `f` on each direct child expression, subquery bodies aside.
-    pub fn for_each_child(&self, mut f: impl FnMut(&TypedExpr)) {
+    pub fn for_each_child<'e>(&'e self, mut f: impl FnMut(&'e TypedExpr)) {
         match self {
             Self::Column(_)
             | Self::UnresolvedColumn(_)
@@ -1211,7 +1211,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .having
                 .as_ref()
                 .map(|h| {
-                    let h = crate::grouping::resolve_having_aliases(h, select, &group_by_sql);
+                    let h = crate::grouping::resolve_having_aliases(
+                        h,
+                        select,
+                        &group_by_sql,
+                        self.scope_stack.last(),
+                    );
                     self.bind_condition(&h, "HAVING", params)
                 })
                 .transpose()?;
@@ -1800,9 +1805,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let bt = self.bind_expr_inner(t, params)?;
             bound_branches.push((bw, bt));
         }
-        let bound_else = else_expr
+        let mut bound_else = else_expr
             .map(|e| self.bind_expr_inner(e, params))
             .transpose()?;
+        params_as_common(
+            bound_branches
+                .iter_mut()
+                .map(|(_, t)| t)
+                .chain(bound_else.as_mut())
+                .collect(),
+            params,
+        );
         let ty = ExprType::fold_common(
             bound_branches
                 .iter()
@@ -2121,7 +2134,22 @@ fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<Da
                 param_as(a, DataType::Text, params);
             }
         }
+        // A `$n` among the values takes their common type, as in PostgreSQL.
+        "COALESCE" | "GREATEST" | "LEAST" | "NULLIF" => {
+            params_as_common(args.iter_mut().collect(), params);
+        }
         _ => {}
+    }
+}
+
+/// Types each bare untyped `$n` in `exprs` as the common type of the typed ones.
+fn params_as_common(mut exprs: Vec<&mut TypedExpr>, params: &mut [Option<DataType>]) {
+    let common =
+        rizzdb_core::select_common_type_opt(exprs.iter().filter_map(|e| e.data_type()).map(Some));
+    if let Some(dt) = common {
+        for e in &mut exprs {
+            param_as(e, dt, params);
+        }
     }
 }
 
