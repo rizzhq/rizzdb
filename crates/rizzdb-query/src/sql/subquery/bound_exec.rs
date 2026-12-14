@@ -82,15 +82,13 @@ pub(super) fn exec_correlated<R: Reader>(
     rows_to_result_set(meta, rows).map(Some)
 }
 
-/// Runs `select` row by row from its one bound statement: what the vectorized operators do not
-/// compile (a function or type they lack) evaluates here as [`TypedExpr`].
-pub(in crate::sql) fn exec_bound<R: Reader>(reader: &R, select: &SelectStmt) -> Result<ResultSet> {
-    let bound = rizzdb_sql::bind_and_coerce_select(
-        &super::super::ReaderCatalog(reader),
-        select,
-        BindMode::Strict,
-        &mut [],
-    )?;
+/// Runs `select` row by row from its one bound statement `bound`: what the vectorized operators
+/// do not compile (a function or type they lack) evaluates here as [`TypedExpr`].
+pub(in crate::sql) fn exec_bound_with<R: Reader>(
+    reader: &R,
+    select: &SelectStmt,
+    bound: &BoundSelect,
+) -> Result<ResultSet> {
     let mut direct = Direct(reader);
     let mut exec = BoundExec {
         src: &mut direct,
@@ -101,7 +99,7 @@ pub(in crate::sql) fn exec_bound<R: Reader>(reader: &R, select: &SelectStmt) -> 
         registrations: Vec::new(),
         next_registration: 1,
     };
-    let rows = exec.run(&bound, select, &[])?;
+    let rows = exec.run(bound, select, &[])?;
     let meta = bound
         .projections
         .iter()

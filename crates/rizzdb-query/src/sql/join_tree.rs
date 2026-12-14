@@ -1794,12 +1794,11 @@ fn exec_join(reader: &impl Reader, select: &SelectStmt) -> Result<Option<ResultS
         }
         Ok(())
     })?;
-    super::expr_eval::validate_distinct_order_by(select, &meta)?;
     super::expr_eval::apply_post_ops_with_keys(
         &mut rows,
-        (!order_at.is_empty()).then_some(keys),
+        keys,
         &mut meta,
-        &select.order_by,
+        &super::expr_eval::orders(&bound.order_by),
         select.distinct,
         offset,
         select.limit,

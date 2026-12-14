@@ -43,7 +43,7 @@ fn is_boolean(e: &BoundExpr) -> bool {
 ///
 /// Binding errors, and `InvalidQuery` when the statement is not plain ([`lower_select`]).
 pub fn plan_select(catalog: &impl CatalogLookup, select: &SelectStmt) -> Result<LogicalPlan> {
-    lower_select(bind_and_coerce_select(
+    lower_select(&bind_and_coerce_select(
         catalog,
         select,
         BindMode::Strict,
@@ -58,7 +58,7 @@ pub fn plan_select(catalog: &impl CatalogLookup, select: &SelectStmt) -> Result<
 ///
 /// `InvalidQuery` when the statement has no base table, joins, or an expression the plan's
 /// operators cannot evaluate, or when operand types do not compare.
-pub fn lower_select(bound: BoundSelect) -> Result<LogicalPlan> {
+pub fn lower_select(bound: &BoundSelect) -> Result<LogicalPlan> {
     let Some(from) = &bound.from else {
         return Err(invalid("FROM clause is required for logical planning"));
     };
@@ -97,7 +97,7 @@ pub fn lower_select(bound: BoundSelect) -> Result<LogicalPlan> {
             BoundOrderTarget::OutputSlot(_) => false,
         });
     if is_agg {
-        lower_aggregate(&bound, &input, plan)
+        lower_aggregate(bound, &input, plan)
     } else {
         lower_plain(bound, &input, plan)
     }
@@ -212,6 +212,21 @@ impl InputCols<'_> {
 
     fn name(&self, id: ColumnId) -> &str {
         &self.def.columns[id.index()].name
+    }
+}
+
+impl BoundSelect {
+    /// Whether the statement aggregates: it groups, or an output, `HAVING` or `ORDER BY` holds
+    /// an aggregate.
+    #[must_use]
+    pub fn is_aggregate(&self) -> bool {
+        !self.group_by.is_empty()
+            || self.having.is_some()
+            || self.projections.iter().any(|p| contains_agg(&p.expr))
+            || self.order_by.iter().any(|o| match &o.target {
+                BoundOrderTarget::Expr(e) => contains_agg(e),
+                BoundOrderTarget::OutputSlot(_) => false,
+            })
     }
 }
 
@@ -390,14 +405,6 @@ fn coerce_cmp_literal(lit: &mut BoundExpr, other: &BoundExpr) {
     }
 }
 
-fn check_orderable(dt: DataType) -> Result<()> {
-    if dt.is_orderable() {
-        Ok(())
-    } else {
-        Err(invalid("ORDER BY on Json"))
-    }
-}
-
 fn with_limit(plan: LogicalPlan, bound: &BoundSelect) -> LogicalPlan {
     limited(plan, bound.limit, bound.offset, bound.distinct)
 }
@@ -419,7 +426,7 @@ fn limited(
 }
 
 fn lower_plain(
-    bound: BoundSelect,
+    bound: &BoundSelect,
     input: &InputCols<'_>,
     mut plan: LogicalPlan,
 ) -> Result<LogicalPlan> {
@@ -431,6 +438,7 @@ fn lower_plain(
         distinct,
         ..
     } = bound;
+    let (limit, offset, distinct) = (*limit, *offset, *distinct);
     let out_len = projections.len();
     let mut cols = Vec::with_capacity(out_len);
     let mut schema: Schema = Vec::with_capacity(out_len);
@@ -442,13 +450,13 @@ fn lower_plain(
         };
         crate::Limit::Columns.check(cols.len() + 1, || "SELECT projection".into())?;
         cols.push(input.id(slot)?);
-        schema.push((p.name, dt));
+        schema.push((p.name.clone(), dt));
     }
     let mut keys: Vec<(usize, Order)> = Vec::with_capacity(order_by.len());
     let mut pre_sort_schema = None::<Schema>;
-    for item in &order_by {
-        let (pos, dt) = match &item.target {
-            BoundOrderTarget::OutputSlot(s) => (s.0, schema[s.0].1),
+    for item in order_by {
+        let pos = match &item.target {
+            BoundOrderTarget::OutputSlot(s) => s.0,
             BoundOrderTarget::Expr(e) => {
                 let Some((slot, dt)) = local_slot(e) else {
                     return Err(invalid(
@@ -456,7 +464,7 @@ fn lower_plain(
                     ));
                 };
                 let id = input.id(slot)?;
-                let pos = match cols.iter().position(|&c| c == id) {
+                match cols.iter().position(|&c| c == id) {
                     Some(pos) => pos,
                     None => {
                         cols.push(id);
@@ -465,18 +473,10 @@ fn lower_plain(
                             .push((input.name(id).to_owned(), dt));
                         cols.len() - 1
                     }
-                };
-                (pos, dt)
+                }
             }
         };
-        check_orderable(dt)?;
         keys.push((pos, item.order));
-    }
-    let extra = cols.len() > out_len;
-    if distinct && extra {
-        return Err(invalid(
-            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-        ));
     }
     let (project_schema, final_schema) = match pre_sort_schema {
         Some(pre) => (pre, Some(schema)),
@@ -575,15 +575,9 @@ fn lower_aggregate(
                 (slot, proj_positions.iter().position(|&p| p == slot))
             }
         };
-        check_orderable(agg_schema[row_pos].1)?;
         order_keys.push((row_pos, out_pos, item.order));
     }
     let unprojected_order = order_keys.iter().any(|(_, out, _)| out.is_none());
-    if bound.distinct && unprojected_order {
-        return Err(invalid(
-            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-        ));
-    }
     let identity = !unprojected_order
         && proj_positions.len() == agg_schema.len()
         && proj_positions.iter().enumerate().all(|(i, &p)| i == p);

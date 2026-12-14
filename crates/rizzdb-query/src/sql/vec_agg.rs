@@ -6,11 +6,11 @@ use std::collections::HashMap;
 
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, Value};
-use rizzdb_sql::{AggregatePlan, BindMode, BoundOrderTarget, BoundSelect, PlanAgg, TypedExpr};
+use rizzdb_sql::{AggregatePlan, BoundOrderTarget, BoundSelect, PlanAgg, TypedExpr};
 
 use super::expr_eval::{
     ExprAggState, SqlSetValue, apply_post_ops_with_keys, eval_typed_expr, invalid,
-    rows_to_result_set, validate_distinct_order_by,
+    rows_to_result_set,
 };
 use super::parser::SelectStmt;
 use super::vec_expr::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
@@ -20,21 +20,12 @@ use crate::ast::{BoundAgg, BoundQuery};
 use crate::kernels::Layout;
 use crate::reader::Reader;
 
-fn bind_plan(
-    reader: &impl Reader,
-    select: &SelectStmt,
-) -> Result<Option<(BoundSelect, AggregatePlan)>> {
-    let bound = rizzdb_sql::bind_and_coerce_select(
-        &crate::reader::ReaderCatalog(reader),
-        select,
-        BindMode::Strict,
-        &mut [],
-    )?;
+/// `bound`'s aggregation, `None` for a `UNION`.
+fn plan_of(bound: &BoundSelect) -> Result<Option<AggregatePlan>> {
     if !bound.unions.is_empty() {
         return Ok(None);
     }
-    let plan = AggregatePlan::from_bound(&bound)?;
-    Ok(Some((bound, plan)))
+    AggregatePlan::from_bound(bound).map(Some)
 }
 
 /// Runs a grouped `SELECT` whose keys are columns and whose aggregates read columns on the plain
@@ -45,11 +36,13 @@ fn bind_plan(
 pub(super) fn exec_aggregate_native(
     reader: &impl Reader,
     select: &SelectStmt,
+    bound: &BoundSelect,
 ) -> Result<Option<ResultSet>> {
-    let Some((bound, plan)) = bind_plan(reader, select)? else {
+    let Some(plan) = plan_of(bound)? else {
         return Ok(None);
     };
-    let Some(logical) = rizzdb_sql::lower_aggregate_input(&bound, &plan)? else {
+    // A filter or key the plain plan does not evaluate runs in the aggregate fold.
+    let Ok(Some(logical)) = rizzdb_sql::lower_aggregate_input(bound, &plan) else {
         return Ok(None);
     };
     let rows = match super::run_logical(reader, logical) {
@@ -66,13 +59,14 @@ pub(super) fn exec_aggregate_native(
 pub(super) fn exec_aggregate(
     reader: &impl Reader,
     select: &SelectStmt,
+    bound: &BoundSelect,
 ) -> Result<Option<ResultSet>> {
-    let Some((bound, plan)) = bind_plan(reader, select)? else {
+    let Some(plan) = plan_of(bound)? else {
         return Ok(None);
     };
     let (inputs, _) = join_aggregate_inputs(&plan);
     let reads: Vec<&TypedExpr> = inputs.iter().collect();
-    let Some(input) = super::vec_expr::BoundTableScan::plan(&bound, &reads) else {
+    let Some(input) = super::vec_expr::BoundTableScan::plan(bound, &reads) else {
         return Ok(None);
     };
     let Some(groups) = plan
@@ -605,13 +599,11 @@ fn finish(
     if metered && pending > 0 {
         crate::budget::charge_checked(pending)?;
     }
-    validate_distinct_order_by(select, &meta)?;
-    let order = !plan.order_by.is_empty();
     apply_post_ops_with_keys(
         &mut out_rows,
-        order.then_some(keys),
+        keys,
         &mut meta,
-        &select.order_by,
+        &super::expr_eval::orders(&plan.order_by),
         select.distinct,
         select.offset.unwrap_or(0),
         select.limit,

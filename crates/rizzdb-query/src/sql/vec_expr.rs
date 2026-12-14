@@ -23,7 +23,7 @@ use rizzdb_core::{
 use crate::reader::Reader;
 use crate::{CmpOp, ResultSet};
 
-use super::parser::{SelectStmt, SqlArithOp};
+use super::parser::SqlArithOp;
 
 /// A compiled expression bound to positional column indices of an incoming [`ResultBatch`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1936,15 +1936,11 @@ struct CompiledVecScan {
 /// [`LogicalPlan`] (with `ORDER BY` and `LIMIT` when every key is a column and nothing filters
 /// after the scan); the remaining conjuncts, the items and the other sort keys compile over the
 /// scanned columns. `None` when something does not compile (the row interpreter runs it).
-fn compile_vec_scan(reader: &impl Reader, select: &SelectStmt) -> Option<CompiledVecScan> {
+fn compile_vec_scan(
+    reader: &impl Reader,
+    bound: &rizzdb_sql::BoundSelect,
+) -> Option<CompiledVecScan> {
     use rizzdb_sql::{BoundFrom, BoundOrderTarget, TypedExpr};
-    let bound = rizzdb_sql::bind_and_coerce_select(
-        &crate::reader::ReaderCatalog(reader),
-        select,
-        rizzdb_sql::BindMode::Strict,
-        &mut [],
-    )
-    .ok()?;
     if !bound.joins.is_empty()
         || !bound.unions.is_empty()
         || !bound.ctes.is_empty()
@@ -2312,7 +2308,7 @@ fn remap_input_slots(e: &mut rizzdb_sql::TypedExpr, kept: &[usize], ok: &mut boo
 /// over the collected rows.
 fn exec_scan_post_ops(
     reader: &impl Reader,
-    select: &SelectStmt,
+    bound: &rizzdb_sql::BoundSelect,
     plan: super::PlainPlan,
     compiled_filter: Option<&CompiledExpr>,
     compiled_items: &[CompiledExpr],
@@ -2349,24 +2345,14 @@ fn exec_scan_post_ops(
         }
         Ok(())
     })?;
-    if sort_keys
-        .iter()
-        .flatten()
-        .any(|v| matches!(v, Value::Json(_)))
-    {
-        return Err(Error::InvalidQuery {
-            message: "ORDER BY on Json".to_owned(),
-        });
-    }
-    super::expr_eval::validate_distinct_order_by(select, &meta)?;
     super::expr_eval::apply_post_ops_with_keys(
         &mut rows,
-        (!keys.is_empty()).then_some(sort_keys),
+        sort_keys,
         &mut meta,
-        &select.order_by,
-        select.distinct,
-        select.offset.unwrap_or(0),
-        select.limit,
+        &super::expr_eval::orders(&bound.order_by),
+        bound.distinct,
+        bound.offset.unwrap_or(0),
+        bound.limit,
     )?;
     super::expr_eval::rows_to_result_set(meta, rows)
 }
@@ -2418,9 +2404,9 @@ fn batch_rows(b: &ResultBatch) -> impl Iterator<Item = Vec<Value>> + '_ {
 /// returns `Ok(None)` to fall back to the row interpreter.
 pub(super) fn try_exec_scan_vectorized(
     reader: &impl Reader,
-    select: &SelectStmt,
+    bound: &rizzdb_sql::BoundSelect,
 ) -> Result<Option<ResultSet>> {
-    let Some(compiled) = compile_vec_scan(reader, select) else {
+    let Some(compiled) = compile_vec_scan(reader, bound) else {
         return Ok(None);
     };
     let CompiledVecScan {
@@ -2434,7 +2420,7 @@ pub(super) fn try_exec_scan_vectorized(
     if let Some(keys) = post_ops {
         return exec_scan_post_ops(
             reader,
-            select,
+            bound,
             plan,
             compiled_filter.as_ref(),
             &compiled_items,
@@ -2466,10 +2452,10 @@ pub(super) fn try_exec_scan_vectorized(
 /// evaluated [`ResultBatch`] directly into `sink` without accumulating output batches in memory.
 pub(super) fn try_stream_scan_vectorized(
     reader: &impl Reader,
-    select: &SelectStmt,
+    bound: &rizzdb_sql::BoundSelect,
     sink: &mut impl FnMut(super::StreamItem<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
-    let Some(compiled) = compile_vec_scan(reader, select) else {
+    let Some(compiled) = compile_vec_scan(reader, bound) else {
         return Ok(None);
     };
     if !compiled.plan.can_stream()

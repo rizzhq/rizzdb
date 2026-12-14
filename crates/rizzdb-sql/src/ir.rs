@@ -1221,11 +1221,20 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 })
                 .transpose()?;
 
+            if select.from.is_none()
+                && self.mode == BindMode::Strict
+                && crate::grouping::select_is_aggregate(select)
+            {
+                return Err(invalid("aggregates and GROUP BY require a FROM clause"));
+            }
             // Bind SELECT projections (expanding `*` and `table.*`).
             let mut projections = Vec::new();
             for (idx, item) in select.items.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
+                        if select.from.is_none() && self.mode == BindMode::Strict {
+                            return Err(invalid("SELECT * with no tables specified is not valid"));
+                        }
                         let Some(scope) = self.scope_stack.last() else {
                             continue;
                         };
@@ -1388,6 +1397,33 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     target: bound_target,
                     order: *order,
                 });
+            }
+
+            if self.mode == BindMode::Strict {
+                for item in &order_by {
+                    let dt = match &item.target {
+                        BoundOrderTarget::OutputSlot(s) => {
+                            projections.get(s.0).map(|p| p.data_type)
+                        }
+                        BoundOrderTarget::Expr(e) => e.describe_data_type(),
+                    };
+                    if dt.is_some_and(|dt| !dt.is_orderable()) {
+                        return Err(invalid("ORDER BY on Json"));
+                    }
+                }
+            }
+            // PostgreSQL rule (`42P10`): under `SELECT DISTINCT`, each sort key is an output.
+            if select.distinct && self.mode == BindMode::Strict {
+                for item in &order_by {
+                    if let BoundOrderTarget::Expr(e) = &item.target
+                        && !matches!(e, TypedExpr::Literal(..))
+                        && !projections.iter().any(|p| p.expr == *e)
+                    {
+                        return Err(invalid(
+                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                        ));
+                    }
+                }
             }
 
             let mut bind_count = |e: &Option<Box<SqlExpr>>| -> Result<Option<TypedExpr>> {

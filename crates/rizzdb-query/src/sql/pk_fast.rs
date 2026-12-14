@@ -57,6 +57,19 @@ pub(super) struct PkRangeFastPath {
     offset: usize,
 }
 
+/// Whether `select` outputs only plain columns (and orders by them): the shape a key lookup
+/// answers without evaluating expressions.
+fn outputs_plain_columns(select: &SelectStmt) -> bool {
+    select
+        .items
+        .iter()
+        .all(|it| !matches!(it, SelectItem::Expr { .. }))
+        && select
+            .order_by
+            .iter()
+            .all(|o| !matches!(o.target, crate::sql::parser::OrderTarget::Expr(_)))
+}
+
 pub(super) fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
     if select.distinct
         || select.offset.is_some()
@@ -65,7 +78,7 @@ pub(super) fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath>
         || !select.group_by.is_empty()
         || !select.order_by.is_empty()
         || subquery::select_has_subqueries(select)
-        || expr_eval::select_needs_expr_eval(select)
+        || !outputs_plain_columns(select)
     {
         return None;
     }
@@ -232,7 +245,7 @@ pub(super) fn analyze_pk_in_list(select: &SelectStmt) -> Option<PkInListFastPath
         || !select.order_by.is_empty()
         || select.limit.is_some_and(|n| n > 0)
         || subquery::select_has_subqueries(select)
-        || expr_eval::select_needs_expr_eval(select)
+        || !outputs_plain_columns(select)
     {
         return None;
     }
@@ -462,7 +475,7 @@ pub(super) fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         || !select.joins.is_empty()
         || !select.group_by.is_empty()
         || subquery::select_has_subqueries(select)
-        || expr_eval::select_needs_expr_eval(select)
+        || !outputs_plain_columns(select)
     {
         return None;
     }

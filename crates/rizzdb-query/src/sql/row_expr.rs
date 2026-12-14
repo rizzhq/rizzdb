@@ -6,8 +6,9 @@
 use rizzdb_core::{ColumnId, DataType, Error, Result, Row, TableDef, Value};
 use rizzdb_sql::{BindScope, ColRef, ScopeId, SqlExpr, TypeCoercer, TypedExpr};
 
-use super::expr_eval::{collect_expr_cols, eval_typed_expr, expr_contains_agg};
+use super::expr_eval::{collect_expr_cols, eval_typed_expr};
 use super::live_col_ci;
+use rizzdb_sql::grouping::contains_agg as expr_contains_agg;
 
 /// Which row a bound input column reads.
 #[derive(Clone, Copy, PartialEq, Eq)]

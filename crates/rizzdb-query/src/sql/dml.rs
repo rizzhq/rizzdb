@@ -1524,11 +1524,19 @@ fn plan_dml_target(
         offset_expr: None,
         unions: Vec::new(),
     };
-    if !subquery::select_has_subqueries(&select)
-        && !expr_eval::select_needs_expr_eval(&select)
-        && !expr_eval::select_has_non_coercible_mixed_cmp(txn, &select)
-    {
-        let opt = optimize(rizzdb_sql::plan_select(&ReaderCatalog(txn), &select)?);
+    let plain = if subquery::select_has_subqueries(&select) {
+        None
+    } else {
+        let bound = rizzdb_sql::bind_and_coerce_select(
+            &ReaderCatalog(txn),
+            &select,
+            rizzdb_sql::BindMode::Strict,
+            &mut [],
+        )?;
+        rizzdb_sql::lower_select(&bound).ok()
+    };
+    if let Some(logical) = plain {
+        let opt = optimize(logical);
         crate::budget::check_cancel()?;
         if matches!(opt, LogicalPlan::Empty { .. }) {
             return Ok(DmlTarget::Empty);

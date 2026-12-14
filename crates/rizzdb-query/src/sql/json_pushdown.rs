@@ -12,7 +12,7 @@ use rizzdb_txn::{Candidates, JsonBitmapPred};
 
 use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::reader::Reader;
-use crate::{AggFunc, CmpOp, Order, Scan, optimize, plan_logical};
+use crate::{CmpOp, Order, Scan, optimize, plan_logical};
 
 use super::expr_eval::select_item_name;
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
@@ -624,7 +624,7 @@ pub(crate) fn plan_json_subcol_scan(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Result<Option<JsonSubcolPlan>> {
-    Ok(try_plan_json_subcol_scan(reader, select, &[], &[]))
+    Ok(try_plan_json_subcol_scan(reader, select, false))
 }
 
 /// Physical-optimizer entrypoint for aggregate JSON bitmap / subcolumn scans.
@@ -632,48 +632,7 @@ pub(crate) fn plan_json_subcol_agg(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Result<Option<JsonSubcolPlan>> {
-    if !select.joins.is_empty() {
-        return Ok(None);
-    }
-    let Some(from) = &select.from else {
-        return Ok(None);
-    };
-    if from.subquery.is_some() {
-        return Ok(None);
-    }
-    let Ok(tid) = reader.table_id(&from.name) else {
-        return Ok(None);
-    };
-    let Ok(def) = reader.table_def(tid) else {
-        return Ok(None);
-    };
-    let aggs = super::expr_eval::agg::collect_select_aggs(select)?;
-    let std_aggs: Option<Vec<(AggFunc, Option<SqlExpr>)>> = aggs
-        .iter()
-        .map(|s| match s {
-            super::expr_eval::AggSpec::Std(f, a) => Some((*f, a.clone())),
-            super::expr_eval::AggSpec::StringAgg { .. } => None,
-        })
-        .collect();
-    let Some(std) = std_aggs else {
-        return Ok(None);
-    };
-    let full_quals: Vec<String> = super::expr_eval::build_scan_schema(reader, select)?
-        .into_iter()
-        .map(|(q, _, _)| q)
-        .collect();
-    let full_meta: Vec<(String, DataType)> = def
-        .live_columns()
-        .map(|(_, c)| (c.name.clone(), c.data_type))
-        .collect();
-    let effective_group_by =
-        super::expr_eval::expand_group_by_aliases(select, &full_meta, &full_quals);
-    Ok(try_plan_json_subcol_scan(
-        reader,
-        select,
-        &std,
-        &effective_group_by,
-    ))
+    Ok(try_plan_json_subcol_scan(reader, select, true))
 }
 
 /// Attempts to build a [`JsonSubcolPlan`] for a single-table query using JSON path extractors.
@@ -687,8 +646,7 @@ pub(crate) fn plan_json_subcol_agg(
 pub(crate) fn try_plan_json_subcol_scan(
     reader: &impl Reader,
     select: &SelectStmt,
-    aggs: &[(AggFunc, Option<SqlExpr>)],
-    effective_group_by: &[SqlExpr],
+    aggregate: bool,
 ) -> Option<JsonSubcolPlan> {
     if !select.joins.is_empty() {
         return None;
@@ -707,7 +665,7 @@ pub(crate) fn try_plan_json_subcol_scan(
     }
     let qualifier = from.alias.as_deref().unwrap_or(&from.name).to_owned();
 
-    let is_non_agg = aggs.is_empty() && effective_group_by.is_empty();
+    let is_non_agg = !aggregate;
 
     let mut range_filters = Vec::new();
     let mut text_filters = Vec::new();
@@ -751,7 +709,7 @@ pub(crate) fn try_plan_json_subcol_scan(
             needed_cols.push(id);
         }
     }
-    if is_non_agg {
+    {
         for item in &select.items {
             match item {
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
@@ -790,15 +748,14 @@ pub(crate) fn try_plan_json_subcol_scan(
                 OrderTarget::Agg { .. } | OrderTarget::Ordinal(_) => {}
             }
         }
-    } else {
-        for g in effective_group_by {
-            collect_refs(g, &def, &qualifier, &mut needed_cols, &mut json_projs);
-        }
-        for (_, arg) in aggs {
-            if let Some(e) = arg {
-                collect_refs(e, &def, &qualifier, &mut needed_cols, &mut json_projs);
-            }
-        }
+    }
+    // A `GROUP BY` alias or ordinal names a select item, collected above; a name that resolves to
+    // no column of the table adds nothing.
+    for g in &select.group_by {
+        collect_refs(g, &def, &qualifier, &mut needed_cols, &mut json_projs);
+    }
+    if let Some(h) = &select.having {
+        collect_refs(h, &def, &qualifier, &mut needed_cols, &mut json_projs);
     }
     if let Some(pf) = &post_filter {
         collect_refs(pf, &def, &qualifier, &mut needed_cols, &mut json_projs);
@@ -1500,7 +1457,7 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
     select: &SelectStmt,
 ) -> Result<Option<super::pushdown::Pushed<'a, R>>> {
     use crate::plan::optimizer::{OptimizeTarget, SqlPhysicalPlan, optimize_sql_physical};
-    let is_agg = super::expr_eval::select_is_aggregate(select);
+    let is_agg = rizzdb_sql::grouping::select_is_aggregate(select);
     let target = if is_agg {
         OptimizeTarget::JsonAgg
     } else {

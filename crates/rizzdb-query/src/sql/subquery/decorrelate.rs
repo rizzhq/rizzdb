@@ -19,7 +19,7 @@ use crate::ResultSet;
 use crate::reader::Reader;
 
 use super::super::expr_eval::{
-    AggSpec, ExprAggState, apply_post_ops_with_keys, eval_typed_expr, expect_bool_condition,
+    ExprAggState, apply_post_ops_with_keys, eval_typed_expr, expect_bool_condition, orders,
     rows_to_result_set,
 };
 use super::super::parser::{JoinClause, TableRef};
@@ -266,13 +266,9 @@ pub(super) fn try_exec_decorrelated<R: Reader>(
     {
         apply_post_ops_with_keys(
             &mut out_rows,
-            if bound.order_by.is_empty() {
-                None
-            } else {
-                Some(sort_keys)
-            },
+            sort_keys,
             &mut meta,
-            &select.order_by,
+            &orders(&bound.order_by),
             bound.distinct,
             bound.offset.unwrap_or(0),
             bound.limit,
@@ -494,8 +490,9 @@ fn build_scalar_agg_map<R: Reader>(
         } else {
             0
         };
-        let spec = AggSpec::Std(sa.func, None);
-        let state = states.entry(kt).or_insert_with(|| ExprAggState::new(&spec));
+        let state = states
+            .entry(kt)
+            .or_insert_with(|| ExprAggState::new(sa.func));
         if sa.arg.is_none() && sa.func == AggFunc::Count {
             state.push_star();
         } else {

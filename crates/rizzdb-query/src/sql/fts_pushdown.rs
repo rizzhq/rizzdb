@@ -17,7 +17,7 @@ use rizzdb_txn::Candidates;
 use crate::Order;
 use crate::reader::Reader;
 
-use super::expr_eval::{cmp_order_val, expr_contains_agg, reconcile_sort_keys, select_item_name};
+use super::expr_eval::{cmp_order_val, reconcile_sort_keys, select_item_name};
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -869,18 +869,7 @@ pub(crate) fn plan_fts_select(
         }
     }
 
-    let is_agg = !select.group_by.is_empty()
-        || select.having.is_some()
-        || select.items.iter().any(|it| match it {
-            SelectItem::Agg { .. } => true,
-            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
-            _ => false,
-        })
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Agg { .. } => true,
-            OrderTarget::Expr(e) => expr_contains_agg(e),
-            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => false,
-        });
+    let is_agg = rizzdb_sql::grouping::select_is_aggregate(select);
 
     if select
         .items
