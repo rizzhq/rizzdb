@@ -10,6 +10,18 @@ created: 2026-12-14
 
 # ISS-gkw3 — Operator pipeline evaluates general TypedExpr and retires the row-at-a-time expr_eval fallback interpreter
 
+## Scope after the split
+
+The single pipeline is three issues: this one (typed operators over a single-table scan),
+ISS-d931 (joins in the operator tree) and ISS-k0cf (FTS and JSON pushdown as scans). This
+issue closes when `Filter` / `Project` / `Aggregate` / `Sort` / `Distinct` / `Limit` operators
+evaluate coerced `TypedExpr` over batches (vector kernels from `vec_expr.rs`, a per-row
+`eval_typed_expr` fallback inside the operator), every single-table expression `SELECT` (with
+`GROUP BY` / `HAVING` / `ORDER BY` expressions) plans into them from the bound plan, and the
+`SqlExpr` evaluator (`eval_sql_expr_with`) and the branch-unification lowering have no caller
+left on that path. Deleting `expr_eval/scan.rs` and `agg.rs` entirely finishes with ISS-d931
+and ISS-k0cf, which take their join and pushdown parts.
+
 ## Goal
 
 A SQL query can still run through two executors: the vectorized `Operator` pipeline (`exec.rs`,
