@@ -1,7 +1,7 @@
 //! Statement metadata description (`PreparedSql::describe`) for PostgreSQL Extended Query
 //! (`Describe`) and client drivers (`tokio-postgres`, `sqlx`, `psycopg`).
 
-use rizzdb_core::ast::{AggFunc, BoundExpr};
+use rizzdb_core::ast::AggFunc;
 use rizzdb_core::{DataType, Error, Result, Value};
 
 use crate::CatalogLookup;
@@ -23,10 +23,6 @@ struct ScopeCol {
     qualifier: Option<String>,
     name: String,
     data_type: DataType,
-}
-
-fn value_type(v: &Value) -> Option<DataType> {
-    BoundExpr::Literal(v.clone()).data_type()
 }
 
 fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeCol> {
@@ -82,225 +78,40 @@ fn infer_update_expr_params(
     }
 }
 
-fn fold_common_types(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<DataType> {
-    rizzdb_core::select_common_type_opt(iter)
-}
-
 fn infer_expr_type(
     expr: &SqlExpr,
     scope: &[ScopeCol],
     params: &[Option<DataType>],
 ) -> Option<DataType> {
-    match expr {
-        SqlExpr::Column(c) => resolve_scope_col(scope, c).map(|sc| sc.data_type),
-        SqlExpr::Literal(v) => value_type(v),
-        SqlExpr::Param(idx) => idx
-            .checked_sub(1)
-            .and_then(|i| params.get(i).copied().flatten()),
-        SqlExpr::Agg { func, arg } => {
-            let inner_ty = arg
-                .as_deref()
-                .and_then(|a| infer_expr_type(a, scope, params));
-            Some(agg_output_type(*func, inner_ty))
-        }
-        SqlExpr::Cmp(..)
-        | SqlExpr::And(..)
-        | SqlExpr::Or(..)
-        | SqlExpr::Not(_)
-        | SqlExpr::IsNull(_)
-        | SqlExpr::Like { .. }
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::InSet { .. }
-        | SqlExpr::Exists { .. } => Some(DataType::Bool),
-        SqlExpr::Neg(a) => infer_expr_type(a, scope, params),
-        SqlExpr::BinOp(op, a, b) => {
-            let la = infer_expr_type(a, scope, params);
-            let rb = infer_expr_type(b, scope, params);
-            match (la, rb) {
-                (Some(x), Some(y)) => {
-                    x.arith_result(y, matches!(op, crate::parser::SqlArithOp::Div))
-                }
-                (Some(x), None) | (None, Some(x)) => Some(x),
-                (None, None) => None,
-            }
-        }
-        SqlExpr::Case {
-            branches,
-            else_expr,
-            ..
-        } => fold_common_types(
-            branches
-                .iter()
-                .map(|(_, t)| infer_expr_type(t, scope, params))
-                .chain(
-                    else_expr
-                        .as_deref()
-                        .map(|e| infer_expr_type(e, scope, params)),
-                ),
-        ),
-        SqlExpr::Func { name, args } => match name.as_str() {
-            "LENGTH"
-            | "CHAR_LENGTH"
-            | "CHARACTER_LENGTH"
-            | "OCTET_LENGTH"
-            | "POSITION"
-            | "STRPOS"
-            | "JSON_INT"
-            | "PG_BACKEND_PID"
-            | "ARRAY_UPPER"
-            | "PG_PARTITION_ANCESTORS"
-            | "TO_REGTYPE"
-            | "TO_REGCLASS"
-            | "TO_REGNAMESPACE" => Some(DataType::Int64),
-            "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" | "SQRT" | "POWER" | "POW" | "EXP"
-            | "LN" => Some(DataType::Float64),
-            "JSON_BOOL"
-            | "IS_DISTINCT_FROM"
-            | "IS_NOT_DISTINCT_FROM"
-            | "PG_IS_TRUE"
-            | "PG_IS_NOT_TRUE"
-            | "PG_IS_FALSE"
-            | "PG_IS_NOT_FALSE"
-            | "PG_BETWEEN"
-            | "PG_IN_LIST"
-            | "PG_CMP_ANY_LIST"
-            | "PG_CMP_ALL_LIST"
-            | "PG_CMP_ANY_ARRAY"
-            | "PG_CMP_ALL_ARRAY"
-            | "FTS_MATCH"
-            | "FTS_MATCH_COLS"
-            | "PG_TABLE_IS_VISIBLE"
-            | "PG_TYPE_IS_VISIBLE"
-            | "PG_REGEX_MATCH"
-            | "PG_REGEX_IMATCH"
-            | "PG_ANY_EQ"
-            | "PG_RELATION_IS_PUBLISHABLE"
-            | "PG_LIKE_ESCAPE"
-            | "PG_ILIKE_ESCAPE"
-            | "PG_COLLATION_IS_VISIBLE" => Some(DataType::Bool),
-            "JSON_EXTRACT" | "JSON_FIELD" | "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
-                Some(DataType::Json)
-            }
-            "PG_REGCLASS" => {
-                if args.first().and_then(|a| infer_expr_type(a, scope, params))
-                    == Some(DataType::Text)
-                {
-                    Some(DataType::Int64)
-                } else {
-                    Some(DataType::Text)
-                }
-            }
-            "LOWER"
-            | "UPPER"
-            | "TRIM"
-            | "LTRIM"
-            | "RTRIM"
-            | "BTRIM"
-            | "SUBSTR"
-            | "SUBSTRING"
-            | "REPEAT"
-            | "LEFT"
-            | "RIGHT"
-            | "REVERSE"
-            | "REPLACE"
-            | "CONCAT_WS"
-            | "JSON_TEXT"
-            | "JSON_FIELD_TEXT"
-            | "CONCAT_OP"
-            | "CONCAT"
-            | "VERSION"
-            | "CURRENT_DATABASE"
-            | "CURRENT_SCHEMA"
-            | "CURRENT_SCHEMAS"
-            | "CURRENT_USER"
-            | "SESSION_USER"
-            | "PG_GET_USERBYID"
-            | "FORMAT_TYPE"
-            | "PG_GET_EXPR"
-            | "PG_GET_CONSTRAINTDEF"
-            | "PG_GET_INDEXDEF"
-            | "PG_GET_TRIGGERDEF"
-            | "OBJ_DESCRIPTION"
-            | "COL_DESCRIPTION"
-            | "PG_GET_SERIAL_SEQUENCE"
-            | "PG_ENCODING_TO_CHAR"
-            | "CURRENT_SETTING"
-            | "QUOTE_IDENT"
-            | "PG_ARRAY"
-            | "PG_ARRAY_SUBQUERY"
-            | "ARRAY_TO_STRING"
-            | "PG_ARRAY_INDEX"
-            | "PG_GET_STATISTICSOBJDEF_COLUMNS"
-            | "STRING_AGG"
-            | "STRING_AGG_DISTINCT" => Some(DataType::Text),
-            "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => DataType::from_sql_name("TIMESTAMP"),
-            "CURRENT_DATE" => DataType::from_sql_name("DATE"),
-            "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {
-                fold_common_types(args.iter().map(|a| infer_expr_type(a, scope, params)))
-            }
-            "ROUND" => {
-                let digits = match args.get(1) {
-                    None => None,
-                    Some(SqlExpr::Literal(Value::Int64(d))) => Some(*d),
-                    Some(_) => Some(18),
-                };
-                args.first()
-                    .and_then(|a| infer_expr_type(a, scope, params))
-                    .and_then(|dt| dt.round_result(digits))
-            }
-            "FLOOR" | "CEIL" | "CEILING" => args
-                .first()
-                .and_then(|a| infer_expr_type(a, scope, params))
-                .and_then(|dt| dt.round_result(None)),
-            "ABS" | "NULLIF" => args.first().and_then(|a| infer_expr_type(a, scope, params)),
-            _ => None,
-        },
-        SqlExpr::Cast { target, .. } => Some(target.output_data_type()),
-        SqlExpr::ArraySubquery(_) => Some(DataType::Text),
-        SqlExpr::ScalarSubquery(sub) => match sub.items.first() {
-            Some(SelectItem::Expr { expr, .. }) => infer_expr_type(expr, scope, params),
-            Some(SelectItem::Agg { func, col, .. }) => {
-                let input_ty = col
-                    .as_ref()
-                    .and_then(|c| resolve_scope_col(scope, c))
-                    .map(|sc| sc.data_type);
-                Some(agg_output_type(*func, input_ty))
-            }
-            _ => None,
-        },
-    }
+    let base_cols: Vec<(String, DataType)> = scope
+        .iter()
+        .map(|sc| (sc.name.clone(), sc.data_type))
+        .collect();
+    let quals: Vec<String> = scope
+        .iter()
+        .map(|sc| sc.qualifier.clone().unwrap_or_default())
+        .collect();
+    let mut param_copy = params.to_vec();
+    let bound = crate::ir::bind_expr_in_meta_permissive(expr, &base_cols, &quals, &mut param_copy);
+    let coerced = crate::coercion::TypeCoercer::coerce_expr(bound);
+    coerced.describe_data_type()
 }
 
-/// Infers the output [`DataType`] of `expr` against a column schema + qualifier list.
+/// Infers the output [`DataType`] of `expr` against a column schema + qualifier list via the
+/// unified SQL binder and `TypeCoercion` pass (`ADR-0062`).
 pub fn infer_expr_type_in_meta(
     expr: &SqlExpr,
     base_cols: &[(String, DataType)],
     quals: &[String],
 ) -> Option<DataType> {
-    let scope: Vec<ScopeCol> = base_cols
-        .iter()
-        .enumerate()
-        .map(|(idx, (name, dt))| ScopeCol {
-            qualifier: quals.get(idx).filter(|q| !q.is_empty()).cloned(),
-            name: name.clone(),
-            data_type: *dt,
-        })
-        .collect();
-    infer_expr_type(expr, &scope, &[])
+    let bound = crate::ir::bind_expr_in_meta_permissive(expr, base_cols, quals, &mut []);
+    let coerced = crate::coercion::TypeCoercer::coerce_expr(bound);
+    coerced.describe_data_type()
 }
 
 /// Output [`DataType`] of an aggregate function `func` over an optional input column type.
 pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
-    match func {
-        AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
-        AggFunc::Avg | AggFunc::AvgDistinct => input
-            .and_then(DataType::avg_type)
-            .unwrap_or(DataType::Float64),
-        AggFunc::Sum | AggFunc::SumDistinct => input
-            .and_then(DataType::sum_type)
-            .unwrap_or(DataType::Int64),
-        AggFunc::Min | AggFunc::Max => input.unwrap_or(DataType::Int64),
-    }
+    crate::ir::agg_output_type(func, input)
 }
 
 fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<DataType>]) {
