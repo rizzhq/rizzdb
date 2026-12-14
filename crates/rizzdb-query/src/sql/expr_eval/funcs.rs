@@ -71,7 +71,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 Value::Int64(x) => x
                     .checked_abs()
                     .map(Value::Int64)
-                    .ok_or_else(|| invalid("ABS integer overflow")),
+                    .ok_or(Error::NumericOverflow),
                 Value::Float64(f) => Ok(Value::float(f.get().abs())),
                 other => {
                     if let Some(res) = other.try_abs_decimal() {

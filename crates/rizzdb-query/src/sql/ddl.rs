@@ -97,7 +97,29 @@ pub(super) fn exec_stmt_in_txn(
         Statement::Truncate { table } => {
             let table_id = txn.table(table)?;
             fk::check_no_external_fk_dependents(txn, table_id)?;
-            with_stmt_savepoint(txn, |txn| exec_delete(txn, table, None, None, &[]))
+            let est = txn.table_rows_estimate(table_id);
+            let approx_rows = if est.is_some_and(|n| n > 4096) {
+                est.unwrap_or(0)
+            } else {
+                let mut count = 0u64;
+                for batch in txn.table_columns(table_id, &[], &[])? {
+                    count += batch?.len() as u64;
+                    if count > 4096 {
+                        break;
+                    }
+                }
+                if count > 4096 {
+                    est.unwrap_or(count)
+                } else {
+                    count
+                }
+            };
+            with_stmt_savepoint(txn, |txn| {
+                txn.truncate_table(table_id)?;
+                Ok(SqlResult::Affected(
+                    usize::try_from(approx_rows).unwrap_or(usize::MAX),
+                ))
+            })
         }
         Statement::CreateTable {
             name,

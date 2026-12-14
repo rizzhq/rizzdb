@@ -132,6 +132,7 @@ fn exec_in_virtual<R: Reader>(
         }
     }
     let saved_names = vreader.by_name.clone();
+    let saved_next_id = vreader.next_id;
     let res = (|| {
         // 1. Materialize WITH CTEs in order (later CTEs can reference earlier ones).
         for cte in &select.ctes {
@@ -234,6 +235,7 @@ fn exec_in_virtual<R: Reader>(
         super::exec_select_core(vreader, &resolved)
     })();
     vreader.by_name = saved_names;
+    vreader.prune_since(saved_next_id);
     res
 }
 

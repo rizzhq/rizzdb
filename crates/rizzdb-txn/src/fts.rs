@@ -514,25 +514,45 @@ fn build_fts_shard_from_groups(
                 run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
             let vc = chunk.slot();
             if let Some((subcols, residual)) = vc.shredded_parts() {
-                let parent_q_idx = if vc.has_nulls() {
-                    let mut map = Vec::with_capacity(doc_ids.len());
-                    let mut q = 0u32;
-                    for i in 0..doc_ids.len() {
-                        if vc.is_valid(i) {
-                            map.push(q);
-                            q += 1;
-                        } else {
-                            map.push(u32::MAX);
-                        }
-                    }
-                    Some(map)
+                let mut text_refs: Vec<(&str, &rizzdb_lsm::encoding::ValueChunk)> = subcols
+                    .iter()
+                    .filter(|sc| sc.data_type == rizzdb_core::DataType::Text)
+                    .map(|sc| (sc.path, sc.chunk))
+                    .collect();
+                // Shredded subcolumns + non-empty residual can interleave keys in canonical JSON
+                // order, which would scramble FTS phrase token positions if fed separately. Fall
+                // back to full reconstructed JSON rows whenever both are present.
+                if residual.is_some() && !text_refs.is_empty() {
+                    let col = vc
+                        .decode_all_column()
+                        .map_err(|reason| Error::StorageCorrupted {
+                            file: run.name().to_owned(),
+                            offset: 0,
+                            reason,
+                        })?;
+                    decoded.push(DecodedFtsCol::Regular(DecodedTextCol::from_column(col)));
                 } else {
-                    None
-                };
-                let mut text_subcols = Vec::new();
-                for sc in subcols {
-                    if sc.data_type == rizzdb_core::DataType::Text {
-                        let col = sc.chunk.decode_all_column().map_err(|reason| {
+                    // Sort shredded text subcolumns by path-segment tuple so nested keys match
+                    // canonical JSON depth-first traversal order (`json_for_each_scalar`).
+                    text_refs.sort_by(|(a, _), (b, _)| a.split('.').cmp(b.split('.')));
+                    let parent_q_idx = if vc.has_nulls() {
+                        let mut map = Vec::with_capacity(doc_ids.len());
+                        let mut q = 0u32;
+                        for i in 0..doc_ids.len() {
+                            if vc.is_valid(i) {
+                                map.push(q);
+                                q += 1;
+                            } else {
+                                map.push(u32::MAX);
+                            }
+                        }
+                        Some(map)
+                    } else {
+                        None
+                    };
+                    let mut text_subcols = Vec::with_capacity(text_refs.len());
+                    for (_, sc_chunk) in text_refs {
+                        let col = sc_chunk.decode_all_column().map_err(|reason| {
                             Error::StorageCorrupted {
                                 file: run.name().to_owned(),
                                 offset: 0,
@@ -541,9 +561,7 @@ fn build_fts_shard_from_groups(
                         })?;
                         text_subcols.push(DecodedTextCol::from_column(col));
                     }
-                }
-                let res_col =
-                    match residual {
+                    let res_col = match residual {
                         Some(r) => Some(r.decode_all_column().map_err(|reason| {
                             Error::StorageCorrupted {
                                 file: run.name().to_owned(),
@@ -553,11 +571,12 @@ fn build_fts_shard_from_groups(
                         })?),
                         None => None,
                     };
-                decoded.push(DecodedFtsCol::Shredded {
-                    parent_q_idx,
-                    text_subcols,
-                    residual: res_col,
-                });
+                    decoded.push(DecodedFtsCol::Shredded {
+                        parent_q_idx,
+                        text_subcols,
+                        residual: res_col,
+                    });
+                }
             } else {
                 let col = vc
                     .decode_all_column()
@@ -1407,6 +1426,8 @@ impl crate::Txn<'_> {
         // Convert `within` to `u32` lazily only on the live `u32` index path (where
         // `!state.has_u64_row_ids && !own_has_u64` guarantees every table row fits in `u32`).
         let mut within_u32_cache: Option<Option<RoaringBitmap>> = None;
+        let max_bytes = self.engine.fts.max_build_bytes();
+        let mut approx_bytes: usize = 0;
         let mut affected = RoaringBitmap::new();
         let mut overlay = FtsIndex::new();
         let mut own_inserted = false;
@@ -1416,6 +1437,7 @@ impl crate::Txn<'_> {
         let mut body = String::new();
 
         loop {
+            rizzdb_core::check_query_cancel()?;
             let missing_dirty = {
                 let state = live.read_state();
                 if state.uses_scan_fallback() || state.has_u64_row_ids {
@@ -1525,9 +1547,28 @@ impl crate::Txn<'_> {
             };
 
             if !own_inserted {
-                for (&doc_id, opt_row) in &own_map {
+                for (i, (&doc_id, opt_row)) in own_map.iter().enumerate() {
+                    if (i & 0x3f) == 0 {
+                        rizzdb_core::check_query_cancel()?;
+                    }
                     if let Some(row) = opt_row {
                         extract_title_body_into(row, columns, &mut title, &mut body);
+                        approx_bytes = approx_bytes
+                            .saturating_add(title.len())
+                            .saturating_add(body.len())
+                            .saturating_add(128);
+                        if approx_bytes > max_bytes {
+                            return self.fts_scan_fallback(
+                                table,
+                                table_def,
+                                columns,
+                                query,
+                                within,
+                                limit,
+                                need_matched,
+                                include_ties,
+                            );
+                        }
                         overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                     }
                 }
@@ -1552,6 +1593,9 @@ impl crate::Txn<'_> {
                     .into_batch()
                     .expect("projected multi_get");
                 for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                    if (j & 0x3f) == 0 {
+                        rizzdb_core::check_query_cancel()?;
+                    }
                     if let Ok(doc_id) = u32::try_from(row_id.sequence) {
                         title.clear();
                         body.clear();
@@ -1560,6 +1604,22 @@ impl crate::Txn<'_> {
                         }
                         for &col_idx in pos_to_col.iter().skip(1) {
                             append_column_text(&batch.columns[col_idx], j, &mut body);
+                        }
+                        approx_bytes = approx_bytes
+                            .saturating_add(title.len())
+                            .saturating_add(body.len())
+                            .saturating_add(128);
+                        if approx_bytes > max_bytes {
+                            return self.fts_scan_fallback(
+                                table,
+                                table_def,
+                                columns,
+                                query,
+                                within,
+                                limit,
+                                need_matched,
+                                include_ties,
+                            );
                         }
                         overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                     }

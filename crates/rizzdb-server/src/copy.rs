@@ -594,7 +594,7 @@ fn resolve_copy_target(
     for &slot in &target_slots {
         specified[slot.index()] = true;
     }
-    let row_defaults: Vec<Value> = rizzdb_query::with_statement_clock(|| -> Result<Vec<Value>> {
+    let row_defaults: Vec<Value> = {
         let mut vals = Vec::with_capacity(def.columns.len());
         for (i, &is_spec) in specified.iter().enumerate() {
             let cid = ColumnId::new(u16::try_from(i).expect("columns fit in u16"));
@@ -604,8 +604,8 @@ fn resolve_copy_target(
                 vals.push(compiled.eval_default(&def, cid)?);
             }
         }
-        Ok(vals)
-    })?;
+        vals
+    };
 
     Ok(ResolvedCopyTarget {
         table_id,
@@ -622,6 +622,40 @@ fn resolve_copy_target(
 /// `TxnSavepoint`). Any failure or `CopyFail` commits zero rows.
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
 pub(crate) fn handle_copy_from_stdin(
+    stream: &mut ClientStream,
+    engine: &Engine,
+    session: &mut Session,
+    txn: &mut Option<OwnedTxn>,
+    spec: &CopySpec,
+    shutdown: &AtomicBool,
+    frame_timeout: Duration,
+    query_pool: Option<&Arc<QueryMemoryPool>>,
+    statement_timeout: Option<Duration>,
+    cancel_flag: &AtomicBool,
+) -> Result<()> {
+    if let Some(tx) = txn.as_ref()
+        && tx.kind() == rizzdb_txn::TxnKind::ReadOnly
+    {
+        return Err(Error::ReadOnlyTransaction);
+    }
+    rizzdb_query::with_statement_clock(|| {
+        handle_copy_from_stdin_inner(
+            stream,
+            engine,
+            session,
+            txn,
+            spec,
+            shutdown,
+            frame_timeout,
+            query_pool,
+            statement_timeout,
+            cancel_flag,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
+fn handle_copy_from_stdin_inner(
     stream: &mut ClientStream,
     engine: &Engine,
     session: &mut Session,

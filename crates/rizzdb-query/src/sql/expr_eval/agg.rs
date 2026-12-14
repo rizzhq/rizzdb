@@ -127,22 +127,27 @@ impl ExprAggState {
                 }
                 acc.push(&val)?;
             }
-            Self::Extreme { is_min, best } => match best {
-                None => *best = Some(val),
-                Some(cur) => {
-                    let ord = safe_sql_cmp(&val, cur)?.ok_or_else(|| {
-                        invalid("MIN/MAX expression produced non-comparable values")
-                    })?;
-                    let replace = if *is_min {
-                        ord == Ordering::Less
-                    } else {
-                        ord == Ordering::Greater
-                    };
-                    if replace {
-                        *cur = val;
+            Self::Extreme { is_min, best } => {
+                if matches!(val, Value::Json(_)) {
+                    return Err(invalid("MIN/MAX is not supported on Json"));
+                }
+                match best {
+                    None => *best = Some(val),
+                    Some(cur) => {
+                        let ord = safe_sql_cmp(&val, cur)?.ok_or_else(|| {
+                            invalid("MIN/MAX expression produced non-comparable values")
+                        })?;
+                        let replace = if *is_min {
+                            ord == Ordering::Less
+                        } else {
+                            ord == Ordering::Greater
+                        };
+                        if replace {
+                            *cur = val;
+                        }
                     }
                 }
-            },
+            }
             Self::StringAgg { .. } => {
                 return Err(invalid("STRING_AGG requires value and delimiter arguments"));
             }
@@ -404,11 +409,19 @@ fn qualify_group_by_for_join(
         .iter()
         .chain(select.joins.iter().map(|j| &j.table))
     {
-        let qual = tr.alias.as_deref().unwrap_or(tr.name.as_str()).to_owned();
+        let qual = tr
+            .alias
+            .as_deref()
+            .unwrap_or_else(|| {
+                tr.name
+                    .rsplit_once('.')
+                    .map_or(tr.name.as_str(), |(_, t)| t)
+            })
+            .to_owned();
         if let Ok(tid) = reader.table_id(&tr.name)
             && let Ok(def) = reader.table_def(tid)
         {
-            for col in &def.columns {
+            for (_, col) in def.live_columns() {
                 scope_cols.push((qual.clone(), col.name.clone()));
             }
         }

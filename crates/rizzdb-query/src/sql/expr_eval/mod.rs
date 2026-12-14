@@ -524,6 +524,7 @@ pub(super) use scan::{
     apply_post_ops_with_keys, build_scan_schema, cmp_order_val, col_ref_matches, collect_expr_cols,
     eval_row_order_keys, infer_empty_meta, reconcile_result_columns, reconcile_sort_keys,
     resolve_col_in_meta, rows_to_result_set, select_item_name, split_pushable_filter,
+    validate_distinct_order_by,
 };
 pub(crate) use scan::{
     exec_select_with_exprs, select_has_non_coercible_mixed_cmp, try_stream_select_with_exprs,

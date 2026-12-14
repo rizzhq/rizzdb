@@ -1279,6 +1279,8 @@ fn select_by_tie_keys(
     for chunk in sorted_ids.chunks(4096) {
         crate::budget::check_cancel()?;
         let batch = reader.fetch_rows_columns(plan.table_id, chunk, &tk.tie_cols)?;
+        crate::budget::charge_batch(&batch);
+        crate::budget::check()?;
         for ri in 0..batch.len() {
             if ri & 0x3ff == 0 {
                 crate::budget::check_cancel()?;
@@ -1491,6 +1493,8 @@ pub(super) fn try_exec_fts_select(
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
         let batch = reader.fetch_rows_columns(plan.table_id, &sorted_ids, &plan.needed_cols)?;
+        crate::budget::charge_batch(&batch);
+        crate::budget::check()?;
         let id_to_row: HashMap<RowId, usize> = batch
             .row_ids
             .iter()
@@ -1794,6 +1798,7 @@ pub(super) fn try_exec_fts_select(
     drop(bm25_maps);
     drop(fts_guard);
 
+    super::expr_eval::validate_distinct_order_by(select, &meta)?;
     apply_post_ops_with_keys(
         &mut out_rows,
         eval_order_keys.then_some(sort_keys),
