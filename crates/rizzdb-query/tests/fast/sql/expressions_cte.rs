@@ -757,6 +757,28 @@ fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
     ] {
         assert!(execute_sql(&engine, &sql).is_err(), "{sql}");
     }
+    // A derived table or `WITH` item that only renames and filters flattens into its outer
+    // statement: the outer filter reaches the key, and the plan run is the plain statement's.
+    let plan = |sql: &str| {
+        let SqlResult::Explain(text) =
+            execute_sql(&engine, &format!("EXPLAIN ANALYZE {sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN ANALYZE");
+        };
+        // The access path under the output projection, whose names differ by the renames.
+        let ran = text.split("\nRows:").next().unwrap();
+        assert!(ran.contains("RowPointLookup f key=7"), "{sql}:\n{ran}");
+        ran.lines().skip(1).collect::<Vec<_>>().join("\n")
+    };
+    let plain = plan("SELECT id, v FROM f WHERE id = 7 AND v > -10");
+    for sql in [
+        "SELECT * FROM (SELECT id, v FROM f WHERE v > -10) d WHERE d.id = 7",
+        "WITH t (i, w) AS (SELECT id, v FROM f) SELECT i, w FROM t WHERE i = 7 AND w > -10",
+        "SELECT x.id, x.v FROM (SELECT * FROM (SELECT id, v FROM f) a WHERE v > -10) x \
+         WHERE x.id = 7",
+    ] {
+        assert_eq!(plan(sql), plain, "{sql}");
+    }
     // A shorter alias list renames the leading columns and keeps the rest, as in PostgreSQL.
     assert_eq!(
         query_rows(
