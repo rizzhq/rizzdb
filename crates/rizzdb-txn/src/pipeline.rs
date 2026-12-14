@@ -22,8 +22,8 @@ use std::collections::VecDeque;
 use rizzdb_log::Record;
 use rizzdb_log::recovery::OwnedPrev;
 
-use rizzdb_base::locks::{LockClass, LockStats};
-use rizzdb_base::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
+use rizzdb_sync::locks::{LockClass, LockStats};
+use rizzdb_sync::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 
 /// When `commit()` returns (ADR-0023 decision 4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -274,7 +274,7 @@ mod loom_tests;
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use rizzdb_base::sync::lock;
+    use rizzdb_sync::sync::lock;
 
     struct Entry(u64, Durability);
 

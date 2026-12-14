@@ -6,9 +6,9 @@ use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDef, TableDefI
 use rizzdb_log::manifest::{FullStateEntry, TableComponent};
 
 use crate::checkpoint_capture::check_full_state_file;
-use rizzdb_base::locks::in_commit_section;
+use rizzdb_sync::locks::in_commit_section;
 #[cfg(debug_assertions)]
-use rizzdb_base::locks::{rank, ranked};
+use rizzdb_sync::locks::{rank, ranked};
 
 fn engine_with_table(config: EngineConfig) -> Engine {
     let e = Engine::create(std::sync::Arc::new(rizzdb_log::SimVfs::new(1)), config).unwrap();
@@ -112,7 +112,7 @@ fn the_commit_section_flag_ends_with_its_guard() {
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     {
         let _section = e.commit_section().unwrap();
-        let _check = rizzdb_base::locks::enter_cross_check();
+        let _check = rizzdb_sync::locks::enter_cross_check();
         assert!(!in_commit_section());
         assert_eq!(
             authority

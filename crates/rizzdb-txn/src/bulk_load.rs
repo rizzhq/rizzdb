@@ -1,10 +1,10 @@
 //! Direct-run bulk load and batched-transaction fallback (`ADR-0051`).
 
-use rizzdb_base::locks::ranked;
-use rizzdb_base::sync::Ordering;
 use rizzdb_core::{CatalogVersion, Error, Result, TableId, Timestamp};
 use rizzdb_log::components::write_system_file;
 use rizzdb_log::manifest::{EditOp, ManifestEdit, TableComponent};
+use rizzdb_sync::locks::ranked;
+use rizzdb_sync::sync::Ordering;
 
 use crate::authority::{ComponentEdit, lock_manifest};
 use crate::{EngineInner, locks};

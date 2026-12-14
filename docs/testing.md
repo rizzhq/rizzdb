@@ -30,7 +30,7 @@ around four principles:
 
 | Component | Location | Why it exists |
 | --- | --- | --- |
-| **`SimVfs` & `SimClock`** | `crates/rizzdb-base`, `crates/rizzdb-log` | Virtualizes file I/O, `fsync`, crash cut points, torn writes, and time so recovery/timeout tests run in milliseconds without OS flake. |
+| **`SimVfs` & `SimClock`** | `crates/rizzdb-sync`, `crates/rizzdb-log` | Virtualizes file I/O, `fsync`, crash cut points, torn writes, and time so recovery/timeout tests run in milliseconds without OS flake. |
 | **Deterministic seeding** | `tests/seed/` (`rizzdb-seed`) | Provides `for_each_seed`, `history_seeds`, and `proptest_config()`. Honors `RIZZDB_SEED=<seed>` for exact reproduction, and `RIZZDB_SEED_CAP` / `PROPTEST_CASES` to bound push-CI repetitions while keeping `fixed_seeds` and uncapped nightly sweeps. |
 | **Reference DB model** | `tests/model/` (`rizzdb-model`) | Simple sequential in-memory reference model implementing table/MVCC/transaction semantics as an independent oracle for randomized history and recovery tests. |
 | **`testing` / `verify` feature gates** | `crates/rizzdb-{index,log,lsm,txn,query,bench}/Cargo.toml` | Self-`dev-dependencies` enable `testing` (or `verify` on `rizzdb-bench`) only for tests. `cargo clippy --workspace --lib --bins`, `cargo check -p rizzdb --no-default-features`, and `scripts/check-bench-plain.py` prove production and benchmark binaries compile and run cleanly with `testing: off`. |

@@ -11,7 +11,7 @@ use rizzdb_log::{DurableState, MutationOp, Record, Vfs};
 
 use crate::registry::MaintenancePurpose;
 use crate::{EngineInner, EngineSource};
-use rizzdb_base::stream::Subscription;
+use rizzdb_sync::stream::Subscription;
 
 /// The shadow validator (ADR-0017 amendment 8): a full [`DurableState`] fed from a
 /// commit-stream subscription, which checks every committed record with
@@ -334,7 +334,7 @@ impl BeforeAttachHook {
 #[doc(hidden)]
 pub struct SimHaltClock {
     system: crate::SystemClock,
-    sim: std::sync::Arc<rizzdb_base::clock::SimClock>,
+    sim: std::sync::Arc<rizzdb_sync::clock::SimClock>,
     vfs: rizzdb_log::SimVfs,
     halt_step: std::time::Duration,
 }
@@ -360,7 +360,7 @@ impl SimHaltClock {
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             system: crate::SystemClock::new(),
-            sim: rizzdb_base::clock::SimClock::new(),
+            sim: rizzdb_sync::clock::SimClock::new(),
             vfs,
             halt_step: halt_step.max(std::time::Duration::from_millis(1)),
         })
@@ -1326,7 +1326,7 @@ pub fn check_derived_files_with(
                 }
                 let values = loaded.positions().iter().map(|p| p.values().len()).sum();
                 crate::index::LoadedIndexWriter::from_loaded(
-                    rizzdb_base::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
+                    rizzdb_sync::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
                     std::sync::Arc::default(),
                     expect.max_codes,
                     loaded,

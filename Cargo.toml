@@ -13,7 +13,7 @@ repository = "https://github.com/rizzhq/rizzdb"
 
 [workspace.dependencies]
 rizzdb-core = { path = "crates/rizzdb-core" }
-rizzdb-base = { path = "crates/rizzdb-base" }
+rizzdb-sync = { path = "crates/rizzdb-sync" }
 rizzdb-index = { path = "crates/rizzdb-index" }
 rizzdb-log = { path = "crates/rizzdb-log" }
 rizzdb-txn = { path = "crates/rizzdb-txn" }

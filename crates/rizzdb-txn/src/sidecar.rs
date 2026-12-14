@@ -24,12 +24,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
-use rizzdb_base::sync::{
-    Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, RwLockReadGuard, lock, read, write,
-};
 use rizzdb_core::{IndexId, Result, Row, TableId, Timestamp};
 use rizzdb_index::RoaringBitmap;
 use rizzdb_log::{CommitRecord, MutationOp, Vfs};
+use rizzdb_sync::sync::{
+    Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, RwLockReadGuard, lock, read, write,
+};
 
 /// Maximum number of recent commit entries retained per [`LiveSidecar`] for MVCC snapshot
 /// overlays. Snapshots older than the oldest retained commit fall back to an exact scan.
@@ -1365,7 +1365,7 @@ mod loom_tests {
     use rizzdb_core::{Error, RowId, Value};
     use rizzdb_log::{RowMutation, SyncHandle, VfsFile, VfsLock, VfsReadFile, copy_export};
 
-    /// Minimal Loom-instrumented in-memory [`Vfs`] backed by `rizzdb_base::sync::Mutex` so
+    /// Minimal Loom-instrumented in-memory [`Vfs`] backed by `rizzdb_sync::sync::Mutex` so
     /// Loom tracks causal happens-before edges across concurrent VFS operations (`create`,
     /// `rename`, `remove`, `exists`).
     struct LoomVfs {

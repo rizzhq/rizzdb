@@ -9,13 +9,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rizzdb-base.workspace = true
+rizzdb-sync.workspace = true
 rizzdb-core.workspace = true
 rizzdb-index.workspace = true
 rizzdb-log.workspace = true
 rizzdb-lsm.workspace = true
 
-# Phase 29a (criterion 4): the loom models drive the loom switch (`rizzdb_base::sync`), and the
+# Phase 29a (criterion 4): the loom models drive the loom switch (`rizzdb_sync::sync`), and the
 # dev-dependency on itself below builds the plain library under `--cfg loom` too.
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true

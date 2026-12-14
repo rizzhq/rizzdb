@@ -75,7 +75,7 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
     let committed: BTreeMap<_, _> = crate::table::read_all(
         &*e.table(T).unwrap().reader,
         ts,
-        rizzdb_base::locks::WORK_BOUND,
+        rizzdb_sync::locks::WORK_BOUND,
     )
     .unwrap()
     .into_iter()
@@ -129,7 +129,7 @@ fn check_writer(e: &Engine) {
     let all = crate::table::read_all(
         &*e.table(T).unwrap().reader,
         ts,
-        rizzdb_base::locks::WORK_BOUND,
+        rizzdb_sync::locks::WORK_BOUND,
     )
     .unwrap();
     let positions = shared(e).positions.len();

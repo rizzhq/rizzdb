@@ -29,8 +29,8 @@ use crate::table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
     TableReader,
 };
-use rizzdb_base::locks::{LockClass, LockStats, WORK_BOUND};
-use rizzdb_base::sync::{AtomicU64, Ordering, RwLock};
+use rizzdb_sync::locks::{LockClass, LockStats, WORK_BOUND};
+use rizzdb_sync::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Version {
@@ -408,7 +408,7 @@ impl RefAuthority {
     /// ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
     pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
         {
-            let mut v = rizzdb_base::sync::write(&self.versions);
+            let mut v = rizzdb_sync::sync::write(&self.versions);
             v.lower = replay_from;
             v.applied_through = replay_from;
         }
@@ -464,7 +464,7 @@ impl RefAuthority {
     /// `Txn::prepare` computes from the transaction's reads).
     pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
         let prevs: Vec<Option<(u32, Option<rizzdb_core::Key>)>> = {
-            let v = rizzdb_base::sync::read(&self.versions);
+            let v = rizzdb_sync::sync::read(&self.versions);
             mutations
                 .iter()
                 .map(|m| {
@@ -518,7 +518,7 @@ impl RefAuthority {
         BTreeMap<RowId, VecDeque<Version>>,
         BTreeMap<Key, BTreeSet<RowId>>,
     ) {
-        let v = rizzdb_base::sync::read(&self.versions);
+        let v = rizzdb_sync::sync::read(&self.versions);
         (v.rows.clone(), v.keys.clone())
     }
 }
@@ -1398,7 +1398,7 @@ mod tests {
 
     /// The number of versions, counted by walking every chain.
     fn versions_walked(a: &RefAuthority) -> usize {
-        rizzdb_base::sync::read(&a.versions)
+        rizzdb_sync::sync::read(&a.versions)
             .rows
             .values()
             .map(VecDeque::len)

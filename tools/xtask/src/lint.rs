@@ -528,17 +528,17 @@ pub(crate) fn hidden_calls(src: &Source) -> BTreeSet<usize> {
     out
 }
 
-/// The two re-exports of `rizzdb_base::locks` that `rizzdb-txn` may have (ADR-0041 decision 8),
+/// The two re-exports of `rizzdb_sync::locks` that `rizzdb-txn` may have (ADR-0041 decision 8),
 /// by file name directly under `src/`.
 const LOCK_REEXPORTS: [(&str, &str); 2] = [
     (
         "locks.rs",
-        "pub use rizzdb_base::locks::{BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND, rank};",
+        "pub use rizzdb_sync::locks::{BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND, rank};",
     ),
-    ("lib.rs", "pub use rizzdb_base::locks::WaitHistogram;"),
+    ("lib.rs", "pub use rizzdb_sync::locks::WaitHistogram;"),
 ];
 
-/// Phase 29c (ADR-0041 decision 8): every `pub use` of `rizzdb_base::locks` in `src` other than
+/// Phase 29c (ADR-0041 decision 8): every `pub use` of `rizzdb_sync::locks` in `src` other than
 /// the allowed one of its file, as `(line, statement)`; the second value says whether the file
 /// holds its allowed re-export. A re-export through another path is not followed.
 pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
@@ -557,7 +557,7 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
         if path_sep(t, j) {
             j += 2;
         }
-        if !(t.get(j).is_some_and(|x| x.is_ident("rizzdb_base")) && path_sep(t, j + 1)) {
+        if !(t.get(j).is_some_and(|x| x.is_ident("rizzdb_sync")) && path_sep(t, j + 1)) {
             continue;
         }
         let names_locks = match t.get(j + 3) {
@@ -610,7 +610,7 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
         &["rizzdb-core"],
         &["rizzdb-model", "rizzdb-seed"],
     ),
-    ("rizzdb-base", &["rizzdb-core", "rizzdb-log"], &[]),
+    ("rizzdb-sync", &["rizzdb-core", "rizzdb-log"], &[]),
     (
         "rizzdb-lsm",
         &["rizzdb-core", "rizzdb-log"],
@@ -618,13 +618,13 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
     ),
     (
         "rizzdb-index",
-        &["rizzdb-base", "rizzdb-core", "rizzdb-log"],
+        &["rizzdb-sync", "rizzdb-core", "rizzdb-log"],
         &["rizzdb-seed"],
     ),
     (
         "rizzdb-txn",
         &[
-            "rizzdb-base",
+            "rizzdb-sync",
             "rizzdb-core",
             "rizzdb-index",
             "rizzdb-log",
@@ -680,14 +680,14 @@ fn is_workspace_crate(name: &str) -> bool {
 
 /// ADR-0041: a dependency edge `from -> to (kind)` against the workspace DAG. Every
 /// workspace-to-workspace (and workspace-to-experimental) edge is allow-listed in [`WORKSPACE_DAG`]
-/// (a crate's dev edge to itself is excepted), and `rizzdb-base` / `rizzdb-index` also allow-list
+/// (a crate's dev edge to itself is excepted), and `rizzdb-sync` / `rizzdb-index` also allow-list
 /// their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 4] = ["rizzdb-core", "rizzdb-log", "loom", "shuttle"];
     const INDEX_OUT: [&str; 5] = [
         "rizzdb-core",
         "rizzdb-log",
-        "rizzdb-base",
+        "rizzdb-sync",
         "roaring",
         "loom",
     ];
@@ -695,7 +695,7 @@ pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     if from == to && kind == "dev" {
         return false;
     }
-    if from == "rizzdb-base" {
+    if from == "rizzdb-sync" {
         return !BASE_OUT.contains(&to);
     }
     if from == "rizzdb-index" {
@@ -824,7 +824,7 @@ fn is_ctor_suffix(t: &[Tok], pos: usize) -> bool {
 
 /// ADR-0019: raw `std::sync::{Mutex, RwLock}` constructors and any `std::sync::RwLock` type in
 /// engine production code without a `// lock: <rank or justification>` marker (prefer
-/// `rizzdb_base::sync` or `locks::ranked` and document every raw `std::sync` lock explicitly).
+/// `rizzdb_sync::sync` or `locks::ranked` and document every raw `std::sync` lock explicitly).
 pub(crate) fn std_locks(src: &Source) -> BTreeSet<usize> {
     let t = &src.toks;
     let (imports_mutex, imports_rwlock) = std_sync_imports(src);
@@ -1410,9 +1410,9 @@ impl<'a> Lint<'a> {
         }
         if !edges
             .iter()
-            .any(|(f, t, k)| f == "rizzdb-txn" && t == "rizzdb-base" && k == "normal")
+            .any(|(f, t, k)| f == "rizzdb-txn" && t == "rizzdb-sync" && k == "normal")
         {
-            return Err("cargo metadata lists no edge rizzdb-txn -> rizzdb-base".into());
+            return Err("cargo metadata lists no edge rizzdb-txn -> rizzdb-sync".into());
         }
         let bad: Vec<String> = edges
             .iter()
@@ -1440,14 +1440,14 @@ impl<'a> Lint<'a> {
             if src
                 .lines
                 .iter()
-                .any(|l| has_word(l, "rizzdb-base", "-") || has_word(l, "rizzdb-index", "-"))
+                .any(|l| has_word(l, "rizzdb-sync", "-") || has_word(l, "rizzdb-index", "-"))
             {
                 outside.push(src.rel);
             }
         }
         if !outside.is_empty() {
             return Err(format!(
-                "a manifest outside the workspace's members names rizzdb-base or rizzdb-index:\n{}",
+                "a manifest outside the workspace's members names rizzdb-sync or rizzdb-index:\n{}",
                 outside.join("\n")
             ));
         }
@@ -1564,7 +1564,7 @@ impl Lint<'_> {
 
     /// ADR-0019: every raw `std::sync::{Mutex, RwLock}` constructor and every `std::sync::RwLock`
     /// type in engine production code must carry an explicit `// lock: <rank or justification>`
-    /// marker (prefer `rizzdb_base::sync` or `locks::ranked`).
+    /// marker (prefer `rizzdb_sync::sync` or `locks::ranked`).
     fn std_locks(&self) -> Res<()> {
         let fixture = self.fixture("std-locks", &["locks/std_locks.rs"], &std_locks)?;
         let mut dirs = Vec::new();
@@ -1784,12 +1784,12 @@ mod tests {
     #[test]
     fn lock_reexports_are_exact() {
         let check = |rel: &str, text: &str| lock_reexports(&Source::from_rust(rel, text).unwrap());
-        let six = "pub use rizzdb_base::locks::{\n    BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND, rank};";
+        let six = "pub use rizzdb_sync::locks::{\n    BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND, rank};";
         assert_eq!(check("crates/rizzdb-txn/src/locks.rs", six), (vec![], true));
         assert_eq!(
             check(
                 "crates/rizzdb-txn/src/lib.rs",
-                "pub use rizzdb_base::locks::WaitHistogram;"
+                "pub use rizzdb_sync::locks::WaitHistogram;"
             ),
             (vec![], true)
         );
@@ -1798,7 +1798,7 @@ mod tests {
         assert_eq!(
             check(
                 "crates/rizzdb-txn/src/lib.rs",
-                "pub use rizzdb_base::locks::{WaitHistogram, Timed};"
+                "pub use rizzdb_sync::locks::{WaitHistogram, Timed};"
             )
             .0
             .len(),
@@ -1807,7 +1807,7 @@ mod tests {
         assert_eq!(
             check(
                 "crates/rizzdb-txn/src/lib.rs",
-                "pub use ::rizzdb_base::{locks, x};"
+                "pub use ::rizzdb_sync::{locks, x};"
             )
             .0
             .len(),
@@ -1817,7 +1817,7 @@ mod tests {
         assert_eq!(
             check(
                 "crates/rizzdb-txn/src/lib.rs",
-                "pub use rizzdb_base::section::X; use rizzdb_base::locks::Y;"
+                "pub use rizzdb_sync::section::X; use rizzdb_sync::locks::Y;"
             ),
             (vec![], false)
         );
@@ -1825,8 +1825,8 @@ mod tests {
 
     #[test]
     fn words_have_boundaries() {
-        assert!(has_word("a rizzdb-base b", "rizzdb-base", "-"));
-        assert!(!has_word("rizzdb-base-x", "rizzdb-base", "-"));
+        assert!(has_word("a rizzdb-sync b", "rizzdb-sync", "-"));
+        assert!(!has_word("rizzdb-sync-x", "rizzdb-sync", "-"));
         assert!(!has_word("my_unsafe", "unsafe", ""));
         assert!(has_word("x(unsafe)", "unsafe", ""));
     }

@@ -11,8 +11,8 @@ use crate::authority::{
 };
 use crate::catalog::{GcStats, PruneStep};
 use crate::table::Gc;
-use rizzdb_base::locks::{LockClass, WORK_BOUND};
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::locks::{LockClass, WORK_BOUND};
+use rizzdb_sync::sync::Ordering;
 
 use super::LsmAuthority;
 
@@ -287,7 +287,7 @@ impl LsmAuthority {
     /// **Tests:** the retained log's cap.
     #[cfg(all(test, not(loom)))]
     pub(crate) fn with_retained_cap(self, cap: usize) -> Self {
-        *rizzdb_base::sync::lock(&self.retained) = RetainedLog::new(cap);
+        *rizzdb_sync::sync::lock(&self.retained) = RetainedLog::new(cap);
         self
     }
 }
@@ -399,6 +399,6 @@ impl Gc for LsmAuthority {
 impl LsmAuthority {
     /// Retained-log entries (tests).
     pub(crate) fn retained_len(&self) -> usize {
-        rizzdb_base::sync::lock(&self.retained).len()
+        rizzdb_sync::sync::lock(&self.retained).len()
     }
 }

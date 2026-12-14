@@ -14,8 +14,8 @@ use crate::authority::{
     CheckpointTicket, ComponentEdit, ComponentFiles, TableComponent, lock_manifest,
 };
 use crate::table::DurableComponent;
-use rizzdb_base::locks::{LockClass, LockStats, WORK_BOUND, rank};
-use rizzdb_base::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
+use rizzdb_sync::locks::{LockClass, LockStats, WORK_BOUND, rank};
+use rizzdb_sync::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
 use super::{
     FlushState, Frozen, Handle, LsmAuthority, LsmConfig, LsmEnv, LsmRoot, MemRoot, MemWriter,
@@ -114,7 +114,7 @@ impl LsmAuthority {
         Self {
             def,
             // lock: leaf (LSM schema snapshot)
-            schema: rizzdb_base::sync::EngineMutex::new(schema),
+            schema: rizzdb_sync::sync::EngineMutex::new(schema),
             // The definition a table opens with is the catalog's at `checkpoint_ts`: its drops
             // are in a durable system file (code review of items 2b and 3, finding 3).
             durable_through: AtomicU64::new(durable_through),
@@ -133,14 +133,14 @@ impl LsmAuthority {
             writer: Mutex::new(writer),
             retained: Mutex::new(RetainedLog::new(RETAINED_CAP)),
             // lock: leaf (LSM durability watermarks)
-            durability: rizzdb_base::sync::EngineMutex::new(Durability {
+            durability: rizzdb_sync::sync::EngineMutex::new(Durability {
                 component,
                 ..Durability::default()
             }),
             // lock: rank::MAINTENANCE (LSM flush serializer)
-            flush: rizzdb_base::sync::EngineMutex::new(FlushState::default()),
+            flush: rizzdb_sync::sync::EngineMutex::new(FlushState::default()),
             // lock: leaf (per-tree compaction mutex map)
-            compaction: rizzdb_base::sync::EngineMutex::default(),
+            compaction: rizzdb_sync::sync::EngineMutex::default(),
             next_token: AtomicU64::new(1),
             replay_wal: AtomicU64::new(0),
             storage: AtomicBool::new(false),
@@ -148,18 +148,18 @@ impl LsmAuthority {
             compactions: AtomicU64::new(0),
             spills_skipped: AtomicU64::new(0),
             #[cfg(feature = "testing")]
-            install_hook: rizzdb_base::sync::EngineMutex::new(None),
+            install_hook: rizzdb_sync::sync::EngineMutex::new(None),
             #[cfg(feature = "testing")]
-            flush_hook: rizzdb_base::sync::EngineMutex::new(None),
+            flush_hook: rizzdb_sync::sync::EngineMutex::new(None),
             // lock: leaf (per-tree corruption map)
-            corrupt: rizzdb_base::sync::EngineMutex::default(),
+            corrupt: rizzdb_sync::sync::EngineMutex::default(),
             // lock: leaf (index tree states map)
-            index_states: rizzdb_base::sync::EngineMutex::new(index_states),
+            index_states: rizzdb_sync::sync::EngineMutex::new(index_states),
             // lock: leaf (completed index tree set)
-            complete: rizzdb_base::sync::EngineMutex::default(),
+            complete: rizzdb_sync::sync::EngineMutex::default(),
             any_corrupt: AtomicBool::new(false),
             // lock: leaf (idle flush marks)
-            flush_marks: rizzdb_base::sync::EngineMutex::default(),
+            flush_marks: rizzdb_sync::sync::EngineMutex::default(),
             task_dead: AtomicBool::new(false),
             storage_news: AtomicBool::new(false),
             row_cache,
@@ -239,7 +239,7 @@ impl LsmAuthority {
     }
 
     pub(super) fn allocate(
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<FileId> {
         let (mut m, _rank) = lock_manifest(manifest);
         m.allocate()
@@ -255,7 +255,7 @@ impl LsmAuthority {
     /// are retired (their handles' drop, or explicitly before they were opened).
     pub(super) fn install_flush(
         &self,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         f: &Frozen,
         mut out: FlushOutput,
         files: &[FileId],
@@ -423,7 +423,7 @@ impl LsmAuthority {
     /// front of level 0) outside `install`, remove the frozen memtable `remove` of a step-4
     /// flush, swap in O(1).
     pub(super) fn installed_locked(&self, entry: &LsmEntry, fresh: &[Handle], remove: Option<u64>) {
-        rizzdb_base::locks::assert_held(rank::MANIFEST, "LsmAuthority::installed_locked");
+        rizzdb_sync::locks::assert_held(rank::MANIFEST, "LsmAuthority::installed_locked");
         let named: HashSet<FileId> = entry.runs().map(|r| r.file.id).collect();
         // Everything here runs under the manifest mutex, which every change of `uninstalled`
         // and `component` holds (flush step 0 included), so the list read now is the list
@@ -605,7 +605,7 @@ impl DurableComponent for LsmAuthority {
         files.before_read();
         let manifest = files.manifest();
         let c = ticket.ts;
-        let _rank = rizzdb_base::locks::ranked(rank::MAINTENANCE);
+        let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
         let mut state = std_lock(&self.flush);
         // Frozen memtables at or below `C`, oldest first, each with its own install.
         loop {
@@ -779,7 +779,7 @@ impl LsmAuthority {
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn crate::Executor>,
         max_key_buf_bytes: Option<usize>,
@@ -1215,7 +1215,7 @@ struct BulkKeySorter<'a> {
     keys_opts: rizzdb_lsm::RunOptions,
     target_run_bytes: u64,
     key_buf_cap: usize,
-    manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
+    manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
     retire_queue: &'a rizzdb_log::checkpoint::RetireQueue,
     spill_files: &'a mut Vec<FileId>,
     cancel: Option<&'a dyn Fn() -> Result<()>>,
@@ -1236,7 +1236,7 @@ impl<'a> BulkKeySorter<'a> {
         keys_opts: rizzdb_lsm::RunOptions,
         target_run_bytes: u64,
         key_buf_cap: usize,
-        manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
         retire_queue: &'a rizzdb_log::checkpoint::RetireQueue,
         spill_files: &'a mut Vec<FileId>,
         cancel: Option<&'a dyn Fn() -> Result<()>>,

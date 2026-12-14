@@ -970,7 +970,7 @@ fn two_position_files_and_their_rules() {
     );
     assert_eq!(loaded.positions[1].values.len(), 2);
     let shared = || {
-        rizzdb_base::sync::Arc::new(crate::shared::IndexShared::new(
+        rizzdb_sync::sync::Arc::new(crate::shared::IndexShared::new(
             expect.def.clone(),
             vec![Value::Null, Value::Null],
         ))

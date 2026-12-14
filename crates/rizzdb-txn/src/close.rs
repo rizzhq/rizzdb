@@ -23,8 +23,8 @@ use std::cell::RefCell;
 use rizzdb_core::{Error, Result};
 
 use crate::locks;
-use rizzdb_base::locks::{RankGuard, ranked};
-use rizzdb_base::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
+use rizzdb_sync::locks::{RankGuard, ranked};
+use rizzdb_sync::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
 
 /// Per engine whose gate this thread holds (its `CloseState`'s address), how many of its entry
 /// points the thread is inside; an engine with none has no entry. Short: a thread is inside at

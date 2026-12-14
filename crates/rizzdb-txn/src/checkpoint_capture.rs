@@ -17,9 +17,9 @@ use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_man
 use crate::{EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotRegistry, anatomy, locks};
 #[cfg(feature = "testing")]
 use crate::{SnapshotPin, Subscription};
-use rizzdb_base::locks::ranked;
-use rizzdb_base::sync::Ordering;
 use rizzdb_index::persist::{CapturedRep, RepCapture};
+use rizzdb_sync::locks::ranked;
+use rizzdb_sync::sync::Ordering;
 
 /// Which checkpoint a capture belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +184,7 @@ impl EngineInner {
         &self,
         kind: CheckpointKind,
     ) -> (Result<()>, Option<crate::Event>) {
-        rizzdb_base::locks::assert_held(locks::rank::CHECKPOINT_RUN, "checkpoint_holding_run");
+        rizzdb_sync::locks::assert_held(locks::rank::CHECKPOINT_RUN, "checkpoint_holding_run");
         let mark = self
             .checkpoint
             .checkpoint_wal_mark
@@ -543,7 +543,7 @@ pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 /// On an error the files this attempt created are retired, the previous manifest stays in
 /// force and no `RepPersist` changes.
 pub(crate) fn write_and_install(
-    manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     before_read: Option<&dyn Fn()>,
@@ -586,7 +586,7 @@ impl Drop for Attempt<'_> {
 /// [`write_and_install`] without the retirement on error; sets `installed` once the manifest
 /// is installed.
 fn install_capture(
-    manifest_mutex: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    manifest_mutex: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     files: &mut ComponentFiles<'_>,

@@ -184,7 +184,7 @@ fn fresh_image(e: &Engine, column: usize, ts: Timestamp, upto: u64) -> WriterIma
     let rows = crate::table::read_all(
         &*e.table(T).unwrap().reader,
         ts,
-        rizzdb_base::locks::WORK_BOUND,
+        rizzdb_sync::locks::WORK_BOUND,
     )
     .unwrap();
     let root = exact_root(
@@ -1016,7 +1016,7 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
         .collect();
     let authority = e.table(T).unwrap().reader.clone();
     // The fresh build by band (the test's own bound search).
-    let rows = crate::table::read_all(&*authority, ts, rizzdb_base::locks::WORK_BOUND).unwrap();
+    let rows = crate::table::read_all(&*authority, ts, rizzdb_sync::locks::WORK_BOUND).unwrap();
     let mut bitmaps: BTreeMap<Value, Vec<u64>> = BTreeMap::new();
     let mut latest = BTreeMap::new();
     for (id, r) in &rows {

@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use rizzdb_base::sync::Arc;
+use rizzdb_sync::sync::Arc;
 use roaring::RoaringBitmap;
 
 use super::disk::PostingList;

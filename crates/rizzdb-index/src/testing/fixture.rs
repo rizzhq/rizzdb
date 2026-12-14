@@ -58,8 +58,8 @@ pub fn index_def(i: IndexId) -> IndexDef {
 
 /// Index `i`'s shared state as the engine registers it (built without an engine; the engine
 /// tests pin that the two agree).
-pub fn shared(i: IndexId) -> rizzdb_base::sync::Arc<crate::shared::IndexShared> {
-    rizzdb_base::sync::Arc::new(crate::shared::IndexShared::new(
+pub fn shared(i: IndexId) -> rizzdb_sync::sync::Arc<crate::shared::IndexShared> {
+    rizzdb_sync::sync::Arc::new(crate::shared::IndexShared::new(
         index_def(i),
         vec![Value::Null],
     ))

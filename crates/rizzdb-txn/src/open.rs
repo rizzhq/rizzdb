@@ -16,7 +16,7 @@ use crate::{
     CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters, RowStorage,
     SnapshotRegistry, Table, anatomy, conflict, index, locks, lsm,
 };
-use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, RwLock};
+use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 
 /// A manifest component that does not match the catalog's storage of its table.
 pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {
@@ -319,8 +319,8 @@ impl EngineInner {
                 _clock_wake: clock_wake,
                 checkpoint_woken: AtomicBool::new(false),
                 spares_seen: AtomicU64::new(0),
-                gc_task: rizzdb_base::sync::Mutex::new(crate::retention::GcTaskState::default()),
-                errors: rizzdb_base::sync::Mutex::new(crate::events::ErrorMap::default()),
+                gc_task: rizzdb_sync::sync::Mutex::new(crate::retention::GcTaskState::default()),
+                errors: rizzdb_sync::sync::Mutex::new(crate::events::ErrorMap::default()),
                 coverage_clock_wake: None,
                 settle: crate::settle::SettleState::default(),
             },
@@ -337,12 +337,12 @@ impl EngineInner {
                 maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
                 // lock: leaf (commit priority condvar)
                 priority_gate: (
-                    rizzdb_base::sync::EngineMutex::new(()),
-                    rizzdb_base::sync::EngineCondvar::new(),
+                    rizzdb_sync::sync::EngineMutex::new(()),
+                    rizzdb_sync::sync::EngineCondvar::new(),
                 ),
                 bulk_gate: RwLock::new(()),
                 // lock: rank::COMMIT (CommitSection)
-                section: rizzdb_base::sync::EngineMutex::new(CommitSection {
+                section: rizzdb_sync::sync::EngineMutex::new(CommitSection {
                     durable,
                     conflicts: conflict::ConflictTable::default(),
                     subscriptions: Vec::new(),
@@ -363,9 +363,9 @@ impl EngineInner {
             },
             checkpoint: crate::Checkpoints {
                 // lock: rank::CHECKPOINT_RUN
-                checkpoint_run: rizzdb_base::sync::EngineMutex::new(()),
+                checkpoint_run: rizzdb_sync::sync::EngineMutex::new(()),
                 // lock: rank::MANIFEST
-                manifest: rizzdb_base::sync::EngineMutex::new(checkpointer),
+                manifest: rizzdb_sync::sync::EngineMutex::new(checkpointer),
                 checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "testing")]
                 capture_steps: std::sync::atomic::AtomicU64::new(0),
@@ -388,11 +388,11 @@ impl EngineInner {
                 version_horizon: AtomicU64::new(0),
                 registry: SnapshotRegistry::with_locks(locks.clone()),
                 // lock: rank::GC
-                gc: rizzdb_base::sync::EngineMutex::new(()),
+                gc: rizzdb_sync::sync::EngineMutex::new(()),
                 retention: RetentionCounters::default(),
                 next_txn_id: AtomicU64::new(next_txn),
             },
-            catalog: rizzdb_base::cell::RootCell::new(locks::LockClass::Catalog, catalog),
+            catalog: rizzdb_sync::cell::RootCell::new(locks::LockClass::Catalog, catalog),
             locks,
             recovery,
             lsm_env,

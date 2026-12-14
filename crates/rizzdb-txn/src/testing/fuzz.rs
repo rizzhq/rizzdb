@@ -824,7 +824,7 @@ fn try_decode_idx(bytes: &[u8], expects: &[IndexFileExpect]) -> bool {
         if read_index_file(&vfs, &names, &fref, expect).is_ok() {
             let defaults = vec![Value::Null; expect.data_types.len()];
             let shared =
-                rizzdb_base::sync::Arc::new(IndexShared::new(expect.def.clone(), defaults));
+                rizzdb_sync::sync::Arc::new(IndexShared::new(expect.def.clone(), defaults));
             let stats = Arc::new(IndexStats::default());
             if let Ok((writer, _)) =
                 LoadedIndexWriter::from_file(shared, stats, &vfs, &names, &fref, expect)
@@ -1465,7 +1465,7 @@ pub fn seed_corpus_idx() -> Vec<(&'static str, Vec<u8>)> {
         ("idx_banded", &expects[1]),
     ] {
         let defaults = vec![Value::Null; exp.data_types.len()];
-        let shared = rizzdb_base::sync::Arc::new(IndexShared::new(exp.def.clone(), defaults));
+        let shared = rizzdb_sync::sync::Arc::new(IndexShared::new(exp.def.clone(), defaults));
         let stats = Arc::new(IndexStats::default());
         let mut writer = IndexWriter::for_tests(
             shared,

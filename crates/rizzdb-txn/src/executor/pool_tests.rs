@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use rizzdb_base::clock::{MonoTime, SimClock};
+use rizzdb_sync::clock::{MonoTime, SimClock};
 
 use super::{PoolStats, WorkerPool};
 use crate::executor::{Executor, Step, TaskName};

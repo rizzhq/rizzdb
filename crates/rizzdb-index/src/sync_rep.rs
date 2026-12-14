@@ -21,9 +21,9 @@ use rizzdb_core::{Row, Timestamp};
 use rizzdb_log::Record;
 
 use crate::rep::{RepControl, RepId};
-use rizzdb_base::locks::{LockStats, WaitHistogram};
+use rizzdb_sync::locks::{LockStats, WaitHistogram};
 #[cfg(all(test, loom))]
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::sync::Ordering;
 
 /// The single writer of one attached synchronous representation (single-writer rule): it
 /// changes the representation's published state only under the commit mutex.
@@ -434,7 +434,7 @@ mod loom_tests {
 
     use super::*;
     use crate::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
-    use rizzdb_base::sync::{Arc, AtomicU64};
+    use rizzdb_sync::sync::{Arc, AtomicU64};
 
     const T: TableId = TableId::ZERO;
 

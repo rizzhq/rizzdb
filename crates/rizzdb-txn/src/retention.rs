@@ -5,7 +5,7 @@ use crate::clock::MonoTime;
 use crate::{
     EngineInner, GcStats, Horizons, PinAges, Revocation, Step, StorageTask, TaskName, locks,
 };
-use rizzdb_base::locks::ranked;
+use rizzdb_sync::locks::ranked;
 
 /// Retention metrics (ADR-0017; the engine has no logger, so over-budget is a flag and a
 /// counter).
@@ -78,7 +78,7 @@ impl EngineInner {
         let Some(executor) = &self.tasks.executor else {
             return;
         };
-        *rizzdb_base::sync::lock(&self.tasks.gc_task) = GcTaskState {
+        *rizzdb_sync::sync::lock(&self.tasks.gc_task) = GcTaskState {
             last_end: Some(self.clock().now()),
             seen: Some(self.gc_mark()),
         };
@@ -110,7 +110,7 @@ impl EngineInner {
             };
             let mark = self.gc_mark();
             let due = {
-                let state = rizzdb_base::sync::lock(&self.tasks.gc_task);
+                let state = rizzdb_sync::sync::lock(&self.tasks.gc_task);
                 if state.seen == Some(mark) {
                     return Step::Idle;
                 }
@@ -126,7 +126,7 @@ impl EngineInner {
             }
             self.gc_inner();
             let end = self.clock().now();
-            *rizzdb_base::sync::lock(&self.tasks.gc_task) = GcTaskState {
+            *rizzdb_sync::sync::lock(&self.tasks.gc_task) = GcTaskState {
                 last_end: Some(end),
                 seen: Some(mark),
             };

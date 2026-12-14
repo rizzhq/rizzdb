@@ -37,9 +37,9 @@ use crate::executor::Step;
 use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::table::{LsmStorage, Table};
 use crate::{EngineInner, locks};
-use rizzdb_base::locks::WaitHistogram;
-use rizzdb_base::locks::ranked;
-use rizzdb_base::sync::{Condvar, Mutex};
+use rizzdb_sync::locks::WaitHistogram;
+use rizzdb_sync::locks::ranked;
+use rizzdb_sync::sync::{Condvar, Mutex};
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
 
@@ -58,12 +58,12 @@ pub(crate) struct StorageProgress {
 impl StorageProgress {
     /// The current generation (read before checking a condition).
     pub fn generation(&self) -> u64 {
-        *rizzdb_base::sync::lock(&self.generation)
+        *rizzdb_sync::sync::lock(&self.generation)
     }
 
     /// Advances the generation and wakes every waiter.
     pub fn bump(&self) {
-        let mut g = rizzdb_base::sync::lock(&self.generation);
+        let mut g = rizzdb_sync::sync::lock(&self.generation);
         *g = g.wrapping_add(1);
         self.changed.notify_all();
     }
@@ -72,7 +72,7 @@ impl StorageProgress {
     /// time (under loom: until a bump). Returns `true` when the wait timed out without a
     /// generation bump.
     pub fn wait_unchanged(&self, seen: u64, slice: Duration) -> bool {
-        let g = rizzdb_base::sync::lock(&self.generation);
+        let g = rizzdb_sync::sync::lock(&self.generation);
         if *g != seen {
             return false;
         }
@@ -534,7 +534,7 @@ impl EngineInner {
     /// run outside `CommitSection` because shrinking caches acquires cache shard mutexes.
     pub(crate) fn reconcile_memory_budget(&self) {
         debug_assert!(
-            !rizzdb_base::locks::in_commit_section(),
+            !rizzdb_sync::locks::in_commit_section(),
             "reconcile_memory_budget must run outside CommitSection"
         );
         let idx_bytes = self
@@ -1498,7 +1498,7 @@ mod loom_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::StorageProgress;
-    use rizzdb_base::sync::{Arc, AtomicBool, Ordering};
+    use rizzdb_sync::sync::{Arc, AtomicBool, Ordering};
 
     fn stall_wakeup(with_generation: bool) {
         loom::model(move || {
@@ -1528,7 +1528,7 @@ mod loom_tests {
                     if !stalled.load(Ordering::Acquire) {
                         break;
                     }
-                    let g = rizzdb_base::sync::lock(&progress.generation);
+                    let g = rizzdb_sync::sync::lock(&progress.generation);
                     assert_eq!(*g, seen, "lost wake-up");
                     drop(progress.changed.wait(g).unwrap());
                 }

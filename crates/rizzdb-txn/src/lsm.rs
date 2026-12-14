@@ -50,13 +50,13 @@ use crate::authority::{Applied, ComponentEdit, ComponentFiles, TableComponent, l
 #[cfg(all(test, not(loom)))]
 use crate::table::{ApplySink, DurableComponent, Gc, Projection, TableProbe, TableReader};
 #[cfg(doc)]
-use rizzdb_base::locks::LockClass;
-use rizzdb_base::locks::LockStats;
+use rizzdb_sync::locks::LockClass;
+use rizzdb_sync::locks::LockStats;
 #[cfg(all(test, not(loom)))]
-use rizzdb_base::locks::WORK_BOUND;
+use rizzdb_sync::locks::WORK_BOUND;
 #[cfg(all(test, not(loom)))]
-use rizzdb_base::sync::Ordering;
-use rizzdb_base::sync::{AtomicBool, AtomicU64, Mutex};
+use rizzdb_sync::sync::Ordering;
+use rizzdb_sync::sync::{AtomicBool, AtomicU64, Mutex};
 
 pub(crate) mod publish;
 use publish::{Publisher, Sources, Tokened};
@@ -99,7 +99,7 @@ pub struct LsmAuthority {
     def: TableDef,
     /// The current schema snapshot (definition, row-tree format, memtable types);
     /// replaced by `schema_changed`, captured once by each job and by each frozen memtable.
-    schema: rizzdb_base::sync::EngineMutex<std::sync::Arc<SchemaSnapshot>>,
+    schema: rizzdb_sync::sync::EngineMutex<std::sync::Arc<SchemaSnapshot>>,
     /// The capture timestamp of the newest installed checkpoint (its system file
     /// holds the catalog through it): a schema snapshot whose `changed_at` is at most this is
     /// durable ("Durability of a schema change").
@@ -123,14 +123,14 @@ pub struct LsmAuthority {
     publisher: Publisher<MemRoot, Frozen, Version>,
     writer: Mutex<MemWriter>,
     retained: Mutex<RetainedLog>,
-    durability: rizzdb_base::sync::EngineMutex<Durability>,
-    flush: rizzdb_base::sync::EngineMutex<FlushState>,
+    durability: rizzdb_sync::sync::EngineMutex<Durability>,
+    flush: rizzdb_sync::sync::EngineMutex<FlushState>,
     /// Per tree, its compaction state (created at the tree's first compaction step; the
     /// registry mutex is held O(trees) to find or add one).
-    compaction: rizzdb_base::sync::EngineMutex<
+    compaction: rizzdb_sync::sync::EngineMutex<
         std::collections::BTreeMap<
             Tree,
-            std::sync::Arc<rizzdb_base::sync::EngineMutex<CompactionState>>,
+            std::sync::Arc<rizzdb_sync::sync::EngineMutex<CompactionState>>,
         >,
     >,
     next_token: AtomicU64,
@@ -146,22 +146,22 @@ pub struct LsmAuthority {
     spills_skipped: AtomicU64,
     /// Test hook run inside `installed` between the `Version` build and the swap.
     #[cfg(feature = "testing")]
-    install_hook: rizzdb_base::sync::EngineMutex<Option<InstallHook>>,
+    install_hook: rizzdb_sync::sync::EngineMutex<Option<InstallHook>>,
     /// Test hook run by a flush after its job finished, before its install takes the
     /// manifest mutex.
     #[cfg(feature = "testing")]
-    flush_hook: rizzdb_base::sync::EngineMutex<Option<InstallHook>>,
+    flush_hook: rizzdb_sync::sync::EngineMutex<Option<InstallHook>>,
     /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
     /// compaction stops and commits to the table fail fast in `admit_write`.
-    corrupt: rizzdb_base::sync::EngineMutex<std::collections::BTreeMap<Tree, Error>>,
+    corrupt: rizzdb_sync::sync::EngineMutex<std::collections::BTreeMap<Tree, Error>>,
     /// ADR-0029 decision 1: the table's ordered indexes attached to its storage,
     /// with their build state (every install lists them; a leaf mutex held O(indexes)).
-    index_states: rizzdb_base::sync::EngineMutex<
+    index_states: rizzdb_sync::sync::EngineMutex<
         std::collections::BTreeMap<rizzdb_core::IndexId, IndexTreeState>,
     >,
     /// ADR-0030 decision 4: the indexes whose completion flag is set
     /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
-    complete: rizzdb_base::sync::EngineMutex<
+    complete: rizzdb_sync::sync::EngineMutex<
         std::collections::BTreeMap<rizzdb_core::IndexId, rizzdb_core::Timestamp>,
     >,
     any_corrupt: AtomicBool,
@@ -170,7 +170,7 @@ pub struct LsmAuthority {
     /// write into a memtable needs no mark of its own: while its entry is in a memtable the
     /// traffic flag is set, and the flush that takes it out sets a later mark. In memory, so
     /// it resets at open. A leaf mutex.
-    flush_marks: rizzdb_base::sync::EngineMutex<IdleMarks>,
+    flush_marks: rizzdb_sync::sync::EngineMutex<IdleMarks>,
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
     task_dead: AtomicBool,
@@ -186,8 +186,8 @@ pub struct LsmAuthority {
 }
 
 fn std_lock<T>(
-    m: &rizzdb_base::sync::EngineMutex<T>,
-) -> rizzdb_base::sync::EngineMutexGuard<'_, T> {
+    m: &rizzdb_sync::sync::EngineMutex<T>,
+) -> rizzdb_sync::sync::EngineMutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

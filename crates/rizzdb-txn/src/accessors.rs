@@ -14,7 +14,7 @@ use crate::{
     EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges, PinKind, ReadTxn,
     SnapshotPin, SnapshotRegistry, Subscription, Txn,
 };
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::sync::Ordering;
 
 impl EngineInner {
     /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the

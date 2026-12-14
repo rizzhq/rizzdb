@@ -9,12 +9,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rizzdb-base.workspace = true
+rizzdb-sync.workspace = true
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
 roaring.workspace = true
 
-# Phase 29c (I3): the framework's loom models drive the loom switch (`rizzdb_base::sync`) and
+# Phase 29c (I3): the framework's loom models drive the loom switch (`rizzdb_sync::sync`) and
 # the injection flag's `loom::thread_local!`; the dev-dependency on itself below builds the
 # plain library under `--cfg loom` too.
 [target.'cfg(loom)'.dependencies]

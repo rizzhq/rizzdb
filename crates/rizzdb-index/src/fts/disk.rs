@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use rizzdb_base::sync::{Arc, Mutex, lock};
 use rizzdb_core::{Error, Result};
 use rizzdb_log::VfsReadFile;
+use rizzdb_sync::sync::{Arc, Mutex, lock};
 use roaring::RoaringBitmap;
 
 use super::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};

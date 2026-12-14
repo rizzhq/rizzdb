@@ -17,11 +17,11 @@
 
 use rizzdb_core::{IndexId, SnapshotInterval, Timestamp};
 
-use rizzdb_base::clock::{Clock, MonoTime};
-use rizzdb_base::locks::{LockClass, LockStats};
-use rizzdb_base::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use rizzdb_sync::clock::{Clock, MonoTime};
+use rizzdb_sync::locks::{LockClass, LockStats};
+use rizzdb_sync::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use rizzdb_base::cell::RootCell;
+use rizzdb_sync::cell::RootCell;
 
 /// An asynchronous representation, the unit of maintenance (one task per representation).
 /// Per ADR-0035 decision 4, bitmap indexes are the only synchronous representations.

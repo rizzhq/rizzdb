@@ -30,7 +30,7 @@ use crate::open::lsm_unsupported;
 use crate::ordered::ordered_of_table;
 use crate::table::Table;
 use crate::{EngineInner, RepId, RowStorage, index};
-use rizzdb_base::sync::{Ordering, write};
+use rizzdb_sync::sync::{Ordering, write};
 
 use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
 
@@ -1766,7 +1766,7 @@ impl<'e> Txn<'e> {
 
         let mut next_snap = (*section.catalog).clone();
         let mut created_lsm_tables: Vec<TableId> = Vec::new();
-        let mut new_bitmap_reps: Vec<(IndexId, rizzdb_base::sync::Arc<index::IndexShared>)> =
+        let mut new_bitmap_reps: Vec<(IndexId, rizzdb_sync::sync::Arc<index::IndexShared>)> =
             Vec::new();
         let mut dropped_indexes: Vec<IndexDef> = Vec::new();
         let mut pending_ordered_builds: Vec<(IndexDef, TableDef)> = Vec::new();
@@ -1774,13 +1774,13 @@ impl<'e> Txn<'e> {
             IndexId,
             TableId,
             Vec<ColumnId>,
-            rizzdb_base::sync::Arc<crate::fts::LiveFts>,
+            rizzdb_sync::sync::Arc<crate::fts::LiveFts>,
         )> = Vec::new();
         let mut pending_jbm_builds: Vec<(
             IndexId,
             TableId,
             ColumnId,
-            rizzdb_base::sync::Arc<crate::json_bitmap::LiveJsonBitmap>,
+            rizzdb_sync::sync::Arc<crate::json_bitmap::LiveJsonBitmap>,
         )> = Vec::new();
         let mut altered_existing_tables = false;
 
@@ -1891,7 +1891,7 @@ impl<'e> Txn<'e> {
                                 .collect();
                             new_bitmap_reps.push((
                                 idx_def.id,
-                                rizzdb_base::sync::Arc::new(index::IndexShared::new(
+                                rizzdb_sync::sync::Arc::new(index::IndexShared::new(
                                     idx_def.clone(),
                                     defaults,
                                 )),
@@ -2058,7 +2058,7 @@ impl<'e> Txn<'e> {
                 failures.insert(*failed_id, err.clone());
             }
             for (idx_id, shared) in &new_bitmap_reps {
-                rep_map.insert(*idx_id, rizzdb_base::sync::Arc::clone(shared));
+                rep_map.insert(*idx_id, rizzdb_sync::sync::Arc::clone(shared));
             }
         }
         section.publish(&cat_record, &[]);

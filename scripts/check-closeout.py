@@ -55,7 +55,7 @@ DIFFERENTIAL_CRATES = (
 )
 
 PER_CRATE_CHECKS = (
-    "rizzdb-base",
+    "rizzdb-sync",
     "rizzdb-index",
     "rizzdb-log",
     "rizzdb-lsm",

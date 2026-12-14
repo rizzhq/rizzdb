@@ -1,5 +1,5 @@
 //! Loom models of the engine's close (ADR-0039 decision 3), driving the real [`CloseState`]
-//! (the `closed` flag and the storage gate) through the `rizzdb_base::sync` shims. The WAL and
+//! (the `closed` flag and the storage gate) through the `rizzdb_sync::sync` shims. The WAL and
 //! the storage are modelled by one log of events under a loom mutex that stands for the commit
 //! section; `Engine::drop` by `close()`, the join of the tasks and the seal in that section.
 //!
@@ -16,7 +16,7 @@
 use rizzdb_core::{Error, Result};
 
 use super::CloseState;
-use rizzdb_base::sync::{Arc, AtomicBool, Mutex, Ordering, lock};
+use rizzdb_sync::sync::{Arc, AtomicBool, Mutex, Ordering, lock};
 
 /// What the modelled engine did, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +80,7 @@ fn position(log: &[Event], e: Event) -> Option<usize> {
 
 #[test]
 fn loom_close_races_commit() {
-    rizzdb_base::sync::check_model("close_races_commit", 4, || {
+    rizzdb_sync::sync::check_model("close_races_commit", 4, || {
         let model = Arc::new(Model::new());
         let m = model.clone();
         let committer = loom::thread::spawn(move || m.commit());
@@ -115,7 +115,7 @@ fn loom_close_races_commit() {
 
 #[test]
 fn loom_close_races_task_entry() {
-    rizzdb_base::sync::check_model("close_races_task_entry", 4, || {
+    rizzdb_sync::sync::check_model("close_races_task_entry", 4, || {
         let model = Arc::new(Model::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (m, s) = (model.clone(), stop.clone());
@@ -159,7 +159,7 @@ fn loom_backup_hold_races_cleanup_and_close() {
 
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(2);
-    rizzdb_base::sync::check_builder("backup_hold_races_cleanup_and_close", builder, 4, || {
+    rizzdb_sync::sync::check_builder("backup_hold_races_cleanup_and_close", builder, 4, || {
         let sim = SimVfs::new(19);
         let vfs: std::sync::Arc<dyn Vfs> = std::sync::Arc::new(sim.clone());
         let ckpt = bootstrap(std::sync::Arc::clone(&vfs)).unwrap();
@@ -188,7 +188,7 @@ fn loom_backup_hold_races_cleanup_and_close() {
                 return;
             };
             {
-                let mut guard: rizzdb_base::sync::MutexGuard<'_, Checkpointer> = lock(&mm);
+                let mut guard: rizzdb_sync::sync::MutexGuard<'_, Checkpointer> = lock(&mm);
                 let next_id = guard.allocate().unwrap();
                 let sys = write_system_file(
                     vm.as_ref(),

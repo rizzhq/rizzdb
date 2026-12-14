@@ -20,7 +20,7 @@ use rizzdb_lsm::{
 
 use crate::authority::assert_outside_commit_section;
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange, TableReader};
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::sync::Ordering;
 
 use super::{LsmAuthority, LsmRoot, std_lock};
 
@@ -1192,7 +1192,7 @@ fn walk_rows(
 /// One-pass whole-row scan over an LSM row tree reading blocks outside the cache and checking
 /// pushed [`ValueRange`] predicates on projected slots before decoding non-matching rows.
 struct LsmFilteredRowScan<'a> {
-    _root: rizzdb_base::sync::Arc<LsmRoot>,
+    _root: rizzdb_sync::sync::Arc<LsmRoot>,
     cursor: MergeCursor,
     ts: Timestamp,
     table_id: rizzdb_core::TableId,
@@ -1321,7 +1321,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
 /// cursor for the read's life, so a stream keeps its position (and the root's runs) between
 /// chunks instead of loading a root and seeking a new cursor per chunk.
 struct LsmRowScan<'a> {
-    _root: rizzdb_base::sync::Arc<LsmRoot>,
+    _root: rizzdb_sync::sync::Arc<LsmRoot>,
     cursor: MergeCursor,
     /// The key read past the previous chunk's end.
     pending: Option<rizzdb_lsm::KeyVersion>,

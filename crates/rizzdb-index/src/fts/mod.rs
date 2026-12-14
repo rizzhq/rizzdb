@@ -26,9 +26,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc as StdArc;
 
-use rizzdb_base::sync::{Arc, Mutex};
 use rizzdb_core::{Error, Result};
 use rizzdb_log::VfsReadFile;
+use rizzdb_sync::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 
 /// Immutable shared term key for in-memory FTS deltas and their per-doc forward index.

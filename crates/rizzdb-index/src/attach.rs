@@ -9,8 +9,8 @@ use rizzdb_core::Timestamp;
 use rizzdb_log::Record;
 
 use crate::sync_rep::{SyncReps, SyncStats, SyncWriter};
-use rizzdb_base::locks::LockStats;
-use rizzdb_base::stream::Subscription;
+use rizzdb_sync::locks::LockStats;
+use rizzdb_sync::stream::Subscription;
 
 /// Fallible form of [`catch_up`]: applies `records` (the next ones after `applied`, in commit
 /// order) to a private writer and advances `applied`, returning `Err` if a representation limit
@@ -18,7 +18,7 @@ use rizzdb_base::stream::Subscription;
 pub fn try_catch_up(
     writer: &mut dyn SyncWriter,
     applied: &mut Timestamp,
-    records: &[std::sync::Arc<rizzdb_base::stream::Published>],
+    records: &[std::sync::Arc<rizzdb_sync::stream::Published>],
 ) -> rizzdb_core::Result<()> {
     for record in records {
         let ts = record.commit_ts();
@@ -41,7 +41,7 @@ pub fn try_catch_up(
 pub fn catch_up(
     writer: &mut dyn SyncWriter,
     applied: &mut Timestamp,
-    records: &[std::sync::Arc<rizzdb_base::stream::Published>],
+    records: &[std::sync::Arc<rizzdb_sync::stream::Published>],
 ) {
     try_catch_up(writer, applied, records)
         .unwrap_or_else(|e| panic!("private catch_up failed: {e}"));
@@ -185,9 +185,9 @@ mod loom_tests {
     use crate::rep::{RepId, Root};
     use crate::sync_rep::{SyncReps, SyncStats, SyncWriter};
     use crate::testing::{Log, LogShared, LogWriter, shared};
-    use rizzdb_base::locks::LockStats;
-    use rizzdb_base::stream::Subscription;
-    use rizzdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
+    use rizzdb_sync::locks::LockStats;
+    use rizzdb_sync::stream::Subscription;
+    use rizzdb_sync::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
     const T: TableId = TableId::ZERO;
 
@@ -239,7 +239,7 @@ mod loom_tests {
                 &LockStats::default(),
                 &SyncStats::default(),
             );
-            rizzdb_base::stream::publish_to(&mut section.subscriptions, &record, &images);
+            rizzdb_sync::stream::publish_to(&mut section.subscriptions, &record, &images);
             self.visible.store(ts, Ordering::Release);
         }
     }
@@ -349,7 +349,7 @@ mod loom_tests {
         let mut applied = Timestamp::ZERO;
         let records: Vec<_> = (1..=last)
             .map(|t| {
-                std::sync::Arc::new(rizzdb_base::stream::Published::without_patches(record(t)))
+                std::sync::Arc::new(rizzdb_sync::stream::Published::without_patches(record(t)))
             })
             .collect();
         catch_up(&mut w, &mut applied, &records);
@@ -381,7 +381,7 @@ mod loom_tests {
             &mut w,
             &mut applied,
             &[std::sync::Arc::new(
-                rizzdb_base::stream::Published::without_patches(record(3)),
+                rizzdb_sync::stream::Published::without_patches(record(3)),
             )],
         );
         Arc::new(Root::Live(Log {

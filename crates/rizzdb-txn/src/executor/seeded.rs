@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rizzdb_base::clock::{Clock, MonoTime};
+use rizzdb_sync::clock::{Clock, MonoTime};
 
 use super::{Executor, Step, TaskHandle, TaskName, panic_message};
 
@@ -298,7 +298,7 @@ impl Executor for SeededExecutor {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use rizzdb_base::clock::SimClock;
+    use rizzdb_sync::clock::SimClock;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A task that makes `n` steps of progress, then idles; it logs its tag at every step.

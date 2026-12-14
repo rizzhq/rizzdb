@@ -8,9 +8,9 @@ use rizzdb_core::{IndexId, Result, RowId, Timestamp};
 use crate::EngineInner;
 use crate::handover::SyncBuild;
 use crate::repr::RepId;
-use rizzdb_base::sync::{Arc, Ordering, RwLock, read};
 use rizzdb_index::rep::{Lifecycle, RepControl, Root};
 use rizzdb_index::sync_rep::{Episode, SyncWriter};
+use rizzdb_sync::sync::{Arc, Ordering, RwLock, read};
 
 #[cfg(feature = "testing")]
 use super::{BatchHook, compare_with_fresh};
@@ -143,7 +143,7 @@ impl EngineInner {
         from_gc: bool,
         between: &mut dyn FnMut(),
     ) -> bool {
-        rizzdb_base::locks::assert_held(
+        rizzdb_sync::locks::assert_held(
             crate::locks::rank::MAINTENANCE,
             "EngineInner::maybe_shed_dirty_index",
         );
@@ -207,7 +207,7 @@ impl EngineInner {
     /// bounded dirty-set shedding up to `visible_ts` if `dirty_bytes` still exceeds
     /// `max_index_dirty_bytes`. Returns whether it made progress.
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
-        rizzdb_base::locks::assert_held(
+        rizzdb_sync::locks::assert_held(
             crate::locks::rank::MAINTENANCE,
             "EngineInner::maintain_index",
         );
@@ -276,7 +276,7 @@ impl EngineInner {
                     continue;
                 }
             };
-            let _rank = rizzdb_base::locks::ranked(crate::locks::rank::MAINTENANCE);
+            let _rank = rizzdb_sync::locks::ranked(crate::locks::rank::MAINTENANCE);
             self.prune_index(&shared, horizon, &mut std::thread::yield_now);
             self.maybe_shed_dirty_index(&shared, true, &mut std::thread::yield_now);
         }

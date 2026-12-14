@@ -13,8 +13,8 @@ use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 use crate::rep::{Lifecycle, RepControl, RepId, Root};
 use crate::sync_rep::{Retired, SyncWriter, injection_point};
-use rizzdb_base::locks::LockStats;
-use rizzdb_base::sync::Arc;
+use rizzdb_sync::locks::LockStats;
+use rizzdb_sync::sync::Arc;
 
 use crate::codes::{LatestValues, ValueCodes};
 use crate::root::{IndexRoot, insert_bit, position_mut, remove_bit};

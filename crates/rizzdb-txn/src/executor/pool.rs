@@ -19,7 +19,7 @@
 //! - The lock is a leaf: no step runs and nothing else is locked under it, and the engine takes
 //!   it with none of its own locks held.
 //!
-//! The pool's mutex and condition variables go through the loom switch (`rizzdb_base::sync`):
+//! The pool's mutex and condition variables go through the loom switch (`rizzdb_sync::sync`):
 //! the loom model (`pool_loom.rs`) runs this code with two workers.
 
 // The pool is the only engine code that spawns threads (ADR-0011 as amended by ADR-0042).
@@ -29,8 +29,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::time::Duration;
 
-use rizzdb_base::clock::{Clock, MonoTime, SystemClock};
-use rizzdb_base::sync::{Condvar, Mutex, MutexGuard, lock};
+use rizzdb_sync::clock::{Clock, MonoTime, SystemClock};
+use rizzdb_sync::sync::{Condvar, Mutex, MutexGuard, lock};
 
 use super::{Executor, Step, TaskHandle, TaskName, panic_message};
 

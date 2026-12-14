@@ -49,7 +49,7 @@ flowchart TB
 
     subgraph Subsystems["Storage, Concurrency & Indexes"]
         lsm["rizzdb-lsm — row & column runs, encodings, compaction"]
-        base["rizzdb-base — sync/loom, lock ranks, Clock, root cells"]
+        sync["rizzdb-sync — sync/loom, lock ranks, Clock, root cells"]
         index["rizzdb-index — ordered, bitmap, FTS, JSON bitmap"]
     end
 
@@ -63,13 +63,13 @@ flowchart TB
     query --> txn
     sql --> core
     txn --> lsm
-    txn --> base
+    txn --> sync
     txn --> index
     txn --> log
-    index --> base
+    index --> sync
     index --> log
     lsm --> log
-    base --> log
+    sync --> log
     log --> core
 ```
 
@@ -77,7 +77,7 @@ flowchart TB
 | --- | --- | --- |
 | `crates/rizzdb-core` | Identifiers (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), data types, values, schemas, key encoding, columnar `Batch`/`ResultBatch`, JSON helpers, errors, cooperative cancel hook. | Zero internal crate dependencies. |
 | `crates/rizzdb-log` | `Vfs` / `StdVfs` / `SimVfs`, CRC-32C checksums, logical WAL writer/reader, manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. | Depends only on `rizzdb-core`. |
-| `crates/rizzdb-base` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-txn` and `rizzdb-index`. |
+| `crates/rizzdb-sync` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-txn` and `rizzdb-index`. |
 | `crates/rizzdb-lsm` | Immutable run-file formats (row, key, ordered-index, columnar), typed column encodings, LZ4/FSST compression, Bloom filters, `BlockCache`, bounded `RunFiles` cache, delta memtable, `KeyLog`, flush and leveled compaction logic. | Stateless with respect to transactions and locks; depends on `rizzdb-core`, `rizzdb-log`. |
 | `crates/rizzdb-index` | Secondary index data structures: persistent roaring-bitmap maps (`pmap`/`pbitmap`), facet set algebra, ordered-index key encoding, inverted FTS index, dynamic JSON path bitmap index, `.idx` persistence, synchronous representation framework. | No dependency on `rizzdb-lsm` or engine types; depended on only by `rizzdb-txn`. |
 | `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, per-table authorities, background maintenance & `Executor`, online backup, direct-run bulk load, FTS/JSON-bitmap store lifecycles. | Owns publication, locks, pins, and horizons across storage and index crates. |
@@ -167,7 +167,7 @@ touches the WAL or published catalog until commit
 
 ### Concurrency & Lock Hierarchy
 
-All engine locks follow a strict rank order checked in debug builds (`rizzdb_base::locks::rank`,
+All engine locks follow a strict rank order checked in debug builds (`rizzdb_sync::locks::rank`,
 [ADR-0019](adr/0019-lock-hold-invariant.md),
 [ADR-0041](adr/0041-foundation-crate-and-index-crate.md)):
 

@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rizzdb_base::sync::Ordering;
 use rizzdb_core::{ConflictTarget, Error, Key, Result, Row, RowId, TableId, Timestamp, Value};
 use rizzdb_index::ordered::OrderedIx;
 use rizzdb_log::recovery::OwnedPrev;
 use rizzdb_log::{CommitRecord, MutationOp, Record, RowMutation};
+use rizzdb_sync::sync::Ordering;
 
 use super::{CommitTrace, Txn, TxnKind, WriteOp, prune_then_check_liveness};
 #[cfg(doc)]
@@ -102,7 +102,7 @@ impl<'e> Txn<'e> {
     /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
     fn cross_check(&self, keys: &[Option<Key>]) -> CrossCheck {
         // Authority reads are allowed here, and report no work.
-        let _cross_check = rizzdb_base::locks::enter_cross_check();
+        let _cross_check = rizzdb_sync::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
         let authorities: BTreeMap<TableId, Arc<Table>> = self
             .writes

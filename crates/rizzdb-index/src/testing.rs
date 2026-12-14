@@ -17,8 +17,8 @@ use rizzdb_log::{MutationOp, Record};
 
 use crate::rep::{HasLower, RepControl, RepId, RepShared, Root};
 use crate::sync_rep::{INJECTED_PANIC, Retired, SyncWriter, injection_point};
-use rizzdb_base::locks::{LockClass, LockStats};
-use rizzdb_base::sync::Arc;
+use rizzdb_sync::locks::{LockClass, LockStats};
+use rizzdb_sync::sync::Arc;
 
 /// A published log root: the table's rows (column 0) at `lower`, then every mutation
 /// above it as `(commit_ts, row sequence, value or None for a delete)`.

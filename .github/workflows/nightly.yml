@@ -112,7 +112,7 @@ jobs:
       # unify away (`rizzdb-log` with `testing`, engine crates above it without).
       - name: single-crate checks
         run: |
-          for p in rizzdb-base rizzdb-index rizzdb-log rizzdb-lsm rizzdb-txn rizzdb-model; do
+          for p in rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-txn rizzdb-model; do
             cargo check -p "$p" --all-targets
           done
 

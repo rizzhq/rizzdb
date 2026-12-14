@@ -12,11 +12,11 @@ mod synchronous {
 
     use crate::repr::RepId;
     use crate::{Engine, EngineConfig, EngineInner};
-    use rizzdb_base::locks::in_commit_section;
-    use rizzdb_base::sync::Ordering;
     use rizzdb_index::rep::{Lifecycle, Root};
     use rizzdb_index::sync_rep::SyncWriter;
     use rizzdb_index::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
+    use rizzdb_sync::locks::in_commit_section;
+    use rizzdb_sync::sync::Ordering;
 
     const A: TableId = TableId::ZERO;
     const B: TableId = TableId::new(1);
