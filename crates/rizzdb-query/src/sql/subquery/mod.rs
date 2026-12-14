@@ -84,7 +84,7 @@ mod correlated;
 mod decorrelate;
 mod virtual_reader;
 
-use correlated::{table_ref_qualifier, try_exec_correlated};
+use correlated::try_exec_correlated;
 use virtual_reader::VirtualReader;
 
 /// Materializes all CTEs, derived tables, and expression subqueries in `select` against `reader`
@@ -337,51 +337,33 @@ fn exec_union_in_virtual<R: Reader>(
             }
             local_ctes.insert(cte.name.clone(), cols);
         }
-        let mut scope_cols: Vec<(String, String)> = Vec::new();
-        let mut scope_shadow: Vec<bool> = Vec::new();
-        let add_tr = |tr: &TableRef,
-                      natural: bool,
-                      scope_cols: &mut Vec<(String, String)>,
-                      scope_shadow: &mut Vec<bool>|
-         -> bool {
-            let qual = tr.alias.clone().unwrap_or_else(|| {
-                tr.name
-                    .rsplit_once('.')
-                    .map_or_else(|| tr.name.clone(), |(_, bare)| bare.to_owned())
-            });
-            let Some(col_names) = resolve_table_ref_col_names(vr, tr, &local_ctes, depth + 1)
-            else {
-                return false;
-            };
-            let left_names: std::collections::HashSet<String> = if natural {
-                scope_cols
-                    .iter()
-                    .zip(scope_shadow.iter())
-                    .filter(|(_, sh)| !**sh)
-                    .map(|((_, n), _)| n.clone())
-                    .collect()
-            } else {
-                std::collections::HashSet::new()
-            };
-            for col_name in col_names {
-                let sh = natural && left_names.contains(&col_name);
-                scope_cols.push((qual.clone(), col_name));
-                scope_shadow.push(sh);
-            }
-            true
+        // Names only: every column takes one placeholder type, so the namespace's NATURAL
+        // pairing never rejects a pair for its types here.
+        let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
+        let item_cols = |tr: &TableRef| -> Option<Vec<(String, rizzdb_core::DataType)>> {
+            let names = resolve_table_ref_col_names(vr, tr, &local_ctes, depth + 1)?;
+            Some(
+                names
+                    .into_iter()
+                    .map(|n| (n, rizzdb_core::DataType::Int64))
+                    .collect(),
+            )
         };
-        if let Some(f) = &stmt.from
-            && !add_tr(f, false, &mut scope_cols, &mut scope_shadow)
-        {
-            return None;
+        if let Some(f) = &stmt.from {
+            scope.push_item(Some(f.qualifier()), &item_cols(f)?).ok()?;
         }
         for j in &stmt.joins {
-            if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left)
-                && !add_tr(&j.table, j.natural, &mut scope_cols, &mut scope_shadow)
-            {
-                return None;
-            }
+            let joined = scope
+                .push_join(Some(j.table.qualifier()), &item_cols(&j.table)?, j.natural)
+                .ok()?;
+            scope.close_join(j.kind, &joined);
         }
+        let (scope_cols, scope_shadow) = scope
+            .entries
+            .into_iter()
+            // scope: the namespace as names with their shadow flags.
+            .map(|e| ((e.qualifier.unwrap_or_default(), e.name), e.natural_shadow))
+            .unzip();
         Some((scope_cols, scope_shadow, local_ctes))
     }
     fn select_output_col_names<R: Reader>(
@@ -1440,7 +1422,7 @@ fn resolve_table_column_aliases(
     if tr.column_aliases.len() > cols.len() {
         return Err(invalid(format!(
             "table {:?} has {} columns available but {} columns specified",
-            table_ref_qualifier(tr),
+            tr.qualifier(),
             cols.len(),
             tr.column_aliases.len()
         )));

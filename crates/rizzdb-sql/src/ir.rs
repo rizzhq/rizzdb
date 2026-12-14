@@ -206,23 +206,13 @@ impl BindScope {
     /// Returns `Ok(Some(binding))` on an unambiguous match, `Ok(None)` when absent, and
     /// `Err(Error::InvalidQuery)` when multiple columns match.
     pub fn resolve_local(&self, r: &ColRef) -> Result<Option<ColumnBinding>> {
-        let mut found: Option<ColumnBinding> = None;
-        for entry in &self.entries {
-            if entry.name != r.column {
-                continue;
-            }
-            let matched = match &r.table {
-                Some(t) => entry.qualifier.as_deref() == Some(t.as_str()),
-                None => !entry.natural_shadow,
-            };
-            if matched {
-                if found.is_some() {
-                    return Err(invalid(format!("ambiguous column {:?}", r.column)));
-                }
-                found = Some(entry.binding);
-            }
-        }
-        Ok(found)
+        let found = resolve_in(
+            self.entries
+                .iter()
+                .map(|e| (e.name.as_str(), e.qualifier.as_deref(), e.natural_shadow)),
+            r,
+        )?;
+        Ok(found.map(|i| self.entries[i].binding))
     }
 
     /// Returns the `(name, DataType)` output schema for all slots in this scope.
@@ -242,6 +232,193 @@ impl BindScope {
             column: e.name.clone(),
         })
     }
+
+    // --- The namespace of a query's FROM clause: the one implementation of its scoping rules
+    // (cf. PostgreSQL's `ParseNamespaceItem`), used by every binder, describer and evaluator.
+
+    /// Appends the columns of a `FROM` item qualified by `qualifier`; returns their slots.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` past the query's column limit.
+    pub fn push_item(
+        &mut self,
+        qualifier: Option<String>,
+        cols: &[(String, DataType)],
+    ) -> Result<std::ops::Range<usize>> {
+        self.push_cols(qualifier, cols, |_| false)
+    }
+
+    /// Appends the right-hand item of a join. For `NATURAL`, each column whose name is also a
+    /// visible column on the left is a common column: the pair is returned and the right one is
+    /// shadowed (reachable only qualified, left out of `*`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` past the column limit, for a common name that appears more than once
+    /// on the left, or for a common pair whose types do not compare.
+    pub fn push_join(
+        &mut self,
+        qualifier: Option<String>,
+        cols: &[(String, DataType)],
+        natural: bool,
+    ) -> Result<JoinedItem> {
+        let mut pairs = Vec::new();
+        if natural {
+            for (r_idx, (name, dt)) in cols.iter().enumerate() {
+                let mut left = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !e.natural_shadow && e.name == *name);
+                let Some((l_slot, l)) = left.next() else {
+                    continue;
+                };
+                if left.next().is_some() {
+                    return Err(invalid(format!(
+                        "NATURAL JOIN column {name:?} is ambiguous on left side"
+                    )));
+                }
+                if !DataType::comparable(l.binding.data_type, *dt) {
+                    return Err(invalid(format!(
+                        "NATURAL JOIN column {name:?} has incompatible types {:?} and {dt:?}",
+                        l.binding.data_type
+                    )));
+                }
+                pairs.push((l_slot, self.entries.len() + r_idx));
+            }
+        }
+        let start = self.entries.len();
+        let slots = self.push_cols(qualifier, cols, |i| {
+            pairs.iter().any(|&(_, r)| r == start + i)
+        })?;
+        Ok(JoinedItem {
+            slots,
+            natural_pairs: pairs,
+        })
+    }
+
+    /// Ends a join after its `ON` condition was bound (the right-hand columns are visible to
+    /// `ON`): a `SEMI` or `ANTI` join keeps only the left columns.
+    pub fn close_join(&mut self, kind: crate::JoinKind, item: &JoinedItem) {
+        if matches!(kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
+            self.entries.truncate(item.slots.start);
+        }
+    }
+
+    /// The columns of `*`: every column but the shadowed `NATURAL` ones.
+    pub fn star(&self) -> impl Iterator<Item = &ScopeEntry> {
+        self.entries.iter().filter(|e| !e.natural_shadow)
+    }
+
+    /// The columns of `qualifier.*`, shadowed ones included.
+    pub fn qualified_star<'s>(
+        &'s self,
+        qualifier: &'s str,
+    ) -> impl Iterator<Item = &'s ScopeEntry> {
+        self.entries
+            .iter()
+            .filter(move |e| e.qualifier.as_deref() == Some(qualifier))
+    }
+
+    fn push_cols(
+        &mut self,
+        qualifier: Option<String>,
+        cols: &[(String, DataType)],
+        shadow: impl Fn(usize) -> bool,
+    ) -> Result<std::ops::Range<usize>> {
+        let start = self.entries.len();
+        crate::Limit::Columns.check(start.saturating_add(cols.len()), || "query".into())?;
+        for (i, (name, dt)) in cols.iter().enumerate() {
+            self.entries.push(ScopeEntry {
+                qualifier: qualifier.clone(),
+                name: name.clone(),
+                binding: ColumnBinding {
+                    scope: self.scope_id,
+                    slot: SlotId(start + i),
+                    depth: 0,
+                    data_type: *dt,
+                },
+                natural_shadow: shadow(i),
+            });
+        }
+        Ok(start..self.entries.len())
+    }
+}
+
+/// The position of the column `r` names among `cols` (`(name, qualifier, natural_shadow)`):
+/// the scoping rule of a column reference, shared by [`BindScope::resolve_local`] and
+/// [`resolve_flat`]. A qualified reference matches its qualifier's column (shadowed ones
+/// included); an unqualified one any column but the shadowed `NATURAL` ones.
+///
+/// # Errors
+///
+/// `InvalidQuery` when more than one column matches.
+fn resolve_in<'a>(
+    cols: impl Iterator<Item = (&'a str, Option<&'a str>, bool)>,
+    r: &ColRef,
+) -> Result<Option<usize>> {
+    let mut found = None;
+    for (i, (name, qualifier, shadow)) in cols.enumerate() {
+        if name != r.column {
+            continue;
+        }
+        let matched = match &r.table {
+            Some(t) => qualifier == Some(t.as_str()),
+            None => !shadow,
+        };
+        if matched {
+            if found.is_some() {
+                return Err(invalid(format!("ambiguous column {:?}", r.column)));
+            }
+            found = Some(i);
+        }
+    }
+    Ok(found)
+}
+
+/// [`BindScope::resolve_local`] over `(name, qualifier)` pairs with no shadowed column.
+///
+/// # Errors
+///
+/// `InvalidQuery` when more than one column matches.
+pub fn resolve_named<'a>(
+    r: &ColRef,
+    cols: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Option<usize>> {
+    resolve_in(cols.map(|(n, q)| (n, q, false)), r)
+}
+
+/// [`BindScope::resolve_local`] over a flat schema: `cols` with their `quals` (an empty
+/// qualifier is none), without building a scope.
+///
+/// # Errors
+///
+/// `InvalidQuery` when more than one column matches.
+pub fn resolve_flat(
+    r: &ColRef,
+    cols: &[(String, DataType)],
+    quals: &[String],
+) -> Result<Option<usize>> {
+    resolve_in(
+        cols.iter().enumerate().map(|(i, (name, _))| {
+            (
+                name.as_str(),
+                quals.get(i).map(String::as_str).filter(|q| !q.is_empty()),
+                false,
+            )
+        }),
+        r,
+    )
+}
+
+/// A join's right-hand item in a [`BindScope`] ([`BindScope::push_join`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinedItem {
+    /// The item's slots.
+    pub slots: std::ops::Range<usize>,
+    /// For `NATURAL`, the `(left slot, right slot)` of each common column.
+    pub natural_pairs: Vec<(usize, usize)>,
 }
 
 /// Typed SQL expression IR where every bound column is an integer [`ColumnBinding`] and every node
@@ -973,8 +1150,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let bound_from = match &select.from {
                 Some(tr) => {
                     let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
-                    check_col_limit(scope.entries.len().saturating_add(cols.len()))?;
-                    append_scope_cols(&mut scope, qual, &cols, false);
+                    scope.push_item(Some(qual), &cols)?;
                     Some(bf)
                 }
                 None => None,
@@ -987,33 +1163,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if let Some(top) = self.scope_stack.last_mut() {
                     *top = BindScope::new(scope_id);
                 }
-                let prev_len = scope.entries.len();
                 let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
-                check_col_limit(scope.entries.len().saturating_add(cols.len()))?;
-                if join.natural {
-                    let left_names: std::collections::HashSet<String> = scope
-                        .entries
-                        .iter()
-                        .filter(|e| !e.natural_shadow)
-                        .map(|e| e.name.clone())
-                        .collect();
-                    for (name, dt) in &cols {
-                        let slot = SlotId(scope.entries.len());
-                        scope.entries.push(ScopeEntry {
-                            qualifier: Some(qual.clone()),
-                            name: name.clone(),
-                            binding: ColumnBinding {
-                                scope: scope_id,
-                                slot,
-                                depth: 0,
-                                data_type: *dt,
-                            },
-                            natural_shadow: left_names.contains(name),
-                        });
-                    }
-                } else {
-                    append_scope_cols(&mut scope, qual, &cols, false);
-                }
+                let joined = scope.push_join(Some(qual), &cols, join.natural)?;
                 let bound_on = match &join.on {
                     Some(on_expr) => {
                         if let Some(top) = self.scope_stack.last_mut() {
@@ -1023,10 +1174,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                     None => None,
                 };
-                // Semi/Anti joins filter left rows without emitting right-hand columns.
-                if matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
-                    scope.entries.truncate(prev_len);
-                }
+                scope.close_join(join.kind, &joined);
                 bound_joins.push(BoundJoin {
                     kind: join.kind,
                     natural: join.natural,
@@ -1059,10 +1207,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             for (idx, item) in select.items.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
-                        for entry in &scope.entries {
-                            if entry.natural_shadow {
-                                continue;
-                            }
+                        for entry in scope.star() {
                             check_col_limit(projections.len().saturating_add(1))?;
                             projections.push(BoundProjection {
                                 name: entry.name.clone(),
@@ -1073,16 +1218,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                     SelectItem::QualifiedWildcard(qual) => {
                         let mut matched = false;
-                        for entry in &scope.entries {
-                            if entry.qualifier.as_deref() == Some(qual.as_str()) {
-                                matched = true;
-                                check_col_limit(projections.len().saturating_add(1))?;
-                                projections.push(BoundProjection {
-                                    name: entry.name.clone(),
-                                    expr: TypedExpr::Column(entry.binding),
-                                    data_type: entry.binding.data_type,
-                                });
-                            }
+                        for entry in scope.qualified_star(qual) {
+                            matched = true;
+                            check_col_limit(projections.len().saturating_add(1))?;
+                            projections.push(BoundProjection {
+                                name: entry.name.clone(),
+                                expr: TypedExpr::Column(entry.binding),
+                                data_type: entry.binding.data_type,
+                            });
                         }
                         if !matched && self.mode == BindMode::Strict {
                             return Err(Error::UnknownTableName { name: qual.clone() });
@@ -1334,11 +1477,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         tr: &TableRef,
         params: &mut [Option<DataType>],
     ) -> Result<BoundTableRef> {
-        let qualifier = tr.alias.clone().unwrap_or_else(|| {
-            tr.name
-                .rsplit_once('.')
-                .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
-        });
+        let qualifier = tr.qualifier();
         if let Some(sub) = &tr.subquery {
             let bound = self.bind_select(sub, params)?;
             let mut cols = bound.output_schema.clone();
@@ -1770,28 +1909,23 @@ pub fn bind_expr_in_meta_permissive(
     quals: &[String],
     params: &mut [Option<DataType>],
 ) -> TypedExpr {
-    bind_expr_in_meta_permissive_in(None::<&EmptyCatalog>, expr, base_cols, quals, &[], params)
+    let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
+    bind_expr_in_scope_permissive(None::<&EmptyCatalog>, expr, &scope, params)
 }
 
-/// [`bind_expr_in_meta_permissive`] with `catalog` (if any) for the tables its subqueries read,
-/// so a scalar subquery takes the static type of its output column, and with `shadow` marking
-/// the right-hand common columns of a `NATURAL JOIN` (reachable only qualified).
+/// Binds `expr` in [`BindMode::Permissive`] against a query's namespace `scope`, with
+/// `catalog` (if any) for the tables its subqueries read, so a scalar subquery takes the static
+/// type of its output column.
 #[must_use]
-pub fn bind_expr_in_meta_permissive_in<C: CatalogLookup>(
+pub fn bind_expr_in_scope_permissive<C: CatalogLookup>(
     catalog: Option<&C>,
     expr: &SqlExpr,
-    base_cols: &[(String, DataType)],
-    quals: &[String],
-    shadow: &[bool],
+    scope: &BindScope,
     params: &mut [Option<DataType>],
 ) -> TypedExpr {
-    let mut scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
-    for (entry, &shadowed) in scope.entries.iter_mut().zip(shadow) {
-        entry.natural_shadow = shadowed;
-    }
     match catalog {
-        Some(c) => bind_permissive(c, expr, &scope, params),
-        None => bind_permissive(&EmptyCatalog, expr, &scope, params),
+        Some(c) => bind_permissive(c, expr, scope, params),
+        None => bind_permissive(&EmptyCatalog, expr, scope, params),
     }
 }
 
@@ -1805,29 +1939,6 @@ fn bind_permissive<C: CatalogLookup>(
     binder
         .bind_expr(expr, scope, params)
         .unwrap_or_else(|_| TypedExpr::Literal(Value::Null, ExprType::Unknown))
-}
-
-fn append_scope_cols(
-    scope: &mut BindScope,
-    qualifier: String,
-    cols: &[(String, DataType)],
-    natural_shadow: bool,
-) {
-    let scope_id = scope.scope_id;
-    for (name, dt) in cols {
-        let slot = SlotId(scope.entries.len());
-        scope.entries.push(ScopeEntry {
-            qualifier: Some(qualifier.clone()),
-            name: name.clone(),
-            binding: ColumnBinding {
-                scope: scope_id,
-                slot,
-                depth: 0,
-                data_type: *dt,
-            },
-            natural_shadow,
-        });
-    }
 }
 
 fn apply_col_aliases(cols: &mut [(String, DataType)], aliases: &[String]) {

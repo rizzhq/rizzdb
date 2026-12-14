@@ -475,22 +475,10 @@ pub fn coerce_select_branches_in_meta(
         let mut binder = SqlBinder::new(catalog, BindMode::Permissive);
         let mut inc_scope = if any_join_on_candidate {
             if let Some(from) = &select.from {
-                binder.table_ref_schema(from).map(|(cols, qual)| {
+                binder.table_ref_schema(from).and_then(|(cols, qual)| {
                     let mut s = BindScope::new(ScopeId(0));
-                    for (slot, (name, dt)) in cols.into_iter().enumerate() {
-                        s.entries.push(crate::ir::ScopeEntry {
-                            qualifier: Some(qual.clone()),
-                            name,
-                            binding: crate::ir::ColumnBinding {
-                                scope: ScopeId(0),
-                                slot: crate::ir::SlotId(slot),
-                                depth: 0,
-                                data_type: dt,
-                            },
-                            natural_shadow: false,
-                        });
-                    }
-                    s
+                    s.push_item(Some(qual), &cols).ok()?;
+                    Some(s)
                 })
             } else {
                 Some(BindScope::new(ScopeId(0)))
@@ -504,39 +492,13 @@ pub fn coerce_select_branches_in_meta(
             .map(|j| {
                 let mut nj = j.clone();
                 if let Some(ref mut cur_scope) = inc_scope {
-                    let prev_len = cur_scope.entries.len();
-                    if let Some((cols, qual)) = binder.table_ref_schema(&j.table) {
-                        let left_names: std::collections::HashSet<String> = if j.natural {
-                            cur_scope
-                                .entries
-                                .iter()
-                                .filter(|e| !e.natural_shadow)
-                                .map(|e| e.name.clone())
-                                .collect()
-                        } else {
-                            std::collections::HashSet::new()
-                        };
-                        for (name, dt) in cols {
-                            let slot = crate::ir::SlotId(cur_scope.entries.len());
-                            let natural_shadow = j.natural && left_names.contains(&name);
-                            cur_scope.entries.push(crate::ir::ScopeEntry {
-                                qualifier: Some(qual.clone()),
-                                name,
-                                binding: crate::ir::ColumnBinding {
-                                    scope: ScopeId(0),
-                                    slot,
-                                    depth: 0,
-                                    data_type: dt,
-                                },
-                                natural_shadow,
-                            });
-                        }
+                    if let Some((cols, qual)) = binder.table_ref_schema(&j.table)
+                        && let Ok(joined) = cur_scope.push_join(Some(qual), &cols, j.natural)
+                    {
                         nj.on =
                             j.on.as_ref()
                                 .map(|on| coerce_with_scope(on, cur_scope, &mut changed));
-                        if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
-                            cur_scope.entries.truncate(prev_len);
-                        }
+                        cur_scope.close_join(j.kind, &joined);
                         return nj;
                     }
                     // Fall back to flat scope if a relation could not be resolved incrementally.

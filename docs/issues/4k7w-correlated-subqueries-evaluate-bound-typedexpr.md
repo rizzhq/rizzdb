@@ -24,3 +24,10 @@ the cases a general decorrelation can handle are unnested into joins (cf.
 `refs/datafusion/datafusion/optimizer/src/decorrelate.rs`), the rest run a parameterized subplan
 per distinct outer key under `ExecCtx`. AST substitution and the string walkers are deleted, and
 `correlated.rs` shrinks by at least half.
+
+The interpreter's own scope code goes with it. The name-list walkers of `correlated.rs`
+(`table_ref_column_names`, `inner_scope_tables_with_ctes`, `join_on_scope_with_ctes`,
+`col_is_outer`) classify inner and outer references outside `BindScope`. ISS-1mda left them
+because this rewrite deletes them. When this issue closes, outer references come from the
+binder's depth > 0 bindings, and no scope rule remains in `correlated.rs`.
+
