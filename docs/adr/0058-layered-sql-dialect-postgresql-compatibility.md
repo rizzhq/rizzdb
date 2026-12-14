@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann]
+issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -128,3 +128,13 @@ and query edge cases:
 - **Query & DML edge cases:** Enforced `SELECT DISTINCT` `ORDER BY` select-list validation
   (`SQLSTATE 42P10`), added `GROUP BY` output-alias resolution, added `SELECT t.*` qualified
   wildcards, and padded omitted trailing columns with `DEFAULT`/`NULL` in short columnless `INSERT`.
+
+### 2026-12-14, ISS-062p
+
+`SUM` of integers no longer widens to `Decimal` on `i64` overflow. It is described as `int8`,
+and a total past `i64` fails with `NumericOverflow` (`22003`); a total that passes `i64` only on
+the way is still exact. Widening made the result type depend on the data: the statement was
+described as `int8` but returned `numeric`, so a binary-format client decoded a wrong number.
+The error matches PostgreSQL's `sum(int4)` ("bigint out of range"). PostgreSQL types
+`sum(int8)` as `numeric`; matching that needs the declared column width in expression typing
+(ISS-hn93).

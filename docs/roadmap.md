@@ -22,6 +22,10 @@ scripts/records.py issue next                       # what to work on
   `MS-0023`.
 
 ## Next
+- [MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice](milestones/0034-postgresql-compatibility-review-document-every.md):
+  catalogue every behavioural difference from PostgreSQL in supported features against the
+  reference PostgreSQL (`ISS-mqxj`), decide keep (with reason/ADR) or close for each and pin it
+  with a test (`ISS-208r`), starting with integer width typing (`ISS-hn93`); precedes `MS-0023`.
 - [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
   scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
   `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`

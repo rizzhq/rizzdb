@@ -6,6 +6,7 @@ priority: P0
 milestone: MS-0032
 depends: []
 created: 2026-12-14
+adrs: [ADR-0058]
 ---
 
 # ISS-062p — Fix P0 defects from the MS-0032 closeout blind audit
