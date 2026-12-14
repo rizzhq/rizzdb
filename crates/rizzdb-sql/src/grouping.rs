@@ -48,13 +48,54 @@ pub fn select_is_aggregate(select: &SelectStmt) -> bool {
         })
 }
 
-/// `GROUP BY` keys with an unqualified name that is not an input column replaced by the one
-/// non-aggregate `SELECT` item carrying that alias.
-pub(crate) fn expand_group_by_aliases(select: &SelectStmt, scope: &BindScope) -> Vec<SqlExpr> {
+/// The select item a `GROUP BY` output-column ordinal (`GROUP BY 2`) names, 1-based over the
+/// select list. `Ok(None)` when `key` is not an ordinal.
+///
+/// # Errors
+///
+/// An ordinal outside the select list, an ordinal naming an aggregate, or an ordinal reached
+/// past a `*` (a grouped statement never selects `*`).
+pub fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Option<SqlExpr>> {
+    let SqlExpr::Literal(rizzdb_core::Value::Int64(n)) = key else {
+        return Ok(None);
+    };
+    let out_of_range = || invalid(format!("GROUP BY position {n} is not in select list"));
+    let mut left = usize::try_from(*n)
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(out_of_range)?;
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                return Err(invalid("SELECT * cannot be used with aggregates"));
+            }
+            _ if left > 0 => left -= 1,
+            SelectItem::Column { col, .. } => return Ok(Some(SqlExpr::Column(col.clone()))),
+            SelectItem::Expr { expr, .. } if !sql_contains_agg(expr) => {
+                return Ok(Some(expr.clone()));
+            }
+            SelectItem::Expr { .. } | SelectItem::Agg { .. } => {
+                return Err(invalid("aggregate functions are not allowed in GROUP BY"));
+            }
+        }
+    }
+    Err(out_of_range())
+}
+
+/// `GROUP BY` keys with an output-column ordinal replaced by the select item it names, and an
+/// unqualified name that is not an input column replaced by the one non-aggregate `SELECT`
+/// item carrying that alias.
+pub(crate) fn expand_group_by_aliases(
+    select: &SelectStmt,
+    scope: &BindScope,
+) -> Result<Vec<SqlExpr>> {
     select
         .group_by
         .iter()
         .map(|g| {
+            if let Some(item) = group_by_ordinal(select, g)? {
+                return Ok(item);
+            }
             if let SqlExpr::Column(col) = g
                 && col.table.is_none()
                 && !matches!(scope.resolve_local(col), Ok(Some(_)))
@@ -69,14 +110,14 @@ pub(crate) fn expand_group_by_aliases(select: &SelectStmt, scope: &BindScope) ->
                     })
                     .collect();
                 match hits.as_slice() {
-                    [SelectItem::Column { col: c, .. }] => return SqlExpr::Column(c.clone()),
+                    [SelectItem::Column { col: c, .. }] => return Ok(SqlExpr::Column(c.clone())),
                     [SelectItem::Expr { expr, .. }] if !sql_contains_agg(expr) => {
-                        return expr.clone();
+                        return Ok(expr.clone());
                     }
                     _ => {}
                 }
             }
-            g.clone()
+            Ok(g.clone())
         })
         .collect()
 }

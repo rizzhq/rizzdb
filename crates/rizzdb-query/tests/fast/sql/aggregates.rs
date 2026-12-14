@@ -1191,3 +1191,54 @@ fn nullable_like_at_rank_slots_multiple_on_both_storages() {
         }
     }
 }
+
+#[test]
+fn group_by_an_ordinal_groups_by_the_select_item_it_names() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x0bd1)), EngineConfig::default()).unwrap();
+    for sql in [
+        "CREATE TABLE gbo (id BIGINT PRIMARY KEY, cat BIGINT, title TEXT, meta JSON)",
+        "INSERT INTO gbo VALUES (1, 1, 'A', '{\"tag\": \"x\"}'), (2, 6, 'a', '{\"tag\": \"y\"}'), \
+         (3, 2, 'B', '{\"tag\": \"x\"}')",
+    ] {
+        execute_sql(&engine, sql).unwrap();
+    }
+    let rows = |sql: &str| query_rows(&engine, sql);
+    assert_eq!(
+        rows("SELECT cat % 5, COUNT(*) FROM gbo GROUP BY 1 ORDER BY 1"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(1)],
+        ]
+    );
+    assert_eq!(
+        rows("SELECT COUNT(*), LOWER(title) FROM gbo GROUP BY 2 ORDER BY 2"),
+        vec![
+            vec![Value::Int64(2), Value::text("a")],
+            vec![Value::Int64(1), Value::text("b")],
+        ]
+    );
+    assert_eq!(
+        rows("SELECT JSON_TEXT(meta, '$.tag'), COUNT(*) FROM gbo GROUP BY 1 ORDER BY 1"),
+        vec![
+            vec![Value::text("x"), Value::Int64(2)],
+            vec![Value::text("y"), Value::Int64(1)],
+        ]
+    );
+    for (sql, msg) in [
+        (
+            "SELECT cat FROM gbo GROUP BY 2",
+            "GROUP BY position 2 is not in select list",
+        ),
+        (
+            "SELECT cat FROM gbo GROUP BY 0",
+            "GROUP BY position 0 is not in select list",
+        ),
+        (
+            "SELECT COUNT(*) FROM gbo GROUP BY 1",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+    ] {
+        let err = execute_sql(&engine, sql).unwrap_err().to_string();
+        assert!(err.contains(msg), "{sql}: {err}");
+    }
+}
