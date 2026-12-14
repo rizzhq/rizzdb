@@ -1576,16 +1576,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         result
     }
 
-    pub(crate) fn table_ref_schema(
-        &mut self,
-        tr: &TableRef,
-    ) -> Option<(Vec<(String, DataType)>, String)> {
-        let mut params = Vec::new();
-        self.bind_table_ref(tr, &mut params)
-            .ok()
-            .map(|(_, cols, qual)| (cols, qual))
-    }
-
     fn bind_table_ref(
         &mut self,
         tr: &TableRef,

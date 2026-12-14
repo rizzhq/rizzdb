@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use rizzdb_core::{DataType, Error, Result, Value};
 
 use crate::AggFunc;
-use crate::reader::Reader;
 
 use super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
 
@@ -562,27 +561,6 @@ fn infer_expr_type_with(
         return subq_dt(&subquery.original).map_or(ExprType::Unknown, ExprType::Known);
     }
     coerced.expr_type()
-}
-
-/// Resolves mixed-type `CASE`/`COALESCE`/`GREATEST`/`LEAST` expressions (`Int64`+`Decimal`,
-/// `Int64`/`Decimal`+`Float64`, `Date`+`Timestamp`) via the single [`rizzdb_sql::TypeCoercer`]
-/// pass (`ADR-0062`), so `DESCRIBE`, arithmetic (`/`), `JOIN ON`, `GROUP BY`, `SELECT DISTINCT`,
-/// vectorized evaluation, and row evaluation all observe identical typed expressions.
-pub(super) fn unify_float_branch_exprs(
-    reader: &impl Reader,
-    select: &SelectStmt,
-) -> Option<SelectStmt> {
-    if !rizzdb_sql::select_has_coercion_candidate(select) {
-        return None;
-    }
-    let schema = if select.from.is_some() {
-        build_scan_schema(reader, select).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let quals: Vec<String> = schema.iter().map(|(q, _, _)| q.clone()).collect();
-    let meta: Vec<(String, DataType)> = schema.into_iter().map(|(_, n, dt)| (n, dt)).collect();
-    rizzdb_sql::coerce_select_branches_in_meta(&super::ReaderCatalog(reader), select, &meta, &quals)
 }
 
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional

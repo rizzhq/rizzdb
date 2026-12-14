@@ -538,8 +538,6 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
-    let unified = expr_eval::unify_float_branch_exprs(reader, select);
-    let select = unified.as_ref().unwrap_or(select);
     if expr_eval::select_needs_expr_eval(select)
         || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
     {
