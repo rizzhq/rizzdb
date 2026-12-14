@@ -981,7 +981,7 @@ impl Shape {
         };
         let mut leaves = vec![Leaf::new(reader, *table_id, def)];
         let mut ns = BindScope::new(ScopeId(0));
-        ns.push_item(Some(qualifier.clone()), &leaves[0].schema())?;
+        ns.push_item(Some(qualifier.clone()), leaves[0].schema())?;
         // The leaf and its slot of each namespace slot.
         let mut owner: Vec<(usize, usize)> = (0..leaves[0].cols.len()).map(|s| (0, s)).collect();
         let mut offset = vec![0usize];
@@ -997,7 +997,7 @@ impl Shape {
             };
             let leaf = Leaf::new(reader, *table_id, def);
             let width = owner.len();
-            let joined = ns.push_join(Some(qualifier.clone()), &leaf.schema(), bj.natural)?;
+            let joined = ns.push_join(Some(qualifier.clone()), leaf.schema(), bj.natural)?;
             let mut on = Vec::new();
             for &(l, r) in &joined.natural_pairs {
                 let (ll, ls) = owner[l];

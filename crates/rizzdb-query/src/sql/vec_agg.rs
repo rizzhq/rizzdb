@@ -14,7 +14,7 @@ use super::expr_eval::{
     ExprAggState, SqlSetValue, apply_post_ops_with_keys, eval_typed_expr, invalid,
     resolve_col_in_meta, rows_to_result_set, validate_distinct_order_by,
 };
-use super::parser::{SelectItem, SelectStmt, SqlExpr};
+use super::parser::{SelectStmt, SqlExpr};
 use super::vec_expr::{CompiledExpr, compile_expr, compile_typed_expr, eval_column, filter_batch};
 use crate::ResultSet;
 use crate::aggregate::Aggregator;
@@ -47,75 +47,21 @@ fn bind_plan(
     Ok(Some((bound, plan)))
 }
 
-/// Runs a grouped `SELECT` whose keys are columns and whose aggregates read columns as one plain
-/// aggregate statement (the planner's own aggregation, index and key-range reads included), then
-/// the plan's output expressions over its rows. `Ok(None)` when the plan reads expressions, or
+/// Runs a grouped `SELECT` whose keys are columns and whose aggregates read columns on the plain
+/// aggregation lowered from the same bound statement (the planner's own aggregation, index and
+/// key-range reads included), then the plan's output expressions over its rows. `Ok(None)` when the plan reads expressions, or
 /// `SUM` overflows `Int64` (the fold widens it).
 pub(super) fn exec_aggregate_native(
     reader: &impl Reader,
     select: &SelectStmt,
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<Option<ResultSet>> {
     let Some((bound, plan)) = bind_plan(reader, select)? else {
         return Ok(None);
     };
-    let col = |e: &TypedExpr| match e {
-        TypedExpr::Column(b) if b.depth == 0 => bound.input_scope.col_ref_for_slot(b.slot),
-        _ => None,
+    let Some(logical) = rizzdb_sql::lower_aggregate_input(&bound, &plan)? else {
+        return Ok(None);
     };
-    let mut items = Vec::new();
-    let mut group_by = Vec::new();
-    for g in &plan.groups {
-        let Some(c) = col(g) else {
-            return Ok(None);
-        };
-        group_by.push(SqlExpr::Column(c.clone()));
-        items.push(SelectItem::Column {
-            col: c,
-            alias: None,
-        });
-    }
-    for a in &plan.aggs {
-        let PlanAgg::Std(func, arg) = a else {
-            return Ok(None);
-        };
-        let col = match arg {
-            None => None,
-            Some(e) => match col(e) {
-                Some(c) => Some(c),
-                None => return Ok(None),
-            },
-        };
-        items.push(SelectItem::Agg {
-            func: *func,
-            col,
-            alias: None,
-        });
-    }
-    if items.is_empty() {
-        items.push(SelectItem::Agg {
-            func: rizzdb_core::ast::AggFunc::Count,
-            col: None,
-            alias: None,
-        });
-    }
-    let base = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items,
-        from: select.from.clone(),
-        joins: select.joins.clone(),
-        filter: select.filter.clone(),
-        group_by,
-        having: None,
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    let rows = match exec_plain(&base) {
+    let rows = match super::run_logical(reader, logical) {
         Ok(rs) => rs.to_rows(),
         Err(Error::NumericOverflow) => return Ok(None),
         Err(e) => return Err(e),

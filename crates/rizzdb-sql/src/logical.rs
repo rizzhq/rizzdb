@@ -4,8 +4,8 @@
 
 use std::fmt;
 
-use rizzdb_core::ast::{AccessPath, BoundAgg, BoundExpr, BoundQuery, Order, Query};
-use rizzdb_core::{ColumnId, DataType, Result, TableDef, TableId};
+use rizzdb_core::ast::{AccessPath, BoundAgg, BoundExpr, BoundQuery, Order, Query, eval_like};
+use rizzdb_core::{ColumnId, DataType, Result, TableDef, TableId, Value};
 
 use crate::{CatalogLookup, expr_text};
 
@@ -289,6 +289,51 @@ pub fn logical_plan(catalog: &impl CatalogLookup, query: &Query) -> Result<Logic
     let def = catalog.table_def(table)?;
     let bound = query.bind(&def)?;
     Ok(LogicalPlan::from_bound(table, def, &bound, query.force))
+}
+
+/// Evaluates a bound single-table expression against a [`rizzdb_core::Row`] (used by `UPDATE` / `DELETE`).
+pub fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_core::Row) -> Value {
+    match e {
+        BoundExpr::Column(c, _) => row.slot(def, *c).clone(),
+        BoundExpr::Literal(v) => v.clone(),
+        BoundExpr::Cmp(op, a, b) => {
+            match eval_table_row_expr(a, def, row).sql_cmp(&eval_table_row_expr(b, def, row)) {
+                None => Value::Null,
+                Some(ord) => Value::Bool(op.holds(ord)),
+            }
+        }
+        BoundExpr::And(a, b) => match eval_table_row_expr(a, def, row) {
+            Value::Bool(false) => Value::Bool(false),
+            lv => match (lv, eval_table_row_expr(b, def, row)) {
+                (_, Value::Bool(false)) => Value::Bool(false),
+                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+                _ => Value::Null,
+            },
+        },
+        BoundExpr::Or(a, b) => match eval_table_row_expr(a, def, row) {
+            Value::Bool(true) => Value::Bool(true),
+            lv => match (lv, eval_table_row_expr(b, def, row)) {
+                (_, Value::Bool(true)) => Value::Bool(true),
+                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+                _ => Value::Null,
+            },
+        },
+        BoundExpr::Not(a) => match eval_table_row_expr(a, def, row) {
+            Value::Bool(b) => Value::Bool(!b),
+            _ => Value::Null,
+        },
+        BoundExpr::IsNull(a) => Value::Bool(eval_table_row_expr(a, def, row) == Value::Null),
+        BoundExpr::InList(list) => list.eval(row.slot(def, list.column())),
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => eval_like(
+            &eval_table_row_expr(expr, def, row),
+            &eval_table_row_expr(pattern, def, row),
+            *negated,
+        ),
+    }
 }
 
 #[cfg(test)]

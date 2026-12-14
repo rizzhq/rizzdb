@@ -124,10 +124,10 @@ impl RowExpr {
                         .collect()
                 };
                 let mut s = BindScope::new(ScopeId(0));
-                s.push_item(Some(def.name.clone()), &cols(&target))?;
+                s.push_item(Some(def.name.clone()), cols(&target))?;
                 // `EXCLUDED` columns are reachable only qualified: an unqualified name is the
                 // existing row's column.
-                s.push_join(Some("excluded".to_owned()), &cols(&excluded), true)?;
+                s.push_join(Some("excluded".to_owned()), cols(&excluded), true)?;
                 s
             }
         };

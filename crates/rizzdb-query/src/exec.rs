@@ -184,7 +184,7 @@ fn scan<'r, R: Reader>(
                 };
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
-                        crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
+                        rizzdb_sql::eval_table_row_expr(res, &plan.def, row),
                         rizzdb_core::Value::Bool(true)
                     )
                 };
@@ -245,7 +245,7 @@ fn scan<'r, R: Reader>(
                 };
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
-                        crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
+                        rizzdb_sql::eval_table_row_expr(res, &plan.def, row),
                         rizzdb_core::Value::Bool(true)
                     )
                 };
@@ -301,7 +301,7 @@ fn scan<'r, R: Reader>(
                 };
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
-                        crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
+                        rizzdb_sql::eval_table_row_expr(res, &plan.def, row),
                         rizzdb_core::Value::Bool(true)
                     )
                 };

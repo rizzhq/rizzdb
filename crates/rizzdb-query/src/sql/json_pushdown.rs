@@ -14,7 +14,6 @@ use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::reader::Reader;
 use crate::{AggFunc, CmpOp, Order, Scan, optimize, plan_logical};
 
-use super::binder;
 use super::expr_eval::{select_item_name, split_pushable_filter};
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
@@ -936,7 +935,8 @@ pub(crate) fn try_plan_json_subcol_scan(
             offset_expr: None,
             unions: Vec::new(),
         };
-        if let Ok(logical) = binder::bind_select(&crate::reader::ReaderCatalog(reader), &probe) {
+        if let Ok(logical) = rizzdb_sql::plan_select(&crate::reader::ReaderCatalog(reader), &probe)
+        {
             let opt = optimize(logical);
             crate::budget::check_cancel().ok()?;
             if let Ok(physical) = plan_logical(reader, &opt) {

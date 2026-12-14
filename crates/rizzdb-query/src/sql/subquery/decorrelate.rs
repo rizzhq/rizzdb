@@ -285,12 +285,17 @@ fn scan_uncorrelated_inner<R: Reader>(
     vreader: &mut VirtualReader<'_, R>,
     inner: &BoundSelect,
 ) -> Result<Vec<Vec<Value>>> {
+    let Some(original) = inner.original.as_deref() else {
+        return Err(rizzdb_core::Error::InvalidQuery {
+            message: "a decorrelated subquery keeps its parsed statement".into(),
+        });
+    };
     let inner_scan = SelectStmt {
         ctes: Vec::new(),
         distinct: false,
         items: vec![SelectItem::Wildcard],
-        from: inner.original.from.clone(),
-        joins: inner.original.joins.clone(),
+        from: original.from.clone(),
+        joins: original.joins.clone(),
         filter: None,
         group_by: Vec::new(),
         having: None,

@@ -26,7 +26,7 @@ fn table_scope(reader: &impl CatalogLookup, name: &str, qualifier: String) -> Re
     let tid = reader.table_id(name)?;
     let def = reader.table_def(tid)?;
     let mut scope = BindScope::new(crate::ScopeId(0));
-    scope.push_item(Some(qualifier), &table_cols(&def))?;
+    scope.push_item(Some(qualifier), table_cols(&def))?;
     Ok(scope)
 }
 
@@ -119,7 +119,7 @@ pub fn describe_returning_items(
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
     let mut scope = BindScope::new(crate::ScopeId(0));
-    scope.push_item(Some(def.name.clone()), &table_cols(def))?;
+    scope.push_item(Some(def.name.clone()), table_cols(def))?;
     let mut out = Vec::new();
     // Each wildcard adds the whole table: check the width before expanding it.
     let check_width = |len: usize, add: usize| -> Result<()> {
@@ -268,7 +268,7 @@ pub fn describe_stmt_with_hints(
             }) = on_conflict
             {
                 let mut scope = table_scope(reader, table, table.clone())?;
-                scope.push_item(Some("excluded".to_owned()), &table_cols(&def))?;
+                scope.push_item(Some("excluded".to_owned()), table_cols(&def))?;
                 for (col_name, expr) in assignments {
                     let cid =
                         live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {

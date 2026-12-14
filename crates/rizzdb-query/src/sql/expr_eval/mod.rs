@@ -549,7 +549,11 @@ fn infer_expr_type_with(
     let bound = rizzdb_sql::bind_expr_in_meta_permissive(expr, &cols, &quals, &mut []);
     let coerced = rizzdb_sql::TypeCoercer::coerce_expr(bound);
     if let TypedExpr::ScalarSubquery { subquery, .. } = &coerced {
-        return subq_dt(&subquery.original).map_or(ExprType::Unknown, ExprType::Known);
+        return subquery
+            .original
+            .as_deref()
+            .and_then(subq_dt)
+            .map_or(ExprType::Unknown, ExprType::Known);
     }
     coerced.expr_type()
 }

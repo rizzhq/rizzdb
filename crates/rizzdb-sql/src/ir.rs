@@ -244,7 +244,7 @@ impl BindScope {
     pub fn push_item(
         &mut self,
         qualifier: Option<String>,
-        cols: &[(String, DataType)],
+        cols: Vec<(String, DataType)>,
     ) -> Result<std::ops::Range<usize>> {
         self.push_cols(qualifier, cols, |_| false)
     }
@@ -260,7 +260,7 @@ impl BindScope {
     pub fn push_join(
         &mut self,
         qualifier: Option<String>,
-        cols: &[(String, DataType)],
+        cols: Vec<(String, DataType)>,
         natural: bool,
     ) -> Result<JoinedItem> {
         let mut pairs = Vec::new();
@@ -324,20 +324,21 @@ impl BindScope {
     fn push_cols(
         &mut self,
         qualifier: Option<String>,
-        cols: &[(String, DataType)],
+        cols: Vec<(String, DataType)>,
         shadow: impl Fn(usize) -> bool,
     ) -> Result<std::ops::Range<usize>> {
         let start = self.entries.len();
         crate::Limit::Columns.check(start.saturating_add(cols.len()), || "query".into())?;
-        for (i, (name, dt)) in cols.iter().enumerate() {
+        self.entries.reserve(cols.len());
+        for (i, (name, dt)) in cols.into_iter().enumerate() {
             self.entries.push(ScopeEntry {
                 qualifier: qualifier.clone(),
-                name: name.clone(),
+                name,
                 binding: ColumnBinding {
                     scope: self.scope_id,
                     slot: SlotId(start + i),
                     depth: 0,
-                    data_type: *dt,
+                    data_type: dt,
                 },
                 natural_shadow: shadow(i),
             });
@@ -888,105 +889,6 @@ impl TypedExpr {
             _ => ExprType::Unknown,
         }
     }
-
-    /// Lowers a [`TypedExpr`] back to [`SqlExpr`] using `resolve_col` to map each integer
-    /// [`ColumnBinding`] back to a qualified [`ColRef`].
-    #[must_use]
-    pub fn to_sql_expr(&self, resolve_col: &impl Fn(ColumnBinding) -> ColRef) -> SqlExpr {
-        match self {
-            Self::Column(b) => SqlExpr::Column(resolve_col(*b)),
-            Self::UnresolvedColumn(c) => SqlExpr::Column(c.clone()),
-            Self::Literal(v, _) => SqlExpr::Literal(v.clone()),
-            Self::Param { index, .. } => SqlExpr::Param(*index),
-            Self::Cast { expr, target } => SqlExpr::Cast {
-                expr: Box::new(expr.to_sql_expr(resolve_col)),
-                target: target.clone(),
-            },
-            Self::Neg { expr, .. } => SqlExpr::Neg(Box::new(expr.to_sql_expr(resolve_col))),
-            Self::BinOp { op, lhs, rhs, .. } => SqlExpr::BinOp(
-                *op,
-                Box::new(lhs.to_sql_expr(resolve_col)),
-                Box::new(rhs.to_sql_expr(resolve_col)),
-            ),
-            Self::Cmp { op, lhs, rhs } => SqlExpr::Cmp(
-                *op,
-                Box::new(lhs.to_sql_expr(resolve_col)),
-                Box::new(rhs.to_sql_expr(resolve_col)),
-            ),
-            Self::And(a, b) => SqlExpr::And(
-                Box::new(a.to_sql_expr(resolve_col)),
-                Box::new(b.to_sql_expr(resolve_col)),
-            ),
-            Self::Or(a, b) => SqlExpr::Or(
-                Box::new(a.to_sql_expr(resolve_col)),
-                Box::new(b.to_sql_expr(resolve_col)),
-            ),
-            Self::Not(a) => SqlExpr::Not(Box::new(a.to_sql_expr(resolve_col))),
-            Self::IsNull(a) => SqlExpr::IsNull(Box::new(a.to_sql_expr(resolve_col))),
-            Self::Like {
-                expr,
-                pattern,
-                negated,
-            } => SqlExpr::Like {
-                expr: Box::new(expr.to_sql_expr(resolve_col)),
-                pattern: Box::new(pattern.to_sql_expr(resolve_col)),
-                negated: *negated,
-            },
-            Self::InSet {
-                expr,
-                values,
-                negated,
-            } => SqlExpr::InSet {
-                expr: Box::new(expr.to_sql_expr(resolve_col)),
-                values: Arc::clone(values),
-                negated: *negated,
-            },
-            Self::Case {
-                operand,
-                branches,
-                else_expr,
-                ..
-            } => SqlExpr::Case {
-                operand: operand
-                    .as_deref()
-                    .map(|e| Box::new(e.to_sql_expr(resolve_col))),
-                branches: branches
-                    .iter()
-                    .map(|(w, t)| (w.to_sql_expr(resolve_col), t.to_sql_expr(resolve_col)))
-                    .collect(),
-                else_expr: else_expr
-                    .as_deref()
-                    .map(|e| Box::new(e.to_sql_expr(resolve_col))),
-            },
-            Self::Func { name, args, .. } => SqlExpr::Func {
-                name: name.clone(),
-                args: args.iter().map(|a| a.to_sql_expr(resolve_col)).collect(),
-            },
-            Self::Agg { func, arg, .. } => SqlExpr::Agg {
-                func: *func,
-                arg: arg.as_deref().map(|a| Box::new(a.to_sql_expr(resolve_col))),
-            },
-            Self::Exists { subquery, negated } => SqlExpr::Exists {
-                subquery: Box::new(subquery.original.clone()),
-                negated: *negated,
-            },
-            Self::InSubquery {
-                expr,
-                subquery,
-                negated,
-            } => SqlExpr::InSubquery {
-                expr: Box::new(expr.to_sql_expr(resolve_col)),
-                subquery: Box::new(subquery.original.clone()),
-                negated: *negated,
-            },
-            Self::ScalarSubquery { subquery, .. } => {
-                SqlExpr::ScalarSubquery(Box::new(subquery.original.clone()))
-            }
-            Self::ArraySubquery { subquery } => {
-                SqlExpr::ArraySubquery(Box::new(subquery.original.clone()))
-            }
-        }
-    }
 }
 
 /// A bound relation source in `FROM` or `JOIN`.
@@ -1128,8 +1030,12 @@ pub struct BoundSelect {
     pub output_schema: Vec<(String, DataType)>,
     /// Correlated outer [`ColumnBinding`]s referenced anywhere inside this query (`depth > 0`).
     pub outer_refs: Vec<ColumnBinding>,
-    /// Original parsed [`SelectStmt`] retained for incremental lowering paths.
-    pub original: SelectStmt,
+    /// The select list holds `*` or `t.*`.
+    pub wildcard: bool,
+    /// The parsed statement of a nested query (a subquery, CTE, derived table or `UNION`
+    /// branch), which the expression evaluator still runs; `None` for the statement the binder
+    /// was given, whose caller holds it.
+    pub original: Option<Box<SelectStmt>>,
 }
 
 /// Binding strictness mode.
@@ -1211,6 +1117,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         select: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<BoundSelect> {
+        let nested = !self.scope_stack.is_empty();
         let saved_ctes = self.cte_schemas.clone();
         let scope_id = self.alloc_scope_id();
         let mut scope = BindScope::new(scope_id);
@@ -1246,7 +1153,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let bound_from = match &select.from {
                 Some(tr) => {
                     let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
-                    scope.push_item(Some(qual), &cols)?;
+                    scope.push_item(Some(qual), cols)?;
                     Some(bf)
                 }
                 None => None,
@@ -1260,7 +1167,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     *top = BindScope::new(scope_id);
                 }
                 let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
-                let joined = scope.push_join(Some(qual), &cols, join.natural)?;
+                let joined = scope.push_join(Some(qual), cols, join.natural)?;
                 let bound_on = match &join.on {
                     Some(on_expr) => {
                         if let Some(top) = self.scope_stack.last_mut() {
@@ -1279,15 +1186,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 });
             }
 
+            // The scope moves onto the stack while the clauses bind and is taken back after.
             if let Some(top) = self.scope_stack.last_mut() {
-                *top = scope.clone();
+                *top = std::mem::replace(&mut scope, BindScope::new(scope_id));
             }
             let filter = select
                 .filter
                 .as_ref()
                 .map(|f| self.bind_condition(f, "WHERE", params))
                 .transpose()?;
-            let group_by_sql = crate::grouping::expand_group_by_aliases(select, &scope);
+            let group_by_sql = match self.scope_stack.last() {
+                Some(top) => crate::grouping::expand_group_by_aliases(select, top),
+                None => select.group_by.clone(),
+            };
             let group_by: Vec<TypedExpr> = group_by_sql
                 .iter()
                 .map(|g| self.bind_expr_inner(g, params))
@@ -1306,6 +1217,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             for (idx, item) in select.items.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
+                        let Some(scope) = self.scope_stack.last() else {
+                            continue;
+                        };
                         for entry in scope.star() {
                             check_col_limit(projections.len().saturating_add(1))?;
                             projections.push(BoundProjection {
@@ -1317,6 +1231,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                     SelectItem::QualifiedWildcard(qual) => {
                         let mut matched = false;
+                        let Some(scope) = self.scope_stack.last() else {
+                            continue;
+                        };
                         for entry in scope.qualified_star(qual) {
                             matched = true;
                             check_col_limit(projections.len().saturating_add(1))?;
@@ -1405,7 +1322,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                                 .filter(|(_, p)| p.name == col.column)
                                 .map(|(i, _)| i)
                                 .collect();
-                            if let [pos] = alias_hits.as_slice() {
+                            if let [pos, rest @ ..] = alias_hits.as_slice() {
+                                // Several outputs of that name are one column only when they
+                                // compute the same thing.
+                                if self.mode == BindMode::Strict
+                                    && rest
+                                        .iter()
+                                        .any(|&i| projections[i].expr != projections[*pos].expr)
+                                {
+                                    return Err(invalid(format!(
+                                        "ambiguous ORDER BY column {:?}",
+                                        col.column
+                                    )));
+                                }
                                 order_by.push(BoundOrderItem {
                                     target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
                                     order: *order,
@@ -1533,6 +1462,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
 
             let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
+            if let Some(top) = self.scope_stack.last_mut() {
+                scope = std::mem::replace(top, BindScope::new(scope_id));
+            }
 
             Ok(BoundSelect {
                 input_scope: scope,
@@ -1550,7 +1482,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 unions,
                 output_schema,
                 outer_refs,
-                original: select.clone(),
+                wildcard: select.items.iter().any(|it| {
+                    matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
+                }),
+                original: nested.then(|| Box::new(select.clone())),
             })
         })();
 

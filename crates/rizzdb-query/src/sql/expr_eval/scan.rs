@@ -20,7 +20,7 @@ pub(crate) fn exec_select_with_exprs(
         return exec_select_no_from(reader, select);
     }
     if select_is_aggregate(select) {
-        exec_agg_with_exprs(reader, select, exec_plain)
+        exec_agg_with_exprs(reader, select)
     } else {
         exec_scan_with_exprs(reader, select, exec_plain)
     }
@@ -67,52 +67,7 @@ pub(crate) fn try_stream_select_with_exprs(
         return Ok(None);
     }
 
-    let Ok(scan_schema) = build_scan_schema(reader, select) else {
-        return Ok(None);
-    };
-    let (pushable_filter, post_filter) =
-        split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-    let Ok((base_items, col_qualifiers, kept, schema)) =
-        build_pruned_base(reader, select, post_filter.as_ref(), &[], true)
-    else {
-        return Ok(None);
-    };
-    let pushed_order = try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
-    let pushed_order_limit = pushed_order.is_some();
-
-    let base_stmt = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items: base_items,
-        from: select.from.clone(),
-        joins: select.joins.clone(),
-        filter: pushable_filter,
-        group_by: Vec::new(),
-        having: None,
-        order_by: pushed_order.unwrap_or_default(),
-        limit: if pushed_order_limit {
-            select.limit
-        } else {
-            None
-        },
-        offset: if pushed_order_limit {
-            select.offset
-        } else {
-            None
-        },
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    super::super::vec_expr::try_stream_scan_vectorized(
-        reader,
-        select,
-        &base_stmt,
-        post_filter.as_ref(),
-        &col_qualifiers,
-        pushed_order_limit,
-        sink,
-    )
+    super::super::vec_expr::try_stream_scan_vectorized(reader, select, sink)
 }
 
 fn exec_select_no_from(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
@@ -212,6 +167,9 @@ fn exec_scan_with_exprs(
     select: &SelectStmt,
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
+    if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(reader, select)? {
+        return Ok(rs);
+    }
     let scan_schema = build_scan_schema(reader, select)?;
     let (base_rs, col_qualifiers, post_filter, pushed_order_limit) = {
         let (pushable_filter, where_post) =
@@ -251,16 +209,6 @@ fn exec_scan_with_exprs(
             offset_expr: None,
             unions: Vec::new(),
         };
-        if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(
-            reader,
-            select,
-            &base_stmt,
-            post_filter.as_ref(),
-            &col_qualifiers,
-            pushed_order_limit,
-        )? {
-            return Ok(rs);
-        }
         // What the vector scan cannot compile fails as the binder rejects it (catalog
         // relations expose columns the binder does not know).
         if !super::super::pg_catalog::select_references_catalog(select) {
@@ -632,10 +580,10 @@ pub(crate) fn build_scan_schema(
     };
     // The columns of `*` over the FROM clause's namespace.
     let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
-    scope.push_item(Some(from.qualifier()), &table_cols(&from.name)?)?;
+    scope.push_item(Some(from.qualifier()), table_cols(&from.name)?)?;
     for jc in &select.joins {
         let cols = table_cols(&jc.table.name)?;
-        let joined = scope.push_join(Some(jc.table.qualifier()), &cols, jc.natural)?;
+        let joined = scope.push_join(Some(jc.table.qualifier()), cols, jc.natural)?;
         scope.close_join(jc.kind, &joined);
     }
     Ok(scope

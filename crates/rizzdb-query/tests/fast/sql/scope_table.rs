@@ -140,3 +140,27 @@ fn natural_join_rejects_an_ambiguous_common_column() {
     let err = execute_sql(&e, sql).unwrap_err().to_string();
     assert!(err.contains("ambiguous"), "{err}");
 }
+
+#[test]
+fn order_by_a_name_of_two_outputs_needs_them_equal() {
+    let e = engine();
+    // Two different columns named `k`: the name is ambiguous, on a table as on a derived one.
+    for sql in [
+        "SELECT id AS k, k FROM sc_l ORDER BY k",
+        "SELECT id AS k, k FROM (SELECT id, k FROM sc_l) s ORDER BY k",
+    ] {
+        let err = execute_sql(&e, sql).unwrap_err().to_string();
+        assert!(err.contains("ambiguous ORDER BY column"), "{sql}: {err}");
+    }
+    // The same column twice is one sort key.
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT k, k FROM sc_l WHERE k IS NOT NULL ORDER BY k DESC LIMIT 1"
+        ),
+        vec![vec![
+            rizzdb_core::Value::Int64(2),
+            rizzdb_core::Value::Int64(2)
+        ]]
+    );
+}
