@@ -102,6 +102,12 @@ pub(super) enum CompiledExpr {
         else_expr: Option<Box<CompiledExpr>>,
         dt: DataType,
     },
+    /// A bound expression no vector kernel covers, evaluated row by row inside the batch
+    /// (`eval_typed_expr`) and collected into a column of its static type.
+    Row {
+        expr: Box<rizzdb_sql::TypedExpr>,
+        dt: DataType,
+    },
 }
 
 impl CompiledExpr {
@@ -112,7 +118,8 @@ impl CompiledExpr {
             | Self::BinOp { dt, .. }
             | Self::Neg { dt, .. }
             | Self::CaseCond { dt, .. }
-            | Self::CaseSimple { dt, .. } => *dt,
+            | Self::CaseSimple { dt, .. }
+            | Self::Row { dt, .. } => *dt,
             Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => DataType::Int64,
             Self::Cmp { .. }
             | Self::InTextLits { .. }
@@ -129,7 +136,7 @@ impl CompiledExpr {
     /// (arithmetic overflow or division by zero) and therefore must be short-circuited in `CASE`.
     fn may_error(&self) -> bool {
         match self {
-            Self::BinOp { .. } | Self::Neg { .. } => true,
+            Self::BinOp { .. } | Self::Neg { .. } | Self::Row { .. } => true,
             Self::Col { .. }
             | Self::Lit { .. }
             | Self::InTextLits { .. }
@@ -252,7 +259,93 @@ pub(super) fn compile_expr(
 /// Compiles an already-bound and type-coerced [`rizzdb_sql::TypedExpr`] directly using integer
 /// [`rizzdb_sql::SlotId`] coordinates (zero string column lookups).
 pub(super) fn compile_typed_expr(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
-    compile_typed_expr_hint(expr, None).ok()
+    compile_typed_expr_hint(expr, None)
+        .ok()
+        .or_else(|| row_compiled(expr))
+}
+
+/// The per-row form of `expr`, for a bound expression over the batch's own columns only.
+fn row_compiled(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr> {
+    if !row_evaluable(expr) {
+        return None;
+    }
+    Some(CompiledExpr::Row {
+        dt: expr.describe_data_type().unwrap_or(DataType::Int64),
+        expr: Box::new(expr.clone()),
+    })
+}
+
+/// Whether `eval_typed_expr` can evaluate `expr` from one batch row: no outer reference,
+/// aggregate, parameter, unresolved name or unmaterialized subquery.
+fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
+    use rizzdb_sql::TypedExpr;
+    match expr {
+        TypedExpr::Column(b) => b.depth == 0,
+        TypedExpr::Literal(..) => true,
+        TypedExpr::UnresolvedColumn(_)
+        | TypedExpr::Param { .. }
+        | TypedExpr::Agg { .. }
+        | TypedExpr::Exists { .. }
+        | TypedExpr::InSubquery { .. }
+        | TypedExpr::ScalarSubquery { .. }
+        | TypedExpr::ArraySubquery { .. } => false,
+        TypedExpr::Cast { expr, .. }
+        | TypedExpr::Neg { expr, .. }
+        | TypedExpr::Not(expr)
+        | TypedExpr::IsNull(expr)
+        | TypedExpr::InSet { expr, .. } => row_evaluable(expr),
+        TypedExpr::BinOp { lhs, rhs, .. }
+        | TypedExpr::Cmp { lhs, rhs, .. }
+        | TypedExpr::Like {
+            expr: lhs,
+            pattern: rhs,
+            ..
+        } => row_evaluable(lhs) && row_evaluable(rhs),
+        TypedExpr::And(a, b) | TypedExpr::Or(a, b) => row_evaluable(a) && row_evaluable(b),
+        TypedExpr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_none_or(row_evaluable)
+                && branches
+                    .iter()
+                    .all(|(w, t)| row_evaluable(w) && row_evaluable(t))
+                && else_expr.as_deref().is_none_or(row_evaluable)
+        }
+        TypedExpr::Func { args, .. } => args.iter().all(row_evaluable),
+    }
+}
+
+/// Evaluates `expr` on each row of `batch` into a column typed by its values, as the row
+/// interpreter types a result column (`reconcile_result_columns`); `dt` types an all-`NULL`
+/// column. Batches of one query can differ in type, so a result with a per-row column is
+/// reconciled once it is complete.
+fn eval_row_column(
+    expr: &rizzdb_sql::TypedExpr,
+    dt: DataType,
+    batch: &ResultBatch,
+) -> Result<Column> {
+    let n = batch.len();
+    let cols = batch.columns();
+    let mut row: Vec<Value> = Vec::with_capacity(cols.len());
+    let mut vals: Vec<Vec<Value>> = Vec::with_capacity(n);
+    for i in 0..n {
+        if i & 255 == 0 {
+            crate::budget::check_cancel()?;
+        }
+        row.clear();
+        row.extend(cols.iter().map(|c| c.get(i)));
+        vals.push(vec![super::expr_eval::eval_typed_expr(expr, &row, &[])?]);
+    }
+    let mut meta = [(String::new(), dt)];
+    super::expr_eval::reconcile_result_columns(&mut meta, &mut vals)?;
+    let mut out = Column::with_capacity(meta[0].1, n);
+    for v in &vals {
+        out.push(&v[0]);
+    }
+    Ok(out)
 }
 
 fn is_vec_scalar_dt(dt: DataType) -> bool {
@@ -741,6 +834,7 @@ pub(super) fn eval_column(expr: &CompiledExpr, batch: &ResultBatch) -> Result<Co
             else_expr,
             dt,
         } => eval_case_simple(operand, branches, else_expr.as_deref(), *dt, batch),
+        CompiledExpr::Row { expr, dt } => eval_row_column(expr, *dt, batch),
     }
 }
 
@@ -1867,6 +1961,17 @@ fn compile_vec_scan(
     })
 }
 
+fn has_row_item(items: &[CompiledScanItem]) -> bool {
+    items.iter().any(|it| {
+        matches!(
+            it,
+            CompiledScanItem::Expr {
+                expr: CompiledExpr::Row { .. }
+            }
+        )
+    })
+}
+
 fn eval_vec_scan_batch(
     compiled_filter: Option<&CompiledExpr>,
     compiled_items: &[CompiledScanItem],
@@ -1931,7 +2036,14 @@ pub(super) fn try_exec_scan_vectorized(
         }
         Ok(())
     })?;
-
+    if has_row_item(&compiled_items) {
+        // Per-row columns are typed per batch: reconcile the result's columns once.
+        let rows: Vec<Vec<Value>> = out_batches
+            .iter()
+            .flat_map(|b| (0..b.len()).map(move |i| b.columns().iter().map(|c| c.get(i)).collect()))
+            .collect();
+        return super::expr_eval::rows_to_result_set(out_meta, rows).map(Some);
+    }
     Ok(Some(ResultSet::new(out_meta, out_batches)))
 }
 
@@ -1957,7 +2069,7 @@ pub(super) fn try_stream_scan_vectorized(
     ) else {
         return Ok(None);
     };
-    if !compiled.plan.can_stream() {
+    if !compiled.plan.can_stream() || has_row_item(&compiled.compiled_items) {
         return Ok(None);
     }
     let CompiledVecScan {
