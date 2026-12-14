@@ -2507,7 +2507,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 }
 
 /// Returns `true` if `select` references any virtual `pg_catalog` or `information_schema` view.
-pub(super) fn select_references_catalog(select: &SelectStmt) -> bool {
+pub(crate) fn select_references_catalog(select: &SelectStmt) -> bool {
     let from_is_cat = select.from.as_ref().is_some_and(|t| {
         t.subquery.as_deref().is_some_and(select_references_catalog)
             || t.table_func

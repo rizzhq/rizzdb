@@ -301,6 +301,16 @@ fn exec_scan_with_exprs(
             )? {
                 return Ok(rs);
             }
+            // What the vector scan cannot compile fails as the binder rejects it (catalog
+            // relations expose columns the binder does not know).
+            if !super::super::pg_catalog::select_references_catalog(select) {
+                rizzdb_sql::bind_and_coerce_select(
+                    &super::super::ReaderCatalog(reader),
+                    select,
+                    rizzdb_sql::BindMode::Strict,
+                    &mut [],
+                )?;
+            }
             (
                 exec_plain(&base_stmt)?,
                 col_qualifiers,
