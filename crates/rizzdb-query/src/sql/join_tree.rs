@@ -346,7 +346,7 @@ impl LeafScan {
         }
         // An ordered scan sorts before its first batch.
         let ctx = crate::ExecCtx::current();
-        for rb in crate::run_with_ctx(reader, &self.plan, &ctx)?.into_batches() {
+        for rb in crate::exec::run_falling_back(reader, &self.plan, &ctx)?.into_batches() {
             each(rb)?;
         }
         Ok(())

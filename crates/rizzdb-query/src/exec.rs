@@ -771,6 +771,26 @@ pub(crate) fn run_each_with_ctx(
         return Err(Error::SchemaChanged { table: plan.table });
     }
     debug_assert!(!plan.query.is_aggregate() && plan.query.order_by.is_empty());
+    let mut emitted = false;
+    let mut counted = |rb: ResultBatch| {
+        emitted = true;
+        sink(rb)
+    };
+    match stream_plan(reader, plan, ctx, &mut counted) {
+        // Before any batch left, the fallback cannot repeat rows.
+        Err(Error::NotCovered { .. }) if !emitted && falls_back(plan) => {
+            stream_plan(reader, &plan.on_rows()?, ctx, sink)
+        }
+        other => other,
+    }
+}
+
+fn stream_plan(
+    reader: &impl Reader,
+    plan: &Plan,
+    ctx: &ExecCtx,
+    sink: &mut impl FnMut(ResultBatch) -> Result<()>,
+) -> Result<()> {
     let input = scan(reader, plan, ctx)?;
     if let Some(batch) = input.one_batch() {
         ctx.charge_batch(batch);
@@ -846,6 +866,23 @@ pub fn run_with_ctx(reader: &impl Reader, plan: &Plan, ctx: &ExecCtx) -> Result<
         }
         run_counted(reader, plan, ctx).map(|(r, _, _)| r)
     })
+}
+
+/// Like [`run_with_ctx`], but a plan whose index was dropped after planning re-runs on the
+/// row store or the table-columns scan, as [`execute`] does (ADR-0030).
+pub fn run_falling_back(reader: &impl Reader, plan: &Plan, ctx: &ExecCtx) -> Result<ResultSet> {
+    match run_with_ctx(reader, plan, ctx) {
+        Err(Error::NotCovered { .. }) if falls_back(plan) => {
+            run_with_ctx(reader, &plan.on_rows()?, ctx)
+        }
+        other => other,
+    }
+}
+
+/// Whether a `NotCovered` from `plan` (its index dropped after planning, ADR-0030) re-runs on
+/// the row store or the table-columns scan.
+fn falls_back(plan: &Plan) -> bool {
+    !plan.forced && plan.scan.path() != AccessPath::Row
 }
 
 /// Plans and runs a query; automatic selection falls back to the row store on `NotCovered`.

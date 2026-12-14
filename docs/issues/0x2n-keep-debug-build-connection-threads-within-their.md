@@ -1,0 +1,21 @@
+---
+id: ISS-0x2n
+title: "Keep debug-build connection threads within their stack at the parser's depth limits"
+status: planned
+priority: P2
+depends: []
+created: 2026-12-14
+---
+
+# ISS-0x2n — Keep debug-build connection threads within their stack at the parser's depth limits
+
+## Goal
+
+Found by the MS-0032 closeout audit ([review](../reviews/2026-12-14-claude.md)) (resource domain). In a debug build a connection thread (2 MiB stack)
+overflows below the parser's own limits: about 60 nested derived tables, 180 `||` operands, or 200
+arithmetic or cast operands abort the server. A release server handles every shape up to the
+limits (verified at 256 operators and 63 nested derived tables), so this affects debug builds and
+debug-built tests only.
+
+Done when debug builds survive every shape the limits admit (bigger connection stacks, or fewer
+frames per level), with a test at each limit.
