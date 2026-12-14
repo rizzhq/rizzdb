@@ -292,7 +292,7 @@ pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetP
                     def.name
                 )));
             }
-            Some(Candidates::from_u32(&hits.matched))
+            Some(hits.matched)
         }
         None => None,
     };

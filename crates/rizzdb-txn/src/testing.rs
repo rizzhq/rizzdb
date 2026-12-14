@@ -856,6 +856,9 @@ mod faulty {
         fn allocate_sequence(&self) -> u64 {
             self.sink.allocate_sequence()
         }
+        fn advance_sequence(&self, min_next: u64) {
+            self.sink.advance_sequence(min_next);
+        }
         fn supports_updates(&self) -> bool {
             self.sink.supports_updates()
         }

@@ -153,7 +153,7 @@ fn facet_rows_inner(
 
     // Choose the lowest-memory collection strategy for the requested sort and page window:
     // - BM25 (full-text match with no explicit order_by): collect visible matching RowIds directly
-    //   into a RoaringBitmap and call `fts_rank` (no sort, no Vec<Vec<Value>>, no throwaway
+    //   into a `Candidates` bitmap and call `fts_rank` (no sort, no Vec<Vec<Value>>, no throwaway
     //   Projection::Rows fetch).
     // - Bounded sorted page (`offset + limit <= TOP_K_LIMIT`): keep a bounded max-heap of size
     //   `offset + limit` (O(K) memory, O(N log K) time).
@@ -191,14 +191,12 @@ fn facet_rows_inner(
     } else if let Some((index, text)) = &q.text
         && keys.is_empty()
     {
-        let mut within = rizzdb_txn::RoaringBitmap::new();
+        let mut within = Candidates::new();
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
             for r in plan_select(&plan, &batch, &layout)? {
                 total += 1;
-                if let Ok(doc) = u32::try_from(batch.row_ids[r].sequence) {
-                    within.insert(doc);
-                }
+                within.insert(batch.row_ids[r].sequence);
             }
             crate::budget::check()?;
         }
@@ -392,7 +390,7 @@ fn page_of_set(
     if keys.is_empty() {
         return Ok(match &q.text {
             Some((index, text)) => reader
-                .fts_rank(index, text, Some(&set.to_u32()), take_n)?
+                .fts_rank(index, text, Some(set), take_n)?
                 .into_iter()
                 .skip(offset)
                 .take(limit)

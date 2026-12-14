@@ -35,6 +35,21 @@ impl EngineInner {
         Ok(n)
     }
 
+    /// **Test only:** advances `table`'s next allocated `RowId.sequence` to at least `min_next`,
+    /// enabling tests to exercise 64-bit `RowId` sequences (`> u32::MAX`) without inserting
+    /// four billion rows.
+    ///
+    /// # Errors
+    ///
+    /// `Error::UnknownTable` if `table` does not exist.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn test_advance_table_sequence(&self, table: TableId, min_next: u64) -> Result<()> {
+        let tbl = self.table(table).ok_or(Error::UnknownTable { table })?;
+        tbl.sink.advance_sequence(min_next);
+        Ok(())
+    }
+
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
     /// at `Tb`, and a subscription whose first record is `Tb + 1`. Taken under the commit lock,
     /// so no record is published between choosing `Tb` and registering (ADR-0003); with

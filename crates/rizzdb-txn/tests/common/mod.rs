@@ -675,11 +675,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         limit: usize,
     ) -> Result<Vec<RowId>, Error> {
         let hits = txn.fts_search(rizzdb_model::history::ITEMS_FTS, query, None, limit)?;
-        let ids: Vec<RowId> = hits
-            .matched
-            .iter()
-            .map(|d| RowId::new(u64::from(d)))
-            .collect();
+        let ids: Vec<RowId> = hits.matched.iter().map(RowId::new).collect();
         assert_eq!(hits.total_hits, ids.len() as u64, "fts total_hits");
         assert_eq!(hits.ids.len(), ids.len().min(limit), "fts top-k ids len");
         assert_eq!(hits.rows.len(), hits.ids.len(), "fts top-k rows len");

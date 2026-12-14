@@ -960,6 +960,11 @@ impl ApplySink for RefAuthority {
         self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[cfg(feature = "testing")]
+    fn advance_sequence(&self, min_next: u64) {
+        self.next_sequence.fetch_max(min_next, Ordering::Relaxed);
+    }
+
     fn supports_updates(&self) -> bool {
         true
     }

@@ -682,6 +682,11 @@ impl Candidates {
 
     /// The sequences below 2^32 as one `RoaringBitmap` (a full-text filter).
     pub fn to_u32(&self) -> RoaringBitmap {
+        if self.chunks.len() == 1
+            && let Some(c) = self.chunks.get(&0)
+        {
+            return c.clone();
+        }
         let mut out = RoaringBitmap::new();
         for (hi, c) in self.chunks.range(..1 << 16) {
             let base = u32::try_from(*hi).expect("below 2^16") << 16;

@@ -592,7 +592,7 @@ pub trait Reader {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
         let _ = (index, query, within, limit);
@@ -609,7 +609,7 @@ pub trait Reader {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         let hits = self.fts_search(index, query, within, limit)?;
@@ -630,7 +630,7 @@ pub trait Reader {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         self.fts_rank_scored(index, query, within, usize::MAX)
@@ -658,7 +658,7 @@ pub trait Reader {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<RowId>> {
         Ok(self.fts_search(index, query, within, limit)?.ids)
@@ -1309,7 +1309,7 @@ impl Reader for Txn<'_> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
         let hits = profile::timed(Phase::FtsMatch, || {
@@ -1322,7 +1322,7 @@ impl Reader for Txn<'_> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         profile::timed(Phase::FtsMatch, || {
@@ -1333,7 +1333,7 @@ impl Reader for Txn<'_> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         profile::timed(Phase::FtsMatch, || {
@@ -1344,7 +1344,7 @@ impl Reader for Txn<'_> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<RowId>> {
         profile::timed(Phase::FtsMatch, || {

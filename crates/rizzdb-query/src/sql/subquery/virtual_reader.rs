@@ -537,7 +537,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
         self.inner.fts_search(index, query, within, limit)
@@ -568,7 +568,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         self.inner.fts_rank_scored(index, query, within, limit)
@@ -578,7 +578,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<(RowId, f32)>> {
         self.inner
@@ -589,7 +589,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         &self,
         index: &str,
         query: &str,
-        within: Option<&rizzdb_txn::RoaringBitmap>,
+        within: Option<&rizzdb_txn::Candidates>,
         limit: usize,
     ) -> Result<Vec<RowId>> {
         self.inner.fts_rank(index, query, within, limit)

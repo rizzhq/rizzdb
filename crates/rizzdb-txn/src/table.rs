@@ -550,6 +550,12 @@ pub trait ApplySink: Send + Sync {
     /// Allocates the next `RowId.sequence`; a sequence is never reused (invariant 4).
     fn allocate_sequence(&self) -> u64;
 
+    /// **Test only:** advances the next allocated `RowId.sequence` to at least `min_next`.
+    #[cfg(feature = "testing")]
+    fn advance_sequence(&self, min_next: u64) {
+        let _ = min_next;
+    }
+
     /// Whether updates and deletes are applied; when they are not, `Txn::update` and
     /// `Txn::delete` fail with `Error::Unsupported` at operation time.
     fn supports_updates(&self) -> bool;
