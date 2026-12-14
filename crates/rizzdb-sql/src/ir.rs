@@ -878,7 +878,7 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     mode: BindMode,
     next_scope_id: u32,
     scope_stack: Vec<BindScope>,
-    cte_schemas: HashMap<String, Vec<(String, DataType)>>,
+    cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
 }
 
@@ -959,7 +959,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         dst.0 = new_name.clone();
                     }
                 }
-                self.cte_schemas.insert(cte.name.clone(), cols);
+                self.cte_schemas
+                    .insert(cte.name.clone(), std::sync::Arc::from(cols));
                 bound_ctes.push((cte.name.clone(), bound_cte));
             }
 
@@ -1375,8 +1376,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 qualifier,
             ));
         }
-        if let Some(cte_cols) = self.cte_schemas.get(&tr.name).cloned() {
-            let mut cols = cte_cols;
+        if let Some(cte_cols) = self.cte_schemas.get(&tr.name) {
+            let mut cols = cte_cols.to_vec();
             apply_col_aliases(&mut cols, &tr.column_aliases);
             return Ok((
                 BoundFrom::CteRef {

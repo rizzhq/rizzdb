@@ -289,10 +289,12 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
     }
 }
 
+type CteSchemaEntry = (String, std::sync::Arc<[(String, DataType)]>);
+
 fn describe_table_ref(
     reader: &impl CatalogLookup,
     tref: &TableRef,
-    ctes: &[(String, Vec<(String, DataType)>)],
+    ctes: &[CteSchemaEntry],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<ScopeCol>> {
     let qual = tref.alias.clone().unwrap_or_else(|| {
@@ -370,7 +372,7 @@ fn describe_table_ref(
 fn describe_select(
     reader: &impl CatalogLookup,
     select: &SelectStmt,
-    outer_ctes: &[(String, Vec<(String, DataType)>)],
+    outer_ctes: &[CteSchemaEntry],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
     Ok(describe_select_opt(reader, select, outer_ctes, params)?
@@ -382,20 +384,21 @@ fn describe_select(
 fn describe_select_opt(
     reader: &impl CatalogLookup,
     select: &SelectStmt,
-    outer_ctes: &[(String, Vec<(String, DataType)>)],
+    outer_ctes: &[CteSchemaEntry],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, Option<DataType>)>> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
     let mut ctes = outer_ctes.to_vec();
     for cte in &select.ctes {
+        rizzdb_core::check_query_cancel()?;
         let mut cols = describe_select(reader, &cte.query, &ctes, params)?;
         if let Some(renames) = &cte.columns {
             for (c, new_name) in cols.iter_mut().zip(renames.iter()) {
                 c.0 = new_name.clone();
             }
         }
-        ctes.push((cte.name.clone(), cols));
+        ctes.push((cte.name.clone(), std::sync::Arc::from(cols)));
     }
 
     let mut scope: Vec<ScopeCol> = Vec::new();

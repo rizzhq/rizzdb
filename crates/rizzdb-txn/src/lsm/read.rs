@@ -824,7 +824,12 @@ impl TableReader for LsmAuthority {
         let mut cursor = MergeCursor::with_bounds(&root.log_mems(tree), levels, from, upper)?;
         let mut key_buf = Vec::new();
         let mut count = 0u64;
+        let mut steps = 0u64;
         while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
+            if steps & 0x3ff == 0 {
+                rizzdb_core::check_query_cancel()?;
+            }
+            steps = steps.wrapping_add(1);
             if !in_upper_bound(&range.upper, &key_buf) {
                 break;
             }
