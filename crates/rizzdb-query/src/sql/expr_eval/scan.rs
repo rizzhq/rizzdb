@@ -12,17 +12,16 @@ use std::cmp::Ordering;
 /// `SelectItem::Expr`, or computed `WHERE`/`HAVING` expressions).
 pub(crate) fn exec_select_with_exprs(
     reader: &impl Reader,
-    select: &SelectStmt,
     bound: &rizzdb_sql::BoundSelect,
 ) -> Result<ResultSet> {
     let _clock = StatementClockGuard::enter();
-    if select.from.is_none() {
+    if bound.from.is_none() {
         return exec_select_no_from(bound);
     }
     if bound.is_aggregate() {
-        exec_agg_with_exprs(reader, select, bound)
+        exec_agg_with_exprs(reader, bound)
     } else {
-        exec_scan_with_exprs(reader, select, bound)
+        exec_scan_with_exprs(reader, bound)
     }
 }
 
@@ -102,13 +101,12 @@ fn exec_select_no_from(bound: &rizzdb_sql::BoundSelect) -> Result<ResultSet> {
 
 fn exec_scan_with_exprs(
     reader: &impl Reader,
-    select: &SelectStmt,
     bound: &rizzdb_sql::BoundSelect,
 ) -> Result<ResultSet> {
     if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(reader, bound)? {
         return Ok(rs);
     }
-    super::super::subquery::bound_exec::exec_bound_with(reader, select, bound)
+    super::super::subquery::bound_exec::exec_bound_with(reader, bound)
 }
 
 pub(crate) fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {

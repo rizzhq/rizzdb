@@ -536,9 +536,6 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
-    if !select.joins.is_empty() {
-        return join_tree::exec_select(reader, select);
-    }
     if let Some(rs) = pushdown::exec_select(reader, select)? {
         return Ok(rs);
     }
@@ -562,39 +559,37 @@ fn bind_select(reader: &impl Reader, select: &SelectStmt) -> Result<rizzdb_sql::
 /// bound statement.
 fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let bound = bind_select(reader, select)?;
-    match rizzdb_sql::lower_select(&bound) {
-        Ok(logical) => exec_logical_select(reader, select, logical),
-        Err(_) => expr_eval::exec_select_with_exprs(reader, select, &bound),
+    exec_bound_select(reader, &bound)
+}
+
+/// Runs the bound statement `bound` of a single table or a join (no FTS /
+/// JSON pushdown): a join on the join tree; one table on the plain plan when the statement
+/// lowers to it, else on the typed operators, which evaluate any bound statement.
+pub(super) fn exec_bound_select(
+    reader: &impl Reader,
+    bound: &rizzdb_sql::BoundSelect,
+) -> Result<ResultSet> {
+    if !bound.joins.is_empty() {
+        return join_tree::exec_bound(reader, bound);
+    }
+    match rizzdb_sql::lower_select(bound) {
+        Ok(logical) => exec_logical_select(reader, bound, logical),
+        Err(_) => expr_eval::exec_select_with_exprs(reader, bound),
     }
 }
 
-/// Runs a `select` of plain columns on the plain plan (a join on the join tree).
-fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    if !select.joins.is_empty() {
-        return join_tree::exec_select(reader, select);
-    }
-    let logical = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-        rizzdb_sql::plan_select(&ReaderCatalog(reader), select)
-    })?;
-    exec_logical_select(reader, select, logical)
-}
-
-/// Runs `select`'s lowered `logical` plan, then its `DISTINCT` and `OFFSET`.
+/// Runs `bound`'s lowered `logical` plan, then its `DISTINCT` and `OFFSET`.
 fn exec_logical_select(
     reader: &impl Reader,
-    select: &SelectStmt,
+    bound: &rizzdb_sql::BoundSelect,
     logical: LogicalPlan,
 ) -> Result<ResultSet> {
     let rs = run_logical(reader, logical)?;
-    if !select.distinct && select.offset.unwrap_or(0) == 0 {
+    let offset = bound.offset.unwrap_or(0);
+    if !bound.distinct && offset == 0 {
         return Ok(rs);
     }
-    apply_distinct_and_offset(
-        rs,
-        select.distinct,
-        select.offset.unwrap_or(0),
-        select.limit,
-    )
+    apply_distinct_and_offset(rs, bound.distinct, offset, bound.limit)
 }
 
 /// Optimizes and runs an unoptimized single-table [`LogicalPlan`], on the physical planner

@@ -12,7 +12,6 @@ use super::expr_eval::{
     ExprAggState, SqlSetValue, apply_post_ops_with_keys, eval_typed_expr, invalid,
     rows_to_result_set,
 };
-use super::parser::SelectStmt;
 use super::vec_expr::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
 use crate::ResultSet;
 use crate::aggregate::Aggregator;
@@ -35,7 +34,6 @@ fn plan_of(bound: &BoundSelect) -> Result<Option<AggregatePlan>> {
 /// passes `i64` only on the way).
 pub(super) fn exec_aggregate_native(
     reader: &impl Reader,
-    select: &SelectStmt,
     bound: &BoundSelect,
 ) -> Result<Option<ResultSet>> {
     let Some(plan) = plan_of(bound)? else {
@@ -50,7 +48,7 @@ pub(super) fn exec_aggregate_native(
         Err(Error::NumericOverflow) => return Ok(None),
         Err(e) => return Err(e),
     };
-    finish(select, &plan, rows).map(Some)
+    finish(bound, &plan, rows).map(Some)
 }
 
 /// Runs a grouped single-table `SELECT` from its bound [`AggregatePlan`]: the scan lowered from
@@ -58,7 +56,6 @@ pub(super) fn exec_aggregate_native(
 /// something does not compile (the row executor runs the statement).
 pub(super) fn exec_aggregate(
     reader: &impl Reader,
-    select: &SelectStmt,
     bound: &BoundSelect,
 ) -> Result<Option<ResultSet>> {
     let Some(plan) = plan_of(bound)? else {
@@ -105,7 +102,7 @@ pub(super) fn exec_aggregate(
     let prepare = || super::PlainPlan::from_logical(reader, input.logical.clone(), false, 0, None);
     let scan = prepare()?;
     let again = || prepare().map(Some);
-    run_fold(reader, select, &fold, scan, &again)
+    run_fold(reader, bound, &fold, scan, &again)
 }
 
 /// Whether the plan's output, `HAVING` and order keys read only the aggregate row.
@@ -122,12 +119,12 @@ fn output_reads_agg_row(plan: &AggregatePlan) -> bool {
 /// folds again (`again`) with the row accumulators, which pass `i64` only on the way.
 fn run_fold(
     reader: &impl Reader,
-    select: &SelectStmt,
+    bound: &BoundSelect,
     fold: &Fold<'_>,
     scan: super::PlainPlan,
     again: &dyn Fn() -> Result<Option<super::PlainPlan>>,
 ) -> Result<Option<ResultSet>> {
-    let direct = direct_projection(fold.plan, select);
+    let direct = direct_projection(fold.plan, bound);
     let columnar = if fold.columnar_fits() {
         match fold.columnar(reader, scan, direct.as_ref()) {
             Ok(r) => Some(r),
@@ -147,7 +144,7 @@ fn run_fold(
             fold.states(reader, scan)?
         }
     };
-    finish(select, fold.plan, agg_rows).map(Some)
+    finish(bound, fold.plan, agg_rows).map(Some)
 }
 
 /// The inputs a join aggregate reads (the group keys, then each aggregate's arguments) and
@@ -180,7 +177,6 @@ pub(super) fn join_aggregate_inputs(
 /// join tree.
 pub(super) fn exec_join_aggregate(
     reader: &impl Reader,
-    select: &SelectStmt,
     bound: &BoundSelect,
 ) -> Result<Option<ResultSet>> {
     let plan = AggregatePlan::from_bound(bound)?;
@@ -210,7 +206,7 @@ pub(super) fn exec_join_aggregate(
     };
     run_fold(
         reader,
-        select,
+        bound,
         &fold,
         super::PlainPlan::from_tree(tree),
         &again,
@@ -264,8 +260,8 @@ struct Direct {
     order_by: Vec<(usize, rizzdb_core::ast::Order)>,
 }
 
-fn direct_projection(plan: &AggregatePlan, select: &SelectStmt) -> Option<Direct> {
-    if plan.having.is_some() || select.distinct || select.offset.unwrap_or(0) > 0 {
+fn direct_projection(plan: &AggregatePlan, bound: &BoundSelect) -> Option<Direct> {
+    if plan.having.is_some() || bound.distinct || bound.offset.unwrap_or(0) > 0 {
         return None;
     }
     let positions = plan
@@ -290,7 +286,7 @@ fn direct_projection(plan: &AggregatePlan, select: &SelectStmt) -> Option<Direct
         .collect::<Option<Vec<_>>>()?;
     Some(Direct {
         positions,
-        limit: select.limit,
+        limit: bound.limit,
         order_by,
     })
 }
@@ -544,7 +540,7 @@ fn direct_result(d: &Direct, plan: &AggregatePlan, finished: Option<ResultBatch>
 /// `HAVING`, output items, `ORDER BY` keys, `DISTINCT` and `LIMIT`/`OFFSET` over the aggregate
 /// rows.
 fn finish(
-    select: &SelectStmt,
+    bound: &BoundSelect,
     plan: &AggregatePlan,
     agg_rows: Vec<Vec<Value>>,
 ) -> Result<ResultSet> {
@@ -604,9 +600,9 @@ fn finish(
         keys,
         &mut meta,
         &super::expr_eval::orders(&plan.order_by),
-        select.distinct,
-        select.offset.unwrap_or(0),
-        select.limit,
+        bound.distinct,
+        bound.offset.unwrap_or(0),
+        bound.limit,
     )?;
     rows_to_result_set(meta, out_rows)
 }
