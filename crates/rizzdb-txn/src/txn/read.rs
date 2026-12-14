@@ -998,6 +998,7 @@ impl<'e> Txn<'e> {
             let mut out: Vec<RowId> = Vec::with_capacity(limit.min(1024));
             let mut walked = 0usize;
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let chunk = if desc {
                     authority.key_entries_rev(
                         self.snapshot.read_ts,
@@ -1014,7 +1015,13 @@ impl<'e> Txn<'e> {
                     )?
                 };
                 let read = chunk.entries.len();
-                walked += read;
+                // When `chunk.more` is true the authority walked `chunk_size` keys (including
+                // tombstones and invisible versions), so count them against `max_entries`.
+                walked = walked.saturating_add(if chunk.more {
+                    chunk_size.max(read)
+                } else {
+                    read
+                });
                 for (_, id) in &chunk.entries {
                     if allowed.contains(id.sequence) {
                         out.push(*id);

@@ -2128,3 +2128,134 @@ fn verification_round3_p0_regressions() {
     );
     assert_eq!(fac_pool.used(), 0);
 }
+
+#[test]
+fn verification_round4_p0_regressions() {
+    use rizzdb_core::Value;
+    use rizzdb_core::ast::{col, lit};
+    use rizzdb_query::{
+        CancelToken, ExecCtx, FacetQuery, QueryMemoryPool, execute_sql_in_txn, facets,
+    };
+
+    let engine = Engine::create(Arc::new(SimVfs::new(4277)), EngineConfig::default()).unwrap();
+
+    // 1. Cumulative AST height across subquery boundaries must be bounded by MAX_TREE_DEPTH.
+    let chain = vec!["1"; 255].join(" + ");
+    let e1 = format!("(SELECT 1) + {chain}");
+    let e2 = format!("SELECT (SELECT {e1}) + {chain}");
+    assert!(
+        matches!(
+            rizzdb_sql::parse_sql(&e2),
+            Err(rizzdb_core::Error::InvalidQuery { .. })
+        ),
+        "cumulative AST height across subquery boundaries must exceed MAX_TREE_DEPTH"
+    );
+
+    // 2. Total CTE count is bounded by MAX_CTES in parser.
+    let mut ctes = vec!["c0 AS (SELECT 1 AS a)".to_owned()];
+    for i in 1..=rizzdb_sql::parser::MAX_CTES {
+        ctes.push(format!("c{i} AS (SELECT * FROM c0)"));
+    }
+    let too_many_ctes = format!("WITH {} SELECT * FROM c0", ctes.join(", "));
+    assert!(
+        matches!(
+            rizzdb_sql::parse_sql(&too_many_ctes),
+            Err(rizzdb_core::Error::InvalidQuery { .. })
+        ),
+        "CTE count above MAX_CTES must fail with InvalidQuery"
+    );
+
+    // 3. Incremental JOIN ON scope: later JOIN columns must not break coercion in earlier JOIN ON.
+    execute_sql(
+        &engine,
+        "CREATE TABLE jc_a (id INT PRIMARY KEY, i INT, flag BOOL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE jc_b (id INT PRIMARY KEY, f DOUBLE)").unwrap();
+    execute_sql(&engine, "CREATE TABLE jc_c (id INT PRIMARY KEY, f DOUBLE)").unwrap();
+    execute_sql(&engine, "INSERT INTO jc_a VALUES (1, 1, TRUE)").unwrap();
+    execute_sql(&engine, "INSERT INTO jc_b VALUES (1, 2.5)").unwrap();
+    execute_sql(&engine, "INSERT INTO jc_c VALUES (1, 9.9)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT jc_a.id FROM jc_a \
+             LEFT SEMI JOIN jc_b ON (CASE WHEN jc_a.flag THEN jc_a.i ELSE f END) / 2 > 0 \
+             JOIN jc_c ON jc_a.id = jc_c.id",
+        ),
+        vec![vec![Value::Int64(1)]],
+        "LEFT SEMI JOIN ON must coerce unqualified b.f unambiguously despite later JOIN c"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT jc_a.id FROM jc_a \
+             LEFT ANTI JOIN jc_b ON (CASE WHEN jc_a.flag THEN jc_a.i ELSE f END) / 2 > 0 \
+             JOIN jc_c ON jc_a.id = jc_c.id",
+        ),
+        Vec::<Vec<Value>>::new(),
+        "LEFT ANTI JOIN ON must coerce unqualified b.f unambiguously despite later JOIN c"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT jc_a.id, jc_b.id FROM jc_a \
+             LEFT JOIN jc_b ON (CASE WHEN jc_a.flag THEN jc_a.i ELSE f END) / 2 > 0 \
+             JOIN jc_c ON jc_a.id = jc_c.id",
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(1)]],
+        "LEFT JOIN ON must coerce unqualified b.f unambiguously despite later JOIN c"
+    );
+
+    // 4. Facet ordered_ranges with wide TEXT index keys reads IDs only and honors cancellation.
+    execute_sql(
+        &engine,
+        "CREATE TABLE wide_ix (id INT PRIMARY KEY, k TEXT NOT NULL, cat TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_wide_k ON wide_ix (k)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_wide_cat ON wide_ix USING BITMAP (cat)",
+    )
+    .unwrap();
+    {
+        let mut tx = engine.begin();
+        let pad = "k".repeat(2_000);
+        for i in 1..=50 {
+            execute_sql_in_txn(
+                &mut tx,
+                &format!("INSERT INTO wide_ix VALUES ({i}, '{i:04}_{pad}', 'c')"),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let tight = QueryMemoryPool::new(32 * 1024);
+    let (res, _) = tight
+        .run(|| {
+            let ro = engine.begin_read_only();
+            let fq = FacetQuery::table("wide_ix")
+                .filter(col("k").ge(lit(Value::text("0000"))))
+                .count("cat");
+            facets(&ro, &fq)
+        })
+        .unwrap();
+    assert_eq!(res.matched, 50);
+    assert_eq!(tight.used(), 0);
+
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancel = CancelToken::new(None, Some(flag));
+    let (ctx, _ctx_guard) = ExecCtx::new(None, cancel);
+    let cancel_res = ctx.enter(|| {
+        let ro = engine.begin_read_only();
+        let fq = FacetQuery::table("wide_ix")
+            .filter(col("k").ge(lit(Value::text("0000"))))
+            .count("cat");
+        facets(&ro, &fq)
+    });
+    assert!(
+        matches!(cancel_res, Err(rizzdb_core::Error::QueryCancelled { .. })),
+        "ordered-index facet range scan must honor CancelToken"
+    );
+}

@@ -53,6 +53,9 @@ pub const MAX_TABLE_CONSTRAINTS: usize = 1_600;
 /// while still admitting legitimate wide `IN (...)` / `OR` lists (up to ~20k items).
 pub const MAX_AST_NODES: usize = 131_072;
 
+/// Maximum total CTE definitions (`WITH ...`) accepted in a single SQL statement.
+pub const MAX_CTES: usize = 64;
+
 fn is_leaf_expr(e: &SqlExpr) -> bool {
     matches!(
         e,
@@ -766,7 +769,9 @@ pub fn parse_sql_with_token_limit(sql: &str, max_tokens: usize) -> Result<Statem
         pos: 0,
         depth: 0,
         last_height: 0,
+        select_max_height: 0,
         nodes: 0,
+        total_ctes: 0,
     };
     let stmt = p.parse_statement()?;
     p.consume_if(&Token::Semicolon);
@@ -789,7 +794,9 @@ pub fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
         pos: 0,
         depth: 0,
         last_height: 0,
+        select_max_height: 0,
         nodes: 0,
+        total_ctes: 0,
     };
     let expr = p.parse_expr()?;
     if !p.is_eof() {
@@ -806,7 +813,10 @@ struct Parser<'a> {
     depth: usize,
     /// Exact AST height of the most recently parsed `SqlExpr` subtree.
     last_height: usize,
+    /// Maximum AST height observed inside the active `SelectStmt` (propagated across subqueries).
+    select_max_height: usize,
     nodes: usize,
+    total_ctes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1040,8 +1050,15 @@ impl<'a> Parser<'a> {
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
         self.enter_depth()?;
+        let prev_max = self.select_max_height;
+        self.select_max_height = 1;
         let res = self.parse_select_inner();
         self.depth -= 1;
+        let sub_h = self.select_max_height.saturating_add(1);
+        self.select_max_height = prev_max.max(sub_h);
+        if res.is_ok() {
+            self.check_height(sub_h)?;
+        }
         res
     }
 
@@ -1049,6 +1066,10 @@ impl<'a> Parser<'a> {
         let mut ctes = Vec::new();
         if self.eat_kw("WITH") {
             loop {
+                self.total_ctes += 1;
+                if self.total_ctes > MAX_CTES {
+                    return Err(self.err(format!("query exceeds maximum CTE count ({MAX_CTES})")));
+                }
                 let name = self.parse_ident()?;
                 let columns = if self.consume_if(&Token::LParen) {
                     let mut cols = Vec::new();
@@ -2475,6 +2496,9 @@ impl<'a> Parser<'a> {
             )));
         }
         self.last_height = h;
+        if h > self.select_max_height {
+            self.select_max_height = h;
+        }
         Ok(())
     }
 
@@ -2852,7 +2876,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("SELECT") || self.is_kw("WITH") {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
-            self.check_height(lhs_h + 1)?;
+            self.check_height(lhs_h.max(self.last_height).saturating_add(1))?;
             if op == CmpOp::Eq && !is_all {
                 return Ok(SqlExpr::InSubquery {
                     expr: Box::new(lhs),
@@ -3021,7 +3045,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("SELECT") || self.is_kw("WITH") {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
-            self.check_height(lhs_h + 1)?;
+            self.check_height(lhs_h.max(self.last_height).saturating_add(1))?;
             return Ok(SqlExpr::InSubquery {
                 expr: Box::new(lhs),
                 subquery: Box::new(sub),
@@ -3442,7 +3466,7 @@ impl<'a> Parser<'a> {
     fn parse_paren_subquery(&mut self) -> Result<SqlExpr> {
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
-        self.last_height = 1;
+        self.check_height(self.last_height.saturating_add(1))?;
         Ok(SqlExpr::ScalarSubquery(Box::new(sub)))
     }
 
@@ -3451,7 +3475,7 @@ impl<'a> Parser<'a> {
         self.expect(&Token::LParen)?;
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
-        self.last_height = 1;
+        self.check_height(self.last_height.saturating_add(1))?;
         Ok(SqlExpr::Exists {
             subquery: Box::new(sub),
             negated: false,
@@ -3485,7 +3509,7 @@ impl<'a> Parser<'a> {
         self.pos += 2; // consume ARRAY and '('
         let sub = self.parse_select()?;
         self.expect(&Token::RParen)?;
-        self.last_height = 1;
+        self.check_height(self.last_height.saturating_add(1))?;
         Ok(SqlExpr::ArraySubquery(Box::new(sub)))
     }
 

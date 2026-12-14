@@ -134,7 +134,8 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         };
         let mut guard = crate::budget::BudgetGuard::new();
         if crate::budget::metered() {
-            let bytes: usize = rs
+            let meta_bytes = def.columns.iter().map(|c| c.name.len() + 48).sum::<usize>();
+            let row_bytes: usize = rs
                 .batches()
                 .iter()
                 .map(|b| {
@@ -142,7 +143,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
                         + crate::budget::columns_bytes(b.columns(), b.len())
                 })
                 .sum();
-            guard.reserve(bytes)?;
+            guard.reserve(meta_bytes.saturating_add(row_bytes))?;
         } else {
             crate::budget::check_cancel()?;
         }

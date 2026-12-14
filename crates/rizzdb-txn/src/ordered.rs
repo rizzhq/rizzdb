@@ -109,6 +109,13 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<rizzdb_core::Batch> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
+            if columns.is_empty() && matches!(keep, IndexKeep::All) {
+                let row_ids = self.index_read_row_ids(i, range)?;
+                return Ok(rizzdb_core::Batch {
+                    row_ids,
+                    columns: Vec::new(),
+                });
+            }
             let read = self.index_keep_read(i, range, keep)?;
             if cfg!(debug_assertions) {
                 // Debug recheck of every committed row against its index entry.
@@ -830,6 +837,7 @@ impl crate::Txn<'_> {
             let mut cut: Option<Vec<Value>> = None;
             let mut walked = 0usize;
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let (ix, entries) = if desc {
                     self.index_read_rev(i, &range, Some(chunk))?
                 } else {
@@ -985,6 +993,91 @@ impl crate::Txn<'_> {
         Ok(def.table)
     }
 
+    /// Reads the `RowId`s of ordered index `i` in `range` (with the transaction's write set
+    /// overlaid) in `RowId` order without retaining encoded `Key` payloads across chunks.
+    fn index_read_row_ids(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+    ) -> rizzdb_core::Result<Vec<RowId>> {
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        let def = cat.index_def(version, i)?;
+        let table = def.table;
+        let dropped = cat.index_dropped(version, i)
+            || (!self.is_staged_index(i) && {
+                let latest = self.engine.catalog_snapshot();
+                latest
+                    .catalog
+                    .index_dropped(latest.catalog.latest_catalog_version(), i)
+            });
+        let not_covered = || rizzdb_core::Error::NotCovered {
+            table,
+            requested: self.snapshot.read_ts,
+            coverage: None,
+        };
+        if cat.index_ready(version, i).is_none() || dropped {
+            return Err(not_covered());
+        }
+        let table_def = self.def_of(table)?;
+        let ix = OrderedIx::new(def, table_def);
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = self.reader_of(table);
+        let batch = self.engine.work_batch();
+        let mut row_ids: Vec<RowId> = Vec::new();
+        let mut after: Option<Key> = None;
+        loop {
+            rizzdb_core::check_query_cancel()?;
+            let chunk = match reader.index_entries(
+                self.snapshot.read_ts,
+                i,
+                range,
+                after.as_ref(),
+                batch,
+            ) {
+                Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                r => r?,
+            };
+            record_ordered_entries_asked(&self.engine.reps.index_stats, batch);
+            rizzdb_core::profile::count(
+                rizzdb_core::profile::Counter::OrderedEntries,
+                chunk.entries.len() as u64,
+            );
+            row_ids.extend(
+                chunk
+                    .entries
+                    .into_iter()
+                    .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
+                    .map(|(_, id)| id),
+            );
+            if !chunk.more {
+                break;
+            }
+            after = chunk.last;
+        }
+        for ((_, id), op) in self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+        {
+            match op {
+                crate::txn::WriteOp::Insert(row)
+                | crate::txn::WriteOp::Update(row, _)
+                | crate::txn::WriteOp::Patch(row, ..) => {
+                    let key = ix.entry(table_def, row, *id);
+                    if range.contains(&key) {
+                        row_ids.push(*id);
+                    }
+                }
+                crate::txn::WriteOp::Delete(..) => {}
+            }
+        }
+        row_ids.sort_unstable();
+        Ok(row_ids)
+    }
+
     /// The overlaid entries of `range`, at most `limit`, with the own rows' images: committed
     /// entries of rows this transaction did not write, merged in entry order with the own
     /// rows whose entry is in the range.
@@ -1033,6 +1126,7 @@ impl crate::Txn<'_> {
         // the doubling has nothing left to amortize).
         let mut ask = 0;
         loop {
+            rizzdb_core::check_query_cancel()?;
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
             // A drop between the check above and this read detaches the index from the
@@ -1131,6 +1225,7 @@ impl crate::Txn<'_> {
         let mut before: Option<Key> = None;
         let mut ask = 0;
         loop {
+            rizzdb_core::check_query_cancel()?;
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
             let chunk = match reader.index_entries_rev(
