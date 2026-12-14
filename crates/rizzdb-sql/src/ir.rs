@@ -909,6 +909,9 @@ pub enum BoundFrom {
         query: Box<BoundSelect>,
         /// Effective table qualifier.
         qualifier: String,
+        /// The columns it exposes: the query's output columns, renamed by the item's column
+        /// alias list.
+        columns: Vec<(String, DataType)>,
     },
     /// Reference to an in-scope `WITH` CTE.
     CteRef {
@@ -1085,6 +1088,37 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         id
     }
 
+    /// `json_col.key` read as `JSON_TEXT(json_col, 'key')` (ADR-0049): when no item in scope is
+    /// named `json_col` and it names one `Json` column in scope.
+    fn json_dot_path(&mut self, r: &ColRef) -> Result<Option<SqlExpr>> {
+        let Some(prefix) = &r.table else {
+            return Ok(None);
+        };
+        let is_item = self.scope_stack.iter().any(|s| {
+            s.entries
+                .iter()
+                .any(|e| e.qualifier.as_deref() == Some(prefix.as_str()))
+        });
+        if is_item {
+            return Ok(None);
+        }
+        let col = ColRef {
+            table: None,
+            column: prefix.clone(),
+        };
+        let json = matches!(
+            self.resolve_col(&col),
+            Ok(Some(b)) if b.data_type == DataType::Json
+        );
+        Ok(json.then(|| SqlExpr::Func {
+            name: "JSON_TEXT".to_owned(),
+            args: vec![
+                SqlExpr::Column(col),
+                SqlExpr::Literal(Value::text(&r.column)),
+            ],
+        }))
+    }
+
     /// Resolves `r` across the lexical scope stack (`depth == 0` is active scope, `depth > 0`
     /// walks outer scopes and records correlated references in `outer_ref_stack`).
     fn resolve_col(&mut self, r: &ColRef) -> Result<Option<ColumnBinding>> {
@@ -1139,6 +1173,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let bound_cte = self.bind_select(&cte.query, params)?;
                 let mut cols = bound_cte.output_schema.clone();
                 if let Some(rename) = &cte.columns {
+                    check_alias_count(&cte.name, cols.len(), rename.len())?;
                     for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
                         dst.0 = new_name.clone();
                     }
@@ -1431,6 +1466,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     .map(|e| {
                         let mut bound = self.bind_expr_inner(e, params)?;
                         param_as(&mut bound, DataType::Int64, params);
+                        check_count_expr(&bound)?;
                         Ok(bound)
                     })
                     .transpose()
@@ -1571,11 +1607,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if let Some(sub) = &tr.subquery {
             let bound = self.bind_select(sub, params)?;
             let mut cols = bound.output_schema.clone();
-            apply_col_aliases(&mut cols, &tr.column_aliases);
+            apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((
                 BoundFrom::Subquery {
                     query: Box::new(bound),
                     qualifier: qualifier.clone(),
+                    columns: cols.clone(),
                 },
                 cols,
                 qualifier,
@@ -1590,7 +1627,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             // A single-column table function's column takes the item's name (its alias), as in
             // PostgreSQL: `generate_series(1, 3) s` yields column `s`.
             cols[0].0.clone_from(&tr.name);
-            apply_col_aliases(&mut cols, &tr.column_aliases);
+            apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((
                 BoundFrom::TableFunc {
                     name: func_name.clone(),
@@ -1605,7 +1642,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }
         if let Some(cte_cols) = self.cte_schemas.get(&tr.name) {
             let mut cols = cte_cols.to_vec();
-            apply_col_aliases(&mut cols, &tr.column_aliases);
+            apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((
                 BoundFrom::CteRef {
                     cte_name: tr.name.clone(),
@@ -1623,7 +1660,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     .live_columns()
                     .map(|(_, c)| (c.name.clone(), c.data_type))
                     .collect();
-                apply_col_aliases(&mut cols, &tr.column_aliases);
+                apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
                 Ok((
                     BoundFrom::Table {
                         table_id: tid,
@@ -1668,7 +1705,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         Ok(match expr {
             SqlExpr::Column(col) => match self.resolve_col(col)? {
                 Some(b) => TypedExpr::Column(b),
-                None => TypedExpr::UnresolvedColumn(col.clone()),
+                None => match self.json_dot_path(col)? {
+                    Some(call) => self.bind_expr_inner(&call, params)?,
+                    None => TypedExpr::UnresolvedColumn(col.clone()),
+                },
             },
             SqlExpr::Literal(v) => TypedExpr::Literal(v.clone(), ExprType::of_value(v)),
             SqlExpr::Param(idx) => {
@@ -2075,10 +2115,57 @@ fn bind_permissive<C: CatalogLookup>(
         .unwrap_or_else(|_| TypedExpr::Literal(Value::Null, ExprType::Unknown))
 }
 
-fn apply_col_aliases(cols: &mut [(String, DataType)], aliases: &[String]) {
+/// Renames the leading columns of a `FROM` item; as in PostgreSQL, the list may be shorter than
+/// the item's columns but not longer.
+fn apply_col_aliases(
+    name: &str,
+    cols: &mut [(String, DataType)],
+    aliases: &[String],
+) -> Result<()> {
+    check_alias_count(name, cols.len(), aliases.len())?;
     for (dst, alias) in cols.iter_mut().zip(aliases.iter()) {
         dst.0 = alias.clone();
     }
+    Ok(())
+}
+
+fn check_alias_count(name: &str, available: usize, specified: usize) -> Result<()> {
+    if specified > available {
+        return Err(invalid(format!(
+            "table {name:?} has {available} columns available but {specified} columns specified"
+        )));
+    }
+    Ok(())
+}
+
+/// `LIMIT` / `OFFSET` may read parameters, outer columns and subqueries, but no column or
+/// aggregate of its own query level, as in PostgreSQL.
+fn check_count_expr(e: &TypedExpr) -> Result<()> {
+    match e {
+        TypedExpr::Column(c) if c.depth == 0 => {
+            return Err(invalid(
+                "argument of LIMIT/OFFSET must not contain variables",
+            ));
+        }
+        TypedExpr::UnresolvedColumn(_) => {
+            return Err(invalid(
+                "argument of LIMIT/OFFSET must not contain variables",
+            ));
+        }
+        TypedExpr::Agg { .. } => {
+            return Err(invalid(
+                "aggregate functions are not allowed in LIMIT/OFFSET",
+            ));
+        }
+        _ => {}
+    }
+    let mut res = Ok(());
+    e.for_each_child(|c| {
+        if res.is_ok() {
+            res = check_count_expr(c);
+        }
+    });
+    res
 }
 
 fn table_func_columns(

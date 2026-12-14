@@ -3,7 +3,7 @@ id: ADR-0074
 title: "Correlated subqueries run from their one bound statement"
 status: accepted
 created: 2026-12-14
-issues: [ISS-4k7w]
+issues: [ISS-4k7w, ISS-xdq4]
 ---
 
 # ADR-0074 — Correlated subqueries run from their one bound statement
@@ -64,3 +64,24 @@ there, and audits kept finding the two copies apart.
 - A join `ON` condition that reads the outer row makes the executor read each relation of
   that `FROM` whole and join them itself, slot by slot as the binder lays the joined scope
   out.
+
+## Amendments
+
+### 2026-12-14, ISS-xdq4
+
+Materialization runs from the bound statement too. Before, `WITH` items, derived tables,
+table functions and uncorrelated expression subqueries were run by rewriting the SQL AST
+(`materialize_expr`, `materialize_table_ref`, `resolve_table_column_aliases`), which kept its
+own column-alias and scoping rules.
+
+- A statement with subqueries is bound once. `WITH` items, derived tables and table functions
+  are run from their bound statements and registered as relations under the names and types
+  the binder exposed (`BoundFrom::Subquery::columns`, the `WITH` alias list); a renamed
+  `WITH` item shares the rows it already holds.
+- An uncorrelated expression subquery runs once and its result is placed into the bound
+  statement as a literal or an `InValueSet`, so the statement then runs on the plain path.
+- `LIMIT` / `OFFSET` are folded to counts once they hold no subquery. The binder rejects a
+  column or aggregate of the statement's own level in them, and an alias list longer than
+  its item's columns (a shorter list renames the leading columns), as PostgreSQL does.
+- The binder resolves the JSON dot-path sugar (`col.key`) of ADR-0049 at every level, so a
+  subquery no longer needs an AST rewrite for it.

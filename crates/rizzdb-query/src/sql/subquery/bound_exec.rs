@@ -15,15 +15,14 @@ use std::sync::Arc;
 use rizzdb_core::ast::BoundExpr;
 use rizzdb_core::{DataType, Error, Result, Value};
 use rizzdb_sql::{
-    AggregatePlan, BindMode, BoundFrom, BoundOrderTarget, BoundSelect, ColRef, ExprType,
-    InValueSet, PlanAgg, ScopeId, SelectItem, SelectStmt, SqlExpr, TypedExpr,
+    AggregatePlan, BoundFrom, BoundOrderTarget, BoundSelect, ExprType, InValueSet, PlanAgg,
+    ScopeId, TypedExpr,
 };
 
 use super::super::expr_eval::{
     ExprAggState, SqlSetValue, cmp_order_val, eval_typed_expr, expect_bool_condition,
     format_pg_array_values, reconcile_sort_keys, rows_to_result_set,
 };
-use super::super::parser::{JoinClause, TableRef};
 use super::virtual_reader::VirtualReader;
 use crate::ResultSet;
 use crate::reader::Reader;
@@ -36,34 +35,12 @@ fn invalid(msg: impl Into<String>) -> Error {
     }
 }
 
-/// Runs `select` (its `WITH` and derived tables already in `vreader`; its `FROM` item and joins
-/// `from` / `joins`) when an expression subquery in it reads the outer row. `Ok(None)` when
-/// none does.
+/// Runs the bound statement `b` (its `WITH` items registered, its `FROM` items that read no
+/// outer row resolved to tables) on the row executor, whose subqueries run per outer value.
 pub(super) fn exec_correlated<R: Reader>(
     vreader: &mut VirtualReader<'_, R>,
-    select: &SelectStmt,
-    from: &TableRef,
-    joins: &[JoinClause],
-) -> Result<Option<ResultSet>> {
-    let stmt = SelectStmt {
-        ctes: Vec::new(),
-        from: Some(from.clone()),
-        joins: joins.to_vec(),
-        ..select.clone()
-    };
-    let bound = rizzdb_sql::bind_and_coerce_select(
-        &super::super::ReaderCatalog(vreader),
-        &stmt,
-        BindMode::Strict,
-        &mut [],
-    )?;
-    if !statement_exprs(&bound).any(has_correlated_subquery) {
-        return Ok(None);
-    }
-    check_outer_aggregates(&bound)?;
-    if let Some(rs) = super::decorrelate::try_exec_decorrelated(vreader, select, from, joins)? {
-        return Ok(Some(rs));
-    }
+    b: &BoundSelect,
+) -> Result<ResultSet> {
     let mut exec = BoundExec {
         src: vreader,
         memo: HashMap::new(),
@@ -73,13 +50,23 @@ pub(super) fn exec_correlated<R: Reader>(
         registrations: Vec::new(),
         next_registration: 1,
     };
-    let rows = exec.run(&bound, Some(&stmt), &[])?;
-    let meta = bound
+    let rows = exec.run(b, &[])?;
+    let meta = b
         .projections
         .iter()
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
-    rows_to_result_set(meta, rows).map(Some)
+    rows_to_result_set(meta, rows)
+}
+
+/// Whether `b` needs the row executor: a subquery in a clause reads its rows, or a `FROM` item
+/// or join condition reads an outer row.
+pub(super) fn needs_row_executor(b: &BoundSelect) -> bool {
+    statement_exprs(b).any(has_correlated_subquery)
+        || b.joins
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(has_correlated_subquery))
+        || from_reads_outer(b)
 }
 
 /// Runs `select` row by row from its one bound statement `bound`: what the vectorized operators
@@ -98,7 +85,7 @@ pub(in crate::sql) fn exec_bound_with<R: Reader>(
         registrations: Vec::new(),
         next_registration: 1,
     };
-    let rows = exec.run(bound, None, &[])?;
+    let rows = exec.run(bound, &[])?;
     let meta = bound
         .projections
         .iter()
@@ -152,7 +139,7 @@ fn has_correlated_subquery(e: &TypedExpr) -> bool {
 
 /// Rejects an aggregate in a subquery whose argument reads outer columns only: it would
 /// aggregate over the outer query, which is not supported.
-fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
+pub(super) fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
     fn reads(e: &TypedExpr, local: &mut bool, outer: &mut bool) {
         match e {
             TypedExpr::Column(c) if c.depth == 0 => *local = true,
@@ -282,23 +269,25 @@ fn conjuncts<'a>(e: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
 trait Relations {
     type Rd: Reader;
     fn reader(&self) -> &Self::Rd;
-    /// Runs a statement over these relations.
-    fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet>;
     /// Runs a bound statement of tables over these relations.
     fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet>;
     /// What [`Relations::restore`] returns to: the virtual tables registered so far.
     fn checkpoint(&self) -> Checkpoint;
     fn restore(&mut self, at: Checkpoint);
-    fn register(&mut self, name: &str, cols: Option<&[String]>, rs: ResultSet) -> Result<()>;
-    fn register_derived(
+    /// Registers `rs` as the `WITH` item `name`.
+    fn register(&mut self, name: &str, rs: ResultSet) -> Result<()>;
+    /// The registered `WITH` item `name`, its columns named as `columns`.
+    fn cte(&mut self, name: &str, columns: &[(String, DataType)]) -> Result<Table>;
+    /// `rs` registered as the derived table `display`, its columns named as `columns`.
+    fn derived(
         &mut self,
         display: &str,
-        cols: Option<&[String]>,
+        columns: &[(String, DataType)],
         rs: ResultSet,
-    ) -> Result<String>;
-    /// `tr`, a derived table or table function, materialized and registered.
-    fn materialize(&mut self, tr: &TableRef) -> Result<TableRef>;
+    ) -> Result<Table>;
 }
+
+type Table = (rizzdb_core::TableId, Arc<rizzdb_core::TableDef>);
 
 #[derive(Default)]
 struct Checkpoint {
@@ -310,9 +299,6 @@ impl<R: Reader> Relations for VirtualReader<'_, R> {
     type Rd = Self;
     fn reader(&self) -> &Self {
         self
-    }
-    fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet> {
-        super::exec_in_virtual(self, stmt)
     }
     fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet> {
         super::super::exec_bound_unpushed(self, b)
@@ -327,19 +313,19 @@ impl<R: Reader> Relations for VirtualReader<'_, R> {
         self.prune_since(at.next_id);
         self.by_name = at.by_name;
     }
-    fn register(&mut self, name: &str, cols: Option<&[String]>, rs: ResultSet) -> Result<()> {
-        VirtualReader::register(self, name, cols, rs)
+    fn register(&mut self, name: &str, rs: ResultSet) -> Result<()> {
+        VirtualReader::register(self, name, None, rs)
     }
-    fn register_derived(
+    fn cte(&mut self, name: &str, columns: &[(String, DataType)]) -> Result<Table> {
+        super::cte_table(self, name, columns)
+    }
+    fn derived(
         &mut self,
         display: &str,
-        cols: Option<&[String]>,
+        columns: &[(String, DataType)],
         rs: ResultSet,
-    ) -> Result<String> {
-        VirtualReader::register_derived(self, display, cols, rs)
-    }
-    fn materialize(&mut self, tr: &TableRef) -> Result<TableRef> {
-        super::materialize_table_ref(self, tr)
+    ) -> Result<Table> {
+        super::derived_table(self, display, columns, rs)
     }
 }
 
@@ -352,9 +338,6 @@ impl<R: Reader> Relations for Direct<'_, R> {
     fn reader(&self) -> &R {
         self.0
     }
-    fn exec(&mut self, _: &SelectStmt) -> Result<ResultSet> {
-        Err(unmaterialized())
-    }
     fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet> {
         // The statements run here read plain columns of tables: the plain plan or the join
         // tree, never a pushdown (which would wrap the reader again).
@@ -364,28 +347,31 @@ impl<R: Reader> Relations for Direct<'_, R> {
         Checkpoint::default()
     }
     fn restore(&mut self, _: Checkpoint) {}
-    fn register(&mut self, _: &str, _: Option<&[String]>, _: ResultSet) -> Result<()> {
+    fn register(&mut self, _: &str, _: ResultSet) -> Result<()> {
         Err(unmaterialized())
     }
-    fn register_derived(&mut self, _: &str, _: Option<&[String]>, _: ResultSet) -> Result<String> {
+    fn cte(&mut self, _: &str, _: &[(String, DataType)]) -> Result<Table> {
         Err(unmaterialized())
     }
-    fn materialize(&mut self, _: &TableRef) -> Result<TableRef> {
+    fn derived(&mut self, _: &str, _: &[(String, DataType)], _: ResultSet) -> Result<Table> {
         Err(unmaterialized())
     }
 }
 
-/// Whether every `FROM` item of `b` is a base table.
-fn from_is_tables(b: &BoundSelect) -> bool {
-    std::iter::once(b.from.as_ref())
-        .flatten()
-        .chain(b.joins.iter().map(|j| &j.right))
-        .all(|f| matches!(f, BoundFrom::Table { .. }))
+/// The name `bf` is qualified by in its statement.
+fn qualifier_of(bf: &BoundFrom) -> String {
+    match bf {
+        BoundFrom::Table { qualifier, .. }
+        | BoundFrom::Subquery { qualifier, .. }
+        | BoundFrom::CteRef { qualifier, .. }
+        | BoundFrom::TableFunc { qualifier, .. }
+        | BoundFrom::Virtual { qualifier, .. } => qualifier.clone(),
+    }
 }
 
 /// The statement that reads `b`'s input: every column of its `FROM` items and joins, in input
 /// slot order.
-fn input_statement(b: &BoundSelect) -> BoundSelect {
+pub(super) fn input_statement(b: &BoundSelect) -> BoundSelect {
     let projections: Vec<rizzdb_sql::BoundProjection> = b
         .input_scope
         .entries
@@ -481,16 +467,10 @@ impl<S: Relations> BoundExec<'_, S> {
         Ok(())
     }
 
-    /// The rows of statement `b` (parsed as `ast`) under the outer rows `outer` (innermost
-    /// first).
-    fn run(
-        &mut self,
-        b: &BoundSelect,
-        ast: Option<&SelectStmt>,
-        outer: &[&[Value]],
-    ) -> Result<Rows> {
+    /// The rows of statement `b` under the outer rows `outer` (innermost first).
+    fn run(&mut self, b: &BoundSelect, outer: &[&[Value]]) -> Result<Rows> {
         let mark = self.work.reserved();
-        let rows = self.run_scoped(b, ast, outer);
+        let rows = self.run_scoped(b, outer);
         // What the statement held while it ran is released; the caller holds its rows.
         self.work.release(self.work.reserved().saturating_sub(mark));
         let rows = rows?;
@@ -498,14 +478,9 @@ impl<S: Relations> BoundExec<'_, S> {
         Ok(rows)
     }
 
-    fn run_scoped(
-        &mut self,
-        b: &BoundSelect,
-        ast: Option<&SelectStmt>,
-        outer: &[&[Value]],
-    ) -> Result<Rows> {
-        let saved = self.enter_ctes(b, ast, outer)?;
-        let rows = self.run_registered(b, ast, outer);
+    fn run_scoped(&mut self, b: &BoundSelect, outer: &[&[Value]]) -> Result<Rows> {
+        let saved = self.enter_ctes(b, outer)?;
+        let rows = self.run_registered(b, outer);
         if let Some((next_id, by_name)) = saved {
             self.registrations.pop();
             self.src.restore(Checkpoint { next_id, by_name });
@@ -519,7 +494,6 @@ impl<S: Relations> BoundExec<'_, S> {
     fn enter_ctes(
         &mut self,
         b: &BoundSelect,
-        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<
         Option<(
@@ -530,7 +504,6 @@ impl<S: Relations> BoundExec<'_, S> {
         if b.ctes.is_empty() {
             return Ok(None);
         }
-        let ast = ast.ok_or_else(unmaterialized)?;
         let saved = self.src.checkpoint();
         let saved = (saved.next_id, saved.by_name);
         // Each `WITH` item already reads under this registration: a later item reads an
@@ -541,10 +514,10 @@ impl<S: Relations> BoundExec<'_, S> {
         let mut stack = vec![empty];
         stack.extend_from_slice(outer);
         let mut register = || -> Result<()> {
-            for ((name, cte), def) in b.ctes.iter().zip(&ast.ctes) {
-                let rows = self.run(cte, Some(&def.query), &stack)?;
+            for (name, cte) in &b.ctes {
+                let rows = self.run(cte, &stack)?;
                 let rs = rows_to_result_set(cte.output_schema.clone(), rows)?;
-                self.src.register(name, def.columns.as_deref(), rs)?;
+                self.src.register(name, rs)?;
             }
             Ok(())
         };
@@ -559,20 +532,15 @@ impl<S: Relations> BoundExec<'_, S> {
         Ok(Some(saved))
     }
 
-    fn run_registered(
-        &mut self,
-        b: &BoundSelect,
-        ast: Option<&SelectStmt>,
-        outer: &[&[Value]],
-    ) -> Result<Rows> {
+    fn run_registered(&mut self, b: &BoundSelect, outer: &[&[Value]]) -> Result<Rows> {
         if b.unions.is_empty() {
-            let rows = self.body(b, ast, outer)?;
+            let rows = self.body(b, outer)?;
             return self.shape(b, rows, outer);
         }
         // Each arm yields its rows; the first arm's ORDER BY / LIMIT shape the union.
         let mut rows: Rows = Vec::new();
         let mut seen: HashMap<Vec<SqlSetValue>, ()> = HashMap::new();
-        let first = self.body(b, ast, outer)?.into_iter().map(|(out, _)| out);
+        let first = self.body(b, outer)?.into_iter().map(|(out, _)| out);
         let mut add = |rows: &mut Rows, distinct: bool, arm: Vec<Vec<Value>>| {
             for r in arm {
                 if distinct {
@@ -587,10 +555,7 @@ impl<S: Relations> BoundExec<'_, S> {
         let all_distinct = b.unions.iter().any(|u| !u.all);
         add(&mut rows, all_distinct, first.collect());
         for u in &b.unions {
-            let Some(arm_ast) = u.select.original.as_deref() else {
-                return Err(invalid("a UNION arm keeps its parsed statement"));
-            };
-            let arm = self.run(&u.select, Some(arm_ast), outer)?;
+            let arm = self.run(&u.select, outer)?;
             add(&mut rows, !u.all, arm);
         }
         let keyed = rows
@@ -624,10 +589,9 @@ impl<S: Relations> BoundExec<'_, S> {
     fn body(
         &mut self,
         b: &BoundSelect,
-        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
-        let (input, residual) = self.input(b, ast, outer)?;
+        let (input, residual) = self.input(b, outer)?;
         let mut rows = Vec::new();
         for (i, row) in input.iter().enumerate() {
             if i & 63 == 0 {
@@ -851,7 +815,6 @@ impl<S: Relations> BoundExec<'_, S> {
     fn input<'e>(
         &mut self,
         b: &'e BoundSelect,
-        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<(Rc<Rows>, Vec<&'e TypedExpr>)> {
         let mut all = Vec::new();
@@ -930,81 +893,9 @@ impl<S: Relations> BoundExec<'_, S> {
         if once && let Some(rows) = self.inputs.get(&at) {
             return Ok((Rc::clone(rows), all));
         }
-        if !reads_outer && from_is_tables(b) {
-            // Tables only: the bound input statement runs on the join tree or the plain plan.
-            let rows = if b.from.is_none() {
-                vec![Vec::new()]
-            } else {
-                self.src.exec_bound(&input_statement(b))?.to_rows()
-            };
-            if once {
-                self.charge(&rows)?;
-            } else {
-                self.hold_rows(&rows)?;
-            }
-            let rows = Rc::new(rows);
-            if once {
-                self.inputs.insert(at, Rc::clone(&rows));
-            }
-            return Ok((rows, all));
-        }
-        let ast = ast.ok_or_else(unmaterialized)?;
         let saved_next = self.src.checkpoint();
-        let mut from = ast.from.clone();
-        let mut joins = ast.joins.clone();
-        if reads_outer {
-            if let (Some(tr), Some(bf)) = (from.as_mut(), b.from.as_ref()) {
-                *tr = self.relation_under_outer(tr, bf, outer)?;
-            }
-            for (jc, bj) in joins.iter_mut().zip(&b.joins) {
-                jc.table = self.relation_under_outer(&jc.table, &bj.right, outer)?;
-            }
-            if b.joins
-                .iter()
-                .any(|j| j.on.as_ref().is_some_and(reads_column_outer))
-                && let Some(tr) = &from
-            {
-                let rows = self.join_under_outer(b, tr, &joins, outer);
-                self.src.restore(saved_next);
-                return Ok((Rc::new(rows?), all));
-            }
-        }
-        let items = b
-            .input_scope
-            .entries
-            .iter()
-            .map(|e| SelectItem::Column {
-                col: ColRef {
-                    table: e.qualifier.clone(),
-                    column: e.name.clone(),
-                },
-                alias: None,
-            })
-            .collect();
-        let base = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items,
-            from,
-            joins,
-            filter: None,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-        let rows = if base.from.is_none() {
-            Ok(vec![Vec::new()])
-        } else {
-            self.src.exec(&base).map(|rs| rs.to_rows())
-        };
-        if reads_outer {
-            self.src.restore(saved_next);
-        }
+        let rows = self.input_rows(b, outer);
+        self.src.restore(saved_next);
         let rows = rows?;
         if once {
             self.charge(&rows)?;
@@ -1018,24 +909,88 @@ impl<S: Relations> BoundExec<'_, S> {
         Ok((rows, all))
     }
 
+    /// Every column of `b`'s `FROM` items and joins, in input slot order: each derived table,
+    /// table function or `WITH` item becomes a table of the reader (one that reads the outer row
+    /// runs under it), and the joined tables run as one statement of tables; when a join
+    /// condition reads the outer row or holds a subquery, the rows are joined here.
+    fn input_rows(&mut self, b: &BoundSelect, outer: &[&[Value]]) -> Result<Rows> {
+        let mut resolved = input_statement(b);
+        let Some(from) = &b.from else {
+            return Ok(vec![Vec::new()]);
+        };
+        resolved.from = Some(self.relation(from, outer)?);
+        for (j, bj) in resolved.joins.iter_mut().zip(&b.joins) {
+            j.right = self.relation(&bj.right, outer)?;
+        }
+        if b.joins.iter().any(|j| {
+            j.on.as_ref()
+                .is_some_and(|on| reads_column_outer(on) || has_subquery(on))
+        }) {
+            return self.join_under_outer(&resolved, outer);
+        }
+        Ok(self.src.exec_bound(&resolved)?.to_rows())
+    }
+
+    /// `bf` as a table of the reader: a `WITH` item, or a derived table or table function run
+    /// under the outer rows `outer` and registered.
+    fn relation(&mut self, bf: &BoundFrom, outer: &[&[Value]]) -> Result<BoundFrom> {
+        let (qualifier, (table_id, def)) = match bf {
+            BoundFrom::Table { .. } | BoundFrom::Virtual { .. } => return Ok(bf.clone()),
+            BoundFrom::CteRef {
+                cte_name,
+                qualifier,
+                columns,
+            } => (qualifier, self.src.cte(cte_name, columns)?),
+            BoundFrom::Subquery {
+                query,
+                qualifier,
+                columns,
+            } => {
+                // A derived table sees no peer `FROM` item: its outer rows start one level up.
+                let empty: &[Value] = &[];
+                let mut stack = vec![empty];
+                stack.extend_from_slice(outer);
+                let rows = self.run(query, &stack)?;
+                let rs = rows_to_result_set(query.output_schema.clone(), rows)?;
+                (qualifier, self.src.derived(qualifier, columns, rs)?)
+            }
+            BoundFrom::TableFunc {
+                name,
+                args,
+                qualifier,
+                columns,
+                with_ordinality,
+            } => {
+                let values = args
+                    .iter()
+                    .map(|a| self.eval(a, &[], &[], outer))
+                    .collect::<Result<Vec<_>>>()?;
+                let rs = super::eval_table_func(name, &values, columns, *with_ordinality)?;
+                (qualifier, self.src.derived(qualifier, columns, rs)?)
+            }
+        };
+        Ok(BoundFrom::Table {
+            table_id,
+            def,
+            qualifier: qualifier.clone(),
+        })
+    }
+
     /// The joined input of `b` when a join condition reads the outer row: each relation is read
     /// whole and joined here, slot by slot as the binder lays the joined scope out (left
     /// columns, then the right ones; none of the right ones after a semi or anti join).
-    fn join_under_outer(
-        &mut self,
-        b: &BoundSelect,
-        from: &TableRef,
-        joins: &[JoinClause],
-        outer: &[&[Value]],
-    ) -> Result<Rows> {
+    fn join_under_outer(&mut self, b: &BoundSelect, outer: &[&[Value]]) -> Result<Rows> {
+        let Some(from) = &b.from else {
+            return Ok(vec![Vec::new()]);
+        };
         let (mut rows, cols) = self.relation_rows(from)?;
         // The joined scope, laid out by the binder's own join rules.
         let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
-        scope.push_item(Some(from.qualifier()), cols)?;
-        for (jc, bj) in joins.iter().zip(&b.joins) {
-            let (right, right_cols) = self.relation_rows(&jc.table)?;
+        scope.push_item(Some(qualifier_of(from)), cols)?;
+        for bj in &b.joins {
+            let (right, right_cols) = self.relation_rows(&bj.right)?;
             let width = right_cols.len();
-            let joined = scope.push_join(Some(jc.table.qualifier()), right_cols, bj.natural)?;
+            let joined = scope.push_join(Some(qualifier_of(&bj.right)), right_cols, bj.natural)?;
             scope.close_join(bj.kind, &joined);
             let pairs = joined.natural_pairs;
             let semi = matches!(
@@ -1093,80 +1048,31 @@ impl<S: Relations> BoundExec<'_, S> {
         Ok(rows)
     }
 
-    /// Every row and column of one relation of the reader.
+    /// Every row and live column of the table `bf`, with the columns' names and types.
     #[allow(clippy::type_complexity)]
-    fn relation_rows(&mut self, tr: &TableRef) -> Result<(Rows, Vec<(String, DataType)>)> {
-        let stmt = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items: vec![SelectItem::QualifiedWildcard(tr.qualifier())],
-            from: Some(tr.clone()),
-            joins: Vec::new(),
-            filter: None,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
+    fn relation_rows(&mut self, bf: &BoundFrom) -> Result<(Rows, Vec<(String, DataType)>)> {
+        let BoundFrom::Table { table_id, def, .. } = bf else {
+            return Err(unmaterialized());
         };
-        let rs = self.src.exec(&stmt)?;
-        let names = rs.columns().to_vec();
-        let rows = rs.to_rows();
+        let live: Vec<_> = def.live_columns().collect();
+        let schema: Vec<(String, DataType)> = live
+            .iter()
+            .map(|(_, c)| (c.name.clone(), c.data_type))
+            .collect();
+        let logical = rizzdb_sql::LogicalPlan::Project {
+            columns: live.iter().map(|(id, _)| *id).collect(),
+            schema: schema.clone(),
+            input: Box::new(rizzdb_sql::LogicalPlan::TableScan {
+                table: *table_id,
+                def: def.clone(),
+                projection: None,
+                filters: Vec::new(),
+                force: None,
+            }),
+        };
+        let rows = super::super::run_logical(self.src.reader(), logical)?.to_rows();
         self.hold_rows(&rows)?;
-        Ok((rows, names))
-    }
-
-    /// `tr` (bound as `bf`) as a relation of the reader: a derived table or table function that
-    /// reads the outer row runs under it and is registered; any other stays as written.
-    fn relation_under_outer(
-        &mut self,
-        tr: &TableRef,
-        bf: &BoundFrom,
-        outer: &[&[Value]],
-    ) -> Result<TableRef> {
-        match bf {
-            BoundFrom::Subquery { query, .. } if !query.outer_refs.is_empty() => {
-                let Some(sub_ast) = tr.subquery.as_deref() else {
-                    return Ok(tr.clone());
-                };
-                let empty: &[Value] = &[];
-                let mut stack = vec![empty];
-                stack.extend_from_slice(outer);
-                let rows = self.run(query, Some(sub_ast), &stack)?;
-                let rs = rows_to_result_set(query.output_schema.clone(), rows)?;
-                let renames = super::resolve_table_column_aliases(tr, rs.columns())?;
-                let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
-                let synth = self
-                    .src
-                    .register_derived(&exposed, renames.as_deref(), rs)?;
-                Ok(TableRef {
-                    name: synth,
-                    alias: Some(exposed),
-                    subquery: None,
-                    table_func: None,
-                    with_ordinality: false,
-                    column_aliases: Vec::new(),
-                })
-            }
-            BoundFrom::TableFunc { args, .. } if args.iter().any(reads_column_outer) => {
-                let Some((name, _)) = &tr.table_func else {
-                    return Ok(tr.clone());
-                };
-                let values = args
-                    .iter()
-                    .map(|a| self.eval(a, &[], &[], outer).map(SqlExpr::Literal))
-                    .collect::<Result<Vec<_>>>()?;
-                let literal = TableRef {
-                    table_func: Some((name.clone(), values)),
-                    ..tr.clone()
-                };
-                self.src.materialize(&literal)
-            }
-            _ => Ok(tr.clone()),
-        }
+        Ok((rows, schema))
     }
 
     /// The rows of subquery `sub` for the outer rows `[row, outer...]`.
@@ -1195,11 +1101,8 @@ impl<S: Relations> BoundExec<'_, S> {
         if let Some(rows) = self.memo.get(&at) {
             return Ok(Rc::clone(rows));
         }
-        let Some(ast) = sub.original.as_deref() else {
-            return Err(invalid("a subquery keeps its parsed statement"));
-        };
         let mark = self.work.reserved();
-        let rows = self.run(sub, Some(ast), &stack)?;
+        let rows = self.run(sub, &stack)?;
         // The memo keeps the rows: they move from the work to the cache charge.
         self.work.release(self.work.reserved().saturating_sub(mark));
         self.charge(&rows)?;
@@ -1393,7 +1296,7 @@ fn read_slots(b: &BoundSelect, width: usize) -> Vec<bool> {
 }
 
 /// Whether `e` reads a column of an enclosing statement (`depth > 0`), here or in a subquery.
-fn reads_column_outer(e: &TypedExpr) -> bool {
+pub(super) fn reads_column_outer(e: &TypedExpr) -> bool {
     match e {
         TypedExpr::Column(b) => b.depth > 0,
         _ => {
