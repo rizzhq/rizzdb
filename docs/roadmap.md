@@ -48,6 +48,10 @@ scripts/records.py issue next                       # what to work on
   `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
   `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), and window functions
   (`ISS-tqcm`).
+- [MS-0035 — Real-world application workloads: analytics and search stacks on one engine](milestones/0035-real-world-application-workloads-analytics-and.md):
+  schemas and query shapes of open-source apps that run PostgreSQL + ClickHouse / OpenSearch
+  today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured on RizzDB against the
+  reference databases; after `MS-0023`, `UUID` / `TIMESTAMPTZ` (`ISS-6bgk`) and ideally `MS-0010`.
 - [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
   seeded deterministic executor (`ISS-z1aa`) and whole-engine simulator (`ISS-5twg`), stateful &
   configuration-metamorphic tests (`ISS-fv1n`), Hegel pilot (`ISS-hktr`), continuous fuzzing
