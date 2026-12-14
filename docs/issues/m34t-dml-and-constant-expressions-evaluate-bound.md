@@ -1,11 +1,12 @@
 ---
 id: ISS-m34t
 title: "DML and constant expressions evaluate bound plans"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0032
 depends: [ISS-gkw3]
 created: 2026-12-14
+closed: 2026-12-14
 ---
 
 # ISS-m34t — DML and constant expressions evaluate bound plans
