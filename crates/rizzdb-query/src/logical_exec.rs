@@ -172,7 +172,7 @@ fn scan_plan(reader: &impl Reader, node: &LogicalPlan) -> Result<Option<crate::p
         limit: None,
         output,
     };
-    let physical = plan_bound(reader, *table, (**def).clone(), bound, *force)?;
+    let physical = plan_bound(reader, *table, def.clone(), bound, *force)?;
     Ok(Some(physical))
 }
 

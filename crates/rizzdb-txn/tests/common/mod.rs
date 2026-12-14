@@ -348,10 +348,16 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         self.engine.gc();
     }
     fn table_def(&self, txn: &Txn<'e>, table: TableId) -> Option<rizzdb_core::TableDef> {
-        txn.table_def(table).ok()
+        txn.table_def(table)
+            .ok()
+            .map(std::sync::Arc::unwrap_or_clone)
     }
     fn latest_table_def(&self, table: TableId) -> Option<rizzdb_core::TableDef> {
-        self.engine.begin_read_only().table_def(table).ok()
+        self.engine
+            .begin_read_only()
+            .table_def(table)
+            .ok()
+            .map(std::sync::Arc::unwrap_or_clone)
     }
     fn resolve_table(&self, txn: &Txn<'e>, name: &str) -> Result<TableId, Error> {
         txn.table(name)

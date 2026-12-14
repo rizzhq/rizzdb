@@ -99,7 +99,7 @@ impl EngineInner {
                         let entry = CatalogEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            def: def.clone(),
+                            def: std::sync::Arc::new(def.clone()),
                         };
                         if let Some(authority) = authorities.remove(&def.id) {
                             store.add_table(entry, authority);
@@ -116,7 +116,7 @@ impl EngineInner {
                         let entry = CatalogEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            def: table.clone(),
+                            def: std::sync::Arc::new(table.clone()),
                         };
                         if let Some(authority) = authorities.remove(&table.id) {
                             store.add_table(entry, authority);
@@ -161,7 +161,7 @@ impl EngineInner {
                         store.catalog.add_table(CatalogEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            def: def.clone(),
+                            def: std::sync::Arc::new(def.clone()),
                         });
                     }
                     // Readiness and drops (ADR-0030). The representation of a dropped index is

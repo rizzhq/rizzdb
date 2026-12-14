@@ -52,7 +52,7 @@ pub trait CatalogLookup {
     /// Resolves a table name to its [`TableId`].
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// Returns the snapshot's [`TableDef`] for `table`.
-    fn table_def(&self, table: TableId) -> Result<TableDef>;
+    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>>;
 }
 
 /// Folds a list of boolean conjuncts into one `AND` expression (`None` if empty), as a balanced
@@ -193,11 +193,11 @@ fn fuzz_sql_str(sql: &str) {
             }
         }
 
-        fn table_def(&self, table: TableId) -> Result<TableDef> {
+        fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
             if table == self.items.id {
-                Ok(self.items.clone())
+                Ok(std::sync::Arc::new(self.items.clone()))
             } else if table == self.orders.id {
-                Ok(self.orders.clone())
+                Ok(std::sync::Arc::new(self.orders.clone()))
             } else {
                 Err(Error::UnknownTable { table })
             }

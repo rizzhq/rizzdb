@@ -44,7 +44,7 @@ pub enum LogicalPlan {
         /// The table identifier.
         table: TableId,
         /// The table definition captured at the snapshot.
-        def: Box<TableDef>,
+        def: std::sync::Arc<TableDef>,
         /// Pruned column list (`None` means all live columns of `def`).
         projection: Option<Vec<ColumnId>>,
         /// Filter conjuncts pushed down to the scan.
@@ -131,13 +131,13 @@ impl LogicalPlan {
     /// Lowers a single-table [`BoundQuery`] into a [`LogicalPlan`].
     pub fn from_bound(
         table: TableId,
-        def: TableDef,
+        def: std::sync::Arc<TableDef>,
         bound: &BoundQuery,
         force: Option<AccessPath>,
     ) -> Self {
         let mut node = Self::TableScan {
             table,
-            def: Box::new(def),
+            def,
             projection: None,
             filters: Vec::new(),
             force,
@@ -335,7 +335,7 @@ mod tests {
             .order_by("sum(amount)", Order::Desc)
             .limit(5);
         let bound = q.bind(&def).unwrap();
-        let lp = LogicalPlan::from_bound(TableId::ZERO, def, &bound, None);
+        let lp = LogicalPlan::from_bound(TableId::ZERO, def.into(), &bound, None);
         assert_eq!(
             lp.schema(),
             vec![

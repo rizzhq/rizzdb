@@ -425,7 +425,7 @@ impl Reader for ScanOnlyReader<'_, '_> {
         self.0.table_id(name)
     }
 
-    fn table_def(&self, t: TableId) -> Result<TableDef> {
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         Reader::table_def(self.0, t)
     }
 

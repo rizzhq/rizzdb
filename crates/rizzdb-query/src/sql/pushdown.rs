@@ -25,6 +25,9 @@ pub(super) struct Pushed<'a, R: Reader> {
     pub(super) select: SelectStmt,
     /// The pushdown's line in `EXPLAIN ANALYZE`.
     pub(super) plan_line: String,
+    /// The source yields the statement's rows themselves, in its order and within its
+    /// `LIMIT`: only its projection is left (`ORDER BY` and `LIMIT` hold already).
+    pub(super) rows_final: bool,
 }
 
 /// Runs `select` through an FTS or JSON pushdown when it has one (`None` otherwise).
@@ -46,11 +49,77 @@ pub(super) fn exec_select<R: Reader>(reader: &R, select: &SelectStmt) -> Result<
         return Ok(None);
     };
     super::record_analyze_plan(pushed.plan_line.clone());
+    if pushed.rows_final
+        && let Some(rs) = project_final(reader, &pushed)?
+    {
+        super::record_last_plan(pushed.plan_line);
+        return Ok(Some(rs));
+    }
     let mut vr = VirtualReader::new(reader);
     vr.register_lazy(&from.name, pushed.def, pushed.source)?;
     let rs = super::exec_select_typed(&vr, &pushed.select)?;
     super::record_last_plan(pushed.plan_line);
     Ok(Some(rs))
+}
+
+/// The result of a pushdown whose rows are final (`Pushed::rows_final`) when the statement left
+/// over them projects plain columns only: the rows are read and projected, with no statement to
+/// bind, plan or order again. `None` for any other statement.
+fn project_final<R: Reader>(reader: &R, pushed: &Pushed<'_, R>) -> Result<Option<ResultSet>> {
+    let s = &pushed.select;
+    if s.filter.is_some()
+        || s.distinct
+        || !s.group_by.is_empty()
+        || s.having.is_some()
+        || !s.unions.is_empty()
+        || !s.ctes.is_empty()
+        || s.offset.is_some_and(|o| o > 0)
+        || s.limit_expr.is_some()
+        || s.offset_expr.is_some()
+    {
+        return Ok(None);
+    }
+    let def = &pushed.def;
+    let qualifier = s.from.as_ref().map(|f| f.qualifier());
+    let mut meta = Vec::with_capacity(s.items.len());
+    let mut cids = Vec::with_capacity(s.items.len());
+    for (i, item) in s.items.iter().enumerate() {
+        let SelectItem::Column { col, .. } = item else {
+            return Ok(None);
+        };
+        if col.table.is_some() && col.table != qualifier {
+            return Ok(None);
+        }
+        let Some(cid) = def.live_column_named(&col.column) else {
+            return Ok(None);
+        };
+        meta.push((
+            super::expr_eval::select_item_name(item, i),
+            def.columns[cid.index()].data_type,
+        ));
+        cids.push(cid);
+    }
+    let mut read = cids.clone();
+    read.sort_unstable();
+    read.dedup();
+    let at: Vec<usize> = cids
+        .iter()
+        .map(|c| read.binary_search(c).expect("read holds every column"))
+        .collect();
+    let limit = s.limit.unwrap_or(usize::MAX);
+    let mut rows: Vec<Vec<rizzdb_core::Value>> = Vec::new();
+    for batch in pushed.source.open(reader, read)? {
+        let batch = batch?;
+        for r in 0..batch.row_ids.len() {
+            if rows.len() >= limit {
+                break;
+            }
+            let row: Vec<_> = at.iter().map(|&k| batch.columns[k].get(r)).collect();
+            crate::budget::charge_checked(crate::budget::row_values_bytes(&row))?;
+            rows.push(row);
+        }
+    }
+    Ok(Some(ResultSet::from_rows(meta, rows)))
 }
 
 /// The name of computed column `i` (unreachable from SQL text: identifiers hold no control

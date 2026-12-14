@@ -338,7 +338,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
     let scope = BindScope::from_table(from, &base_def)?;
     let mut plan = LogicalPlan::TableScan {
         table: base_id,
-        def: Box::new(base_def),
+        def: base_def,
         projection: None,
         filters: Vec::new(),
         force: None,

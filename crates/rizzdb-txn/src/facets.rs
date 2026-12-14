@@ -82,7 +82,7 @@ impl Txn<'_> {
         let plan = FacetPlan::new(&table, r, &|i| {
             self.catalog_view().catalog.index_def(version, i).cloned()
         })?;
-        Ok((table, plan))
+        Ok((std::sync::Arc::unwrap_or_clone(table), plan))
     }
 
     /// [`Txn::facet_counts_filtered`]; `wait`: the forced form waits for a re-attach after a

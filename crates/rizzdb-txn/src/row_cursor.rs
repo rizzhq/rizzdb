@@ -29,8 +29,10 @@ pub struct RowCursor<'t> {
     table: TableId,
     def: TableDef,
     columns: Vec<ColumnId>,
-    /// The entries' rows: `None` for a committed row still to fetch, the image of an own one.
-    entries: Vec<(RowId, Option<Row>)>,
+    /// Every entry's row id, sorted.
+    ids: Vec<RowId>,
+    /// The images of the transaction's own rows among them, sorted by row id.
+    own: Vec<(RowId, Row)>,
     pos: usize,
     /// The rows of the next batch.
     next_rows: usize,
@@ -40,34 +42,38 @@ pub struct RowCursor<'t> {
 }
 
 impl<'t> RowCursor<'t> {
-    /// A cursor over `entries` (a range's overlaid entries: each row's id and own image, in any
-    /// order) of `table`; the entries are charged to the query memory pool while it lives.
+    /// A cursor over the rows `ids` (in any order) of `table`, with `own` the transaction's
+    /// own images among them; both are charged to the query memory pool while it lives.
     pub(crate) fn open(
         txn: &'t Txn<'t>,
         table: TableId,
         def: TableDef,
         columns: &[ColumnId],
-        mut entries: Vec<(RowId, Option<Row>)>,
+        mut ids: Vec<RowId>,
+        mut own: Vec<(RowId, Row)>,
     ) -> Result<Self> {
         let mut budget = ReadBudget::new();
         budget.grow(
-            entries
-                .iter()
-                .map(|(_, own)| {
-                    16 + own
-                        .as_ref()
-                        .map_or(0, rizzdb_core::query_memory::row_entry_bytes)
-                })
-                .sum(),
+            ids.len().saturating_mul(16)
+                + own
+                    .iter()
+                    .map(|(_, r)| rizzdb_core::query_memory::row_entry_bytes(r))
+                    .sum::<usize>(),
         )?;
-        entries.sort_unstable_by_key(|(id, _)| *id);
+        // Sort the plain ids: an equality range of an ordered index or a key range is often
+        // in order already.
+        if !ids.is_sorted() {
+            ids.sort_unstable();
+        }
+        own.sort_unstable_by_key(|(id, _)| *id);
         let max_rows = txn.engine.stream_batch_rows();
         Ok(Self {
             txn,
             table,
             def,
             columns: columns.to_vec(),
-            entries,
+            ids,
+            own,
             pos: 0,
             next_rows: max_rows.min(FIRST_BATCH_ROWS),
             failed: false,
@@ -77,12 +83,12 @@ impl<'t> RowCursor<'t> {
 
     /// How many rows the cursor returns in all.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.ids.len()
     }
 
     /// Whether the range has no row.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.ids.is_empty()
     }
 
     /// The next batch of at most `stream_batch_rows` rows (none past the last), projected to
@@ -92,7 +98,7 @@ impl<'t> RowCursor<'t> {
     ///
     /// `Cancelled` when the query was cancelled; `SnapshotTooOld`; a storage read error.
     pub fn next_batch(&mut self) -> Result<Option<Batch>> {
-        if self.pos >= self.entries.len() {
+        if self.pos >= self.ids.len() {
             return Ok(None);
         }
         rizzdb_core::check_query_cancel()?;
@@ -103,24 +109,35 @@ impl<'t> RowCursor<'t> {
         let end = self
             .pos
             .saturating_add(self.next_rows.max(1))
-            .min(self.entries.len());
-        let part = &self.entries[self.pos..end];
+            .min(self.ids.len());
+        let part = &self.ids[self.pos..end];
         self.pos = end;
         if self.columns.is_empty() {
             return Ok(Some(Batch {
-                row_ids: part.iter().map(|(id, _)| *id).collect(),
+                row_ids: part.to_vec(),
                 columns: Vec::new(),
             }));
         }
-        let own: Vec<(RowId, &Row)> = part
-            .iter()
-            .filter_map(|(id, row)| row.as_ref().map(|r| (*id, r)))
-            .collect();
-        let ids: Vec<RowId> = part
-            .iter()
-            .filter(|(_, row)| row.is_none())
-            .map(|(id, _)| *id)
-            .collect();
+        let own_part: &[(RowId, Row)] = match (part.first(), part.last()) {
+            (Some(lo), Some(hi)) if !self.own.is_empty() => {
+                let a = self.own.partition_point(|(id, _)| id < lo);
+                let b = self.own.partition_point(|(id, _)| id <= hi);
+                &self.own[a..b]
+            }
+            _ => &[],
+        };
+        let own: Vec<(RowId, &Row)> = own_part.iter().map(|(id, r)| (*id, r)).collect();
+        let committed_ids: std::borrow::Cow<'_, [RowId]> = if own_part.is_empty() {
+            std::borrow::Cow::Borrowed(part)
+        } else {
+            std::borrow::Cow::Owned(
+                part.iter()
+                    .copied()
+                    .filter(|id| own_part.binary_search_by_key(id, |(o, _)| *o).is_err())
+                    .collect(),
+            )
+        };
+        let ids = &*committed_ids;
         let (def, columns) = (&self.def, &self.columns[..]);
         let batch = self.txn.guarded(Some(self.table), || {
             let committed = if ids.is_empty() {
@@ -133,7 +150,7 @@ impl<'t> RowCursor<'t> {
                 }
             } else {
                 let authority = self.txn.reader_of(self.table);
-                self.txn.fetch_from_store(&*authority, def, &ids, columns)?
+                self.txn.fetch_from_store(&*authority, def, ids, columns)?
             };
             Ok(crate::index::merge_batch(committed, &own, def, columns))
         })?;
@@ -190,4 +207,20 @@ impl Iterator for RowCursor<'_> {
         }
         next
     }
+}
+
+/// The row ids of a range's overlaid entries and the own images among them.
+pub(crate) fn split_entries<K>(
+    entries: impl IntoIterator<Item = (K, RowId, Option<Row>)>,
+) -> (Vec<RowId>, Vec<(RowId, Row)>) {
+    let entries = entries.into_iter();
+    let mut ids = Vec::with_capacity(entries.size_hint().0);
+    let mut own = Vec::new();
+    for (_, id, row) in entries {
+        ids.push(id);
+        if let Some(row) = row {
+            own.push((id, row));
+        }
+    }
+    (ids, own)
 }

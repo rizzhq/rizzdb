@@ -243,7 +243,7 @@ pub struct Plan {
     /// The table.
     pub table: TableId,
     /// Its definition at the snapshot.
-    pub def: TableDef,
+    pub def: std::sync::Arc<TableDef>,
     /// The bound query.
     pub query: BoundQuery,
     /// Columns the operators read, in batch order.
@@ -452,7 +452,7 @@ pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan>
                     limit,
                     output,
                 };
-                return plan_bound(reader, *table, (**def).clone(), bound, *force);
+                return plan_bound(reader, *table, def.clone(), bound, *force);
             }
             LogicalPlan::Empty { .. } => {
                 return Err(Error::Unsupported {
@@ -469,7 +469,7 @@ pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan>
 fn plan_from_optimized(
     reader: &impl Reader,
     table: TableId,
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     mut bound: BoundQuery,
     logical: &LogicalPlan,
     force: Option<AccessPath>,
@@ -856,7 +856,7 @@ fn pk_filter_limit_scan(
 pub(crate) fn plan_bound(
     reader: &impl Reader,
     table: TableId,
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     bound: BoundQuery,
     force: Option<AccessPath>,
 ) -> Result<Plan> {

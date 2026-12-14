@@ -191,9 +191,9 @@ impl crate::Txn<'_> {
                 read.extend(part);
             }
             // The keys are dropped; the cursor holds the entries' bytes instead.
-            let entries = read.into_iter().map(|(_, id, own)| (id, own)).collect();
+            let (ids, own) = crate::row_cursor::split_entries(read);
             drop(budget);
-            crate::RowCursor::open(self, table, def, columns, entries)
+            crate::RowCursor::open(self, table, def, columns, ids, own)
         })
     }
 

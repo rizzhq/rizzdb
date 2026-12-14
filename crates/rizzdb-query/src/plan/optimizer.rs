@@ -21,7 +21,7 @@ pub(crate) enum SqlPhysicalPlan {
         /// Target table id.
         table_id: TableId,
         /// Snapshot table definition.
-        def: TableDef,
+        def: std::sync::Arc<TableDef>,
         /// Resolved primary-key value (`Value::Null` yields 0 rows).
         key: Value,
         /// Projected columns `(col_id, output_name, data_type)`.
@@ -36,7 +36,7 @@ pub(crate) enum SqlPhysicalPlan {
         /// Target table id.
         table_id: TableId,
         /// Snapshot table definition.
-        def: TableDef,
+        def: std::sync::Arc<TableDef>,
         /// Distinct non-null keys in ascending order.
         keys: Vec<Value>,
         /// Projected columns `(col_id, output_name, data_type)`.
@@ -51,7 +51,7 @@ pub(crate) enum SqlPhysicalPlan {
         /// Target table id.
         table_id: TableId,
         /// Snapshot table definition.
-        def: TableDef,
+        def: std::sync::Arc<TableDef>,
         /// Encoded primary-key range.
         range: KeyRange,
         /// Projected columns `(col_id, output_name, data_type)`.

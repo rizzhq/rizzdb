@@ -635,11 +635,11 @@ mod tests {
                 })
         }
 
-        fn table_def(&self, table: TableId) -> rizzdb_core::Result<TableDef> {
+        fn table_def(&self, table: TableId) -> rizzdb_core::Result<std::sync::Arc<TableDef>> {
             self.tables
                 .iter()
                 .find(|(id, _)| *id == table)
-                .map(|(_, d)| d.clone())
+                .map(|(_, d)| std::sync::Arc::new(d.clone()))
                 .ok_or(rizzdb_core::Error::UnknownTable { table })
         }
     }

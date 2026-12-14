@@ -14,7 +14,7 @@ use crate::ResultSet;
 use crate::reader::{Batches, Reader};
 
 pub(super) struct VirtualTable {
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     batches: Vec<Batch>,
     row_count: usize,
     _budget: crate::budget::BudgetGuard,
@@ -39,7 +39,7 @@ pub(in crate::sql) trait LazySource<R: Reader> {
 }
 
 struct LazyTable<'a, R: Reader> {
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     source: Box<dyn LazySource<R> + 'a>,
 }
 
@@ -81,7 +81,13 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         def.id = id;
         def.primary_key = Vec::new();
         self.by_name.insert(name.to_owned(), id);
-        self.lazy.insert(id, LazyTable { def, source });
+        self.lazy.insert(
+            id,
+            LazyTable {
+                def: std::sync::Arc::new(def),
+                source,
+            },
+        );
         Ok(())
     }
 
@@ -260,7 +266,7 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         self.by_id.insert(
             id,
             VirtualTable {
-                def,
+                def: std::sync::Arc::new(def),
                 batches,
                 row_count,
                 _budget: guard,
@@ -278,7 +284,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.table_id(name)
     }
 
-    fn table_def(&self, t: TableId) -> Result<TableDef> {
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         if let Some(vt) = self.by_id.get(&t) {
             return Ok(vt.def.clone());
         }

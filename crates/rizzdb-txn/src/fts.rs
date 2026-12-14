@@ -1707,7 +1707,7 @@ impl crate::Txn<'_> {
             let mut hits = FtsHits {
                 total_hits,
                 used_typo_fallback,
-                table_def,
+                table_def: std::sync::Arc::unwrap_or_clone(table_def),
                 rows: Vec::new(),
                 matched,
                 ids: Vec::new(),

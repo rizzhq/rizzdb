@@ -653,7 +653,7 @@ mod tests {
             .filter(!(col("a").lt(lit(10)).or(lit(2).eq(lit(3)))))
             .select(["id"]);
         let bound = q.bind(&def).unwrap();
-        let lp = LogicalPlan::from_bound(TableId::ZERO, def, &bound, None);
+        let lp = LogicalPlan::from_bound(TableId::ZERO, def.into(), &bound, None);
         let opt = optimize(lp);
         assert_eq!(
             opt.to_string(),
@@ -731,7 +731,7 @@ mod tests {
             .select(["id"]);
         let opt = optimize(LogicalPlan::from_bound(
             TableId::ZERO,
-            def.clone(),
+            def.clone().into(),
             &q.bind(&def).unwrap(),
             None,
         ));
@@ -745,7 +745,7 @@ mod tests {
         let bound_agg = agg.bind(&def).unwrap();
         let opt_agg = optimize(LogicalPlan::from_bound(
             TableId::ZERO,
-            def,
+            def.into(),
             &bound_agg,
             None,
         ));
@@ -764,7 +764,7 @@ mod tests {
         let q = Query::table("t").select(["id"]).limit(0);
         let opt = optimize(LogicalPlan::from_bound(
             TableId::ZERO,
-            def.clone(),
+            def.clone().into(),
             &q.bind(&def).unwrap(),
             None,
         ));
@@ -772,7 +772,7 @@ mod tests {
 
         let base = LogicalPlan::from_bound(
             TableId::ZERO,
-            def.clone(),
+            def.clone().into(),
             &Query::table("t")
                 .select(["id"])
                 .limit(10)

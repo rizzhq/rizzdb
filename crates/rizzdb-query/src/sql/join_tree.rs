@@ -160,7 +160,7 @@ fn lower_pred(e: &TypedExpr, cols: &[ColumnId]) -> Option<BoundExpr> {
 /// One table of the `FROM` clause.
 struct Leaf {
     table: TableId,
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     /// The table column of each slot (its live columns).
     cols: Vec<ColumnId>,
     types: Vec<DataType>,
@@ -172,7 +172,7 @@ struct Leaf {
 }
 
 impl Leaf {
-    fn new(reader: &impl Reader, table: TableId, def: &TableDef) -> Self {
+    fn new(reader: &impl Reader, table: TableId, def: &std::sync::Arc<TableDef>) -> Self {
         let (cols, types) = def.live_columns().map(|(c, d)| (c, d.data_type)).unzip();
         Self {
             table,

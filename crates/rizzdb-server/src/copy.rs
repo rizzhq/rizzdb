@@ -548,7 +548,7 @@ impl<'a> CopySqlParser<'a> {
 struct ResolvedCopyTarget {
     table_id: TableId,
     catalog_version: rizzdb_core::CatalogVersion,
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     target_slots: Vec<ColumnId>,
     row_defaults: Vec<Value>,
     compiled: rizzdb_query::CompiledTableConstraints,

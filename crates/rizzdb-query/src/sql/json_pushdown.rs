@@ -37,7 +37,7 @@ pub(super) struct OrderedTopNPlan {
 /// (ordered-index walk intersected with a `JsonBitmap` under `ORDER BY ... LIMIT`).
 pub(crate) struct JsonSubcolPlan {
     pub(super) table_id: TableId,
-    pub(crate) def: TableDef,
+    pub(crate) def: std::sync::Arc<TableDef>,
     pub(super) qualifier: String,
     pub(crate) needed_cols: Vec<ColumnId>,
     pub(super) range_filters: Vec<ValueRange>,
@@ -1560,5 +1560,6 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
         source: Box::new(JsonScan { plan, limit_hint }),
         select: rewritten,
         plan_line,
+        rows_final: false,
     }))
 }
