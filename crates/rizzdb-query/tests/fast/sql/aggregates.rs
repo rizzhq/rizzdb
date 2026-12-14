@@ -1242,3 +1242,63 @@ fn group_by_an_ordinal_groups_by_the_select_item_it_names() {
         assert!(err.contains(msg), "{sql}: {err}");
     }
 }
+
+/// `HAVING` reads input columns by their names, also where a `SELECT` alias has the same name,
+/// and every name inside an aggregate's arguments reads the input; an alias stands in only for
+/// a name that is not an input column.
+#[test]
+fn having_names_read_input_columns_before_select_aliases() {
+    let vfs = Arc::new(SimVfs::new(0x4a71));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    for sql in [
+        "CREATE TABLE hv (id INT PRIMARY KEY, a INT, b TEXT)",
+        "INSERT INTO hv VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'X'), (4, 10, NULL)",
+    ] {
+        execute_sql(&engine, sql).unwrap();
+    }
+    let rows = |sql: &str| query_rows(&engine, sql);
+    let i = Value::Int64;
+    assert_eq!(
+        rows("SELECT a, a * 100 AS b FROM hv GROUP BY a HAVING COUNT(b) = 1 ORDER BY 1 NULLS LAST"),
+        vec![
+            vec![i(10), i(1000)],
+            vec![i(20), i(2000)],
+            vec![Value::Null, Value::Null]
+        ]
+    );
+    assert_eq!(
+        rows("SELECT a, 'zz' AS b FROM hv GROUP BY a HAVING MIN(b) = 'x' ORDER BY 1"),
+        vec![vec![i(10), Value::text("zz")]]
+    );
+    assert_eq!(
+        rows("SELECT a, -a AS id FROM hv GROUP BY a HAVING SUM(id) > 3 ORDER BY 1"),
+        vec![vec![i(10), i(-10)]]
+    );
+    assert_eq!(
+        rows("SELECT a, SUM(id) AS id FROM hv GROUP BY a HAVING MAX(id) > 2 ORDER BY 1 NULLS LAST"),
+        vec![vec![i(10), i(5)], vec![Value::Null, i(3)]]
+    );
+    assert_eq!(
+        rows("SELECT a, COUNT(*) AS c FROM hv GROUP BY a HAVING c > 1"),
+        vec![vec![i(10), i(2)]]
+    );
+}
+
+/// Aggregate arguments evaluated for a batch are charged as they are made: one batch of large
+/// values (a `generate_series` batch is one statement-wide batch) stops at the pool limit.
+#[test]
+fn aggregate_argument_batches_are_charged_to_the_pool() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x6d2)), EngineConfig::default()).unwrap();
+    for sql in [
+        "SELECT COUNT(REPEAT('x', 10000)) FROM generate_series(1, 2000) g",
+        "SELECT g % 3, MAX(REPEAT('x', 10000)) FROM generate_series(1, 2000) g GROUP BY 1",
+    ] {
+        let pool = rizzdb_query::QueryMemoryPool::new(2 * 1024 * 1024);
+        let err = pool.run(|| execute_sql(&engine, sql)).unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+            "{sql}: {err:?}"
+        );
+        assert_eq!(pool.used(), 0, "{sql}");
+    }
+}

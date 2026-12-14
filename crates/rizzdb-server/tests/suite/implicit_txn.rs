@@ -1385,8 +1385,9 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             assert_eq!(obs.query_ids(&mig_a), vec![1]);
             assert_eq!(obs.query_ids(&mig_b), vec![10]);
 
-            // Prepared statement Describe/Bind is neither stale across staged ALTER TABLE nor
-            // poisoned after ROLLBACK.
+            // A described prepared statement whose result a staged ALTER TABLE changes fails
+            // (`0A000`, as in PostgreSQL) instead of describing or sending other columns, and
+            // describes as before once the ALTER rolls back.
             let prep_name = format!("prep_{layout}");
             w.send_parse(&prep_name, &format!("SELECT * FROM {mig_a}"), &[]);
             w.send_describe(b'S', &prep_name);
@@ -1403,16 +1404,9 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
             w.send_describe(b'S', &prep_name);
             w.send_sync();
             let (msgs_in_tx, status) = w.read_until_ready();
-            assert_eq!(status, b'T');
-            let row_desc_in_tx = msgs_in_tx
-                .iter()
-                .find(|m| m.tag == b'T')
-                .expect("RowDescription inside txn");
-            assert_eq!(
-                i16::from_be_bytes([row_desc_in_tx.body[0], row_desc_in_tx.body[1]]),
-                4,
-                "Describe inside txn must see staged ADD COLUMN"
-            );
+            assert_eq!(status, b'E');
+            assert_eq!(error_sqlstate(&msgs_in_tx).as_deref(), Some("0A000"));
+            assert!(!msgs_in_tx.iter().any(|m| m.tag == b'T'));
             let (_, status) = w.simple_query("ROLLBACK");
             assert_eq!(status, b'I');
             w.send_describe(b'S', &prep_name);

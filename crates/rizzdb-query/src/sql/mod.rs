@@ -690,7 +690,11 @@ fn exec_select_stream(
     select: &SelectStmt,
     mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
 ) -> Result<usize> {
-    if !pg_catalog::select_references_catalog(select) && !subquery::select_has_subqueries(select) {
+    // A join never streams here: its rows come from the join tree, which `exec_select` runs.
+    if select.joins.is_empty()
+        && !pg_catalog::select_references_catalog(select)
+        && !subquery::select_has_subqueries(select)
+    {
         let rewritten = rewrite_json_dot_paths(reader, select);
         let eff = rewritten.as_ref().unwrap_or(select);
         if !expr_eval::select_needs_expr_eval(eff)
@@ -754,14 +758,6 @@ impl PlainPlan {
     }
 
     pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
-        if !select.joins.is_empty() {
-            return Ok(Self {
-                distinct: select.distinct,
-                offset: select.offset.unwrap_or(0),
-                limit: select.limit,
-                ..Self::from_tree(join_tree::JoinTree::prepare(reader, select)?)
-            });
-        }
         let logical = rizzdb_sql::plan_select(&ReaderCatalog(reader), select)?;
         Self::from_logical(
             reader,

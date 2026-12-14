@@ -123,13 +123,21 @@ pub(crate) fn expand_group_by_aliases(
 }
 
 /// `HAVING` with each unqualified name that is not a grouped column but is the alias of exactly
-/// one `SELECT` item replaced by that item (subqueries keep their own names).
+/// one `SELECT` item replaced by that item. A name of an input column keeps reading the input
+/// (as in PostgreSQL, which resolves `HAVING` against the input only), and so does every name
+/// inside an aggregate's arguments; subqueries keep their own names.
 pub(crate) fn resolve_having_aliases(
     having: &SqlExpr,
     select: &SelectStmt,
     group_by: &[SqlExpr],
+    scope: Option<&BindScope>,
 ) -> SqlExpr {
-    fn walk(e: &mut SqlExpr, select: &SelectStmt, group_by: &[SqlExpr]) {
+    fn walk(e: &mut SqlExpr, select: &SelectStmt, group_by: &[SqlExpr], scope: Option<&BindScope>) {
+        match e {
+            SqlExpr::Agg { .. } => return,
+            SqlExpr::Func { name, .. } if is_agg_func(name) => return,
+            _ => {}
+        }
         if let SqlExpr::Column(c) = e {
             if c.table.is_some() {
                 return;
@@ -147,6 +155,9 @@ pub(crate) fn resolve_having_aliases(
                 if keys.iter().all(|k| k.table == first.table) {
                     *e = SqlExpr::Column((*first).clone());
                 }
+                return;
+            }
+            if scope.is_some_and(|sc| matches!(sc.resolve_local(c), Ok(Some(_)))) {
                 return;
             }
             let hits: Vec<&SelectItem> = select
@@ -172,10 +183,10 @@ pub(crate) fn resolve_having_aliases(
             }
             return;
         }
-        e.for_each_child_mut(|c| walk(c, select, group_by));
+        e.for_each_child_mut(|c| walk(c, select, group_by, scope));
     }
     let mut out = having.clone();
-    walk(&mut out, select, group_by);
+    walk(&mut out, select, group_by, scope);
     out
 }
 

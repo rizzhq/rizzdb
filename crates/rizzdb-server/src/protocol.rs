@@ -456,6 +456,10 @@ enum StatementKind {
         declared_param_oids: Vec<i32>,
         /// Cached `(catalog_version, param_types, desc)` to avoid re-binding on every Bind/Describe.
         cached_desc: Option<(CatalogVersion, Vec<Option<DataType>>, StatementDesc)>,
+        /// The result column types of the statement's first description: a later description
+        /// that differs (DDL changed the result) fails instead of sending rows a client
+        /// decodes with the description it already has, as in PostgreSQL.
+        result_shape: Option<Vec<DataType>>,
     },
 }
 
@@ -473,6 +477,9 @@ struct StoredStatement {
 }
 
 type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
+
+/// The error of a prepared statement whose result columns changed since it was first described.
+const RESULT_SHAPE_CHANGED: &str = "cached plan must not change result type";
 
 enum PortalResult {
     Rows {
@@ -2861,6 +2868,7 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
             prepared: Arc::new(prepared),
             declared_param_oids,
             cached_desc: None,
+            result_shape: None,
         }
     };
 
@@ -3067,6 +3075,23 @@ fn describe_statement_with_params(
         oids.push(oid);
     }
     let result: StatementDesc = (oids, desc.columns);
+    if let Some(StoredStatement {
+        kind: StatementKind::Sql { result_shape, .. },
+        ..
+    }) = state.statements.get_mut(stmt_name)
+    {
+        let shape: Vec<DataType> = result.1.iter().flatten().map(|(_, t)| *t).collect();
+        match result_shape {
+            Some(first) if *first != shape => {
+                return Err(Error::Unsupported {
+                    message: RESULT_SHAPE_CHANGED.to_owned(),
+                });
+            }
+            Some(_) => {}
+            None if !staged_ddl => *result_shape = Some(shape),
+            None => {}
+        }
+    }
     let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
         cols.iter()
             .map(|(name, _)| {
@@ -3193,6 +3218,31 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         });
     }
 
+    // A described statement whose catalog changed is described again: a result that differs
+    // from its first description fails the Bind.
+    {
+        let staged_ddl = state.txn.as_ref().is_some_and(|tx| tx.has_staged_ddl());
+        let cat_ver = state.current_catalog_version();
+        let stale = matches!(
+            state.statements.get(&stmt_name),
+            Some(StoredStatement {
+                kind: StatementKind::Sql {
+                    cached_desc,
+                    result_shape: Some(_),
+                    ..
+                },
+                ..
+            }) if staged_ddl || !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
+        );
+        if stale
+            && let Err(Error::Unsupported { message }) =
+                describe_statement_with_params(state, &stmt_name)
+            && message == RESULT_SHAPE_CHANGED
+        {
+            return Err(Error::Unsupported { message });
+        }
+    }
+
     let mut params = Vec::with_capacity(raw_params.len());
     if !raw_params.is_empty() {
         let staged_ddl = state.txn.as_ref().is_some_and(|tx| tx.has_staged_ddl());
@@ -3206,9 +3256,13 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
                 }) if !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
             );
         let fresh_inferred: Option<Vec<Option<DataType>>> = if need_describe {
-            describe_statement_with_params(state, &stmt_name)
-                .ok()
-                .map(|(_, p)| p)
+            match describe_statement_with_params(state, &stmt_name) {
+                Ok((_, p)) => Some(p),
+                Err(Error::Unsupported { message }) if message == RESULT_SHAPE_CHANGED => {
+                    return Err(Error::Unsupported { message });
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };

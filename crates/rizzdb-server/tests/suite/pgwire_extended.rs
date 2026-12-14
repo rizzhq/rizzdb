@@ -1027,7 +1027,9 @@ fn prepared_in_list_and_statement_cache_invalidation_on_ddl() {
         }
     }
 
-    // 3. Cached statement description must invalidate after ALTER TABLE ADD COLUMN.
+    // 3. A described statement whose result DDL changes fails (`0A000`, as in PostgreSQL)
+    // instead of sending rows its client decodes with the old description; a new `Parse`
+    // describes the new columns.
     c.send_parse("star_one", "SELECT * FROM items WHERE id = $1", &[]);
     c.send_describe(b'S', "star_one");
     c.send_sync();
@@ -1039,7 +1041,21 @@ fn prepared_in_list_and_statement_cache_invalidation_on_ddl() {
     let (_, status) = c.simple_query("ALTER TABLE items ADD COLUMN note TEXT");
     assert_eq!(status, b'I');
 
-    c.send_describe(b'S', "star_one");
+    c.send_bind("", "star_one", &[0], &[Some(b"1".as_slice())], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let err = msgs.iter().find(|m| m.tag == b'E').expect("ErrorResponse");
+    let err = parse_error_code_and_msg(&err.body);
+    assert!(err.contains("0A000"), "{err}");
+    assert!(
+        !msgs.iter().any(|m| m.tag == b'D'),
+        "no rows under the old description"
+    );
+
+    c.send_parse("star_two", "SELECT * FROM items WHERE id = $1", &[]);
+    c.send_describe(b'S', "star_two");
     c.send_sync();
     let (msgs, status) = c.read_until_ready();
     assert_eq!(status, b'I');

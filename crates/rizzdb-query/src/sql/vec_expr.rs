@@ -317,13 +317,21 @@ fn eval_row_column(
     let cols = batch.columns();
     let mut row: Vec<Value> = Vec::with_capacity(cols.len());
     let mut vals: Vec<Vec<Value>> = Vec::with_capacity(n);
+    // Each value is charged as it is made, so one batch of large values (`repeat`, `||`) fails
+    // at the pool limit instead of after the column is built.
+    let mut guard = crate::budget::BudgetGuard::new();
+    let metered = guard.metered();
     for i in 0..n {
         if i & 255 == 0 {
             crate::budget::check_cancel()?;
         }
         row.clear();
         row.extend(cols.iter().map(|c| c.get(i)));
-        vals.push(vec![super::expr_eval::eval_typed_expr(expr, &row, &[])?]);
+        let v = super::expr_eval::eval_typed_expr(expr, &row, &[])?;
+        if metered {
+            guard.reserve(crate::budget::value_bytes(&v))?;
+        }
+        vals.push(vec![v]);
     }
     let mut meta = [(String::new(), dt)];
     super::expr_eval::reconcile_result_columns(&mut meta, &mut vals)?;
