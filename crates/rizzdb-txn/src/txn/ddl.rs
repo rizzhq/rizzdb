@@ -1937,7 +1937,8 @@ impl<'e> Txn<'e> {
                                 .is_some_and(|((t, _), _)| *t == idx_def.table);
                             if is_created && !has_table_writes {
                                 engine.json_bitmaps.register(
-                                    idx_def,
+                                    idx_def.id,
+                                    idx_def.table,
                                     *column,
                                     rizzdb_index::json_bitmap::JsonBitmapIndex::new(),
                                     true,
@@ -1946,9 +1947,12 @@ impl<'e> Txn<'e> {
                                     false,
                                 );
                             } else {
-                                let live = engine
-                                    .json_bitmaps
-                                    .register_building(idx_def, *column, final_ts);
+                                let live = engine.json_bitmaps.register_building(
+                                    idx_def.id,
+                                    idx_def.table,
+                                    *column,
+                                    final_ts,
+                                );
                                 pending_jbm_builds.push((idx_def.id, idx_def.table, *column, live));
                             }
                         }

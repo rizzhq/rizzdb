@@ -49,6 +49,7 @@ mod retention;
 mod settle;
 #[cfg(all(test, shuttle, not(loom)))]
 mod shuttle_tests;
+mod sidecar;
 mod stats;
 mod storage;
 mod table;
@@ -347,7 +348,11 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     /// Wraps the inner state (which keeps a weak reference to itself for the tasks it spawns)
     /// and spawns one maintenance task per existing representation.
-    fn start(mut inner: EngineInner, dir_lock: Box<dyn rizzdb_log::VfsLock>) -> Self {
+    fn start(
+        mut inner: EngineInner,
+        dir_lock: Box<dyn rizzdb_log::VfsLock>,
+        initial_names: Option<&[String]>,
+    ) -> Result<Self> {
         inner.dir_lock = Some(dir_lock);
         let inner = std::sync::Arc::new_cyclic(|weak: &std::sync::Weak<EngineInner>| {
             inner.tasks.weak = weak.clone();
@@ -382,6 +387,10 @@ impl Engine {
         let fresh = inner.lsm_env.durable.set(hook).is_ok();
         assert!(fresh, "an LSM environment serves one engine");
         inner.reconcile_memory_budget();
+        if let Some(initial_names) = initial_names {
+            inner.load_or_rebuild_fts(initial_names)?;
+            inner.load_or_rebuild_json_bitmaps(initial_names)?;
+        }
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
         }
@@ -393,10 +402,10 @@ impl Engine {
         }
         // Start builds for ordered indexes recovery left neither ready nor dropped.
         inner.start_index_builds();
-        Self {
+        Ok(Self {
             inner,
             closed: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Closes the engine (ADR-0042 decision 6): (1) stops new work and waits for every step in
@@ -468,7 +477,7 @@ impl Engine {
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
         let env =
             lsm::LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
-        Ok(Self::start(
+        Self::start(
             EngineInner::from_parts(
                 durable,
                 checkpointer,
@@ -481,7 +490,8 @@ impl Engine {
                 rizzdb_index::recovery::Recovered::default(),
             ),
             dir_lock,
-        ))
+            None,
+        )
     }
 
     /// Opens and recovers a database: every table's authority is opened from its manifest
@@ -516,10 +526,7 @@ impl Engine {
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
         let (inner, initial_names) = recovery::open(vfs, config)?;
-        let engine = Self::start(inner, dir_lock);
-        engine.inner.load_or_rebuild_fts(&initial_names)?;
-        engine.inner.load_or_rebuild_json_bitmaps(&initial_names)?;
-        Ok(engine)
+        Self::start(inner, dir_lock, Some(&initial_names))
     }
 }
 
@@ -1133,23 +1140,31 @@ impl EngineInner {
             executor.shutdown();
         }
         // (4) Drain any queued commits and seal the WAL first so `close_ts` reflects the true
-        // final visible timestamp before persisting `.fts`/`.jbm` sidecars.
-        if let Err(e) = self.seal_on_close() {
-            first.get_or_insert(e);
-        }
-        let close_ts = self.visible_ts();
-        if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts, |t| {
-            self.lsm_env.make_durable(t)
-        }) {
-            first.get_or_insert(e);
-        }
-        if let Err(e) = self
-            .json_bitmaps
-            .persist_dirty(self.vfs.as_ref(), close_ts, |t| {
+        // final visible timestamp before persisting `.fts`/`.jbm` sidecars. Never persist
+        // potentially inconsistent in-memory sidecars when sealing failed or the engine is
+        // poisoned.
+        let sealed_ok = match self.seal_on_close() {
+            Ok(()) => true,
+            Err(e) => {
+                first.get_or_insert(e);
+                false
+            }
+        };
+        if sealed_ok && !self.poisoned() {
+            let close_ts = self.visible_ts();
+            if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts, |t| {
                 self.lsm_env.make_durable(t)
-            })
-        {
-            first.get_or_insert(e);
+            }) {
+                first.get_or_insert(e);
+            }
+            if let Err(e) = self
+                .json_bitmaps
+                .persist_dirty(self.vfs.as_ref(), close_ts, |t| {
+                    self.lsm_env.make_durable(t)
+                })
+            {
+                first.get_or_insert(e);
+            }
         }
         if first.is_none() {
             first = rizzdb_base::sync::lock(&self.tasks.errors).first_error();
