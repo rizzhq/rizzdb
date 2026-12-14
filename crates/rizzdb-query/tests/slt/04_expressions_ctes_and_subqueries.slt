@@ -6,6 +6,27 @@ SELECT 2 + 3 * 4, -(10 - 3), UPPER('rizz'), LENGTH('český'), SUBSTR('database'
 ----
 14	-7	RIZZ	5	base
 
+# Without FROM there is no column to name
+statement error
+SELECT x
+
+statement error
+SELECT *
+
+statement error
+SELECT 1 WHERE x > 1
+
+statement error
+SELECT count(*)
+
+statement error
+SELECT 1 GROUP BY 1
+
+query I nosort
+SELECT 1 + 2 AS y ORDER BY y
+----
+3
+
 statement ok
 CREATE TABLE emp (id INT PRIMARY KEY, dept TEXT, name TEXT, salary INT, bonus INT)
 

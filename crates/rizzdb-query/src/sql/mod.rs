@@ -545,32 +545,47 @@ pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Res
     exec_select_typed(reader, select)
 }
 
-/// Runs a single-table `select` on the typed operators (no FTS / JSON pushdown).
-fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    if expr_eval::select_needs_expr_eval(select)
-        || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
-    {
-        return expr_eval::exec_select_with_exprs(reader, select);
-    }
-    exec_select_plain(reader, select)
+/// Binds a single-table `select` (ADR-0062).
+fn bind_select(reader: &impl Reader, select: &SelectStmt) -> Result<rizzdb_sql::BoundSelect> {
+    rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
+        rizzdb_sql::bind_and_coerce_select(
+            &ReaderCatalog(reader),
+            select,
+            rizzdb_sql::BindMode::Strict,
+            &mut [],
+        )
+    })
 }
 
+/// Runs a single-table `select` (no FTS / JSON pushdown) from its one bound statement: on the
+/// plain plan when the statement lowers to it, else on the typed operators, which evaluate any
+/// bound statement.
+fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    let bound = bind_select(reader, select)?;
+    match rizzdb_sql::lower_select(&bound) {
+        Ok(logical) => exec_logical_select(reader, select, logical),
+        Err(_) => expr_eval::exec_select_with_exprs(reader, select, &bound),
+    }
+}
+
+/// Runs a `select` of plain columns on the plain plan (a join on the join tree).
 fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if !select.joins.is_empty() {
         return join_tree::exec_select(reader, select);
     }
-    // Single-table queries without joins go through the fast physical planner when possible.
     let logical = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
         rizzdb_sql::plan_select(&ReaderCatalog(reader), select)
     })?;
-    let plain_res = run_logical(reader, logical);
-    let rs = match plain_res {
-        Ok(rs) => rs,
-        Err(Error::NumericOverflow) if select_has_sum_agg(select) => {
-            return expr_eval::exec_agg_widening(reader, select);
-        }
-        Err(e) => return Err(e),
-    };
+    exec_logical_select(reader, select, logical)
+}
+
+/// Runs `select`'s lowered `logical` plan, then its `DISTINCT` and `OFFSET`.
+fn exec_logical_select(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    logical: LogicalPlan,
+) -> Result<ResultSet> {
+    let rs = run_logical(reader, logical)?;
     if !select.distinct && select.offset.unwrap_or(0) == 0 {
         return Ok(rs);
     }
@@ -628,63 +643,6 @@ pub(super) fn run_logical(reader: &impl Reader, logical: LogicalPlan) -> Result<
     }
 }
 
-fn expr_has_sum_agg(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Agg { func, arg } => {
-            matches!(func, crate::AggFunc::Sum | crate::AggFunc::SumDistinct)
-                || arg.as_deref().is_some_and(expr_has_sum_agg)
-        }
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => expr_has_sum_agg(a) || expr_has_sum_agg(b),
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => expr_has_sum_agg(a),
-        SqlExpr::Like { expr, pattern, .. } => expr_has_sum_agg(expr) || expr_has_sum_agg(pattern),
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(expr_has_sum_agg)
-                || branches
-                    .iter()
-                    .any(|(w, t)| expr_has_sum_agg(w) || expr_has_sum_agg(t))
-                || else_expr.as_deref().is_some_and(expr_has_sum_agg)
-        }
-        SqlExpr::Func { args, .. } => args.iter().any(expr_has_sum_agg),
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
-    }
-}
-
-fn select_has_sum_agg(select: &SelectStmt) -> bool {
-    select.items.iter().any(|it| match it {
-        SelectItem::Agg {
-            func: crate::AggFunc::Sum | crate::AggFunc::SumDistinct,
-            ..
-        } => true,
-        SelectItem::Expr { expr, .. } => expr_has_sum_agg(expr),
-        _ => false,
-    }) || select.having.as_ref().is_some_and(expr_has_sum_agg)
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Agg {
-                func: crate::AggFunc::Sum | crate::AggFunc::SumDistinct,
-                ..
-            } => true,
-            OrderTarget::Expr(e) => expr_has_sum_agg(e),
-            _ => false,
-        })
-}
-
 fn exec_select_stream(
     reader: &impl Reader,
     select: &SelectStmt,
@@ -697,10 +655,15 @@ fn exec_select_stream(
     {
         let rewritten = rewrite_json_dot_paths(reader, select);
         let eff = rewritten.as_ref().unwrap_or(select);
-        if !expr_eval::select_needs_expr_eval(eff)
-            && !expr_eval::select_has_non_coercible_mixed_cmp(reader, eff)
-        {
-            let plain = PlainPlan::prepare(reader, eff)?;
+        let bound = bind_select(reader, eff)?;
+        if let Ok(logical) = rizzdb_sql::lower_select(&bound) {
+            let plain = PlainPlan::from_logical(
+                reader,
+                logical,
+                eff.distinct,
+                eff.offset.unwrap_or(0),
+                eff.limit,
+            )?;
             if plain.can_stream() {
                 let cols = plain.schema();
                 sink(StreamItem::Columns(&cols))?;
@@ -714,7 +677,8 @@ fn exec_select_stream(
                 })?;
                 return Ok(total);
             }
-        } else if let Some(total) = expr_eval::try_stream_select_with_exprs(reader, eff, &mut sink)?
+        } else if let Some(total) =
+            expr_eval::try_stream_select_with_exprs(reader, eff, &bound, &mut sink)?
         {
             return Ok(total);
         }
@@ -755,17 +719,6 @@ impl PlainPlan {
             offset: 0,
             limit: None,
         }
-    }
-
-    pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
-        let logical = rizzdb_sql::plan_select(&ReaderCatalog(reader), select)?;
-        Self::from_logical(
-            reader,
-            logical,
-            select.distinct,
-            select.offset.unwrap_or(0),
-            select.limit,
-        )
     }
 
     /// Plans an unoptimized single-table `logical` plan whose rows `DISTINCT`, `OFFSET` and

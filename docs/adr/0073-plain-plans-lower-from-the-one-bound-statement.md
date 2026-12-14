@@ -3,7 +3,7 @@ id: ADR-0073
 title: "Plain plans lower from the one bound statement"
 status: accepted
 created: 2026-12-14
-issues: [ISS-h7w8]
+issues: [ISS-h7w8, ISS-kff7]
 ---
 
 # ADR-0073 — Plain plans lower from the one bound statement
@@ -60,3 +60,26 @@ by two different outputs, while `SqlBinder` silently took the first.
   and expression scans, which used to bind two or three times, are cheaper.
 - The row interpreter's fallback (`expr_eval/scan.rs`) still builds an AST base statement.
   Deleting it is part of retiring the `SqlExpr` evaluator.
+
+## Amendments
+
+### 2026-12-14, ISS-kff7
+
+The route of a single-table `SELECT` is chosen from its one bound statement, never from the
+AST:
+
+- The statement is bound once. When `lower_select` lowers it, it runs on the plain plan;
+  otherwise it runs on the expression operators (vectorized scan, aggregate plan, row
+  executor) with the same `BoundSelect`. `BoundSelect::is_aggregate` picks between the scan and
+  the aggregate operators. There is no second attempt on another path after a runtime error:
+  an `Int64` `SUM` overflow is an error on every path (ADR-0058).
+- DML target selection uses the same rule: a lowerable `WHERE` runs on the plain plan.
+- Statement rules that used to be checked by the executors are binder rules, checked once in
+  strict binding: `ORDER BY` over a Json value, `SELECT DISTINCT` with an `ORDER BY` expression
+  outside the select list, `SELECT *` without `FROM`, and aggregates or `GROUP BY` without
+  `FROM`.
+- The AST walkers that guessed the route (`select_needs_expr_eval`, the mixed-type comparison
+  check and its type inference) and the executors' own name resolution (`build_scan_schema`,
+  `resolve_col_in_meta`, `expand_group_by_aliases`, `collect_select_aggs`) are deleted. JSON
+  pushdown takes the columns an aggregate reads from the select items, `GROUP BY` and `HAVING`
+  directly.

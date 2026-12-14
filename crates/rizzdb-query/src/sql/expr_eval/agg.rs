@@ -1,11 +1,10 @@
 //! Grouped and streaming aggregate expression execution (`ADR-0062`).
 
-use super::super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
-use super::scan::resolve_col_in_meta;
+use super::super::parser::SelectStmt;
 use super::*;
 use crate::reader::Reader;
 use crate::{AggFunc, ResultSet};
-use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_core::{Error, Result, Value};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -34,46 +33,43 @@ pub(crate) enum ExprAggState {
 }
 
 impl ExprAggState {
-    pub(crate) fn new(spec: &AggSpec) -> Self {
-        match spec {
-            AggSpec::Std(AggFunc::Count, _) => Self::Count(0),
-            AggSpec::Std(AggFunc::CountDistinct, _) => Self::CountDistinct(HashSet::new()),
-            AggSpec::Std(AggFunc::Sum, _) => Self::Sum {
+    /// The empty state of the standard aggregate `func`.
+    pub(crate) fn new(func: AggFunc) -> Self {
+        match func {
+            AggFunc::Count => Self::Count(0),
+            AggFunc::CountDistinct => Self::CountDistinct(HashSet::new()),
+            AggFunc::Sum => Self::Sum {
                 distinct: None,
                 acc: None,
                 ints: true,
             },
-            AggSpec::Std(AggFunc::SumDistinct, _) => Self::Sum {
+            AggFunc::SumDistinct => Self::Sum {
                 distinct: Some(HashSet::new()),
                 acc: None,
                 ints: true,
             },
-            AggSpec::Std(AggFunc::Avg, _) => Self::Avg {
+            AggFunc::Avg => Self::Avg {
                 distinct: None,
                 acc: rizzdb_core::AvgAcc::default(),
             },
-            AggSpec::Std(AggFunc::AvgDistinct, _) => Self::Avg {
+            AggFunc::AvgDistinct => Self::Avg {
                 distinct: Some(HashSet::new()),
                 acc: rizzdb_core::AvgAcc::default(),
             },
-            AggSpec::Std(AggFunc::Min, _) => Self::Extreme {
+            AggFunc::Min => Self::Extreme {
                 is_min: true,
                 best: None,
             },
-            AggSpec::Std(AggFunc::Max, _) => Self::Extreme {
+            AggFunc::Max => Self::Extreme {
                 is_min: false,
                 best: None,
-            },
-            AggSpec::StringAgg { distinct, .. } => Self::StringAgg {
-                distinct: distinct.then(HashSet::new),
-                buf: None,
             },
         }
     }
 
     pub(crate) fn for_plan(agg: &rizzdb_sql::PlanAgg) -> Self {
         match agg {
-            rizzdb_sql::PlanAgg::Std(func, _) => Self::new(&AggSpec::Std(*func, None)),
+            rizzdb_sql::PlanAgg::Std(func, _) => Self::new(*func),
             rizzdb_sql::PlanAgg::StringAgg { distinct, .. } => Self::StringAgg {
                 distinct: distinct.then(HashSet::new),
                 buf: None,
@@ -260,140 +256,16 @@ impl ExprAggState {
     }
 }
 
-pub(crate) fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<AggSpec>> {
-    // Collect every aggregate call referenced in SELECT items, HAVING, and ORDER BY.
-    let mut aggs: Vec<AggSpec> = Vec::new();
-    for item in &select.items {
-        match item {
-            SelectItem::Agg { func, col, .. } => {
-                let k = AggSpec::Std(*func, col.clone().map(SqlExpr::Column));
-                if !aggs.contains(&k) {
-                    aggs.push(k);
-                }
-            }
-            SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs)?,
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                return Err(invalid("SELECT * cannot be used with aggregates"));
-            }
-            SelectItem::Column { .. } => {}
-        }
-    }
-    if let Some(h) = &select.having {
-        collect_aggs(h, &mut aggs)?;
-    }
-    for o in &select.order_by {
-        match &o.target {
-            OrderTarget::Agg { func, col } => {
-                let expr = SqlExpr::Agg {
-                    func: *func,
-                    arg: col.clone().map(|c| Box::new(SqlExpr::Column(c))),
-                };
-                collect_aggs(&expr, &mut aggs)?;
-            }
-            OrderTarget::Expr(e) => {
-                collect_aggs(e, &mut aggs)?;
-            }
-            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => {}
-        }
-    }
-    Ok(aggs)
-}
-
-pub(crate) fn exec_agg_widening(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    exec_agg_rows(reader, select)
-}
-
-pub(crate) fn exec_agg_with_exprs(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let plain_input = select
-        .filter
-        .as_ref()
-        .is_none_or(|f| !expr_needs_row_eval(f))
-        && !select_has_non_coercible_mixed_cmp(reader, select);
-    if plain_input && let Some(rs) = super::super::vec_agg::exec_aggregate_native(reader, select)? {
-        return Ok(rs);
-    }
-    exec_agg_rows(reader, select)
-}
-
-/// The aggregate fold over the compiled scan, else the row executor.
-fn exec_agg_rows(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    if let Some(rs) = super::super::vec_agg::exec_aggregate(reader, select)? {
-        return Ok(rs);
-    }
-    super::super::subquery::bound_exec::exec_bound(reader, select)
-}
-
-pub(crate) fn expand_group_by_aliases(
+pub(crate) fn exec_agg_with_exprs(
+    reader: &impl Reader,
     select: &SelectStmt,
-    scan_cols: &[(String, DataType)],
-    col_qualifiers: &[String],
-) -> Vec<SqlExpr> {
-    select
-        .group_by
-        .iter()
-        .map(|g| {
-            // An ordinal names its select item; one it cannot name stays for the binder to
-            // reject.
-            if let Ok(Some(item)) = rizzdb_sql::grouping::group_by_ordinal(select, g) {
-                return item;
-            }
-            if let SqlExpr::Column(col) = g
-                && col.table.is_none()
-            {
-                match resolve_col_in_meta(col, scan_cols, col_qualifiers) {
-                    Ok(idx) => {
-                        if let Some(q) = col_qualifiers.get(idx)
-                            && !q.is_empty()
-                        {
-                            return SqlExpr::Column(ColRef {
-                                table: Some(q.clone()),
-                                column: col.column.clone(),
-                            });
-                        }
-                    }
-                    Err(_) => {
-                        let matches: Vec<&SelectItem> = select
-                            .items
-                            .iter()
-                            .filter(|it| match it {
-                                SelectItem::Column { alias: Some(a), .. }
-                                | SelectItem::Expr { alias: Some(a), .. } => *a == col.column,
-                                _ => false,
-                            })
-                            .collect();
-                        if let [item] = matches.as_slice() {
-                            match item {
-                                SelectItem::Column { col: c, .. } => {
-                                    if c.table.is_none()
-                                        && let Ok(idx) =
-                                            resolve_col_in_meta(c, scan_cols, col_qualifiers)
-                                        && let Some(q) = col_qualifiers.get(idx)
-                                        && !q.is_empty()
-                                    {
-                                        return SqlExpr::Column(ColRef {
-                                            table: Some(q.clone()),
-                                            column: c.column.clone(),
-                                        });
-                                    }
-                                    return SqlExpr::Column(c.clone());
-                                }
-                                SelectItem::Expr { expr, .. } if !expr_contains_agg(expr) => {
-                                    return expr.clone();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            g.clone()
-        })
-        .collect()
-}
-
-pub(crate) fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {
-    match (a, b) {
-        (SqlExpr::Column(ca), SqlExpr::Column(cb)) => col_ref_matches(ca, cb),
-        _ => a == b,
+    bound: &rizzdb_sql::BoundSelect,
+) -> Result<ResultSet> {
+    if let Some(rs) = super::super::vec_agg::exec_aggregate_native(reader, select, bound)? {
+        return Ok(rs);
     }
+    if let Some(rs) = super::super::vec_agg::exec_aggregate(reader, select, bound)? {
+        return Ok(rs);
+    }
+    super::super::subquery::bound_exec::exec_bound_with(reader, select, bound)
 }

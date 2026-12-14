@@ -19,13 +19,15 @@ pub fn is_agg_func(name: &str) -> bool {
     name == "STRING_AGG" || name == "STRING_AGG_DISTINCT"
 }
 
-fn sql_contains_agg(e: &SqlExpr) -> bool {
+/// Whether `e` holds an aggregate outside any subquery.
+#[must_use]
+pub fn contains_agg(e: &SqlExpr) -> bool {
     match e {
         SqlExpr::Agg { .. } => true,
         SqlExpr::Func { name, .. } if is_agg_func(name) => true,
         _ => {
             let mut hit = false;
-            e.for_each_child(|c| hit |= sql_contains_agg(c));
+            e.for_each_child(|c| hit |= contains_agg(c));
             hit
         }
     }
@@ -38,12 +40,12 @@ pub fn select_is_aggregate(select: &SelectStmt) -> bool {
         || select.having.is_some()
         || select.items.iter().any(|it| match it {
             SelectItem::Agg { .. } => true,
-            SelectItem::Expr { expr, .. } => sql_contains_agg(expr),
+            SelectItem::Expr { expr, .. } => contains_agg(expr),
             _ => false,
         })
         || select.order_by.iter().any(|o| match &o.target {
             OrderTarget::Agg { .. } => true,
-            OrderTarget::Expr(e) => sql_contains_agg(e),
+            OrderTarget::Expr(e) => contains_agg(e),
             _ => false,
         })
 }
@@ -71,7 +73,7 @@ pub fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Option<Sql
             }
             _ if left > 0 => left -= 1,
             SelectItem::Column { col, .. } => return Ok(Some(SqlExpr::Column(col.clone()))),
-            SelectItem::Expr { expr, .. } if !sql_contains_agg(expr) => {
+            SelectItem::Expr { expr, .. } if !contains_agg(expr) => {
                 return Ok(Some(expr.clone()));
             }
             SelectItem::Expr { .. } | SelectItem::Agg { .. } => {
@@ -111,7 +113,7 @@ pub(crate) fn expand_group_by_aliases(
                     .collect();
                 match hits.as_slice() {
                     [SelectItem::Column { col: c, .. }] => return Ok(SqlExpr::Column(c.clone())),
-                    [SelectItem::Expr { expr, .. }] if !sql_contains_agg(expr) => {
+                    [SelectItem::Expr { expr, .. }] if !contains_agg(expr) => {
                         return Ok(expr.clone());
                     }
                     _ => {}

@@ -7,9 +7,7 @@ use std::collections::HashSet;
 
 use rizzdb_core::{DataType, Error, Result, Value};
 
-use crate::AggFunc;
-
-use super::parser::{OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
+use super::parser::SqlArithOp;
 
 pub(super) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -23,207 +21,11 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
 
 pub(super) use rizzdb_core::SqlSetKey as SqlSetValue;
 
-/// One aggregate call collected for evaluation by `expr_eval` / `fts_pushdown`.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum AggSpec {
-    Std(AggFunc, Option<SqlExpr>),
-    StringAgg {
-        expr: SqlExpr,
-        delim: SqlExpr,
-        distinct: bool,
-    },
-}
-
 /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
 /// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
 /// compare exactly via 128-bit rescaling; ADR-0026).
 fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     a.sql_cmp_mixed(b)
-}
-
-/// Returns `true` if `expr` uses computed expression constructs (`BinOp`, `Neg`, `Case`, `Func`,
-/// `Cast`, non-column `InSet`, or an aggregate over a non-column expression).
-pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::BinOp(..)
-        | SqlExpr::Neg(_)
-        | SqlExpr::Case { .. }
-        | SqlExpr::Func { .. }
-        | SqlExpr::Cast { .. } => true,
-        SqlExpr::InSet { expr, .. } => !matches!(expr.as_ref(), SqlExpr::Column(_)),
-        SqlExpr::Agg { arg, .. } => arg
-            .as_deref()
-            .is_some_and(|a| !matches!(a, SqlExpr::Column(_))),
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
-        SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-            expr_needs_row_eval(a) || expr_needs_row_eval(b)
-        }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) => expr_needs_row_eval(a),
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_needs_row_eval(expr) || expr_needs_row_eval(pattern)
-        }
-    }
-}
-
-pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Agg { .. } => true,
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => expr_contains_agg(a) || expr_contains_agg(b),
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => expr_contains_agg(a),
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_contains_agg(expr) || expr_contains_agg(pattern)
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(expr_contains_agg)
-                || branches
-                    .iter()
-                    .any(|(w, t)| expr_contains_agg(w) || expr_contains_agg(t))
-                || else_expr.as_deref().is_some_and(expr_contains_agg)
-        }
-        SqlExpr::Func { name, args } => {
-            name == "STRING_AGG"
-                || name == "STRING_AGG_DISTINCT"
-                || args.iter().any(expr_contains_agg)
-        }
-    }
-}
-
-/// Whether `select` aggregates: it groups, filters groups, or names an aggregate in its output
-/// or order.
-pub(crate) fn select_is_aggregate(select: &SelectStmt) -> bool {
-    !select.group_by.is_empty()
-        || select.having.is_some()
-        || select.items.iter().any(|it| match it {
-            SelectItem::Agg { .. } => true,
-            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
-            _ => false,
-        })
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Agg { .. } => true,
-            OrderTarget::Expr(e) => expr_contains_agg(e),
-            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => false,
-        })
-}
-
-/// Returns `true` if `select` requires the expression evaluator instead of the plain
-/// `LogicalPlan` fast path.
-pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
-    select.from.is_none()
-        || select
-            .items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Expr { .. }))
-        || select
-            .group_by
-            .iter()
-            .any(|g| !matches!(g, SqlExpr::Column(_)))
-        || select.filter.as_ref().is_some_and(expr_needs_row_eval)
-        || select.having.as_ref().is_some_and(expr_needs_row_eval)
-        || select
-            .order_by
-            .iter()
-            .any(|o| matches!(o.target, OrderTarget::Expr(_)))
-}
-
-pub(super) fn collect_aggs(expr: &SqlExpr, out: &mut Vec<AggSpec>) -> Result<()> {
-    match expr {
-        SqlExpr::Agg { func, arg } => {
-            if arg.as_deref().is_some_and(expr_contains_agg) {
-                return Err(invalid("nested aggregate functions are not allowed"));
-            }
-            let key = AggSpec::Std(*func, arg.as_deref().cloned());
-            if !out.contains(&key) {
-                out.push(key);
-            }
-        }
-        SqlExpr::Func { name, args } if name == "STRING_AGG" || name == "STRING_AGG_DISTINCT" => {
-            if args.len() != 2 {
-                return Err(invalid("STRING_AGG requires 2 arguments"));
-            }
-            if args.iter().any(expr_contains_agg) {
-                return Err(invalid("nested aggregate functions are not allowed"));
-            }
-            let key = AggSpec::StringAgg {
-                expr: args[0].clone(),
-                delim: args[1].clone(),
-                distinct: name == "STRING_AGG_DISTINCT",
-            };
-            if !out.contains(&key) {
-                out.push(key);
-            }
-        }
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {}
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            collect_aggs(a, out)?;
-            collect_aggs(b, out)?;
-        }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => {
-            collect_aggs(a, out)?;
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            collect_aggs(expr, out)?;
-            collect_aggs(pattern, out)?;
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                collect_aggs(op, out)?;
-            }
-            for (w, t) in branches {
-                collect_aggs(w, out)?;
-                collect_aggs(t, out)?;
-            }
-            if let Some(el) = else_expr {
-                collect_aggs(el, out)?;
-            }
-        }
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                collect_aggs(a, out)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 thread_local! {
@@ -316,18 +118,13 @@ pub(super) mod agg;
 mod funcs;
 mod scan;
 
-pub(super) use agg::{
-    ExprAggState, exec_agg_widening, expand_group_by_aliases, group_expr_matches,
-};
+pub(super) use agg::ExprAggState;
 pub(super) use funcs::{MAX_SCALAR_STRING_BYTES, eval_strict_scalar_func, format_pg_array_values};
 pub(super) use scan::{
-    apply_post_ops_with_keys, build_scan_schema, cmp_order_val, col_ref_matches, collect_expr_cols,
-    reconcile_result_columns, reconcile_sort_keys, rows_to_result_set, select_item_name,
-    validate_distinct_order_by,
+    apply_post_ops_with_keys, cmp_order_val, collect_expr_cols, orders, reconcile_result_columns,
+    reconcile_sort_keys, rows_to_result_set, select_item_name,
 };
-pub(crate) use scan::{
-    exec_select_with_exprs, select_has_non_coercible_mixed_cmp, try_stream_select_with_exprs,
-};
+pub(crate) use scan::{exec_select_with_exprs, try_stream_select_with_exprs};
 
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
