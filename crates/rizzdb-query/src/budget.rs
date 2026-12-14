@@ -54,23 +54,25 @@ impl Meter {
         }
     }
 
-    fn charge(&mut self, bytes: usize) {
+    /// Charges `bytes` (drawing from `self.free` first, then `self.pool.used`) and returns the
+    /// exact number of bytes added to `self.charged` / `self.pool.used`.
+    fn charge(&mut self, bytes: usize) -> usize {
         if bytes == 0 || self.exceeded.is_some() {
-            return;
+            return 0;
         }
         // The query's free allowance first: a small query never depends on the pool.
         let from_free = bytes.min(self.free);
         self.free -= from_free;
         let bytes = bytes - from_free;
         if bytes == 0 {
-            return;
+            return 0;
         }
         let mut cur = self.pool.used.load(Ordering::Relaxed);
         loop {
             let next = cur.saturating_add(bytes);
             if next > self.pool.limit {
                 self.exceeded = Some(next);
-                return;
+                return 0;
             }
             match self.pool.used.compare_exchange_weak(
                 cur,
@@ -81,7 +83,7 @@ impl Meter {
                 Ok(_) => {
                     self.charged += bytes;
                     self.peak_charged = self.peak_charged.max(self.charged);
-                    return;
+                    return bytes;
                 }
                 Err(actual) => cur = actual,
             }
@@ -460,6 +462,7 @@ impl ExecCtx {
             meter: self.meter.clone(),
             cancel_token: self.cancel_token.clone(),
             reserved: 0,
+            charged: 0,
         }
     }
 
@@ -788,6 +791,7 @@ pub(crate) struct BudgetGuard {
     meter: Option<Rc<RefCell<Meter>>>,
     cancel_token: CancelToken,
     reserved: usize,
+    charged: usize,
 }
 
 impl Default for BudgetGuard {
@@ -820,12 +824,14 @@ impl BudgetGuard {
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
         self.cancel_token.check()?;
         if bytes > 0 {
+            let mut from_pool = 0usize;
             if let Some(m) = &self.meter {
                 let mut m = m.borrow_mut();
-                m.charge(bytes);
+                from_pool = m.charge(bytes);
                 m.check()?;
             }
             self.reserved = self.reserved.saturating_add(bytes);
+            self.charged = self.charged.saturating_add(from_pool);
         }
         Ok(())
     }
@@ -834,21 +840,26 @@ impl BudgetGuard {
     pub(crate) fn release(&mut self, bytes: usize) {
         let dec = bytes.min(self.reserved);
         if dec > 0 {
-            if let Some(m) = &self.meter {
-                m.borrow_mut().release(dec);
+            let pool_dec = dec.min(self.charged);
+            if pool_dec > 0
+                && let Some(m) = &self.meter
+            {
+                m.borrow_mut().release(pool_dec);
             }
             self.reserved -= dec;
+            self.charged -= pool_dec;
         }
     }
 
     /// Releases all currently reserved bytes immediately.
     pub(crate) fn clear(&mut self) {
-        if self.reserved > 0 {
-            if let Some(m) = &self.meter {
-                m.borrow_mut().release(self.reserved);
-            }
-            self.reserved = 0;
+        if self.charged > 0
+            && let Some(m) = &self.meter
+        {
+            m.borrow_mut().release(self.charged);
         }
+        self.reserved = 0;
+        self.charged = 0;
     }
 }
 
@@ -1369,5 +1380,40 @@ mod tests {
         drop(bg2);
         drop(_ctx_guard2);
         assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn budget_guard_from_free_allowance_never_refunds_pool_used() {
+        let pool = QueryMemoryPool::new(1_000);
+        let (ctx, ctx_guard) = ExecCtx::new(Some(Arc::clone(&pool)), CancelToken::none());
+
+        // g1's 1,000-byte reservation comes entirely out of `FREE_BYTES` (`pool.used() == 0`).
+        let mut g1 = ctx.budget_guard();
+        g1.reserve(1_000).unwrap();
+        assert_eq!(pool.used(), 0);
+
+        // Drain the rest of `FREE_BYTES`, then reserve 1,000 bytes from `pool.used`.
+        ctx.charge(FREE_BYTES - 1_000);
+        let mut g2 = ctx.budget_guard();
+        g2.reserve(1_000).unwrap();
+        assert_eq!(pool.used(), 1_000);
+
+        // Dropping g1 must NOT refund g2's live pool bytes!
+        drop(g1);
+        assert_eq!(
+            pool.used(),
+            1_000,
+            "dropping a FREE_BYTES-backed BudgetGuard must never refund pool.used"
+        );
+        let mut g3 = ctx.budget_guard();
+        assert!(matches!(
+            g3.reserve(1),
+            Err(Error::MemoryBudgetExceeded { budget: 1_000, .. })
+        ));
+
+        drop(g3);
+        drop(g2);
+        assert_eq!(pool.used(), 0);
+        drop(ctx_guard);
     }
 }

@@ -417,6 +417,7 @@ fn try_extract_filter(
             if let Some((c, op, v)) = plain
                 && *v != Value::Null
                 && let Some(cid) = resolve_table_col(c, def, qualifier)
+                && (op == CmpOp::Eq || def.columns[cid.index()].data_type.is_orderable())
                 && def.columns[cid.index()].data_type.admits(v)
                 && let Some(vr) = cmp_to_range(cid, op, v.clone())
             {

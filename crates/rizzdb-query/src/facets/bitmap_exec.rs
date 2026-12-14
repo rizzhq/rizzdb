@@ -151,10 +151,8 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
             // Pure JSON filter/selection query with no counts: compute exact `matched`.
             let combined = intersect_candidates(plan.rows.clone(), json_all);
             result.matched = match (combined, &plan.rows_not) {
-                (Some(mut c), Some(not)) => {
-                    let mut bm = c.to_u32();
-                    bm -= &not.to_u32();
-                    c = Candidates::from_u32(&bm);
+                (Some(c), Some(not)) => {
+                    let c = c.and_not(not);
                     usize::try_from(c.len()).unwrap_or(usize::MAX)
                 }
                 (Some(c), None) => usize::try_from(c.len()).unwrap_or(usize::MAX),
@@ -256,17 +254,17 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
         if let Some(m) = single_col_matched {
             result.matched = m;
         } else {
-            let mut bm = match intersect_candidates(scalar_base, json_all) {
-                Some(c) => c.to_u32(),
+            let mut set = match intersect_candidates(scalar_base, json_all) {
+                Some(c) => c,
                 None => {
                     let first_idx = *plan.json_indexes.values().next().expect("at least one");
-                    reader.json_bitmap_eval(first_idx, &[])?.to_u32()
+                    reader.json_bitmap_eval(first_idx, &[])?
                 }
             };
             if let Some(not) = &scalar_base_not {
-                bm -= &not.to_u32();
+                set = set.and_not(not);
             }
-            result.matched = usize::try_from(bm.len()).unwrap_or(usize::MAX);
+            result.matched = usize::try_from(set.len()).unwrap_or(usize::MAX);
         }
     }
     Ok(result)

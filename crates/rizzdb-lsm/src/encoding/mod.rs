@@ -1159,6 +1159,16 @@ impl ValueChunk {
                         }
                     }
                 }
+                let mut subcol_sink = crate::decode_sink::BoundedDecodeSink::new(
+                    "G12: JsonShredded subcolumn decoded bytes",
+                );
+                let mut lower_all = 0usize;
+                for sc in subcols.iter() {
+                    let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                    lower_all = lower_all.saturating_add(sc.chunk.q.saturating_mul(key_min));
+                }
+                subcol_sink.check_lower_bound(lower_all)?;
+                const TILE: usize = 1_024;
                 if let Some(res) = residual {
                     res.check_all(None, false)?;
                     let mut sink = crate::decode_sink::BoundedDecodeSink::new(
@@ -1178,7 +1188,6 @@ impl ValueChunk {
                     // overlapping keys between residual and shredded subcolumns (G12). Decode in
                     // bounded row tiles so peak intermediate subcolumn memory stays O(tile * subs)
                     // rather than O(q * subs), while enforcing `MAX_DECOMPRESSED_BYTES`.
-                    const TILE: usize = 1_024;
                     let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
                     let mut min_sink = crate::decode_sink::BoundedDecodeSink::new(
                         "G12: JsonShredded reconstructed bytes",
@@ -1193,6 +1202,13 @@ impl ValueChunk {
                         for sc in subcols.iter() {
                             let mut c = Column::with_capacity(sc.data_type, tile_len);
                             sc.chunk.decode_range(tile_start..tile_end, &mut c, None)?;
+                            let col_bytes: usize = match c.data() {
+                                ColumnVec::Text(v) => v.iter().map(|s| s.len()).sum(),
+                                ColumnVec::Json(v) => v.iter().map(|j| j.as_str().len()).sum(),
+                                ColumnVec::Bytes(v) => v.iter().map(|b| b.len()).sum(),
+                                _ => tile_len.saturating_mul(8),
+                            };
+                            subcol_sink.charge(col_bytes)?;
                             decoded_subs.push(c);
                         }
                         for j in 0..tile_len {
@@ -1232,6 +1248,41 @@ impl ValueChunk {
                                     })?;
                                 sink.charge_at_least_one(json.as_str().len())?;
                             }
+                        }
+                        tile_start = tile_end;
+                    }
+                } else if !subcols.is_empty() {
+                    // Even with no residual, verify total reconstructed payload across all
+                    // shredded subcolumns stays within `MAX_DECOMPRESSED_BYTES` (G12).
+                    let mut tile_start = 0usize;
+                    while tile_start < self.q {
+                        let tile_end = (tile_start + TILE).min(self.q);
+                        let tile_len = tile_end - tile_start;
+                        for sc in subcols.iter() {
+                            let mut c = Column::with_capacity(sc.data_type, tile_len);
+                            sc.chunk.decode_range(tile_start..tile_end, &mut c, None)?;
+                            let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                            let col_bytes: usize = match c.data() {
+                                ColumnVec::Text(v) => v
+                                    .iter()
+                                    .zip(c.validity())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(s, _)| key_min.saturating_add(s.len()))
+                                    .sum(),
+                                ColumnVec::Json(v) => v
+                                    .iter()
+                                    .zip(c.validity())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(j, _)| key_min.saturating_add(j.as_str().len()))
+                                    .sum(),
+                                _ => c
+                                    .validity()
+                                    .iter()
+                                    .filter(|&&valid| valid)
+                                    .count()
+                                    .saturating_mul(key_min.saturating_add(8)),
+                            };
+                            subcol_sink.charge(col_bytes)?;
                         }
                         tile_start = tile_end;
                     }
@@ -1642,21 +1693,41 @@ impl ValueChunk {
         residual: Option<&ValueChunk>,
         j: usize,
     ) -> Result<Json, String> {
+        let mut sink = crate::decode_sink::BoundedDecodeSink::new("G12: JsonShredded row bytes");
         let mut sub_vals = Vec::with_capacity(subcols.len().min(16));
         for sc in subcols {
             if sc.chunk.is_valid(j) {
-                sub_vals.push((sc.path.as_ref(), sc.chunk.get(j)?));
+                let val = sc.chunk.get(j)?;
+                let val_bytes = match &val {
+                    Value::Text(s) => s.len(),
+                    Value::Json(rj) => rj.as_str().len(),
+                    Value::Bytes(b) => b.len(),
+                    _ => 8,
+                };
+                sink.charge(
+                    shredded_leaf_key_min_bytes(sc.path.as_ref()).saturating_add(val_bytes),
+                )?;
+                sub_vals.push((sc.path.as_ref(), val));
             }
         }
         let res_val = match residual {
-            Some(r) if r.is_valid(j) => Some(r.get(j)?),
+            Some(r) if r.is_valid(j) => {
+                let v = r.get(j)?;
+                if let Value::Json(rj) = &v {
+                    sink.charge(rj.as_str().len())?;
+                }
+                Some(v)
+            }
             _ => None,
         };
         let res_ref = match &res_val {
             Some(Value::Json(rj)) => Some(rj),
             _ => None,
         };
-        reconstruct_json_row(&sub_vals, res_ref).map_err(|e| format!("G12: JsonShredded: {e}"))
+        let json = reconstruct_json_row(&sub_vals, res_ref)
+            .map_err(|e| format!("G12: JsonShredded: {e}"))?;
+        sink.check_lower_bound(json.as_str().len())?;
+        Ok(json)
     }
 
     /// Appends data value `j` (a non-NULL slot) to a column's parts (`Column::raw_parts_mut`;

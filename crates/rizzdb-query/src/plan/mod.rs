@@ -340,7 +340,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
         && let Some(key) = fast_pk_point(&def, bound.filter.as_ref())
     {
         let needed = bound.needed_columns_with_filter(None);
-        return Ok(Plan {
+        let plan = Plan {
             table,
             def,
             query: bound,
@@ -348,7 +348,10 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             residual: None,
             scan: Scan::RowPoint { key },
             forced: false,
-        });
+        };
+        #[cfg(debug_assertions)]
+        sanity_checker::verify_plan(&plan)?;
+        return Ok(plan);
     }
     let logical = optimize(LogicalPlan::from_bound(
         table,
@@ -988,7 +991,7 @@ pub(crate) fn plan_bound(
     };
     let residual = residual(&def, bound.filter.as_ref(), &scan);
     let needed = bound.needed_columns_with_filter(residual.as_ref());
-    Ok(Plan {
+    let plan = Plan {
         table,
         def,
         query: bound,
@@ -996,7 +999,10 @@ pub(crate) fn plan_bound(
         residual,
         scan,
         forced: force.is_some(),
-    })
+    };
+    #[cfg(debug_assertions)]
+    sanity_checker::verify_plan(&plan)?;
+    Ok(plan)
 }
 
 /// The filter left after a bitmap scan with `conds`: drops conjuncts answered exactly by

@@ -43,6 +43,7 @@ pub(super) fn try_exec_decorrelated<R: Reader>(
         || !select.unions.is_empty()
         || select.limit_expr.is_some()
         || select.offset_expr.is_some()
+        || outer_joins.iter().any(|j| j.natural)
     {
         return Ok(None);
     }
@@ -108,15 +109,23 @@ pub(super) fn try_exec_decorrelated<R: Reader>(
         return Ok(None);
     }
 
-    // Ensure ORDER BY has no unlowered subqueries/aggregates and respects PG DISTINCT rules.
+    // Ensure ORDER BY has no unlowered subqueries/aggregates and respects PG DISTINCT + orderability.
     for item in &bound.order_by {
-        if let BoundOrderTarget::Expr(e) = &item.target
-            && (bound.distinct
+        if let BoundOrderTarget::Expr(e) = &item.target {
+            if bound.distinct
                 || typed_expr_has_subquery(e)
                 || typed_expr_has_agg(e)
-                || expr_has_outer_refs(e))
-        {
-            return Ok(None);
+                || expr_has_outer_refs(e)
+            {
+                return Ok(None);
+            }
+            if let Some(dt) = e.data_type()
+                && !dt.is_orderable()
+            {
+                return Err(rizzdb_core::Error::InvalidQuery {
+                    message: format!("ORDER BY on {dt:?} is not supported"),
+                });
+            }
         }
     }
 
@@ -337,11 +346,18 @@ fn apply_decorrelated_filter<R: Reader>(
                         continue;
                     }
                 }
-                if let Some(kt) = eval_key_tuple(keys, irow, true)?
-                    && key_set.insert(kt)
-                    && metered
-                {
-                    budget.reserve(keys.len().saturating_mul(64).saturating_add(64))?;
+                if let Some(kt) = eval_key_tuple(keys, irow, true)? {
+                    let key_bytes = if metered {
+                        kt.iter()
+                            .map(|k| crate::budget::value_bytes(&k.0))
+                            .sum::<usize>()
+                            .saturating_add(64)
+                    } else {
+                        0
+                    };
+                    if key_set.insert(kt) && metered {
+                        budget.reserve(key_bytes)?;
+                    }
                 }
             }
 
@@ -388,14 +404,23 @@ fn apply_decorrelated_filter<R: Reader>(
                 };
                 let v = eval_typed_expr(inner_value, irow, &[])?;
                 let is_new = !groups.contains_key(&kt);
+                let key_bytes = if metered && is_new {
+                    kt.iter()
+                        .map(|k| crate::budget::value_bytes(&k.0))
+                        .sum::<usize>()
+                        .saturating_add(128)
+                } else {
+                    0
+                };
+                let val_bytes = if metered {
+                    crate::budget::value_bytes(&v).saturating_add(32)
+                } else {
+                    0
+                };
                 let set = groups.entry(kt).or_insert_with(|| InValueSet::new(val_dt));
                 let added = set.insert(v);
                 if metered && (is_new || added) {
-                    budget.reserve(if is_new {
-                        keys.len().saturating_mul(64).saturating_add(128)
-                    } else {
-                        64
-                    })?;
+                    budget.reserve(key_bytes.saturating_add(if added { val_bytes } else { 0 }))?;
                 }
             }
 
@@ -446,6 +471,19 @@ fn build_scalar_agg_map<R: Reader>(
             None => Value::Int64(1),
         };
         let is_new = !states.contains_key(&kt);
+        let key_bytes = if metered && is_new {
+            kt.iter()
+                .map(|k| crate::budget::value_bytes(&k.0))
+                .sum::<usize>()
+                .saturating_add(128)
+        } else {
+            0
+        };
+        let val_bytes = if metered && matches!(sa.func, AggFunc::Min | AggFunc::Max) {
+            crate::budget::value_bytes(&arg_val)
+        } else {
+            0
+        };
         let spec = AggSpec::Std(sa.func, None);
         let state = states.entry(kt).or_insert_with(|| ExprAggState::new(&spec));
         if sa.arg.is_none() && sa.func == AggFunc::Count {
@@ -453,8 +491,8 @@ fn build_scalar_agg_map<R: Reader>(
         } else {
             state.push(arg_val)?;
         }
-        if metered && is_new {
-            budget.reserve(sa.keys.len().saturating_mul(64).saturating_add(128))?;
+        if metered && (is_new || val_bytes > 64) {
+            budget.reserve(key_bytes.saturating_add(val_bytes))?;
         }
     }
 
@@ -549,7 +587,11 @@ fn typed_expr_has_agg(expr: &TypedExpr) -> bool {
                     .any(|(w, t)| typed_expr_has_agg(w) || typed_expr_has_agg(t))
                 || else_expr.as_deref().is_some_and(typed_expr_has_agg)
         }
-        TypedExpr::Func { args, .. } => args.iter().any(typed_expr_has_agg),
+        TypedExpr::Func { name, args, .. } => {
+            name.eq_ignore_ascii_case("STRING_AGG")
+                || name.eq_ignore_ascii_case("STRING_AGG_DISTINCT")
+                || args.iter().any(typed_expr_has_agg)
+        }
     }
 }
 

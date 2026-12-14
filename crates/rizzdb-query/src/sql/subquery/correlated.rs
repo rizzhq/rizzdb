@@ -159,11 +159,12 @@ fn select_output_column_names<R: Reader>(
     out
 }
 
-fn inner_scope_tables<R: Reader>(
+fn inner_scope_tables_with_ctes<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     sub: &SelectStmt,
+    enclosing_ctes: &[(String, Vec<String>)],
 ) -> (Vec<String>, Vec<String>) {
-    let mut local_ctes: Vec<(String, Vec<String>)> = Vec::new();
+    let mut local_ctes: Vec<(String, Vec<String>)> = enclosing_ctes.to_vec();
     for cte in &sub.ctes {
         let cols = cte
             .columns
@@ -195,7 +196,17 @@ fn extend_inner_scope<R: Reader>(
     parent_quals: &[String],
     parent_cols: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    let (sub_q, sub_c) = inner_scope_tables(vreader, sub);
+    extend_inner_scope_with_ctes(vreader, sub, parent_quals, parent_cols, &[])
+}
+
+fn extend_inner_scope_with_ctes<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    sub: &SelectStmt,
+    parent_quals: &[String],
+    parent_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
+) -> (Vec<String>, Vec<String>) {
+    let (sub_q, sub_c) = inner_scope_tables_with_ctes(vreader, sub, enclosing_ctes);
     let mut quals = Vec::with_capacity(parent_quals.len() + sub_q.len());
     quals.extend_from_slice(parent_quals);
     quals.extend(sub_q);
@@ -324,35 +335,70 @@ pub(super) fn select_refs_outer<R: Reader>(
     parent_quals: &[String],
     parent_cols: &[String],
 ) -> bool {
-    let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
+    select_refs_outer_with_ctes(vreader, sub, outer_schema, parent_quals, parent_cols, &[])
+}
+
+fn select_refs_outer_with_ctes<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    sub: &SelectStmt,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    parent_quals: &[String],
+    parent_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
+) -> bool {
+    let mut local_ctes: Vec<(String, Vec<String>)> = enclosing_ctes.to_vec();
+    for cte in &sub.ctes {
+        if select_refs_outer_with_ctes(
+            vreader,
+            &cte.query,
+            outer_schema,
+            parent_quals,
+            parent_cols,
+            &local_ctes,
+        ) {
+            return true;
+        }
+        let cols = cte
+            .columns
+            .as_ref()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &local_ctes));
+        local_ctes.push((cte.name.clone(), cols));
+    }
+    let (inner_quals, inner_cols) =
+        extend_inner_scope_with_ctes(vreader, sub, parent_quals, parent_cols, &local_ctes);
     let alias_cols = select_alias_cols(sub, &inner_cols);
     let tr_refs_outer = |tr: &TableRef| -> bool {
         tr.table_func.as_ref().is_some_and(|(_, args)| {
             args.iter()
                 .any(|a| expr_refs_outer(vreader, a, outer_schema, &inner_quals, &inner_cols))
         }) || tr.subquery.as_ref().is_some_and(|derived| {
-            select_refs_outer(vreader, derived, outer_schema, parent_quals, parent_cols)
+            select_refs_outer_with_ctes(
+                vreader,
+                derived,
+                outer_schema,
+                parent_quals,
+                parent_cols,
+                &local_ctes,
+            )
         })
     };
-    sub.ctes
-        .iter()
-        .any(|cte| select_refs_outer(vreader, &cte.query, outer_schema, parent_quals, parent_cols))
-        || sub.items.iter().any(|it| match it {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
-            SelectItem::Column { col, .. } => {
-                col_is_outer(col, outer_schema, &inner_quals, &inner_cols).is_some()
-            }
-            SelectItem::Agg { col, .. } => col.as_ref().is_some_and(|c| {
-                col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
-            }),
-            SelectItem::Expr { expr, .. } => {
-                expr_refs_outer(vreader, expr, outer_schema, &inner_quals, &inner_cols)
-            }
-        })
-        || sub
-            .filter
+    sub.items.iter().any(|it| match it {
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
+        SelectItem::Column { col, .. } => {
+            col_is_outer(col, outer_schema, &inner_quals, &inner_cols).is_some()
+        }
+        SelectItem::Agg { col, .. } => col
             .as_ref()
-            .is_some_and(|f| expr_refs_outer(vreader, f, outer_schema, &inner_quals, &inner_cols))
+            .is_some_and(|c| col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()),
+        SelectItem::Expr { expr, .. } => {
+            expr_refs_outer(vreader, expr, outer_schema, &inner_quals, &inner_cols)
+        }
+    }) || sub
+        .filter
+        .as_ref()
+        .is_some_and(|f| expr_refs_outer(vreader, f, outer_schema, &inner_quals, &inner_cols))
         || sub
             .having
             .as_ref()
@@ -390,10 +436,16 @@ pub(super) fn select_refs_outer<R: Reader>(
                     expr_refs_outer(vreader, o, outer_schema, &inner_quals, &inner_cols)
                 })
         })
-        || sub
-            .unions
-            .iter()
-            .any(|(_, b)| select_refs_outer(vreader, b, outer_schema, parent_quals, parent_cols))
+        || sub.unions.iter().any(|(_, b)| {
+            select_refs_outer_with_ctes(
+                vreader,
+                b,
+                outer_schema,
+                parent_quals,
+                parent_cols,
+                &local_ctes,
+            )
+        })
 }
 
 pub(super) fn expr_has_correlated<R: Reader>(
@@ -761,26 +813,55 @@ fn subst_outer_in_select<R: Reader>(
     parent_quals: &[String],
     parent_cols: &[String],
 ) -> SelectStmt {
-    let (inner_quals_vec, inner_cols_vec) =
-        extend_inner_scope(vreader, sub, parent_quals, parent_cols);
-    let inner_quals: &[String] = &inner_quals_vec;
-    let inner_cols: &[String] = &inner_cols_vec;
-    let ctes = sub
-        .ctes
-        .iter()
-        .map(|cte| super::super::parser::CteDef {
+    subst_outer_in_select_with_ctes(
+        vreader,
+        sub,
+        outer_schema,
+        outer_row,
+        parent_quals,
+        parent_cols,
+        &[],
+    )
+}
+
+fn subst_outer_in_select_with_ctes<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    sub: &SelectStmt,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    outer_row: &[Value],
+    parent_quals: &[String],
+    parent_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
+) -> SelectStmt {
+    let mut local_ctes: Vec<(String, Vec<String>)> = enclosing_ctes.to_vec();
+    let mut ctes = Vec::with_capacity(sub.ctes.len());
+    for cte in &sub.ctes {
+        let rewritten = subst_outer_in_select_with_ctes(
+            vreader,
+            &cte.query,
+            outer_schema,
+            outer_row,
+            parent_quals,
+            parent_cols,
+            &local_ctes,
+        );
+        let cols = cte
+            .columns
+            .as_ref()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &local_ctes));
+        local_ctes.push((cte.name.clone(), cols));
+        ctes.push(super::super::parser::CteDef {
             name: cte.name.clone(),
             columns: cte.columns.clone(),
-            query: subst_outer_in_select(
-                vreader,
-                &cte.query,
-                outer_schema,
-                outer_row,
-                parent_quals,
-                parent_cols,
-            ),
-        })
-        .collect();
+            query: rewritten,
+        });
+    }
+    let (inner_quals_vec, inner_cols_vec) =
+        extend_inner_scope_with_ctes(vreader, sub, parent_quals, parent_cols, &local_ctes);
+    let inner_quals: &[String] = &inner_quals_vec;
+    let inner_cols: &[String] = &inner_cols_vec;
     let items = sub
         .items
         .iter()
@@ -838,13 +919,14 @@ fn subst_outer_in_select<R: Reader>(
         name: tr.name.clone(),
         alias: tr.alias.clone(),
         subquery: tr.subquery.as_ref().map(|derived| {
-            Box::new(subst_outer_in_select(
+            Box::new(subst_outer_in_select_with_ctes(
                 vreader,
                 derived,
                 outer_schema,
                 outer_row,
                 parent_quals,
                 parent_cols,
+                &local_ctes,
             ))
         }),
         table_func: tr.table_func.as_ref().map(|(f, args)| {
@@ -992,13 +1074,14 @@ fn subst_outer_in_select<R: Reader>(
             .map(|(all, b)| {
                 (
                     *all,
-                    subst_outer_in_select(
+                    subst_outer_in_select_with_ctes(
                         vreader,
                         b,
                         outer_schema,
                         outer_row,
                         parent_quals,
                         parent_cols,
+                        &local_ctes,
                     ),
                 )
             })

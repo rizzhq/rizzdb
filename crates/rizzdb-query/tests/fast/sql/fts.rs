@@ -1039,3 +1039,308 @@ fn fts_64bit_row_ids_end_to_end() {
     let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
     verify(&reopened, "reopened");
 }
+
+#[test]
+fn shredded_json_fts_phrase_preserves_canonical_key_order() {
+    let vfs = Arc::new(SimVfs::new(4271));
+    let engine = Engine::create(
+        vfs.clone(),
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Column,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE docs (id INT PRIMARY KEY, doc JSON NOT NULL)",
+    )
+    .unwrap();
+    // Mixed-type `"b"` (text on row 1, int on row 2) stays in residual while `"a"` and `"c"`
+    // shred into text subcolumns; nested keys `"a.z"` vs `"a-b"` test path-segment ordering.
+    execute_sql(
+        &engine,
+        r#"INSERT INTO docs VALUES
+            (1, '{"a": "alpha", "b": "beta", "c": "gamma"}'),
+            (2, '{"a": "x", "b": 42, "c": "y"}'),
+            (3, '{"a": {"z": "one"}, "a-b": "two"}')"#,
+    )
+    .unwrap();
+    // Checkpoint into a clean column run BEFORE creating the FULLTEXT index so bulk build
+    // hits the clean column-run shredded path.
+    engine.checkpoint().unwrap();
+    execute_sql(&engine, "CREATE FULLTEXT INDEX idx_doc_fts ON docs (doc)").unwrap();
+
+    let check = |eng: &Engine, stage: &str| {
+        let ab = query_rows(
+            eng,
+            "SELECT id FROM docs WHERE fts_match('\"alpha beta\"') ORDER BY id",
+        );
+        assert_eq!(
+            ab,
+            vec![vec![Value::Int64(1)]],
+            "{stage}: alpha beta must match row 1"
+        );
+        let ag = query_rows(
+            eng,
+            "SELECT id FROM docs WHERE fts_match('\"alpha gamma\"') ORDER BY id",
+        );
+        assert!(
+            ag.is_empty(),
+            "{stage}: alpha gamma must NOT match row 1 across residual key b"
+        );
+        let nested = query_rows(
+            eng,
+            "SELECT id FROM docs WHERE fts_match('\"one two\"') ORDER BY id",
+        );
+        assert_eq!(
+            nested,
+            vec![vec![Value::Int64(3)]],
+            "{stage}: canonical nested key order a.z before a-b"
+        );
+    };
+
+    check(&engine, "built_from_clean_column_run");
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let reopened = Engine::open(
+        vfs,
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Column,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    check(&reopened, "reopened");
+}
+
+#[test]
+fn ms0029_red_team_p0_and_p1_regressions() {
+    use rizzdb_core::Json;
+    use rizzdb_query::{execute_sql_in_txn, execute_sql_query, prepare_sql};
+
+    let engine = Engine::create(Arc::new(SimVfs::new(4272)), EngineConfig::default()).unwrap();
+
+    // 1. Domain 3 P0-1: NATURAL JOIN SlotId shift in decorrelation (outer AND inner).
+    execute_sql(&engine, "CREATE TABLE na (id INT PRIMARY KEY, aval INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nb (id INT PRIMARY KEY, bval INT, bsecret INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE nc (id INT PRIMARY KEY, cid INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nd (id INT PRIMARY KEY, dval INT, dother INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO na VALUES (1, 10)").unwrap();
+    execute_sql(&engine, "INSERT INTO nb VALUES (1, 200, 999)").unwrap();
+    execute_sql(&engine, "INSERT INTO nc VALUES (1, 999)").unwrap();
+    execute_sql(&engine, "INSERT INTO nd VALUES (1, 10, 777)").unwrap();
+
+    let outer_nat = query_rows(
+        &engine,
+        "SELECT na.id, nb.bval FROM na NATURAL JOIN nb \
+         WHERE EXISTS (SELECT 1 FROM nc WHERE nc.cid = nb.bval)",
+    );
+    assert!(
+        outer_nat.is_empty(),
+        "outer NATURAL JOIN + EXISTS must not shift SlotId onto bsecret: {outer_nat:?}"
+    );
+    let inner_nat = query_rows(
+        &engine,
+        "SELECT na.id FROM na \
+         WHERE EXISTS (SELECT 1 FROM nb NATURAL JOIN nd WHERE nd.dval = na.aval)",
+    );
+    assert_eq!(
+        inner_nat,
+        vec![vec![Value::Int64(1)]],
+        "inner NATURAL JOIN + EXISTS must not drop matching row"
+    );
+
+    // 2. Domain 3 P0-2: STRING_AGG & ORDER BY agg inside EXISTS / outer SELECT.
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (id INT PRIMARY KEY, name TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, order_id INT, name TEXT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO orders VALUES (1, 'a'), (2, 'b')").unwrap();
+    execute_sql(&engine, "INSERT INTO items VALUES (100, 1, 'apple')").unwrap();
+
+    let exists_sagg = query_rows(
+        &engine,
+        "SELECT o.id FROM orders o \
+         WHERE EXISTS (SELECT STRING_AGG(i.name, ',') FROM items i WHERE i.order_id = o.id) \
+         ORDER BY o.id",
+    );
+    assert_eq!(
+        exists_sagg,
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+        "ungrouped STRING_AGG subquery always produces 1 row => EXISTS is TRUE for all outer rows"
+    );
+    let outer_sagg = query_rows(
+        &engine,
+        "SELECT STRING_AGG(o.name, ',') FROM orders o \
+         WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)",
+    );
+    assert_eq!(outer_sagg, vec![vec![Value::text("a")]]);
+
+    // 3. Domain 3 P0-3: Sibling CTE / inner derived table column hijacking in correlated subquery.
+    let sib_cte = query_rows(
+        &engine,
+        "SELECT o.id, ( \
+            WITH c1 AS (SELECT i.id FROM items i WHERE i.order_id = o.id), \
+                 c2 AS (SELECT id FROM c1) \
+            SELECT id FROM c2 \
+         ) AS item_id \
+         FROM orders o ORDER BY o.id",
+    );
+    assert_eq!(
+        sib_cte,
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(2), Value::Null],
+        ],
+        "sibling CTE c2 must read c1.id (100), not outer o.id (1)"
+    );
+    let derived_cte = query_rows(
+        &engine,
+        "SELECT o.id, ( \
+            WITH c1 AS (SELECT i.id FROM items i WHERE i.order_id = o.id) \
+            SELECT id FROM (SELECT id FROM c1) d \
+         ) AS item_id \
+         FROM orders o ORDER BY o.id",
+    );
+    assert_eq!(
+        derived_cte,
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(2), Value::Null],
+        ]
+    );
+
+    // 4. Domain 4 P0-1: Dropped column collision in qualify_group_by_for_join.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ga (id INT PRIMARY KEY, cat INT, v INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE gb (id INT PRIMARY KEY, cat INT, w INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "ALTER TABLE gb DROP COLUMN cat").unwrap();
+    execute_sql(&engine, "INSERT INTO ga VALUES (1, 10, 5), (2, 10, 7)").unwrap();
+    execute_sql(&engine, "INSERT INTO gb VALUES (1, 100), (2, 200)").unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT gb.cat, SUM(ga.v) + 1 AS total FROM ga JOIN gb ON ga.id = gb.id GROUP BY cat"
+        )
+        .is_err(),
+        "dropped column gb.cat must fail instead of silently resolving to ga.cat"
+    );
+    let valid_gb = query_rows(
+        &engine,
+        "SELECT ga.cat, ga.id, SUM(ga.v) + 1 AS total \
+         FROM ga JOIN gb ON ga.id = gb.id GROUP BY cat, ga.id ORDER BY ga.id",
+    );
+    assert_eq!(
+        valid_gb,
+        vec![
+            vec![Value::Int64(10), Value::Int64(1), Value::Int64(6)],
+            vec![Value::Int64(10), Value::Int64(2), Value::Int64(8)],
+        ]
+    );
+
+    // 5. Domain 4 P0-2 + P1-6c: Json range comparison via PreparedSql & MIN/MAX on Json rejected.
+    execute_sql(
+        &engine,
+        "CREATE TABLE jdocs (id INT PRIMARY KEY, meta JSON NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_jdocs_meta ON jdocs USING BITMAP (meta)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX idx_jdocs_fts ON jdocs (body)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        r#"INSERT INTO jdocs VALUES (1, '{"brand":"acme"}', 'rust engine')"#,
+    )
+    .unwrap();
+
+    let prep = prepare_sql(
+        "SELECT id, JSON_TEXT(meta, '$.brand') FROM jdocs \
+         WHERE meta > $1 AND JSON_TEXT(meta, '$.brand') = 'acme'",
+    )
+    .unwrap();
+    assert!(
+        prep.execute(&engine, &[Value::Json(Json::parse(r#"{"a":1}"#).unwrap())])
+            .is_err(),
+        "Json range comparison via PreparedSql must fail"
+    );
+    assert!(
+        execute_sql(&engine, "SELECT MIN(meta) FROM jdocs WHERE id + 0 > 0").is_err(),
+        "MIN on Json must fail"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT DISTINCT id, bm25() AS s FROM jdocs WHERE fts_match('rust') ORDER BY body"
+        )
+        .is_err(),
+        "SELECT DISTINCT with non-projected ORDER BY column in FTS pushdown must fail (42P10)"
+    );
+    assert!(
+        matches!(
+            execute_sql(&engine, "SELECT ABS(-9223372036854775808)"),
+            Err(rizzdb_core::Error::NumericOverflow)
+        ),
+        "ABS(i64::MIN) must return NumericOverflow"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT o.id, o.meta FROM jdocs o \
+             WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id) \
+             ORDER BY o.meta"
+        )
+        .is_err(),
+        "ORDER BY Json in decorrelated EXISTS must fail"
+    );
+
+    // 6. Domain 2 P1-1: Transactional TRUNCATE uses O(1) Txn::truncate_table and rolls back cleanly.
+    let mut tx = engine.begin();
+    execute_sql_in_txn(&mut tx, "TRUNCATE TABLE na").unwrap();
+    assert_eq!(
+        execute_sql_query(&tx, "SELECT COUNT(*) FROM na")
+            .unwrap()
+            .to_rows(),
+        vec![vec![Value::Int64(0)]]
+    );
+    drop(tx); // rollback
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM na"),
+        vec![vec![Value::Int64(1)]]
+    );
+    let mut tx = engine.begin();
+    execute_sql_in_txn(&mut tx, "TRUNCATE TABLE na").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM na"),
+        vec![vec![Value::Int64(0)]]
+    );
+}

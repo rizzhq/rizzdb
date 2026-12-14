@@ -59,6 +59,17 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
         self.register_inner(name, name, rename_cols, rs)
     }
 
+    /// Drops virtual tables allocated after `saved_next_id` and restores `next_id`, reclaiming
+    /// per-iteration CTE / derived-table memory and budget guards on scope exit.
+    pub(super) fn prune_since(&mut self, saved_next_id: u32) {
+        let low = self.next_id;
+        if low < saved_next_id {
+            self.by_id
+                .retain(|id, _| id.get() > saved_next_id || id.get() <= low);
+            self.next_id = saved_next_id;
+        }
+    }
+
     /// Registers a materialized derived table or table function under a fresh internal synthetic
     /// name so its SQL alias never shadows sibling base tables, CTEs, or subqueries in `by_name`.
     pub(super) fn register_derived(

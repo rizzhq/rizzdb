@@ -222,8 +222,14 @@ fn is_pure_local_scalar(expr: &TypedExpr) -> bool {
                     .all(|(w, t)| is_pure_local_scalar(w) && is_pure_local_scalar(t))
                 && else_expr.as_deref().is_none_or(is_pure_local_scalar)
         }
-        TypedExpr::Func { args, .. } => args.iter().all(is_pure_local_scalar),
+        TypedExpr::Func { name, args, .. } => {
+            !is_agg_func_name(name) && args.iter().all(is_pure_local_scalar)
+        }
     }
+}
+
+fn is_agg_func_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("STRING_AGG") || name.eq_ignore_ascii_case("STRING_AGG_DISTINCT")
 }
 
 /// Shifts every `ColumnBinding { depth: d, .. }` in `expr` down by 1 (`d - 1`) so an outer
@@ -385,8 +391,17 @@ fn expr_contains_agg(expr: &TypedExpr) -> bool {
                     .any(|(w, t)| expr_contains_agg(w) || expr_contains_agg(t))
                 || else_expr.as_deref().is_some_and(expr_contains_agg)
         }
-        TypedExpr::Func { args, .. } => args.iter().any(expr_contains_agg),
+        TypedExpr::Func { name, args, .. } => {
+            is_agg_func_name(name) || args.iter().any(expr_contains_agg)
+        }
     }
+}
+
+fn order_by_has_agg_or_outer(order_by: &[crate::ir::BoundOrderItem]) -> bool {
+    order_by.iter().any(|o| match &o.target {
+        crate::ir::BoundOrderTarget::Expr(e) => expr_contains_agg(e) || expr_has_outer_refs(e),
+        _ => false,
+    })
 }
 
 /// Validates structural preconditions shared by all decorrelated subqueries and extracts
@@ -413,7 +428,10 @@ fn extract_decorrelatable_filter(
         return None;
     }
     for j in &sub.joins {
-        if from_has_outer_refs(&j.right) || j.on.as_ref().is_some_and(expr_has_outer_refs) {
+        if j.natural
+            || from_has_outer_refs(&j.right)
+            || j.on.as_ref().is_some_and(expr_has_outer_refs)
+        {
             return None;
         }
     }
@@ -473,6 +491,7 @@ pub fn try_decorrelate_filter(expr: &TypedExpr) -> Option<DecorrelatedFilter> {
                 .projections
                 .iter()
                 .any(|p| expr_contains_agg(&p.expr) || expr_has_outer_refs(&p.expr))
+                || order_by_has_agg_or_outer(&subquery.order_by)
             {
                 return None;
             }
@@ -489,7 +508,10 @@ pub fn try_decorrelate_filter(expr: &TypedExpr) -> Option<DecorrelatedFilter> {
             subquery,
             negated,
         } => {
-            if !is_pure_local_scalar(lhs) || subquery.projections.len() != 1 {
+            if !is_pure_local_scalar(lhs)
+                || subquery.projections.len() != 1
+                || order_by_has_agg_or_outer(&subquery.order_by)
+            {
                 return None;
             }
             let inner_val = &subquery.projections[0].expr;

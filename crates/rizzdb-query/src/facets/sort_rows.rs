@@ -507,6 +507,9 @@ fn page_of_candidates_by_columns(
     crate::budget::charge_checked(cap * std::mem::size_of::<u32>())?;
     let mut worst: Option<u32> = None;
     for r in 0..n {
+        if (r & 0x3ff) == 0 {
+            crate::budget::check_cancel()?;
+        }
         if let Some(cursor) = after
             && !row_is_after(r as usize, cursor)
         {
