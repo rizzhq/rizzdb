@@ -13,8 +13,6 @@
 //! checks are no-ops.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1062,15 +1060,6 @@ pub(crate) trait VecAllocExt<T> {
     /// Reserves capacity for `additional` elements after charging projected capacity growth
     /// against `guard`.
     fn try_reserve_budgeted(&mut self, additional: usize, guard: &mut BudgetGuard) -> Result<()>;
-
-    /// Pushes `value` after charging any projected `Vec` capacity growth plus `extra_bytes`
-    /// (heap bytes owned by `value`) against `guard` **before** growing the `Vec`.
-    fn try_push_budgeted(
-        &mut self,
-        value: T,
-        extra_bytes: usize,
-        guard: &mut BudgetGuard,
-    ) -> Result<()>;
 }
 
 impl<T> VecAllocExt<T> for Vec<T> {
@@ -1104,84 +1093,6 @@ impl<T> VecAllocExt<T> for Vec<T> {
             self.reserve(additional);
         }
         Ok(())
-    }
-
-    #[inline]
-    fn try_push_budgeted(
-        &mut self,
-        value: T,
-        extra_bytes: usize,
-        guard: &mut BudgetGuard,
-    ) -> Result<()> {
-        if !guard.metered() {
-            guard.cancel_token.check()?;
-            self.push(value);
-            return Ok(());
-        }
-        let elem = std::mem::size_of::<T>();
-        let mut pre_cap_delta = 0usize;
-        if self.len() == self.capacity() && elem > 0 {
-            let next_cap = if self.capacity() == 0 {
-                4
-            } else {
-                self.capacity().saturating_mul(2)
-            };
-            pre_cap_delta = next_cap
-                .saturating_sub(self.capacity())
-                .saturating_mul(elem);
-        }
-        guard.reserve(pre_cap_delta.saturating_add(extra_bytes))?;
-        let before = self.allocated_size();
-        self.push(value);
-        let actual_cap = self.allocated_size().saturating_sub(before);
-        if actual_cap > pre_cap_delta {
-            guard.reserve(actual_cap - pre_cap_delta)?;
-        } else if pre_cap_delta > actual_cap {
-            guard.release(pre_cap_delta - actual_cap);
-        }
-        Ok(())
-    }
-}
-
-/// Checked allocation extension trait for [`HashMap`] that charges bucket growth and owned heap
-/// bytes against a [`BudgetGuard`] **before** growing the table.
-pub(crate) trait HashMapAllocExt<K, V> {
-    /// Inserts `(key, value)` after charging any projected bucket-table growth plus `extra_bytes`
-    /// against `guard`.
-    fn try_insert_budgeted(
-        &mut self,
-        key: K,
-        value: V,
-        extra_bytes: usize,
-        guard: &mut BudgetGuard,
-    ) -> Result<Option<V>>;
-}
-
-impl<K, V, S> HashMapAllocExt<K, V> for HashMap<K, V, S>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-{
-    fn try_insert_budgeted(
-        &mut self,
-        key: K,
-        value: V,
-        extra_bytes: usize,
-        guard: &mut BudgetGuard,
-    ) -> Result<Option<V>> {
-        if !guard.metered() {
-            guard.cancel_token.check()?;
-            return Ok(self.insert(key, value));
-        }
-        // Hashbrown bucket overhead: `(K, V)` + 1 control byte, rounded by load factor (~8/7).
-        let entry_size = std::mem::size_of::<(K, V)>().saturating_add(8);
-        let mut grow_bytes = 0usize;
-        if self.len() >= self.capacity() {
-            let bump = self.capacity().max(8);
-            grow_bytes = bump.saturating_mul(entry_size);
-        }
-        guard.reserve(grow_bytes.saturating_add(extra_bytes))?;
-        Ok(self.insert(key, value))
     }
 }
 
@@ -1492,16 +1403,15 @@ mod tests {
     }
 
     #[test]
-    fn vec_and_hashmap_alloc_ext_reject_before_exceeding_budget() {
+    fn vec_alloc_ext_rejects_before_exceeding_budget() {
         let pool = QueryMemoryPool::new(256);
         let (ctx, _ctx_guard) = ExecCtx::new(Some(Arc::clone(&pool)), CancelToken::none());
         ctx.charge(FREE_BYTES);
 
         let mut bg = ctx.budget_guard();
         let mut v: Vec<u64> = Vec::new();
-        for i in 0..8u64 {
-            v.try_push_budgeted(i, 0, &mut bg).unwrap();
-        }
+        v.try_reserve_budgeted(8, &mut bg).unwrap();
+        v.extend(0..8u64);
         assert!(bg.reserved() >= v.allocated_size());
         // Attempting to reserve 1024 * 8 = 8192 bytes must fail BEFORE growing the Vec.
         let cap_before = v.capacity();
@@ -1517,22 +1427,6 @@ mod tests {
         );
         drop(bg);
         drop(_ctx_guard);
-        assert_eq!(pool.used(), 0);
-
-        // HashMapAllocExt: fresh context rejects oversized extra_bytes before inserting.
-        let (ctx2, _ctx_guard2) = ExecCtx::new(Some(Arc::clone(&pool)), CancelToken::none());
-        ctx2.charge(FREE_BYTES);
-        let mut bg2 = ctx2.budget_guard();
-        let mut map: HashMap<u64, u64> = HashMap::new();
-        map.try_insert_budgeted(1, 10, 0, &mut bg2).unwrap();
-        let err = map.try_insert_budgeted(2, 20, 1_024, &mut bg2).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::MemoryBudgetExceeded { budget: 256, .. }
-        ));
-        assert!(!map.contains_key(&2), "rejected insert must not mutate map");
-        drop(bg2);
-        drop(_ctx_guard2);
         assert_eq!(pool.used(), 0);
     }
 

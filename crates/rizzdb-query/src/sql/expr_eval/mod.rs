@@ -34,26 +34,6 @@ pub(super) enum AggSpec {
     },
 }
 
-impl AggSpec {
-    pub(super) fn matches_string_agg(&self, name: &str, args: &[SqlExpr]) -> bool {
-        match self {
-            Self::StringAgg {
-                expr,
-                delim,
-                distinct,
-            } => {
-                let want_name = if *distinct {
-                    "STRING_AGG_DISTINCT"
-                } else {
-                    "STRING_AGG"
-                };
-                name == want_name && args.len() == 2 && args[0] == *expr && args[1] == *delim
-            }
-            Self::Std(..) => false,
-        }
-    }
-}
-
 /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
 /// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
 /// compare exactly via 128-bit rescaling; ADR-0026).
@@ -130,6 +110,23 @@ pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
                 || args.iter().any(expr_contains_agg)
         }
     }
+}
+
+/// Whether `select` aggregates: it groups, filters groups, or names an aggregate in its output
+/// or order.
+pub(crate) fn select_is_aggregate(select: &SelectStmt) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.items.iter().any(|it| match it {
+            SelectItem::Agg { .. } => true,
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        })
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Agg { .. } => true,
+            OrderTarget::Expr(e) => expr_contains_agg(e),
+            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => false,
+        })
 }
 
 /// Returns `true` if `select` requires the expression evaluator instead of the plain
@@ -509,17 +506,15 @@ mod funcs;
 mod scan;
 
 pub(super) use agg::{
-    ExprAggState, build_agg_base_cols, exec_agg_widening, expand_group_by_aliases, finish_agg_rows,
-    group_expr_matches,
+    ExprAggState, exec_agg_widening, expand_group_by_aliases, group_expr_matches,
 };
 pub(super) use funcs::{
     MAX_SCALAR_STRING_BYTES, eval_scalar_func, eval_strict_scalar_func, format_pg_array_values,
 };
 pub(super) use scan::{
     apply_post_ops_with_keys, build_scan_schema, cmp_order_val, col_ref_matches, collect_expr_cols,
-    eval_row_order_keys, infer_empty_meta, reconcile_result_columns, reconcile_sort_keys,
-    resolve_col_in_meta, rows_to_result_set, select_item_name, split_pushable_filter,
-    validate_distinct_order_by,
+    reconcile_result_columns, reconcile_sort_keys, resolve_col_in_meta, rows_to_result_set,
+    select_item_name, split_pushable_filter, validate_distinct_order_by,
 };
 pub(crate) use scan::{
     exec_select_with_exprs, select_has_non_coercible_mixed_cmp, try_stream_select_with_exprs,

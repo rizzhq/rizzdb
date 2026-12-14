@@ -15,13 +15,11 @@ use rizzdb_core::{
 use rizzdb_txn::Candidates;
 
 use crate::reader::Reader;
-use crate::{AggFunc, Order, ResultSet};
+use crate::{AggFunc, Order};
 
 use super::expr_eval::{
-    AggSpec, ExprAggState, SqlSetValue, apply_post_ops_with_keys, build_agg_base_cols,
-    build_scan_schema, cmp_order_val, collect_aggs, eval_row_order_keys, eval_sql_expr_with,
-    expand_group_by_aliases, expr_contains_agg, finish_agg_rows, infer_empty_meta,
-    reconcile_sort_keys, resolve_col_in_meta, rows_to_result_set, select_item_name,
+    cmp_order_val, eval_sql_expr_with, expr_contains_agg, reconcile_sort_keys, resolve_col_in_meta,
+    select_item_name,
 };
 use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 
@@ -479,10 +477,6 @@ pub(crate) struct FtsSelectPlan {
     post_filter: Option<SqlExpr>,
     all_match_specs: Vec<FtsSpec>,
     all_bm25_specs: Vec<FtsSpec>,
-    pub(crate) needed_cols: Vec<ColumnId>,
-    pub(crate) needed_meta: Vec<(String, DataType)>,
-    pub(crate) needed_quals: Vec<String>,
-    is_agg: bool,
     /// When `Some`, `ORDER BY bm25(...) DESC [, tie_breakers...] LIMIT limit [OFFSET offset]`
     /// is answered by Block-Max WAND (`fts_rank_scored` / `fts_rank_scored_with_ties`).
     top_k_bm25: Option<TopKBm25Plan>,
@@ -898,106 +892,6 @@ pub(crate) fn plan_fts_select(
     {
         return Ok(None);
     }
-    let has_wildcard = select
-        .items
-        .iter()
-        .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
-    let mut needed_set: BTreeSet<ColumnId> = BTreeSet::new();
-    if has_wildcard {
-        for (cid, _) in def.live_columns() {
-            needed_set.insert(cid);
-        }
-    } else {
-        let mut refs: Vec<ColRef> = Vec::new();
-        for item in &select.items {
-            match item {
-                SelectItem::Column { col, .. } => refs.push(col.clone()),
-                SelectItem::Agg { col: Some(c), .. } => refs.push(c.clone()),
-                SelectItem::Expr { expr, .. } => collect_non_fts_cols(expr, &mut refs),
-                SelectItem::Wildcard
-                | SelectItem::QualifiedWildcard(_)
-                | SelectItem::Agg { col: None, .. } => {}
-            }
-        }
-        if let Some(pf) = &post_filter {
-            collect_non_fts_cols(pf, &mut refs);
-        }
-        let full_meta: Vec<(String, DataType)> = def
-            .live_columns()
-            .map(|(_, c)| (c.name.clone(), c.data_type))
-            .collect();
-        let full_quals = vec![qualifier.clone(); full_meta.len()];
-        let effective_group_by = expand_group_by_aliases(select, &full_meta, &full_quals);
-        for g in &effective_group_by {
-            collect_non_fts_cols(g, &mut refs);
-        }
-        if let Some(h) = &select.having {
-            let output_aliases: Vec<&str> = select
-                .items
-                .iter()
-                .filter_map(|it| match it {
-                    SelectItem::Column { alias: Some(a), .. }
-                    | SelectItem::Agg { alias: Some(a), .. }
-                    | SelectItem::Expr { alias: Some(a), .. } => Some(a.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let mut having_refs = Vec::new();
-            collect_non_fts_cols(h, &mut having_refs);
-            for c in having_refs {
-                if c.table.is_none()
-                    && def.live_column_named(&c.column).is_none()
-                    && output_aliases.iter().any(|&a| a == c.column)
-                {
-                    continue;
-                }
-                refs.push(c);
-            }
-        }
-        for o in &select.order_by {
-            match &o.target {
-                OrderTarget::Col(c) => {
-                    // Could be an output alias; resolve against table only if present.
-                    if def.live_column_named(&c.column).is_some() {
-                        refs.push(c.clone());
-                    }
-                }
-                OrderTarget::Agg { col: Some(c), .. } => refs.push(c.clone()),
-                OrderTarget::Expr(e) => collect_non_fts_cols(e, &mut refs),
-                OrderTarget::Ordinal(_) | OrderTarget::Agg { col: None, .. } => {}
-            }
-        }
-        for c in &refs {
-            if let Some(t) = &c.table
-                && t != &qualifier
-            {
-                return Err(invalid(format!("unknown table qualifier {t:?}")));
-            }
-            let cid = def
-                .live_column_named(&c.column)
-                .ok_or_else(|| Error::UnknownColumnName {
-                    name: c.column.clone(),
-                })?;
-            needed_set.insert(cid);
-        }
-    }
-
-    // Always fetch at least one live column so `fetch_rows_columns` enforces snapshot visibility
-    // even for `SELECT COUNT(*) FROM t WHERE fts_match(...)`.
-    if needed_set.is_empty()
-        && let Some((first_cid, _)) = def.live_columns().next()
-    {
-        needed_set.insert(first_cid);
-    }
-
-    let needed_cols: Vec<ColumnId> = needed_set.into_iter().collect();
-    let needed_meta: Vec<(String, DataType)> = needed_cols
-        .iter()
-        .map(|cid| {
-            let col = &def.columns[cid.index()];
-            (col.name.clone(), col.data_type)
-        })
-        .collect();
     const TOP_K_BM25_MAX_ASK: usize = 4_096;
     let top_k_bm25 = if !null_where_fts
         && where_fts.len() == 1
@@ -1023,8 +917,6 @@ pub(crate) fn plan_fts_select(
         None
     };
 
-    let needed_quals = vec![qualifier; needed_cols.len()];
-
     Ok(Some(FtsSelectPlan {
         table_id,
         def,
@@ -1035,10 +927,6 @@ pub(crate) fn plan_fts_select(
         post_filter,
         all_match_specs,
         all_bm25_specs,
-        needed_cols,
-        needed_meta,
-        needed_quals,
-        is_agg,
         top_k_bm25,
     }))
 }
@@ -1053,42 +941,6 @@ pub(super) fn explain_fts_select(
         return Ok(None);
     };
     Ok(Some(plan.plan_line()))
-}
-
-/// Evaluates an FTS expression (`FTS_MATCH`, `FTS_MATCH_COLS`, `BM25`) for a specific `row_id`.
-fn eval_fts_override(
-    expr: &SqlExpr,
-    row_id: RowId,
-    plan: &FtsSelectPlan,
-    match_sets: &HashMap<FtsSpec, Candidates>,
-    bm25_maps: &HashMap<FtsSpec, HashMap<RowId, f32>>,
-) -> Option<Value> {
-    if let Ok(Some(opt)) = parse_fts_match_call(expr, &plan.def, &plan.indexes) {
-        let hit = match opt {
-            Some(spec) => match_sets
-                .get(&spec)
-                .is_some_and(|c| c.contains(row_id.sequence)),
-            None => false,
-        };
-        return Some(Value::Bool(hit));
-    }
-    let default_bm25 = match &plan.default_spec {
-        Some(spec) => DefaultBm25::Spec(spec),
-        None if plan.null_where_fts && plan.where_fts.is_empty() => DefaultBm25::NullQuery,
-        None => DefaultBm25::None,
-    };
-    if let Ok(Some(opt)) = parse_bm25_call(expr, &plan.def, &plan.indexes, default_bm25) {
-        let score = match opt {
-            Some(spec) => bm25_maps
-                .get(&spec)
-                .and_then(|m| m.get(&row_id))
-                .copied()
-                .unwrap_or(0.0),
-            None => 0.0,
-        };
-        return Some(Value::float(f64::from(score)));
-    }
-    None
 }
 
 /// Tries to select the first `need` rows from `tied` (all sharing the same BM25 `cutoff`) in exact
@@ -1453,13 +1305,108 @@ fn resolve_top_k_page_with_ties(
     })
 }
 
-/// Executes a single-table SQL query containing `fts_match`, `MATCH ... AGAINST`, or `bm25`,
-/// returning `Ok(None)` if `select` does not contain any FTS expressions.
-#[allow(clippy::too_many_lines)]
-pub(super) fn try_exec_fts_select(
-    reader: &impl Reader,
+/// The rows an FTS pushdown reads.
+enum FtsRows {
+    /// None (a `WHERE` FTS conjunct with a `NULL` query).
+    Empty,
+    /// The rows `WHERE`'s FTS conjuncts match.
+    Matched(Candidates),
+    /// The ids of a Block-Max WAND top-K page, ascending.
+    Page(Vec<RowId>),
+    /// Every row (FTS appears only outside `WHERE`'s conjuncts).
+    All,
+}
+
+/// An FTS pushdown read as the pushdown table: `fetch_cols`, then one computed column per match
+/// spec (`Bool`) and per BM25 spec (`Float64`).
+struct FtsScan {
+    table_id: TableId,
+    base_len: usize,
+    fetch_cols: Vec<ColumnId>,
+    rows: FtsRows,
+    match_specs: Vec<FtsSpec>,
+    bm25_specs: Vec<FtsSpec>,
+    match_sets: HashMap<FtsSpec, Candidates>,
+    bm25_maps: HashMap<FtsSpec, HashMap<RowId, f32>>,
+    _guard: crate::budget::BudgetGuard,
+}
+
+/// Rows fetched by id per read.
+const FTS_FETCH_CHUNK: usize = 4096;
+
+impl FtsScan {
+    /// `b` (the fetched columns) with the computed columns appended.
+    fn with_computed(&self, mut b: rizzdb_core::Batch) -> rizzdb_core::Batch {
+        let n = b.row_ids.len();
+        for spec in &self.match_specs {
+            let set = self.match_sets.get(spec);
+            let mut col = rizzdb_core::Column::with_capacity(DataType::Bool, n);
+            for id in &b.row_ids {
+                col.push(&Value::Bool(set.is_some_and(|c| c.contains(id.sequence))));
+            }
+            b.columns.push(col);
+        }
+        for spec in &self.bm25_specs {
+            let scores = self.bm25_maps.get(spec);
+            let mut col = rizzdb_core::Column::with_capacity(DataType::Float64, n);
+            for id in &b.row_ids {
+                let score = scores.and_then(|m| m.get(id)).copied().unwrap_or(0.0);
+                col.push(&Value::float(f64::from(score)));
+            }
+            b.columns.push(col);
+        }
+        b
+    }
+
+    fn fetch<'r, R: Reader>(
+        &'r self,
+        reader: &'r R,
+        ids: impl Iterator<Item = RowId> + 'r,
+    ) -> crate::reader::Batches<'r> {
+        let mut ids = ids.peekable();
+        Box::new(std::iter::from_fn(move || {
+            ids.peek()?;
+            let chunk: Vec<RowId> = ids.by_ref().take(FTS_FETCH_CHUNK).collect();
+            let fetch = || {
+                crate::budget::check_cancel()?;
+                // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
+                let b = reader.fetch_rows_columns(self.table_id, &chunk, &self.fetch_cols)?;
+                Ok(self.with_computed(b))
+            };
+            Some(fetch())
+        }))
+    }
+}
+
+impl<R: Reader> super::subquery::virtual_reader::LazySource<R> for FtsScan {
+    fn open<'r>(
+        &'r self,
+        reader: &'r R,
+        columns: Vec<ColumnId>,
+    ) -> Result<crate::reader::Batches<'r>> {
+        let positions =
+            super::pushdown::layout_positions(&columns, &self.fetch_cols, self.base_len)?;
+        let batches: crate::reader::Batches<'r> = match &self.rows {
+            FtsRows::Empty => Box::new(std::iter::empty()),
+            FtsRows::Matched(set) => self.fetch(reader, set.iter().map(RowId::new)),
+            FtsRows::Page(ids) => self.fetch(reader, ids.iter().copied()),
+            FtsRows::All => Box::new(
+                reader
+                    .table_columns(self.table_id, &self.fetch_cols, &[])?
+                    .map(|b| b.map(|b| self.with_computed(b))),
+            ),
+        };
+        Ok(super::pushdown::project(batches, positions))
+    }
+}
+
+/// The FTS pushdown of `select`: `WHERE`'s FTS conjuncts select the rows (or Block-Max WAND
+/// selects the top-K page of `ORDER BY bm25(...) DESC LIMIT k`), and every FTS call becomes a
+/// computed column.
+pub(super) fn pushdown<'a, R: Reader + 'a>(
+    reader: &R,
     select: &SelectStmt,
-) -> Result<Option<ResultSet>> {
+) -> Result<Option<super::pushdown::Pushed<'a, R>>> {
     let crate::plan::optimizer::SqlPhysicalPlan::FtsPushdown { plan } =
         crate::plan::optimizer::optimize_sql_physical(
             reader,
@@ -1470,552 +1417,169 @@ pub(super) fn try_exec_fts_select(
     else {
         return Ok(None);
     };
-    super::record_analyze_plan(plan.plan_line());
-
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("aggregate functions are not allowed here"))
+    let Some(from) = select.from.as_ref() else {
+        return Ok(None);
     };
-
-    // Fast path 0: NULL query in WHERE FTS conjunct -> 0 matching rows.
-    if plan.null_where_fts {
-        if plan.is_agg {
-            return exec_fts_agg_from_batches(
-                reader,
-                select,
-                &plan,
-                &HashMap::new(),
-                &HashMap::new(),
-                std::iter::empty(),
-            )
-            .map(Some);
-        }
-        let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    let qualifier = from.alias.clone().unwrap_or_else(|| from.name.clone());
+    let n_match = plan.all_match_specs.len();
+    let default_bm25 = match &plan.default_spec {
+        Some(spec) => DefaultBm25::Spec(spec),
+        None if plan.null_where_fts && plan.where_fts.is_empty() => DefaultBm25::NullQuery,
+        None => DefaultBm25::None,
+    };
+    let mut rewritten = {
+        let mut subst = |e: &SqlExpr| -> Result<Option<SqlExpr>> {
+            if let Some(spec) = parse_fts_match_call(e, &plan.def, &plan.indexes)? {
+                return Ok(Some(match spec {
+                    Some(spec) => {
+                        let i = plan.all_match_specs.iter().position(|s| *s == spec);
+                        let i = i.ok_or_else(|| invalid("internal error: unplanned fts_match"))?;
+                        super::pushdown::computed_ref(&qualifier, i)
+                    }
+                    None => SqlExpr::Literal(Value::Bool(false)),
+                }));
+            }
+            if let Some(spec) = parse_bm25_call(e, &plan.def, &plan.indexes, default_bm25)? {
+                return Ok(Some(match spec {
+                    Some(spec) => {
+                        let i = plan.all_bm25_specs.iter().position(|s| *s == spec);
+                        let i = i.ok_or_else(|| invalid("internal error: unplanned bm25"))?;
+                        super::pushdown::computed_ref(&qualifier, n_match + i)
+                    }
+                    None => SqlExpr::Literal(Value::float(0.0)),
+                }));
+            }
+            Ok(None)
+        };
+        super::pushdown::rewrite_select(
+            select,
+            &plan.def,
+            &qualifier,
+            plan.post_filter.as_ref(),
+            &mut subst,
+        )?
+    };
+    let computed: Vec<DataType> = std::iter::repeat_n(DataType::Bool, n_match)
+        .chain(std::iter::repeat_n(
+            DataType::Float64,
+            plan.all_bm25_specs.len(),
+        ))
+        .collect();
+    let def = super::pushdown::overlay_def(&plan.def, &computed);
+    let mut fetch_cols = super::pushdown::referenced_columns(&rewritten, &plan.def, &qualifier);
+    // At least one column, so the read checks each row's visibility (`COUNT(*)`).
+    if fetch_cols.is_empty()
+        && let Some((first, _)) = plan.def.live_columns().next()
+    {
+        fetch_cols.push(first);
     }
 
-    // Fast path 1: `WHERE fts_match(...) ORDER BY bm25(...) DESC [, tie_breakers...] LIMIT L [OFFSET O]`
-    // Uses Block-Max WAND directly and fetches full projected columns only for the L output rows.
-    if let Some(ref tk) = plan.top_k_bm25 {
-        if tk.limit == 0 {
-            let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
-            return Ok(Some(ResultSet::new(meta, Vec::new())));
-        }
-        let metered = crate::budget::metered();
-        let page: Vec<(RowId, f32)> = if tk.tie_keys.is_empty() {
+    let mut guard = crate::budget::BudgetGuard::new();
+    let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
+    let mut bm25_maps: HashMap<FtsSpec, HashMap<RowId, f32>> = HashMap::new();
+    let rows = if plan.null_where_fts {
+        FtsRows::Empty
+    } else if let Some(tk) = &plan.top_k_bm25 {
+        // Block-Max WAND picks the page `[offset, offset + limit)`; the rewritten statement
+        // orders it again and skips no rows.
+        rewritten.offset = None;
+        let page = if tk.limit == 0 {
+            Vec::new()
+        } else if tk.tie_keys.is_empty() {
             let ask = tk.offset.saturating_add(tk.limit);
             let scored = reader.fts_rank_scored(&tk.spec.index_name, &tk.spec.query, None, ask)?;
-            let mut scored_guard = crate::budget::BudgetGuard::new();
-            if metered {
-                scored_guard.reserve(
-                    scored
-                        .len()
-                        .saturating_mul(std::mem::size_of::<(RowId, f32)>()),
-                )?;
-            }
-            if tk.offset >= scored.len() {
-                Vec::new()
-            } else {
-                scored[tk.offset..scored.len().min(ask)].to_vec()
-            }
+            scored.get(tk.offset..).unwrap_or_default().to_vec()
         } else {
             resolve_top_k_page_with_ties(reader, &plan, tk)?
         };
-        if page.is_empty() {
-            let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
-            return Ok(Some(ResultSet::new(meta, Vec::new())));
-        }
-
-        let mut page_guard = crate::budget::BudgetGuard::new();
-        if metered {
-            page_guard.reserve(
+        if guard.metered() {
+            guard.reserve(
                 page.len()
                     .saturating_mul(std::mem::size_of::<(RowId, f32)>() + 24),
             )?;
         }
-
-        let spec = &tk.spec;
-        let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
-        let mut page_bm = Candidates::new();
-        let mut score_map = HashMap::with_capacity(page.len());
-        for &(id, score) in &page {
-            page_bm.insert(id.sequence);
-            score_map.insert(id, score);
+        let mut page_set = Candidates::new();
+        for &(id, _) in &page {
+            page_set.insert(id.sequence);
         }
-        match_sets.insert(spec.clone(), page_bm);
         for extra in &plan.all_match_specs {
-            if extra != spec {
-                let within = match_sets.get(spec);
-                let hits = reader.fts_search(&extra.index_name, &extra.query, within, 0)?;
+            if *extra != tk.spec {
+                let hits =
+                    reader.fts_search(&extra.index_name, &extra.query, Some(&page_set), 0)?;
                 match_sets.insert(extra.clone(), hits.matched);
             }
         }
-        let mut bm25_maps = HashMap::new();
-        bm25_maps.insert(spec.clone(), score_map);
         for extra in &plan.all_bm25_specs {
-            if extra != spec {
-                let within = match_sets.get(spec);
-                let s =
-                    reader.fts_rank_scored(&extra.index_name, &extra.query, within, page.len())?;
+            if *extra != tk.spec {
+                let s = reader.fts_rank_scored(
+                    &extra.index_name,
+                    &extra.query,
+                    Some(&page_set),
+                    page.len(),
+                )?;
                 bm25_maps.insert(extra.clone(), s.into_iter().collect());
             }
         }
-
-        let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
-        let mut pending_bytes = 0usize;
-        let mut out_rows = Vec::with_capacity(page.len());
-        const TOP_K_FETCH_CHUNK: usize = 256;
-        for page_chunk in page.chunks(TOP_K_FETCH_CHUNK) {
-            crate::budget::check_cancel()?;
-            let mut chunk_ids: Vec<RowId> = page_chunk.iter().map(|(id, _)| *id).collect();
-            chunk_ids.sort_unstable();
-            chunk_ids.dedup();
-            // whole-read: a chunk of at most 256 page ids, cancellation polled per chunk.
-            let batch = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
-            let mut batch_guard = crate::budget::BudgetGuard::new();
-            if metered {
-                batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
-            }
-            let id_to_row: HashMap<RowId, usize> = batch
-                .row_ids
-                .iter()
-                .enumerate()
-                .map(|(i, &id)| (id, i))
-                .collect();
-
-            for (row_idx, &(row_id, _)) in page_chunk.iter().enumerate() {
-                if row_idx & 0x3f == 0 {
-                    crate::budget::check_cancel()?;
-                }
-                let Some(&ri) = id_to_row.get(&row_id) else {
-                    continue;
-                };
-                let resolve_col = |c: &ColRef| -> Result<Value> {
-                    let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
-                    Ok(batch.columns[idx].get(ri))
-                };
-                let resolve_fts =
-                    |e: &SqlExpr| eval_fts_override(e, row_id, &plan, &match_sets, &bm25_maps);
-                let mut out_row = Vec::new();
-                for item in &select.items {
-                    match item {
-                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                            for ci in 0..plan.needed_meta.len() {
-                                out_row.push(batch.columns[ci].get(ri));
-                            }
-                        }
-                        SelectItem::Column { col, .. } => {
-                            let idx =
-                                resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
-                            out_row.push(batch.columns[idx].get(ri));
-                        }
-                        SelectItem::Agg { .. } => {
-                            return Err(invalid("unexpected aggregate in non-aggregate query"));
-                        }
-                        SelectItem::Expr { expr, .. } => {
-                            let val =
-                                eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                            out_row.push(val);
-                        }
-                    }
-                }
-                if metered {
-                    pending_bytes += std::mem::size_of::<Vec<Value>>()
-                        + out_row
-                            .iter()
-                            .map(crate::budget::value_bytes)
-                            .sum::<usize>();
-                    if pending_bytes >= 64 * 1024 {
-                        crate::budget::charge_checked(pending_bytes)?;
-                        pending_bytes = 0;
-                    }
-                }
-                out_rows.push(out_row);
-            }
-        }
-        if metered && pending_bytes > 0 {
-            crate::budget::charge_checked(pending_bytes)?;
-        }
-
-        return Ok(Some(rows_to_result_set(meta, out_rows)?));
-    }
-
-    // General FTS pushdown path: resolve all match sets + BM25 score maps.
-    let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
-    for spec in &plan.all_match_specs {
-        let hits = reader.fts_search(&spec.index_name, &spec.query, None, 0)?;
-        match_sets.insert(spec.clone(), hits.matched);
-    }
-
-    let where_matched: Option<Candidates> = if plan.where_fts.is_empty() {
-        None
+        match_sets.insert(tk.spec.clone(), page_set);
+        bm25_maps.insert(tk.spec.clone(), page.iter().copied().collect());
+        let mut ids: Vec<RowId> = page.into_iter().map(|(id, _)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        FtsRows::Page(ids)
     } else {
-        let mut iter = plan.where_fts.iter();
-        let first = iter.next().expect("non-empty");
-        let mut acc = match_sets.get(first).cloned().unwrap_or_default();
-        for s in iter {
-            if acc.is_empty() {
-                break;
-            }
-            if let Some(bm) = match_sets.get(s) {
-                acc = acc.and(bm);
-            } else {
-                acc = Candidates::new();
-            }
+        for spec in &plan.all_match_specs {
+            let hits = reader.fts_search(&spec.index_name, &spec.query, None, 0)?;
+            match_sets.insert(spec.clone(), hits.matched);
         }
-        Some(acc)
-    };
-
-    let mut fts_guard = crate::budget::BudgetGuard::new();
-    let mut bm25_maps: HashMap<FtsSpec, HashMap<RowId, f32>> = HashMap::new();
-    for spec in &plan.all_bm25_specs {
-        crate::budget::check_cancel()?;
-        let within = where_matched.as_ref();
-        let limit = match within {
-            Some(bm) => usize::try_from(bm.len()).unwrap_or(usize::MAX),
-            None => usize::MAX,
-        };
-        if limit == 0 {
-            bm25_maps.insert(spec.clone(), HashMap::new());
+        let matched = if plan.where_fts.is_empty() {
+            None
         } else {
-            let scored = reader.fts_rank_scored(&spec.index_name, &spec.query, within, limit)?;
-            if crate::budget::metered() {
-                fts_guard.reserve(scored.len() * 32)?;
+            let mut acc: Option<Candidates> = None;
+            for s in &plan.where_fts {
+                let set = match_sets.get(s).cloned().unwrap_or_default();
+                acc = Some(match acc {
+                    Some(a) => a.and(&set),
+                    None => set,
+                });
+            }
+            acc
+        };
+        for spec in &plan.all_bm25_specs {
+            crate::budget::check_cancel()?;
+            let limit = match &matched {
+                Some(m) => usize::try_from(m.len()).unwrap_or(usize::MAX),
+                None => usize::MAX,
+            };
+            let scored = if limit == 0 {
+                Vec::new()
+            } else {
+                reader.fts_rank_scored(&spec.index_name, &spec.query, matched.as_ref(), limit)?
+            };
+            if guard.metered() {
+                guard.reserve(scored.len() * 32)?;
             }
             bm25_maps.insert(spec.clone(), scored.into_iter().collect());
         }
-    }
-
-    // Stream either matched RowIds in 4096-row chunks (when WHERE has an FTS conjunct) or
-    // table_columns (when FTS appears only in SELECT / OR / NOT).
-    let mut batch_guard = crate::budget::BudgetGuard::new();
-    let batches: Vec<rizzdb_core::Batch> = if let Some(ref matched) = where_matched {
-        let mut out = Vec::new();
-        let mut chunk_ids: Vec<RowId> = Vec::with_capacity(4096);
-        for seq in matched.iter() {
-            chunk_ids.push(RowId::new(seq));
-            if chunk_ids.len() >= 4096 {
-                crate::budget::check_cancel()?;
-                // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
-                let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
-                let extra = if batch_guard.metered() {
-                    crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
-                } else {
-                    0
-                };
-                crate::budget::VecAllocExt::try_push_budgeted(
-                    &mut out,
-                    b,
-                    extra,
-                    &mut batch_guard,
-                )?;
-                chunk_ids.clear();
-            }
+        match matched {
+            Some(m) => FtsRows::Matched(m),
+            None => FtsRows::All,
         }
-        if !chunk_ids.is_empty() {
-            crate::budget::check_cancel()?;
-            // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
-            let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
-            let extra = if batch_guard.metered() {
-                crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
-            } else {
-                0
-            };
-            crate::budget::VecAllocExt::try_push_budgeted(&mut out, b, extra, &mut batch_guard)?;
-        }
-        out
-    } else {
-        let mut out = Vec::new();
-        for b in reader.table_columns(plan.table_id, &plan.needed_cols, &[])? {
-            crate::budget::check_cancel()?;
-            let b = b?;
-            let extra = if batch_guard.metered() {
-                crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
-            } else {
-                0
-            };
-            crate::budget::VecAllocExt::try_push_budgeted(&mut out, b, extra, &mut batch_guard)?;
-        }
-        out
     };
-
-    if plan.is_agg {
-        let res = exec_fts_agg_from_batches(
-            reader,
-            select,
-            &plan,
-            &match_sets,
-            &bm25_maps,
-            batches.into_iter(),
-        )?;
-        drop(batch_guard);
-        drop(fts_guard);
-        return Ok(Some(res));
-    }
-
-    let eval_order_keys = !select.order_by.is_empty();
-    let early_stop_at = if !eval_order_keys && !select.distinct {
-        select
-            .limit
-            .map(|l| select.offset.unwrap_or(0).saturating_add(l))
-    } else {
-        None
+    let scan = FtsScan {
+        table_id: plan.table_id,
+        base_len: plan.def.columns.len(),
+        fetch_cols,
+        rows,
+        match_specs: plan.all_match_specs.clone(),
+        bm25_specs: plan.all_bm25_specs.clone(),
+        match_sets,
+        bm25_maps,
+        _guard: guard,
     };
-
-    let mut meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
-    let mut out_rows: Vec<Vec<Value>> = Vec::new();
-    let mut sort_keys: Vec<Vec<Value>> = Vec::new();
-    let metered = crate::budget::metered();
-    let mut pending_bytes = 0usize;
-
-    if early_stop_at != Some(0) {
-        'batches: for batch in &batches {
-            crate::budget::check_cancel()?;
-            for ri in 0..batch.len() {
-                if ri & 0x3ff == 0 {
-                    crate::budget::check_cancel()?;
-                }
-                let row_id = batch.row_ids[ri];
-                let resolve_col = |c: &ColRef| -> Result<Value> {
-                    let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
-                    Ok(batch.columns[idx].get(ri))
-                };
-                let resolve_fts =
-                    |e: &SqlExpr| eval_fts_override(e, row_id, &plan, &match_sets, &bm25_maps);
-                if let Some(pf) = plan.post_filter.as_ref()
-                    && !super::expr_eval::expect_bool_condition(
-                        eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_fts)?,
-                        "WHERE",
-                    )?
-                {
-                    continue;
-                }
-                let mut out_row = Vec::new();
-                for item in &select.items {
-                    match item {
-                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                            for ci in 0..plan.needed_meta.len() {
-                                out_row.push(batch.columns[ci].get(ri));
-                            }
-                        }
-                        SelectItem::Column { col, .. } => {
-                            let idx =
-                                resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
-                            out_row.push(batch.columns[idx].get(ri));
-                        }
-                        SelectItem::Agg { .. } => {
-                            return Err(invalid("unexpected aggregate in non-aggregate query"));
-                        }
-                        SelectItem::Expr { expr, .. } => {
-                            let val =
-                                eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                            out_row.push(val);
-                        }
-                    }
-                }
-                if eval_order_keys {
-                    let keys = eval_row_order_keys(
-                        &select.order_by,
-                        &out_row,
-                        &meta,
-                        &resolve_col,
-                        &no_agg,
-                        &resolve_fts,
-                    )?;
-                    if metered {
-                        pending_bytes += std::mem::size_of::<Vec<Value>>()
-                            + keys.iter().map(crate::budget::value_bytes).sum::<usize>();
-                    }
-                    sort_keys.push(keys);
-                }
-                if metered {
-                    pending_bytes += std::mem::size_of::<Vec<Value>>()
-                        + out_row
-                            .iter()
-                            .map(crate::budget::value_bytes)
-                            .sum::<usize>();
-                    if pending_bytes >= 64 * 1024 {
-                        crate::budget::charge_checked(pending_bytes)?;
-                        pending_bytes = 0;
-                    }
-                }
-                out_rows.push(out_row);
-                if early_stop_at.is_some_and(|stop| out_rows.len() >= stop) {
-                    break 'batches;
-                }
-            }
-        }
-    }
-    if metered && pending_bytes > 0 {
-        crate::budget::charge_checked(pending_bytes)?;
-    }
-    drop(batches);
-    drop(batch_guard);
-    drop(bm25_maps);
-    drop(fts_guard);
-
-    super::expr_eval::validate_distinct_order_by(select, &meta)?;
-    apply_post_ops_with_keys(
-        &mut out_rows,
-        eval_order_keys.then_some(sort_keys),
-        &mut meta,
-        &select.order_by,
-        select.distinct,
-        select.offset.unwrap_or(0),
-        select.limit,
-    )?;
-    Ok(Some(rows_to_result_set(meta, out_rows)?))
-}
-
-fn exec_fts_agg_from_batches(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    plan: &FtsSelectPlan,
-    match_sets: &HashMap<FtsSpec, Candidates>,
-    bm25_maps: &HashMap<FtsSpec, HashMap<RowId, f32>>,
-    batches: impl Iterator<Item = rizzdb_core::Batch>,
-) -> Result<ResultSet> {
-    let mut aggs: Vec<AggSpec> = Vec::new();
-    for item in &select.items {
-        match item {
-            SelectItem::Agg { func, col, .. } => {
-                let arg = col.clone().map(SqlExpr::Column);
-                let spec = AggSpec::Std(*func, arg);
-                if !aggs.contains(&spec) {
-                    aggs.push(spec);
-                }
-            }
-            SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs)?,
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) | SelectItem::Column { .. } => {
-            }
-        }
-    }
-    if let Some(h) = &select.having {
-        collect_aggs(h, &mut aggs)?;
-    }
-    for o in &select.order_by {
-        match &o.target {
-            OrderTarget::Agg { func, col } => {
-                let spec = AggSpec::Std(*func, col.clone().map(SqlExpr::Column));
-                if !aggs.contains(&spec) {
-                    aggs.push(spec);
-                }
-            }
-            OrderTarget::Expr(e) => collect_aggs(e, &mut aggs)?,
-            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => {}
-        }
-    }
-    let full_schema = build_scan_schema(reader, select)?;
-    let full_quals: Vec<String> = full_schema.iter().map(|(q, _, _)| q.clone()).collect();
-    let full_meta: Vec<(String, DataType)> =
-        full_schema.into_iter().map(|(_, n, dt)| (n, dt)).collect();
-    let effective_group_by = expand_group_by_aliases(select, &full_meta, &full_quals);
-
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("nested aggregate functions are not allowed"))
-    };
-
-    let mut group_map: HashMap<Vec<SqlSetValue>, usize> = HashMap::new();
-    let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
-    let mut key_buf: Vec<Value> = Vec::with_capacity(effective_group_by.len());
-    let mut key_set_buf: Vec<SqlSetValue> = Vec::with_capacity(effective_group_by.len());
-    let metered = crate::budget::metered();
-    let mut agg_guard = crate::budget::BudgetGuard::new();
-
-    for batch in batches {
-        crate::budget::check_cancel()?;
-        for ri in 0..batch.len() {
-            if ri & 0x3ff == 0 {
-                crate::budget::check_cancel()?;
-            }
-            let row_id = batch.row_ids[ri];
-            let resolve_col = |c: &ColRef| -> Result<Value> {
-                let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
-                Ok(batch.columns[idx].get(ri))
-            };
-            let resolve_fts =
-                |e: &SqlExpr| eval_fts_override(e, row_id, plan, match_sets, bm25_maps);
-            if let Some(pf) = plan.post_filter.as_ref()
-                && !super::expr_eval::expect_bool_condition(
-                    eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_fts)?,
-                    "WHERE",
-                )?
-            {
-                continue;
-            }
-            key_buf.clear();
-            key_set_buf.clear();
-            for g in &effective_group_by {
-                let v = eval_sql_expr_with(g, &resolve_col, &no_agg, &resolve_fts)?;
-                if matches!(v, Value::Json(_)) {
-                    return Err(invalid("GROUP BY on Json"));
-                }
-                key_set_buf.push(SqlSetValue(v.clone()));
-                key_buf.push(v);
-            }
-            let gid = match group_map.get(&key_set_buf) {
-                Some(&id) => id,
-                None => {
-                    let id = groups.len();
-                    let states = aggs.iter().map(ExprAggState::new).collect();
-                    let owned = key_buf.clone();
-                    let kb: usize = if metered {
-                        owned.iter().map(crate::budget::value_bytes).sum()
-                    } else {
-                        0
-                    };
-                    crate::budget::HashMapAllocExt::try_insert_budgeted(
-                        &mut group_map,
-                        key_set_buf.clone(),
-                        id,
-                        kb,
-                        &mut agg_guard,
-                    )?;
-                    crate::budget::VecAllocExt::try_push_budgeted(
-                        &mut groups,
-                        (owned, states),
-                        kb.saturating_add(aggs.len().saturating_mul(64)),
-                        &mut agg_guard,
-                    )?;
-                    id
-                }
-            };
-            let states = &mut groups[gid].1;
-            for (state, spec) in states.iter_mut().zip(aggs.iter()) {
-                match spec {
-                    AggSpec::Std(_, None) => state.push_star(),
-                    AggSpec::Std(_, Some(expr)) => {
-                        let v = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                        state.push(v)?;
-                    }
-                    AggSpec::StringAgg { expr, delim, .. } => {
-                        let v = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                        let d = eval_sql_expr_with(delim, &resolve_col, &no_agg, &resolve_fts)?;
-                        state.push_string_agg(v, d)?;
-                    }
-                }
-            }
-        }
-    }
-
-    if groups.is_empty() && effective_group_by.is_empty() {
-        let states = aggs.iter().map(ExprAggState::new).collect();
-        groups.push((Vec::new(), states));
-    }
-
-    let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
-    for (mut key, states) in groups {
-        for state in states {
-            key.push(state.finish()?);
-        }
-        agg_rows.push(key);
-    }
-    let agg_cols = build_agg_base_cols(
-        &effective_group_by,
-        &aggs,
-        &plan.needed_meta,
-        &plan.needed_quals,
-        &agg_rows,
-    );
-
-    finish_agg_rows(select, &aggs, &agg_cols, &agg_rows, &effective_group_by)
+    Ok(Some(super::pushdown::Pushed {
+        def,
+        source: Box::new(scan),
+        select: rewritten,
+        plan_line: plan.plan_line(),
+    }))
 }

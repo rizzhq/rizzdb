@@ -84,6 +84,11 @@ Approved by the user at activation.
   landed. The figure is the median per benchmark; a regression is `> 10%` slower than the
   baseline build on that host. Issues that touch hot paths (`ISS-4gts`, `ISS-g9mk`, `ISS-4k7w`,
   `ISS-gkw3`) run the same A/B for their affected suites before closing.
+- **Short-query debt to clear before the performance gate:** the expression path binds and
+  plans a statement several times (`exec_select_with_exprs`, `compile_vec_scan`, order keys).
+  Recorded by ISS-gkw3 (short `UNION` / CTE / scalar-subquery statements 5–25% over
+  `046e439`), ISS-d931 (`j_limit_order` +4.5% instructions) and ISS-k0cf (`fts-probe`
+  `sql_fts_topk_bm25` 0.027 → 0.037 ms); cleared by ISS-sq0b.
 - **Per-issue gate:** `scripts/check-closeout.py --pre-push`, `--differentials` for SQL and query
   issues, `scripts/records.py check`, and green push `ci.yml`.
 - **Closeout:** after all issues are `done`, run the fresh blind 4-domain Red-Team audit (fix any

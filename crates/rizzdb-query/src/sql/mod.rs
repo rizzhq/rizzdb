@@ -19,6 +19,7 @@ pub(crate) mod fts_pushdown;
 mod join_tree;
 pub(crate) mod json_pushdown;
 mod pg_catalog;
+mod pushdown;
 mod regex;
 mod subquery;
 mod vec_agg;
@@ -428,6 +429,13 @@ impl Drop for CaptureSqlPlanGuard {
     }
 }
 
+/// Sets the plan line `CAPTURE_SQL_PLAN` reports.
+pub(super) fn record_last_plan(plan: String) {
+    if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan);
+    }
+}
+
 pub(super) fn record_analyze_plan(plan: String) {
     if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
         LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan.clone());
@@ -530,6 +538,14 @@ pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Res
     if !select.joins.is_empty() {
         return join_tree::exec_select(reader, select);
     }
+    if let Some(rs) = pushdown::exec_select(reader, select)? {
+        return Ok(rs);
+    }
+    exec_select_typed(reader, select)
+}
+
+/// Runs a single-table `select` on the typed operators (no FTS / JSON pushdown).
+fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if expr_eval::select_needs_expr_eval(select)
         || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
     {

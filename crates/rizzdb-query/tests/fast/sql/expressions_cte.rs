@@ -1849,9 +1849,12 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
     .unwrap();
     let tid = engine.begin_read_only().table("nums").unwrap();
     let mut tx = engine.begin();
-    let payload = "quantum ".repeat(32);
+    // Distinct payloads: identical strings share one dictionary entry in a result column.
     let rows: Vec<rizzdb_core::Row> = (0..1_000i64)
-        .map(|i| rizzdb_core::Row::new(vec![Value::Int64(i), Value::text(&payload)]))
+        .map(|i| {
+            let payload = format!("quantum {i} {}", "w".repeat(1024));
+            rizzdb_core::Row::new(vec![Value::Int64(i), Value::text(&payload)])
+        })
         .collect();
     tx.insert_batch(tid, rows).unwrap();
     tx.commit().unwrap();

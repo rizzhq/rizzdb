@@ -270,26 +270,8 @@ pub(crate) fn verify_sql_physical_plan(plan: &SqlPhysicalPlan) -> Result<()> {
             check_live_col(def, def.primary_key[0], "PkRange pk")?;
             verify_projection(def, projection, schema, "PkRange")?;
         }
-        SqlPhysicalPlan::FtsPushdown { plan, .. } => {
-            if plan.needed_cols.len() != plan.needed_meta.len()
-                || plan.needed_cols.len() != plan.needed_quals.len()
-            {
-                return Err(fail(
-                    "FtsPushdown needed_cols/needed_meta/needed_quals length mismatch",
-                ));
-            }
-            for &c in &plan.needed_cols {
-                check_live_col(&plan.def, c, "FtsPushdown needed_cols")?;
-            }
-        }
+        SqlPhysicalPlan::FtsPushdown { .. } => {}
         SqlPhysicalPlan::JsonBitmapScan { plan } | SqlPhysicalPlan::JsonBitmapAgg { plan } => {
-            if plan.needed_cols.len() != plan.needed_meta.len()
-                || plan.needed_cols.len() != plan.needed_quals.len()
-            {
-                return Err(fail(
-                    "JsonBitmap needed_cols/needed_meta/needed_quals length mismatch",
-                ));
-            }
             for &c in &plan.needed_cols {
                 check_live_col(&plan.def, c, "JsonBitmap needed_cols")?;
             }
