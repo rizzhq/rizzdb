@@ -293,8 +293,16 @@ pub(super) fn try_stream_pk_in_list(
         return Ok(None);
     }
     crate::budget::check_cancel()?;
-    let mut seen = std::collections::HashSet::with_capacity(fp.key_args.len());
-    let mut keys = Vec::with_capacity(fp.key_args.len());
+    let mut key_guard = crate::budget::BudgetGuard::new();
+    let metered = crate::budget::metered();
+    let init_cap = fp.key_args.len().min(crate::plan::MAX_POINT_KEYS + 1);
+    if metered {
+        key_guard.reserve(
+            init_cap.saturating_mul(std::mem::size_of::<Value>() + std::mem::size_of::<Key>() + 16),
+        )?;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(init_cap);
+    let mut keys = Vec::with_capacity(init_cap);
     for (i, arg) in fp.key_args.iter().enumerate() {
         if i & 0x3ff == 0 {
             crate::budget::check_cancel()?;
@@ -307,14 +315,18 @@ pub(super) fn try_stream_pk_in_list(
             return Ok(None);
         }
         let encoded = Key::encode(&def, std::slice::from_ref(&val))?;
+        let enc_bytes = encoded.as_bytes().len();
         if seen.insert(encoded) {
+            // For very large lists, defer to the cost-based planner so it can prefer a full scan
+            // when scanning the table is cheaper than per-key point reads.
+            if keys.len() >= crate::plan::MAX_POINT_KEYS {
+                return Ok(None);
+            }
+            if metered {
+                key_guard.reserve(enc_bytes.saturating_add(crate::budget::value_bytes(&val)))?;
+            }
             keys.push(val);
         }
-    }
-    // For very large lists, defer to the cost-based planner so it can prefer a full scan when
-    // scanning the table is cheaper than per-key point reads.
-    if keys.len() > crate::plan::MAX_POINT_KEYS {
-        return Ok(None);
     }
     let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
     let meta: Vec<(String, rizzdb_core::DataType)> = out_cols

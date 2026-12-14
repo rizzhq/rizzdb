@@ -57,7 +57,7 @@ impl Meter {
     /// Charges `bytes` (drawing from `self.free` first, then `self.pool.used`) and returns the
     /// exact number of bytes added to `self.charged` / `self.pool.used`.
     fn charge(&mut self, bytes: usize) -> usize {
-        if bytes == 0 || self.exceeded.is_some() {
+        if bytes == 0 || self.exceeded.is_some() || self.released {
             return 0;
         }
         // The query's free allowance first: a small query never depends on the pool.
@@ -132,6 +132,12 @@ impl Meter {
             rizzdb_core::profile::Counter::MemoryBytes,
             (self.peak_charged + FREE_BYTES - self.free) as u64,
         );
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -477,6 +483,79 @@ impl ExecCtx {
     #[must_use]
     pub(crate) fn rows_fetched(&self) -> usize {
         self.rows_fetched.get()
+    }
+
+    /// Runs `f` with this context's memory meter and cancellation token installed as the active
+    /// thread-local query scope (restoring any outer scope on exit, even on panic).
+    ///
+    /// When `self` already matches the active thread-local scope (e.g., from `ExecCtx::current()`),
+    /// this is a pointer-equality fast path with zero allocations. When `self` was created via
+    /// standalone [`ExecCtx::new`], this ensures all internal helpers (`SparseGroups`, `Distinct`,
+    /// planner checks, and `rizzdb_core::check_query_cancel` storage hooks) honor `self`.
+    pub fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        let prev_meter = CURRENT.with(|c| {
+            let mut slot = c.borrow_mut();
+            let same = match (&*slot, &self.meter) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                None
+            } else {
+                Some(std::mem::replace(&mut *slot, self.meter.clone()))
+            }
+        });
+        let prev_ctrl = CONTROL.with(|c| {
+            let mut slot = c.borrow_mut();
+            let same = match (&*slot, &self.cancel_token.inner) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                None
+            } else {
+                Some(std::mem::replace(
+                    &mut *slot,
+                    self.cancel_token.inner.clone(),
+                ))
+            }
+        });
+        let prev_core_hook = if prev_ctrl.is_some() {
+            let hook = self
+                .cancel_token
+                .inner
+                .as_ref()
+                .map(|_| check_cancel as rizzdb_core::QueryCancelHook);
+            Some(rizzdb_core::set_query_cancel_hook(hook))
+        } else {
+            None
+        };
+        struct EnterGuard {
+            prev_meter: Option<Option<Rc<RefCell<Meter>>>>,
+            prev_ctrl: Option<Option<Rc<RefCell<QueryControl>>>>,
+            prev_core_hook: Option<Option<rizzdb_core::QueryCancelHook>>,
+        }
+        impl Drop for EnterGuard {
+            fn drop(&mut self) {
+                if let Some(hook) = self.prev_core_hook.take() {
+                    rizzdb_core::set_query_cancel_hook(hook);
+                }
+                if let Some(ctrl) = self.prev_ctrl.take() {
+                    CONTROL.with(|c| *c.borrow_mut() = ctrl);
+                }
+                if let Some(meter) = self.prev_meter.take() {
+                    CURRENT.with(|c| *c.borrow_mut() = meter);
+                }
+            }
+        }
+        let _guard = EnterGuard {
+            prev_meter,
+            prev_ctrl,
+            prev_core_hook,
+        };
+        f()
     }
 }
 
@@ -1124,9 +1203,14 @@ pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
 }
 
 /// [`charge`] a batch kept whole (no-op outside a pool).
+/// Byte estimate for a fetched columnar [`Batch`] (columns + row-id vector).
+pub(crate) fn batch_bytes(batch: &Batch) -> usize {
+    columns_bytes(&batch.columns, batch.len()).saturating_add(batch.len().saturating_mul(8))
+}
+
 pub(crate) fn charge_batch(batch: &Batch) {
     if metered() {
-        charge(columns_bytes(&batch.columns, batch.len()) + batch.len() * 8);
+        charge(batch_bytes(batch));
     }
 }
 
@@ -1415,5 +1499,42 @@ mod tests {
         drop(g2);
         assert_eq!(pool.used(), 0);
         drop(ctx_guard);
+    }
+
+    #[test]
+    fn exec_ctx_enter_binds_thread_locals_and_guard_drop_prevents_pool_leak() {
+        let pool = QueryMemoryPool::new(2_048);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let token = CancelToken::new(None, Some(Arc::clone(&cancel_flag)));
+        let (ctx, ctx_guard) = ExecCtx::new(Some(Arc::clone(&pool)), token);
+
+        ctx.enter(|| {
+            // Internal thread-local helpers (`charge`, `check_cancel`, and `rizzdb_core` hook)
+            // must observe the standalone `ExecCtx` inside `enter`.
+            charge(FREE_BYTES + 512);
+            assert_eq!(pool.used(), 512);
+            assert!(rizzdb_core::check_query_cancel().is_ok());
+            cancel_flag.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                rizzdb_core::check_query_cancel(),
+                Err(Error::QueryCancelled { .. })
+            ));
+        });
+
+        // Exiting `enter` must restore the outer (empty) thread-local scope.
+        assert!(rizzdb_core::check_query_cancel().is_ok());
+
+        // Dropping `ctx_guard` while `ctx` is still alive must release all pool bytes and prevent
+        // subsequent charges on the stale `ctx` from leaking into `pool.used()`.
+        drop(ctx_guard);
+        assert_eq!(pool.used(), 0);
+        ctx.charge(4_096);
+        assert_eq!(
+            pool.used(),
+            0,
+            "charging a finished ExecCtx must not re-add bytes to pool.used()"
+        );
+        drop(ctx);
+        assert_eq!(pool.used(), 0);
     }
 }

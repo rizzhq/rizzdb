@@ -1344,3 +1344,211 @@ fn ms0029_red_team_p0_and_p1_regressions() {
         vec![vec![Value::Int64(0)]]
     );
 }
+
+#[test]
+fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
+    use rizzdb_query::{execute_sql_in_txn, execute_sql_query};
+
+    let engine = Engine::create(Arc::new(SimVfs::new(4273)), EngineConfig::default()).unwrap();
+
+    // 1. Bind failures in SELECT expressions must not silently rewrite to NULL, and HAVING
+    //    aliases must survive coercion rewriting.
+    execute_sql(&engine, "CREATE TABLE ca (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE cb (id INT PRIMARY KEY, y INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO ca VALUES (1, 10)").unwrap();
+    execute_sql(&engine, "INSERT INTO cb VALUES (1, 20)").unwrap();
+    let having_res = query_rows(
+        &engine,
+        "SELECT ca.id AS id, COALESCE(ca.x, 0) FROM ca JOIN cb ON ca.id = cb.id \
+         GROUP BY ca.id, ca.x HAVING id > 0",
+    );
+    assert_eq!(
+        having_res,
+        vec![vec![Value::Int64(1), Value::Int64(10)]],
+        "HAVING alias over joined table must preserve matching group"
+    );
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT COALESCE(id, 0) FROM ca JOIN cb ON ca.id = cb.id"
+        )
+        .is_err(),
+        "ambiguous column inside COALESCE must return a bind error rather than NULL"
+    );
+
+    // 2. Excessively nested array cast dimensions must return InvalidQuery cleanly.
+    assert!(
+        matches!(
+            execute_sql(&engine, "SELECT '{}'::INT[][][][][][][]"),
+            Err(rizzdb_core::Error::InvalidQuery { .. })
+        ),
+        "7-dimensional array cast must fail cleanly with InvalidQuery"
+    );
+
+    // 3. CTE shadowing a base table with different column types inside EXISTS.
+    execute_sql(
+        &engine,
+        "CREATE TABLE shadow_t (id INT PRIMARY KEY, a DOUBLE, b INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO shadow_t VALUES (1, 1.5, 2)").unwrap();
+    let shadow_div = query_rows(
+        &engine,
+        "WITH shadow_t AS (SELECT 1 AS a, 2 AS b) \
+         SELECT a / b FROM shadow_t WHERE EXISTS (SELECT 1 FROM ca WHERE ca.id = shadow_t.a)",
+    );
+    assert_eq!(
+        shadow_div,
+        vec![vec![Value::Int64(0)]],
+        "CTE shadowing base table must use CTE INT/INT division rather than base DOUBLE/INT"
+    );
+    let shadow_dec = query_rows(
+        &engine,
+        "WITH shadow_t AS (SELECT CAST(1.5 AS DECIMAL(10, 2)) AS a, CAST(1.5 AS DOUBLE) AS b) \
+         SELECT 1 FROM shadow_t WHERE a = b AND EXISTS (SELECT 1 FROM ca WHERE ca.id = 1)",
+    );
+    assert_eq!(
+        shadow_dec,
+        vec![vec![Value::Int64(1)]],
+        "CTE (Decimal, Float64) equality must coerce cleanly inside decorrelated EXISTS"
+    );
+
+    // 4. Untyped NULL in UNION arms must infer the peer branch type rather than Int64.
+    let union_null = query_rows(&engine, "SELECT NULL UNION ALL SELECT 'ok'");
+    assert_eq!(union_null, vec![vec![Value::Null], vec![Value::text("ok")]]);
+    let union_derived = query_rows(
+        &engine,
+        "SELECT v FROM (SELECT NULL AS v UNION ALL SELECT 'ok' AS v) u \
+         WHERE EXISTS (SELECT 1 FROM ca WHERE ca.id = 1) ORDER BY v",
+    );
+    assert_eq!(
+        union_derived,
+        vec![vec![Value::text("ok")], vec![Value::Null]]
+    );
+
+    // 5. Nested EXISTS referencing a CTE column that shadows an outer table column.
+    execute_sql(&engine, "CREATE TABLE out_t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO out_t VALUES (1, 999)").unwrap();
+    let nested_cte = query_rows(
+        &engine,
+        "SELECT o.id FROM out_t o WHERE EXISTS ( \
+             WITH c AS (SELECT 10 AS x) \
+             SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM ca WHERE ca.x = c.x) \
+         )",
+    );
+    assert_eq!(
+        nested_cte,
+        vec![vec![Value::Int64(1)]],
+        "nested EXISTS must resolve c.x against inner CTE c rather than outer o.x"
+    );
+
+    // 6. Correlated table-valued function arguments inside EXISTS.
+    execute_sql(&engine, "CREATE TABLE tvf_o (id INT PRIMARY KEY, n INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO tvf_o VALUES (1, 0), (2, 3)").unwrap();
+    let tvf_res = query_rows(
+        &engine,
+        "SELECT o.id FROM tvf_o o \
+         WHERE EXISTS (SELECT 1 FROM generate_series(1, o.n) AS g(v) WHERE g.v = o.id)",
+    );
+    assert_eq!(
+        tvf_res,
+        vec![vec![Value::Int64(2)]],
+        "correlated generate_series argument must bind against outer table"
+    );
+
+    // 7. JsonBitmap nested '$' key path (`$.$.brand`) must not strip the literal `$` key.
+    execute_sql(
+        &engine,
+        "CREATE TABLE jb_dollar (id INT PRIMARY KEY, meta JSON NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_jb_dollar ON jb_dollar USING BITMAP (meta)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        r#"INSERT INTO jb_dollar VALUES (1, '{"brand":"acme"}'), (2, '{"$":{"brand":"acme"}}')"#,
+    )
+    .unwrap();
+    let jb_rows = query_rows(
+        &engine,
+        "SELECT id, JSON_TEXT(meta, '$.$.brand') FROM jb_dollar \
+         WHERE JSON_TEXT(meta, '$.$.brand') = 'acme'",
+    );
+    assert_eq!(
+        jb_rows,
+        vec![vec![Value::Int64(2), Value::text("acme")]],
+        "JsonBitmap lookup for $.$.brand must preserve the literal '$' key segment"
+    );
+
+    // 8. Over-budget JsonBitmap candidate fetch falls back cleanly without latching Meter::exceeded.
+    execute_sql(
+        &engine,
+        "CREATE TABLE jb_big (id INT PRIMARY KEY, meta JSON NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_jb_big ON jb_big USING BITMAP (meta)",
+    )
+    .unwrap();
+    {
+        let mut tx = engine.begin();
+        for i in 1..=200 {
+            execute_sql_in_txn(
+                &mut tx,
+                &format!(r#"INSERT INTO jb_big VALUES ({i}, '{{"tag":"hot"}}')"#),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let pool = rizzdb_query::QueryMemoryPool::new(1024);
+    let fallback_rows = pool
+        .run(|| {
+            let tx = engine.begin();
+            execute_sql_query(
+                &tx,
+                "SELECT COUNT(*) FROM jb_big WHERE JSON_TEXT(meta, '$.tag') = 'hot'",
+            )
+        })
+        .unwrap()
+        .to_rows();
+    assert_eq!(
+        fallback_rows,
+        vec![vec![Value::Int64(200)]],
+        "tight pool JsonBitmap query must succeed cleanly via bounded path or fallback"
+    );
+    assert_eq!(pool.used(), 0, "pool bytes must be fully refunded");
+
+    // 9. Cancelled FTS search returns Error::QueryCancelled cooperatively.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fts_cancel (id INT PRIMARY KEY, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX idx_fts_cancel ON fts_cancel (body)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO fts_cancel VALUES (1, 'rust storage engine'), (2, 'rust query engine')",
+    )
+    .unwrap();
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancel_err = rizzdb_query::with_query_control(None, Some(flag), || {
+        let tx = engine.begin();
+        execute_sql_query(
+            &tx,
+            "SELECT id FROM fts_cancel WHERE fts_match('rust engine')",
+        )
+    });
+    assert!(
+        matches!(cancel_err, Err(rizzdb_core::Error::QueryCancelled { .. })),
+        "cancelled FTS query must return QueryCancelled, got {cancel_err:?}"
+    );
+}

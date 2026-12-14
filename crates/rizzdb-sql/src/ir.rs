@@ -939,97 +939,91 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<BoundSelect> {
         let saved_ctes = self.cte_schemas.clone();
-        let mut bound_ctes = Vec::with_capacity(select.ctes.len());
-        for cte in &select.ctes {
-            let bound_cte = self.bind_select(&cte.query, params)?;
-            let mut cols = bound_cte.output_schema.clone();
-            if let Some(rename) = &cte.columns {
-                for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
-                    dst.0 = new_name.clone();
-                }
-            }
-            self.cte_schemas.insert(cte.name.clone(), cols);
-            bound_ctes.push((cte.name.clone(), bound_cte));
-        }
-
         let scope_id = self.alloc_scope_id();
         let mut scope = BindScope::new(scope_id);
 
-        // Bind FROM relation.
-        let bound_from = match &select.from {
-            Some(tr) => {
-                let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
-                append_scope_cols(&mut scope, qual, &cols, false);
-                Some(bf)
-            }
-            None => None,
-        };
-
-        // Bind JOINs incrementally so each ON predicate sees the left+right tables joined so far.
-        let mut bound_joins = Vec::with_capacity(select.joins.len());
-        for join in &select.joins {
-            let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
-            if join.natural {
-                let left_names: std::collections::HashSet<String> = scope
-                    .entries
-                    .iter()
-                    .filter(|e| !e.natural_shadow)
-                    .map(|e| e.name.clone())
-                    .collect();
-                for (name, dt) in &cols {
-                    let slot = SlotId(scope.entries.len());
-                    scope.entries.push(ScopeEntry {
-                        qualifier: Some(qual.clone()),
-                        name: name.clone(),
-                        binding: ColumnBinding {
-                            scope: scope_id,
-                            slot,
-                            depth: 0,
-                            data_type: *dt,
-                        },
-                        natural_shadow: left_names.contains(name),
-                    });
-                }
-            } else {
-                append_scope_cols(&mut scope, qual, &cols, false);
-            }
-            let bound_on = match &join.on {
-                Some(on_expr) => {
-                    self.scope_stack.push(scope.clone());
-                    self.outer_ref_stack.push(Vec::new());
-                    let res = self.bind_expr_inner(on_expr, params);
-                    let join_outer = self.outer_ref_stack.pop().unwrap_or_default();
-                    self.scope_stack.pop();
-                    if let Some(parent_outer) = self.outer_ref_stack.last_mut() {
-                        for b in join_outer {
-                            if b.depth > 1 {
-                                let lifted = ColumnBinding {
-                                    depth: b.depth - 1,
-                                    ..b
-                                };
-                                if !parent_outer.contains(&lifted) {
-                                    parent_outer.push(lifted);
-                                }
-                            }
-                        }
-                    }
-                    Some(res?)
-                }
-                None => None,
-            };
-            bound_joins.push(BoundJoin {
-                kind: join.kind,
-                natural: join.natural,
-                right,
-                on: bound_on,
-            });
-        }
-
-        // Push this query's scope and outer-ref collector.
-        self.scope_stack.push(scope.clone());
+        // Push this query's scope (initially empty so CTEs, FROM table functions, and derived
+        // tables cannot see peer FROM tables yet while outer refs resolve at `depth >= 1`) and
+        // its outer-ref collector before binding CTEs/FROM/JOINs.
+        self.scope_stack.push(BindScope::new(scope_id));
         self.outer_ref_stack.push(Vec::new());
 
         let result = (|| -> Result<BoundSelect> {
+            let mut bound_ctes = Vec::with_capacity(select.ctes.len());
+            for cte in &select.ctes {
+                let bound_cte = self.bind_select(&cte.query, params)?;
+                let mut cols = bound_cte.output_schema.clone();
+                if let Some(rename) = &cte.columns {
+                    for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
+                        dst.0 = new_name.clone();
+                    }
+                }
+                self.cte_schemas.insert(cte.name.clone(), cols);
+                bound_ctes.push((cte.name.clone(), bound_cte));
+            }
+
+            // Bind FROM relation (with empty inner scope on top of stack).
+            let bound_from = match &select.from {
+                Some(tr) => {
+                    let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
+                    append_scope_cols(&mut scope, qual, &cols, false);
+                    Some(bf)
+                }
+                None => None,
+            };
+
+            // Bind JOINs incrementally so each ON predicate sees the left+right tables joined so
+            // far, while right-hand derived tables/table functions still see an empty inner scope.
+            let mut bound_joins = Vec::with_capacity(select.joins.len());
+            for join in &select.joins {
+                if let Some(top) = self.scope_stack.last_mut() {
+                    *top = BindScope::new(scope_id);
+                }
+                let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
+                if join.natural {
+                    let left_names: std::collections::HashSet<String> = scope
+                        .entries
+                        .iter()
+                        .filter(|e| !e.natural_shadow)
+                        .map(|e| e.name.clone())
+                        .collect();
+                    for (name, dt) in &cols {
+                        let slot = SlotId(scope.entries.len());
+                        scope.entries.push(ScopeEntry {
+                            qualifier: Some(qual.clone()),
+                            name: name.clone(),
+                            binding: ColumnBinding {
+                                scope: scope_id,
+                                slot,
+                                depth: 0,
+                                data_type: *dt,
+                            },
+                            natural_shadow: left_names.contains(name),
+                        });
+                    }
+                } else {
+                    append_scope_cols(&mut scope, qual, &cols, false);
+                }
+                let bound_on = match &join.on {
+                    Some(on_expr) => {
+                        if let Some(top) = self.scope_stack.last_mut() {
+                            *top = scope.clone();
+                        }
+                        Some(self.bind_expr_inner(on_expr, params)?)
+                    }
+                    None => None,
+                };
+                bound_joins.push(BoundJoin {
+                    kind: join.kind,
+                    natural: join.natural,
+                    right,
+                    on: bound_on,
+                });
+            }
+
+            if let Some(top) = self.scope_stack.last_mut() {
+                *top = scope.clone();
+            }
             let filter = select
                 .filter
                 .as_ref()
@@ -1208,28 +1202,57 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let mut unions = Vec::with_capacity(select.unions.len());
             if !select.unions.is_empty() {
                 let saved_scope = self.scope_stack.pop();
+                let saved_outer = self.outer_ref_stack.pop();
+                let mut branch_res: Result<()> = Ok(());
                 for (all, branch) in &select.unions {
-                    let bound_branch = self.bind_select(branch, params)?;
-                    unions.push(BoundUnionBranch {
-                        all: *all,
-                        select: bound_branch,
-                    });
+                    match self.bind_select(branch, params) {
+                        Ok(bound_branch) => {
+                            unions.push(BoundUnionBranch {
+                                all: *all,
+                                select: bound_branch,
+                            });
+                        }
+                        Err(e) => {
+                            branch_res = Err(e);
+                            break;
+                        }
+                    }
                 }
                 if let Some(s) = saved_scope {
                     self.scope_stack.push(s);
                 }
+                if let Some(mut o) = saved_outer {
+                    for ub in &unions {
+                        for b in &ub.select.outer_refs {
+                            if !o.contains(b) {
+                                o.push(*b);
+                            }
+                        }
+                    }
+                    self.outer_ref_stack.push(o);
+                }
+                branch_res?;
             }
 
-            // Compute unified output schema (folding UNION branch column types via select_common_type).
+            // Compute unified output schema (folding UNION branch column types via
+            // select_common_type_opt so untyped NULL arms adopt the typed arm's DataType).
             let mut output_schema: Vec<(String, DataType)> = projections
                 .iter()
                 .map(|p| (p.name.clone(), p.data_type))
                 .collect();
-            for ub in &unions {
-                for (dst, (_, b_dt)) in output_schema.iter_mut().zip(ub.select.output_schema.iter())
-                {
-                    if let Some(common) = BinaryTypeCoercer::common_type(dst.1, *b_dt) {
-                        dst.1 = common;
+            if !unions.is_empty() {
+                for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
+                    let first_dt = projections
+                        .get(col_idx)
+                        .and_then(|p| p.expr.expr_type().as_data_type());
+                    let branch_dts = std::iter::once(first_dt).chain(unions.iter().map(|ub| {
+                        ub.select
+                            .projections
+                            .get(col_idx)
+                            .and_then(|p| p.expr.expr_type().as_data_type())
+                    }));
+                    if let Some(common) = rizzdb_core::select_common_type_opt(branch_dts) {
+                        *col_dt = common;
                     }
                 }
             }

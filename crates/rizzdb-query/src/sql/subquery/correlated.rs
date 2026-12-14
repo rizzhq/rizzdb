@@ -190,15 +190,6 @@ fn inner_scope_tables_with_ctes<R: Reader>(
     (quals, col_names)
 }
 
-fn extend_inner_scope<R: Reader>(
-    vreader: &VirtualReader<'_, R>,
-    sub: &SelectStmt,
-    parent_quals: &[String],
-    parent_cols: &[String],
-) -> (Vec<String>, Vec<String>) {
-    extend_inner_scope_with_ctes(vreader, sub, parent_quals, parent_cols, &[])
-}
-
 fn extend_inner_scope_with_ctes<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     sub: &SelectStmt,
@@ -252,61 +243,151 @@ fn expr_refs_outer<R: Reader>(
     outer_schema: &[(String, String, rizzdb_core::DataType)],
     inner_quals: &[String],
     inner_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
 ) -> bool {
     match expr {
         SqlExpr::Column(c) => col_is_outer(c, outer_schema, inner_quals, inner_cols).is_some(),
         SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
-        SqlExpr::Agg { arg, .. } => arg
-            .as_deref()
-            .is_some_and(|a| expr_refs_outer(vreader, a, outer_schema, inner_quals, inner_cols)),
+        SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(|a| {
+            expr_refs_outer(
+                vreader,
+                a,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            )
+        }),
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => {
-            expr_refs_outer(vreader, a, outer_schema, inner_quals, inner_cols)
-                || expr_refs_outer(vreader, b, outer_schema, inner_quals, inner_cols)
+            expr_refs_outer(
+                vreader,
+                a,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            ) || expr_refs_outer(
+                vreader,
+                b,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            )
         }
         SqlExpr::Not(a)
         | SqlExpr::IsNull(a)
         | SqlExpr::Neg(a)
         | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => {
-            expr_refs_outer(vreader, a, outer_schema, inner_quals, inner_cols)
-        }
+        | SqlExpr::InSet { expr: a, .. } => expr_refs_outer(
+            vreader,
+            a,
+            outer_schema,
+            inner_quals,
+            inner_cols,
+            enclosing_ctes,
+        ),
         SqlExpr::Like { expr, pattern, .. } => {
-            expr_refs_outer(vreader, expr, outer_schema, inner_quals, inner_cols)
-                || expr_refs_outer(vreader, pattern, outer_schema, inner_quals, inner_cols)
+            expr_refs_outer(
+                vreader,
+                expr,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            ) || expr_refs_outer(
+                vreader,
+                pattern,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            )
         }
         SqlExpr::Case {
             operand,
             branches,
             else_expr,
         } => {
-            operand
-                .as_deref()
-                .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, inner_quals, inner_cols))
-                || branches.iter().any(|(w, t)| {
-                    expr_refs_outer(vreader, w, outer_schema, inner_quals, inner_cols)
-                        || expr_refs_outer(vreader, t, outer_schema, inner_quals, inner_cols)
-                })
-                || else_expr.as_deref().is_some_and(|e| {
-                    expr_refs_outer(vreader, e, outer_schema, inner_quals, inner_cols)
-                })
+            operand.as_deref().is_some_and(|e| {
+                expr_refs_outer(
+                    vreader,
+                    e,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                )
+            }) || branches.iter().any(|(w, t)| {
+                expr_refs_outer(
+                    vreader,
+                    w,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                ) || expr_refs_outer(
+                    vreader,
+                    t,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                )
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_refs_outer(
+                    vreader,
+                    e,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                )
+            })
         }
-        SqlExpr::Func { args, .. } => args
-            .iter()
-            .any(|a| expr_refs_outer(vreader, a, outer_schema, inner_quals, inner_cols)),
+        SqlExpr::Func { args, .. } => args.iter().any(|a| {
+            expr_refs_outer(
+                vreader,
+                a,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            )
+        }),
         SqlExpr::InSubquery { expr, subquery, .. } => {
-            if expr_refs_outer(vreader, expr, outer_schema, inner_quals, inner_cols) {
+            if expr_refs_outer(
+                vreader,
+                expr,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            ) {
                 return true;
             }
-            select_refs_outer(vreader, subquery, outer_schema, inner_quals, inner_cols)
+            select_refs_outer_with_ctes(
+                vreader,
+                subquery,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+            )
         }
         SqlExpr::Exists { subquery, .. }
         | SqlExpr::ScalarSubquery(subquery)
-        | SqlExpr::ArraySubquery(subquery) => {
-            select_refs_outer(vreader, subquery, outer_schema, inner_quals, inner_cols)
-        }
+        | SqlExpr::ArraySubquery(subquery) => select_refs_outer_with_ctes(
+            vreader,
+            subquery,
+            outer_schema,
+            inner_quals,
+            inner_cols,
+            enclosing_ctes,
+        ),
     }
 }
 
@@ -371,8 +452,16 @@ fn select_refs_outer_with_ctes<R: Reader>(
     let alias_cols = select_alias_cols(sub, &inner_cols);
     let tr_refs_outer = |tr: &TableRef| -> bool {
         tr.table_func.as_ref().is_some_and(|(_, args)| {
-            args.iter()
-                .any(|a| expr_refs_outer(vreader, a, outer_schema, &inner_quals, &inner_cols))
+            args.iter().any(|a| {
+                expr_refs_outer(
+                    vreader,
+                    a,
+                    outer_schema,
+                    &inner_quals,
+                    &inner_cols,
+                    &local_ctes,
+                )
+            })
         }) || tr.subquery.as_ref().is_some_and(|derived| {
             select_refs_outer_with_ctes(
                 vreader,
@@ -392,48 +481,88 @@ fn select_refs_outer_with_ctes<R: Reader>(
         SelectItem::Agg { col, .. } => col
             .as_ref()
             .is_some_and(|c| col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()),
-        SelectItem::Expr { expr, .. } => {
-            expr_refs_outer(vreader, expr, outer_schema, &inner_quals, &inner_cols)
+        SelectItem::Expr { expr, .. } => expr_refs_outer(
+            vreader,
+            expr,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+        ),
+    }) || sub.filter.as_ref().is_some_and(|f| {
+        expr_refs_outer(
+            vreader,
+            f,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+        )
+    }) || sub.having.as_ref().is_some_and(|h| {
+        expr_refs_outer(
+            vreader,
+            h,
+            outer_schema,
+            &inner_quals,
+            &alias_cols,
+            &local_ctes,
+        )
+    }) || sub.group_by.iter().any(|g| match g {
+        SqlExpr::Column(c) if c.table.is_none() => {
+            col_is_outer(c, outer_schema, &inner_quals, &alias_cols).is_some()
         }
-    }) || sub
-        .filter
-        .as_ref()
-        .is_some_and(|f| expr_refs_outer(vreader, f, outer_schema, &inner_quals, &inner_cols))
-        || sub
-            .having
+        other => expr_refs_outer(
+            vreader,
+            other,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+        ),
+    }) || sub.order_by.iter().any(|o| match &o.target {
+        OrderTarget::Ordinal(_) => false,
+        OrderTarget::Col(c) => col_is_outer(c, outer_schema, &inner_quals, &alias_cols).is_some(),
+        OrderTarget::Agg { col, .. } => col
             .as_ref()
-            .is_some_and(|h| expr_refs_outer(vreader, h, outer_schema, &inner_quals, &alias_cols))
-        || sub.group_by.iter().any(|g| match g {
-            SqlExpr::Column(c) if c.table.is_none() => {
-                col_is_outer(c, outer_schema, &inner_quals, &alias_cols).is_some()
-            }
-            other => expr_refs_outer(vreader, other, outer_schema, &inner_quals, &inner_cols),
-        })
-        || sub.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Ordinal(_) => false,
-            OrderTarget::Col(c) => {
-                col_is_outer(c, outer_schema, &inner_quals, &alias_cols).is_some()
-            }
-            OrderTarget::Agg { col, .. } => col.as_ref().is_some_and(|c| {
-                col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()
-            }),
-            OrderTarget::Expr(e) => {
-                expr_refs_outer(vreader, e, outer_schema, &inner_quals, &inner_cols)
-            }
-        })
-        || sub
-            .limit_expr
-            .as_ref()
-            .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, &inner_quals, &inner_cols))
-        || sub
-            .offset_expr
-            .as_ref()
-            .is_some_and(|e| expr_refs_outer(vreader, e, outer_schema, &inner_quals, &inner_cols))
-        || sub.from.as_ref().is_some_and(tr_refs_outer)
+            .is_some_and(|c| col_is_outer(c, outer_schema, &inner_quals, &inner_cols).is_some()),
+        OrderTarget::Expr(e) => expr_refs_outer(
+            vreader,
+            e,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+        ),
+    }) || sub.limit_expr.as_ref().is_some_and(|e| {
+        expr_refs_outer(
+            vreader,
+            e,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+        )
+    }) || sub.offset_expr.as_ref().is_some_and(|e| {
+        expr_refs_outer(
+            vreader,
+            e,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+        )
+    }) || sub.from.as_ref().is_some_and(tr_refs_outer)
         || sub.joins.iter().any(|j| {
             tr_refs_outer(&j.table)
                 || j.on.as_ref().is_some_and(|o| {
-                    expr_refs_outer(vreader, o, outer_schema, &inner_quals, &inner_cols)
+                    expr_refs_outer(
+                        vreader,
+                        o,
+                        outer_schema,
+                        &inner_quals,
+                        &inner_cols,
+                        &local_ctes,
+                    )
                 })
         })
         || sub.unions.iter().any(|(_, b)| {
@@ -512,7 +641,19 @@ fn subst_outer_in_expr<R: Reader>(
     outer_row: &[Value],
     inner_quals: &[String],
     inner_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
 ) -> SqlExpr {
+    let rec = |e: &SqlExpr| {
+        subst_outer_in_expr(
+            vreader,
+            e,
+            outer_schema,
+            outer_row,
+            inner_quals,
+            inner_cols,
+            enclosing_ctes,
+        )
+    };
     match expr {
         SqlExpr::Column(c) => {
             if let Some(idx) = col_is_outer(c, outer_schema, inner_quals, inner_cols) {
@@ -524,212 +665,39 @@ fn subst_outer_in_expr<R: Reader>(
         SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
         SqlExpr::Agg { func, arg } => SqlExpr::Agg {
             func: *func,
-            arg: arg.as_deref().map(|a| {
-                Box::new(subst_outer_in_expr(
-                    vreader,
-                    a,
-                    outer_schema,
-                    outer_row,
-                    inner_quals,
-                    inner_cols,
-                ))
-            }),
+            arg: arg.as_deref().map(|a| Box::new(rec(a))),
         },
-        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
-            *op,
-            Box::new(subst_outer_in_expr(
-                vreader,
-                a,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-            Box::new(subst_outer_in_expr(
-                vreader,
-                b,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-        ),
-        SqlExpr::And(a, b) => SqlExpr::And(
-            Box::new(subst_outer_in_expr(
-                vreader,
-                a,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-            Box::new(subst_outer_in_expr(
-                vreader,
-                b,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-        ),
-        SqlExpr::Or(a, b) => SqlExpr::Or(
-            Box::new(subst_outer_in_expr(
-                vreader,
-                a,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-            Box::new(subst_outer_in_expr(
-                vreader,
-                b,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-        ),
-        SqlExpr::Not(a) => SqlExpr::Not(Box::new(subst_outer_in_expr(
-            vreader,
-            a,
-            outer_schema,
-            outer_row,
-            inner_quals,
-            inner_cols,
-        ))),
-        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(subst_outer_in_expr(
-            vreader,
-            a,
-            outer_schema,
-            outer_row,
-            inner_quals,
-            inner_cols,
-        ))),
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(*op, Box::new(rec(a)), Box::new(rec(b))),
+        SqlExpr::And(a, b) => SqlExpr::And(Box::new(rec(a)), Box::new(rec(b))),
+        SqlExpr::Or(a, b) => SqlExpr::Or(Box::new(rec(a)), Box::new(rec(b))),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(rec(a))),
+        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(rec(a))),
         SqlExpr::Like {
             expr,
             pattern,
             negated,
         } => SqlExpr::Like {
-            expr: Box::new(subst_outer_in_expr(
-                vreader,
-                expr,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-            pattern: Box::new(subst_outer_in_expr(
-                vreader,
-                pattern,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
+            expr: Box::new(rec(expr)),
+            pattern: Box::new(rec(pattern)),
             negated: *negated,
         },
-        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
-            *op,
-            Box::new(subst_outer_in_expr(
-                vreader,
-                a,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-            Box::new(subst_outer_in_expr(
-                vreader,
-                b,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-        ),
-        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(subst_outer_in_expr(
-            vreader,
-            a,
-            outer_schema,
-            outer_row,
-            inner_quals,
-            inner_cols,
-        ))),
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(*op, Box::new(rec(a)), Box::new(rec(b))),
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(rec(a))),
         SqlExpr::Case {
             operand,
             branches,
             else_expr,
         } => SqlExpr::Case {
-            operand: operand.as_deref().map(|e| {
-                Box::new(subst_outer_in_expr(
-                    vreader,
-                    e,
-                    outer_schema,
-                    outer_row,
-                    inner_quals,
-                    inner_cols,
-                ))
-            }),
-            branches: branches
-                .iter()
-                .map(|(w, t)| {
-                    (
-                        subst_outer_in_expr(
-                            vreader,
-                            w,
-                            outer_schema,
-                            outer_row,
-                            inner_quals,
-                            inner_cols,
-                        ),
-                        subst_outer_in_expr(
-                            vreader,
-                            t,
-                            outer_schema,
-                            outer_row,
-                            inner_quals,
-                            inner_cols,
-                        ),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr.as_deref().map(|e| {
-                Box::new(subst_outer_in_expr(
-                    vreader,
-                    e,
-                    outer_schema,
-                    outer_row,
-                    inner_quals,
-                    inner_cols,
-                ))
-            }),
+            operand: operand.as_deref().map(|e| Box::new(rec(e))),
+            branches: branches.iter().map(|(w, t)| (rec(w), rec(t))).collect(),
+            else_expr: else_expr.as_deref().map(|e| Box::new(rec(e))),
         },
         SqlExpr::Func { name, args } => SqlExpr::Func {
             name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| {
-                    subst_outer_in_expr(
-                        vreader,
-                        a,
-                        outer_schema,
-                        outer_row,
-                        inner_quals,
-                        inner_cols,
-                    )
-                })
-                .collect(),
+            args: args.iter().map(rec).collect(),
         },
         SqlExpr::Cast { expr, target } => SqlExpr::Cast {
-            expr: Box::new(subst_outer_in_expr(
-                vreader,
-                expr,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
+            expr: Box::new(rec(expr)),
             target: target.clone(),
         },
         SqlExpr::InSet {
@@ -737,14 +705,7 @@ fn subst_outer_in_expr<R: Reader>(
             values,
             negated,
         } => SqlExpr::InSet {
-            expr: Box::new(subst_outer_in_expr(
-                vreader,
-                expr,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
+            expr: Box::new(rec(expr)),
             values: std::sync::Arc::clone(values),
             negated: *negated,
         },
@@ -753,53 +714,50 @@ fn subst_outer_in_expr<R: Reader>(
             subquery,
             negated,
         } => SqlExpr::InSubquery {
-            expr: Box::new(subst_outer_in_expr(
-                vreader,
-                expr,
-                outer_schema,
-                outer_row,
-                inner_quals,
-                inner_cols,
-            )),
-            subquery: Box::new(subst_outer_in_select(
+            expr: Box::new(rec(expr)),
+            subquery: Box::new(subst_outer_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 outer_row,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
             )),
             negated: *negated,
         },
         SqlExpr::Exists { subquery, negated } => SqlExpr::Exists {
-            subquery: Box::new(subst_outer_in_select(
+            subquery: Box::new(subst_outer_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 outer_row,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
             )),
             negated: *negated,
         },
         SqlExpr::ScalarSubquery(subquery) => {
-            SqlExpr::ScalarSubquery(Box::new(subst_outer_in_select(
+            SqlExpr::ScalarSubquery(Box::new(subst_outer_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 outer_row,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
             )))
         }
         SqlExpr::ArraySubquery(subquery) => {
-            SqlExpr::ArraySubquery(Box::new(subst_outer_in_select(
+            SqlExpr::ArraySubquery(Box::new(subst_outer_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 outer_row,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
             )))
         }
     }
@@ -910,6 +868,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                     outer_row,
                     inner_quals,
                     inner_cols,
+                    &local_ctes,
                 ),
                 alias: alias.clone(),
             },
@@ -941,6 +900,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                             outer_row,
                             inner_quals,
                             inner_cols,
+                            &local_ctes,
                         )
                     })
                     .collect(),
@@ -957,7 +917,15 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
             natural: j.natural,
             table: subst_tr(&j.table),
             on: j.on.as_ref().map(|o| {
-                subst_outer_in_expr(vreader, o, outer_schema, outer_row, inner_quals, inner_cols)
+                subst_outer_in_expr(
+                    vreader,
+                    o,
+                    outer_schema,
+                    outer_row,
+                    inner_quals,
+                    inner_cols,
+                    &local_ctes,
+                )
             }),
         })
         .collect();
@@ -997,6 +965,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                     outer_row,
                     inner_quals,
                     inner_cols,
+                    &local_ctes,
                 )),
             };
             OrderItem {
@@ -1012,7 +981,15 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
         from: sub.from.as_ref().map(subst_tr),
         joins,
         filter: sub.filter.as_ref().map(|f| {
-            subst_outer_in_expr(vreader, f, outer_schema, outer_row, inner_quals, inner_cols)
+            subst_outer_in_expr(
+                vreader,
+                f,
+                outer_schema,
+                outer_row,
+                inner_quals,
+                inner_cols,
+                &local_ctes,
+            )
         }),
         group_by: sub
             .group_by
@@ -1032,6 +1009,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                     outer_row,
                     inner_quals,
                     inner_cols,
+                    &local_ctes,
                 ),
             })
             .collect(),
@@ -1043,6 +1021,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                 outer_row,
                 inner_quals,
                 &alias_cols,
+                &local_ctes,
             )
         }),
         order_by,
@@ -1056,6 +1035,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                 outer_row,
                 inner_quals,
                 inner_cols,
+                &local_ctes,
             ))
         }),
         offset_expr: sub.offset_expr.as_ref().map(|e| {
@@ -1066,6 +1046,7 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
                 outer_row,
                 inner_quals,
                 inner_cols,
+                &local_ctes,
             ))
         }),
         unions: sub
@@ -1211,7 +1192,18 @@ fn validate_correlated_outer_aggs_in_expr<R: Reader>(
     outer_schema: &[(String, String, rizzdb_core::DataType)],
     inner_quals: &[String],
     inner_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
 ) -> Result<()> {
+    let rec = |e: &SqlExpr| {
+        validate_correlated_outer_aggs_in_expr(
+            vreader,
+            e,
+            outer_schema,
+            inner_quals,
+            inner_cols,
+            enclosing_ctes,
+        )
+    };
     match expr {
         SqlExpr::Agg { arg, .. } => {
             if let Some(a) = arg {
@@ -1220,13 +1212,7 @@ fn validate_correlated_outer_aggs_in_expr<R: Reader>(
                 if has_outer && !has_inner {
                     return Err(outer_agg_unsupported());
                 }
-                validate_correlated_outer_aggs_in_expr(
-                    vreader,
-                    a,
-                    outer_schema,
-                    inner_quals,
-                    inner_cols,
-                )?;
+                rec(a)?;
             }
             Ok(())
         }
@@ -1241,13 +1227,7 @@ fn validate_correlated_outer_aggs_in_expr<R: Reader>(
                 }
             }
             for a in args {
-                validate_correlated_outer_aggs_in_expr(
-                    vreader,
-                    a,
-                    outer_schema,
-                    inner_quals,
-                    inner_cols,
-                )?;
+                rec(a)?;
             }
             Ok(())
         }
@@ -1255,47 +1235,17 @@ fn validate_correlated_outer_aggs_in_expr<R: Reader>(
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => {
-            validate_correlated_outer_aggs_in_expr(
-                vreader,
-                a,
-                outer_schema,
-                inner_quals,
-                inner_cols,
-            )?;
-            validate_correlated_outer_aggs_in_expr(
-                vreader,
-                b,
-                outer_schema,
-                inner_quals,
-                inner_cols,
-            )
+            rec(a)?;
+            rec(b)
         }
         SqlExpr::Not(a)
         | SqlExpr::IsNull(a)
         | SqlExpr::Neg(a)
         | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => validate_correlated_outer_aggs_in_expr(
-            vreader,
-            a,
-            outer_schema,
-            inner_quals,
-            inner_cols,
-        ),
+        | SqlExpr::InSet { expr: a, .. } => rec(a),
         SqlExpr::Like { expr, pattern, .. } => {
-            validate_correlated_outer_aggs_in_expr(
-                vreader,
-                expr,
-                outer_schema,
-                inner_quals,
-                inner_cols,
-            )?;
-            validate_correlated_outer_aggs_in_expr(
-                vreader,
-                pattern,
-                outer_schema,
-                inner_quals,
-                inner_cols,
-            )
+            rec(expr)?;
+            rec(pattern)
         }
         SqlExpr::Case {
             operand,
@@ -1303,65 +1253,37 @@ fn validate_correlated_outer_aggs_in_expr<R: Reader>(
             else_expr,
         } => {
             if let Some(op) = operand {
-                validate_correlated_outer_aggs_in_expr(
-                    vreader,
-                    op,
-                    outer_schema,
-                    inner_quals,
-                    inner_cols,
-                )?;
+                rec(op)?;
             }
             for (w, t) in branches {
-                validate_correlated_outer_aggs_in_expr(
-                    vreader,
-                    w,
-                    outer_schema,
-                    inner_quals,
-                    inner_cols,
-                )?;
-                validate_correlated_outer_aggs_in_expr(
-                    vreader,
-                    t,
-                    outer_schema,
-                    inner_quals,
-                    inner_cols,
-                )?;
+                rec(w)?;
+                rec(t)?;
             }
             if let Some(el) = else_expr {
-                validate_correlated_outer_aggs_in_expr(
-                    vreader,
-                    el,
-                    outer_schema,
-                    inner_quals,
-                    inner_cols,
-                )?;
+                rec(el)?;
             }
             Ok(())
         }
         SqlExpr::InSubquery { expr, subquery, .. } => {
-            validate_correlated_outer_aggs_in_expr(
-                vreader,
-                expr,
-                outer_schema,
-                inner_quals,
-                inner_cols,
-            )?;
-            validate_correlated_outer_aggs_in_select(
+            rec(expr)?;
+            validate_correlated_outer_aggs_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
             )
         }
         SqlExpr::Exists { subquery, .. }
         | SqlExpr::ScalarSubquery(subquery)
-        | SqlExpr::ArraySubquery(subquery) => validate_correlated_outer_aggs_in_select(
+        | SqlExpr::ArraySubquery(subquery) => validate_correlated_outer_aggs_in_select_with_ctes(
             vreader,
             subquery,
             outer_schema,
             inner_quals,
             inner_cols,
+            enclosing_ctes,
         ),
         SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => Ok(()),
     }
@@ -1374,17 +1296,45 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
     parent_quals: &[String],
     parent_cols: &[String],
 ) -> Result<()> {
-    let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
-    let alias_cols = select_alias_cols(sub, &inner_cols);
+    validate_correlated_outer_aggs_in_select_with_ctes(
+        vreader,
+        sub,
+        outer_schema,
+        parent_quals,
+        parent_cols,
+        &[],
+    )
+}
+
+fn validate_correlated_outer_aggs_in_select_with_ctes<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    sub: &SelectStmt,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    parent_quals: &[String],
+    parent_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
+) -> Result<()> {
+    let mut local_ctes: Vec<(String, Vec<String>)> = enclosing_ctes.to_vec();
     for cte in &sub.ctes {
-        validate_correlated_outer_aggs_in_select(
+        validate_correlated_outer_aggs_in_select_with_ctes(
             vreader,
             &cte.query,
             outer_schema,
             parent_quals,
             parent_cols,
+            &local_ctes,
         )?;
+        let cols = cte
+            .columns
+            .as_ref()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &local_ctes));
+        local_ctes.push((cte.name.clone(), cols));
     }
+    let (inner_quals, inner_cols) =
+        extend_inner_scope_with_ctes(vreader, sub, parent_quals, parent_cols, &local_ctes);
+    let alias_cols = select_alias_cols(sub, &inner_cols);
     for it in &sub.items {
         match it {
             SelectItem::Agg { col: Some(c), .. }
@@ -1399,6 +1349,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
                     outer_schema,
                     &inner_quals,
                     &inner_cols,
+                    &local_ctes,
                 )?;
             }
             _ => {}
@@ -1406,12 +1357,13 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
     }
     let check_tr = |tr: &TableRef| -> Result<()> {
         if let Some(derived) = &tr.subquery {
-            validate_correlated_outer_aggs_in_select(
+            validate_correlated_outer_aggs_in_select_with_ctes(
                 vreader,
                 derived,
                 outer_schema,
                 parent_quals,
                 parent_cols,
+                &local_ctes,
             )?;
         }
         if let Some((_, args)) = &tr.table_func {
@@ -1422,6 +1374,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
                     outer_schema,
                     &inner_quals,
                     &inner_cols,
+                    &local_ctes,
                 )?;
             }
         }
@@ -1439,6 +1392,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
                 outer_schema,
                 &inner_quals,
                 &inner_cols,
+                &local_ctes,
             )?;
         }
     }
@@ -1449,6 +1403,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
             outer_schema,
             &inner_quals,
             &inner_cols,
+            &local_ctes,
         )?;
     }
     for g in &sub.group_by {
@@ -1458,6 +1413,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
             outer_schema,
             &inner_quals,
             &inner_cols,
+            &local_ctes,
         )?;
     }
     if let Some(h) = &sub.having {
@@ -1467,6 +1423,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
             outer_schema,
             &inner_quals,
             &alias_cols,
+            &local_ctes,
         )?;
     }
     for o in &sub.order_by {
@@ -1483,6 +1440,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
                     outer_schema,
                     &inner_quals,
                     &inner_cols,
+                    &local_ctes,
                 )?;
             }
             _ => {}
@@ -1495,6 +1453,7 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
             outer_schema,
             &inner_quals,
             &inner_cols,
+            &local_ctes,
         )?;
     }
     if let Some(oe) = &sub.offset_expr {
@@ -1504,15 +1463,17 @@ fn validate_correlated_outer_aggs_in_select<R: Reader>(
             outer_schema,
             &inner_quals,
             &inner_cols,
+            &local_ctes,
         )?;
     }
     for (_, branch) in &sub.unions {
-        validate_correlated_outer_aggs_in_select(
+        validate_correlated_outer_aggs_in_select_with_ctes(
             vreader,
             branch,
             outer_schema,
             parent_quals,
             parent_cols,
+            &local_ctes,
         )?;
     }
     Ok(())
@@ -2778,6 +2739,26 @@ fn collect_outer_refs_in_expr<R: Reader>(
     inner_cols: &[String],
     out: &mut Vec<usize>,
 ) {
+    collect_outer_refs_in_expr_with_ctes(
+        vreader,
+        expr,
+        outer_schema,
+        inner_quals,
+        inner_cols,
+        &[],
+        out,
+    );
+}
+
+fn collect_outer_refs_in_expr_with_ctes<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    expr: &SqlExpr,
+    outer_schema: &[(String, String, rizzdb_core::DataType)],
+    inner_quals: &[String],
+    inner_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
+    out: &mut Vec<usize>,
+) {
     match expr {
         SqlExpr::Column(c) => {
             if let Some(idx) = col_is_outer(c, outer_schema, inner_quals, inner_cols)
@@ -2789,31 +2770,72 @@ fn collect_outer_refs_in_expr<R: Reader>(
         SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
         SqlExpr::Agg { arg, .. } => {
             if let Some(a) = arg {
-                collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+                collect_outer_refs_in_expr_with_ctes(
+                    vreader,
+                    a,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                    out,
+                );
             }
         }
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => {
-            collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
-            collect_outer_refs_in_expr(vreader, b, outer_schema, inner_quals, inner_cols, out);
+            collect_outer_refs_in_expr_with_ctes(
+                vreader,
+                a,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+                out,
+            );
+            collect_outer_refs_in_expr_with_ctes(
+                vreader,
+                b,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+                out,
+            );
         }
         SqlExpr::Not(a)
         | SqlExpr::IsNull(a)
         | SqlExpr::Neg(a)
         | SqlExpr::Cast { expr: a, .. }
         | SqlExpr::InSet { expr: a, .. } => {
-            collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+            collect_outer_refs_in_expr_with_ctes(
+                vreader,
+                a,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+                out,
+            );
         }
         SqlExpr::Like { expr, pattern, .. } => {
-            collect_outer_refs_in_expr(vreader, expr, outer_schema, inner_quals, inner_cols, out);
-            collect_outer_refs_in_expr(
+            collect_outer_refs_in_expr_with_ctes(
+                vreader,
+                expr,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+                out,
+            );
+            collect_outer_refs_in_expr_with_ctes(
                 vreader,
                 pattern,
                 outer_schema,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
                 out,
             );
         }
@@ -2823,67 +2845,128 @@ fn collect_outer_refs_in_expr<R: Reader>(
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_outer_refs_in_expr(vreader, op, outer_schema, inner_quals, inner_cols, out);
+                collect_outer_refs_in_expr_with_ctes(
+                    vreader,
+                    op,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                    out,
+                );
             }
             for (w, t) in branches {
-                collect_outer_refs_in_expr(vreader, w, outer_schema, inner_quals, inner_cols, out);
-                collect_outer_refs_in_expr(vreader, t, outer_schema, inner_quals, inner_cols, out);
+                collect_outer_refs_in_expr_with_ctes(
+                    vreader,
+                    w,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                    out,
+                );
+                collect_outer_refs_in_expr_with_ctes(
+                    vreader,
+                    t,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                    out,
+                );
             }
             if let Some(el) = else_expr {
-                collect_outer_refs_in_expr(vreader, el, outer_schema, inner_quals, inner_cols, out);
+                collect_outer_refs_in_expr_with_ctes(
+                    vreader,
+                    el,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                    out,
+                );
             }
         }
         SqlExpr::Func { args, .. } => {
             for a in args {
-                collect_outer_refs_in_expr(vreader, a, outer_schema, inner_quals, inner_cols, out);
+                collect_outer_refs_in_expr_with_ctes(
+                    vreader,
+                    a,
+                    outer_schema,
+                    inner_quals,
+                    inner_cols,
+                    enclosing_ctes,
+                    out,
+                );
             }
         }
         SqlExpr::InSubquery { expr, subquery, .. } => {
-            collect_outer_refs_in_expr(vreader, expr, outer_schema, inner_quals, inner_cols, out);
-            collect_outer_refs_in_select(
+            collect_outer_refs_in_expr_with_ctes(
+                vreader,
+                expr,
+                outer_schema,
+                inner_quals,
+                inner_cols,
+                enclosing_ctes,
+                out,
+            );
+            collect_outer_refs_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
                 out,
             );
         }
         SqlExpr::Exists { subquery, .. }
         | SqlExpr::ScalarSubquery(subquery)
         | SqlExpr::ArraySubquery(subquery) => {
-            collect_outer_refs_in_select(
+            collect_outer_refs_in_select_with_ctes(
                 vreader,
                 subquery,
                 outer_schema,
                 inner_quals,
                 inner_cols,
+                enclosing_ctes,
                 out,
             );
         }
     }
 }
 
-fn collect_outer_refs_in_select<R: Reader>(
+fn collect_outer_refs_in_select_with_ctes<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     sub: &SelectStmt,
     outer_schema: &[(String, String, rizzdb_core::DataType)],
     parent_quals: &[String],
     parent_cols: &[String],
+    enclosing_ctes: &[(String, Vec<String>)],
     out: &mut Vec<usize>,
 ) {
-    let (inner_quals, inner_cols) = extend_inner_scope(vreader, sub, parent_quals, parent_cols);
-    let alias_cols = select_alias_cols(sub, &inner_cols);
+    let mut local_ctes: Vec<(String, Vec<String>)> = enclosing_ctes.to_vec();
     for cte in &sub.ctes {
-        collect_outer_refs_in_select(
+        collect_outer_refs_in_select_with_ctes(
             vreader,
             &cte.query,
             outer_schema,
             parent_quals,
             parent_cols,
+            &local_ctes,
             out,
         );
+        let cols = cte
+            .columns
+            .as_ref()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &local_ctes));
+        local_ctes.push((cte.name.clone(), cols));
     }
+    let (inner_quals, inner_cols) =
+        extend_inner_scope_with_ctes(vreader, sub, parent_quals, parent_cols, &local_ctes);
+    let alias_cols = select_alias_cols(sub, &inner_cols);
     for it in &sub.items {
         match it {
             SelectItem::Column { col, .. } | SelectItem::Agg { col: Some(col), .. } => {
@@ -2894,12 +2977,13 @@ fn collect_outer_refs_in_select<R: Reader>(
                 }
             }
             SelectItem::Expr { expr, .. } => {
-                collect_outer_refs_in_expr(
+                collect_outer_refs_in_expr_with_ctes(
                     vreader,
                     expr,
                     outer_schema,
                     &inner_quals,
                     &inner_cols,
+                    &local_ctes,
                     out,
                 );
             }
@@ -2908,23 +2992,25 @@ fn collect_outer_refs_in_select<R: Reader>(
     }
     let visit_tr = |tr: &TableRef, out: &mut Vec<usize>| {
         if let Some(derived) = &tr.subquery {
-            collect_outer_refs_in_select(
+            collect_outer_refs_in_select_with_ctes(
                 vreader,
                 derived,
                 outer_schema,
                 parent_quals,
                 parent_cols,
+                &local_ctes,
                 out,
             );
         }
         if let Some((_, args)) = &tr.table_func {
             for a in args {
-                collect_outer_refs_in_expr(
+                collect_outer_refs_in_expr_with_ctes(
                     vreader,
                     a,
                     outer_schema,
                     &inner_quals,
                     &inner_cols,
+                    &local_ctes,
                     out,
                 );
             }
@@ -2936,17 +3022,49 @@ fn collect_outer_refs_in_select<R: Reader>(
     for j in &sub.joins {
         visit_tr(&j.table, out);
         if let Some(on) = &j.on {
-            collect_outer_refs_in_expr(vreader, on, outer_schema, &inner_quals, &inner_cols, out);
+            collect_outer_refs_in_expr_with_ctes(
+                vreader,
+                on,
+                outer_schema,
+                &inner_quals,
+                &inner_cols,
+                &local_ctes,
+                out,
+            );
         }
     }
     if let Some(f) = &sub.filter {
-        collect_outer_refs_in_expr(vreader, f, outer_schema, &inner_quals, &inner_cols, out);
+        collect_outer_refs_in_expr_with_ctes(
+            vreader,
+            f,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+            out,
+        );
     }
     for g in &sub.group_by {
-        collect_outer_refs_in_expr(vreader, g, outer_schema, &inner_quals, &inner_cols, out);
+        collect_outer_refs_in_expr_with_ctes(
+            vreader,
+            g,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+            out,
+        );
     }
     if let Some(h) = &sub.having {
-        collect_outer_refs_in_expr(vreader, h, outer_schema, &inner_quals, &alias_cols, out);
+        collect_outer_refs_in_expr_with_ctes(
+            vreader,
+            h,
+            outer_schema,
+            &inner_quals,
+            &alias_cols,
+            &local_ctes,
+            out,
+        );
     }
     for o in &sub.order_by {
         match &o.target {
@@ -2958,12 +3076,13 @@ fn collect_outer_refs_in_select<R: Reader>(
                 }
             }
             OrderTarget::Expr(e) => {
-                collect_outer_refs_in_expr(
+                collect_outer_refs_in_expr_with_ctes(
                     vreader,
                     e,
                     outer_schema,
                     &inner_quals,
                     &alias_cols,
+                    &local_ctes,
                     out,
                 );
             }
@@ -2971,18 +3090,35 @@ fn collect_outer_refs_in_select<R: Reader>(
         }
     }
     if let Some(le) = &sub.limit_expr {
-        collect_outer_refs_in_expr(vreader, le, outer_schema, &inner_quals, &inner_cols, out);
+        collect_outer_refs_in_expr_with_ctes(
+            vreader,
+            le,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+            out,
+        );
     }
     if let Some(oe) = &sub.offset_expr {
-        collect_outer_refs_in_expr(vreader, oe, outer_schema, &inner_quals, &inner_cols, out);
+        collect_outer_refs_in_expr_with_ctes(
+            vreader,
+            oe,
+            outer_schema,
+            &inner_quals,
+            &inner_cols,
+            &local_ctes,
+            out,
+        );
     }
     for (_, branch) in &sub.unions {
-        collect_outer_refs_in_select(
+        collect_outer_refs_in_select_with_ctes(
             vreader,
             branch,
             outer_schema,
             parent_quals,
             parent_cols,
+            &local_ctes,
             out,
         );
     }

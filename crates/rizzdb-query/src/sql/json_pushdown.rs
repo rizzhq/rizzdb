@@ -49,6 +49,8 @@ pub(crate) struct JsonSubcolPlan {
     pub(super) post_filter: Option<SqlExpr>,
     /// When selective, the `(index_name, exact_candidates)` chosen from a live `JsonBitmap` index.
     pub(super) json_bitmap: Option<(String, Vec<RowId>)>,
+    /// Budget reservation covering `json_bitmap` `Vec<RowId>`, refunded automatically on drop.
+    pub(super) _json_bitmap_guard: crate::budget::BudgetGuard,
     /// JSON columns whose `json_filters` were answered exactly by `json_bitmap_eval`.
     pub(super) json_bitmap_covered_cols: BTreeSet<ColumnId>,
     /// When `Some`, an ordered index (or PK) walk intersected with `JsonBitmap` candidates already
@@ -737,46 +739,49 @@ pub(crate) fn try_plan_json_subcol_scan(
         return None;
     }
 
-    let eval_jbm =
-        |indexes: &[IndexDef], covered: &mut BTreeSet<ColumnId>| -> Option<(String, Candidates)> {
-            let mut by_col: BTreeMap<ColumnId, Vec<&JsonPathFilter>> = BTreeMap::new();
-            for jf in &json_filters {
-                by_col.entry(jf.column).or_default().push(jf);
-            }
-            let mut chosen_name: Option<String> = None;
-            let mut combined: Option<Candidates> = None;
-            for (col, jfs) in &by_col {
-                let Some(idx) = indexes
-                    .iter()
-                    .filter(|i| i.json_bitmap_column() == Some(*col))
-                    .min_by_key(|i| i.id)
-                else {
-                    continue;
-                };
-                let preds: Vec<JsonBitmapPred<'_>> = jfs
-                    .iter()
-                    .map(|jf| JsonBitmapPred::Range {
-                        path: &jf.path,
-                        target_type: jf.target_type,
-                        range: &jf.range,
-                    })
-                    .collect();
-                if let Ok(set) = reader.json_bitmap_eval(idx.id, &preds) {
-                    if chosen_name.is_none() {
-                        chosen_name = Some(idx.name.clone());
-                    }
-                    covered.insert(*col);
-                    combined = Some(match combined {
-                        Some(prev) => prev.and(&set),
-                        None => set,
-                    });
+    let eval_jbm = |indexes: &[IndexDef],
+                    covered: &mut BTreeSet<ColumnId>|
+     -> Option<(String, Candidates)> {
+        let mut by_col: BTreeMap<ColumnId, Vec<&JsonPathFilter>> = BTreeMap::new();
+        for jf in &json_filters {
+            by_col.entry(jf.column).or_default().push(jf);
+        }
+        let mut chosen_name: Option<String> = None;
+        let mut combined: Option<Candidates> = None;
+        for (col, jfs) in &by_col {
+            let Some(idx) = indexes
+                .iter()
+                .filter(|i| i.json_bitmap_column() == Some(*col))
+                .min_by_key(|i| i.id)
+            else {
+                continue;
+            };
+            let raw_paths: Vec<String> = jfs.iter().map(|jf| format!("$.{}", jf.path)).collect();
+            let preds: Vec<JsonBitmapPred<'_>> = jfs
+                .iter()
+                .zip(&raw_paths)
+                .map(|(jf, rp)| JsonBitmapPred::Range {
+                    path: rp.as_str(),
+                    target_type: jf.target_type,
+                    range: &jf.range,
+                })
+                .collect();
+            if let Ok(set) = reader.json_bitmap_eval(idx.id, &preds) {
+                if chosen_name.is_none() {
+                    chosen_name = Some(idx.name.clone());
                 }
+                covered.insert(*col);
+                combined = Some(match combined {
+                    Some(prev) => prev.and(&set),
+                    None => set,
+                });
             }
-            match (chosen_name, combined) {
-                (Some(idx_name), Some(cands)) => Some((idx_name, cands)),
-                _ => None,
-            }
-        };
+        }
+        match (chosen_name, combined) {
+            (Some(idx_name), Some(cands)) => Some((idx_name, cands)),
+            _ => None,
+        }
+    };
 
     let ordered_top_n_shape = is_non_agg
         && !select.distinct
@@ -838,6 +843,7 @@ pub(crate) fn try_plan_json_subcol_scan(
                 json_projs,
                 post_filter,
                 json_bitmap: None,
+                _json_bitmap_guard: crate::budget::BudgetGuard::new(),
                 json_bitmap_covered_cols,
                 ordered_top_n: Some(top_n),
             });
@@ -899,6 +905,7 @@ pub(crate) fn try_plan_json_subcol_scan(
     }
 
     let mut ordered_top_n: Option<OrderedTopNPlan> = None;
+    let mut json_bitmap_guard = crate::budget::BudgetGuard::new();
     let json_bitmap = if let Some((idx_name, mut cands)) = jbm_eval {
         let mut scalar_intersected = false;
         if let Some(sbs) = scalar_bitmap_scan.as_ref() {
@@ -989,15 +996,16 @@ pub(crate) fn try_plan_json_subcol_scan(
                 });
             if selective {
                 let cand_usize = usize::try_from(cand_len).unwrap_or(usize::MAX);
-                if crate::budget::charge_checked(
-                    cand_usize.saturating_mul(std::mem::size_of::<RowId>()),
-                )
-                .is_err()
-                {
-                    // Fall back to streaming scan rather than materializing an over-budget RowId Vec.
+                let need_bytes = cand_usize.saturating_mul(std::mem::size_of::<RowId>());
+                // Probe remaining budget without latching `Meter::exceeded` so over-budget
+                // candidate sets fall back cleanly to the streaming scan.
+                if crate::budget::remaining_bytes().is_some_and(|rem| need_bytes > rem) {
                     json_bitmap_covered_cols.clear();
                     None
                 } else {
+                    if crate::budget::metered() && json_bitmap_guard.reserve(need_bytes).is_err() {
+                        return None;
+                    }
                     let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
                     Some((idx_name, ids))
                 }
@@ -1046,6 +1054,7 @@ pub(crate) fn try_plan_json_subcol_scan(
         json_projs,
         post_filter,
         json_bitmap,
+        _json_bitmap_guard: json_bitmap_guard,
         json_bitmap_covered_cols,
         ordered_top_n,
     })

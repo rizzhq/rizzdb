@@ -218,6 +218,7 @@ struct TopKCollector {
     include_ties: bool,
     heap: BinaryHeap<ScoredDoc>,
     ties: Vec<u32>,
+    cancelled: Option<rizzdb_core::Error>,
 }
 
 impl TopKCollector {
@@ -227,7 +228,20 @@ impl TopKCollector {
             include_ties,
             heap: BinaryHeap::with_capacity(limit.min(4096).saturating_add(1)),
             ties: Vec::new(),
+            cancelled: None,
         }
+    }
+
+    #[inline]
+    fn check_cancel(&mut self) -> bool {
+        if self.cancelled.is_some() {
+            return false;
+        }
+        if let Err(e) = rizzdb_core::check_query_cancel() {
+            self.cancelled = Some(e);
+            return false;
+        }
+        true
     }
 
     #[inline]
@@ -290,7 +304,10 @@ impl TopKCollector {
         }
     }
 
-    fn finish(self) -> Vec<(u32, f32)> {
+    fn finish(self) -> rizzdb_core::Result<Vec<(u32, f32)>> {
+        if let Some(e) = self.cancelled {
+            return Err(e);
+        }
         let mut top_docs: Vec<(u32, f32)> = self
             .heap
             .into_sorted_vec()
@@ -300,7 +317,7 @@ impl TopKCollector {
         // `into_sorted_vec` sorts ascending by `Ord`, which is descending by `score`, ascending by `doc_id`.
         if !self.include_ties {
             top_docs.truncate(self.limit);
-            return top_docs;
+            return Ok(top_docs);
         }
         if !self.ties.is_empty()
             && let Some(&(_, cutoff)) = top_docs.last()
@@ -313,7 +330,7 @@ impl TopKCollector {
             top_docs.extend(self.ties.into_iter().map(|doc_id| (doc_id, cutoff)));
             top_docs[tie_start..].sort_unstable_by_key(|&(doc_id, _)| doc_id);
         }
-        top_docs
+        Ok(top_docs)
     }
 }
 
@@ -426,6 +443,9 @@ fn score_single_tier(
     let mut iter = tier_bm.iter();
     let mut pending = iter.next();
     while let Some(first_doc) = pending {
+        if !collector.check_cancel() {
+            return;
+        }
         let block = (first_doc >> WAND_BLOCK_SHIFT) as usize;
         let block_start = (block as u32) << WAND_BLOCK_SHIFT;
         let block_end = block_start.checked_add(WAND_BLOCK_SIZE);
@@ -506,6 +526,9 @@ fn score_exact_high_tf(
     });
     let mut idx = 0usize;
     while idx < extra.len() {
+        if !collector.check_cancel() {
+            return;
+        }
         let first_doc = extra[idx].0;
         let block = (first_doc >> WAND_BLOCK_SHIFT) as usize;
         let block_start = (block as u32) << WAND_BLOCK_SHIFT;
@@ -563,7 +586,7 @@ fn score_single_token(
     global_min_dl: u16,
     limit: usize,
     include_ties: bool,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     let mut collector = TopKCollector::new(limit, include_ties);
     let gmin = global_min_dl.max(1);
 
@@ -806,6 +829,9 @@ fn score_single_token(
                     let mut iter = non_exact.iter();
                     let mut pending = iter.next();
                     while let Some(first_doc) = pending {
+                        if !collector.check_cancel() {
+                            break;
+                        }
                         let block = (first_doc >> WAND_BLOCK_SHIFT) as usize;
                         let block_start = (block as u32) << WAND_BLOCK_SHIFT;
                         let block_end = block_start.checked_add(WAND_BLOCK_SIZE);
@@ -899,7 +925,7 @@ fn score_multi_token(
     block_min_dl: &[u16],
     limit: usize,
     include_ties: bool,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     let mut collector = TopKCollector::new(limit, include_ties);
     let m = resolved.len();
 
@@ -962,6 +988,9 @@ fn score_multi_token(
     let mut iter = matched.iter();
     let mut pending = iter.next();
     while let Some(first_doc) = pending {
+        if !collector.check_cancel() {
+            break;
+        }
         let block = (first_doc >> WAND_BLOCK_SHIFT) as usize;
         let block_start = (block as u32) << WAND_BLOCK_SHIFT;
         let block_end = block_start.checked_add(WAND_BLOCK_SIZE);
@@ -1113,7 +1142,7 @@ pub(super) fn score_top_k(
     block_min_dl: &[u16],
     global_min_dl: u16,
     limit: usize,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_inner(
         matched,
         resolved,
@@ -1140,7 +1169,7 @@ pub(super) fn score_top_k_with_ties(
     block_min_dl: &[u16],
     global_min_dl: u16,
     limit: usize,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_inner(
         matched,
         resolved,
@@ -1165,9 +1194,9 @@ fn score_top_k_inner(
     global_min_dl: u16,
     limit: usize,
     include_ties: bool,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     if limit == 0 || matched.is_empty() || resolved.is_empty() || doc_count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n_docs = doc_count as f32;
     let avgdl = (total_doc_len as f32 / n_docs).max(1.0);
@@ -1215,7 +1244,7 @@ pub(super) fn score_top_k_with_dl_fn(
     total_doc_len: u64,
     doc_len: impl Fn(u32) -> u16,
     limit: usize,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_with_dl_fn_inner(
         matched,
         resolved,
@@ -1236,7 +1265,7 @@ pub(super) fn score_top_k_with_ties_dl_fn(
     total_doc_len: u64,
     doc_len: impl Fn(u32) -> u16,
     limit: usize,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_with_dl_fn_inner(
         matched,
         resolved,
@@ -1257,9 +1286,9 @@ fn score_top_k_with_dl_fn_inner(
     doc_len: impl Fn(u32) -> u16,
     limit: usize,
     include_ties: bool,
-) -> Vec<(u32, f32)> {
+) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     if limit == 0 || matched.is_empty() || resolved.is_empty() || doc_count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n_docs = doc_count as f32;
     let avgdl = (total_doc_len as f32 / n_docs).max(1.0);
@@ -1271,7 +1300,10 @@ fn score_top_k_with_dl_fn_inner(
         })
         .collect();
     let mut collector = TopKCollector::new(limit, include_ties);
-    for doc_id in matched.iter() {
+    for (idx, doc_id) in matched.iter().enumerate() {
+        if (idx & 0xff) == 0 && !collector.check_cancel() {
+            break;
+        }
         let dl = doc_len(doc_id).max(1);
         let norm = bm25_norm(dl, avgdl);
         let mut score = 0.0_f32;
@@ -1324,4 +1356,5 @@ pub(super) fn score_top_k_brute_force(
         |doc_id| doc_len_of(doc_lengths, doc_id),
         limit,
     )
+    .expect("brute-force test scorer")
 }

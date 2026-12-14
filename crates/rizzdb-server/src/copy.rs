@@ -1005,7 +1005,10 @@ impl Iterator for CopyWireIter<'_> {
             return Some(Err(e));
         }
         loop {
-            match self.parser.next_row(self.target, self.done_on_wire) {
+            match self
+                .parser
+                .next_row(self.target, self.done_on_wire, self.query_pool)
+            {
                 Ok(Some(row)) => {
                     self.parser.reconcile_memory();
                     return Some(Ok(row));
@@ -1126,6 +1129,7 @@ struct CopyRecordParser {
     scratch: Vec<u8>,
     line_num: usize,
     buf_reservation: Option<MemoryReservation>,
+    scratch_reservation: Option<MemoryReservation>,
 }
 
 impl CopyRecordParser {
@@ -1146,7 +1150,18 @@ impl CopyRecordParser {
             scratch: Vec::with_capacity(256),
             line_num: 0,
             buf_reservation: None,
+            scratch_reservation: None,
         }
+    }
+
+    fn reserve_scratch(&mut self, bytes: usize, pool: Option<&Arc<QueryMemoryPool>>) -> Result<()> {
+        if let Some(pool) = pool {
+            match self.scratch_reservation.as_mut() {
+                Some(res) => res.resize(bytes)?,
+                None => self.scratch_reservation = Some(pool.reserve(bytes)?),
+            }
+        }
+        Ok(())
     }
 
     fn clear(&mut self) {
@@ -1159,6 +1174,7 @@ impl CopyRecordParser {
         self.csv_in_quotes = false;
         self.csv_at_field_start = true;
         self.buf_reservation = None;
+        self.scratch_reservation = None;
     }
 
     fn reconcile_memory(&mut self) {
@@ -1166,6 +1182,7 @@ impl CopyRecordParser {
             self.scratch.clear();
             self.scratch.shrink_to(256);
         }
+        self.scratch_reservation = None;
         let unread = self.buf.len().saturating_sub(self.pos);
         if unread == 0 {
             self.buf.clear();
@@ -1220,17 +1237,27 @@ impl CopyRecordParser {
         Ok(())
     }
 
-    fn next_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
+    fn next_row(
+        &mut self,
+        target: &ResolvedCopyTarget,
+        eof: bool,
+        pool: Option<&Arc<QueryMemoryPool>>,
+    ) -> Result<Option<Row>> {
         if self.saw_eof_marker {
             return Ok(None);
         }
         match self.format {
-            CopyFormat::Text => self.next_text_row(target, eof),
-            CopyFormat::Csv => self.next_csv_row(target, eof),
+            CopyFormat::Text => self.next_text_row(target, eof, pool),
+            CopyFormat::Csv => self.next_csv_row(target, eof, pool),
         }
     }
 
-    fn next_text_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
+    fn next_text_row(
+        &mut self,
+        target: &ResolvedCopyTarget,
+        eof: bool,
+        pool: Option<&Arc<QueryMemoryPool>>,
+    ) -> Result<Option<Row>> {
         loop {
             let rem = &self.buf[self.pos..];
             let scan_start = self.scan_offset.min(rem.len());
@@ -1308,6 +1335,9 @@ impl CopyRecordParser {
                 let val = if raw_field == self.null_bytes.as_slice() {
                     Value::Null
                 } else if raw_field.contains(&b'\\') {
+                    let field_len = end - start;
+                    self.reserve_scratch(field_len, pool)?;
+                    let raw_field = &self.buf[start..end];
                     unescape_pg_text(raw_field, &mut self.scratch)?;
                     let s =
                         std::str::from_utf8(&self.scratch).map_err(|e| Error::InvalidValue {
@@ -1342,7 +1372,12 @@ impl CopyRecordParser {
         }
     }
 
-    fn next_csv_row(&mut self, target: &ResolvedCopyTarget, eof: bool) -> Result<Option<Row>> {
+    fn next_csv_row(
+        &mut self,
+        target: &ResolvedCopyTarget,
+        eof: bool,
+        pool: Option<&Arc<QueryMemoryPool>>,
+    ) -> Result<Option<Row>> {
         loop {
             if self.pos >= self.buf.len() {
                 if self.pos > 0 {
@@ -1498,6 +1533,7 @@ impl CopyRecordParser {
                 let dt = target.def.columns[slot.index()].data_type;
                 let (was_quoted, field_slice_opt) = if cur < end && self.buf[cur] == self.quote {
                     cur += 1;
+                    self.reserve_scratch(end - cur, pool)?;
                     self.scratch.clear();
                     let mut closed = false;
                     while cur < end {

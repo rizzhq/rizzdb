@@ -49,9 +49,13 @@ pub(super) fn try_exec_decorrelated<R: Reader>(
     }
 
     // Bind and type-coerce the full query tree into integer `SlotId` IR.
+    // `exec_in_virtual` already materialized `select.ctes` into `vreader`; clear `ctes` here so a
+    // CTE that shadows a base table is not re-bound against its own materialized virtual table.
+    let mut no_ctes = select.clone();
+    no_ctes.ctes.clear();
     let bound = match bind_and_coerce_select(
         &super::super::ReaderCatalog(vreader),
-        select,
+        &no_ctes,
         BindMode::Strict,
         &mut [],
     ) {

@@ -485,13 +485,37 @@ impl ValueChunk {
                 let dense_len = j_end - j_start;
                 let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
                 if dense_len > 0 {
-                    for sc in subcols.iter() {
-                        let mut c = Column::with_capacity(sc.data_type, dense_len);
-                        if let Err(e) = sc.chunk.decode_range(j_start..j_end, &mut c, None) {
-                            result = Err(e);
-                            break;
+                    if let Err(e) = min_sink.charge(dense_len.saturating_mul(2)) {
+                        result = Err(e);
+                    }
+                    if result.is_ok() {
+                        for sc in subcols.iter() {
+                            let mut c = Column::with_capacity(sc.data_type, dense_len);
+                            if let Err(e) = sc.chunk.decode_range(j_start..j_end, &mut c, None) {
+                                result = Err(e);
+                                break;
+                            }
+                            let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                            let val_bytes: usize = match c.data() {
+                                ColumnVec::Text(v) => v
+                                    .iter()
+                                    .zip(c.validity().iter())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(s, _)| key_min + s.len())
+                                    .sum(),
+                                _ => c
+                                    .validity()
+                                    .iter()
+                                    .filter(|&&valid| valid)
+                                    .count()
+                                    .saturating_mul(key_min),
+                            };
+                            if let Err(e) = min_sink.charge(val_bytes) {
+                                result = Err(e);
+                                break;
+                            }
+                            decoded_subs.push(c);
                         }
-                        decoded_subs.push(c);
                     }
                 }
                 let decoded_res = if result.is_ok() && dense_len > 0 {
@@ -499,7 +523,20 @@ impl ValueChunk {
                         Some(res_chunk) => {
                             let mut c = Column::with_capacity(DataType::Json, dense_len);
                             match res_chunk.decode_range(j_start..j_end, &mut c, None) {
-                                Ok(()) => Some(c),
+                                Ok(()) => {
+                                    if let ColumnVec::Json(v) = c.data() {
+                                        let res_bytes: usize = v
+                                            .iter()
+                                            .zip(c.validity().iter())
+                                            .filter(|&(_, valid)| *valid)
+                                            .map(|(j, _)| j.as_str().len().saturating_sub(2))
+                                            .sum();
+                                        if let Err(e) = min_sink.charge(res_bytes) {
+                                            result = Err(e);
+                                        }
+                                    }
+                                    Some(c)
+                                }
                                 Err(e) => {
                                     result = Err(e);
                                     None
@@ -511,44 +548,6 @@ impl ValueChunk {
                 } else {
                     None
                 };
-                if result.is_ok() && dense_len > 0 {
-                    // O(tile * subs) lower-bound pre-check before reconstructing JSON strings in
-                    // this tile: accounts for leaf key names, punctuation, and empty `{}` rows so
-                    // amplification bombs fail fast with bounded intermediate memory.
-                    let mut tile_min = dense_len.saturating_mul(2);
-                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
-                        let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
-                        let val_bytes: usize = match col.data() {
-                            ColumnVec::Text(v) => v
-                                .iter()
-                                .zip(col.validity().iter())
-                                .filter(|&(_, valid)| *valid)
-                                .map(|(s, _)| key_min + s.len())
-                                .sum(),
-                            _ => col
-                                .validity()
-                                .iter()
-                                .filter(|&&valid| valid)
-                                .count()
-                                .saturating_mul(key_min),
-                        };
-                        tile_min = tile_min.saturating_add(val_bytes);
-                    }
-                    if let Some(rc) = &decoded_res
-                        && let ColumnVec::Json(v) = rc.data()
-                    {
-                        let res_bytes: usize = v
-                            .iter()
-                            .zip(rc.validity().iter())
-                            .filter(|&(_, valid)| *valid)
-                            .map(|(j, _)| j.as_str().len().saturating_sub(2))
-                            .sum();
-                        tile_min = tile_min.saturating_add(res_bytes);
-                    }
-                    if let Err(e) = min_sink.charge(tile_min) {
-                        result = Err(e);
-                    }
-                }
                 if result.is_ok() {
                     let mut local_j = 0usize;
                     for i in tile_r_start..tile_r_end {
@@ -910,9 +909,32 @@ impl ValueChunk {
                 }
                 let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
                 if !data_sel.is_empty() {
+                    if let Err(e) = min_sink.charge(data_sel.len().saturating_mul(2)) {
+                        result = Err(e);
+                        break;
+                    }
                     for sc in subcols.iter() {
                         let mut c = Column::with_capacity(sc.data_type, data_sel.len());
                         if let Err(e) = sc.chunk.gather(&data_sel, &mut c) {
+                            result = Err(e);
+                            break;
+                        }
+                        let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
+                        let val_bytes: usize = match c.data() {
+                            ColumnVec::Text(v) => v
+                                .iter()
+                                .zip(c.validity().iter())
+                                .filter(|&(_, valid)| *valid)
+                                .map(|(s, _)| key_min + s.len())
+                                .sum(),
+                            _ => c
+                                .validity()
+                                .iter()
+                                .filter(|&&valid| valid)
+                                .count()
+                                .saturating_mul(key_min),
+                        };
+                        if let Err(e) = min_sink.charge(val_bytes) {
                             result = Err(e);
                             break;
                         }
@@ -927,7 +949,20 @@ impl ValueChunk {
                         Some(res_chunk) => {
                             let mut c = Column::with_capacity(DataType::Json, data_sel.len());
                             match res_chunk.gather(&data_sel, &mut c) {
-                                Ok(()) => Some(c),
+                                Ok(()) => {
+                                    if let ColumnVec::Json(v) = c.data() {
+                                        let res_bytes: usize = v
+                                            .iter()
+                                            .zip(c.validity().iter())
+                                            .filter(|&(_, valid)| *valid)
+                                            .map(|(j, _)| j.as_str().len().saturating_sub(2))
+                                            .sum();
+                                        if let Err(e) = min_sink.charge(res_bytes) {
+                                            result = Err(e);
+                                        }
+                                    }
+                                    Some(c)
+                                }
                                 Err(e) => {
                                     result = Err(e);
                                     None
@@ -941,42 +976,6 @@ impl ValueChunk {
                 };
                 if result.is_err() {
                     break;
-                }
-                if !data_sel.is_empty() {
-                    let mut tile_min = data_sel.len().saturating_mul(2);
-                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
-                        let key_min = shredded_leaf_key_min_bytes(sc.path.as_ref());
-                        let val_bytes: usize = match col.data() {
-                            ColumnVec::Text(v) => v
-                                .iter()
-                                .zip(col.validity().iter())
-                                .filter(|&(_, valid)| *valid)
-                                .map(|(s, _)| key_min + s.len())
-                                .sum(),
-                            _ => col
-                                .validity()
-                                .iter()
-                                .filter(|&&valid| valid)
-                                .count()
-                                .saturating_mul(key_min),
-                        };
-                        tile_min = tile_min.saturating_add(val_bytes);
-                    }
-                    if let Some(rc) = &decoded_res
-                        && let ColumnVec::Json(v) = rc.data()
-                    {
-                        let res_bytes: usize = v
-                            .iter()
-                            .zip(rc.validity().iter())
-                            .filter(|&(_, valid)| *valid)
-                            .map(|(j, _)| j.as_str().len().saturating_sub(2))
-                            .sum();
-                        tile_min = tile_min.saturating_add(res_bytes);
-                    }
-                    if let Err(e) = min_sink.charge(tile_min) {
-                        result = Err(e);
-                        break;
-                    }
                 }
                 let mut local_j = 0usize;
                 for &slot in sel_tile {
