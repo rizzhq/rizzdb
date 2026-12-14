@@ -116,43 +116,84 @@ impl crate::Txn<'_> {
         keep: &IndexKeep,
         columns: &[rizzdb_core::ColumnId],
     ) -> rizzdb_core::Result<rizzdb_core::Batch> {
+        if columns.is_empty() && matches!(keep, IndexKeep::All) {
+            let table = self.ordered_index_table(i)?;
+            return self.guarded(Some(table), || {
+                Ok(rizzdb_core::Batch {
+                    row_ids: self.index_read_row_ids(i, range)?,
+                    columns: Vec::new(),
+                })
+            });
+        }
+        self.index_ranges_cursor(i, std::slice::from_ref(range), keep, false, columns)?
+            .collect_batch()
+    }
+
+    /// The rows of the entries of ordered index `i` in `ranges` that `keep` keeps, as a
+    /// [`crate::RowCursor`]: the entries are read now (range by range, each overlaid with the
+    /// write set), their rows a bounded batch at a time, in `RowId` order. With
+    /// `shared_limit`, a `First`/`Last` keep counts across the ranges: each range keeps what
+    /// the earlier ones left of `n`, and none is read once `n` entries are kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`]; `MemoryBudgetExceeded`, `Cancelled`.
+    pub fn index_ranges_cursor<'t>(
+        &'t self,
+        i: IndexId,
+        ranges: &[rizzdb_core::KeyRange],
+        keep: &IndexKeep,
+        shared_limit: bool,
+        columns: &[rizzdb_core::ColumnId],
+    ) -> rizzdb_core::Result<crate::RowCursor<'t>> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
-            if columns.is_empty() && matches!(keep, IndexKeep::All) {
-                let row_ids = self.index_read_row_ids(i, range)?;
-                return Ok(rizzdb_core::Batch {
-                    row_ids,
-                    columns: Vec::new(),
-                });
-            }
-            let read = self.index_keep_read(i, range, keep)?;
-            if cfg!(debug_assertions) {
-                // Debug recheck of every committed row against its index entry.
-                drop(self.index_rows(i, table, read.clone())?);
-            }
-            if columns.is_empty() {
-                let mut row_ids: Vec<RowId> = read.into_iter().map(|(_, id, _)| id).collect();
-                row_ids.sort_unstable();
-                return Ok(rizzdb_core::Batch {
-                    row_ids,
-                    columns: Vec::new(),
-                });
-            }
             let def = self.def_of(table)?.clone();
-            let mut own: Vec<(RowId, &Row)> = read
-                .iter()
-                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
-                .collect();
-            own.sort_unstable_by_key(|(id, _)| *id);
-            let mut ids: Vec<RowId> = read
-                .iter()
-                .filter(|(_, _, row)| row.is_none())
-                .map(|(_, id, _)| *id)
-                .collect();
-            ids.sort_unstable();
-            let authority = self.reader_of(table);
-            let committed = self.fetch_from_store(&*authority, &def, &ids, columns)?;
-            Ok(crate::index::merge_batch(committed, &own, &def, columns))
+            crate::chunked::column_positions(&def, columns, &[])?;
+            let limit = match keep {
+                IndexKeep::First { n, .. } | IndexKeep::Last { n, .. } => Some(*n),
+                IndexKeep::All => None,
+            };
+            let mut read = Vec::new();
+            let mut budget = rizzdb_core::ReadBudget::new();
+            for range in ranges {
+                rizzdb_core::check_query_cancel()?;
+                if range.is_empty() {
+                    continue;
+                }
+                let range_keep = match (keep, limit) {
+                    (IndexKeep::First { tie, .. }, Some(n)) if shared_limit => {
+                        if read.len() >= n {
+                            break;
+                        }
+                        IndexKeep::First {
+                            n: n - read.len(),
+                            tie: tie.clone(),
+                        }
+                    }
+                    (IndexKeep::Last { tie, .. }, Some(n)) if shared_limit => {
+                        if read.len() >= n {
+                            break;
+                        }
+                        IndexKeep::Last {
+                            n: n - read.len(),
+                            tie: tie.clone(),
+                        }
+                    }
+                    _ => keep.clone(),
+                };
+                let part = self.index_keep_read(i, range, &range_keep)?;
+                if cfg!(debug_assertions) {
+                    // Debug recheck of every committed row against its index entry.
+                    drop(self.index_rows(i, table, part.clone())?);
+                }
+                budget.grow(crate::chunked::key_entries_bytes(&part))?;
+                read.extend(part);
+            }
+            // The keys are dropped; the cursor holds the entries' bytes instead.
+            let entries = read.into_iter().map(|(_, id, own)| (id, own)).collect();
+            drop(budget);
+            crate::RowCursor::open(self, table, def, columns, entries)
         })
     }
 

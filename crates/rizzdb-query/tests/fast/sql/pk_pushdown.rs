@@ -1483,11 +1483,12 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
     );
 }
 
-/// A primary-key range and an ordered-index range read whole charge the query's memory pool
-/// while the storage fills them, so a range past the pool fails with `MemoryBudgetExceeded`
-/// and returns every byte, and a range that fits answers in the same pool.
+/// Primary-key and ordered-index ranges stream: the rows read are held a bounded batch at a
+/// time, so a range whose result fits in the query's pool answers in it however much the scan
+/// reads (2,000 rows of 400 bytes from an index range in a 1 MiB pool), a result past the pool
+/// fails with `MemoryBudgetExceeded`, and every byte returns to the pool.
 #[test]
-fn whole_range_scans_fail_cleanly_past_the_query_pool() {
+fn range_scans_stream_within_the_query_pool() {
     let vfs = Arc::new(SimVfs::new(4410));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
@@ -1515,7 +1516,12 @@ fn whole_range_scans_fail_cleanly_past_the_query_pool() {
     let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
     for (sql, fits) in [
         ("SELECT pad FROM wide WHERE id BETWEEN 0 AND 7999", false),
-        ("SELECT pad FROM wide WHERE cat = 1", false),
+        ("SELECT pad FROM wide WHERE cat = 1", true),
+        ("SELECT pad FROM wide WHERE cat IN (1, 2)", false),
+        (
+            "SELECT count(*), max(pad) FROM wide WHERE id BETWEEN 0 AND 7999",
+            true,
+        ),
         ("SELECT pad FROM wide WHERE id BETWEEN 10 AND 19", true),
         (
             "SELECT id FROM wide WHERE cat = 1 ORDER BY cat LIMIT 3",

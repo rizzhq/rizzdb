@@ -46,6 +46,7 @@ mod reference;
 pub mod registry;
 pub mod repr;
 mod retention;
+mod row_cursor;
 mod settle;
 #[cfg(all(test, shuttle, not(loom)))]
 mod shuttle_tests;
@@ -109,6 +110,7 @@ pub use rizzdb_index::sync_rep::SyncStats;
 pub use rizzdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use rizzdb_sync::locks::WaitHistogram;
 pub use rizzdb_sync::stream::{Published, Subscription};
+pub use row_cursor::RowCursor;
 pub use stats::{BlockCacheMetrics, EngineMetrics, IndexMetrics};
 pub use storage::LsmStats;
 #[cfg(feature = "testing")]

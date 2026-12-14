@@ -63,7 +63,7 @@ fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
 
 /// A batch in key order put into `RowId` order, as every scan gives its rows (float sums
 /// depend on the row order).
-fn by_row_id(batch: Batch) -> Batch {
+pub(crate) fn by_row_id(batch: Batch) -> Batch {
     if batch.row_ids.windows(2).all(|w| w[0] <= w[1]) {
         return batch;
     }
@@ -114,6 +114,17 @@ fn pk_filter_limit_match(
     crate::plan::match_pk_order(&plan.def, lower, upper, &order)
 }
 
+/// A streamed scan's input, its batches counted as rows fetched as they arrive.
+fn counted<'r>(stream: crate::reader::Batches<'r>, ctx: &ExecCtx) -> Input<'r> {
+    ctx.set_rows_fetched(0);
+    let ctx = ctx.clone();
+    Input::Stream(Box::new(stream.inspect(move |b| {
+        if let Ok(b) = b {
+            ctx.add_rows_fetched(b.row_ids.len());
+        }
+    })))
+}
+
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied, wrapped
 /// in a [`CooperativeInput`] enforcing batch-boundary cancellation by construction.
 fn scan<'r, R: Reader>(
@@ -156,9 +167,8 @@ fn scan<'r, R: Reader>(
             keep,
         } => {
             if !matches!(keep, rizzdb_txn::IndexKeep::All) {
-                let batch = reader.scan_range_keep_columns(t, range, keep, &plan.needed)?;
-                ctx.set_rows_fetched(batch.row_ids.len());
-                return Ok(wrap(Input::One(Some(batch))));
+                let stream = reader.scan_range_stream(t, range, keep, &plan.needed)?;
+                return Ok(wrap(counted(stream, ctx)));
             }
             if !plan.query.is_aggregate()
                 && !plan.query.order_by.is_empty()
@@ -196,10 +206,9 @@ fn scan<'r, R: Reader>(
                 ctx.set_rows_fetched(batch.row_ids.len());
                 batch
             } else {
-                match reader.scan_range_columns(t, range, &plan.needed)? {
-                    Some(batch) => by_row_id(batch),
-                    None => rows_to_batch(plan, reader.scan_range(t, range)?),
-                }
+                let all = rizzdb_txn::IndexKeep::All;
+                let stream = reader.scan_range_stream(t, range, &all, &plan.needed)?;
+                return Ok(wrap(counted(stream, ctx)));
             }
         }
         Scan::RowFull => return Ok(wrap(Input::Stream(reader.rows(t, &plan.needed)?))),
@@ -258,8 +267,11 @@ fn scan<'r, R: Reader>(
                 ctx.check_cancel()?;
                 b
             } else {
-                // Read only the needed columns from the storage's projected read.
-                reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?
+                // Only the needed columns, a bounded batch at a time.
+                let ranges = std::slice::from_ref(range);
+                let stream =
+                    reader.index_ranges_stream(t, index.id, ranges, keep, false, &plan.needed)?;
+                return Ok(wrap(counted(stream, ctx)));
             };
             ctx.set_rows_fetched(batch.row_ids.len());
             return Ok(wrap(Input::One(Some(batch))));
@@ -344,76 +356,15 @@ fn scan<'r, R: Reader>(
                 };
                 return Ok(wrap(Input::One(Some(out))));
             } else {
-                let limit_total = match keep {
-                    rizzdb_txn::IndexKeep::First { n, .. }
-                    | rizzdb_txn::IndexKeep::Last { n, .. } => Some(*n),
-                    rizzdb_txn::IndexKeep::All => None,
-                };
-                let mut combined: Option<Batch> = None;
-                // The ranges' batches gathered so far count against the query's pool (the
-                // combined batch is charged whole by the caller once complete).
-                let mut gathered = ctx.budget_guard();
-                let mut total_fetched = 0usize;
-                for range in ranges {
-                    ctx.check_cancel()?;
-                    if range.is_empty() {
-                        continue;
-                    }
-                    let range_keep = if *stop_across_ranges && let Some(lim) = limit_total {
-                        if total_fetched >= lim {
-                            break;
-                        }
-                        let rem = lim - total_fetched;
-                        match keep {
-                            rizzdb_txn::IndexKeep::First { tie, .. } => {
-                                rizzdb_txn::IndexKeep::First {
-                                    n: rem,
-                                    tie: tie.clone(),
-                                }
-                            }
-                            rizzdb_txn::IndexKeep::Last { tie, .. } => {
-                                rizzdb_txn::IndexKeep::Last {
-                                    n: rem,
-                                    tie: tie.clone(),
-                                }
-                            }
-                            rizzdb_txn::IndexKeep::All => rizzdb_txn::IndexKeep::All,
-                        }
-                    } else {
-                        keep.clone()
-                    };
-                    let batch = reader.index_range_keep_columns(
-                        t,
-                        index.id,
-                        range,
-                        &range_keep,
-                        &plan.needed,
-                    )?;
-                    ctx.check_cancel()?;
-                    total_fetched += batch.row_ids.len();
-                    if batch.row_ids.is_empty() {
-                        continue;
-                    }
-                    gathered.reserve(crate::budget::batch_bytes(&batch))?;
-                    match &mut combined {
-                        None => combined = Some(batch),
-                        Some(dst) => {
-                            let n = batch.row_ids.len();
-                            dst.row_ids.extend_from_slice(&batch.row_ids);
-                            for (dc, sc) in dst.columns.iter_mut().zip(&batch.columns) {
-                                for r in 0..n {
-                                    dc.push_from(sc, r);
-                                }
-                            }
-                        }
-                    }
-                }
-                ctx.set_rows_fetched(total_fetched);
-                let out = match combined {
-                    Some(b) => by_row_id(b),
-                    None => rows_to_batch(plan, Vec::new()),
-                };
-                return Ok(wrap(Input::One(Some(out))));
+                let stream = reader.index_ranges_stream(
+                    t,
+                    index.id,
+                    ranges,
+                    keep,
+                    *stop_across_ranges,
+                    &plan.needed,
+                )?;
+                return Ok(wrap(counted(stream, ctx)));
             }
         }
         Scan::Empty => rows_to_batch(plan, Vec::new()),

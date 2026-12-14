@@ -305,6 +305,33 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.scan_range_columns(t, range, columns)
     }
 
+    fn scan_range_stream<'r>(
+        &'r self,
+        t: TableId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &'r [ColumnId],
+    ) -> Result<crate::reader::Batches<'r>> {
+        if self.by_id.contains_key(&t) {
+            let batch = self.scan_range_keep_columns(t, range, keep, columns)?;
+            return Ok(Box::new(std::iter::once(Ok(batch))));
+        }
+        self.inner.scan_range_stream(t, range, keep, columns)
+    }
+
+    fn index_ranges_stream<'r>(
+        &'r self,
+        t: TableId,
+        i: IndexId,
+        ranges: &[KeyRange],
+        keep: &rizzdb_txn::IndexKeep,
+        shared_limit: bool,
+        columns: &'r [ColumnId],
+    ) -> Result<crate::reader::Batches<'r>> {
+        self.inner
+            .index_ranges_stream(t, i, ranges, keep, shared_limit, columns)
+    }
+
     fn scan_range_keep_columns(
         &self,
         t: TableId,

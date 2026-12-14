@@ -518,6 +518,14 @@ impl ExecCtx {
         self.rows_fetched.set(n);
     }
 
+    /// Adds `n` rows to the rows fetched by the current scan (a streamed scan counts as its
+    /// batches arrive).
+    #[inline]
+    pub(crate) fn add_rows_fetched(&self, n: usize) {
+        self.rows_fetched
+            .set(self.rows_fetched.get().saturating_add(n));
+    }
+
     /// Returns the number of rows fetched by the last scan in this context.
     #[inline]
     #[must_use]
