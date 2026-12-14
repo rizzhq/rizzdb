@@ -1932,3 +1932,199 @@ fn verification_round2_p0_regressions() {
     }
     assert!(hit_cap, "staged DDL loop must hit MAX_STAGED_DDL_OPS cap");
 }
+
+#[test]
+fn verification_round3_p0_regressions() {
+    use rizzdb_core::Value;
+    use rizzdb_query::{
+        FacetQuery, Order, QueryMemoryPool, execute_sql_in_txn, execute_sql_query, facet_rows,
+    };
+
+    let engine = Engine::create(Arc::new(SimVfs::new(4276)), EngineConfig::default()).unwrap();
+
+    // 1. Schema evolution: CHECK rename expansion & ADD COLUMN default respect 16 KiB / 64 KiB caps.
+    let conds = vec!["x > 0"; 250].join(" AND ");
+    execute_sql(
+        &engine,
+        &format!("CREATE TABLE evo_cap (id INT PRIMARY KEY, x INT CHECK ({conds}))"),
+    )
+    .unwrap();
+    let long_name = "c".repeat(100);
+    assert!(
+        matches!(
+            execute_sql(
+                &engine,
+                &format!("ALTER TABLE evo_cap RENAME COLUMN x TO {long_name}")
+            ),
+            Err(rizzdb_core::Error::InvalidSchema { .. })
+        ),
+        "RENAME COLUMN expanding CHECK past 16 KiB must fail with InvalidSchema"
+    );
+    let huge_def = "z".repeat(20 * 1024);
+    assert!(
+        matches!(
+            execute_sql(
+                &engine,
+                &format!("ALTER TABLE evo_cap ADD COLUMN big TEXT DEFAULT '{huge_def}'")
+            ),
+            Err(rizzdb_core::Error::InvalidSchema { .. })
+        ),
+        "ADD COLUMN with >16 KiB default must fail with InvalidSchema"
+    );
+    execute_sql(&engine, "TRUNCATE TABLE evo_cap").unwrap();
+
+    // 2. Doubling CTEs inside EXISTS must hit MAX_COLUMNS in SqlBinder instead of OOMing.
+    let mut ctes = vec!["c0 AS (SELECT 1 AS a)".to_owned()];
+    for i in 1..=27 {
+        ctes.push(format!(
+            "c{i} AS (SELECT * FROM c{} a, c{} b)",
+            i - 1,
+            i - 1
+        ));
+    }
+    let doubling_sql = format!(
+        "SELECT 1 WHERE EXISTS (WITH {} SELECT * FROM c27)",
+        ctes.join(", ")
+    );
+    assert!(
+        matches!(
+            execute_sql(&engine, &doubling_sql),
+            Err(rizzdb_core::Error::InvalidQuery { .. })
+        ),
+        "doubling CTEs exceeding MAX_COLUMNS inside EXISTS must fail with InvalidQuery"
+    );
+
+    // 3. LEFT SEMI/ANTI JOIN ON must apply float coercion using right-hand table column types.
+    execute_sql(&engine, "CREATE TABLE sm_a (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE sm_b (id INT PRIMARY KEY, f DOUBLE)").unwrap();
+    execute_sql(&engine, "INSERT INTO sm_a VALUES (1)").unwrap();
+    execute_sql(&engine, "INSERT INTO sm_b VALUES (1, NULL)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sm_a.id FROM sm_a LEFT SEMI JOIN sm_b \
+             ON sm_a.id = sm_b.id AND COALESCE(sm_b.f, 1) / 2 = 0.5",
+        ),
+        vec![vec![Value::Int64(1)]],
+        "LEFT SEMI JOIN ON must coerce COALESCE(b.f, 1) to Float64 before dividing by 2"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sm_a.id FROM sm_a LEFT ANTI JOIN sm_b \
+             ON sm_a.id = sm_b.id AND COALESCE(sm_b.f, 1) / 2 = 0.5",
+        ),
+        Vec::<Vec<Value>>::new(),
+        "LEFT ANTI JOIN ON must coerce COALESCE(b.f, 1) to Float64 before dividing by 2"
+    );
+
+    // 4. UNION untyped-NULL mask must resolve derived tables without colliding with same-named base tables.
+    execute_sql(
+        &engine,
+        "CREATE TABLE sh1 (id INT PRIMARY KEY, a INT, b INT)",
+    )
+    .unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT * FROM (SELECT CAST(NULL AS INT) AS x) sh1 UNION ALL SELECT 'hi'"
+        )
+        .is_err(),
+        "derived table shadowing base table must preserve typed CAST(NULL AS INT) in UNION"
+    );
+    let union_rows = query_rows(
+        &engine,
+        "SELECT *, NULL FROM (SELECT 1 AS a) sh1 UNION ALL SELECT 1, 'hello' ORDER BY 2",
+    );
+    assert_eq!(
+        union_rows,
+        vec![
+            vec![Value::Int64(1), Value::text("hello")],
+            vec![Value::Int64(1), Value::Null],
+        ],
+        "derived table wildcard + untyped NULL must align column positions accurately in UNION"
+    );
+
+    // 5. FTS Top-K BM25 honors QueryMemoryPool on wide rows and falls back cleanly for OFFSET > 4096.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fts_wide (id INT PRIMARY KEY, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX idx_fts_wide ON fts_wide (body)",
+    )
+    .unwrap();
+    {
+        let mut tx = engine.begin();
+        let pad = "x".repeat(4_000);
+        for i in 1..=320 {
+            execute_sql_in_txn(
+                &mut tx,
+                &format!("INSERT INTO fts_wide VALUES ({i}, 'rust {pad}')"),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let tight_fts_pool = QueryMemoryPool::new(256 * 1024);
+    let fts_err = tight_fts_pool.run(|| {
+        let tx = engine.begin();
+        execute_sql_query(
+            &tx,
+            "SELECT id, body FROM fts_wide WHERE fts_match('rust') ORDER BY bm25() DESC LIMIT 320",
+        )
+    });
+    assert!(
+        matches!(
+            fts_err,
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
+        ),
+        "FTS Top-K over wide rows must honor QueryMemoryPool, got {fts_err:?}"
+    );
+    assert_eq!(tight_fts_pool.used(), 0);
+    let deep_offset = query_rows(
+        &engine,
+        "SELECT id FROM fts_wide WHERE fts_match('rust') ORDER BY bm25() DESC LIMIT 1 OFFSET 5000",
+    );
+    assert!(
+        deep_offset.is_empty(),
+        "FTS ORDER BY bm25() DESC with OFFSET > 4096 must fall back cleanly"
+    );
+
+    // 6. Chunked facet hydration must not double-charge QueryMemoryPool across final handoff.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fac_mem (id INT PRIMARY KEY, cat TEXT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_fac_mem_cat ON fac_mem USING BITMAP (cat)",
+    )
+    .unwrap();
+    {
+        let mut tx = engine.begin();
+        let pad = "p".repeat(1_024);
+        for i in 1..=60 {
+            execute_sql_in_txn(
+                &mut tx,
+                &format!("INSERT INTO fac_mem VALUES ({i}, 'a', '{pad}')"),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let fac_pool = QueryMemoryPool::new(100 * 1024);
+    let fac_res = fac_pool.run(|| {
+        let ro = engine.begin_read_only();
+        let fq = FacetQuery::table("fac_mem").count("cat");
+        facet_rows(&ro, &fq, &["id", "pad"], &[("id", Order::Asc)], 0, 60)
+    });
+    assert!(
+        fac_res.is_ok(),
+        "facet hydration at ~65% of pool limit must not double-charge, got {fac_res:?}"
+    );
+    assert_eq!(fac_pool.used(), 0);
+}

@@ -15,6 +15,12 @@ pub use crate::types::DataType;
 /// The most columns a primary key can have (ADR-0025 decision 3).
 pub const MAX_KEY_COLUMNS: usize = 16;
 
+/// Maximum byte length of a single persisted column default or `CHECK` expression.
+pub const MAX_CONSTRAINT_EXPR_BYTES: usize = 16 * 1024;
+
+/// Maximum combined byte length of all persisted constraint and default payloads on one table.
+pub const MAX_TABLE_CONSTRAINT_EXPR_BYTES: usize = 64 * 1024;
+
 /// A column definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnDef {
@@ -554,6 +560,7 @@ impl TableDef {
                 if self.columns.len() >= usize::from(u16::MAX) {
                     return invalid("too many columns".into());
                 }
+                check_evolved_default_len(&next, default)?;
                 let c = ColumnId::new(u16::try_from(self.columns.len()).expect("checked"));
                 next.columns.push(column.clone());
                 next.evolution.defaults.insert(c, default.clone());
@@ -588,6 +595,7 @@ impl TableDef {
                 if self.columns.len() >= usize::from(u16::MAX) {
                     return invalid("too many columns".into());
                 }
+                check_evolved_default_len(&next, &normalized_default)?;
                 let c = ColumnId::new(u16::try_from(self.columns.len()).expect("checked"));
                 next.columns.push(column.clone());
                 next.evolution.defaults.insert(c, normalized_default);
@@ -609,8 +617,9 @@ impl TableDef {
                 for ck in &mut next.constraints.checks {
                     ck.expr = rewrite_check_column_ident(
                         &ck.expr, &self.name, &live_cols, &old_name, name,
-                    );
+                    )?;
                 }
+                check_total_constraint_expr_bytes(&next)?;
             }
             SchemaChange::DropColumn { column } => {
                 if !live(*column) {
@@ -693,8 +702,6 @@ impl TableDef {
                 );
             }
         }
-        const MAX_CONSTRAINT_EXPR_BYTES: usize = 16 * 1024;
-        const MAX_TABLE_CONSTRAINT_EXPR_BYTES: usize = 64 * 1024;
         let mut total_expr_bytes = 0usize;
         for (&col, expr) in &self.constraints.default_exprs {
             if col.index() >= self.columns.len() || self.is_dropped(col) {
@@ -707,6 +714,16 @@ impl TableDef {
                 return invalid("column default expression exceeds maximum length (16 KiB)");
             }
             total_expr_bytes = total_expr_bytes.saturating_add(expr.len());
+        }
+        for (&col, default) in &self.evolution.defaults {
+            if col.index() >= self.columns.len() {
+                return invalid("evolved default references invalid column");
+            }
+            let len = evolved_default_bytes(default);
+            if len > MAX_CONSTRAINT_EXPR_BYTES {
+                return invalid("column default value exceeds maximum length (16 KiB)");
+            }
+            total_expr_bytes = total_expr_bytes.saturating_add(len);
         }
         for ck in &self.constraints.checks {
             if ck.expr.trim().is_empty() {
@@ -1770,19 +1787,89 @@ fn check_expr_references_column(
     !check_column_token_spans(expr, table_name, live_cols, col_name).is_empty()
 }
 
+fn evolved_default_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int64(_) | Value::Float64(_) => 8,
+        Value::Text(s) => s.len(),
+        Value::Json(j) => j.as_str().len(),
+        Value::Bytes(b) => b.len(),
+        _ => 16,
+    }
+}
+
+fn total_constraint_expr_bytes(def: &TableDef) -> usize {
+    let mut total = 0usize;
+    for expr in def.constraints.default_exprs.values() {
+        total = total.saturating_add(expr.len());
+    }
+    for default in def.evolution.defaults.values() {
+        total = total.saturating_add(evolved_default_bytes(default));
+    }
+    for ck in &def.constraints.checks {
+        total = total.saturating_add(ck.expr.len());
+    }
+    total
+}
+
+fn check_total_constraint_expr_bytes(def: &TableDef) -> Result<()> {
+    if total_constraint_expr_bytes(def) > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            message: "table constraint expressions exceed maximum total length (64 KiB)".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_evolved_default_len(def: &TableDef, default: &Value) -> Result<()> {
+    let len = evolved_default_bytes(default);
+    if len > MAX_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            message: "column default value exceeds maximum length (16 KiB)".to_owned(),
+        });
+    }
+    if total_constraint_expr_bytes(def).saturating_add(len) > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            message: "table constraint expressions exceed maximum total length (64 KiB)".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn rewrite_check_column_ident(
     expr: &str,
     table_name: &str,
     live_cols: &[(&str, DataType)],
     old_name: &str,
     new_name: &str,
-) -> String {
+) -> Result<String> {
     let spans = check_column_token_spans(expr, table_name, live_cols, old_name);
     if spans.is_empty() {
-        return expr.to_owned();
+        if expr.len() > MAX_CONSTRAINT_EXPR_BYTES {
+            return Err(Error::InvalidSchema {
+                message: "CHECK constraint expression exceeds maximum length (16 KiB)".to_owned(),
+            });
+        }
+        return Ok(expr.to_owned());
     }
     let replacement = format_check_ident(new_name);
-    let mut out = String::with_capacity(expr.len() + spans.len() * replacement.len());
+    let removed: usize = spans.iter().map(|&(start, end)| end - start).sum();
+    let Some(new_len) = spans
+        .len()
+        .checked_mul(replacement.len())
+        .and_then(|added| (expr.len() - removed).checked_add(added))
+    else {
+        return Err(Error::InvalidSchema {
+            message: "CHECK constraint expression exceeds maximum length (16 KiB)".to_owned(),
+        });
+    };
+    if new_len > MAX_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            message: "CHECK constraint expression exceeds maximum length (16 KiB)".to_owned(),
+        });
+    }
+    let mut out = String::with_capacity(new_len);
     let mut cursor = 0usize;
     for (start, end) in spans {
         out.push_str(&expr[cursor..start]);
@@ -1790,7 +1877,7 @@ fn rewrite_check_column_ident(
         cursor = end;
     }
     out.push_str(&expr[cursor..]);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

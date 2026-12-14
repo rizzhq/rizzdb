@@ -998,6 +998,7 @@ pub(crate) fn plan_fts_select(
             (col.name.clone(), col.data_type)
         })
         .collect();
+    const TOP_K_BM25_MAX_ASK: usize = 4_096;
     let top_k_bm25 = if !null_where_fts
         && where_fts.len() == 1
         && post_filter.is_none()
@@ -1005,6 +1006,7 @@ pub(crate) fn plan_fts_select(
         && !select.distinct
         && !select.order_by.is_empty()
         && let Some(lim) = select.limit
+        && select.offset.unwrap_or(0).saturating_add(lim) <= TOP_K_BM25_MAX_ASK
         && order_matches_bm25_desc(&select.order_by[0], select, &def, &indexes, &where_fts[0])
         && let Some(resolved) = resolve_tie_keys(&select.order_by[1..], select, &def, &qualifier)
     {
@@ -1128,15 +1130,21 @@ fn try_walk_tied_via_index(
         !col.nullable && col.data_type != DataType::Float64
     };
 
-    let build_allowed = || -> Candidates {
-        if tied.windows(2).all(|w| w[0].0.sequence < w[1].0.sequence) {
-            Candidates::from_sorted(tied.iter().map(|&(id, _)| id.sequence))
-        } else {
-            let mut seqs: Vec<u64> = tied.iter().map(|&(id, _)| id.sequence).collect();
-            seqs.sort_unstable();
-            seqs.dedup();
-            Candidates::from_sorted(seqs)
+    let mut allowed_guard = crate::budget::BudgetGuard::new();
+    let mut build_allowed = || -> Result<Candidates> {
+        if crate::budget::metered() {
+            allowed_guard.reserve(tied.len().saturating_mul(std::mem::size_of::<u64>()))?;
         }
+        Ok(
+            if tied.windows(2).all(|w| w[0].0.sequence < w[1].0.sequence) {
+                Candidates::from_sorted(tied.iter().map(|&(id, _)| id.sequence))
+            } else {
+                let mut seqs: Vec<u64> = tied.iter().map(|&(id, _)| id.sequence).collect();
+                seqs.sort_unstable();
+                seqs.dedup();
+                Candidates::from_sorted(seqs)
+            },
+        )
     };
 
     // 1. Primary key walk (`id ASC` / `id DESC`, or uniform-direction composite PK).
@@ -1166,7 +1174,7 @@ fn try_walk_tied_via_index(
         // is covered by the PK prefix.
         if matched_pk > 0 && (matched_pk == pk.len() || matched_pk == tk.tie_keys.len()) {
             let desc = pk_desc.unwrap_or(false);
-            let allowed = build_allowed();
+            let allowed = build_allowed()?;
             if let Some(ids) =
                 reader.key_entries_within(plan.table_id, desc, need, &allowed, bound)?
             {
@@ -1195,7 +1203,10 @@ fn try_walk_tied_via_index(
         else {
             continue;
         };
-        let set = allowed.get_or_insert_with(build_allowed);
+        if allowed.is_none() {
+            allowed = Some(build_allowed()?);
+        }
+        let set = allowed.as_ref().expect("populated above");
         if let Some(mut entries) = reader.index_entries_within_range(
             idx.id,
             &KeyRange::all(),
@@ -1374,6 +1385,14 @@ fn resolve_top_k_page_with_ties(
     let ask = tk.offset.saturating_add(tk.limit);
     let scored =
         reader.fts_rank_scored_with_ties(&tk.spec.index_name, &tk.spec.query, None, ask)?;
+    let mut scored_guard = crate::budget::BudgetGuard::new();
+    if crate::budget::metered() {
+        scored_guard.reserve(
+            scored
+                .len()
+                .saturating_mul(std::mem::size_of::<(RowId, f32)>()),
+        )?;
+    }
     if scored.is_empty() || tk.offset >= scored.len() {
         return Ok(Vec::new());
     }
@@ -1480,9 +1499,18 @@ pub(super) fn try_exec_fts_select(
             let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
             return Ok(Some(ResultSet::new(meta, Vec::new())));
         }
+        let metered = crate::budget::metered();
         let page: Vec<(RowId, f32)> = if tk.tie_keys.is_empty() {
             let ask = tk.offset.saturating_add(tk.limit);
             let scored = reader.fts_rank_scored(&tk.spec.index_name, &tk.spec.query, None, ask)?;
+            let mut scored_guard = crate::budget::BudgetGuard::new();
+            if metered {
+                scored_guard.reserve(
+                    scored
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(RowId, f32)>()),
+                )?;
+            }
             if tk.offset >= scored.len() {
                 Vec::new()
             } else {
@@ -1496,20 +1524,15 @@ pub(super) fn try_exec_fts_select(
             return Ok(Some(ResultSet::new(meta, Vec::new())));
         }
 
-        let spec = &tk.spec;
-        let mut sorted_ids: Vec<RowId> = page.iter().map(|(id, _)| *id).collect();
-        sorted_ids.sort_unstable();
-        sorted_ids.dedup();
-        let batch = reader.fetch_rows_columns(plan.table_id, &sorted_ids, &plan.needed_cols)?;
-        crate::budget::charge_batch(&batch);
-        crate::budget::check()?;
-        let id_to_row: HashMap<RowId, usize> = batch
-            .row_ids
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| (id, i))
-            .collect();
+        let mut page_guard = crate::budget::BudgetGuard::new();
+        if metered {
+            page_guard.reserve(
+                page.len()
+                    .saturating_mul(std::mem::size_of::<(RowId, f32)>() + 24),
+            )?;
+        }
 
+        let spec = &tk.spec;
         let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
         let mut page_bm = Candidates::new();
         let mut score_map = HashMap::with_capacity(page.len());
@@ -1537,55 +1560,75 @@ pub(super) fn try_exec_fts_select(
         }
 
         let meta = infer_empty_meta(&select.items, &plan.needed_meta, &plan.needed_quals)?;
-        let metered = crate::budget::metered();
         let mut pending_bytes = 0usize;
         let mut out_rows = Vec::with_capacity(page.len());
-        for (row_idx, &(row_id, _)) in page.iter().enumerate() {
-            if row_idx & 0x3f == 0 {
-                crate::budget::check_cancel()?;
+        const TOP_K_FETCH_CHUNK: usize = 256;
+        for page_chunk in page.chunks(TOP_K_FETCH_CHUNK) {
+            crate::budget::check_cancel()?;
+            let mut chunk_ids: Vec<RowId> = page_chunk.iter().map(|(id, _)| *id).collect();
+            chunk_ids.sort_unstable();
+            chunk_ids.dedup();
+            let batch = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
+            let mut batch_guard = crate::budget::BudgetGuard::new();
+            if metered {
+                batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
             }
-            let Some(&ri) = id_to_row.get(&row_id) else {
-                continue;
-            };
-            let resolve_col = |c: &ColRef| -> Result<Value> {
-                let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
-                Ok(batch.columns[idx].get(ri))
-            };
-            let resolve_fts =
-                |e: &SqlExpr| eval_fts_override(e, row_id, &plan, &match_sets, &bm25_maps);
-            let mut out_row = Vec::new();
-            for item in &select.items {
-                match item {
-                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                        for ci in 0..plan.needed_meta.len() {
-                            out_row.push(batch.columns[ci].get(ri));
+            let id_to_row: HashMap<RowId, usize> = batch
+                .row_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect();
+
+            for (row_idx, &(row_id, _)) in page_chunk.iter().enumerate() {
+                if row_idx & 0x3f == 0 {
+                    crate::budget::check_cancel()?;
+                }
+                let Some(&ri) = id_to_row.get(&row_id) else {
+                    continue;
+                };
+                let resolve_col = |c: &ColRef| -> Result<Value> {
+                    let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
+                    Ok(batch.columns[idx].get(ri))
+                };
+                let resolve_fts =
+                    |e: &SqlExpr| eval_fts_override(e, row_id, &plan, &match_sets, &bm25_maps);
+                let mut out_row = Vec::new();
+                for item in &select.items {
+                    match item {
+                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                            for ci in 0..plan.needed_meta.len() {
+                                out_row.push(batch.columns[ci].get(ri));
+                            }
+                        }
+                        SelectItem::Column { col, .. } => {
+                            let idx =
+                                resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
+                            out_row.push(batch.columns[idx].get(ri));
+                        }
+                        SelectItem::Agg { .. } => {
+                            return Err(invalid("unexpected aggregate in non-aggregate query"));
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            let val =
+                                eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
+                            out_row.push(val);
                         }
                     }
-                    SelectItem::Column { col, .. } => {
-                        let idx = resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
-                        out_row.push(batch.columns[idx].get(ri));
-                    }
-                    SelectItem::Agg { .. } => {
-                        return Err(invalid("unexpected aggregate in non-aggregate query"));
-                    }
-                    SelectItem::Expr { expr, .. } => {
-                        let val = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_fts)?;
-                        out_row.push(val);
+                }
+                if metered {
+                    pending_bytes += std::mem::size_of::<Vec<Value>>()
+                        + out_row
+                            .iter()
+                            .map(crate::budget::value_bytes)
+                            .sum::<usize>();
+                    if pending_bytes >= 64 * 1024 {
+                        crate::budget::charge_checked(pending_bytes)?;
+                        pending_bytes = 0;
                     }
                 }
+                out_rows.push(out_row);
             }
-            if metered {
-                pending_bytes += std::mem::size_of::<Vec<Value>>()
-                    + out_row
-                        .iter()
-                        .map(crate::budget::value_bytes)
-                        .sum::<usize>();
-                if pending_bytes >= 64 * 1024 {
-                    crate::budget::charge_checked(pending_bytes)?;
-                    pending_bytes = 0;
-                }
-            }
-            out_rows.push(out_row);
         }
         if metered && pending_bytes > 0 {
             crate::budget::charge_checked(pending_bytes)?;

@@ -546,13 +546,6 @@ pub fn facet_counts<R: RowSource + ?Sized>(
         Some(reach) => x_committed.and(&reach),
         None => x_committed,
     };
-    let ids: Vec<RowId> = recheck.iter().map(RowId::new).collect();
-    let fetched = if recheck.is_empty() {
-        None
-    } else {
-        // The reader is obtained only for a recheck, as before.
-        Some(rows()?.columns(read_ts, &ids, table, &plan.columns)?)
-    };
     // Each rechecked or own row, evaluated against every filter and selection: `get(c)` is
     // its value in column `c`, compared by code (the band at a banded position).
     let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
@@ -589,9 +582,25 @@ pub fn facet_counts<R: RowSource + ?Sized>(
             }
         }
     };
-    if let Some(batch) = &fetched {
-        for j in 0..batch.row_ids.len() {
-            evaluate(&|c| batch.columns[at(c)].get(j));
+    const RECHECK_CHUNK: usize = 4_096;
+    let mut rows_fetched = 0usize;
+    if !recheck.is_empty() {
+        // The reader is obtained only for a recheck, as before.
+        let src = rows()?;
+        let mut chunk = Vec::with_capacity(RECHECK_CHUNK);
+        let mut iter = recheck.iter().map(RowId::new);
+        loop {
+            chunk.clear();
+            chunk.extend(iter.by_ref().take(RECHECK_CHUNK));
+            if chunk.is_empty() {
+                break;
+            }
+            rizzdb_core::check_query_cancel()?;
+            rows_fetched = rows_fetched.saturating_add(chunk.len());
+            let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
+            for j in 0..batch.row_ids.len() {
+                evaluate(&|c| batch.columns[at(c)].get(j));
+            }
         }
     }
     for own in own {
@@ -615,7 +624,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
             .map(|m| m.into_iter().filter(|(_, n)| *n > 0).collect())
             .collect(),
         json_columns: Vec::new(),
-        rows_fetched: ids.len(),
+        rows_fetched,
         bands: r
             .counts
             .iter()
@@ -650,20 +659,33 @@ pub fn facet_matched_rows<R: RowSource + ?Sized>(
     if recheck.is_empty() {
         return Ok(Some((matched, 0)));
     }
-    let ids: Vec<RowId> = recheck.iter().map(RowId::new).collect();
-    let batch = rows()?.columns(read_ts, &ids, table, &plan.columns)?;
+    const RECHECK_CHUNK: usize = 4_096;
+    let src = rows()?;
     let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
-    for j in 0..batch.row_ids.len() {
-        let meets = |s: &FacetSelect| {
-            let c = s.at();
-            s.values
-                .contains(&plan.code(c, &batch.columns[at(plan.column(c))].get(j)))
-        };
-        if r.filters.iter().chain(&r.selections).all(meets) {
-            matched.insert(batch.row_ids[j].sequence);
+    let mut chunk = Vec::with_capacity(RECHECK_CHUNK);
+    let mut iter = recheck.iter().map(RowId::new);
+    let mut rechecked = 0usize;
+    loop {
+        chunk.clear();
+        chunk.extend(iter.by_ref().take(RECHECK_CHUNK));
+        if chunk.is_empty() {
+            break;
+        }
+        rizzdb_core::check_query_cancel()?;
+        rechecked = rechecked.saturating_add(chunk.len());
+        let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
+        for j in 0..batch.row_ids.len() {
+            let meets = |s: &FacetSelect| {
+                let c = s.at();
+                s.values
+                    .contains(&plan.code(c, &batch.columns[at(plan.column(c))].get(j)))
+            };
+            if r.filters.iter().chain(&r.selections).all(meets) {
+                matched.insert(batch.row_ids[j].sequence);
+            }
         }
     }
-    Ok(Some((matched, ids.len())))
+    Ok(Some((matched, rechecked)))
 }
 
 /// What `Txn::bitmap_scan` returns, before the fetch from the store.
@@ -683,7 +705,7 @@ pub struct ScanRows<'a> {
 
 /// The rows of `s` (the algebra of `Txn::bitmap_scan`) from its plan, its sets over the
 /// captured roots and the write set's rows of the table at the snapshot (`own`, ascending).
-/// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one read of the
+/// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked in bounded chunks of the
 /// condition columns at `read_ts`; `rows` yields the table's reader and is called only when
 /// there is a dirty candidate, once.
 ///
@@ -711,18 +733,29 @@ pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
                 .contains(&plan.code(c.at(), &get(plan.column(c.at()))))
         })
     };
-    // The dirty candidates rechecked with one `multi_get` of the condition columns.
+    // The dirty candidates rechecked in bounded chunks of the condition columns.
     let mut exact = committed.and_not(&d);
     let (rechecked, mut passed) = (dirty.len(), 0_u64);
     if !dirty.is_empty() {
-        let ids: Vec<RowId> = dirty.iter().map(RowId::new).collect();
+        const RECHECK_CHUNK: usize = 4_096;
         // The reader is obtained only for a recheck, as before.
-        let batch = rows()?.columns(read_ts, &ids, table, &plan.columns)?;
+        let src = rows()?;
         let at = |c: ColumnId| plan.columns.binary_search(&c).expect("a condition column");
-        for (j, id) in batch.row_ids.iter().enumerate() {
-            if meets(&|c| batch.columns[at(c)].get(j)) {
-                exact.insert(id.sequence);
-                passed += 1;
+        let mut chunk = Vec::with_capacity(RECHECK_CHUNK);
+        let mut iter = dirty.iter().map(RowId::new);
+        loop {
+            chunk.clear();
+            chunk.extend(iter.by_ref().take(RECHECK_CHUNK));
+            if chunk.is_empty() {
+                break;
+            }
+            rizzdb_core::check_query_cancel()?;
+            let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
+            for (j, id) in batch.row_ids.iter().enumerate() {
+                if meets(&|c| batch.columns[at(c)].get(j)) {
+                    exact.insert(id.sequence);
+                    passed += 1;
+                }
             }
         }
     }
