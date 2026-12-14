@@ -3,7 +3,7 @@ id: ADR-0071
 title: "FTS and JSON pushdowns are lazy virtual tables under the typed operators"
 status: accepted
 created: 2026-12-14
-issues: [ISS-k0cf]
+issues: [ISS-k0cf, ISS-ft80]
 ---
 
 # ADR-0071 — FTS and JSON pushdowns are lazy virtual tables under the typed operators
@@ -63,3 +63,21 @@ identifier can spell.
 - A pushed scan is read whole: a virtual table serves no key, index or row-id read.
 - Top-K / top-N pages are re-sorted by the full `ORDER BY`; rows equal on every key may come
   out in a different order than the index walk produced (SQL leaves it unspecified).
+
+## Amendments
+
+### 2026-12-14, ISS-ft80
+
+The pushdowns are planned and rewritten on the bound statement, not on the parsed one:
+- The FTS and JSON planners read `TypedExpr` calls, conjuncts and column bindings. A column is
+  a depth-0 binding whose slot names a live column of the table; no name is resolved again.
+- The rewrite replaces each pushed call by a binding to a new input slot after the table's live
+  columns, and appends those slots to the statement's input scope. The virtual table's live
+  columns list the computed columns in the same order, so the bound statement runs on it as is.
+- The executor that runs any bound statement (`exec_bound_select`) tries the FTS pushdown,
+  then the JSON one, before the join tree, the plain plan and the typed operators. A statement
+  that reaches it is never parsed or bound again.
+- The physical-optimizer rules take the bound statement. The FTS rule is gone: the FTS
+  planner is the only place that decides an FTS plan.
+- When a clause of the statement holds a subquery, the scan reads every live column, since an
+  outer reference may read any of them.

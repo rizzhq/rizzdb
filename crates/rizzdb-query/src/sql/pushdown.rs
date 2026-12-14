@@ -11,10 +11,21 @@ use std::collections::BTreeSet;
 
 use rizzdb_core::{Batch, Column, ColumnDef, ColumnId, DataType, Error, Result, TableDef};
 
-use super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
+use rizzdb_core::Value;
+use rizzdb_sql::{
+    BoundFrom, BoundOrderTarget, BoundSelect, ColumnBinding, ExprType, ScopeEntry, SlotId,
+    TypedExpr,
+};
+
 use super::subquery::virtual_reader::{LazySource, VirtualReader};
 use crate::ResultSet;
 use crate::reader::{Batches, Reader};
+
+/// The statement a pushdown leaves to run over its table: bound, its computed columns read as
+/// input slots after the table's live columns.
+pub(super) enum PushedStmt {
+    Bound(BoundSelect),
+}
 
 /// A pushdown ready to run: the virtual table's definition and rows, and the statement
 /// rewritten over them.
@@ -22,7 +33,7 @@ pub(super) struct Pushed<'a, R: Reader> {
     /// The scanned table's definition, with the computed columns appended.
     pub(super) def: TableDef,
     pub(super) source: Box<dyn LazySource<R> + 'a>,
-    pub(super) select: SelectStmt,
+    pub(super) stmt: PushedStmt,
     /// The pushdown's line in `EXPLAIN ANALYZE`.
     pub(super) plan_line: String,
     /// The source yields the statement's rows themselves, in its order and within its
@@ -30,83 +41,112 @@ pub(super) struct Pushed<'a, R: Reader> {
     pub(super) rows_final: bool,
 }
 
-/// Runs `select` through an FTS or JSON pushdown when it has one (`None` otherwise).
-pub(super) fn exec_select<R: Reader>(reader: &R, select: &SelectStmt) -> Result<Option<ResultSet>> {
-    let Some(from) = select.from.as_ref() else {
+/// Runs the bound statement `b` through an FTS or JSON pushdown when it has one (`None`
+/// otherwise).
+pub(super) fn exec_bound<R: Reader>(reader: &R, b: &BoundSelect) -> Result<Option<ResultSet>> {
+    if super::fts_pushdown::bound_has_fts(b) {
+        let name = match &b.from {
+            Some(BoundFrom::Table { def, .. }) if b.joins.is_empty() => def.name.clone(),
+            // The planner reports what the statement lacks.
+            _ => return super::fts_pushdown::pushdown(reader, b).map(|_| None),
+        };
+        let Some(pushed) = super::fts_pushdown::pushdown(reader, b)? else {
+            return Ok(None);
+        };
+        return run(reader, &name, pushed).map(Some);
+    }
+    let Some(BoundFrom::Table { def, .. }) = &b.from else {
         return Ok(None);
     };
-    if !select.joins.is_empty() || from.subquery.is_some() {
+    if !b.joins.is_empty() || !super::json_pushdown::bound_has_json_extract(b) {
         return Ok(None);
     }
-    let pushed = if super::fts_pushdown::select_has_fts_expr(select) {
-        super::fts_pushdown::pushdown(reader, select)?
-    } else if super::json_pushdown::select_has_json_extract(select) {
-        super::json_pushdown::pushdown(reader, select)?
-    } else {
-        None
-    };
-    let Some(pushed) = pushed else {
+    let name = def.name.clone();
+    let Some(pushed) = super::json_pushdown::pushdown(reader, b)? else {
         return Ok(None);
     };
+    run(reader, &name, pushed).map(Some)
+}
+
+/// Runs `pushed` with its table registered as `name`.
+fn run<R: Reader>(reader: &R, name: &str, pushed: Pushed<'_, R>) -> Result<ResultSet> {
     super::record_analyze_plan(pushed.plan_line.clone());
     if pushed.rows_final
         && let Some(rs) = project_final(reader, &pushed)?
     {
         super::record_last_plan(pushed.plan_line);
-        return Ok(Some(rs));
+        return Ok(rs);
     }
+    let plan_line = pushed.plan_line;
     let mut vr = VirtualReader::new(reader);
-    vr.register_lazy(&from.name, pushed.def, pushed.source)?;
-    let rs = super::exec_select_typed(&vr, &pushed.select)?;
-    super::record_last_plan(pushed.plan_line);
-    Ok(Some(rs))
+    vr.register_lazy(name, pushed.def, pushed.source)?;
+    let rs = match pushed.stmt {
+        PushedStmt::Bound(mut b) => {
+            let id = vr.table_id(name)?;
+            let vdef = vr.table_def(id)?;
+            if let Some(BoundFrom::Table { table_id, def, .. }) = &mut b.from {
+                *table_id = id;
+                *def = vdef;
+            }
+            super::exec_bound_unpushed(&vr, &b)?
+        }
+    };
+    super::record_last_plan(plan_line);
+    Ok(rs)
 }
 
 /// The result of a pushdown whose rows are final (`Pushed::rows_final`) when the statement left
 /// over them projects plain columns only: the rows are read and projected, with no statement to
 /// bind, plan or order again. `None` for any other statement.
 fn project_final<R: Reader>(reader: &R, pushed: &Pushed<'_, R>) -> Result<Option<ResultSet>> {
-    let s = &pushed.select;
-    if s.filter.is_some()
-        || s.distinct
-        || !s.group_by.is_empty()
-        || s.having.is_some()
-        || !s.unions.is_empty()
-        || !s.ctes.is_empty()
-        || s.offset.is_some_and(|o| o > 0)
-        || s.limit_expr.is_some()
-        || s.offset_expr.is_some()
+    let PushedStmt::Bound(b) = &pushed.stmt;
+    if b.filter.is_some()
+        || b.distinct
+        || !b.group_by.is_empty()
+        || b.having.is_some()
+        || !b.unions.is_empty()
+        || !b.ctes.is_empty()
+        || b.offset.is_some_and(|o| o > 0)
+        || b.limit_expr.is_some()
+        || b.offset_expr.is_some()
+        || b.is_aggregate()
     {
         return Ok(None);
     }
-    let def = &pushed.def;
-    let qualifier = s.from.as_ref().map(|f| f.qualifier());
-    let mut meta = Vec::with_capacity(s.items.len());
-    let mut cids = Vec::with_capacity(s.items.len());
-    for (i, item) in s.items.iter().enumerate() {
-        let SelectItem::Column { col, .. } = item else {
+    let mut meta = Vec::with_capacity(b.projections.len());
+    let mut cids = Vec::with_capacity(b.projections.len());
+    for p in &b.projections {
+        let TypedExpr::Column(c) = &p.expr else {
             return Ok(None);
         };
-        if col.table.is_some() && col.table != qualifier {
+        if c.depth != 0 {
             return Ok(None);
         }
-        let Some(cid) = def.live_column_named(&col.column) else {
+        let Some((cid, def)) = pushed.def.live_columns().nth(c.slot.0) else {
             return Ok(None);
         };
-        meta.push((
-            super::expr_eval::select_item_name(item, i),
-            def.columns[cid.index()].data_type,
-        ));
+        meta.push((p.name.clone(), def.data_type));
         cids.push(cid);
     }
-    let mut read = cids.clone();
+    read_final(reader, pushed, meta, &cids, b.limit)
+}
+
+/// Reads columns `cids` of `pushed`'s rows (at most `limit`) as a result with columns `meta`.
+fn read_final<R: Reader>(
+    reader: &R,
+    pushed: &Pushed<'_, R>,
+    meta: Vec<(String, DataType)>,
+    cids: &[ColumnId],
+    limit: Option<usize>,
+) -> Result<Option<ResultSet>> {
+    let mut read = cids.to_vec();
     read.sort_unstable();
     read.dedup();
     let at: Vec<usize> = cids
         .iter()
         .map(|c| read.binary_search(c).expect("read holds every column"))
         .collect();
-    let limit = s.limit.unwrap_or(usize::MAX);
+    let limit = limit.unwrap_or(usize::MAX);
     let mut rows: Vec<Vec<rizzdb_core::Value>> = Vec::new();
     for batch in pushed.source.open(reader, read)? {
         let batch = batch?;
@@ -128,10 +168,6 @@ pub(super) fn computed_name(i: usize) -> String {
     format!("\u{1}{i}")
 }
 
-fn is_computed(col: &ColRef) -> bool {
-    col.column.starts_with('\u{1}')
-}
-
 /// `def` with `computed` appended as nullable columns.
 pub(super) fn overlay_def(def: &TableDef, computed: &[DataType]) -> TableDef {
     let mut def = def.clone();
@@ -145,90 +181,86 @@ pub(super) fn overlay_def(def: &TableDef, computed: &[DataType]) -> TableDef {
     def
 }
 
-/// A reference to computed column `i` of the table named `qualifier`.
-pub(super) fn computed_ref(qualifier: &str, i: usize) -> SqlExpr {
-    SqlExpr::Column(ColRef {
-        table: Some(qualifier.to_owned()),
-        column: computed_name(i),
+/// A reference to computed column `i` of `b`'s table `def`: the input slot after the table's
+/// live columns.
+pub(super) fn computed_column(
+    b: &BoundSelect,
+    def: &TableDef,
+    i: usize,
+    data_type: DataType,
+) -> TypedExpr {
+    TypedExpr::Column(ColumnBinding {
+        scope: b.input_scope.scope_id,
+        slot: SlotId(def.live_columns().count() + i),
+        depth: 0,
+        data_type,
     })
 }
 
-/// `select` over the pushdown's table: `subst` replaces each pushed expression (by a computed
-/// column or a constant), wildcards list the table's live columns, and `filter` is the part of
+/// The constant `v` of type `data_type`.
+pub(super) fn literal(v: Value, data_type: DataType) -> TypedExpr {
+    TypedExpr::Literal(v, ExprType::Known(data_type))
+}
+
+/// `b` over the pushdown's table: `subst` replaces each pushed expression (by a computed column
+/// or a constant), the input scope gains the computed columns, and `filter` is the part of
 /// `WHERE` the pushdown left.
-pub(super) fn rewrite_select(
-    select: &SelectStmt,
+pub(super) fn rewrite_bound(
+    b: &BoundSelect,
     def: &TableDef,
-    qualifier: &str,
-    filter: Option<&SqlExpr>,
-    subst: &mut dyn FnMut(&SqlExpr) -> Result<Option<SqlExpr>>,
-) -> Result<SelectStmt> {
-    let mut out = select.clone();
-    let mut items = Vec::with_capacity(select.items.len());
-    for (i, item) in select.items.iter().enumerate() {
-        match item {
-            SelectItem::Wildcard => items.extend(live_columns(def, qualifier)),
-            SelectItem::QualifiedWildcard(q) if q == qualifier => {
-                items.extend(live_columns(def, qualifier));
-            }
-            SelectItem::Expr { expr, alias } => match rewrite_expr(expr, subst)? {
-                // A pushed call alone is a column of the scan, under the call's output name.
-                SqlExpr::Column(ref col) if is_computed(col) => items.push(SelectItem::Column {
-                    col: col.clone(),
-                    alias: Some(super::expr_eval::select_item_name(item, i)),
-                }),
-                expr => items.push(SelectItem::Expr {
-                    expr,
-                    alias: alias.clone(),
-                }),
-            },
-            other => items.push(other.clone()),
-        }
+    computed: &[DataType],
+    filter: Option<&TypedExpr>,
+    subst: &mut dyn FnMut(&TypedExpr) -> Result<Option<TypedExpr>>,
+) -> Result<BoundSelect> {
+    let live = def.live_columns().count();
+    if b.input_scope.entries.len() != live {
+        return Err(Error::InvalidQuery {
+            message: "internal error: a pushdown's input scope is not its table".into(),
+        });
     }
-    out.items = items;
-    out.filter = filter.map(|f| rewrite_expr(f, subst)).transpose()?;
+    let qualifier = match &b.from {
+        Some(BoundFrom::Table { qualifier, .. }) => Some(qualifier.clone()),
+        _ => None,
+    };
+    let mut out = b.clone();
+    for p in &mut out.projections {
+        rewrite_typed(&mut p.expr, subst)?;
+    }
+    out.filter = filter.cloned();
+    if let Some(f) = &mut out.filter {
+        rewrite_typed(f, subst)?;
+    }
     for g in &mut out.group_by {
-        *g = rewrite_expr(g, subst)?;
+        rewrite_typed(g, subst)?;
     }
-    if let Some(h) = &out.having {
-        out.having = Some(rewrite_expr(h, subst)?);
+    if let Some(h) = &mut out.having {
+        rewrite_typed(h, subst)?;
     }
     for o in &mut out.order_by {
-        if let OrderTarget::Expr(e) = &o.target {
-            o.target = match rewrite_expr(e, subst)? {
-                SqlExpr::Column(ref col) if is_computed(col) => OrderTarget::Col(col.clone()),
-                e => OrderTarget::Expr(e),
-            };
+        if let BoundOrderTarget::Expr(e) = &mut o.target {
+            rewrite_typed(e, subst)?;
         }
+    }
+    for (i, &data_type) in computed.iter().enumerate() {
+        out.input_scope.entries.push(ScopeEntry {
+            qualifier: qualifier.clone(),
+            name: computed_name(i),
+            binding: ColumnBinding {
+                scope: b.input_scope.scope_id,
+                slot: SlotId(live + i),
+                depth: 0,
+                data_type,
+            },
+            // scope: a computed column of the scanned table, never a join's.
+            natural_shadow: false,
+        });
     }
     Ok(out)
 }
 
-fn live_columns<'d>(
-    def: &'d TableDef,
-    qualifier: &'d str,
-) -> impl Iterator<Item = SelectItem> + 'd {
-    def.live_columns().map(move |(_, c)| SelectItem::Column {
-        col: ColRef {
-            table: Some(qualifier.to_owned()),
-            column: c.name.clone(),
-        },
-        alias: None,
-    })
-}
-
-fn rewrite_expr(
-    expr: &SqlExpr,
-    subst: &mut dyn FnMut(&SqlExpr) -> Result<Option<SqlExpr>>,
-) -> Result<SqlExpr> {
-    let mut e = expr.clone();
-    rewrite_in_place(&mut e, subst)?;
-    Ok(e)
-}
-
-fn rewrite_in_place(
-    e: &mut SqlExpr,
-    subst: &mut dyn FnMut(&SqlExpr) -> Result<Option<SqlExpr>>,
+fn rewrite_typed(
+    e: &mut TypedExpr,
+    subst: &mut dyn FnMut(&TypedExpr) -> Result<Option<TypedExpr>>,
 ) -> Result<()> {
     if let Some(r) = subst(e)? {
         *e = r;
@@ -237,55 +269,75 @@ fn rewrite_in_place(
     let mut res = Ok(());
     e.for_each_child_mut(|c| {
         if res.is_ok() {
-            res = rewrite_in_place(c, subst);
+            res = rewrite_typed(c, subst);
         }
     });
     res
 }
 
-/// The live columns of `def` that `select` names (as `qualifier.c` or `c`), in column order.
-pub(super) fn referenced_columns(
-    select: &SelectStmt,
-    def: &TableDef,
-    qualifier: &str,
-) -> Vec<ColumnId> {
+/// The live columns of `def` that `b` reads at depth 0 (its computed columns excluded), in
+/// column order.
+pub(super) fn bound_referenced_columns(b: &BoundSelect, def: &TableDef) -> Vec<ColumnId> {
+    let live: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
     let mut out = BTreeSet::new();
-    let mut col = |c: &ColRef| {
-        if c.table.as_deref().is_none_or(|t| t == qualifier)
-            && let Some(id) = def.live_column_named(&c.column)
+    fn walk(e: &TypedExpr, depth: u16, f: &mut dyn FnMut(&ColumnBinding, u16)) {
+        if let TypedExpr::Column(c) = e {
+            f(c, depth);
+        }
+        e.for_each_child(|c| walk(c, depth, f));
+    }
+    if statement_has_subquery(b) {
+        // A subquery may read any column of the table as an outer reference.
+        return live;
+    }
+    let mut col = |c: &ColumnBinding, _: u16| {
+        if c.depth == 0
+            && c.scope == b.input_scope.scope_id
+            && let Some(&id) = live.get(c.slot.0)
         {
             out.insert(id);
         }
     };
-    fn walk(e: &SqlExpr, col: &mut dyn FnMut(&ColRef)) {
-        if let SqlExpr::Column(c) = e {
-            col(c);
-        }
-        e.for_each_child(|c| walk(c, col));
+    for p in &b.projections {
+        walk(&p.expr, 0, &mut col);
     }
-    for item in &select.items {
-        match item {
-            SelectItem::Column { col: c, .. } | SelectItem::Agg { col: Some(c), .. } => col(c),
-            SelectItem::Expr { expr, .. } => walk(expr, &mut col),
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) | SelectItem::Agg { .. } => {}
-        }
+    for e in b.filter.iter().chain(&b.group_by).chain(b.having.iter()) {
+        walk(e, 0, &mut col);
     }
-    for e in select
-        .filter
-        .iter()
-        .chain(&select.group_by)
-        .chain(select.having.iter())
-    {
-        walk(e, &mut col);
-    }
-    for o in &select.order_by {
-        match &o.target {
-            OrderTarget::Col(c) | OrderTarget::Agg { col: Some(c), .. } => col(c),
-            OrderTarget::Expr(e) => walk(e, &mut col),
-            OrderTarget::Ordinal(_) | OrderTarget::Agg { .. } => {}
+    for o in &b.order_by {
+        if let BoundOrderTarget::Expr(e) = &o.target {
+            walk(e, 0, &mut col);
         }
     }
     out.into_iter().collect()
+}
+
+/// Whether any clause of `b` holds a subquery.
+fn statement_has_subquery(b: &BoundSelect) -> bool {
+    fn has(e: &TypedExpr) -> bool {
+        if matches!(
+            e,
+            TypedExpr::Exists { .. }
+                | TypedExpr::InSubquery { .. }
+                | TypedExpr::ScalarSubquery { .. }
+                | TypedExpr::ArraySubquery { .. }
+        ) {
+            return true;
+        }
+        let mut found = false;
+        e.for_each_child(|c| found = found || has(c));
+        found
+    }
+    b.projections.iter().any(|p| has(&p.expr))
+        || b.filter
+            .iter()
+            .chain(&b.group_by)
+            .chain(b.having.iter())
+            .any(has)
+        || b.order_by.iter().any(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => has(e),
+            BoundOrderTarget::OutputSlot(_) => false,
+        })
 }
 
 /// Where each of `requested` sits in a batch laid out as `base` then the computed columns

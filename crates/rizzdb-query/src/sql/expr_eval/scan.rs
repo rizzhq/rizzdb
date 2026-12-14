@@ -1,6 +1,6 @@
 //! Computed scan, join, JSON pushdown, sort, distinct, and post-op execution (`ADR-0062`).
 
-use super::super::parser::{ColRef, SelectItem, SelectStmt, SqlExpr};
+use super::super::parser::{ColRef, SqlExpr};
 use super::agg::exec_agg_with_exprs;
 use super::*;
 use crate::reader::Reader;
@@ -30,28 +30,29 @@ pub(crate) fn exec_select_with_exprs(
 /// requires aggregation, JSON subcolumn pushdown, or row-level fallback.
 pub(crate) fn try_stream_select_with_exprs(
     reader: &impl Reader,
-    select: &SelectStmt,
     bound: &rizzdb_sql::BoundSelect,
     sink: &mut impl FnMut(super::super::StreamItem<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
-    if select.from.is_none() || !select.joins.is_empty() || select.distinct {
+    if bound.from.is_none() || !bound.joins.is_empty() || bound.distinct {
         return Ok(None);
     }
     if bound.is_aggregate() || !bound.order_by.is_empty() {
         return Ok(None);
     }
-    if super::super::fts_pushdown::select_has_fts_expr(select) {
+    if super::super::fts_pushdown::bound_has_fts(bound) {
         return Ok(None);
     }
-    if matches!(
-        crate::plan::optimizer::optimize_sql_physical(
-            reader,
-            select,
-            crate::plan::optimizer::OptimizeTarget::JsonScan,
-            false,
-        )?,
-        crate::plan::optimizer::SqlPhysicalPlan::JsonBitmapScan { .. }
-    ) {
+    if super::super::json_pushdown::bound_has_json_extract(bound)
+        && matches!(
+            crate::plan::optimizer::optimize_sql_physical(
+                reader,
+                bound,
+                crate::plan::optimizer::OptimizeTarget::JsonScan,
+                false,
+            )?,
+            crate::plan::optimizer::SqlPhysicalPlan::JsonBitmapScan { .. }
+        )
+    {
         return Ok(None);
     }
 
@@ -159,18 +160,6 @@ pub(crate) fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
                 collect_expr_cols(a, out);
             }
         }
-    }
-}
-
-pub(crate) fn select_item_name(item: &SelectItem, idx: usize) -> String {
-    match item {
-        SelectItem::Wildcard => "*".to_owned(),
-        SelectItem::QualifiedWildcard(q) => format!("{q}.*"),
-        SelectItem::Column { col, alias } => alias.clone().unwrap_or_else(|| col.column.clone()),
-        SelectItem::Agg { func, col, alias } => alias
-            .clone()
-            .unwrap_or_else(|| func.output_name(col.as_ref().map(|c| c.column.as_str()))),
-        SelectItem::Expr { alias, .. } => alias.clone().unwrap_or_else(|| format!("expr_{idx}")),
     }
 }
 
