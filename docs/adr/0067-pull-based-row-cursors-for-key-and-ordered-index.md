@@ -1,0 +1,52 @@
+---
+id: ADR-0067
+title: "Pull-based row cursors for key and ordered-index ranges"
+status: accepted
+created: 2026-12-14
+issues: [ISS-4gts]
+---
+
+# ADR-0067 — Pull-based row cursors for key and ordered-index ranges
+
+## Context
+
+The `Txn` range reads (`scan_range*`, `index_range*`) returned a whole range as one `Vec` or
+`Batch`. Every caller in `rizzdb-query` had to chunk, meter and cancel-check around them, and
+each caller that did not was a P0 (an allocation the query memory pool never saw, a loop that
+ignored cancellation). The executor also needs its batches in ascending `RowId` order (float
+aggregates depend on row order), which a key-ordered stream would not give.
+
+## Decision
+
+- `rizzdb_txn::RowCursor` is the pull-based read of a range. Opening it
+  (`Txn::scan_range_cursor`, `Txn::index_ranges_cursor`) reads the range's overlaid entries
+  (key or index tree with the write set merged) and keeps only `RowId` and own row images,
+  sorted by `RowId`, charged to the query memory pool for the cursor's life.
+  `RowCursor::next_batch` polls cancellation and fetches the committed rows of the next
+  entries by one projected `multi_get` under the read guard, merging own images. A primary-key
+  range with no own write to the table and no `First`/`Last` keep reads row ids only (the
+  storage's fused key walk with an empty projection), without materializing the keys.
+- A batch holds at most `stream_batch_rows` rows and, once the row width is known from earlier
+  batches, about 256 KiB (the first batch takes 256 rows). Rows stored by `RowId` make the
+  sorted fetch the natural order; no key-order merge is needed.
+- `index_ranges_cursor` takes several ranges and a `shared_limit` flag, so `IN` lists with a
+  `First`/`Last` keep count their limit across ranges in one place.
+- `scan_range_keep_columns` and `index_range_keep_columns` are the cursor collected into one
+  batch (`RowCursor::collect_batch`, metered as it grows). The `Reader` trait exposes the
+  cursors as `scan_range_stream` / `index_ranges_stream` (`Batches`), and the executor's
+  `Scan::RowRange`, `Scan::OrderedIndex` and `Scan::OrderedIndexIn` (outside the filter-limit
+  pushdowns, which stop early on their own) read them as `Input::Stream`.
+
+## Alternatives considered
+
+- **Stream in key order:** the executor would have to merge or re-sort to keep `RowId` order,
+  holding the range again.
+- **A fixed row count per batch:** wide rows (hundreds of bytes of text) made one batch alone
+  exceed small pools; a byte target adapts.
+
+## Consequences
+
+The entries of a range (16 bytes each, plus own images) are still held while it is read; a
+range of hundreds of millions of rows needs a key-chunked cursor (per-chunk sort would break
+`RowId` order across chunks). Callers outside `rizzdb-txn` that still call the whole-range
+reads are the targets of the deny lint that follows.

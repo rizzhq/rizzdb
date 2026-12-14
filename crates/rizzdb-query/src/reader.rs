@@ -154,6 +154,22 @@ pub trait Reader {
             columns: out,
         })
     }
+    /// [`Reader::scan_range_keep_columns`] as batches in ascending `RowId` order, each bounded
+    /// where the reader streams (`Txn::scan_range_cursor`). Default: the one batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::scan_range_keep_columns`].
+    fn scan_range_stream<'r>(
+        &'r self,
+        t: TableId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &'r [ColumnId],
+    ) -> Result<Batches<'r>> {
+        let batch = self.scan_range_keep_columns(t, range, keep, columns)?;
+        Ok(Box::new(std::iter::once(Ok(batch))))
+    }
     /// Chunked early-stopping primary-key range scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::scan_range_filter_limit`). Default: falls back to `scan_range` and filters
     /// in memory.
@@ -316,6 +332,78 @@ pub trait Reader {
             row_ids,
             columns: out,
         })
+    }
+    /// The rows of ordered index `i`'s entries in `ranges` that `keep` keeps (counted across
+    /// the ranges with `shared_limit`), as batches in ascending `RowId` order, each bounded
+    /// where the reader streams (`Txn::index_ranges_cursor`). Default: the ranges read by
+    /// [`Reader::index_range_keep_columns`], gathered under the query's pool into one batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::index_range_keep_columns`].
+    fn index_ranges_stream<'r>(
+        &'r self,
+        t: TableId,
+        i: IndexId,
+        ranges: &[KeyRange],
+        keep: &rizzdb_txn::IndexKeep,
+        shared_limit: bool,
+        columns: &'r [ColumnId],
+    ) -> Result<Batches<'r>> {
+        use rizzdb_txn::IndexKeep;
+        let limit = match keep {
+            IndexKeep::First { n, .. } | IndexKeep::Last { n, .. } => Some(*n),
+            IndexKeep::All => None,
+        };
+        let mut combined: Option<Batch> = None;
+        let mut gathered = crate::budget::ExecCtx::current().budget_guard();
+        let mut total = 0usize;
+        for range in ranges {
+            crate::budget::check_cancel()?;
+            if range.is_empty() {
+                continue;
+            }
+            let range_keep = match (keep, limit) {
+                (IndexKeep::First { tie, .. }, Some(n)) if shared_limit => {
+                    if total >= n {
+                        break;
+                    }
+                    IndexKeep::First {
+                        n: n - total,
+                        tie: tie.clone(),
+                    }
+                }
+                (IndexKeep::Last { tie, .. }, Some(n)) if shared_limit => {
+                    if total >= n {
+                        break;
+                    }
+                    IndexKeep::Last {
+                        n: n - total,
+                        tie: tie.clone(),
+                    }
+                }
+                _ => keep.clone(),
+            };
+            let batch = self.index_range_keep_columns(t, i, range, &range_keep, columns)?;
+            total += batch.row_ids.len();
+            if batch.row_ids.is_empty() {
+                continue;
+            }
+            gathered.reserve(crate::budget::batch_bytes(&batch))?;
+            match &mut combined {
+                None => combined = Some(batch),
+                Some(dst) => {
+                    let n = batch.row_ids.len();
+                    dst.row_ids.extend_from_slice(&batch.row_ids);
+                    for (dc, sc) in dst.columns.iter_mut().zip(&batch.columns) {
+                        dc.append(sc, 0..n);
+                    }
+                }
+            }
+        }
+        Ok(Box::new(
+            combined.map(|b| Ok(crate::exec::by_row_id(b))).into_iter(),
+        ))
     }
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::index_range_filter_limit`). Default: falls back to `index_range_keep`
@@ -950,6 +1038,20 @@ impl Reader for Txn<'_> {
         profile::count(Counter::ScanRows, batch.len() as u64);
         Ok(batch)
     }
+    fn scan_range_stream<'r>(
+        &'r self,
+        t: TableId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &'r [ColumnId],
+    ) -> Result<Batches<'r>> {
+        let cursor = profile::timed(Phase::Scan, || {
+            Txn::scan_range_cursor(self, t, range, keep, columns)
+        })?;
+        profile::count(Counter::RowsFetched, cursor.len() as u64);
+        profile::count(Counter::ScanRows, cursor.len() as u64);
+        Ok(Box::new(cursor))
+    }
     fn scan_range_filter_limit(
         &self,
         t: TableId,
@@ -1066,6 +1168,23 @@ impl Reader for Txn<'_> {
             profile::count(Counter::RowsFetched, batch.len() as u64);
         }
         Ok(batch)
+    }
+    fn index_ranges_stream<'r>(
+        &'r self,
+        _t: TableId,
+        i: IndexId,
+        ranges: &[KeyRange],
+        keep: &rizzdb_txn::IndexKeep,
+        shared_limit: bool,
+        columns: &'r [ColumnId],
+    ) -> Result<Batches<'r>> {
+        let cursor = profile::timed(Phase::OrderedRead, || {
+            Txn::index_ranges_cursor(self, i, ranges, keep, shared_limit, columns)
+        })?;
+        if !columns.is_empty() {
+            profile::count(Counter::RowsFetched, cursor.len() as u64);
+        }
+        Ok(Box::new(cursor))
     }
     fn index_range_filter_limit(
         &self,

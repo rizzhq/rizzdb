@@ -397,7 +397,9 @@ flowchart TD
   OOMing. Statement timeouts and client disconnects propagate through a thread-local
   `check_query_cancel()` hook polled across scans, filters, joins, and codecs. Buffers that
   `rizzdb-txn` fills for a whole key or index range are charged to the running query's pool
-  through `rizzdb_core::ReadBudget` (refunded when the read returns).
+  through `rizzdb_core::ReadBudget` (refunded when the read returns). Primary-key and
+  ordered-index ranges stream to the executor as bounded `RowId`-ordered batches through
+  `rizzdb_txn::RowCursor` ([ADR-0067](adr/0067-pull-based-row-cursors-for-key-and-ordered-index.md)).
 - **Virtual system catalogs ([ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md)):**
   `pg_catalog.*` and `information_schema.*` tables are synthesized on demand from the active MVCC
   catalog snapshot so PostgreSQL clients and ORMs (`psql`, `psycopg`, `sqlx`, SQLAlchemy, Drizzle)

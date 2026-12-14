@@ -29,3 +29,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-14 (ISS-4gts): The MS-0029 rizzdb-sqlbench schema, data generator and plan are not in the repo, so the MS-0032 same-host A/B had to recreate an equivalent 50k-row items suite by hand; store the bench suites (schema/after/plan/generator) used by milestone perf criteria under a tracked path (e.g. crates/rizzdb-bench/suites/) so the closeout A/B reruns exactly the same queries.

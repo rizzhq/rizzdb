@@ -262,3 +262,113 @@ fn an_index_walk_whose_tie_group_outgrows_the_pool_falls_back() {
         assert_eq!(HELD.with(Cell::get), 0, "{name}: refunded on fallback");
     }
 }
+
+/// A range cursor returns the rows of the whole read (the write set overlaid: an updated,
+/// a deleted and an inserted row) a bounded batch at a time, in ascending `RowId` order across
+/// batches, for a primary-key range and an ordered-index range; while it is read the pool
+/// holds about one batch beside the kept entries, not the range, and it stops at the next
+/// batch once the query is cancelled.
+#[test]
+fn range_cursors_stream_bounded_batches_in_row_id_order() {
+    rizzdb_core::query_memory::install_query_memory_hooks(rizzdb_core::QueryMemoryHooks {
+        reserve,
+        try_reserve,
+        release,
+    });
+    for (name, storage, column) in cases() {
+        let (e, t, ix) = engine("items", storage, column);
+        let mut tx = e.begin();
+        let rows = tx.scan(t).unwrap();
+        let id_of = |k: i64| {
+            rows.iter()
+                .find(|(_, r)| r.values()[0] == Value::Int64(k))
+                .map(|(id, _)| *id)
+                .unwrap()
+        };
+        let wide = "u".repeat(300);
+        tx.update(
+            t,
+            id_of(6),
+            Row::new(vec![Value::Int64(6), Value::Int64(0), Value::text(&wide)]),
+        )
+        .unwrap();
+        tx.delete(t, id_of(8)).unwrap();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(ROWS + 2),
+                Value::Int64(0),
+                Value::text("n"),
+            ]),
+        )
+        .unwrap();
+        let all = IndexKeep::All;
+        type Open = for<'a> fn(&'a Txn<'a>, TableId, IndexId) -> Result<rizzdb_txn::RowCursor<'a>>;
+        let opens: [(&str, Open); 2] = [
+            ("scan_range_cursor", |tx, t, _| {
+                tx.scan_range_cursor(t, &KeyRange::all(), &IndexKeep::All, &COLS)
+            }),
+            ("index_ranges_cursor", |tx, _, ix| {
+                tx.index_ranges_cursor(ix, &[KeyRange::all()], &IndexKeep::All, false, &COLS)
+            }),
+        ];
+        for (read, open) in opens {
+            PEAK.with(|p| p.set(0));
+            let whole = match read {
+                "scan_range_cursor" => tx.scan_range_keep_columns(t, &KeyRange::all(), &all, &COLS),
+                _ => tx.index_range_keep_columns(ix, &KeyRange::all(), &all, &COLS),
+            }
+            .unwrap();
+            assert_eq!(whole.len(), usize::try_from(ROWS).unwrap(), "{name} {read}");
+            let whole_peak = PEAK.with(Cell::get);
+            CAP.with(|c| c.set(usize::MAX));
+            PEAK.with(|p| p.set(0));
+            let cursor = open(&tx, t, ix).unwrap();
+            let (mut ids, mut pads, mut batches) = (Vec::new(), Vec::new(), 0);
+            for batch in cursor {
+                let batch = batch.unwrap();
+                batches += 1;
+                assert!(batch.len() <= 8_192, "{name} {read}: a batch is bounded");
+                ids.extend_from_slice(&batch.row_ids);
+                for r in 0..batch.len() {
+                    pads.push(batch.columns[1].get(r));
+                }
+            }
+            assert_eq!(
+                HELD.with(Cell::get),
+                0,
+                "{name} {read}: refunded when dropped"
+            );
+            assert!(
+                batches > 1,
+                "{name} {read}: {ROWS} rows of ~150 bytes take batches"
+            );
+            assert!(
+                ids.windows(2).all(|w| w[0] < w[1]),
+                "{name} {read}: ascending RowId across batches"
+            );
+            assert_eq!(ids, whole.row_ids, "{name} {read}: the whole read's rows");
+            let at = whole.row_ids.iter().position(|id| *id == id_of(6)).unwrap();
+            assert_eq!(pads[at], Value::text(&wide), "{name} {read}: own update");
+            assert!(!ids.contains(&id_of(8)), "{name} {read}: own delete");
+            // About a batch (256 KiB) beside the kept entries (16 bytes each), below what the
+            // whole read holds.
+            let peak = PEAK.with(Cell::get);
+            assert!(
+                peak < whole_peak && peak <= 320 * 1024,
+                "{name} {read}: peak {peak}, the whole read's {whole_peak}"
+            );
+            // Cancelled after the first batch: the next one fails.
+            let mut cursor = open(&tx, t, ix).unwrap();
+            assert!(cursor.next_batch().unwrap().is_some());
+            POLLS_LEFT.with(|p| p.set(0));
+            let prev = rizzdb_core::set_query_cancel_hook(Some(cancel_after_polls));
+            let out = cursor.next_batch();
+            rizzdb_core::set_query_cancel_hook(prev);
+            assert!(
+                matches!(out, Err(Error::QueryCancelled { .. })),
+                "{name} {read}: {out:?}"
+            );
+        }
+    }
+}

@@ -1220,42 +1220,83 @@ impl<'e> Txn<'e> {
         keep: &crate::IndexKeep,
         columns: &[ColumnId],
     ) -> Result<Batch> {
+        self.scan_range_cursor(t, range, keep, columns)?
+            .collect_batch()
+    }
+
+    /// [`Txn::scan_range_keep_columns`] as a [`crate::RowCursor`]: the kept entries are read
+    /// now, their rows a bounded batch at a time, in `RowId` order.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`, `SnapshotTooOld`, `MemoryBudgetExceeded`,
+    /// `Cancelled`, or a storage read error.
+    pub fn scan_range_cursor<'t>(
+        &'t self,
+        t: TableId,
+        range: &KeyRange,
+        keep: &crate::IndexKeep,
+        columns: &[ColumnId],
+    ) -> Result<crate::RowCursor<'t>> {
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
             crate::chunked::column_positions(&def, columns, &[])?;
-            let read = self.key_keep_read_unguarded(t, &def, &*authority.reader, range, keep)?;
-            if columns.is_empty() {
-                let mut row_ids: Vec<RowId> = read.into_iter().map(|(_, id, _)| id).collect();
-                row_ids.sort_unstable();
-                return Ok(Batch {
-                    row_ids,
-                    columns: Vec::new(),
-                });
-            }
-            let mut own: Vec<(RowId, &Row)> = read
-                .iter()
-                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
-                .collect();
-            own.sort_unstable_by_key(|(id, _)| *id);
-            let mut ids: Vec<RowId> = read
-                .iter()
-                .filter(|(_, _, row)| row.is_none())
-                .map(|(_, id, _)| *id)
-                .collect();
-            ids.sort_unstable();
-            let committed = if ids.is_empty() {
-                Batch {
-                    row_ids: Vec::new(),
-                    columns: columns
-                        .iter()
-                        .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
-                        .collect(),
-                }
+            let entries = if matches!(keep, crate::IndexKeep::All) && !self.wrote_table(t) {
+                // No own entry to merge: the row ids alone, without the keys.
+                self.key_range_ids_unguarded(&def, &*authority.reader, range)?
+                    .into_iter()
+                    .map(|id| (id, None))
+                    .collect()
             } else {
-                self.fetch_from_store(&*authority.reader, &def, &ids, columns)?
+                let read =
+                    self.key_keep_read_unguarded(t, &def, &*authority.reader, range, keep)?;
+                let mut budget = rizzdb_core::ReadBudget::new();
+                budget.grow(crate::chunked::key_entries_bytes(&read))?;
+                read.into_iter().map(|(_, id, own)| (id, own)).collect()
             };
-            Ok(crate::index::merge_batch(committed, &own, &def, columns))
+            crate::RowCursor::open(self, t, def, columns, entries)
         })
+    }
+
+    /// Whether this transaction wrote a row of table `t`.
+    fn wrote_table(&self, t: TableId) -> bool {
+        self.writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t)
+    }
+
+    /// The committed row ids of a primary-key range at the snapshot, in key order, read in
+    /// work-batch chunks that poll cancellation and are charged to the query memory pool.
+    fn key_range_ids_unguarded(
+        &self,
+        def: &rizzdb_core::TableDef,
+        authority: &dyn TableReader,
+        range: &KeyRange,
+    ) -> Result<Vec<RowId>> {
+        require_pk(def)?;
+        let mut ids = Vec::new();
+        if range.is_empty() {
+            return Ok(ids);
+        }
+        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut cursor = authority.key_range(
+            self.snapshot.read_ts,
+            range,
+            crate::table::Projection::Columns { def, columns: &[] },
+        )?;
+        loop {
+            rizzdb_core::check_query_cancel()?;
+            let chunk = cursor.next_chunk(self.engine.work_batch())?;
+            let crate::table::Fetched::Columns(b) = chunk.fetched else {
+                unreachable!("a columns projection gives columns")
+            };
+            budget.grow(b.row_ids.len() * std::mem::size_of::<RowId>())?;
+            ids.extend_from_slice(&b.row_ids);
+            if !chunk.more {
+                return Ok(ids);
+            }
+        }
     }
 
     /// Chunked early-stopping primary-key range scan with a row predicate and `ORDER BY … LIMIT`
