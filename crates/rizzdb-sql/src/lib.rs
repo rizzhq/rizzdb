@@ -27,8 +27,8 @@ pub use decorrelate::{
     try_decorrelate_filter, try_decorrelate_scalar_agg,
 };
 pub use describe::{
-    PreparedDescription, agg_output_type, describe_returning_items, describe_select_untyped_nulls,
-    describe_stmt, infer_expr_type_in_meta, rewrite_json_dot_paths,
+    PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
+    infer_expr_type_in_meta, rewrite_json_dot_paths,
 };
 pub use ir::{
     BindMode, BindScope, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget, BoundProjection,

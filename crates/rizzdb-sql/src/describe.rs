@@ -21,19 +21,6 @@ pub struct PreparedDescription {
 
 use crate::BindScope;
 
-/// The type of `r` in `scope` (the first match when it is ambiguous: describing does not
-/// report the ambiguity binding does).
-fn resolve_type(scope: &BindScope, r: &ColRef) -> Option<DataType> {
-    match scope.resolve_local(r) {
-        Ok(b) => b.map(|b| b.data_type),
-        Err(_) => scope
-            .entries
-            .iter()
-            .find(|e| e.name == r.column)
-            .map(|e| e.binding.data_type),
-    }
-}
-
 /// The namespace of table `name`'s live columns, qualified by `qualifier`.
 fn table_scope(reader: &impl CatalogLookup, name: &str, qualifier: String) -> Result<BindScope> {
     let tid = reader.table_id(name)?;
@@ -58,7 +45,33 @@ fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
     }
 }
 
+/// The output columns of `select` as its bound plan types them (`ADR-0068`): the one binder
+/// and coercion pass execution uses, so a description cannot drift from what runs.
+fn describe_select(
+    reader: &impl CatalogLookup,
+    select: &SelectStmt,
+    params: &mut [Option<DataType>],
+) -> Result<Vec<(String, DataType)>> {
+    let rewritten = rewrite_json_dot_paths(reader, select);
+    let select = rewritten.as_ref().unwrap_or(select);
+    let bound =
+        crate::coercion::bind_and_coerce_select(reader, select, crate::BindMode::Strict, params)?;
+    Ok(bound.output_schema)
+}
+
+/// Binds `expr` in `scope` (recording the parameter types it implies) and returns its type.
+fn bind_expr_type<C: CatalogLookup>(
+    reader: Option<&C>,
+    expr: &SqlExpr,
+    scope: &BindScope,
+    params: &mut [Option<DataType>],
+) -> Option<DataType> {
+    let bound = crate::ir::bind_expr_in_scope_permissive(reader, expr, scope, params);
+    crate::coercion::TypeCoercer::coerce_expr(bound).describe_data_type()
+}
+
 fn infer_update_expr_params(
+    reader: &impl CatalogLookup,
     expr: &SqlUpdateExpr,
     scope: &BindScope,
     expected: DataType,
@@ -70,43 +83,10 @@ fn infer_update_expr_params(
             if let SqlExpr::Param(idx) = e {
                 set_param(params, *idx, expected);
             } else {
-                infer_expr_params(e, scope, params);
+                bind_expr_type(Some(reader), e, scope, params);
             }
         }
     }
-}
-
-fn infer_expr_type(
-    expr: &SqlExpr,
-    scope: &BindScope,
-    params: &[Option<DataType>],
-) -> Option<DataType> {
-    let mut param_copy = params.to_vec();
-    let bound = crate::ir::bind_expr_in_scope_permissive(
-        None::<&crate::ir::EmptyCatalog>,
-        expr,
-        scope,
-        &mut param_copy,
-    );
-    let coerced = crate::coercion::TypeCoercer::coerce_expr(bound);
-    coerced.describe_data_type()
-}
-
-/// [`infer_expr_type`] with `reader` for the tables of the expression's subqueries (a scalar
-/// subquery types as its output column); falls back to the catalog-free inference when the
-/// expression does not bind with the catalog (a subquery over a CTE).
-fn infer_expr_type_in(
-    reader: &impl CatalogLookup,
-    expr: &SqlExpr,
-    scope: &BindScope,
-    params: &[Option<DataType>],
-) -> Option<DataType> {
-    let mut param_copy = params.to_vec();
-    let bound =
-        crate::ir::bind_expr_in_scope_permissive(Some(reader), expr, scope, &mut param_copy);
-    crate::coercion::TypeCoercer::coerce_expr(bound)
-        .describe_data_type()
-        .or_else(|| infer_expr_type(expr, scope, params))
 }
 
 /// Infers the output [`DataType`] of `expr` against a column schema + qualifier list via the
@@ -126,410 +106,6 @@ pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     crate::ir::agg_output_type(func, input)
 }
 
-fn infer_expr_params(expr: &SqlExpr, scope: &BindScope, params: &mut [Option<DataType>]) {
-    match expr {
-        SqlExpr::Cmp(_, a, b) | SqlExpr::BinOp(_, a, b) => {
-            infer_expr_params(a, scope, params);
-            infer_expr_params(b, scope, params);
-            match (a.as_ref(), b.as_ref()) {
-                (SqlExpr::Param(idx), other) | (other, SqlExpr::Param(idx)) => {
-                    if let Some(ty) = infer_expr_type(other, scope, params) {
-                        set_param(params, *idx, ty);
-                    }
-                }
-                _ => {}
-            }
-        }
-        SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-            infer_expr_params(a, scope, params);
-            infer_expr_params(b, scope, params);
-            if let SqlExpr::Param(idx) = a.as_ref() {
-                set_param(params, *idx, DataType::Bool);
-            }
-            if let SqlExpr::Param(idx) = b.as_ref() {
-                set_param(params, *idx, DataType::Bool);
-            }
-        }
-        SqlExpr::Not(a) => {
-            infer_expr_params(a, scope, params);
-            if let SqlExpr::Param(idx) = a.as_ref() {
-                set_param(params, *idx, DataType::Bool);
-            }
-        }
-        SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => {
-            infer_expr_params(a, scope, params);
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            infer_expr_params(expr, scope, params);
-            infer_expr_params(pattern, scope, params);
-            if let SqlExpr::Param(idx) = expr.as_ref() {
-                set_param(params, *idx, DataType::Text);
-            }
-            if let SqlExpr::Param(idx) = pattern.as_ref() {
-                set_param(params, *idx, DataType::Text);
-            }
-        }
-        SqlExpr::Agg { arg, .. } => {
-            if let Some(a) = arg {
-                infer_expr_params(a, scope, params);
-            }
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                infer_expr_params(op, scope, params);
-            }
-            let op_ty = operand
-                .as_deref()
-                .and_then(|o| infer_expr_type(o, scope, params));
-            for (w, t) in branches {
-                infer_expr_params(w, scope, params);
-                infer_expr_params(t, scope, params);
-                if let SqlExpr::Param(idx) = w {
-                    set_param(params, *idx, op_ty.unwrap_or(DataType::Bool));
-                }
-            }
-            if let Some(el) = else_expr {
-                infer_expr_params(el, scope, params);
-            }
-        }
-        SqlExpr::Func { name, args } => {
-            for a in args {
-                infer_expr_params(a, scope, params);
-            }
-            if matches!(
-                name.as_str(),
-                "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "LENGTH" | "CHAR_LENGTH"
-            ) {
-                for a in args {
-                    if let SqlExpr::Param(idx) = a {
-                        set_param(params, *idx, DataType::Text);
-                    }
-                }
-            }
-            if name == "POSITION" {
-                for a in args {
-                    if let SqlExpr::Param(idx) = a {
-                        set_param(params, *idx, DataType::Text);
-                    }
-                }
-            }
-            if matches!(name.as_str(), "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM")
-                && args.len() == 2
-            {
-                let lt = infer_expr_type(&args[0], scope, params);
-                let rt = infer_expr_type(&args[1], scope, params);
-                if let (SqlExpr::Param(idx), Some(dt)) = (&args[0], rt) {
-                    set_param(params, *idx, dt);
-                }
-                if let (SqlExpr::Param(idx), Some(dt)) = (&args[1], lt) {
-                    set_param(params, *idx, dt);
-                }
-            }
-            if matches!(
-                name.as_str(),
-                "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE"
-            ) && let Some(SqlExpr::Param(idx)) = args.first()
-            {
-                set_param(params, *idx, DataType::Bool);
-            }
-            if matches!(name.as_str(), "PG_BETWEEN" | "PG_IN_LIST") && args.len() >= 2 {
-                let target_dt = args.iter().find_map(|a| infer_expr_type(a, scope, params));
-                if let Some(dt) = target_dt {
-                    for a in args {
-                        if let SqlExpr::Param(idx) = a {
-                            set_param(params, *idx, dt);
-                        }
-                    }
-                }
-            }
-            if matches!(name.as_str(), "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST") && args.len() >= 3 {
-                let target_dt = args[1..]
-                    .iter()
-                    .find_map(|a| infer_expr_type(a, scope, params));
-                if let Some(dt) = target_dt {
-                    for a in &args[1..] {
-                        if let SqlExpr::Param(idx) = a {
-                            set_param(params, *idx, dt);
-                        }
-                    }
-                }
-            }
-            if matches!(
-                name.as_str(),
-                "JSON_EXTRACT"
-                    | "JSON_TEXT"
-                    | "JSON_FIELD"
-                    | "JSON_FIELD_TEXT"
-                    | "JSON_INT"
-                    | "JSON_FLOAT"
-                    | "JSON_BOOL"
-            ) {
-                if let Some(SqlExpr::Param(idx)) = args.first() {
-                    set_param(params, *idx, DataType::Json);
-                }
-                if let Some(SqlExpr::Param(idx)) = args.get(1) {
-                    set_param(params, *idx, DataType::Text);
-                }
-            }
-            if matches!(name.as_str(), "FTS_MATCH" | "BM25") {
-                for a in args {
-                    if let SqlExpr::Param(idx) = a {
-                        set_param(params, *idx, DataType::Text);
-                    }
-                }
-            }
-            if name == "FTS_MATCH_COLS"
-                && let Some(SqlExpr::Param(idx)) = args.last()
-            {
-                set_param(params, *idx, DataType::Text);
-            }
-        }
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {}
-    }
-}
-
-type CteSchemaEntry = (String, std::sync::Arc<[(String, DataType)]>);
-
-/// The columns of a `FROM` item (named as its column aliases say).
-fn describe_table_ref(
-    reader: &impl CatalogLookup,
-    tref: &TableRef,
-    ctes: &[CteSchemaEntry],
-    params: &mut [Option<DataType>],
-) -> Result<Vec<(String, DataType)>> {
-    let qual = tref.qualifier();
-    let apply_aliases = |mut cols: Vec<(String, DataType)>| -> Result<Vec<(String, DataType)>> {
-        if tref.column_aliases.len() > cols.len() {
-            return Err(Error::InvalidQuery {
-                message: format!(
-                    "table {:?} has {} column(s) available but {} column alias(es) specified",
-                    qual,
-                    cols.len(),
-                    tref.column_aliases.len()
-                ),
-            });
-        }
-        for (col, alias) in cols.iter_mut().zip(&tref.column_aliases) {
-            col.0 = alias.clone();
-        }
-        Ok(cols)
-    };
-    if let Some((func_name, args)) = &tref.table_func {
-        let empty = BindScope::new(crate::ScopeId(0));
-        for a in args {
-            infer_expr_params(a, &empty, params);
-        }
-        let col_ty = match func_name.as_str() {
-            "GENERATE_SERIES" | "PG_PARTITION_ANCESTORS" => DataType::Int64,
-            _ => {
-                return Err(Error::InvalidQuery {
-                    message: format!("unknown table function {func_name}"),
-                });
-            }
-        };
-        let mut cols = vec![(qual.clone(), col_ty)];
-        if tref.with_ordinality {
-            cols.push(("ordinality".to_owned(), DataType::Int64));
-        }
-        return apply_aliases(cols);
-    }
-    if let Some(sub) = &tref.subquery {
-        return apply_aliases(describe_select(reader, sub, ctes, params)?);
-    }
-    if let Some((_, cte_cols)) = ctes.iter().rev().find(|(n, _)| *n == tref.name) {
-        return Ok(cte_cols.to_vec());
-    }
-    let tid = reader.table_id(&tref.name)?;
-    Ok(table_cols(&reader.table_def(tid)?))
-}
-
-fn describe_select(
-    reader: &impl CatalogLookup,
-    select: &SelectStmt,
-    outer_ctes: &[CteSchemaEntry],
-    params: &mut [Option<DataType>],
-) -> Result<Vec<(String, DataType)>> {
-    Ok(describe_select_opt(reader, select, outer_ctes, params)?
-        .into_iter()
-        .map(|(n, dt)| (n, dt.unwrap_or(DataType::Int64)))
-        .collect())
-}
-
-fn describe_select_opt(
-    reader: &impl CatalogLookup,
-    select: &SelectStmt,
-    outer_ctes: &[CteSchemaEntry],
-    params: &mut [Option<DataType>],
-) -> Result<Vec<(String, Option<DataType>)>> {
-    let rewritten = rewrite_json_dot_paths(reader, select);
-    let select = rewritten.as_ref().unwrap_or(select);
-    let mut ctes = outer_ctes.to_vec();
-    for cte in &select.ctes {
-        rizzdb_core::check_query_cancel()?;
-        let mut cols = describe_select(reader, &cte.query, &ctes, params)?;
-        if let Some(renames) = &cte.columns {
-            for (c, new_name) in cols.iter_mut().zip(renames.iter()) {
-                c.0 = new_name.clone();
-            }
-        }
-        ctes.push((cte.name.clone(), std::sync::Arc::from(cols)));
-    }
-
-    let check_col_limit = |len: usize| -> Result<()> {
-        crate::Limit::Columns.check(len, || "query".into())?;
-        Ok(())
-    };
-    let mut scope = BindScope::new(crate::ScopeId(0));
-    if let Some(from) = &select.from {
-        let cols = describe_table_ref(reader, from, &ctes, params)?;
-        scope.push_item(Some(from.qualifier()), &cols)?;
-    }
-    for j in &select.joins {
-        let right = describe_table_ref(reader, &j.table, &ctes, params)?;
-        let joined = scope.push_join(Some(j.table.qualifier()), &right, j.natural)?;
-        if let Some(on) = &j.on {
-            infer_expr_params(on, &scope, params);
-        }
-        scope.close_join(j.kind, &joined);
-    }
-    if let Some(f) = &select.filter {
-        infer_expr_params(f, &scope, params);
-    }
-    for g in &select.group_by {
-        infer_expr_params(g, &scope, params);
-    }
-    if let Some(h) = &select.having {
-        infer_expr_params(h, &scope, params);
-    }
-    for item in &select.items {
-        if let SelectItem::Expr { expr, .. } = item {
-            infer_expr_params(expr, &scope, params);
-        }
-    }
-    if let Some(le) = &select.limit_expr {
-        if let SqlExpr::Param(idx) = le.as_ref() {
-            set_param(params, *idx, DataType::Int64);
-        } else {
-            infer_expr_params(le, &scope, params);
-        }
-    }
-    if let Some(oe) = &select.offset_expr {
-        if let SqlExpr::Param(idx) = oe.as_ref() {
-            set_param(params, *idx, DataType::Int64);
-        } else {
-            infer_expr_params(oe, &scope, params);
-        }
-    }
-
-    let mut out: Vec<(String, Option<DataType>)> = Vec::new();
-    for (i, item) in select.items.iter().enumerate() {
-        check_col_limit(out.len().saturating_add(1))?;
-        match item {
-            SelectItem::Wildcard => {
-                check_col_limit(out.len().saturating_add(scope.entries.len()))?;
-                for e in scope.star() {
-                    out.push((e.name.clone(), Some(e.binding.data_type)));
-                }
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                let mut found = false;
-                for e in scope.qualified_star(qual) {
-                    found = true;
-                    check_col_limit(out.len().saturating_add(1))?;
-                    out.push((e.name.clone(), Some(e.binding.data_type)));
-                }
-                if !found {
-                    return Err(Error::UnknownTableName { name: qual.clone() });
-                }
-            }
-            SelectItem::Column { col, alias } => {
-                let dt = resolve_type(&scope, col).ok_or_else(|| Error::UnknownColumnName {
-                    name: col.column.clone(),
-                })?;
-                let name = alias.clone().unwrap_or_else(|| col.column.clone());
-                out.push((name, Some(dt)));
-            }
-            SelectItem::Agg { func, col, alias } => {
-                let input_ty =
-                    match col {
-                        None => None,
-                        Some(c) => Some(resolve_type(&scope, c).ok_or_else(|| {
-                            Error::UnknownColumnName {
-                                name: c.column.clone(),
-                            }
-                        })?),
-                    };
-                let name = alias.clone().unwrap_or_else(|| match (func, col) {
-                    (AggFunc::Count, None) => "count".to_owned(),
-                    (_, Some(c)) => format!("{}_{}", agg_fn_name(*func), c.column),
-                    (_, None) => agg_fn_name(*func).to_owned(),
-                });
-                out.push((name, Some(agg_output_type(*func, input_ty))));
-            }
-            SelectItem::Expr { expr, alias } => {
-                let dt = infer_expr_type_in(reader, expr, &scope, params);
-                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                out.push((name, dt));
-            }
-        }
-    }
-    for (_, branch) in &select.unions {
-        let branch_cols = describe_select_opt(reader, branch, &ctes, params)?;
-        if branch_cols.len() != out.len() {
-            return Err(Error::InvalidQuery {
-                message: format!(
-                    "each UNION query must have the same number of columns ({} vs {})",
-                    out.len(),
-                    branch_cols.len()
-                ),
-            });
-        }
-        for (dst, (_, src_ty)) in out.iter_mut().zip(branch_cols) {
-            if let Some(common) = rizzdb_core::select_common_type_opt([dst.1, src_ty]) {
-                dst.1 = Some(common);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Returns a per-output-column boolean mask identifying expanded output positions of `select`
-/// whose inferred type is untyped `NULL` (so `UNION` can adopt a peer branch's concrete type
-/// even when earlier items are wildcards `*` / `t.*`).
-pub fn describe_select_untyped_nulls(
-    reader: &impl CatalogLookup,
-    select: &SelectStmt,
-) -> Vec<bool> {
-    let mut params = Vec::new();
-    match describe_select_opt(reader, select, &[], &mut params) {
-        Ok(cols) => cols.into_iter().map(|(_, ty)| ty.is_none()).collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn agg_fn_name(func: AggFunc) -> &'static str {
-    match func {
-        AggFunc::Count | AggFunc::CountDistinct => "count",
-        AggFunc::Sum | AggFunc::SumDistinct => "sum",
-        AggFunc::Avg | AggFunc::AvgDistinct => "avg",
-        AggFunc::Min => "min",
-        AggFunc::Max => "max",
-    }
-}
-
 /// Resolves a live column name on `def` using exact post-folding PostgreSQL identity.
 fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::ColumnId> {
     def.live_column_named(name)
@@ -544,11 +120,6 @@ pub fn describe_returning_items(
 ) -> Result<Vec<(String, DataType)>> {
     let mut scope = BindScope::new(crate::ScopeId(0));
     scope.push_item(Some(def.name.clone()), &table_cols(def))?;
-    for item in items {
-        if let SelectItem::Expr { expr, .. } = item {
-            infer_expr_params(expr, &scope, params);
-        }
-    }
     let mut out = Vec::new();
     // Each wildcard adds the whole table: check the width before expanding it.
     let check_width = |len: usize, add: usize| -> Result<()> {
@@ -581,9 +152,12 @@ pub fn describe_returning_items(
                 }
             }
             SelectItem::Column { col, alias } => {
-                let dt = resolve_type(&scope, col).ok_or_else(|| Error::UnknownColumnName {
-                    name: col.column.clone(),
-                })?;
+                let dt = scope
+                    .resolve_local(col)?
+                    .ok_or_else(|| Error::UnknownColumnName {
+                        name: col.column.clone(),
+                    })?
+                    .data_type;
                 let name = alias.clone().unwrap_or_else(|| col.column.clone());
                 out.push((name, dt));
             }
@@ -593,7 +167,8 @@ pub fn describe_returning_items(
                 });
             }
             SelectItem::Expr { expr, alias } => {
-                let dt = infer_expr_type(expr, &scope, params).unwrap_or(DataType::Int64);
+                let dt = bind_expr_type(None::<&crate::ir::EmptyCatalog>, expr, &scope, params)
+                    .unwrap_or(DataType::Int64);
                 let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
                 out.push((name, dt));
             }
@@ -627,14 +202,14 @@ pub fn describe_stmt_with_hints(
     }
     match stmt {
         Statement::Select(select) => {
-            let cols = describe_select(reader, select, &[], &mut param_types)?;
+            let cols = describe_select(reader, select, &mut param_types)?;
             Ok(PreparedDescription {
                 param_types,
                 columns: Some(cols),
             })
         }
         Statement::Explain { query, .. } => {
-            let _ = describe_select(reader, query, &[], &mut param_types)?;
+            let _ = describe_select(reader, query, &mut param_types)?;
             Ok(PreparedDescription {
                 param_types,
                 columns: Some(vec![("QUERY PLAN".to_owned(), DataType::Text)]),
@@ -668,7 +243,8 @@ pub fn describe_stmt_with_hints(
                                 if let SqlExpr::Param(idx) = e {
                                     set_param(&mut param_types, *idx, ty);
                                 } else {
-                                    infer_expr_params(
+                                    bind_expr_type(
+                                        Some(reader),
                                         e,
                                         &BindScope::new(crate::ScopeId(0)),
                                         &mut param_types,
@@ -679,7 +255,7 @@ pub fn describe_stmt_with_hints(
                     }
                 }
                 InsertSource::Select(sel) => {
-                    let _ = describe_select(reader, sel, &[], &mut param_types)?;
+                    let _ = describe_select(reader, sel, &mut param_types)?;
                 }
             }
             if let Some(OnConflictClause {
@@ -699,10 +275,10 @@ pub fn describe_stmt_with_hints(
                             name: col_name.clone(),
                         })?;
                     let ty = def.columns[cid.index()].data_type;
-                    infer_update_expr_params(expr, &scope, ty, &mut param_types);
+                    infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
                 }
                 if let Some(f) = filter {
-                    infer_expr_params(f, &scope, &mut param_types);
+                    bind_expr_type(Some(reader), f, &scope, &mut param_types);
                 }
             }
             let out_cols = returning
@@ -728,10 +304,10 @@ pub fn describe_stmt_with_hints(
                     name: col_name.clone(),
                 })?;
                 let ty = def.columns[cid.index()].data_type;
-                infer_update_expr_params(expr, &scope, ty, &mut param_types);
+                infer_update_expr_params(reader, expr, &scope, ty, &mut param_types);
             }
             if let Some(f) = filter {
-                infer_expr_params(f, &scope, &mut param_types);
+                bind_expr_type(Some(reader), f, &scope, &mut param_types);
             }
             let out_cols = returning
                 .as_deref()
@@ -751,7 +327,7 @@ pub fn describe_stmt_with_hints(
             let def = reader.table_def(tid)?;
             let scope = table_scope(reader, table, table.clone())?;
             if let Some(f) = filter {
-                infer_expr_params(f, &scope, &mut param_types);
+                bind_expr_type(Some(reader), f, &scope, &mut param_types);
             }
             let out_cols = returning
                 .as_deref()

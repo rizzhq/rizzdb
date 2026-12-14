@@ -3,7 +3,7 @@ id: ADR-0068
 title: "One FROM-clause namespace in BindScope"
 status: accepted
 created: 2026-12-14
-issues: [ISS-1mda]
+issues: [ISS-1mda, ISS-vjtv]
 ---
 
 # ADR-0068 — One FROM-clause namespace in BindScope
@@ -61,3 +61,23 @@ each copy in turn. Two copies also disagreed:
   their rewrites (ISS-4k7w, ISS-gkw3).
 - `tests/pg_regress/scoping.sql` checks the rules against live PostgreSQL, and
   `rizzdb-query` `sql::scope_table` checks `SEMI` / `ANTI` joins and statement descriptions.
+
+## Amendments
+
+### 2026-12-14, ISS-vjtv
+
+Statement description binds through the same `SqlBinder` + `TypeCoercer` as execution
+instead of re-deriving names and types:
+- a query's columns (prepared `Describe`, `EXPLAIN`, `INSERT ... SELECT`, CTEs and derived
+  tables included) are the bound plan's `output_schema`;
+- parameter types are inferred while binding: the rules that a bare `$n` takes the type of its
+  comparison peer, `Bool` under `AND` / `OR` / `NOT` / a searched `WHEN`, `Text` for `LIKE`
+  operands and text functions, `Int64` for `LIMIT` / `OFFSET`, and each scalar function's
+  signature (`infer_func_params`) live in `ir.rs` only;
+- `RETURNING` and DML assignment / filter expressions bind against the target table's
+  `BindScope`.
+
+The describer's own scope building and expression walker are gone. Aggregate columns are now
+described with the names execution returns (`count(*)`, `sum(val)`), not `count` / `sum`. The
+SQL logic test runner asserts, for every query in the corpora, that the description equals the
+executed result's names and types.

@@ -1353,11 +1353,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 });
             }
 
-            if let Some(le) = &select.limit_expr {
-                let _ = self.bind_expr_inner(le, params)?;
-            }
-            if let Some(oe) = &select.offset_expr {
-                let _ = self.bind_expr_inner(oe, params)?;
+            for e in [&select.limit_expr, &select.offset_expr]
+                .into_iter()
+                .flatten()
+            {
+                let mut bound = self.bind_expr_inner(e, params)?;
+                param_as(&mut bound, DataType::Int64, params);
             }
 
             // Bind UNION [ALL] branches outside the left arm's FROM scope (but with same CTEs).
@@ -1616,17 +1617,22 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     rhs: Box::new(rhs),
                 }
             }
-            SqlExpr::And(a, b) => {
-                let lhs = self.bind_expr_inner(a, params)?;
-                let rhs = self.bind_expr_inner(b, params)?;
-                TypedExpr::And(Box::new(lhs), Box::new(rhs))
+            SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+                let mut lhs = self.bind_expr_inner(a, params)?;
+                let mut rhs = self.bind_expr_inner(b, params)?;
+                param_as(&mut lhs, DataType::Bool, params);
+                param_as(&mut rhs, DataType::Bool, params);
+                if matches!(expr, SqlExpr::And(..)) {
+                    TypedExpr::And(Box::new(lhs), Box::new(rhs))
+                } else {
+                    TypedExpr::Or(Box::new(lhs), Box::new(rhs))
+                }
             }
-            SqlExpr::Or(a, b) => {
-                let lhs = self.bind_expr_inner(a, params)?;
-                let rhs = self.bind_expr_inner(b, params)?;
-                TypedExpr::Or(Box::new(lhs), Box::new(rhs))
+            SqlExpr::Not(a) => {
+                let mut inner = self.bind_expr_inner(a, params)?;
+                param_as(&mut inner, DataType::Bool, params);
+                TypedExpr::Not(Box::new(inner))
             }
-            SqlExpr::Not(a) => TypedExpr::Not(Box::new(self.bind_expr_inner(a, params)?)),
             SqlExpr::IsNull(a) => TypedExpr::IsNull(Box::new(self.bind_expr_inner(a, params)?)),
             SqlExpr::Like {
                 expr,
@@ -1685,14 +1691,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         negated: bool,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let lhs = self.bind_expr_inner(expr, params)?;
+        let mut lhs = self.bind_expr_inner(expr, params)?;
         let mut pat = self.bind_expr_inner(pattern, params)?;
-        if let TypedExpr::Param { index, ty } = &mut pat {
-            set_param(params, *index, DataType::Text);
-            if *ty == ExprType::Unknown {
-                *ty = ExprType::Known(DataType::Text);
-            }
-        }
+        param_as(&mut lhs, DataType::Text, params);
+        param_as(&mut pat, DataType::Text, params);
         Ok(TypedExpr::Like {
             expr: Box::new(lhs),
             pattern: Box::new(pat),
@@ -1736,13 +1738,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let mut bound_branches = Vec::with_capacity(branches.len());
         for (w, t) in branches {
             let mut bw = self.bind_expr_inner(w, params)?;
-            if let (Some(op), TypedExpr::Param { index, ty }) = (&bound_op, &mut bw)
-                && let Some(op_dt) = op.data_type()
-            {
-                set_param(params, *index, op_dt);
-                if *ty == ExprType::Unknown {
-                    *ty = ExprType::Known(op_dt);
+            match &bound_op {
+                Some(op) => {
+                    if let Some(op_dt) = op.data_type() {
+                        param_as(&mut bw, op_dt, params);
+                    }
                 }
+                None => param_as(&mut bw, DataType::Bool, params),
             }
             let bt = self.bind_expr_inner(t, params)?;
             bound_branches.push((bw, bt));
@@ -1771,10 +1773,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         args: &[SqlExpr],
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_args: Vec<TypedExpr> = args
+        let mut bound_args: Vec<TypedExpr> = args
             .iter()
             .map(|a| self.bind_expr_inner(a, params))
             .collect::<Result<_>>()?;
+        infer_func_params(name, &mut bound_args, params);
         let ty = TypedExpr::infer_func_type(name, &bound_args);
         Ok(TypedExpr::Func {
             name: name.to_owned(),
@@ -1976,6 +1979,67 @@ fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
         && slot.is_none()
     {
         *slot = Some(ty);
+    }
+}
+
+/// Types a bare parameter `expr` as `dt` (first assignment wins, as in [`set_param`]).
+fn param_as(expr: &mut TypedExpr, dt: DataType, params: &mut [Option<DataType>]) {
+    if let TypedExpr::Param { index, ty } = expr {
+        set_param(params, *index, dt);
+        if *ty == ExprType::Unknown {
+            *ty = ExprType::Known(dt);
+        }
+    }
+}
+
+/// The parameter types a scalar function's signature implies for its bare `$n` arguments.
+fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<DataType>]) {
+    let first_known = |args: &[TypedExpr]| args.iter().find_map(TypedExpr::data_type);
+    match name {
+        "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "LENGTH" | "CHAR_LENGTH"
+        | "POSITION" | "FTS_MATCH" | "BM25" => {
+            for a in args.iter_mut() {
+                param_as(a, DataType::Text, params);
+            }
+        }
+        "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" if args.len() == 2 => {
+            let (l, r) = args.split_at_mut(1);
+            propagate_binary_param_types(&mut l[0], &mut r[0], params);
+        }
+        "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" => {
+            if let Some(a) = args.first_mut() {
+                param_as(a, DataType::Bool, params);
+            }
+        }
+        "PG_BETWEEN" | "PG_IN_LIST" if args.len() >= 2 => {
+            if let Some(dt) = first_known(args) {
+                for a in args.iter_mut() {
+                    param_as(a, dt, params);
+                }
+            }
+        }
+        "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST" if args.len() >= 3 => {
+            if let Some(dt) = first_known(&args[1..]) {
+                for a in &mut args[1..] {
+                    param_as(a, dt, params);
+                }
+            }
+        }
+        "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"
+        | "JSON_FLOAT" | "JSON_BOOL" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Json, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Text, params);
+            }
+        }
+        "FTS_MATCH_COLS" => {
+            if let Some(a) = args.last_mut() {
+                param_as(a, DataType::Text, params);
+            }
+        }
+        _ => {}
     }
 }
 
