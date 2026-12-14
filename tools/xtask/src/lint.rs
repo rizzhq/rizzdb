@@ -351,6 +351,46 @@ pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
     out
 }
 
+/// The `Txn` / `Reader` reads that return a whole key range, index range or id list in one
+/// `Vec` or `Batch` (ADR-0067).
+const WHOLE_READS: [&str; 7] = [
+    "scan_range",
+    "scan_range_columns",
+    "scan_range_keep_columns",
+    "index_range_keep_columns",
+    "index_read",
+    "multi_get",
+    "fetch_rows_columns",
+];
+
+/// ADR-0067 (row cursors): outside `rizzdb-txn`, a range is read through the streaming
+/// cursors (`scan_range_stream`, `index_ranges_stream`); a call of a whole-range read
+/// ([`WHOLE_READS`]) outside test code needs a `// whole-read: <why it is bounded>` marker.
+pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut calls = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            if i + 2 < t.len()
+                && t[i].is_punct('.')
+                && t[i + 1].ident().is_some_and(|id| WHOLE_READS.contains(&id))
+                && t[i + 2].opens('(').is_some()
+            {
+                calls.insert(t[i + 1].line);
+            }
+        }
+        Some(())
+    });
+    calls
+        .iter()
+        .copied()
+        .filter(|&l| !marked(src, l, "// whole-read:", &calls))
+        .collect()
+}
+
 const RETIRED_CAST_SHIMS: [&str; 3] = [
     "\"PG_CAST_ARRAY\"",
     "\"PG_CAST_ARRAY_NUMERIC\"",
@@ -1674,6 +1714,33 @@ impl Lint<'_> {
         Ok(())
     }
 
+    /// ADR-0067: production code of the crates above `rizzdb-txn` reads ranges through the
+    /// streaming cursors; each remaining whole-range read carries a `// whole-read:` reason.
+    fn whole_range_reads(&self) -> Res<()> {
+        let fixture = self.fixture("whole-reads", &["reads/whole.rs"], &whole_reads)?;
+        let mut dirs = Vec::new();
+        for name in ["rizzdb-query", "rizzdb-server", "rizzdb"] {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the whole-reads check's directory crates/{name}/src does not exist"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty("whole-reads", files(&dirs, &is_production_name)?)?;
+        self.scan(
+            &paths,
+            "a whole-range read outside rizzdb-txn without a '// whole-read: <why it is bounded>' marker (stream through scan_range_stream / index_ranges_stream; ADR-0067)",
+            &whole_reads,
+        )?;
+        println!(
+            "check-disallowed: whole-range reads ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
     /// Canonical value semantics: outside `crates/rizzdb-core/src`, engine/server production code
     /// must go through `rizzdb_core::SqlSetKey` and `CastTarget`/`CastRegistry` rather than
     /// calling `sql_set_eq`/`sql_set_hash`, retired `PG_CAST_*` shims, or ad-hoc
@@ -1735,6 +1802,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.raw_parts()?;
     lint.canonical_semantics()?;
     lint.query_limits()?;
+    lint.whole_range_reads()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -1757,7 +1825,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 14] = [
+        let cases: [(&str, &[&str], Rule<'_>); 15] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1775,6 +1843,7 @@ mod tests {
                 &canonical_semantics,
             ),
             ("query-limits", &["limits/uses.rs"], &limit_uses),
+            ("whole-reads", &["reads/whole.rs"], &whole_reads),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),

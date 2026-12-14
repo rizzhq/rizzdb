@@ -250,6 +250,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         if self.by_id.contains_key(&t) {
             return Ok(Vec::new());
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.scan_range(t, range)
     }
 
@@ -302,6 +303,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         if self.by_id.contains_key(&t) {
             return Ok(None);
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.scan_range_columns(t, range, columns)
     }
 
@@ -313,6 +315,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         columns: &'r [ColumnId],
     ) -> Result<crate::reader::Batches<'r>> {
         if self.by_id.contains_key(&t) {
+            // whole-read: a virtual table's rows, already in memory.
             let batch = self.scan_range_keep_columns(t, range, keep, columns)?;
             return Ok(Box::new(std::iter::once(Ok(batch))));
         }
@@ -341,6 +344,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     ) -> Result<Batch> {
         if self.by_id.contains_key(&t) {
             let def = self.table_def(t)?;
+            // whole-read: a virtual table's rows, already in memory.
             let mut rows = self.scan_range(t, range)?;
             rows.sort_by_key(|(id, _)| *id);
             let mut out: Vec<rizzdb_core::Column> = columns
@@ -361,6 +365,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
                 columns: out,
             });
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.scan_range_keep_columns(t, range, keep, columns)
     }
 
@@ -376,6 +381,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
         if self.by_id.contains_key(&t) {
+            // whole-read: a virtual table's rows, already in memory.
             let rows = self.scan_range(t, range)?;
             return Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect());
         }
@@ -407,6 +413,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         if self.by_id.contains_key(&t) {
             let def = self.table_def(t)?;
             let mut rows = self
+                // whole-read: a virtual table's rows, already in memory.
                 .scan_range(t, range)?
                 .into_iter()
                 .filter(|(_, row)| predicate(row))
@@ -474,6 +481,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         columns: &[rizzdb_core::ColumnId],
     ) -> Result<rizzdb_core::Batch> {
         self.inner
+            // whole-read: forwards the trait call to the wrapped reader.
             .index_range_keep_columns(t, i, range, keep, columns)
     }
 
@@ -661,6 +669,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
             }
             return Ok(out);
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.fetch_rows_columns(t, ids, columns)
     }
 

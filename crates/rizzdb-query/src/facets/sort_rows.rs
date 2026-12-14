@@ -337,6 +337,7 @@ fn facet_rows_inner(
         let mut out_guard = crate::budget::BudgetGuard::new();
         for chunk in page.chunks(4_096) {
             crate::budget::check_cancel()?;
+            // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
             let fetched = reader.fetch_rows_columns(plan.table, chunk, &fetched_cols)?;
             let mut chunk_guard = crate::budget::BudgetGuard::new();
             if metered {
@@ -502,6 +503,7 @@ fn page_of_candidates_by_columns(
                     break;
                 }
                 crate::budget::check_cancel()?;
+                // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                 let batch = reader.fetch_rows_columns(plan.table, &chunk_ids, &columns)?;
                 let mut batch_guard = crate::budget::BudgetGuard::new();
                 if metered {
@@ -565,6 +567,7 @@ fn page_of_candidates_by_columns(
                     break;
                 }
                 crate::budget::check_cancel()?;
+                // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                 let batch = reader.fetch_rows_columns(plan.table, &chunk_ids, &columns)?;
                 let mut batch_guard = crate::budget::BudgetGuard::new();
                 if metered {
@@ -616,6 +619,7 @@ fn page_of_candidates_by_columns(
         ids_guard.reserve((set.len() as usize).saturating_mul(std::mem::size_of::<RowId>()))?;
     }
     let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
+    // whole-read: the sort needs every candidate's keys; the ids are reserved first and the fetch charges the pool per work batch.
     let batch = reader.fetch_rows_columns(plan.table, &ids, &columns)?;
     crate::budget::charge_batch(&batch);
     crate::budget::check()?;
@@ -1242,6 +1246,7 @@ pub(super) fn candidate_batches<'r>(
                     let end = (pos + 4_096).min(ids.len());
                     let chunk = &ids[pos..end];
                     pos = end;
+                    // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                     match reader.fetch_rows_columns(table, chunk, columns) {
                         Ok(batch) => {
                             if metered {
