@@ -284,12 +284,59 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
-    fn expanded_untyped_null_mask<R: Reader>(
+    fn resolve_table_ref_col_names<R: Reader>(
+        vr: &VirtualReader<'_, R>,
+        tr: &TableRef,
+        ctes: &std::collections::HashMap<String, Vec<String>>,
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        if depth > 64 {
+            return None;
+        }
+        let mut names = if let Some(sub) = &tr.subquery {
+            select_output_col_names(vr, sub, ctes, depth + 1)?
+        } else if tr.table_func.is_some() {
+            let mut cols = vec![tr.name.clone()];
+            if tr.with_ordinality {
+                cols.push("ordinality".to_owned());
+            }
+            cols
+        } else if let Some(cte_names) = ctes.get(&tr.name) {
+            cte_names.clone()
+        } else {
+            let tid = vr.table_id(&tr.name).ok()?;
+            let def = vr.table_def(tid).ok()?;
+            def.live_columns().map(|(_, c)| c.name.clone()).collect()
+        };
+        for (dst, alias) in names.iter_mut().zip(&tr.column_aliases) {
+            *dst = alias.clone();
+        }
+        Some(names)
+    }
+    type ScopeColsResult = (
+        Vec<(String, String)>,
+        Vec<bool>,
+        std::collections::HashMap<String, Vec<String>>,
+    );
+    fn build_scope_cols<R: Reader>(
         vr: &VirtualReader<'_, R>,
         stmt: &SelectStmt,
-        ncols: usize,
-    ) -> Vec<bool> {
-        let mut mask = Vec::with_capacity(ncols);
+        outer_ctes: &std::collections::HashMap<String, Vec<String>>,
+        depth: usize,
+    ) -> Option<ScopeColsResult> {
+        if depth > 64 {
+            return None;
+        }
+        let mut local_ctes = outer_ctes.clone();
+        for cte in &stmt.ctes {
+            let mut cols = select_output_col_names(vr, &cte.query, &local_ctes, depth + 1)?;
+            if let Some(rename) = &cte.columns {
+                for (dst, new_name) in cols.iter_mut().zip(rename) {
+                    *dst = new_name.clone();
+                }
+            }
+            local_ctes.insert(cte.name.clone(), cols);
+        }
         let mut scope_cols: Vec<(String, String)> = Vec::new();
         let mut scope_shadow: Vec<bool> = Vec::new();
         let add_tr = |tr: &TableRef,
@@ -302,10 +349,8 @@ fn exec_union_in_virtual<R: Reader>(
                     .rsplit_once('.')
                     .map_or_else(|| tr.name.clone(), |(_, bare)| bare.to_owned())
             });
-            let Ok(tid) = vr.table_id(&tr.name) else {
-                return false;
-            };
-            let Ok(def) = vr.table_def(tid) else {
+            let Some(col_names) = resolve_table_ref_col_names(vr, tr, &local_ctes, depth + 1)
+            else {
                 return false;
             };
             let left_names: std::collections::HashSet<String> = if natural {
@@ -318,39 +363,109 @@ fn exec_union_in_virtual<R: Reader>(
             } else {
                 std::collections::HashSet::new()
             };
-            for (_, col) in def.live_columns() {
-                let sh = natural && left_names.contains(&col.name);
-                scope_cols.push((qual.clone(), col.name.clone()));
+            for col_name in col_names {
+                let sh = natural && left_names.contains(&col_name);
+                scope_cols.push((qual.clone(), col_name));
                 scope_shadow.push(sh);
             }
             true
         };
-        let mut scope_ok = true;
-        if let Some(f) = &stmt.from {
-            scope_ok &= add_tr(f, false, &mut scope_cols, &mut scope_shadow);
+        if let Some(f) = &stmt.from
+            && !add_tr(f, false, &mut scope_cols, &mut scope_shadow)
+        {
+            return None;
         }
         for j in &stmt.joins {
-            if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
-                scope_ok &= add_tr(&j.table, j.natural, &mut scope_cols, &mut scope_shadow);
+            if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left)
+                && !add_tr(&j.table, j.natural, &mut scope_cols, &mut scope_shadow)
+            {
+                return None;
             }
         }
+        Some((scope_cols, scope_shadow, local_ctes))
+    }
+    fn select_output_col_names<R: Reader>(
+        vr: &VirtualReader<'_, R>,
+        stmt: &SelectStmt,
+        outer_ctes: &std::collections::HashMap<String, Vec<String>>,
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        let needs_scope = stmt
+            .items
+            .iter()
+            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
+        let scope = if needs_scope {
+            Some(build_scope_cols(vr, stmt, outer_ctes, depth)?)
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(stmt.items.len());
+        for (idx, item) in stmt.items.iter().enumerate() {
+            match item {
+                SelectItem::Wildcard => {
+                    let (scope_cols, scope_shadow, _) = scope.as_ref()?;
+                    for ((_, name), sh) in scope_cols.iter().zip(scope_shadow.iter()) {
+                        if !*sh {
+                            out.push(name.clone());
+                        }
+                    }
+                }
+                SelectItem::QualifiedWildcard(qual) => {
+                    let (scope_cols, _, _) = scope.as_ref()?;
+                    for (q, name) in scope_cols {
+                        if q == qual {
+                            out.push(name.clone());
+                        }
+                    }
+                }
+                SelectItem::Column { col, alias } => {
+                    out.push(alias.clone().unwrap_or_else(|| col.column.clone()));
+                }
+                SelectItem::Agg { func, col, alias } => {
+                    out.push(alias.clone().unwrap_or_else(|| {
+                        func.output_name(col.as_ref().map(|c| c.column.as_str()))
+                    }));
+                }
+                SelectItem::Expr { alias, .. } => {
+                    out.push(alias.clone().unwrap_or_else(|| format!("expr_{idx}")));
+                }
+            }
+        }
+        Some(out)
+    }
+    fn expanded_untyped_null_mask<R: Reader>(
+        vr: &VirtualReader<'_, R>,
+        stmt: &SelectStmt,
+        ncols: usize,
+    ) -> Vec<bool> {
+        let mut mask = Vec::with_capacity(ncols);
+        let empty_ctes = std::collections::HashMap::new();
+        let needs_scope = stmt
+            .items
+            .iter()
+            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
+        let scope = if needs_scope {
+            build_scope_cols(vr, stmt, &empty_ctes, 0)
+        } else {
+            None
+        };
         for item in &stmt.items {
             match item {
                 SelectItem::Wildcard => {
-                    if !scope_ok {
+                    let Some((_, scope_shadow, _)) = &scope else {
                         return vec![false; ncols];
-                    }
-                    for sh in &scope_shadow {
+                    };
+                    for sh in scope_shadow {
                         if !*sh {
                             mask.push(false);
                         }
                     }
                 }
                 SelectItem::QualifiedWildcard(qual) => {
-                    if !scope_ok {
+                    let Some((scope_cols, _, _)) = &scope else {
                         return vec![false; ncols];
-                    }
-                    for (q, _) in &scope_cols {
+                    };
+                    for (q, _) in scope_cols {
                         if q == qual {
                             mask.push(false);
                         }

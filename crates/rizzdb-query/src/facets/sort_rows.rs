@@ -369,11 +369,11 @@ fn facet_rows_inner(
                 }
             }
         }
-        // Keep output bytes permanently charged on the query meter when returning `ResultSet`.
+        // Release transient guard before permanent charge so output bytes are not double-counted.
         if metered {
             let final_rows = cols.first().map_or(0, |c| c.len());
-            crate::budget::charge(crate::budget::columns_bytes(&cols, final_rows));
             drop(out_guard);
+            crate::budget::charge(crate::budget::columns_bytes(&cols, final_rows));
             crate::budget::check()?;
         }
     }

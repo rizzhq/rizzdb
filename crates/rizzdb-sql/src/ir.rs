@@ -951,6 +951,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let result = (|| -> Result<BoundSelect> {
             let mut bound_ctes = Vec::with_capacity(select.ctes.len());
             for cte in &select.ctes {
+                rizzdb_core::check_query_cancel()?;
                 let bound_cte = self.bind_select(&cte.query, params)?;
                 let mut cols = bound_cte.output_schema.clone();
                 if let Some(rename) = &cte.columns {
@@ -962,10 +963,21 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 bound_ctes.push((cte.name.clone(), bound_cte));
             }
 
+            let check_col_limit = |count: usize| -> Result<()> {
+                if count > crate::parser::MAX_COLUMNS {
+                    return Err(invalid(format!(
+                        "query exceeds maximum column count ({})",
+                        crate::parser::MAX_COLUMNS
+                    )));
+                }
+                Ok(())
+            };
+
             // Bind FROM relation (with empty inner scope on top of stack).
             let bound_from = match &select.from {
                 Some(tr) => {
                     let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
+                    check_col_limit(scope.entries.len().saturating_add(cols.len()))?;
                     append_scope_cols(&mut scope, qual, &cols, false);
                     Some(bf)
                 }
@@ -981,6 +993,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 let prev_len = scope.entries.len();
                 let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
+                check_col_limit(scope.entries.len().saturating_add(cols.len()))?;
                 if join.natural {
                     let left_names: std::collections::HashSet<String> = scope
                         .entries
@@ -1054,6 +1067,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             if entry.natural_shadow {
                                 continue;
                             }
+                            check_col_limit(projections.len().saturating_add(1))?;
                             projections.push(BoundProjection {
                                 name: entry.name.clone(),
                                 expr: TypedExpr::Column(entry.binding),
@@ -1066,6 +1080,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         for entry in &scope.entries {
                             if entry.qualifier.as_deref() == Some(qual.as_str()) {
                                 matched = true;
+                                check_col_limit(projections.len().saturating_add(1))?;
                                 projections.push(BoundProjection {
                                     name: entry.name.clone(),
                                     expr: TypedExpr::Column(entry.binding),
@@ -1078,6 +1093,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         }
                     }
                     SelectItem::Column { col, alias } => {
+                        check_col_limit(projections.len().saturating_add(1))?;
                         let expr = self.bind_expr_inner(&SqlExpr::Column(col.clone()), params)?;
                         let dt = expr.describe_data_type().unwrap_or(DataType::Int64);
                         let name = alias.clone().unwrap_or_else(|| col.column.clone());
@@ -1088,6 +1104,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         });
                     }
                     SelectItem::Agg { func, col, alias } => {
+                        check_col_limit(projections.len().saturating_add(1))?;
                         let arg_expr = col
                             .as_ref()
                             .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
@@ -1110,6 +1127,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         });
                     }
                     SelectItem::Expr { expr, alias } => {
+                        check_col_limit(projections.len().saturating_add(1))?;
                         let bound_expr = self.bind_expr_inner(expr, params)?;
                         let dt = bound_expr.describe_data_type().unwrap_or(DataType::Int64);
                         let name = alias.clone().unwrap_or_else(|| format!("expr_{idx}"));
@@ -1303,6 +1321,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }
 
         result
+    }
+
+    pub(crate) fn table_ref_schema(
+        &mut self,
+        tr: &TableRef,
+    ) -> Option<(Vec<(String, DataType)>, String)> {
+        let mut params = Vec::new();
+        self.bind_table_ref(tr, &mut params)
+            .ok()
+            .map(|(_, cols, qual)| (cols, qual))
     }
 
     fn bind_table_ref(

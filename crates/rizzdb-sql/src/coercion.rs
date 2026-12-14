@@ -437,19 +437,23 @@ pub fn coerce_select_branches_in_meta(
     }
     let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
     let mut changed = false;
-    let coerce_one = |expr: &SqlExpr, changed: &mut bool| -> SqlExpr {
-        if !expr_has_coercion_candidate(expr) {
-            return expr.clone();
-        }
-        let Some(bound) = bind_expr_preserving_colrefs(catalog, expr, &scope) else {
-            return expr.clone();
+    let coerce_with_scope =
+        |expr: &SqlExpr, active_scope: &BindScope, changed: &mut bool| -> SqlExpr {
+            if !expr_has_coercion_candidate(expr) {
+                return expr.clone();
+            }
+            let Some(bound) = bind_expr_preserving_colrefs(catalog, expr, active_scope) else {
+                return expr.clone();
+            };
+            let coerced = TypeCoercer::coerce_expr(bound);
+            let lowered = lower_coerced_preserving_colrefs(&coerced, expr, active_scope);
+            if lowered != *expr {
+                *changed = true;
+            }
+            lowered
         };
-        let coerced = TypeCoercer::coerce_expr(bound);
-        let lowered = lower_coerced_preserving_colrefs(&coerced, expr, &scope);
-        if lowered != *expr {
-            *changed = true;
-        }
-        lowered
+    let coerce_one = |expr: &SqlExpr, changed: &mut bool| -> SqlExpr {
+        coerce_with_scope(expr, &scope, changed)
     };
 
     let items: Vec<SelectItem> = select
@@ -468,7 +472,32 @@ pub fn coerce_select_branches_in_meta(
         .iter()
         .map(|j| {
             let mut nj = j.clone();
-            nj.on = j.on.as_ref().map(|on| coerce_one(on, &mut changed));
+            nj.on = j.on.as_ref().map(|on| {
+                if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti)
+                    && expr_has_coercion_candidate(on)
+                    && let Some((cols, qual)) =
+                        SqlBinder::new(catalog, BindMode::Permissive).table_ref_schema(&j.table)
+                {
+                    let mut join_scope = scope.clone();
+                    let base_slot = join_scope.entries.len();
+                    for (offset, (name, dt)) in cols.into_iter().enumerate() {
+                        join_scope.entries.push(crate::ir::ScopeEntry {
+                            qualifier: Some(qual.clone()),
+                            name,
+                            binding: crate::ir::ColumnBinding {
+                                scope: ScopeId(0),
+                                slot: crate::ir::SlotId(base_slot + offset),
+                                depth: 0,
+                                data_type: dt,
+                            },
+                            natural_shadow: false,
+                        });
+                    }
+                    coerce_with_scope(on, &join_scope, &mut changed)
+                } else {
+                    coerce_with_scope(on, &scope, &mut changed)
+                }
+            });
             nj
         })
         .collect();
