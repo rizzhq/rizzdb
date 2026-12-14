@@ -20,6 +20,7 @@ pub(crate) mod json_pushdown;
 mod pg_catalog;
 mod regex;
 mod subquery;
+mod vec_agg;
 mod vec_expr;
 
 use std::collections::{BTreeMap, HashMap};

@@ -8,6 +8,7 @@ pub mod binder;
 pub mod coercion;
 pub mod decorrelate;
 pub mod describe;
+pub mod grouping;
 pub mod ir;
 pub(crate) mod lexer;
 pub mod limits;
@@ -30,6 +31,7 @@ pub use describe::{
     PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
     infer_expr_type_in_meta, rewrite_json_dot_paths,
 };
+pub use grouping::{AggregatePlan, PlanAgg};
 pub use ir::{
     BindMode, BindScope, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget, BoundProjection,
     BoundSelect, BoundUnionBranch, ColumnBinding, ExprType, JoinedItem, ScopeEntry, ScopeId,

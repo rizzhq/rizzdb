@@ -1,0 +1,332 @@
+//! Grouping rules of an aggregate `SELECT`: output aliases in `GROUP BY` and `HAVING`, which
+//! columns a grouped query may read, and the [`AggregatePlan`] the executor runs (`ADR-0069`).
+
+use crate::ir::BindScope;
+use crate::ir::{BoundOrderItem, BoundOrderTarget, BoundSelect, ColumnBinding, SlotId, TypedExpr};
+use crate::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
+use rizzdb_core::ast::AggFunc;
+use rizzdb_core::{DataType, Error, Result};
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: msg.into(),
+    }
+}
+
+/// Whether `name` is an aggregate written as a function call (`STRING_AGG`).
+#[must_use]
+pub fn is_agg_func(name: &str) -> bool {
+    name == "STRING_AGG" || name == "STRING_AGG_DISTINCT"
+}
+
+fn sql_contains_agg(e: &SqlExpr) -> bool {
+    match e {
+        SqlExpr::Agg { .. } => true,
+        SqlExpr::Func { name, .. } if is_agg_func(name) => true,
+        _ => {
+            let mut hit = false;
+            e.for_each_child(|c| hit |= sql_contains_agg(c));
+            hit
+        }
+    }
+}
+
+/// Whether `select` aggregates: it groups, or an item, `HAVING` or `ORDER BY` holds an aggregate.
+#[must_use]
+pub fn select_is_aggregate(select: &SelectStmt) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.items.iter().any(|it| match it {
+            SelectItem::Agg { .. } => true,
+            SelectItem::Expr { expr, .. } => sql_contains_agg(expr),
+            _ => false,
+        })
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Agg { .. } => true,
+            OrderTarget::Expr(e) => sql_contains_agg(e),
+            _ => false,
+        })
+}
+
+/// `GROUP BY` keys with an unqualified name that is not an input column replaced by the one
+/// non-aggregate `SELECT` item carrying that alias.
+pub(crate) fn expand_group_by_aliases(select: &SelectStmt, scope: &BindScope) -> Vec<SqlExpr> {
+    select
+        .group_by
+        .iter()
+        .map(|g| {
+            if let SqlExpr::Column(col) = g
+                && col.table.is_none()
+                && !matches!(scope.resolve_local(col), Ok(Some(_)))
+            {
+                let hits: Vec<&SelectItem> = select
+                    .items
+                    .iter()
+                    .filter(|it| match it {
+                        SelectItem::Column { alias: Some(a), .. }
+                        | SelectItem::Expr { alias: Some(a), .. } => *a == col.column,
+                        _ => false,
+                    })
+                    .collect();
+                match hits.as_slice() {
+                    [SelectItem::Column { col: c, .. }] => return SqlExpr::Column(c.clone()),
+                    [SelectItem::Expr { expr, .. }] if !sql_contains_agg(expr) => {
+                        return expr.clone();
+                    }
+                    _ => {}
+                }
+            }
+            g.clone()
+        })
+        .collect()
+}
+
+/// `HAVING` with each unqualified name that is not a grouped column but is the alias of exactly
+/// one `SELECT` item replaced by that item (subqueries keep their own names).
+pub(crate) fn resolve_having_aliases(
+    having: &SqlExpr,
+    select: &SelectStmt,
+    group_by: &[SqlExpr],
+) -> SqlExpr {
+    fn walk(e: &mut SqlExpr, select: &SelectStmt, group_by: &[SqlExpr]) {
+        if let SqlExpr::Column(c) = e {
+            if c.table.is_some() {
+                return;
+            }
+            let keys: Vec<&ColRef> = group_by
+                .iter()
+                .filter_map(|g| match g {
+                    SqlExpr::Column(gc) if gc.column == c.column => Some(gc),
+                    _ => None,
+                })
+                .collect();
+            if let Some(first) = keys.first() {
+                // A grouped column by its bare name reads that key, even when the joined
+                // input holds the name twice.
+                if keys.iter().all(|k| k.table == first.table) {
+                    *e = SqlExpr::Column((*first).clone());
+                }
+                return;
+            }
+            let hits: Vec<&SelectItem> = select
+                .items
+                .iter()
+                .filter(|it| match it {
+                    SelectItem::Column { alias: Some(a), .. }
+                    | SelectItem::Agg { alias: Some(a), .. }
+                    | SelectItem::Expr { alias: Some(a), .. } => *a == c.column,
+                    _ => false,
+                })
+                .collect();
+            if let [item] = hits.as_slice() {
+                *e = match item {
+                    SelectItem::Column { col, .. } => SqlExpr::Column(col.clone()),
+                    SelectItem::Agg { func, col, .. } => SqlExpr::Agg {
+                        func: *func,
+                        arg: col.clone().map(|c| Box::new(SqlExpr::Column(c))),
+                    },
+                    SelectItem::Expr { expr, .. } => expr.clone(),
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return,
+                };
+            }
+            return;
+        }
+        e.for_each_child_mut(|c| walk(c, select, group_by));
+    }
+    let mut out = having.clone();
+    walk(&mut out, select, group_by);
+    out
+}
+
+/// One aggregate call an [`AggregatePlan`] folds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlanAgg {
+    /// `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` (and their `DISTINCT` forms); `None` is `COUNT(*)`.
+    Std(AggFunc, Option<TypedExpr>),
+    /// `STRING_AGG(expr, delimiter)`, optionally `DISTINCT`.
+    StringAgg {
+        /// Value expression.
+        expr: TypedExpr,
+        /// Delimiter expression.
+        delim: TypedExpr,
+        /// `STRING_AGG(DISTINCT ...)`.
+        distinct: bool,
+    },
+}
+
+impl PlanAgg {
+    /// Static output type.
+    #[must_use]
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::Std(func, arg) => crate::ir::agg_output_type(
+                *func,
+                arg.as_ref().and_then(TypedExpr::describe_data_type),
+            ),
+            Self::StringAgg { .. } => DataType::Text,
+        }
+    }
+}
+
+/// A grouped `SELECT` split into what is folded per input row and what is computed per group.
+///
+/// `groups` and the arguments in `aggs` read the input scope. Every output expression
+/// (`items`, `having`, `order_by`) reads the aggregate row `[groups..., aggs...]` through
+/// depth-0 column slots; outer references and subqueries are left as bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregatePlan {
+    /// Grouping keys over the input scope.
+    pub groups: Vec<TypedExpr>,
+    /// Aggregate calls over the input scope, deduplicated.
+    pub aggs: Vec<PlanAgg>,
+    /// Output items over the aggregate row, with their output names.
+    pub items: Vec<(String, TypedExpr)>,
+    /// `HAVING` over the aggregate row.
+    pub having: Option<TypedExpr>,
+    /// `ORDER BY`; expressions read the aggregate row, slots name output items.
+    pub order_by: Vec<BoundOrderItem>,
+}
+
+impl AggregatePlan {
+    /// Splits a bound aggregate `SELECT`, rejecting input columns read outside an aggregate
+    /// that are not grouped.
+    pub fn from_bound(bound: &BoundSelect) -> Result<Self> {
+        if bound
+            .original
+            .items
+            .iter()
+            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)))
+        {
+            return Err(invalid("SELECT * cannot be used with aggregates"));
+        }
+        let mut b = PlanBuilder {
+            groups: &bound.group_by,
+            scope: &bound.input_scope,
+            aggs: Vec::new(),
+        };
+        let items = bound
+            .projections
+            .iter()
+            .map(|p| Ok((p.name.clone(), b.rewrite(&p.expr)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let having = bound.having.as_ref().map(|h| b.rewrite(h)).transpose()?;
+        let order_by = bound
+            .order_by
+            .iter()
+            .map(|o| {
+                Ok(BoundOrderItem {
+                    target: match &o.target {
+                        BoundOrderTarget::OutputSlot(s) => BoundOrderTarget::OutputSlot(*s),
+                        BoundOrderTarget::Expr(e) => BoundOrderTarget::Expr(b.rewrite(e)?),
+                    },
+                    order: o.order,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let aggs = b.aggs;
+        Ok(Self {
+            groups: bound.group_by.clone(),
+            aggs,
+            items,
+            having,
+            order_by,
+        })
+    }
+
+    /// Schema of the aggregate row `[groups..., aggs...]`.
+    #[must_use]
+    pub fn row_types(&self) -> Vec<DataType> {
+        self.groups
+            .iter()
+            .map(|g| g.describe_data_type().unwrap_or(DataType::Int64))
+            .chain(self.aggs.iter().map(PlanAgg::data_type))
+            .collect()
+    }
+}
+
+struct PlanBuilder<'a> {
+    groups: &'a [TypedExpr],
+    scope: &'a BindScope,
+    aggs: Vec<PlanAgg>,
+}
+
+impl PlanBuilder<'_> {
+    fn slot(&self, i: usize, data_type: DataType) -> TypedExpr {
+        TypedExpr::Column(ColumnBinding {
+            scope: self.scope.scope_id,
+            slot: SlotId(i),
+            depth: 0,
+            data_type,
+        })
+    }
+
+    fn agg_slot(&mut self, agg: PlanAgg) -> TypedExpr {
+        let dt = agg.data_type();
+        let pos = match self.aggs.iter().position(|a| *a == agg) {
+            Some(p) => p,
+            None => {
+                self.aggs.push(agg);
+                self.aggs.len() - 1
+            }
+        };
+        self.slot(self.groups.len() + pos, dt)
+    }
+
+    fn rewrite(&mut self, e: &TypedExpr) -> Result<TypedExpr> {
+        let mut out = e.clone();
+        self.rewrite_in_place(&mut out)?;
+        Ok(out)
+    }
+
+    fn rewrite_in_place(&mut self, e: &mut TypedExpr) -> Result<()> {
+        if !matches!(e, TypedExpr::Column(_))
+            && let Some(i) = self.groups.iter().position(|g| g == e)
+        {
+            *e = self.slot(i, e.describe_data_type().unwrap_or(DataType::Int64));
+            return Ok(());
+        }
+        match e {
+            TypedExpr::Agg { func, arg, .. } => {
+                let agg = PlanAgg::Std(*func, arg.as_deref().cloned());
+                *e = self.agg_slot(agg);
+            }
+            TypedExpr::Func { name, args, .. } if is_agg_func(name) => {
+                let [expr, delim] = args.as_slice() else {
+                    return Err(invalid(format!("{name} takes 2 arguments")));
+                };
+                let agg = PlanAgg::StringAgg {
+                    expr: expr.clone(),
+                    delim: delim.clone(),
+                    distinct: name == "STRING_AGG_DISTINCT",
+                };
+                *e = self.agg_slot(agg);
+            }
+            TypedExpr::Column(b) if b.depth == 0 => {
+                let pos = self
+                    .groups
+                    .iter()
+                    .position(|g| matches!(g, TypedExpr::Column(gb) if gb.slot == b.slot));
+                match pos {
+                    Some(i) => *e = self.slot(i, b.data_type),
+                    None => {
+                        let name = self
+                            .scope
+                            .col_ref_for_slot(b.slot)
+                            .map_or_else(|| format!("#{}", b.slot.0), |c: ColRef| c.column);
+                        return Err(invalid(format!("column {name:?} must appear in GROUP BY")));
+                    }
+                }
+            }
+            _ => {
+                let mut res = Ok(());
+                e.for_each_child_mut(|c| {
+                    if res.is_ok() {
+                        res = self.rewrite_in_place(c);
+                    }
+                });
+                res?;
+            }
+        }
+        Ok(())
+    }
+}

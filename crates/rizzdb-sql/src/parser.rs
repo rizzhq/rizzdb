@@ -680,6 +680,50 @@ impl SqlExpr {
             SqlExpr::Func { args, .. } => args.iter_mut().for_each(f),
         }
     }
+
+    /// Calls `f` on each direct child expression, subqueries aside.
+    pub fn for_each_child(&self, mut f: impl FnMut(&SqlExpr)) {
+        match self {
+            SqlExpr::Column(_)
+            | SqlExpr::Literal(_)
+            | SqlExpr::Param(_)
+            | SqlExpr::Exists { .. }
+            | SqlExpr::ScalarSubquery(_)
+            | SqlExpr::ArraySubquery(_) => {}
+            SqlExpr::Agg { arg, .. } => arg.iter().for_each(|a| f(a)),
+            SqlExpr::Cmp(_, a, b)
+            | SqlExpr::And(a, b)
+            | SqlExpr::Or(a, b)
+            | SqlExpr::BinOp(_, a, b)
+            | SqlExpr::Like {
+                expr: a,
+                pattern: b,
+                ..
+            } => {
+                f(a);
+                f(b);
+            }
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a)
+            | SqlExpr::Neg(a)
+            | SqlExpr::Cast { expr: a, .. }
+            | SqlExpr::InSubquery { expr: a, .. }
+            | SqlExpr::InSet { expr: a, .. } => f(a),
+            SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.iter().for_each(|a| f(a));
+                for (w, t) in branches {
+                    f(w);
+                    f(t);
+                }
+                else_expr.iter().for_each(|a| f(a));
+            }
+            SqlExpr::Func { args, .. } => args.iter().for_each(f),
+        }
+    }
 }
 
 /// Drops the tree with an explicit stack, so dropping an expression takes the same stack

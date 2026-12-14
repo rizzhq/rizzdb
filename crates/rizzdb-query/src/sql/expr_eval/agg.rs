@@ -71,6 +71,16 @@ impl ExprAggState {
         }
     }
 
+    pub(crate) fn for_plan(agg: &rizzdb_sql::PlanAgg) -> Self {
+        match agg {
+            rizzdb_sql::PlanAgg::Std(func, _) => Self::new(&AggSpec::Std(*func, None)),
+            rizzdb_sql::PlanAgg::StringAgg { distinct, .. } => Self::StringAgg {
+                distinct: distinct.then(HashSet::new),
+                buf: None,
+            },
+        }
+    }
+
     pub(crate) fn push_star(&mut self) {
         if let Self::Count(n) = self {
             *n += 1;
@@ -301,149 +311,7 @@ pub(crate) fn exec_agg_with_exprs(
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
     let aggs = collect_select_aggs(select)?;
-
-    let all_plain_aggs = aggs.iter().all(|spec| {
-        matches!(
-            spec,
-            AggSpec::Std(_, None) | AggSpec::Std(_, Some(SqlExpr::Column(_)))
-        )
-    });
-    let all_plain_group_by = select.group_by.iter().all(|g| {
-        matches!(g, SqlExpr::Column(c) if !(c.table.is_none() && select.items.iter().any(|it| matches!(
-            it,
-            SelectItem::Expr { alias: Some(a), .. }
-                | SelectItem::Column { alias: Some(a), .. }
-                if *a == c.column
-        ))))
-    });
-    if !all_plain_aggs
-        || !all_plain_group_by
-        || select.filter.as_ref().is_some_and(expr_needs_row_eval)
-        || select
-            .joins
-            .iter()
-            .any(|j| j.on.as_ref().is_some_and(expr_needs_row_eval))
-        || select_has_non_coercible_mixed_cmp(reader, select)
-    {
-        return exec_agg_from_rows(reader, select, &aggs, exec_plain);
-    }
-
-    let mut base_items: Vec<SelectItem> = Vec::new();
-    for g in &select.group_by {
-        let SqlExpr::Column(col) = g else {
-            unreachable!("checked all_plain_group_by");
-        };
-        base_items.push(SelectItem::Column {
-            col: col.clone(),
-            alias: None,
-        });
-    }
-    for spec in &aggs {
-        let AggSpec::Std(func, arg) = spec else {
-            unreachable!("checked all_plain_aggs");
-        };
-        let col = match arg {
-            None => None,
-            Some(SqlExpr::Column(c)) => Some(c.clone()),
-            Some(_) => unreachable!("checked all_plain_aggs"),
-        };
-        base_items.push(SelectItem::Agg {
-            func: *func,
-            col,
-            alias: None,
-        });
-    }
-    if base_items.is_empty() {
-        base_items.push(SelectItem::Agg {
-            func: AggFunc::Count,
-            col: None,
-            alias: None,
-        });
-    }
-
-    let base_stmt = SelectStmt {
-        ctes: Vec::new(),
-        distinct: false,
-        items: base_items,
-        from: select.from.clone(),
-        joins: select.joins.clone(),
-        filter: select.filter.clone(),
-        group_by: select.group_by.clone(),
-        having: None,
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        limit_expr: None,
-        offset_expr: None,
-        unions: Vec::new(),
-    };
-    let base_rs = match exec_plain(&base_stmt) {
-        Ok(rs) => rs,
-        Err(Error::NumericOverflow)
-            if aggs
-                .iter()
-                .any(|s| matches!(s, AggSpec::Std(AggFunc::Sum | AggFunc::SumDistinct, _))) =>
-        {
-            return exec_agg_from_rows(reader, select, &aggs, exec_plain);
-        }
-        Err(e) => return Err(e),
-    };
-    let base_cols = base_rs.columns().to_vec();
-    let base_rows = base_rs.to_rows();
-
-    let effective_group_by = qualify_group_by_for_join(reader, select, &select.group_by);
-    finish_agg_rows(select, &aggs, &base_cols, &base_rows, &effective_group_by)
-}
-
-fn qualify_group_by_for_join(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    group_by: &[SqlExpr],
-) -> Vec<SqlExpr> {
-    if select.joins.is_empty() {
-        return group_by.to_vec();
-    }
-    let mut scope_cols: Vec<(String, String)> = Vec::new();
-    for tr in select
-        .from
-        .iter()
-        .chain(select.joins.iter().map(|j| &j.table))
-    {
-        let qual = tr.qualifier();
-        if let Ok(tid) = reader.table_id(&tr.name)
-            && let Ok(def) = reader.table_def(tid)
-        {
-            for (_, col) in def.live_columns() {
-                scope_cols.push((qual.clone(), col.name.clone()));
-            }
-        }
-    }
-    group_by
-        .iter()
-        .map(|g| {
-            if let SqlExpr::Column(col) = g
-                && col.table.is_none()
-            {
-                let mut hit: Option<&str> = None;
-                let mut count = 0usize;
-                for (q, name) in &scope_cols {
-                    if *name == col.column {
-                        hit = Some(q.as_str());
-                        count += 1;
-                    }
-                }
-                if count == 1
-                    && let Some(q) = hit
-                {
-                    return SqlExpr::Column(ColRef {
-                        table: Some(q.to_owned()),
-                        column: col.column.clone(),
-                    });
-                }
-            }
-            g.clone()
-        })
-        .collect()
+    exec_agg_from_rows(reader, select, &aggs, exec_plain)
 }
 
 pub(crate) fn expand_group_by_aliases(
@@ -596,32 +464,12 @@ fn exec_agg_from_rows(
                 offset_expr: None,
                 unions: Vec::new(),
             };
-            if let Some(ref std) = std_aggs {
-                match super::super::vec_expr::try_exec_agg_vectorized(
-                    reader,
-                    select,
-                    &base_stmt,
-                    post_filter.as_ref(),
-                    std,
-                    &col_qualifiers,
-                ) {
-                    Ok(Some(rs)) => return Ok(rs),
-                    Ok(None) => {}
-                    Err(Error::NumericOverflow)
-                        if std
-                            .iter()
-                            .any(|(f, _)| matches!(f, AggFunc::Sum | AggFunc::SumDistinct)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            if let Some(rs) = super::super::vec_expr::try_exec_agg_states(
-                reader,
-                select,
-                &base_stmt,
-                post_filter.as_ref(),
-                aggs,
-                &col_qualifiers,
-            )? {
+            let input = super::super::vec_agg::AggInput {
+                base_stmt: &base_stmt,
+                post_filter: post_filter.as_ref(),
+                col_qualifiers: &col_qualifiers,
+            };
+            if let Some(rs) = super::super::vec_agg::exec_aggregate(reader, select, &input)? {
                 return Ok(rs);
             }
             (exec_plain(&base_stmt)?, col_qualifiers, post_filter)

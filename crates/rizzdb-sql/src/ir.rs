@@ -559,6 +559,102 @@ pub enum TypedExpr {
 }
 
 impl TypedExpr {
+    /// Calls `f` on each direct child expression, subquery bodies aside.
+    pub fn for_each_child_mut(&mut self, mut f: impl FnMut(&mut TypedExpr)) {
+        match self {
+            Self::Column(_)
+            | Self::UnresolvedColumn(_)
+            | Self::Literal(..)
+            | Self::Param { .. }
+            | Self::Exists { .. }
+            | Self::ScalarSubquery { .. }
+            | Self::ArraySubquery { .. } => {}
+            Self::Cast { expr: a, .. }
+            | Self::Neg { expr: a, .. }
+            | Self::Not(a)
+            | Self::IsNull(a)
+            | Self::InSet { expr: a, .. }
+            | Self::InSubquery { expr: a, .. } => f(a),
+            Self::BinOp { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::Like {
+                expr: a,
+                pattern: b,
+                ..
+            } => {
+                f(a);
+                f(b);
+            }
+            Self::Case {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                operand.iter_mut().for_each(|a| f(a));
+                for (w, t) in branches {
+                    f(w);
+                    f(t);
+                }
+                else_expr.iter_mut().for_each(|a| f(a));
+            }
+            Self::Func { args, .. } => args.iter_mut().for_each(f),
+            Self::Agg { arg, .. } => arg.iter_mut().for_each(|a| f(a)),
+        }
+    }
+
+    /// Calls `f` on each direct child expression, subquery bodies aside.
+    pub fn for_each_child(&self, mut f: impl FnMut(&TypedExpr)) {
+        match self {
+            Self::Column(_)
+            | Self::UnresolvedColumn(_)
+            | Self::Literal(..)
+            | Self::Param { .. }
+            | Self::Exists { .. }
+            | Self::ScalarSubquery { .. }
+            | Self::ArraySubquery { .. } => {}
+            Self::Cast { expr: a, .. }
+            | Self::Neg { expr: a, .. }
+            | Self::Not(a)
+            | Self::IsNull(a)
+            | Self::InSet { expr: a, .. }
+            | Self::InSubquery { expr: a, .. } => f(a),
+            Self::BinOp { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::Like {
+                expr: a,
+                pattern: b,
+                ..
+            } => {
+                f(a);
+                f(b);
+            }
+            Self::Case {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                operand.iter().for_each(|a| f(a));
+                for (w, t) in branches {
+                    f(w);
+                    f(t);
+                }
+                else_expr.iter().for_each(|a| f(a));
+            }
+            Self::Func { args, .. } => args.iter().for_each(f),
+            Self::Agg { arg, .. } => arg.iter().for_each(|a| f(a)),
+        }
+    }
+
     /// Returns the tri-state [`ExprType`] of this expression node.
     #[must_use]
     pub fn expr_type(&self) -> ExprType {
@@ -1191,15 +1287,18 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .as_ref()
                 .map(|f| self.bind_expr_inner(f, params))
                 .transpose()?;
-            let group_by: Vec<TypedExpr> = select
-                .group_by
+            let group_by_sql = crate::grouping::expand_group_by_aliases(select, &scope);
+            let group_by: Vec<TypedExpr> = group_by_sql
                 .iter()
                 .map(|g| self.bind_expr_inner(g, params))
                 .collect::<Result<_>>()?;
             let having = select
                 .having
                 .as_ref()
-                .map(|h| self.bind_expr_inner(h, params))
+                .map(|h| {
+                    let h = crate::grouping::resolve_having_aliases(h, select, &group_by_sql);
+                    self.bind_expr_inner(&h, params)
+                })
                 .transpose()?;
 
             // Bind SELECT projections (expanding `*` and `table.*`).
