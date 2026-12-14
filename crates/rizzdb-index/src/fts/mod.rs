@@ -1591,6 +1591,7 @@ impl FtsIndex {
         {
             let mut bi = seg.first_block_for_prefix(prefix);
             'blocks: while bi < seg.blocks.len() {
+                rizzdb_core::check_query_cancel()?;
                 if bi > 0
                     && !seg.blocks[bi].first_term.starts_with(prefix)
                     && seg.blocks[bi].first_term.as_ref() > prefix
@@ -1642,10 +1643,17 @@ impl FtsIndex {
 
         if has_delta {
             let mut delta_added = 0usize;
-            for (term, dp) in self.postings.range::<str, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            )) {
+            for (scanned, (term, dp)) in self
+                .postings
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .enumerate()
+            {
+                if (scanned & 0xff) == 0 {
+                    rizzdb_core::check_query_cancel()?;
+                }
                 if !term.starts_with(prefix) {
                     break;
                 }
@@ -1788,6 +1796,7 @@ impl FtsIndex {
                 hit_blocks.sort_unstable();
                 let auto = Lev1Automaton::new(tok.as_bytes());
                 for bi in hit_blocks {
+                    rizzdb_core::check_query_cancel()?;
                     let block = seg.read_dict_block(bi)?;
                     for e in block.iter() {
                         let is_hit = match &auto {
@@ -1874,7 +1883,7 @@ impl FtsIndex {
                 }
             }
             true
-        });
+        })?;
         if let Some(e) = delta_err {
             return Err(e);
         }
@@ -1895,6 +1904,7 @@ impl FtsIndex {
         let mut used_typo_fallback = false;
 
         for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
+            rizzdb_core::check_query_cancel()?;
             let exact = self.resolve_exact_term(tok.as_str(), need_title)?;
             let mut expanded = Vec::new();
 
@@ -1932,6 +1942,7 @@ impl FtsIndex {
 
         for phrase in &parsed.phrases {
             for term in phrase {
+                rizzdb_core::check_query_cancel()?;
                 let Some(exact) = self.resolve_exact_term(term.as_str(), need_title)? else {
                     return Ok(None);
                 };
@@ -1964,6 +1975,7 @@ impl FtsIndex {
         let mut used_typo_fallback = false;
 
         for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
+            rizzdb_core::check_query_cancel()?;
             let base_exact = self
                 .resolve_exact_term(tok.as_str(), need_title)?
                 .and_then(|p| subtract_opt_docs(p, Some(affected)));
@@ -2018,6 +2030,7 @@ impl FtsIndex {
 
         for phrase in &parsed.phrases {
             for term in phrase {
+                rizzdb_core::check_query_cancel()?;
                 let base_exact = self
                     .resolve_exact_term(term.as_str(), need_title)?
                     .and_then(|p| subtract_opt_docs(p, Some(affected)));
@@ -2074,7 +2087,7 @@ impl FtsIndex {
                 if (idx & 0x3f) == 0 {
                     rizzdb_core::check_query_cancel()?;
                 }
-                if doc_matches_phrase(doc_id, &lists) {
+                if doc_matches_phrase(doc_id, &lists)? {
                     next_matched.push(doc_id);
                 }
             }
@@ -2134,7 +2147,7 @@ impl FtsIndex {
         };
 
         let mut matched = if let Some(f) = filter {
-            intersect_with_filter(&resolved, f)
+            intersect_with_filter(&resolved, f)?
         } else if resolved.len() == 1 {
             if limit == 0 && phrases.is_empty() {
                 let only = resolved.pop().expect("len == 1");
@@ -2149,7 +2162,7 @@ impl FtsIndex {
             }
             resolved[0].bitmap.as_ref().clone()
         } else {
-            intersect_resolved(&resolved)
+            intersect_resolved(&resolved)?
         };
 
         if !phrases.is_empty() {
@@ -2247,21 +2260,21 @@ impl FtsIndex {
         let owned_matched;
         let matched: &RoaringBitmap = if !phrases.is_empty() {
             let cand = if let Some(f) = filter {
-                intersect_with_filter(&resolved, f)
+                intersect_with_filter(&resolved, f)?
             } else if resolved.len() == 1 {
                 resolved[0].bitmap.as_ref().clone()
             } else {
-                intersect_resolved(&resolved)
+                intersect_resolved(&resolved)?
             };
             owned_matched = self.filter_phrases(cand, &phrases, None)?;
             &owned_matched
         } else if let Some(f) = filter {
-            owned_matched = intersect_with_filter(&resolved, f);
+            owned_matched = intersect_with_filter(&resolved, f)?;
             &owned_matched
         } else if resolved.len() == 1 {
             resolved[0].bitmap.as_ref()
         } else {
-            owned_matched = intersect_resolved(&resolved);
+            owned_matched = intersect_resolved(&resolved)?;
             &owned_matched
         };
 
@@ -2364,7 +2377,7 @@ impl FtsIndex {
         };
 
         let mut matched = if let Some(f) = filter {
-            intersect_with_filter(&resolved, f)
+            intersect_with_filter(&resolved, f)?
         } else if resolved.len() == 1 {
             if limit == 0 && phrases.is_empty() {
                 let only = resolved.pop().expect("len == 1");
@@ -2379,7 +2392,7 @@ impl FtsIndex {
             }
             resolved[0].bitmap.as_ref().clone()
         } else {
-            intersect_resolved(&resolved)
+            intersect_resolved(&resolved)?
         };
 
         if !phrases.is_empty() {
@@ -2488,21 +2501,21 @@ impl FtsIndex {
         let owned_matched;
         let matched: &RoaringBitmap = if !phrases.is_empty() {
             let cand = if let Some(f) = filter {
-                intersect_with_filter(&resolved, f)
+                intersect_with_filter(&resolved, f)?
             } else if resolved.len() == 1 {
                 resolved[0].bitmap.as_ref().clone()
             } else {
-                intersect_resolved(&resolved)
+                intersect_resolved(&resolved)?
             };
             owned_matched = self.filter_phrases(cand, &phrases, Some((affected, overlay)))?;
             &owned_matched
         } else if let Some(f) = filter {
-            owned_matched = intersect_with_filter(&resolved, f);
+            owned_matched = intersect_with_filter(&resolved, f)?;
             &owned_matched
         } else if resolved.len() == 1 {
             resolved[0].bitmap.as_ref()
         } else {
-            owned_matched = intersect_resolved(&resolved);
+            owned_matched = intersect_resolved(&resolved)?;
             &owned_matched
         };
 
@@ -2547,17 +2560,20 @@ impl FtsIndex {
 
 /// Returns `true` if `doc_id` contains consecutive positions `p, p+1, ..., p+(k-1)` across `lists`.
 #[inline]
-fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList]) -> bool {
+fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList]) -> Result<bool> {
     debug_assert!(lists.len() >= 2);
     let p0 = lists[0].positions_of(doc_id);
     if p0.is_empty() {
-        return false;
+        return Ok(false);
     }
     let rest: Vec<&[u32]> = lists[1..].iter().map(|l| l.positions_of(doc_id)).collect();
     if rest.iter().any(|s| s.is_empty()) {
-        return false;
+        return Ok(false);
     }
-    'outer: for &start_pos in p0 {
+    'outer: for (pi, &start_pos) in p0.iter().enumerate() {
+        if (pi & 0xff) == 0 {
+            rizzdb_core::check_query_cancel()?;
+        }
         for (offset_idx, slice) in rest.iter().enumerate() {
             let Some(target) = start_pos.checked_add((offset_idx + 1) as u32) else {
                 continue 'outer;
@@ -2566,9 +2582,9 @@ fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList]) -> bool {
                 continue 'outer;
             }
         }
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 type PostingPair = (PostingList, Option<PostingList>);
@@ -2663,26 +2679,35 @@ fn build_resolved_token(
     })
 }
 
-fn intersect_with_filter(resolved: &[ResolvedToken], filter: &RoaringBitmap) -> RoaringBitmap {
+fn intersect_with_filter(
+    resolved: &[ResolvedToken],
+    filter: &RoaringBitmap,
+) -> Result<RoaringBitmap> {
     let mut m = resolved[0].bitmap.as_ref() & filter;
-    for rt in &resolved[1..] {
+    for (idx, rt) in resolved[1..].iter().enumerate() {
+        if (idx & 0x3f) == 0 {
+            rizzdb_core::check_query_cancel()?;
+        }
         if m.is_empty() {
             break;
         }
         m &= rt.bitmap.as_ref();
     }
-    m
+    Ok(m)
 }
 
-fn intersect_resolved(resolved: &[ResolvedToken]) -> RoaringBitmap {
+fn intersect_resolved(resolved: &[ResolvedToken]) -> Result<RoaringBitmap> {
     let mut m = resolved[0].bitmap.as_ref() & resolved[1].bitmap.as_ref();
-    for rt in &resolved[2..] {
+    for (idx, rt) in resolved[2..].iter().enumerate() {
+        if (idx & 0x3f) == 0 {
+            rizzdb_core::check_query_cancel()?;
+        }
         if m.is_empty() {
             break;
         }
         m &= rt.bitmap.as_ref();
     }
-    m
+    Ok(m)
 }
 
 impl ResolvedToken {

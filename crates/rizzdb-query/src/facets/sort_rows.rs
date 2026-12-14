@@ -1185,13 +1185,55 @@ pub(super) fn candidate_batches<'r>(
     columns: &'r [ColumnId],
 ) -> Result<BatchIter<'r>> {
     if let Some(r) = request {
-        match reader.try_facet_candidates(r, columns) {
-            Ok(batch) => {
-                // The candidates are one batch, held whole.
-                crate::budget::charge_batch(&batch);
-                crate::budget::check()?;
-                return Ok(Box::new(std::iter::once(Ok(batch))));
+        match reader.facet_candidate_ids(r, false) {
+            Ok(Some(ids)) => {
+                let table = plan.table;
+                let metered = crate::budget::metered();
+                let mut ids_guard = crate::budget::BudgetGuard::new();
+                if metered {
+                    ids_guard.reserve(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                }
+                let mut pos = 0usize;
+                let iter = std::iter::from_fn(move || {
+                    let _keep = &ids_guard;
+                    if pos >= ids.len() {
+                        return None;
+                    }
+                    if let Err(e) = crate::budget::check_cancel() {
+                        pos = ids.len();
+                        return Some(Err(e));
+                    }
+                    let end = (pos + 4_096).min(ids.len());
+                    let chunk = &ids[pos..end];
+                    pos = end;
+                    match reader.fetch_rows_columns(table, chunk, columns) {
+                        Ok(batch) => {
+                            if metered {
+                                let mut bg = crate::budget::BudgetGuard::new();
+                                if let Err(e) = bg.reserve(crate::budget::batch_bytes(&batch)) {
+                                    pos = ids.len();
+                                    return Some(Err(e));
+                                }
+                            }
+                            Some(Ok(batch))
+                        }
+                        Err(e) => {
+                            pos = ids.len();
+                            Some(Err(e))
+                        }
+                    }
+                });
+                return Ok(Box::new(iter));
             }
+            Ok(None) => match reader.try_facet_candidates(r, columns) {
+                Ok(batch) => {
+                    crate::budget::charge_batch(&batch);
+                    crate::budget::check()?;
+                    return Ok(Box::new(std::iter::once(Ok(batch))));
+                }
+                Err(Error::NotCovered { .. }) => {}
+                Err(e) => return Err(e),
+            },
             Err(Error::NotCovered { .. }) => {}
             Err(e) => return Err(e),
         }

@@ -960,21 +960,39 @@ fn lookup_by_keys(
             }
         }
     }
-    // The rows of all the keys in one read (batched and projected by the storage).
+    // Fetch keys in bounded chunks so wide projected rows respect QueryMemoryPool even when
+    // post-fetch filters discard most or all rows.
+    const PK_LOOKUP_CHUNK: usize = 256;
+    let metered = crate::budget::metered();
+    let mut rows_guard = crate::budget::BudgetGuard::new();
     let mut rows = Vec::new();
-    for item in reader
-        .get_many_by_pk_projected(target.table, &distinct, &fetch_cols)?
-        .into_iter()
-        .flatten()
-    {
-        let (_, mut values) = item;
-        if !row_matches_filters(target.filters, &fetch_cols, &values)? {
-            continue;
+    for key_chunk in distinct.chunks(PK_LOOKUP_CHUNK) {
+        crate::budget::check_cancel()?;
+        let fetched = reader.get_many_by_pk_projected(target.table, key_chunk, &fetch_cols)?;
+        let mut chunk_guard = crate::budget::BudgetGuard::new();
+        if metered {
+            let chunk_bytes: usize = fetched
+                .iter()
+                .filter_map(|x| x.as_ref())
+                .map(|(_, vals)| crate::budget::row_values_bytes(vals))
+                .sum();
+            chunk_guard.reserve(chunk_bytes)?;
         }
-        values.truncate(proj.len());
-        rows.push(values);
+        for (_, mut values) in fetched.into_iter().flatten() {
+            if !row_matches_filters(target.filters, &fetch_cols, &values)? {
+                continue;
+            }
+            values.truncate(proj.len());
+            if metered {
+                rows_guard.reserve(crate::budget::row_values_bytes(&values))?;
+            }
+            rows.push(values);
+        }
     }
-    Ok(Some((rows_to_result_set(&schema, &rows), map)))
+    let rs = rows_to_result_set(&schema, &rows);
+    drop(rows);
+    drop(rows_guard);
+    Ok(Some((charged(rs)?, map)))
 }
 
 fn eval_child_pruned(

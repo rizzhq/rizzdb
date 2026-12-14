@@ -91,43 +91,19 @@ impl TypeCoercer {
                     .projections
                     .get(col_idx)
                     .and_then(|p| p.expr.expr_type().as_data_type());
-                let branch_dts = std::iter::once(first_dt).chain(select.unions.iter().map(|ub| {
-                    ub.select
-                        .projections
-                        .get(col_idx)
-                        .and_then(|p| p.expr.expr_type().as_data_type())
-                }));
+                let branch_dts = std::iter::once(first_dt).chain(
+                    select
+                        .unions
+                        .iter()
+                        .map(|ub| crate::ir::bound_select_col_type(&ub.select, col_idx)),
+                );
                 let common = rizzdb_core::select_common_type_opt(branch_dts);
                 if let Some(c) = common {
                     *col_dt = c;
                 }
                 col_common.push(common);
             }
-            for (proj, common) in select.projections.iter_mut().zip(&col_common) {
-                if let Some(target_dt) = *common {
-                    if needs_branch_cast(proj.expr.expr_type(), target_dt) {
-                        let wrapped = wrap_with_cast(proj.expr.clone(), target_dt);
-                        proj.expr = wrapped;
-                    }
-                    proj.data_type = target_dt;
-                }
-            }
-            for ub in &mut select.unions {
-                for (proj, common) in ub.select.projections.iter_mut().zip(&col_common) {
-                    if let Some(target_dt) = *common {
-                        if needs_branch_cast(proj.expr.expr_type(), target_dt) {
-                            let wrapped = wrap_with_cast(proj.expr.clone(), target_dt);
-                            proj.expr = wrapped;
-                        }
-                        proj.data_type = target_dt;
-                    }
-                }
-                for (dst, common) in ub.select.output_schema.iter_mut().zip(&col_common) {
-                    if let Some(target_dt) = *common {
-                        dst.1 = target_dt;
-                    }
-                }
-            }
+            apply_union_target_types(&mut select, &col_common);
         }
         select.output_schema = output_schema;
         select
@@ -387,6 +363,26 @@ fn wrap_with_cast(expr: TypedExpr, common_dt: DataType) -> TypedExpr {
     TypedExpr::Cast {
         expr: Box::new(expr),
         target,
+    }
+}
+
+fn apply_union_target_types(select: &mut BoundSelect, col_common: &[Option<DataType>]) {
+    for (proj, common) in select.projections.iter_mut().zip(col_common) {
+        if let Some(target_dt) = *common {
+            if needs_branch_cast(proj.expr.expr_type(), target_dt) {
+                let wrapped = wrap_with_cast(proj.expr.clone(), target_dt);
+                proj.expr = wrapped;
+            }
+            proj.data_type = target_dt;
+        }
+    }
+    for (dst, common) in select.output_schema.iter_mut().zip(col_common) {
+        if let Some(target_dt) = *common {
+            dst.1 = target_dt;
+        }
+    }
+    for ub in &mut select.unions {
+        apply_union_target_types(&mut ub.select, col_common);
     }
 }
 

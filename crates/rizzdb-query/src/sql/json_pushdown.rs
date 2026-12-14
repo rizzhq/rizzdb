@@ -997,15 +997,14 @@ pub(crate) fn try_plan_json_subcol_scan(
             if selective {
                 let cand_usize = usize::try_from(cand_len).unwrap_or(usize::MAX);
                 let need_bytes = cand_usize.saturating_mul(std::mem::size_of::<RowId>());
-                // Probe remaining budget without latching `Meter::exceeded` so over-budget
-                // candidate sets fall back cleanly to the streaming scan.
-                if crate::budget::remaining_bytes().is_some_and(|rem| need_bytes > rem) {
+                // Reserve atomically without latching `Meter::exceeded` so over-budget candidate
+                // sets fall back cleanly to the streaming scan even under concurrent pool pressure.
+                if crate::budget::metered()
+                    && !matches!(json_bitmap_guard.try_reserve(need_bytes), Ok(true))
+                {
                     json_bitmap_covered_cols.clear();
                     None
                 } else {
-                    if crate::budget::metered() && json_bitmap_guard.reserve(need_bytes).is_err() {
-                        return None;
-                    }
                     let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
                     Some((idx_name, ids))
                 }

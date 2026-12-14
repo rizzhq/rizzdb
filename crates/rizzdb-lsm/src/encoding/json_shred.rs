@@ -89,6 +89,8 @@ impl ValueChunk {
             return Ok(());
         }
         let norm = path;
+        let mut sink =
+            crate::decode_sink::BoundedDecodeSink::new("G12: json subcolumn extracted bytes");
         if let Data::JsonShredded { subcols, residual } = &self.data {
             let j_start = if r.start < self.puts {
                 self.data_index(r.start)
@@ -108,6 +110,8 @@ impl ValueChunk {
                     }
                     let mut tmp = Column::with_capacity(sc.data_type, j_end - j_start);
                     sc.chunk.decode_range(j_start..j_end, &mut tmp, None)?;
+                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
+                        std::collections::HashMap::new();
                     let mut lj = 0usize;
                     for i in r {
                         if !self.is_valid(i) {
@@ -118,7 +122,7 @@ impl ValueChunk {
                             if sc.data_type == target {
                                 out.push(&v);
                             } else {
-                                out.push(&coerce_shredded_scalar(&v, target));
+                                push_coerced_bounded(&v, target, &mut memo, &mut sink, out)?;
                             }
                         }
                     }
@@ -133,6 +137,8 @@ impl ValueChunk {
                     };
                     let mut tmp = Column::with_capacity(DataType::Json, j_end - j_start);
                     res_chunk.decode_range(j_start..j_end, &mut tmp, None)?;
+                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
+                        std::collections::HashMap::new();
                     let mut lj = 0usize;
                     for i in r {
                         if !self.is_valid(i) {
@@ -140,14 +146,7 @@ impl ValueChunk {
                         } else {
                             let v = tmp.get(lj);
                             lj += 1;
-                            match v {
-                                Value::Json(j) => {
-                                    let ext = json_extract_normalized_typed(&j, norm, target)
-                                        .map_err(|e| format!("G12: {e}"))?;
-                                    out.push(&ext);
-                                }
-                                _ => out.push(&Value::Null),
-                            }
+                            push_extracted_bounded(&v, norm, target, &mut memo, &mut sink, out)?;
                         }
                     }
                     return Ok(());
@@ -159,15 +158,11 @@ impl ValueChunk {
         }
         let mut raw = Column::with_capacity(DataType::Json, r.len());
         self.decode_range(r, &mut raw, None)?;
+        let mut memo: std::collections::HashMap<(usize, usize), Value> =
+            std::collections::HashMap::new();
         for idx in 0..raw.len() {
-            match raw.get(idx) {
-                Value::Json(j) => {
-                    let ext = json_extract_normalized_typed(&j, norm, target)
-                        .map_err(|e| format!("G12: {e}"))?;
-                    out.push(&ext);
-                }
-                _ => out.push(&Value::Null),
-            }
+            let v = raw.get(idx);
+            push_extracted_bounded(&v, norm, target, &mut memo, &mut sink, out)?;
         }
         Ok(())
     }
@@ -192,6 +187,8 @@ impl ValueChunk {
             return Ok(());
         }
         let norm = path;
+        let mut sink =
+            crate::decode_sink::BoundedDecodeSink::new("G12: json subcolumn extracted bytes");
         if let Data::JsonShredded { subcols, residual } = &self.data {
             match subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes())) {
                 Ok(idx) => {
@@ -208,6 +205,8 @@ impl ValueChunk {
                     }
                     let mut tmp = Column::with_capacity(sc.data_type, data_sel.len());
                     sc.chunk.gather(&data_sel, &mut tmp)?;
+                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
+                        std::collections::HashMap::new();
                     let mut lj = 0usize;
                     for &slot in sel {
                         if !self.is_valid(slot as usize) {
@@ -218,7 +217,7 @@ impl ValueChunk {
                             if sc.data_type == target {
                                 out.push(&v);
                             } else {
-                                out.push(&coerce_shredded_scalar(&v, target));
+                                push_coerced_bounded(&v, target, &mut memo, &mut sink, out)?;
                             }
                         }
                     }
@@ -240,6 +239,8 @@ impl ValueChunk {
                     }
                     let mut tmp = Column::with_capacity(DataType::Json, data_sel.len());
                     res_chunk.gather(&data_sel, &mut tmp)?;
+                    let mut memo: std::collections::HashMap<(usize, usize), Value> =
+                        std::collections::HashMap::new();
                     let mut lj = 0usize;
                     for &slot in sel {
                         if !self.is_valid(slot as usize) {
@@ -247,14 +248,7 @@ impl ValueChunk {
                         } else {
                             let v = tmp.get(lj);
                             lj += 1;
-                            match v {
-                                Value::Json(j) => {
-                                    let ext = json_extract_normalized_typed(&j, norm, target)
-                                        .map_err(|e| format!("G12: {e}"))?;
-                                    out.push(&ext);
-                                }
-                                _ => out.push(&Value::Null),
-                            }
+                            push_extracted_bounded(&v, norm, target, &mut memo, &mut sink, out)?;
                         }
                     }
                     return Ok(());
@@ -266,15 +260,11 @@ impl ValueChunk {
         }
         let mut raw = Column::with_capacity(DataType::Json, sel.len());
         self.gather(sel, &mut raw)?;
+        let mut memo: std::collections::HashMap<(usize, usize), Value> =
+            std::collections::HashMap::new();
         for idx in 0..raw.len() {
-            match raw.get(idx) {
-                Value::Json(j) => {
-                    let ext = json_extract_normalized_typed(&j, norm, target)
-                        .map_err(|e| format!("G12: {e}"))?;
-                    out.push(&ext);
-                }
-                _ => out.push(&Value::Null),
-            }
+            let v = raw.get(idx);
+            push_extracted_bounded(&v, norm, target, &mut memo, &mut sink, out)?;
         }
         Ok(())
     }
@@ -372,4 +362,78 @@ impl ValueChunk {
         }
         Ok(evaluated)
     }
+}
+
+const MAX_JSON_SUBCOL_MEMO_ENTRIES: usize = 1024;
+
+#[inline]
+fn value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => s.len(),
+        Value::Json(j) => j.as_str().len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    }
+}
+
+fn push_coerced_bounded(
+    v: &Value,
+    target: DataType,
+    memo: &mut std::collections::HashMap<(usize, usize), Value>,
+    sink: &mut crate::decode_sink::BoundedDecodeSink,
+    out: &mut Column,
+) -> Result<(), String> {
+    let key = match v {
+        Value::Text(s) => Some((s.as_ptr() as usize, s.len())),
+        Value::Json(j) => Some((j.as_str().as_ptr() as usize, j.as_str().len())),
+        Value::Bytes(b) => Some((b.as_ptr() as usize, b.len())),
+        _ => None,
+    };
+    if let Some(k) = key
+        && let Some(cached) = memo.get(&k)
+    {
+        out.push(cached);
+        return Ok(());
+    }
+    let coerced = coerce_shredded_scalar(v, target);
+    let bytes = value_heap_bytes(&coerced);
+    if bytes > 0 {
+        sink.charge(bytes)?;
+    }
+    if let Some(k) = key
+        && memo.len() < MAX_JSON_SUBCOL_MEMO_ENTRIES
+    {
+        memo.insert(k, coerced.clone());
+    }
+    out.push(&coerced);
+    Ok(())
+}
+
+fn push_extracted_bounded(
+    v: &Value,
+    norm: &str,
+    target: DataType,
+    memo: &mut std::collections::HashMap<(usize, usize), Value>,
+    sink: &mut crate::decode_sink::BoundedDecodeSink,
+    out: &mut Column,
+) -> Result<(), String> {
+    let Value::Json(j) = v else {
+        out.push(&Value::Null);
+        return Ok(());
+    };
+    let key = (j.as_str().as_ptr() as usize, j.as_str().len());
+    if let Some(cached) = memo.get(&key) {
+        out.push(cached);
+        return Ok(());
+    }
+    let ext = json_extract_normalized_typed(j, norm, target).map_err(|e| format!("G12: {e}"))?;
+    let bytes = value_heap_bytes(&ext);
+    if bytes > 0 {
+        sink.charge(bytes)?;
+    }
+    if memo.len() < MAX_JSON_SUBCOL_MEMO_ENTRIES {
+        memo.insert(key, ext.clone());
+    }
+    out.push(&ext);
+    Ok(())
 }

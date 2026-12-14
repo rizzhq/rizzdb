@@ -255,36 +255,51 @@ pub(super) fn try_eval_limit_pk_lookup_join(
                 }
             }
 
+            const PK_LOOKUP_CHUNK: usize = 256;
             let (fetch_cols, out_types) = &step_fetch_specs[i];
-            let fetched = if distinct_keys.is_empty() {
-                Vec::new()
-            } else {
-                reader.get_many_by_pk_projected(step.target.table, &distinct_keys, fetch_cols)?
-            };
-            profile::count(Counter::JoinBuildRows, fetched.len() as u64);
-
-            // Pack matching parent rows into dense columnar storage indexed by `distinct_to_row`.
-            // `parent_cols` holds only the `needed` output prefix; filter-only columns are dropped.
-            let found_count = fetched.iter().filter(|x| x.is_some()).count();
+            let metered = crate::budget::metered();
+            let mut step_guard = crate::budget::BudgetGuard::new();
             let mut parent_cols: Vec<Column> = out_types
                 .iter()
-                .map(|dt| Column::with_capacity(*dt, found_count))
+                .map(|dt| Column::with_capacity(*dt, distinct_keys.len().min(PK_LOOKUP_CHUNK)))
                 .collect();
-            let mut distinct_to_row: Vec<Option<usize>> = Vec::with_capacity(fetched.len());
+            let mut distinct_to_row: Vec<Option<usize>> = Vec::with_capacity(distinct_keys.len());
             let mut next_row = 0usize;
-            for item in fetched {
-                if let Some((_, vals)) = item
-                    && row_matches_filters(step.target.filters, fetch_cols, &vals)?
-                {
-                    for (col, val) in parent_cols.iter_mut().zip(&vals) {
-                        col.push(val);
+            let mut fetched_total = 0u64;
+            for key_chunk in distinct_keys.chunks(PK_LOOKUP_CHUNK) {
+                crate::budget::check_cancel()?;
+                let fetched =
+                    reader.get_many_by_pk_projected(step.target.table, key_chunk, fetch_cols)?;
+                fetched_total += fetched.len() as u64;
+                let mut chunk_guard = crate::budget::BudgetGuard::new();
+                if metered {
+                    let chunk_bytes: usize = fetched
+                        .iter()
+                        .filter_map(|x| x.as_ref())
+                        .map(|(_, vals)| crate::budget::row_values_bytes(vals))
+                        .sum();
+                    chunk_guard.reserve(chunk_bytes)?;
+                }
+                for item in fetched {
+                    if let Some((_, vals)) = item
+                        && row_matches_filters(step.target.filters, fetch_cols, &vals)?
+                    {
+                        if metered {
+                            step_guard.reserve(crate::budget::row_values_bytes(
+                                &vals[..parent_cols.len()],
+                            ))?;
+                        }
+                        for (col, val) in parent_cols.iter_mut().zip(&vals) {
+                            col.push(val);
+                        }
+                        distinct_to_row.push(Some(next_row));
+                        next_row += 1;
+                    } else {
+                        distinct_to_row.push(None);
                     }
-                    distinct_to_row.push(Some(next_row));
-                    next_row += 1;
-                } else {
-                    distinct_to_row.push(None);
                 }
             }
+            profile::count(Counter::JoinBuildRows, fetched_total);
 
             match step.kind {
                 JoinKind::Inner => {
@@ -311,6 +326,9 @@ pub(super) fn try_eval_limit_pk_lookup_join(
                     } else {
                         parent_cols.iter().map(|c| c.gather(&keep_parent)).collect()
                     };
+                    if metered {
+                        crate::budget::charge(crate::budget::columns_bytes(&aligned, cur_len));
+                    }
                     step_cols.push(aligned);
                 }
                 JoinKind::Left => {
@@ -326,10 +344,14 @@ pub(super) fn try_eval_limit_pk_lookup_join(
                             .map(|c| gather_column_opt(c, &parent_opt))
                             .collect()
                     };
+                    if metered {
+                        crate::budget::charge(crate::budget::columns_bytes(&aligned, cur_len));
+                    }
                     step_cols.push(aligned);
                 }
                 JoinKind::Semi | JoinKind::Anti => unreachable!("filtered in extract_lookup_chain"),
             }
+            drop(step_guard);
 
             crate::budget::check()?;
             if cur_len == 0 {

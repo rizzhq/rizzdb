@@ -284,23 +284,50 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
-    let is_untyped_null_col = |stmt: &SelectStmt, rows: &[Vec<Value>], ci: usize| -> bool {
-        matches!(
-            stmt.items.get(ci),
-            Some(SelectItem::Expr {
-                expr: SqlExpr::Literal(Value::Null),
-                ..
-            })
-        ) && (stmt.unions.is_empty()
-            || rows
+    let untyped_mask = |vr: &VirtualReader<'_, R>,
+                        stmt: &SelectStmt,
+                        rows: &[Vec<Value>],
+                        ncols: usize|
+     -> Vec<bool> {
+        let described =
+            rizzdb_sql::describe_select_untyped_nulls(&crate::sql::ReaderCatalog(vr), stmt);
+        if described.len() == ncols {
+            (0..ncols)
+                .map(|ci| {
+                    described[ci]
+                        && (stmt.unions.is_empty()
+                            || rows
+                                .iter()
+                                .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
+                })
+                .collect()
+        } else {
+            let has_wildcard = stmt
+                .items
                 .iter()
-                .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
+                .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
+            (0..ncols)
+                .map(|ci| {
+                    !has_wildcard
+                        && matches!(
+                            stmt.items.get(ci),
+                            Some(SelectItem::Expr {
+                                expr: SqlExpr::Literal(Value::Null),
+                                ..
+                            })
+                        )
+                        && (stmt.unions.is_empty()
+                            || rows
+                                .iter()
+                                .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
+                })
+                .collect()
+        }
     };
     let mut schema = first_rs.columns().to_vec();
     let first_rows = first_rs.to_rows();
-    let mut col_untyped: Vec<bool> = (0..schema.len())
-        .map(|ci| is_untyped_null_col(&first_branch, &first_rows, ci))
-        .collect();
+    let mut col_untyped: Vec<bool> =
+        untyped_mask(vreader, &first_branch, &first_rows, schema.len());
     let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
     branches.push((true, first_rows));
 
@@ -319,9 +346,9 @@ fn exec_union_in_virtual<R: Reader>(
         }
         let br_cols = br_rs.columns().to_vec();
         let br_rows = br_rs.to_rows();
+        let br_untyped_mask = untyped_mask(vreader, branch, &br_rows, schema.len());
         for (ci, (dst, (_, src_ty))) in schema.iter_mut().zip(br_cols.iter()).enumerate() {
-            let br_untyped = is_untyped_null_col(branch, &br_rows, ci);
-            if br_untyped {
+            if br_untyped_mask[ci] {
                 continue;
             }
             if col_untyped[ci] {

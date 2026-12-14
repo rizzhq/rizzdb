@@ -341,6 +341,33 @@ impl Txn<'_> {
         }
     }
 
+    /// Returns the sorted candidate [`RowId`]s for the `Fetch` facet path (committed superset
+    /// unioned with this transaction's live writes on `r.table`) without reading row payloads,
+    /// enabling callers to stream row fetches in bounded chunks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_candidates`] (`wait == true`) or [`Txn::try_facet_candidates`] (`wait == false`).
+    pub fn facet_candidate_ids(&self, r: &FacetRequest, wait: bool) -> Result<Vec<RowId>> {
+        self.guarded(Some(r.table), || {
+            let (_table, plan) = self.facet_plan(r)?;
+            let sets = self.facet_sets(&plan, r, wait)?;
+            let own = self.own_rows(r.table);
+            let mut ids = facet_candidates(&plan, &sets, r, &own);
+            let own_live = images(&own);
+            if !own_live.is_empty() {
+                ids.reserve(own_live.len());
+                for (id, _) in own_live {
+                    ids.push(id);
+                }
+                ids.sort_unstable();
+                ids.dedup();
+            }
+            self.count_index_scan(ids.len(), 0, 0);
+            Ok(ids)
+        })
+    }
+
     /// Returns the rows `r` matches, as a set of row sequences, without reading them: the
     /// captured bitmaps' answer, with the rows changed since their capture rechecked by value
     /// (as [`Txn::facet_counts_filtered`]'s `matched`, whose count is this set's size). `None`

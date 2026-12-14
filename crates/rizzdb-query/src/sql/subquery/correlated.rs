@@ -55,32 +55,45 @@ fn table_ref_column_names<R: Reader>(
     cols
 }
 
+type ScopeSchema = Vec<(String, String, rizzdb_core::DataType)>;
+
 pub(super) fn collect_scope_schema<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     from: &TableRef,
     joins: &[JoinClause],
-) -> Result<Vec<(String, String, rizzdb_core::DataType)>> {
+) -> Result<(ScopeSchema, Vec<bool>)> {
     let mut schema = Vec::new();
+    let mut shadow = Vec::new();
     let tid = vreader.table_id(&from.name)?;
     let def = vreader.table_def(tid)?;
     let q = table_ref_qualifier(from);
     for (_, col) in def.live_columns() {
         schema.push((q.clone(), col.name.clone(), col.data_type));
+        shadow.push(false);
     }
     for jc in joins {
         if matches!(jc.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
             let rtid = vreader.table_id(&jc.table.name)?;
             let rdef = vreader.table_def(rtid)?;
             let rq = table_ref_qualifier(&jc.table);
+            let left_names: std::collections::HashSet<String> = if jc.natural {
+                schema
+                    .iter()
+                    .zip(&shadow)
+                    .filter(|(_, sh)| !**sh)
+                    .map(|((_, name, _), _)| name.clone())
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
             for (_, col) in rdef.live_columns() {
-                if jc.natural && schema.iter().any(|(_, name, _)| *name == col.name) {
-                    continue;
-                }
+                let is_shadow = jc.natural && left_names.contains(&col.name);
                 schema.push((rq.clone(), col.name.clone(), col.data_type));
+                shadow.push(is_shadow);
             }
         }
     }
-    Ok(schema)
+    Ok((schema, shadow))
 }
 
 fn select_output_column_names<R: Reader>(
@@ -162,30 +175,22 @@ fn select_output_column_names<R: Reader>(
 fn inner_scope_tables_with_ctes<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     sub: &SelectStmt,
-    enclosing_ctes: &[(String, Vec<String>)],
+    local_ctes: &[(String, Vec<String>)],
 ) -> (Vec<String>, Vec<String>) {
-    let mut local_ctes: Vec<(String, Vec<String>)> = enclosing_ctes.to_vec();
-    for cte in &sub.ctes {
-        let cols = cte
-            .columns
-            .as_ref()
-            .filter(|c| !c.is_empty())
-            .cloned()
-            .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &local_ctes));
-        local_ctes.push((cte.name.clone(), cols));
-    }
     let mut quals = Vec::new();
     let mut col_names = Vec::new();
     let cap = rizzdb_sql::MAX_COLUMNS + 1;
     let mut add_tr = |tr: &TableRef| {
         quals.push(table_ref_qualifier(tr));
-        col_names.extend(table_ref_column_names(vreader, tr, &local_ctes, cap));
+        col_names.extend(table_ref_column_names(vreader, tr, local_ctes, cap));
     };
     if let Some(f) = &sub.from {
         add_tr(f);
     }
     for j in &sub.joins {
-        add_tr(&j.table);
+        if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
+            add_tr(&j.table);
+        }
     }
     (quals, col_names)
 }
@@ -1899,7 +1904,7 @@ pub(super) fn try_exec_correlated<R: Reader>(
     outer_from: &TableRef,
     outer_joins: &[JoinClause],
 ) -> Result<Option<ResultSet>> {
-    let outer_schema = collect_scope_schema(vreader, outer_from, outer_joins)?;
+    let (outer_schema, outer_shadow) = collect_scope_schema(vreader, outer_from, outer_joins)?;
     let filter_corr = select
         .filter
         .as_ref()
@@ -1975,7 +1980,20 @@ pub(super) fn try_exec_correlated<R: Reader>(
     let base_select = SelectStmt {
         ctes: Vec::new(),
         distinct: false,
-        items: vec![SelectItem::Wildcard],
+        items: if outer_joins.iter().any(|j| j.natural) {
+            outer_schema
+                .iter()
+                .map(|(q, cname, _)| SelectItem::Column {
+                    col: ColRef {
+                        table: Some(q.clone()),
+                        column: cname.clone(),
+                    },
+                    alias: None,
+                })
+                .collect()
+        } else {
+            vec![SelectItem::Wildcard]
+        },
         from: Some(outer_from.clone()),
         joins: outer_joins.to_vec(),
         filter: base_filter,
@@ -2019,7 +2037,7 @@ pub(super) fn try_exec_correlated<R: Reader>(
             let m: Vec<usize> = outer_schema
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, n, _))| *n == c.column)
+                .filter(|(i, (_, n, _))| !outer_shadow[*i] && *n == c.column)
                 .map(|(i, _)| i)
                 .collect();
             if m.len() == 1 { Some(m[0]) } else { None }
@@ -2444,13 +2462,17 @@ pub(super) fn try_exec_correlated<R: Reader>(
     for item in &select.items {
         match item {
             SelectItem::Wildcard => {
-                if new_items.len().saturating_add(outer_schema.len()) > rizzdb_sql::MAX_COLUMNS {
+                let visible_count = outer_shadow.iter().filter(|&&sh| !sh).count();
+                if new_items.len().saturating_add(visible_count) > rizzdb_sql::MAX_COLUMNS {
                     return Err(invalid(format!(
                         "SELECT projection exceeds maximum column limit ({})",
                         rizzdb_sql::MAX_COLUMNS
                     )));
                 }
                 for (i, (_, cname, _)) in outer_schema.iter().enumerate() {
+                    if outer_shadow[i] {
+                        continue;
+                    }
                     new_items.push(SelectItem::Column {
                         col: ColRef {
                             table: None,

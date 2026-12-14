@@ -1552,3 +1552,229 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
         "cancelled FTS query must return QueryCancelled, got {cancel_err:?}"
     );
 }
+
+#[test]
+fn final_blind_audit_p0_regressions() {
+    use rizzdb_query::{execute_sql_in_txn, execute_sql_query};
+
+    let engine = Engine::create(Arc::new(SimVfs::new(4274)), EngineConfig::default()).unwrap();
+
+    // 1. LEFT SEMI JOIN must not shift subsequent table SlotIds in decorrelated EXISTS.
+    execute_sql(&engine, "CREATE TABLE sa (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE sb (id INT PRIMARY KEY, pad INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE sc (id INT PRIMARY KEY, x INT, y INT, z INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE sd (k INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO sa VALUES (1)").unwrap();
+    execute_sql(&engine, "INSERT INTO sb VALUES (1, 999)").unwrap();
+    execute_sql(&engine, "INSERT INTO sc VALUES (1, 10, 20, 30)").unwrap();
+    execute_sql(&engine, "INSERT INTO sd VALUES (1)").unwrap();
+
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sa.id, sc.x FROM sa \
+             LEFT SEMI JOIN sb ON sa.id = sb.id \
+             JOIN sc ON sa.id = sc.id \
+             WHERE EXISTS (SELECT 1 FROM sd WHERE sd.k = sa.id)",
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(10)]],
+        "outer LEFT SEMI JOIN must not shift sc.x SlotId onto sc.z"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sa.id FROM sa \
+             WHERE EXISTS ( \
+                 SELECT 1 FROM sd \
+                 LEFT SEMI JOIN sb ON sd.k = sb.id \
+                 JOIN sc ON sd.k = sc.id \
+                 WHERE sc.x = sa.id * 10 \
+             )",
+        ),
+        vec![vec![Value::Int64(1)]],
+        "inner LEFT SEMI JOIN must not shift sc.x SlotId"
+    );
+
+    // 2. Later CTE shadowing a base table must not retroactively overwrite earlier CTE's columns.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ct_t (id INT PRIMARY KEY, secret INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE ct_o (id INT PRIMARY KEY, secret INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO ct_t VALUES (1, 10)").unwrap();
+    execute_sql(&engine, "INSERT INTO ct_o VALUES (1, 999)").unwrap();
+    assert!(
+        query_rows(
+            &engine,
+            "SELECT ct_o.id FROM ct_o WHERE EXISTS ( \
+                 WITH c AS (SELECT * FROM ct_t), \
+                      ct_t AS (SELECT 1 AS z) \
+                 SELECT 1 FROM c WHERE secret = 999 \
+             )",
+        )
+        .is_empty(),
+        "earlier CTE `c` must keep `secret` from base table ct_t rather than outer ct_o"
+    );
+
+    // 3. UNION with nested VALUES (NULL), (0.1) must propagate Decimal(38, 1) to outer UNION.
+    execute_sql(&engine, "CREATE TABLE ud (id INT PRIMARY KEY, k DOUBLE)").unwrap();
+    execute_sql(&engine, "INSERT INTO ud VALUES (1, 0.1)").unwrap();
+    let union_val = query_rows(
+        &engine,
+        "SELECT s.x FROM (SELECT 1 AS x UNION VALUES (NULL), (0.1)) s \
+         WHERE EXISTS (SELECT 1 FROM ud WHERE ud.k = s.x)",
+    );
+    assert_eq!(
+        union_val.len(),
+        1,
+        "nested VALUES (NULL), (0.1) inside UNION must match FLOAT 0.1 in EXISTS"
+    );
+
+    // 4. UNION with `*` before untyped NULL must align column indices after wildcard expansion.
+    execute_sql(&engine, "CREATE TABLE ut1 (a INT PRIMARY KEY, b INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO ut1 VALUES (1, NULL)").unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT 1, 'hello', 99 UNION SELECT *, NULL FROM ut1"
+        )
+        .is_err(),
+        "Text UNION Int64 after wildcard expansion must fail"
+    );
+    execute_sql(&engine, "CREATE TABLE ut2 (a INT PRIMARY KEY, b DOUBLE)").unwrap();
+    execute_sql(&engine, "INSERT INTO ut2 VALUES (1, 1.5)").unwrap();
+    let ut2_rows = query_rows(
+        &engine,
+        "SELECT 1, 1, 99 UNION SELECT *, NULL FROM ut2 ORDER BY 2",
+    );
+    assert_eq!(ut2_rows.len(), 2);
+    execute_sql(&engine, "CREATE TABLE ut3 (a INT PRIMARY KEY, b TEXT)").unwrap();
+    execute_sql(&engine, "INSERT INTO ut3 VALUES (1, 'hello')").unwrap();
+    let ut3_rows = query_rows(
+        &engine,
+        "SELECT *, NULL FROM ut3 UNION SELECT 2, 'foo', 'world' ORDER BY 1",
+    );
+    assert_eq!(
+        ut3_rows,
+        vec![
+            vec![Value::Int64(1), Value::text("hello"), Value::Null],
+            vec![Value::Int64(2), Value::text("foo"), Value::text("world")],
+        ]
+    );
+
+    // 5. Correlated NATURAL [LEFT] JOIN preserves right-hand common columns for `b.*` and `b.id`.
+    execute_sql(&engine, "CREATE TABLE nja (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE njb (id INT PRIMARY KEY, y INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE njc (k INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO nja VALUES (1, 10), (2, 20)").unwrap();
+    execute_sql(&engine, "INSERT INTO njb VALUES (1, 100)").unwrap();
+    execute_sql(&engine, "INSERT INTO njc VALUES (1)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT njb.* FROM nja NATURAL JOIN njb \
+             WHERE EXISTS (SELECT 1 FROM njc WHERE njc.k = nja.id)",
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(100)]],
+        "SELECT njb.* over correlated NATURAL JOIN must include njb.id"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT nja.id, njb.y FROM nja NATURAL LEFT JOIN njb \
+             WHERE EXISTS (SELECT 1 FROM njc WHERE njc.k = njb.id)",
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(100)]],
+        "correlated predicate on right-hand NATURAL LEFT JOIN key njb.id must succeed"
+    );
+
+    // 6. PK-lookup joins (with and without LIMIT) must enforce QueryMemoryPool even when
+    //    post-fetch filters discard all fetched rows.
+    execute_sql(
+        &engine,
+        "CREATE TABLE pj_orders (id INT PRIMARY KEY, prod_id INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE pj_products (id INT PRIMARY KEY, flag INT, payload TEXT)",
+    )
+    .unwrap();
+    {
+        let mut tx = engine.begin();
+        let big = "x".repeat(4_096);
+        for i in 1..=200 {
+            execute_sql_in_txn(&mut tx, &format!("INSERT INTO pj_orders VALUES ({i}, {i})"))
+                .unwrap();
+            execute_sql_in_txn(
+                &mut tx,
+                &format!("INSERT INTO pj_products VALUES ({i}, 0, '{big}')"),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let tight_pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
+    let err_limit = tight_pool.run(|| {
+        let tx = engine.begin();
+        execute_sql_query(
+            &tx,
+            "SELECT o.id, p.payload FROM pj_orders o \
+             INNER JOIN pj_products p ON o.prod_id = p.id \
+             WHERE p.flag = 1 LIMIT 1000",
+        )
+    });
+    assert!(
+        matches!(
+            err_limit,
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
+        ),
+        "LIMIT PK-lookup join must honor QueryMemoryPool, got {err_limit:?}"
+    );
+    assert_eq!(tight_pool.used(), 0);
+    let err_nolimit = tight_pool.run(|| {
+        let tx = engine.begin();
+        execute_sql_query(
+            &tx,
+            "SELECT o.id, p.payload FROM pj_orders o \
+             INNER JOIN pj_products p ON o.prod_id = p.id \
+             WHERE p.flag = 1",
+        )
+    });
+    assert!(
+        matches!(
+            err_nolimit,
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })
+        ),
+        "non-LIMIT PK-lookup join must honor QueryMemoryPool, got {err_nolimit:?}"
+    );
+    assert_eq!(tight_pool.used(), 0);
+
+    // 7. Repeated FTS query tokens deduplicate and stay fast & bounded.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fts_rep (id INT PRIMARY KEY, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE FULLTEXT INDEX idx_fts_rep ON fts_rep (body)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO fts_rep VALUES (1, 'rust database')").unwrap();
+    let repeated = "rust ".repeat(5_000);
+    let rep_rows = query_rows(
+        &engine,
+        &format!("SELECT id FROM fts_rep WHERE fts_match('{repeated}')"),
+    );
+    assert_eq!(rep_rows, vec![vec![Value::Int64(1)]]);
+}
