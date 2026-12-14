@@ -91,6 +91,21 @@ fn apply_cast_target(expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr 
     }
 }
 
+/// Counts how many `SqlExpr::Cast` nodes `apply_cast_target` will allocate for `expr` with
+/// `dims` array dimensions, walking nested `PG_ARRAY` literals so chained multi-dimensional
+/// array casts cannot bypass `MAX_AST_NODES`.
+fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
+    if dims == 0 {
+        return 1;
+    }
+    match expr {
+        SqlExpr::Func { name, args } if name == "PG_ARRAY" => args.iter().fold(0usize, |acc, a| {
+            acc.saturating_add(count_array_cast_leaves(a, dims - 1))
+        }),
+        _ => 1,
+    }
+}
+
 /// A parsed SQL statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
@@ -3347,10 +3362,10 @@ impl<'a> Parser<'a> {
                     };
                     let target = base.with_array_dims(array_dims);
                     if array_dims > 0
-                        && let SqlExpr::Func { name, args } = &lhs
+                        && let SqlExpr::Func { name, .. } = &lhs
                         && name == "PG_ARRAY"
                     {
-                        self.bump_nodes(args.len().saturating_mul(array_dims))?;
+                        self.bump_nodes(count_array_cast_leaves(&lhs, array_dims))?;
                     }
                     lhs = apply_cast_target(lhs, target);
                 }
@@ -3580,10 +3595,10 @@ impl<'a> Parser<'a> {
         };
         let target = base.with_array_dims(array_dims);
         if array_dims > 0
-            && let SqlExpr::Func { name, args } = &expr
+            && let SqlExpr::Func { name, .. } = &expr
             && name == "PG_ARRAY"
         {
-            self.bump_nodes(args.len().saturating_mul(array_dims))?;
+            self.bump_nodes(count_array_cast_leaves(&expr, array_dims))?;
         }
         Ok(apply_cast_target(expr, target))
     }

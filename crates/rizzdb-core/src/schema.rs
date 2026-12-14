@@ -693,6 +693,9 @@ impl TableDef {
                 );
             }
         }
+        const MAX_CONSTRAINT_EXPR_BYTES: usize = 16 * 1024;
+        const MAX_TABLE_CONSTRAINT_EXPR_BYTES: usize = 64 * 1024;
+        let mut total_expr_bytes = 0usize;
         for (&col, expr) in &self.constraints.default_exprs {
             if col.index() >= self.columns.len() || self.is_dropped(col) {
                 return invalid("default expression references invalid or dropped column");
@@ -700,11 +703,22 @@ impl TableDef {
             if expr.trim().is_empty() {
                 return invalid("empty column default expression");
             }
+            if expr.len() > MAX_CONSTRAINT_EXPR_BYTES {
+                return invalid("column default expression exceeds maximum length (16 KiB)");
+            }
+            total_expr_bytes = total_expr_bytes.saturating_add(expr.len());
         }
         for ck in &self.constraints.checks {
             if ck.expr.trim().is_empty() {
                 return invalid("empty CHECK constraint expression");
             }
+            if ck.expr.len() > MAX_CONSTRAINT_EXPR_BYTES {
+                return invalid("CHECK constraint expression exceeds maximum length (16 KiB)");
+            }
+            total_expr_bytes = total_expr_bytes.saturating_add(ck.expr.len());
+        }
+        if total_expr_bytes > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
+            return invalid("table constraint expressions exceed maximum total length (64 KiB)");
         }
         for fk in &self.constraints.foreign_keys {
             if fk.columns.is_empty() || fk.columns.len() != fk.parent_columns.len() {

@@ -34,6 +34,10 @@ use rizzdb_sync::sync::{Ordering, write};
 
 use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
 
+/// Maximum number of DDL operations buffered inside a single explicit transaction, bounding
+/// `StagedCatalog` overlay clones and ephemeral authorities before commit.
+const MAX_STAGED_DDL_OPS: usize = 256;
+
 /// Transaction-private catalog overlay populated lazily on the first DDL statement inside a
 /// [`Txn`] (`ADR-0060`).
 #[derive(Debug)]
@@ -64,6 +68,8 @@ pub(crate) struct StagedCatalog {
     /// Committed non-NULL unique-index tuples scanned when staging `CREATE UNIQUE INDEX` on an
     /// existing table, keyed by `(index_id, encoded_prefix) -> committed owner RowId`.
     pub(crate) staged_unique_existing: HashMap<(IndexId, Key), RowId>,
+    /// Cumulative estimated heap bytes retained across all entries in `staged_unique_existing`.
+    pub(crate) staged_unique_bytes: usize,
     /// Optional build-failure error recorded atomically when an online unique-index build
     /// auto-drops on `UniqueViolation` (`ADR-0030` decision 5).
     pub(crate) drop_index_failure: Option<(IndexId, Error)>,
@@ -80,6 +86,15 @@ impl StagedCatalog {
             }
             _ => false,
         })
+    }
+
+    pub(crate) fn check_op_limit(&self) -> Result<()> {
+        if self.ops.len() >= MAX_STAGED_DDL_OPS {
+            return Err(Error::TransactionTooLarge {
+                size: self.ops.len().saturating_add(1),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -178,10 +193,18 @@ impl<'e> Txn<'e> {
                 created_tables: BTreeSet::new(),
                 unique_index_tables: BTreeSet::new(),
                 staged_unique_existing: HashMap::new(),
+                staged_unique_bytes: 0,
                 drop_index_failure: None,
             }));
         }
         self.staged_ddl.as_deref_mut().expect("initialized above")
+    }
+
+    fn check_staged_ddl_op_limit(&self) -> Result<()> {
+        if let Some(s) = self.staged_ddl.as_deref() {
+            s.check_op_limit()?;
+        }
+        Ok(())
     }
 
     fn capture_ddl_mark(&self) -> DdlUndoMark {
@@ -230,6 +253,11 @@ impl<'e> Txn<'e> {
         }
         if let Some(idx) = mark.added_unique_index {
             s.staged_unique_existing.retain(|(i, _), _| *i != idx);
+            s.staged_unique_bytes = s
+                .staged_unique_existing
+                .keys()
+                .map(|(_, k)| k.as_bytes().len().saturating_add(64))
+                .sum();
         }
         if s.ops.is_empty() {
             self.staged_ddl = None;
@@ -442,6 +470,7 @@ impl<'e> Txn<'e> {
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl();
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
@@ -572,7 +601,11 @@ impl<'e> Txn<'e> {
                         .min(64 * 1024 * 1024),
                 )
                 .unwrap_or(64 * 1024 * 1024);
-                let mut unique_used: usize = 0;
+                self.check_staged_ddl_op_limit()?;
+                let mut unique_used: usize = self
+                    .staged_ddl
+                    .as_deref()
+                    .map_or(0, |s| s.staged_unique_bytes);
                 let mut seen: HashSet<Key> = HashSet::new();
 
                 if !is_created_in_txn {
@@ -742,6 +775,7 @@ impl<'e> Txn<'e> {
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl();
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
@@ -783,7 +817,14 @@ impl<'e> Txn<'e> {
                 if idx_def.is_unique() && !committed_unique_tuples.is_empty() {
                     added_unique_index = Some(idx_def.id);
                     for (prefix, owner) in committed_unique_tuples {
-                        s.staged_unique_existing.insert((idx_def.id, prefix), owner);
+                        let entry_bytes = prefix.as_bytes().len().saturating_add(64);
+                        if s.staged_unique_existing
+                            .insert((idx_def.id, prefix), owner)
+                            .is_none()
+                        {
+                            s.staged_unique_bytes =
+                                s.staged_unique_bytes.saturating_add(entry_bytes);
+                        }
                     }
                 }
             }
@@ -855,6 +896,7 @@ impl<'e> Txn<'e> {
         }
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl();
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
@@ -951,6 +993,7 @@ impl<'e> Txn<'e> {
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl();
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
@@ -1241,6 +1284,7 @@ impl<'e> Txn<'e> {
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl();
         let mut mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
@@ -1544,6 +1588,7 @@ impl<'e> Txn<'e> {
 
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl();
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
