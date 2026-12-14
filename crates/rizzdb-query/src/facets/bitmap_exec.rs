@@ -549,14 +549,38 @@ pub(super) fn facets_on_path(
                 };
                 match cand {
                     Some(c) => {
-                        let ids: Vec<RowId> = c
+                        let _t = profile::timer(Phase::FacetCount);
+                        let mut counter = Counter::new(&plan);
+                        let mut chunk = Vec::with_capacity(4_096);
+                        let metered = crate::budget::metered();
+                        let mut iter = c
                             .iter()
                             .filter(|&seq| {
                                 plan.rows_not.as_ref().is_none_or(|not| !not.contains(seq))
                             })
-                            .map(RowId::new)
-                            .collect();
-                        reader.fetch_rows_columns(plan.table, &ids, &plan.needed)
+                            .map(RowId::new);
+                        loop {
+                            chunk.clear();
+                            chunk.extend(iter.by_ref().take(4_096));
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            crate::budget::check_cancel()?;
+                            let batch =
+                                match reader.fetch_rows_columns(plan.table, &chunk, &plan.needed) {
+                                    Ok(b) => b,
+                                    Err(e) if !plan.forced && not_covered(&e) => {
+                                        return Ok((scan_counts(reader, &plan)?, FacetPath::Scan));
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                            let mut batch_guard = crate::budget::BudgetGuard::new();
+                            if metered {
+                                batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
+                            }
+                            counter.fold(&batch)?;
+                        }
+                        return Ok((counter.finish(), FacetPath::Fetch));
                     }
                     None => return Ok((scan_counts(reader, &plan)?, FacetPath::Scan)),
                 }

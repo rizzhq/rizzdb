@@ -1726,7 +1726,7 @@ impl ValueChunk {
         };
         let json = reconstruct_json_row(&sub_vals, res_ref)
             .map_err(|e| format!("G12: JsonShredded: {e}"))?;
-        sink.check_lower_bound(json.as_str().len())?;
+        sink.charge(json.as_str().len().saturating_sub(sink.used()))?;
         Ok(json)
     }
 

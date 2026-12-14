@@ -2405,18 +2405,9 @@ fn execute_simple_statement(
             if is_multi && state.txn_mode == TxnMode::None {
                 state.begin_implicit_txn()?;
             }
-            return crate::copy::handle_copy_from_stdin(
-                stream,
-                &state.engine,
-                &mut state.session,
-                &mut state.txn,
-                &spec,
-                &state.shutdown,
-                state.frame_timeout,
-                state.query_pool.as_ref(),
-                state.statement_timeout,
-                &state.cancel_flag,
-            );
+            #[allow(clippy::disallowed_methods)]
+            let stmt_deadline = state.statement_timeout.map(|d| Instant::now() + d);
+            return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
         let res = execute_control(state, runtime, &cmd, &[], is_multi)?;
         #[allow(clippy::disallowed_methods)]
@@ -2569,6 +2560,51 @@ fn stream_prepared_select(
     let row_count = run_res?;
     write_command_complete(stream, &prepared.command_tag(Some(row_count)))
         .map_err(|e| crate::io_err("pgwire_write", e))
+}
+
+#[allow(clippy::disallowed_methods)]
+fn run_copy_from_stdin(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    spec: &crate::copy::CopySpec,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let pool = state.query_pool.clone();
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let disconnect_hook = build_disconnect_hook(state);
+    let shutdown = Arc::clone(&state.shutdown);
+    let frame_timeout = state.frame_timeout;
+    let statement_timeout = state.statement_timeout;
+    let SessionState {
+        engine,
+        session,
+        txn,
+        ..
+    } = state;
+    let cancel_for_hook = Arc::clone(&cancel_flag);
+    let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
+    let stream: &mut ClientStream = &mut guarded;
+    let run = || {
+        let mut exec = || {
+            crate::copy::handle_copy_from_stdin(
+                stream,
+                engine,
+                session,
+                txn,
+                spec,
+                &shutdown,
+                frame_timeout,
+                pool.as_ref(),
+                statement_timeout,
+                &cancel_flag,
+            )
+        };
+        match &pool {
+            Some(p) => p.run(exec),
+            None => exec(),
+        }
+    };
+    rizzdb_query::with_query_control_hook(deadline, Some(cancel_for_hook), disconnect_hook, run)
 }
 
 /// RAII guard that attaches a query cancel flag and statement deadline to `ClientStream` and
@@ -3383,18 +3419,7 @@ fn handle_execute(
             if state.txn_mode == TxnMode::None {
                 state.begin_implicit_txn()?;
             }
-            return crate::copy::handle_copy_from_stdin(
-                stream,
-                &state.engine,
-                &mut state.session,
-                &mut state.txn,
-                &spec,
-                &state.shutdown,
-                state.frame_timeout,
-                state.query_pool.as_ref(),
-                state.statement_timeout,
-                &state.cancel_flag,
-            );
+            return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
         let exec_res = match &portal.bound_stmt {
             BoundStatement::Empty => Ok(PortalResult::Empty),

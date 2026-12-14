@@ -1147,12 +1147,16 @@ impl crate::Txn<'_> {
             &[],
         )?;
         loop {
+            rizzdb_core::check_query_cancel()?;
             let chunk = cursor.next_chunk(4_096)?;
             let batch = chunk
                 .fetched
                 .into_batch()
                 .expect("a projected read gives a batch");
             for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                if (j & 0x3f) == 0 {
+                    rizzdb_core::check_query_cancel()?;
+                }
                 if self.writes.contains_key(&(table, row_id)) {
                     continue;
                 }
@@ -1189,11 +1193,15 @@ impl crate::Txn<'_> {
                 break;
             }
         }
-        for ((_, id), op) in self
+        for (wi, ((_, id), op)) in self
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
+            .enumerate()
         {
+            if (wi & 0x3f) == 0 {
+                rizzdb_core::check_query_cancel()?;
+            }
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
                 WriteOp::Delete(..) => continue,
@@ -1320,12 +1328,16 @@ impl crate::Txn<'_> {
             &[],
         )?;
         loop {
+            rizzdb_core::check_query_cancel()?;
             let chunk = cursor.next_chunk(4_096)?;
             let batch = chunk
                 .fetched
                 .into_batch()
                 .expect("a projected read gives a batch");
             for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                if (j & 0x3f) == 0 {
+                    rizzdb_core::check_query_cancel()?;
+                }
                 if self.writes.contains_key(&(table, row_id)) {
                     continue;
                 }
@@ -1343,11 +1355,15 @@ impl crate::Txn<'_> {
                 break;
             }
         }
-        for ((_, row_id), op) in self
+        for (wi, ((_, row_id), op)) in self
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
+            .enumerate()
         {
+            if (wi & 0x3f) == 0 {
+                rizzdb_core::check_query_cancel()?;
+            }
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
                 WriteOp::Delete(..) => continue,
@@ -1576,52 +1592,60 @@ impl crate::Txn<'_> {
             }
 
             if !missing_dirty.is_empty() {
-                let to_fetch: Vec<RowId> = missing_dirty
-                    .iter()
-                    .map(|d| RowId::new(u64::from(d)))
-                    .collect();
-                let batch = self
-                    .reader_of(table)
-                    .multi_get(
-                        read_ts,
-                        &to_fetch,
-                        Projection::Columns {
-                            def: table_def,
-                            columns: &unique_cols,
-                        },
-                    )?
-                    .into_batch()
-                    .expect("projected multi_get");
-                for (j, &row_id) in batch.row_ids.iter().enumerate() {
-                    if (j & 0x3f) == 0 {
-                        rizzdb_core::check_query_cancel()?;
+                let reader = self.reader_of(table);
+                let mut chunk = Vec::with_capacity(1_024.min(missing_dirty.len() as usize));
+                let mut iter = missing_dirty.iter();
+                loop {
+                    chunk.clear();
+                    for d in iter.by_ref().take(1_024) {
+                        chunk.push(RowId::new(u64::from(d)));
                     }
-                    if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                        title.clear();
-                        body.clear();
-                        if let Some(&col_idx) = pos_to_col.first() {
-                            append_column_text(&batch.columns[col_idx], j, &mut title);
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    rizzdb_core::check_query_cancel()?;
+                    let batch = reader
+                        .multi_get(
+                            read_ts,
+                            &chunk,
+                            Projection::Columns {
+                                def: table_def,
+                                columns: &unique_cols,
+                            },
+                        )?
+                        .into_batch()
+                        .expect("projected multi_get");
+                    for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                        if (j & 0x3f) == 0 {
+                            rizzdb_core::check_query_cancel()?;
                         }
-                        for &col_idx in pos_to_col.iter().skip(1) {
-                            append_column_text(&batch.columns[col_idx], j, &mut body);
+                        if let Ok(doc_id) = u32::try_from(row_id.sequence) {
+                            title.clear();
+                            body.clear();
+                            if let Some(&col_idx) = pos_to_col.first() {
+                                append_column_text(&batch.columns[col_idx], j, &mut title);
+                            }
+                            for &col_idx in pos_to_col.iter().skip(1) {
+                                append_column_text(&batch.columns[col_idx], j, &mut body);
+                            }
+                            approx_bytes = approx_bytes
+                                .saturating_add(title.len())
+                                .saturating_add(body.len())
+                                .saturating_add(128);
+                            if approx_bytes > max_bytes {
+                                return self.fts_scan_fallback(
+                                    table,
+                                    table_def,
+                                    columns,
+                                    query,
+                                    within,
+                                    limit,
+                                    need_matched,
+                                    include_ties,
+                                );
+                            }
+                            overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                         }
-                        approx_bytes = approx_bytes
-                            .saturating_add(title.len())
-                            .saturating_add(body.len())
-                            .saturating_add(128);
-                        if approx_bytes > max_bytes {
-                            return self.fts_scan_fallback(
-                                table,
-                                table_def,
-                                columns,
-                                query,
-                                within,
-                                limit,
-                                need_matched,
-                                include_ties,
-                            );
-                        }
-                        overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
                     }
                 }
             }

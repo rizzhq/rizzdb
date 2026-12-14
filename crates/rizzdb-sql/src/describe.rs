@@ -373,6 +373,18 @@ fn describe_select(
     outer_ctes: &[(String, Vec<(String, DataType)>)],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
+    Ok(describe_select_opt(reader, select, outer_ctes, params)?
+        .into_iter()
+        .map(|(n, dt)| (n, dt.unwrap_or(DataType::Int64)))
+        .collect())
+}
+
+fn describe_select_opt(
+    reader: &impl CatalogLookup,
+    select: &SelectStmt,
+    outer_ctes: &[(String, Vec<(String, DataType)>)],
+    params: &mut [Option<DataType>],
+) -> Result<Vec<(String, Option<DataType>)>> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
     let mut ctes = outer_ctes.to_vec();
@@ -449,14 +461,14 @@ fn describe_select(
         }
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Option<DataType>)> = Vec::new();
     for (i, item) in select.items.iter().enumerate() {
         check_col_limit(out.len().saturating_add(1))?;
         match item {
             SelectItem::Wildcard => {
                 check_col_limit(out.len().saturating_add(scope.len()))?;
                 for sc in &scope {
-                    out.push((sc.name.clone(), sc.data_type));
+                    out.push((sc.name.clone(), Some(sc.data_type)));
                 }
             }
             SelectItem::QualifiedWildcard(qual) => {
@@ -465,7 +477,7 @@ fn describe_select(
                     if sc.qualifier.as_deref() == Some(qual.as_str()) {
                         found = true;
                         check_col_limit(out.len().saturating_add(1))?;
-                        out.push((sc.name.clone(), sc.data_type));
+                        out.push((sc.name.clone(), Some(sc.data_type)));
                     }
                 }
                 if !found {
@@ -478,7 +490,7 @@ fn describe_select(
                         name: col.column.clone(),
                     })?;
                 let name = alias.clone().unwrap_or_else(|| sc.name.clone());
-                out.push((name, sc.data_type));
+                out.push((name, Some(sc.data_type)));
             }
             SelectItem::Agg { func, col, alias } => {
                 let input_ty = match col {
@@ -496,17 +508,17 @@ fn describe_select(
                     (_, Some(c)) => format!("{}_{}", agg_fn_name(*func), c.column),
                     (_, None) => agg_fn_name(*func).to_owned(),
                 });
-                out.push((name, agg_output_type(*func, input_ty)));
+                out.push((name, Some(agg_output_type(*func, input_ty))));
             }
             SelectItem::Expr { expr, alias } => {
-                let dt = infer_expr_type(expr, &scope, params).unwrap_or(DataType::Int64);
+                let dt = infer_expr_type(expr, &scope, params);
                 let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
                 out.push((name, dt));
             }
         }
     }
     for (_, branch) in &select.unions {
-        let branch_cols = describe_select(reader, branch, &ctes, params)?;
+        let branch_cols = describe_select_opt(reader, branch, &ctes, params)?;
         if branch_cols.len() != out.len() {
             return Err(Error::InvalidQuery {
                 message: format!(
@@ -517,8 +529,8 @@ fn describe_select(
             });
         }
         for (dst, (_, src_ty)) in out.iter_mut().zip(branch_cols) {
-            if let Some(common) = dst.1.common_type(src_ty) {
-                dst.1 = common;
+            if let Some(common) = rizzdb_core::select_common_type_opt([dst.1, src_ty]) {
+                dst.1 = Some(common);
             }
         }
     }

@@ -1261,6 +1261,16 @@ fn select_by_tie_keys(
         })
         .collect();
 
+    let metered = crate::budget::metered();
+    let mut key_guard = crate::budget::BudgetGuard::new();
+    if metered {
+        let per_row = std::mem::size_of::<RowId>() * 3
+            + std::mem::size_of::<f32>() * 2
+            + std::mem::size_of::<Vec<Value>>()
+            + std::mem::size_of::<usize>()
+            + 24;
+        key_guard.reserve(rows.len().saturating_mul(per_row))?;
+    }
     let mut score_by_id: HashMap<RowId, f32> = HashMap::with_capacity(rows.len());
     let mut sorted_ids: Vec<RowId> = Vec::with_capacity(rows.len());
     for &(id, score) in rows {
@@ -1272,8 +1282,6 @@ fn select_by_tie_keys(
 
     let mut out_items: Vec<(RowId, f32)> = Vec::with_capacity(sorted_ids.len());
     let mut all_keys: Vec<Vec<Value>> = Vec::with_capacity(sorted_ids.len());
-    let metered = crate::budget::metered();
-    let mut key_guard = crate::budget::BudgetGuard::new();
     let mut pending_bytes = 0usize;
 
     for chunk in sorted_ids.chunks(4096) {

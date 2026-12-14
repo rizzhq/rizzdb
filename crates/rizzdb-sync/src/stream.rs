@@ -88,6 +88,9 @@ impl Subscription {
             return false; // cancelled by its consumer
         }
         let mut queue = self.queue();
+        if self.disconnected() {
+            return false; // cancelled concurrently before we locked the queue
+        }
         if queue.len() >= self.capacity {
             self.disconnected.store(true, Ordering::Release);
             queue.clear();

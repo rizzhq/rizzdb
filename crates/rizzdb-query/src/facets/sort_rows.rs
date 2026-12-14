@@ -221,6 +221,12 @@ fn facet_rows_inner(
         let orders: std::sync::Arc<[crate::Order]> = keys.iter().map(|(_, o)| *o).collect();
         let mut heap: std::collections::BinaryHeap<FacetSortItem> =
             std::collections::BinaryHeap::with_capacity(take_n.min(256));
+        let mut heap_guard = crate::budget::BudgetGuard::new();
+        let metered = crate::budget::metered();
+        let item_bytes = |it: &FacetSortItem| -> usize {
+            std::mem::size_of::<FacetSortItem>()
+                + it.key.iter().map(crate::budget::value_bytes).sum::<usize>()
+        };
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
             for r in plan_select(&plan, &batch, &layout)? {
@@ -240,25 +246,26 @@ fn facet_rows_inner(
                     orders: std::sync::Arc::clone(&orders),
                 };
                 if heap.len() < take_n {
+                    if metered {
+                        heap_guard.reserve(item_bytes(&cand))?;
+                    }
                     heap.push(cand);
                 } else if let Some(worst) = heap.peek()
                     && cand < *worst
                 {
+                    let new_b = if metered { item_bytes(&cand) } else { 0 };
+                    let old_b = if metered { item_bytes(worst) } else { 0 };
+                    if metered && new_b > old_b {
+                        heap_guard.reserve(new_b - old_b)?;
+                    }
                     let _ = heap.pop();
                     heap.push(cand);
+                    if metered && old_b > new_b {
+                        heap_guard.release(old_b - new_b);
+                    }
                 }
             }
             crate::budget::check()?;
-        }
-        if crate::budget::metered() && !heap.is_empty() {
-            let bytes: usize = heap
-                .iter()
-                .map(|it| {
-                    std::mem::size_of::<FacetSortItem>()
-                        + it.key.iter().map(crate::budget::value_bytes).sum::<usize>()
-                })
-                .sum();
-            crate::budget::charge_checked(bytes)?;
         }
         heap.into_sorted_vec()
             .into_iter()
@@ -443,11 +450,147 @@ fn page_of_candidates_by_columns(
     let mut columns: Vec<ColumnId> = keys.iter().map(|(c, _)| *c).collect();
     columns.sort_unstable();
     columns.dedup();
+    let layout = Layout(&columns);
+    if set.len() > 4_096 {
+        let orders: std::sync::Arc<[crate::Order]> = keys.iter().map(|(_, o)| *o).collect();
+        let metered = crate::budget::metered();
+        let mut guard = crate::budget::BudgetGuard::new();
+        let item_bytes = |key: &[Value]| -> usize {
+            std::mem::size_of::<FacetSortItem>()
+                + key.iter().map(crate::budget::value_bytes).sum::<usize>()
+        };
+        let mut chunk_ids: Vec<RowId> = Vec::with_capacity(4_096);
+        let mut iter = set.iter();
+        const FACET_TOP_K_MAX: usize = 4_096;
+        if take_n <= FACET_TOP_K_MAX {
+            let mut heap: std::collections::BinaryHeap<FacetSortItem> =
+                std::collections::BinaryHeap::with_capacity(take_n.min(256));
+            loop {
+                chunk_ids.clear();
+                for seq in iter.by_ref().take(4_096) {
+                    chunk_ids.push(RowId::new(seq));
+                }
+                if chunk_ids.is_empty() {
+                    break;
+                }
+                crate::budget::check_cancel()?;
+                let batch = reader.fetch_rows_columns(plan.table, &chunk_ids, &columns)?;
+                let mut batch_guard = crate::budget::BudgetGuard::new();
+                if metered {
+                    batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
+                }
+                profile::count(profile::Counter::SortRows, batch.row_ids.len() as u64);
+                for r in 0..batch.row_ids.len() {
+                    if (r & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
+                    let key: Vec<Value> = keys
+                        .iter()
+                        .map(|(c, _)| layout.column(&batch, *c).get(r))
+                        .collect();
+                    if let Some(cursor) = after
+                        && !is_strictly_after(&key, cursor, keys)
+                    {
+                        continue;
+                    }
+                    let cand = FacetSortItem {
+                        key,
+                        id: batch.row_ids[r],
+                        orders: std::sync::Arc::clone(&orders),
+                    };
+                    if heap.len() < take_n {
+                        if metered {
+                            guard.reserve(item_bytes(&cand.key))?;
+                        }
+                        heap.push(cand);
+                    } else if let Some(worst) = heap.peek()
+                        && cand < *worst
+                    {
+                        let new_b = if metered { item_bytes(&cand.key) } else { 0 };
+                        let old_b = if metered { item_bytes(&worst.key) } else { 0 };
+                        if metered && new_b > old_b {
+                            guard.reserve(new_b - old_b)?;
+                        }
+                        let _ = heap.pop();
+                        heap.push(cand);
+                        if metered && old_b > new_b {
+                            guard.release(old_b - new_b);
+                        }
+                    }
+                }
+            }
+            return Ok(heap
+                .into_sorted_vec()
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|it| it.id)
+                .collect());
+        } else {
+            let mut selected: Vec<(Vec<Value>, RowId)> = Vec::new();
+            loop {
+                chunk_ids.clear();
+                for seq in iter.by_ref().take(4_096) {
+                    chunk_ids.push(RowId::new(seq));
+                }
+                if chunk_ids.is_empty() {
+                    break;
+                }
+                crate::budget::check_cancel()?;
+                let batch = reader.fetch_rows_columns(plan.table, &chunk_ids, &columns)?;
+                let mut batch_guard = crate::budget::BudgetGuard::new();
+                if metered {
+                    batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
+                }
+                profile::count(profile::Counter::SortRows, batch.row_ids.len() as u64);
+                let mut chunk_bytes = 0usize;
+                for r in 0..batch.row_ids.len() {
+                    if (r & 0x3ff) == 0 {
+                        crate::budget::check_cancel()?;
+                    }
+                    let key: Vec<Value> = keys
+                        .iter()
+                        .map(|(c, _)| layout.column(&batch, *c).get(r))
+                        .collect();
+                    if let Some(cursor) = after
+                        && !is_strictly_after(&key, cursor, keys)
+                    {
+                        continue;
+                    }
+                    if metered {
+                        chunk_bytes = chunk_bytes.saturating_add(item_bytes(&key));
+                    }
+                    selected.push((key, batch.row_ids[r]));
+                }
+                if metered && chunk_bytes > 0 {
+                    guard.reserve(chunk_bytes)?;
+                }
+            }
+            selected.sort_by(|(ka, ida), (kb, idb)| {
+                for (((_, o), a), b) in keys.iter().zip(ka).zip(kb) {
+                    let ord = o.cmp_values(a, b);
+                    if ord.is_ne() {
+                        return ord;
+                    }
+                }
+                ida.cmp(idb)
+            });
+            return Ok(selected
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(_, id)| id)
+                .collect());
+        }
+    }
+    let mut ids_guard = crate::budget::BudgetGuard::new();
+    if crate::budget::metered() {
+        ids_guard.reserve((set.len() as usize).saturating_mul(std::mem::size_of::<RowId>()))?;
+    }
     let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
     let batch = reader.fetch_rows_columns(plan.table, &ids, &columns)?;
     crate::budget::charge_batch(&batch);
     crate::budget::check()?;
-    let layout = Layout(&columns);
     // The rows by position: a comparison reads the sort columns in place (no key per row).
     // A sort column of integers without NULLs compares its stored values (their order is
     // the values').

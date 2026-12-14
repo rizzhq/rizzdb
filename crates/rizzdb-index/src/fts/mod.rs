@@ -1826,6 +1826,7 @@ impl FtsIndex {
                 }
             } else {
                 for bi in 0..seg.blocks.len() {
+                    rizzdb_core::check_query_cancel()?;
                     let block = seg.read_dict_block(bi)?;
                     for e in block.iter() {
                         if within_edit_distance_one(tok, e.term.as_ref())
@@ -2069,7 +2070,10 @@ impl FtsIndex {
                 .map(|t| pos_cache[t.as_str()].as_ref())
                 .collect();
             let mut next_matched = RoaringBitmap::new();
-            for doc_id in matched.iter() {
+            for (idx, doc_id) in matched.iter().enumerate() {
+                if (idx & 0x3f) == 0 {
+                    rizzdb_core::check_query_cancel()?;
+                }
                 if doc_matches_phrase(doc_id, &lists) {
                     next_matched.push(doc_id);
                 }
@@ -2172,7 +2176,7 @@ impl FtsIndex {
                 &self.block_min_dl,
                 self.global_min_dl,
                 limit,
-            )
+            )?
         } else {
             score_top_k_with_dl_fn(
                 &matched,
@@ -2181,7 +2185,7 @@ impl FtsIndex {
                 self.total_doc_len,
                 |d| self.doc_len(d),
                 limit,
-            )
+            )?
         };
 
         Ok(FtsSearchResult {
@@ -2277,7 +2281,7 @@ impl FtsIndex {
                     &self.block_min_dl,
                     self.global_min_dl,
                     limit,
-                )
+                )?
             } else {
                 score_top_k(
                     matched,
@@ -2288,7 +2292,7 @@ impl FtsIndex {
                     &self.block_min_dl,
                     self.global_min_dl,
                     limit,
-                )
+                )?
             }
         } else if include_ties {
             score_top_k_with_ties_dl_fn(
@@ -2298,7 +2302,7 @@ impl FtsIndex {
                 self.total_doc_len,
                 |d| self.doc_len(d),
                 limit,
-            )
+            )?
         } else {
             score_top_k_with_dl_fn(
                 matched,
@@ -2307,7 +2311,7 @@ impl FtsIndex {
                 self.total_doc_len,
                 |d| self.doc_len(d),
                 limit,
-            )
+            )?
         };
 
         Ok((total_hits, top_docs, used_typo_fallback))
@@ -2408,7 +2412,7 @@ impl FtsIndex {
                 }
             },
             limit,
-        );
+        )?;
 
         Ok(FtsSearchResult {
             total_hits,
@@ -2525,7 +2529,7 @@ impl FtsIndex {
                 eff_total_doc_len,
                 dl_fn,
                 limit,
-            )
+            )?
         } else {
             score_top_k_with_dl_fn(
                 matched,
@@ -2534,7 +2538,7 @@ impl FtsIndex {
                 eff_total_doc_len,
                 dl_fn,
                 limit,
-            )
+            )?
         };
 
         Ok((total_hits, top_docs, used_typo_fallback))

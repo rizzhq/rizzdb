@@ -870,38 +870,47 @@ impl crate::Txn<'_> {
 
             if !recheck.is_empty() {
                 hits -= &recheck;
-                let to_fetch: Vec<RowId> = (&recheck - &own_bm)
-                    .iter()
-                    .map(|d| RowId::new(u64::from(d)))
-                    .collect();
-                if !to_fetch.is_empty() {
+                let to_fetch_bm = &recheck - &own_bm;
+                if !to_fetch_bm.is_empty() {
                     let table_def = self.table_def_unguarded(table)?;
                     let authority = self.reader_of(table);
-                    let batch = authority
-                        .multi_get(
-                            read_ts,
-                            &to_fetch,
-                            Projection::Columns {
-                                def: &table_def,
-                                columns: &[col],
-                            },
-                        )?
-                        .into_batch()
-                        .expect("projected multi_get");
-                    for (r, row_id) in batch.row_ids.iter().enumerate() {
-                        let val = batch.columns[0].get(r);
-                        let ok = preds.iter().all(|p| match p {
-                            JsonBitmapPred::Values { path, values } => {
-                                match_json_values_row(&val, path, values)
+                    let mut chunk = Vec::with_capacity(4096.min(to_fetch_bm.len() as usize));
+                    let mut iter = to_fetch_bm.iter();
+                    loop {
+                        chunk.clear();
+                        for d in iter.by_ref().take(4096) {
+                            chunk.push(RowId::new(u64::from(d)));
+                        }
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        rizzdb_core::check_query_cancel()?;
+                        let batch = authority
+                            .multi_get(
+                                read_ts,
+                                &chunk,
+                                Projection::Columns {
+                                    def: &table_def,
+                                    columns: &[col],
+                                },
+                            )?
+                            .into_batch()
+                            .expect("projected multi_get");
+                        for (r, row_id) in batch.row_ids.iter().enumerate() {
+                            let val = batch.columns[0].get(r);
+                            let ok = preds.iter().all(|p| match p {
+                                JsonBitmapPred::Values { path, values } => {
+                                    match_json_values_row(&val, path, values)
+                                }
+                                JsonBitmapPred::Range {
+                                    path,
+                                    target_type,
+                                    range,
+                                } => match_json_range_row(&val, path, *target_type, range),
+                            });
+                            if ok && let Ok(d) = u32::try_from(row_id.sequence) {
+                                hits.insert(d);
                             }
-                            JsonBitmapPred::Range {
-                                path,
-                                target_type,
-                                range,
-                            } => match_json_range_row(&val, path, *target_type, range),
-                        });
-                        if ok && let Ok(d) = u32::try_from(row_id.sequence) {
-                            hits.insert(d);
                         }
                     }
                 }
@@ -1097,28 +1106,37 @@ impl crate::Txn<'_> {
                     }
                 };
 
-                let to_fetch: Vec<RowId> = (&recheck - &own_bm)
-                    .iter()
-                    .map(|d| RowId::new(u64::from(d)))
-                    .collect();
-                if !to_fetch.is_empty() {
+                let to_fetch_bm = &recheck - &own_bm;
+                if !to_fetch_bm.is_empty() {
                     let table_def = self.table_def_unguarded(table)?;
                     let authority = self.reader_of(table);
-                    let batch = authority
-                        .multi_get(
-                            read_ts,
-                            &to_fetch,
-                            Projection::Columns {
-                                def: &table_def,
-                                columns: &[col],
-                            },
-                        )?
-                        .into_batch()
-                        .expect("projected multi_get");
-                    rows_fetched = batch.row_ids.len();
-                    for r in 0..batch.row_ids.len() {
-                        let val = batch.columns[0].get(r);
-                        eval_row(&val);
+                    let mut chunk = Vec::with_capacity(4096.min(to_fetch_bm.len() as usize));
+                    let mut iter = to_fetch_bm.iter();
+                    loop {
+                        chunk.clear();
+                        for d in iter.by_ref().take(4096) {
+                            chunk.push(RowId::new(u64::from(d)));
+                        }
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        rizzdb_core::check_query_cancel()?;
+                        let batch = authority
+                            .multi_get(
+                                read_ts,
+                                &chunk,
+                                Projection::Columns {
+                                    def: &table_def,
+                                    columns: &[col],
+                                },
+                            )?
+                            .into_batch()
+                            .expect("projected multi_get");
+                        rows_fetched = rows_fetched.saturating_add(batch.row_ids.len());
+                        for r in 0..batch.row_ids.len() {
+                            let val = batch.columns[0].get(r);
+                            eval_row(&val);
+                        }
                     }
                 }
                 for (doc_id, opt_val) in own_map {

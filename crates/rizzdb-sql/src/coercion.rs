@@ -85,36 +85,47 @@ impl TypeCoercer {
             .map(|p| (p.name.clone(), p.data_type))
             .collect();
         if !select.unions.is_empty() {
+            let mut col_common: Vec<Option<DataType>> = Vec::with_capacity(output_schema.len());
             for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
-                let branch_dts = std::iter::once(Some(*col_dt)).chain(
-                    select
-                        .unions
-                        .iter()
-                        .map(|ub| ub.select.output_schema.get(col_idx).map(|(_, dt)| *dt)),
-                );
-                if let Some(common) = rizzdb_core::select_common_type_opt(branch_dts) {
-                    *col_dt = common;
+                let first_dt = select
+                    .projections
+                    .get(col_idx)
+                    .and_then(|p| p.expr.expr_type().as_data_type());
+                let branch_dts = std::iter::once(first_dt).chain(select.unions.iter().map(|ub| {
+                    ub.select
+                        .projections
+                        .get(col_idx)
+                        .and_then(|p| p.expr.expr_type().as_data_type())
+                }));
+                let common = rizzdb_core::select_common_type_opt(branch_dts);
+                if let Some(c) = common {
+                    *col_dt = c;
                 }
+                col_common.push(common);
             }
-            for (proj, &(_, target_dt)) in select.projections.iter_mut().zip(&output_schema) {
-                if needs_branch_cast(proj.expr.expr_type(), target_dt) {
-                    let wrapped = wrap_with_cast(proj.expr.clone(), target_dt);
-                    proj.expr = wrapped;
-                }
-                proj.data_type = target_dt;
-            }
-            for ub in &mut select.unions {
-                for (proj, &(_, target_dt)) in ub.select.projections.iter_mut().zip(&output_schema)
-                {
+            for (proj, common) in select.projections.iter_mut().zip(&col_common) {
+                if let Some(target_dt) = *common {
                     if needs_branch_cast(proj.expr.expr_type(), target_dt) {
                         let wrapped = wrap_with_cast(proj.expr.clone(), target_dt);
                         proj.expr = wrapped;
                     }
                     proj.data_type = target_dt;
                 }
-                for (dst, &(_, target_dt)) in ub.select.output_schema.iter_mut().zip(&output_schema)
-                {
-                    dst.1 = target_dt;
+            }
+            for ub in &mut select.unions {
+                for (proj, common) in ub.select.projections.iter_mut().zip(&col_common) {
+                    if let Some(target_dt) = *common {
+                        if needs_branch_cast(proj.expr.expr_type(), target_dt) {
+                            let wrapped = wrap_with_cast(proj.expr.clone(), target_dt);
+                            proj.expr = wrapped;
+                        }
+                        proj.data_type = target_dt;
+                    }
+                }
+                for (dst, common) in ub.select.output_schema.iter_mut().zip(&col_common) {
+                    if let Some(target_dt) = *common {
+                        dst.1 = target_dt;
+                    }
                 }
             }
         }
@@ -431,7 +442,12 @@ pub fn coerce_select_branches_in_meta(
     let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
     let mut changed = false;
     let coerce_one = |expr: &SqlExpr, changed: &mut bool| -> SqlExpr {
-        let bound = bind_expr_preserving_colrefs(catalog, expr, &scope);
+        if !expr_has_coercion_candidate(expr) {
+            return expr.clone();
+        }
+        let Some(bound) = bind_expr_preserving_colrefs(catalog, expr, &scope) else {
+            return expr.clone();
+        };
         let coerced = TypeCoercer::coerce_expr(bound);
         let lowered = lower_coerced_preserving_colrefs(&coerced, expr, &scope);
         if lowered != *expr {
@@ -554,12 +570,10 @@ fn bind_expr_preserving_colrefs(
     catalog: &impl CatalogLookup,
     expr: &SqlExpr,
     scope: &BindScope,
-) -> TypedExpr {
+) -> Option<TypedExpr> {
     let mut params = [];
     let mut binder = SqlBinder::new(catalog, BindMode::Permissive);
-    binder
-        .bind_expr(expr, scope, &mut params)
-        .unwrap_or_else(|_| TypedExpr::Literal(Value::Null, ExprType::Unknown))
+    binder.bind_expr(expr, scope, &mut params).ok()
 }
 
 /// Lowers `coerced` back to [`SqlExpr`], preserving the original `ColRef` spellings (so

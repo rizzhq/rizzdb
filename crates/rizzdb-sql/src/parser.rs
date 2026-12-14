@@ -3333,6 +3333,12 @@ impl<'a> Parser<'a> {
                     while self.consume_if(&Token::LBracket) {
                         self.expect(&Token::RBracket)?;
                         array_dims += 1;
+                        if array_dims > 6 {
+                            return Err(Error::InvalidQuery {
+                                message: "array dimensions exceed maximum (6)".to_owned(),
+                            });
+                        }
+                        self.bump_nodes(1)?;
                     }
                     let base = if is_bare_numeric {
                         rizzdb_core::CastTarget::UnboundedNumeric
@@ -3344,7 +3350,7 @@ impl<'a> Parser<'a> {
                         && let SqlExpr::Func { name, args } = &lhs
                         && name == "PG_ARRAY"
                     {
-                        self.bump_nodes(args.len())?;
+                        self.bump_nodes(args.len().saturating_mul(array_dims))?;
                     }
                     lhs = apply_cast_target(lhs, target);
                 }
@@ -3552,6 +3558,12 @@ impl<'a> Parser<'a> {
         while self.consume_if(&Token::LBracket) {
             self.expect(&Token::RBracket)?;
             array_dims += 1;
+            if array_dims > 6 {
+                return Err(Error::InvalidQuery {
+                    message: "array dimensions exceed maximum (6)".to_owned(),
+                });
+            }
+            self.bump_nodes(1)?;
         }
         self.expect(&Token::RParen)?;
         self.check_height(h)?;
@@ -3571,7 +3583,7 @@ impl<'a> Parser<'a> {
             && let SqlExpr::Func { name, args } = &expr
             && name == "PG_ARRAY"
         {
-            self.bump_nodes(args.len())?;
+            self.bump_nodes(args.len().saturating_mul(array_dims))?;
         }
         Ok(apply_cast_target(expr, target))
     }

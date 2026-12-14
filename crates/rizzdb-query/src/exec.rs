@@ -881,10 +881,12 @@ pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
 
 /// Like [`run`], executing under an explicit [`ExecCtx`].
 pub fn run_with_ctx(reader: &impl Reader, plan: &Plan, ctx: &ExecCtx) -> Result<ResultSet> {
-    if reader.table_def(plan.table)? != plan.def {
-        return Err(Error::SchemaChanged { table: plan.table });
-    }
-    run_counted(reader, plan, ctx).map(|(r, _, _)| r)
+    ctx.enter(|| {
+        if reader.table_def(plan.table)? != plan.def {
+            return Err(Error::SchemaChanged { table: plan.table });
+        }
+        run_counted(reader, plan, ctx).map(|(r, _, _)| r)
+    })
 }
 
 /// Plans and runs a query; automatic selection falls back to the row store on `NotCovered`.
@@ -899,35 +901,38 @@ pub fn execute_traced_with_ctx(
     query: &Query,
     ctx: &ExecCtx,
 ) -> Result<(ResultSet, Trace)> {
-    let plan = profile::timed(Phase::Plan, || plan(reader, query))?;
-    let path = plan.scan.path();
-    let trace = |path, fallback, m: Moves, batches, rows_fetched| Trace {
-        path,
-        fallback,
-        moved_columns: m.moved,
-        gathered_columns: m.gathered,
-        batches,
-        rows_fetched,
-    };
-    match run_counted(reader, &plan, ctx) {
-        Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {
-            // The fallback's own path: the row store, or a column table's table-columns scan.
-            let fallback = plan.on_rows()?;
-            let (result, moves, batches) = run_counted(reader, &fallback, ctx)?;
-            Ok((
-                result,
-                trace(
-                    fallback.scan.path(),
-                    true,
-                    moves,
-                    batches,
-                    ctx.rows_fetched(),
-                ),
-            ))
+    ctx.enter(|| {
+        let plan = profile::timed(Phase::Plan, || plan(reader, query))?;
+        let path = plan.scan.path();
+        let trace = |path, fallback, m: Moves, batches, rows_fetched| Trace {
+            path,
+            fallback,
+            moved_columns: m.moved,
+            gathered_columns: m.gathered,
+            batches,
+            rows_fetched,
+        };
+        match run_counted(reader, &plan, ctx) {
+            Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {
+                // The fallback's own path: the row store, or a column table's table-columns scan.
+                let fallback = plan.on_rows()?;
+                let (result, moves, batches) = run_counted(reader, &fallback, ctx)?;
+                Ok((
+                    result,
+                    trace(
+                        fallback.scan.path(),
+                        true,
+                        moves,
+                        batches,
+                        ctx.rows_fetched(),
+                    ),
+                ))
+            }
+            other => other.map(|(r, moves, batches)| {
+                (r, trace(path, false, moves, batches, ctx.rows_fetched()))
+            }),
         }
-        other => other
-            .map(|(r, moves, batches)| (r, trace(path, false, moves, batches, ctx.rows_fetched()))),
-    }
+    })
 }
 
 /// Plans and runs a query. Invariant 1: every access path returns the same logical result

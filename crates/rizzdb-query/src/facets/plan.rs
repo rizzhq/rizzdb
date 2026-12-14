@@ -748,12 +748,22 @@ pub(super) fn ordered_ranges(
             };
             let columns: [ColumnId; 0] = [];
             let mut seqs: Vec<u64> = Vec::new();
+            let mut seqs_guard = crate::budget::BudgetGuard::new();
+            let metered = crate::budget::metered();
             for batch in reader.table_columns(def.id, &columns, std::slice::from_ref(&filter))? {
                 let batch = batch?;
+                crate::budget::check_cancel()?;
+                if metered {
+                    seqs_guard.reserve(
+                        batch
+                            .row_ids
+                            .len()
+                            .saturating_mul(std::mem::size_of::<u64>()),
+                    )?;
+                }
                 seqs.extend(batch.row_ids.iter().map(|id| id.sequence));
                 crate::budget::check()?;
             }
-            crate::budget::charge_checked(std::mem::size_of_val(seqs.as_slice()))?;
             let set = profile::timed(Phase::SetBuild, || Candidates::from_sorted(seqs));
             out.rows = Some(match out.rows.take() {
                 Some(prev) => prev.and(&set),

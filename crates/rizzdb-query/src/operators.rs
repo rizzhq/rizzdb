@@ -251,10 +251,11 @@ impl Operator for TopKOp<'_> {
             // found in one pass without a branch a row (most rows of a long input are
             // beyond it). The bound only tightens while the batch is taken, so these are
             // all that can enter.
+            let mut may_guard = self.ctx.budget_guard();
             let sel = match (ints, bound) {
                 (Some(v), Some(w)) if heap.len() == self.k => {
                     let mut may = Vec::new();
-                    may.try_reserve_budgeted(sel.len(), &mut heap_guard)?;
+                    may.try_reserve_budgeted(sel.len(), &mut may_guard)?;
                     may.resize(sel.len(), 0);
                     let mut n = 0;
                     for &r in &sel {
