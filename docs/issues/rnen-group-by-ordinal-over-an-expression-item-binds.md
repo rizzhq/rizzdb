@@ -12,16 +12,11 @@ created: 2026-12-14
 
 ## Goal
 
-What is wrong or missing now, with the figure or case that shows it, and what
-will be true when the issue closes.
-
-## Goal
-
-`GROUP BY 1` (an output-column ordinal) whose select item is an expression is rejected:
-`SELECT cat % 5, COUNT(*) FROM items GROUP BY 1` fails with `column "cat" must appear in GROUP
-BY`, and so does `GROUP BY 1` over `LOWER(title)` or `JSON_TEXT(meta, '$.tag')`. PostgreSQL
-groups by the item. The failure is present since at least `046e439`; grouping by the
-expression itself or by its alias works.
+`GROUP BY 1` (an output-column ordinal) is not supported: the binder groups by the constant
+`1`. `SELECT cat % 5, COUNT(*) FROM items GROUP BY 1` therefore fails with `column "cat" must
+appear in GROUP BY`; so do `GROUP BY 1` over a plain column, `LOWER(title)` or
+`JSON_TEXT(meta, '$.tag')`. PostgreSQL groups by the item. The failure is present since at
+least `046e439`. Grouping by the expression itself or by its alias works.
 
 When this issue closes, an integer literal in `GROUP BY` names the select item at that position
 (1-based) in the binder's grouping rules, for column and expression items alike. An ordinal
