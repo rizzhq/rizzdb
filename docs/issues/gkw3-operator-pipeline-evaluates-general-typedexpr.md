@@ -1,10 +1,10 @@
 ---
 id: ISS-gkw3
 title: "Operator pipeline evaluates general TypedExpr and retires the row-at-a-time expr_eval fallback interpreter"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0032
-depends: [ISS-4k7w]
+depends: [ISS-g9mk]
 created: 2026-12-14
 ---
 

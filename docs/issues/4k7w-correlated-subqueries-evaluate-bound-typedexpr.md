@@ -4,7 +4,7 @@ title: "Correlated subqueries evaluate bound TypedExpr against outer rows instea
 status: planned
 priority: P1
 milestone: MS-0032
-depends: [ISS-g9mk]
+depends: [ISS-gkw3]
 created: 2026-12-14
 ---
 

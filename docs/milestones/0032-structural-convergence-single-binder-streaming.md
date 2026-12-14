@@ -30,10 +30,10 @@ converged to zero P0s in `MS-0029` and are out of scope.
    monolithic APIs outside `rizzdb-txn` with an `xtask` lint (cf.
    `refs/duckdb/src/storage/table/scan_state.cpp`, `refs/rocksdb/include/rocksdb/iterator.h`,
    `refs/datafusion/datafusion/physical-optimizer/src/ensure_coop.rs`).
-3. **One execution pipeline (~15% of P0s; `ISS-4k7w` → `ISS-gkw3`).** Evaluate correlated
-   subqueries as bound `TypedExpr`/subplans instead of per-row AST substitution through
-   `VirtualReader`, then make the `Operator` pipeline evaluate general `TypedExpr` and delete the
-   `expr_eval/scan.rs` + `expr_eval/agg.rs` row interpreter (cf.
+3. **One execution pipeline (~15% of P0s; `ISS-gkw3` → `ISS-4k7w`).** Make the `Operator`
+   pipeline evaluate general `TypedExpr` and delete the `expr_eval/scan.rs` + `expr_eval/agg.rs`
+   row interpreter, then evaluate correlated subqueries as bound `TypedExpr`/subplans on that
+   pipeline instead of per-row AST substitution through `VirtualReader` (cf.
    `refs/duckdb/src/planner/subquery/flatten_dependent_join.cpp`,
    `refs/duckdb/src/execution/physical_plan_generator.cpp`,
    `refs/datafusion/datafusion/optimizer/src/decorrelate.rs`).
