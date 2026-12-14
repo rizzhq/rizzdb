@@ -33,7 +33,7 @@ use rizzdb_core::{
     CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, Key, KeyRange,
     Result, Row, TableConstraints, TableDef, TableDefInput, Value,
 };
-pub(crate) use rizzdb_sql::{binder, describe, parser};
+pub(crate) use rizzdb_sql::{describe, parser};
 use rizzdb_txn::{Engine, Txn};
 
 use crate::logical::LogicalPlan;
@@ -558,13 +558,38 @@ fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<Result
 }
 
 fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    use rizzdb_core::profile::{self, Phase};
     if !select.joins.is_empty() {
         return join_tree::exec_select(reader, select);
     }
     // Single-table queries without joins go through the fast physical planner when possible.
+    let logical = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
+        rizzdb_sql::plan_select(&ReaderCatalog(reader), select)
+    })?;
+    let plain_res = run_logical(reader, logical);
+    let rs = match plain_res {
+        Ok(rs) => rs,
+        Err(Error::NumericOverflow) if select_has_sum_agg(select) => {
+            return expr_eval::exec_agg_widening(reader, select);
+        }
+        Err(e) => return Err(e),
+    };
+    if !select.distinct && select.offset.unwrap_or(0) == 0 {
+        return Ok(rs);
+    }
+    apply_distinct_and_offset(
+        rs,
+        select.distinct,
+        select.offset.unwrap_or(0),
+        select.limit,
+    )
+}
+
+/// Optimizes and runs an unoptimized single-table [`LogicalPlan`], on the physical planner
+/// when it plans the statement and on the logical executor otherwise.
+pub(super) fn run_logical(reader: &impl Reader, logical: LogicalPlan) -> Result<ResultSet> {
+    use rizzdb_core::profile::{self, Phase};
     let (opt, physical) = profile::timed(Phase::Plan, || {
-        let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
+        let opt = optimize(logical);
         crate::budget::check_cancel()?;
         let physical = if !matches!(opt, LogicalPlan::Empty { .. }) {
             plan_logical(reader, &opt).ok()
@@ -581,7 +606,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
             });
         }
     });
-    let plain_res = if let Some(physical) = physical {
+    if let Some(physical) = physical {
         if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
             let scan_line = format!("{physical}")
                 .lines()
@@ -602,23 +627,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
             LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
         }
         execute_logical(reader, &opt)
-    };
-    let rs = match plain_res {
-        Ok(rs) => rs,
-        Err(Error::NumericOverflow) if select_has_sum_agg(select) => {
-            return expr_eval::exec_agg_widening(reader, select);
-        }
-        Err(e) => return Err(e),
-    };
-    if !select.distinct && select.offset.unwrap_or(0) == 0 {
-        return Ok(rs);
     }
-    apply_distinct_and_offset(
-        rs,
-        select.distinct,
-        select.offset.unwrap_or(0),
-        select.limit,
-    )
 }
 
 fn expr_has_sum_agg(expr: &SqlExpr) -> bool {
@@ -747,7 +756,6 @@ impl PlainPlan {
     }
 
     pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
-        use rizzdb_core::profile::{self, Phase};
         if !select.joins.is_empty() {
             return Ok(Self {
                 distinct: select.distinct,
@@ -756,7 +764,26 @@ impl PlainPlan {
                 ..Self::from_tree(join_tree::JoinTree::prepare(reader, select)?)
             });
         }
-        let logical = binder::bind_select(&ReaderCatalog(reader), select)?;
+        let logical = rizzdb_sql::plan_select(&ReaderCatalog(reader), select)?;
+        Self::from_logical(
+            reader,
+            logical,
+            select.distinct,
+            select.offset.unwrap_or(0),
+            select.limit,
+        )
+    }
+
+    /// Plans an unoptimized single-table `logical` plan whose rows `DISTINCT`, `OFFSET` and
+    /// `LIMIT` then shape (its own `Limit` fetches the `OFFSET` rows too).
+    pub(super) fn from_logical(
+        reader: &impl Reader,
+        logical: LogicalPlan,
+        distinct: bool,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Self> {
+        use rizzdb_core::profile::{self, Phase};
         let (opt, physical) = profile::timed(Phase::Plan, || {
             let opt = optimize(logical);
             crate::budget::check_cancel()?;
@@ -771,9 +798,9 @@ impl PlainPlan {
             joined: None,
             opt,
             physical,
-            distinct: select.distinct,
-            offset: select.offset.unwrap_or(0),
-            limit: select.limit,
+            distinct,
+            offset,
+            limit,
         })
     }
 
@@ -996,7 +1023,7 @@ fn exec_explain(
     {
         return Ok(text);
     }
-    let logical = optimize(binder::bind_select(&ReaderCatalog(&cat), select)?);
+    let logical = optimize(rizzdb_sql::plan_select(&ReaderCatalog(&cat), select)?);
     crate::budget::check_cancel()?;
     if logical_only {
         return Ok(logical.to_string());

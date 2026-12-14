@@ -191,12 +191,7 @@ impl AggregatePlan {
     /// Splits a bound aggregate `SELECT`, rejecting input columns read outside an aggregate
     /// that are not grouped.
     pub fn from_bound(bound: &BoundSelect) -> Result<Self> {
-        if bound
-            .original
-            .items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)))
-        {
+        if bound.wildcard {
             return Err(invalid("SELECT * cannot be used with aggregates"));
         }
         let mut b = PlanBuilder {

@@ -62,10 +62,10 @@ pub(super) fn collect_scope_schema<R: Reader>(
             .collect())
     };
     let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
-    scope.push_item(Some(from.qualifier()), &table_cols(&from.name)?)?;
+    scope.push_item(Some(from.qualifier()), table_cols(&from.name)?)?;
     for jc in joins {
         let cols = table_cols(&jc.table.name)?;
-        let joined = scope.push_join(Some(jc.table.qualifier()), &cols, jc.natural)?;
+        let joined = scope.push_join(Some(jc.table.qualifier()), cols, jc.natural)?;
         scope.close_join(jc.kind, &joined);
     }
     Ok(scope

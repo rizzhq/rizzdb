@@ -1528,7 +1528,7 @@ fn plan_dml_target(
         && !expr_eval::select_needs_expr_eval(&select)
         && !expr_eval::select_has_non_coercible_mixed_cmp(txn, &select)
     {
-        let opt = optimize(binder::bind_select(&ReaderCatalog(txn), &select)?);
+        let opt = optimize(rizzdb_sql::plan_select(&ReaderCatalog(txn), &select)?);
         crate::budget::check_cancel()?;
         if matches!(opt, LogicalPlan::Empty { .. }) {
             return Ok(DmlTarget::Empty);
@@ -1596,7 +1596,7 @@ fn eval_row_filter(
     Ok(match filter {
         None => true,
         Some(expr) => matches!(
-            binder::eval_table_row_expr(expr, def, row),
+            rizzdb_sql::eval_table_row_expr(expr, def, row),
             Value::Bool(true)
         ),
     })

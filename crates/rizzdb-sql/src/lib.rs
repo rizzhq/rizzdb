@@ -1,10 +1,9 @@
-//! Pure SQL frontend (lexer, parser, metadata describer, binder) and typed [`LogicalPlan`] IR.
+//! Pure SQL frontend (lexer, parser, metadata describer, binder, lowering) and typed [`LogicalPlan`] IR.
 //!
 //! Depends solely on `rizzdb-core` (never on `rizzdb-txn`, `TableReader`, or sidecar index stores;
 //! ADR-0041) so SQL parsing, binding, and logical lowering stay decoupled from physical storage
 //! and execution.
 
-pub mod binder;
 pub mod coercion;
 pub mod decorrelate;
 pub mod describe;
@@ -13,12 +12,12 @@ pub mod ir;
 pub(crate) mod lexer;
 pub mod limits;
 pub mod logical;
+pub mod lower;
 pub mod parser;
 
 use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
-pub use binder::bind_select;
 pub use coercion::{TypeCoercer, bind_and_coerce_select};
 pub use decorrelate::{
     CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg, expr_has_outer_refs,
@@ -36,7 +35,8 @@ pub use ir::{
     bind_expr_in_scope, resolve_flat, resolve_named,
 };
 pub use limits::Limit;
-pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};
+pub use logical::{JoinKind, LogicalPlan, Schema, eval_table_row_expr, logical_plan};
+pub use lower::{lower_aggregate_input, lower_select, lower_table_predicate, plan_select};
 pub use parser::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
     JoinClause, OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey, SelectItem, SelectStmt,
@@ -340,12 +340,12 @@ fn fuzz_sql_str(sql: &str) {
             _ => None,
         };
         if let Some(sel) = select_opt {
-            if let Ok(plan) = bind_select(cat, sel) {
+            if let Ok(plan) = plan_select(cat, sel) {
                 let _ = plan.to_string();
             }
             if let Some(rewritten) = rewrite_json_dot_paths(cat, sel) {
                 let _ = describe_stmt(cat, &Statement::Select(rewritten.clone()), 8);
-                if let Ok(plan) = bind_select(cat, &rewritten) {
+                if let Ok(plan) = plan_select(cat, &rewritten) {
                     let _ = plan.to_string();
                 }
             }

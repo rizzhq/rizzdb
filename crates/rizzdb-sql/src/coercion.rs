@@ -8,8 +8,8 @@ use rizzdb_core::{CastTarget, DataType, Value};
 
 use crate::CatalogLookup;
 use crate::ir::{
-    BindMode, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget, BoundProjection, BoundSelect,
-    BoundUnionBranch, ExprType, SqlBinder, TypedExpr, agg_output_type,
+    BindMode, BoundFrom, BoundJoin, BoundOrderTarget, BoundSelect, BoundUnionBranch, ExprType,
+    SqlBinder, TypedExpr, agg_output_type,
 };
 use crate::parser::SelectStmt;
 
@@ -41,33 +41,26 @@ impl TypeCoercer {
                 on: j.on.map(Self::coerce_expr),
             })
             .collect();
-        select.filter = select.filter.map(Self::coerce_expr);
-        select.group_by = select.group_by.into_iter().map(Self::coerce_expr).collect();
-        select.having = select.having.map(Self::coerce_expr);
-        select.projections = select
-            .projections
-            .into_iter()
-            .map(|p| {
-                let expr = Self::coerce_expr(p.expr);
-                let data_type = expr.describe_data_type().unwrap_or(p.data_type);
-                BoundProjection {
-                    name: p.name,
-                    expr,
-                    data_type,
-                }
-            })
-            .collect();
-        select.order_by = select
-            .order_by
-            .into_iter()
-            .map(|item| BoundOrderItem {
-                target: match item.target {
-                    BoundOrderTarget::OutputSlot(s) => BoundOrderTarget::OutputSlot(s),
-                    BoundOrderTarget::Expr(e) => BoundOrderTarget::Expr(Self::coerce_expr(e)),
-                },
-                order: item.order,
-            })
-            .collect();
+        if let Some(f) = &mut select.filter {
+            Self::coerce_in_place(f);
+        }
+        for g in &mut select.group_by {
+            Self::coerce_in_place(g);
+        }
+        if let Some(h) = &mut select.having {
+            Self::coerce_in_place(h);
+        }
+        for p in &mut select.projections {
+            Self::coerce_in_place(&mut p.expr);
+            if let Some(dt) = p.expr.describe_data_type() {
+                p.data_type = dt;
+            }
+        }
+        for item in &mut select.order_by {
+            if let BoundOrderTarget::Expr(e) = &mut item.target {
+                Self::coerce_in_place(e);
+            }
+        }
         select.unions = select
             .unions
             .into_iter()
@@ -78,11 +71,19 @@ impl TypeCoercer {
             .collect();
 
         // Unify output schema across UNION branches and insert explicit Casts on mismatched arms.
-        let mut output_schema: Vec<(String, DataType)> = select
-            .projections
-            .iter()
-            .map(|p| (p.name.clone(), p.data_type))
-            .collect();
+        let mut output_schema = std::mem::take(&mut select.output_schema);
+        if output_schema.len() == select.projections.len() {
+            for ((name, dt), p) in output_schema.iter_mut().zip(&select.projections) {
+                name.clone_from(&p.name);
+                *dt = p.data_type;
+            }
+        } else {
+            output_schema = select
+                .projections
+                .iter()
+                .map(|p| (p.name.clone(), p.data_type))
+                .collect();
+        }
         if !select.unions.is_empty() {
             let mut col_common: Vec<Option<DataType>> = Vec::with_capacity(output_schema.len());
             for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
@@ -131,6 +132,12 @@ impl TypeCoercer {
         }
     }
 
+    /// [`TypeCoercer::coerce_expr`] on `expr` where it stands.
+    fn coerce_in_place(expr: &mut TypedExpr) {
+        let e = std::mem::replace(expr, TypedExpr::Literal(Value::Null, ExprType::Null));
+        *expr = Self::coerce_expr(e);
+    }
+
     /// Runs type coercion bottom-up on a single [`TypedExpr`].
     #[must_use]
     pub fn coerce_expr(expr: TypedExpr) -> TypedExpr {
@@ -139,70 +146,83 @@ impl TypeCoercer {
             | TypedExpr::UnresolvedColumn(_)
             | TypedExpr::Literal(..)
             | TypedExpr::Param { .. } => expr,
-            TypedExpr::Cast { expr, target } => TypedExpr::Cast {
-                expr: Box::new(Self::coerce_expr(*expr)),
-                target,
-            },
-            TypedExpr::Neg { expr, .. } => {
-                let inner = Self::coerce_expr(*expr);
-                let ty = inner.expr_type();
-                TypedExpr::Neg {
-                    expr: Box::new(inner),
-                    ty,
-                }
+            // Children are coerced where they stand: the nodes keep their allocations.
+            TypedExpr::Cast { mut expr, target } => {
+                Self::coerce_in_place(&mut expr);
+                TypedExpr::Cast { expr, target }
             }
-            TypedExpr::BinOp { op, lhs, rhs, .. } => {
-                let lhs = Self::coerce_expr(*lhs);
-                let rhs = Self::coerce_expr(*rhs);
+            TypedExpr::Neg { mut expr, .. } => {
+                Self::coerce_in_place(&mut expr);
+                let ty = expr.expr_type();
+                TypedExpr::Neg { expr, ty }
+            }
+            TypedExpr::BinOp {
+                op,
+                mut lhs,
+                mut rhs,
+                ..
+            } => {
+                Self::coerce_in_place(&mut lhs);
+                Self::coerce_in_place(&mut rhs);
                 let ty = TypedExpr::infer_binop_type(op, lhs.expr_type(), rhs.expr_type());
-                TypedExpr::BinOp {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                    ty,
-                }
+                TypedExpr::BinOp { op, lhs, rhs, ty }
             }
-            TypedExpr::Cmp { op, lhs, rhs } => {
-                let mut lhs = Self::coerce_expr(*lhs);
-                let mut rhs = Self::coerce_expr(*rhs);
+            TypedExpr::Cmp {
+                op,
+                mut lhs,
+                mut rhs,
+            } => {
+                Self::coerce_in_place(&mut lhs);
+                Self::coerce_in_place(&mut rhs);
                 // Coerce lossless comparison literals (e.g. `float_col > 0`, `dec_col = 10`,
                 // `int_col > 1.0`, `ts_col = DATE '2024-01-01'`) without ever introducing lossy
                 // `Int64 -> Float64` casts that would lose precision above 2^53.
                 coerce_lossless_cmp_literals(&mut lhs, &mut rhs);
-                TypedExpr::Cmp {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
+                TypedExpr::Cmp { op, lhs, rhs }
+            }
+            TypedExpr::And(mut a, mut b) => {
+                Self::coerce_in_place(&mut a);
+                Self::coerce_in_place(&mut b);
+                TypedExpr::And(a, b)
+            }
+            TypedExpr::Or(mut a, mut b) => {
+                Self::coerce_in_place(&mut a);
+                Self::coerce_in_place(&mut b);
+                TypedExpr::Or(a, b)
+            }
+            TypedExpr::Not(mut a) => {
+                Self::coerce_in_place(&mut a);
+                TypedExpr::Not(a)
+            }
+            TypedExpr::IsNull(mut a) => {
+                Self::coerce_in_place(&mut a);
+                TypedExpr::IsNull(a)
+            }
+            TypedExpr::Like {
+                mut expr,
+                mut pattern,
+                negated,
+            } => {
+                Self::coerce_in_place(&mut expr);
+                Self::coerce_in_place(&mut pattern);
+                TypedExpr::Like {
+                    expr,
+                    pattern,
+                    negated,
                 }
             }
-            TypedExpr::And(a, b) => TypedExpr::And(
-                Box::new(Self::coerce_expr(*a)),
-                Box::new(Self::coerce_expr(*b)),
-            ),
-            TypedExpr::Or(a, b) => TypedExpr::Or(
-                Box::new(Self::coerce_expr(*a)),
-                Box::new(Self::coerce_expr(*b)),
-            ),
-            TypedExpr::Not(a) => TypedExpr::Not(Box::new(Self::coerce_expr(*a))),
-            TypedExpr::IsNull(a) => TypedExpr::IsNull(Box::new(Self::coerce_expr(*a))),
-            TypedExpr::Like {
-                expr,
-                pattern,
-                negated,
-            } => TypedExpr::Like {
-                expr: Box::new(Self::coerce_expr(*expr)),
-                pattern: Box::new(Self::coerce_expr(*pattern)),
-                negated,
-            },
             TypedExpr::InSet {
-                expr,
+                mut expr,
                 values,
                 negated,
-            } => TypedExpr::InSet {
-                expr: Box::new(Self::coerce_expr(*expr)),
-                values,
-                negated,
-            },
+            } => {
+                Self::coerce_in_place(&mut expr);
+                TypedExpr::InSet {
+                    expr,
+                    values,
+                    negated,
+                }
+            }
             TypedExpr::Case {
                 operand,
                 branches,

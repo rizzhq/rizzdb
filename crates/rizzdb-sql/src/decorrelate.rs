@@ -416,8 +416,10 @@ fn extract_decorrelatable_filter(
         || sub.having.is_some()
         || sub.limit.is_some()
         || sub.offset.is_some()
-        || sub.original.limit_expr.is_some()
-        || sub.original.offset_expr.is_some()
+        || sub
+            .original
+            .as_ref()
+            .is_none_or(|o| o.limit_expr.is_some() || o.offset_expr.is_some())
     {
         return None;
     }

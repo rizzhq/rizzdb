@@ -23,8 +23,7 @@ use rizzdb_core::{
 use crate::reader::Reader;
 use crate::{CmpOp, ResultSet};
 
-use super::expr_eval::resolve_col_in_meta;
-use super::parser::{OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
+use super::parser::{SelectStmt, SqlArithOp, SqlExpr};
 
 /// A compiled expression bound to positional column indices of an incoming [`ResultBatch`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1921,15 +1920,6 @@ pub(super) fn filter_batch(
     Ok(Some(gather_batch(&batch, &sel)))
 }
 
-enum CompiledScanItem {
-    Wildcard,
-    /// `t.*`: the input columns of one qualifier.
-    Cols(Vec<usize>),
-    Expr {
-        expr: CompiledExpr,
-    },
-}
-
 /// An `ORDER BY` key: an output column (as the binder resolved it) or an expression over the
 /// scan's input.
 enum OrderKey {
@@ -1940,88 +1930,191 @@ enum OrderKey {
 struct CompiledVecScan {
     plan: super::PlainPlan,
     compiled_filter: Option<CompiledExpr>,
-    compiled_items: Vec<CompiledScanItem>,
+    compiled_items: Vec<CompiledExpr>,
     out_meta: Vec<(String, DataType)>,
     /// `Some` when `ORDER BY` / `DISTINCT` / `LIMIT` / `OFFSET` run after the scan.
     post_ops: Option<Vec<OrderKey>>,
 }
 
-fn compile_vec_scan(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    base_stmt: &SelectStmt,
-    post_filter: Option<&SqlExpr>,
-    col_qualifiers: &[String],
-    pushed_order_limit: bool,
-) -> Option<CompiledVecScan> {
-    // Only take the direct columnar output path when ORDER BY / DISTINCT / OFFSET / LIMIT are
-    // either pushed into the base scan or absent; otherwise let the row path handle complex
-    // expression sort keys cleanly.
-    let needs_post_ops = !pushed_order_limit
-        && (!select.order_by.is_empty()
-            || select.distinct
-            || select.offset.unwrap_or(0) > 0
-            || select.limit.is_some());
-    let plan = super::PlainPlan::prepare(reader, base_stmt).ok()?;
-    let base_schema = plan.schema();
-    let compiled_filter = match post_filter {
-        Some(pf) => match compile_expr(pf, &base_schema, col_qualifiers) {
+/// Compiles a single-table, non-aggregate `select` from its one bound statement: the `WHERE`
+/// conjuncts the plain plan evaluates and the columns the rest reads lower to the scan's
+/// [`LogicalPlan`] (with `ORDER BY` and `LIMIT` when every key is a column and nothing filters
+/// after the scan); the remaining conjuncts, the items and the other sort keys compile over the
+/// scanned columns. `None` when something does not compile (the row interpreter runs it).
+fn compile_vec_scan(reader: &impl Reader, select: &SelectStmt) -> Option<CompiledVecScan> {
+    use rizzdb_sql::{BoundFrom, BoundOrderTarget, TypedExpr};
+    let bound = rizzdb_sql::bind_and_coerce_select(
+        &crate::reader::ReaderCatalog(reader),
+        select,
+        rizzdb_sql::BindMode::Strict,
+        &mut [],
+    )
+    .ok()?;
+    if !bound.joins.is_empty()
+        || !bound.unions.is_empty()
+        || !bound.ctes.is_empty()
+        || !bound.group_by.is_empty()
+        || bound.having.is_some()
+        || !bound.outer_refs.is_empty()
+    {
+        return None;
+    }
+    let Some(BoundFrom::Table { table_id, def, .. }) = &bound.from else {
+        return None;
+    };
+    // The conjuncts the plan filters by, and those evaluated after the scan.
+    let mut conjuncts = Vec::new();
+    if let Some(f) = &bound.filter {
+        typed_conjuncts(f, &mut conjuncts);
+    }
+    let mut pushed = Vec::new();
+    let mut post = Vec::new();
+    for c in conjuncts {
+        match rizzdb_sql::lower_table_predicate(c, def) {
+            Ok(p) => pushed.push(p),
+            Err(_) => post.push(c),
+        }
+    }
+    // Sort keys over one input column each, when the plan can sort.
+    let key_slot = |t: &BoundOrderTarget| match t {
+        BoundOrderTarget::OutputSlot(s) => typed_input_slot(&bound.projections.get(s.0)?.expr),
+        BoundOrderTarget::Expr(e) => typed_input_slot(e),
+    };
+    let plan_orders = post.is_empty()
+        && !bound.distinct
+        && (!bound.order_by.is_empty() || bound.limit.is_some() || bound.offset.is_some())
+        && bound
+            .order_by
+            .iter()
+            .all(|o| key_slot(&o.target).is_some_and(|(_, dt)| dt.is_orderable()));
+    let post_keys = !plan_orders && !bound.order_by.is_empty();
+    // The scanned columns: every input column read after the scan.
+    let width = bound.input_scope.entries.len();
+    let mut kept: Vec<usize> = if bound.wildcard {
+        (0..width).collect()
+    } else {
+        let mut slots = Vec::new();
+        for p in &bound.projections {
+            typed_input_slots(&p.expr, &mut slots);
+        }
+        for c in &post {
+            typed_input_slots(c, &mut slots);
+        }
+        for o in &bound.order_by {
+            if let BoundOrderTarget::Expr(e) = &o.target {
+                typed_input_slots(e, &mut slots);
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    };
+    if kept.is_empty() {
+        // A constant select list still reads one column to keep the row count.
+        kept.push(0);
+    }
+    let live: Vec<(rizzdb_core::ColumnId, &rizzdb_core::ColumnDef)> = def.live_columns().collect();
+    let base_schema: Vec<(String, DataType)> = kept
+        .iter()
+        .map(|&s| live.get(s).map(|(_, c)| (c.name.clone(), c.data_type)))
+        .collect::<Option<_>>()?;
+    let mut logical = rizzdb_sql::LogicalPlan::TableScan {
+        table: *table_id,
+        def: def.clone(),
+        projection: None,
+        filters: Vec::new(),
+        force: None,
+    };
+    if let Some(predicate) = pushed
+        .into_iter()
+        .reduce(|a, b| crate::ast::BoundExpr::And(Box::new(a), Box::new(b)))
+    {
+        logical = rizzdb_sql::LogicalPlan::Filter {
+            predicate,
+            input: Box::new(logical),
+        };
+    }
+    logical = rizzdb_sql::LogicalPlan::Project {
+        columns: kept.iter().map(|&s| live[s].0).collect(),
+        schema: base_schema.clone(),
+        input: Box::new(logical),
+    };
+    let (offset, limit) = if plan_orders {
+        let keys = bound
+            .order_by
+            .iter()
+            .map(|o| {
+                let (slot, _) = key_slot(&o.target)?;
+                Some((kept.iter().position(|&k| k == slot)?, o.order))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !keys.is_empty() {
+            logical = rizzdb_sql::LogicalPlan::Sort {
+                keys,
+                input: Box::new(logical),
+            };
+        }
+        if let Some(count) = bound.limit {
+            logical = rizzdb_sql::LogicalPlan::Limit {
+                count: count.saturating_add(bound.offset.unwrap_or(0)),
+                input: Box::new(logical),
+            };
+        }
+        (bound.offset.unwrap_or(0), bound.limit)
+    } else {
+        (0, None)
+    };
+    // Input slots read after the scan become positions among the scanned columns.
+    let over_scan = |e: &TypedExpr| -> Option<CompiledExpr> {
+        let mut e = e.clone();
+        let mut ok = true;
+        remap_input_slots(&mut e, &kept, &mut ok);
+        if ok { compile_typed_expr(&e) } else { None }
+    };
+    let compiled_filter = match post
+        .into_iter()
+        .cloned()
+        .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)))
+    {
+        Some(f) => match over_scan(&f) {
             Some(c) if c.data_type() == DataType::Bool => Some(c),
             _ => return None,
         },
         None => None,
     };
-
-    let mut compiled_items = Vec::with_capacity(select.items.len());
-    let mut out_meta: Vec<(String, DataType)> = Vec::new();
-    for (i, item) in select.items.iter().enumerate() {
-        match item {
-            SelectItem::Wildcard => {
-                compiled_items.push(CompiledScanItem::Wildcard);
-                out_meta.extend_from_slice(&base_schema);
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                let idxs: Vec<usize> = (0..base_schema.len())
-                    .filter(|&i| col_qualifiers.get(i).is_some_and(|q| q == qual))
-                    .collect();
-                if idxs.is_empty() {
-                    return None;
-                }
-                out_meta.extend(idxs.iter().map(|&i| base_schema[i].clone()));
-                compiled_items.push(CompiledScanItem::Cols(idxs));
-            }
-            SelectItem::Column { col, alias } => {
-                let idx = resolve_col_in_meta(col, &base_schema, col_qualifiers).ok()?;
-                let dt = base_schema[idx].1;
-                let name = alias.clone().unwrap_or_else(|| base_schema[idx].0.clone());
-                compiled_items.push(CompiledScanItem::Expr {
-                    expr: CompiledExpr::Col { idx, dt },
-                });
-                out_meta.push((name, dt));
-            }
-            SelectItem::Expr { expr, alias } => {
-                let ce = compile_expr(expr, &base_schema, col_qualifiers)?;
-                let dt = ce.data_type();
-                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                compiled_items.push(CompiledScanItem::Expr { expr: ce });
-                out_meta.push((name, dt));
-            }
-            SelectItem::Agg { .. } => return None,
-        }
-        if rizzdb_sql::Limit::Columns.max() < out_meta.len() {
+    let mut compiled_items = Vec::with_capacity(bound.projections.len());
+    let mut out_meta: Vec<(String, DataType)> = Vec::with_capacity(bound.projections.len());
+    if rizzdb_sql::Limit::Columns.max() < bound.projections.len() {
+        return None;
+    }
+    for p in &bound.projections {
+        if typed_contains_agg(&p.expr) {
             return None;
         }
+        let expr = over_scan(&p.expr)?;
+        out_meta.push((p.name.clone(), expr.data_type()));
+        compiled_items.push(expr);
     }
+    let needs_post_ops = !plan_orders
+        && (post_keys || bound.distinct || bound.offset.unwrap_or(0) > 0 || bound.limit.is_some());
     let post_ops = if needs_post_ops {
-        Some(compile_order_keys(
-            reader,
-            select,
-            &base_schema,
-            col_qualifiers,
-        )?)
+        let mut keys = Vec::with_capacity(bound.order_by.len());
+        for o in &bound.order_by {
+            keys.push(match &o.target {
+                BoundOrderTarget::OutputSlot(s) => OrderKey::Out(s.0),
+                BoundOrderTarget::Expr(e) => {
+                    if typed_contains_agg(e) {
+                        return None;
+                    }
+                    OrderKey::Expr(over_scan(e)?)
+                }
+            });
+        }
+        Some(keys)
     } else {
         None
     };
+    let plan = super::PlainPlan::from_logical(reader, logical, false, offset, limit).ok()?;
     Some(CompiledVecScan {
         plan,
         compiled_filter,
@@ -2031,43 +2124,56 @@ fn compile_vec_scan(
     })
 }
 
-/// Compiles `select`'s `ORDER BY` keys. The binder decides whether a key names an output
-/// column (an alias, an ordinal, or a name the output resolves first) or an expression over
-/// the input; an expression key compiles against the scan's input columns.
-fn compile_order_keys(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    base_schema: &[(String, DataType)],
-    col_qualifiers: &[String],
-) -> Option<Vec<OrderKey>> {
-    if select.order_by.is_empty() {
-        return Some(Vec::new());
+fn typed_conjuncts<'a>(e: &'a rizzdb_sql::TypedExpr, out: &mut Vec<&'a rizzdb_sql::TypedExpr>) {
+    match e {
+        rizzdb_sql::TypedExpr::And(a, b) => {
+            typed_conjuncts(a, out);
+            typed_conjuncts(b, out);
+        }
+        _ => out.push(e),
     }
-    let bound = rizzdb_sql::bind_and_coerce_select(
-        &crate::reader::ReaderCatalog(reader),
-        select,
-        rizzdb_sql::BindMode::Strict,
-        &mut [],
-    )
-    .ok()?;
-    if bound.order_by.len() != select.order_by.len() {
-        return None;
+}
+
+/// The input slot a bare local column reads.
+fn typed_input_slot(e: &rizzdb_sql::TypedExpr) -> Option<(usize, DataType)> {
+    match e {
+        rizzdb_sql::TypedExpr::Column(b) if b.depth == 0 => Some((b.slot.0, b.data_type)),
+        _ => None,
     }
-    let mut keys = Vec::with_capacity(select.order_by.len());
-    for (item, b) in select.order_by.iter().zip(&bound.order_by) {
-        keys.push(match &b.target {
-            rizzdb_sql::BoundOrderTarget::OutputSlot(slot) => OrderKey::Out(slot.0),
-            rizzdb_sql::BoundOrderTarget::Expr(_) => {
-                let expr = match &item.target {
-                    OrderTarget::Expr(e) => e.clone(),
-                    OrderTarget::Col(c) => SqlExpr::Column(c.clone()),
-                    OrderTarget::Ordinal(_) | OrderTarget::Agg { .. } => return None,
-                };
-                OrderKey::Expr(compile_expr(&expr, base_schema, col_qualifiers)?)
+}
+
+/// The input slots `e` reads (subqueries read their own scopes).
+fn typed_input_slots(e: &rizzdb_sql::TypedExpr, out: &mut Vec<usize>) {
+    match e {
+        rizzdb_sql::TypedExpr::Column(b) if b.depth == 0 => out.push(b.slot.0),
+        _ => e.for_each_child(|c| typed_input_slots(c, out)),
+    }
+}
+
+fn typed_contains_agg(e: &rizzdb_sql::TypedExpr) -> bool {
+    match e {
+        rizzdb_sql::TypedExpr::Agg { .. } => true,
+        rizzdb_sql::TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name) => true,
+        _ => {
+            let mut hit = false;
+            e.for_each_child(|c| hit |= typed_contains_agg(c));
+            hit
+        }
+    }
+}
+
+/// Rewrites each local column of `e` to its position in `kept`; clears `ok` when one is not
+/// kept.
+fn remap_input_slots(e: &mut rizzdb_sql::TypedExpr, kept: &[usize], ok: &mut bool) {
+    match e {
+        rizzdb_sql::TypedExpr::Column(b) if b.depth == 0 => {
+            match kept.iter().position(|&k| k == b.slot.0) {
+                Some(p) => b.slot = rizzdb_sql::SlotId(p),
+                None => *ok = false,
             }
-        });
+        }
+        _ => e.for_each_child_mut(|c| remap_input_slots(c, kept, ok)),
     }
-    Some(keys)
 }
 
 /// Runs the scan, then `ORDER BY` (keys evaluated per batch), `DISTINCT`, `OFFSET` and `LIMIT`
@@ -2077,7 +2183,7 @@ fn exec_scan_post_ops(
     select: &SelectStmt,
     plan: super::PlainPlan,
     compiled_filter: Option<&CompiledExpr>,
-    compiled_items: &[CompiledScanItem],
+    compiled_items: &[CompiledExpr],
     mut meta: Vec<(String, DataType)>,
     keys: &[OrderKey],
 ) -> Result<ResultSet> {
@@ -2133,20 +2239,15 @@ fn exec_scan_post_ops(
     super::expr_eval::rows_to_result_set(meta, rows)
 }
 
-fn has_row_item(items: &[CompiledScanItem]) -> bool {
-    items.iter().any(|it| {
-        matches!(
-            it,
-            CompiledScanItem::Expr {
-                expr: CompiledExpr::Row { .. }
-            }
-        )
-    })
+fn has_row_item(items: &[CompiledExpr]) -> bool {
+    items
+        .iter()
+        .any(|it| matches!(it, CompiledExpr::Row { .. }))
 }
 
 fn eval_vec_scan_batch(
     compiled_filter: Option<&CompiledExpr>,
-    compiled_items: &[CompiledScanItem],
+    compiled_items: &[CompiledExpr],
     width: usize,
     batch: ResultBatch,
 ) -> Result<Option<ResultBatch>> {
@@ -2156,7 +2257,7 @@ fn eval_vec_scan_batch(
 /// [`eval_vec_scan_batch`], also returning the filtered input batch (for `ORDER BY` keys).
 fn eval_vec_scan_input(
     compiled_filter: Option<&CompiledExpr>,
-    compiled_items: &[CompiledScanItem],
+    compiled_items: &[CompiledExpr],
     width: usize,
     batch: ResultBatch,
 ) -> Result<Option<(ResultBatch, ResultBatch)>> {
@@ -2172,14 +2273,8 @@ fn eval_vec_scan_input(
         return Ok(None);
     }
     let mut cols = Vec::with_capacity(width);
-    for item in compiled_items {
-        match item {
-            CompiledScanItem::Wildcard => cols.extend_from_slice(batch.columns()),
-            CompiledScanItem::Cols(idxs) => {
-                cols.extend(idxs.iter().map(|&i| batch.columns()[i].clone()));
-            }
-            CompiledScanItem::Expr { expr } => cols.push(eval_column(expr, &batch)?),
-        }
+    for expr in compiled_items {
+        cols.push(eval_column(expr, &batch)?);
     }
     Ok(Some((ResultBatch::new(cols), batch)))
 }
@@ -2192,19 +2287,8 @@ fn batch_rows(b: &ResultBatch) -> impl Iterator<Item = Vec<Value>> + '_ {
 pub(super) fn try_exec_scan_vectorized(
     reader: &impl Reader,
     select: &SelectStmt,
-    base_stmt: &SelectStmt,
-    post_filter: Option<&SqlExpr>,
-    col_qualifiers: &[String],
-    pushed_order_limit: bool,
 ) -> Result<Option<ResultSet>> {
-    let Some(compiled) = compile_vec_scan(
-        reader,
-        select,
-        base_stmt,
-        post_filter,
-        col_qualifiers,
-        pushed_order_limit,
-    ) else {
+    let Some(compiled) = compile_vec_scan(reader, select) else {
         return Ok(None);
     };
     let CompiledVecScan {
@@ -2248,24 +2332,12 @@ pub(super) fn try_exec_scan_vectorized(
 
 /// Streaming variant of [`try_exec_scan_vectorized`] that emits column metadata followed by each
 /// evaluated [`ResultBatch`] directly into `sink` without accumulating output batches in memory.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_stream_scan_vectorized(
     reader: &impl Reader,
     select: &SelectStmt,
-    base_stmt: &SelectStmt,
-    post_filter: Option<&SqlExpr>,
-    col_qualifiers: &[String],
-    pushed_order_limit: bool,
     sink: &mut impl FnMut(super::StreamItem<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
-    let Some(compiled) = compile_vec_scan(
-        reader,
-        select,
-        base_stmt,
-        post_filter,
-        col_qualifiers,
-        pushed_order_limit,
-    ) else {
+    let Some(compiled) = compile_vec_scan(reader, select) else {
         return Ok(None);
     };
     if !compiled.plan.can_stream()
