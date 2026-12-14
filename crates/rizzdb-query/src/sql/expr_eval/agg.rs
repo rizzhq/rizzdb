@@ -3,9 +3,9 @@
 use super::super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 use super::scan::{
     apply_post_ops_with_keys, build_pruned_base, build_scan_schema, collect_expr_cols,
-    combine_sql_and, eval_row_order_keys, exec_joins_with_expr_on, has_complex_outer_join,
-    resolve_col_in_meta, rows_to_result_set, select_item_name, split_complex_inner_join_on,
-    split_pushable_filter_with_schema, validate_distinct_order_by,
+    combine_sql_and, eval_row_order_keys, resolve_col_in_meta, rows_to_result_set,
+    select_item_name, split_complex_inner_join_on, split_pushable_filter_with_schema,
+    validate_distinct_order_by,
 };
 use super::*;
 use crate::reader::Reader;
@@ -296,13 +296,9 @@ pub(crate) fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<AggSpec>> {
     Ok(aggs)
 }
 
-pub(crate) fn exec_agg_widening(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
-) -> Result<ResultSet> {
+pub(crate) fn exec_agg_widening(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let aggs = collect_select_aggs(select)?;
-    exec_agg_from_rows(reader, select, &aggs, exec_plain)
+    exec_agg_from_rows(reader, select, &aggs)
 }
 
 pub(crate) fn exec_agg_with_exprs(
@@ -325,7 +321,7 @@ pub(crate) fn exec_agg_with_exprs(
     {
         return Ok(rs);
     }
-    exec_agg_from_rows(reader, select, &aggs, exec_plain)
+    exec_agg_from_rows(reader, select, &aggs)
 }
 
 pub(crate) fn expand_group_by_aliases(
@@ -395,7 +391,6 @@ fn exec_agg_from_rows(
     reader: &impl Reader,
     select: &SelectStmt,
     aggs: &[AggSpec],
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
     let std_aggs: Option<Vec<(AggFunc, Option<SqlExpr>)>> = aggs
         .iter()
@@ -434,160 +429,54 @@ fn exec_agg_from_rows(
     }
 
     let scan_schema = build_scan_schema(reader, select)?;
-    let (base_rs, col_qualifiers, post_filter) =
-        if has_complex_outer_join(&select.joins, &scan_schema) {
-            let (rs, quals) = exec_joins_with_expr_on(reader, select, exec_plain)?;
-            (rs, quals, select.filter.clone())
-        } else {
-            let (pushable_filter, where_post) =
-                split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-            let (base_joins, join_post) =
-                split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
-            let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
+    {
+        let (pushable_filter, where_post) =
+            split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
+        let (base_joins, join_post) =
+            split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
+        let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
-            let mut extra_cols: Vec<ColRef> = Vec::new();
-            for expr in &select.group_by {
-                collect_expr_cols(expr, &mut extra_cols);
-            }
-            for spec in aggs {
-                match spec {
-                    AggSpec::Std(_, Some(expr)) => collect_expr_cols(expr, &mut extra_cols),
-                    AggSpec::Std(_, None) => {}
-                    AggSpec::StringAgg { expr, delim, .. } => {
-                        collect_expr_cols(expr, &mut extra_cols);
-                        collect_expr_cols(delim, &mut extra_cols);
-                    }
-                }
-            }
-            let (base_items, col_qualifiers, _, _) =
-                build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, false)?;
-
-            let base_stmt = SelectStmt {
-                ctes: Vec::new(),
-                distinct: false,
-                items: base_items,
-                from: select.from.clone(),
-                joins: base_joins,
-                filter: pushable_filter,
-                group_by: Vec::new(),
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                offset: None,
-                limit_expr: None,
-                offset_expr: None,
-                unions: Vec::new(),
-            };
-            let input = super::super::vec_agg::AggInput {
-                base_stmt: &base_stmt,
-                post_filter: post_filter.as_ref(),
-                col_qualifiers: &col_qualifiers,
-            };
-            if let Some(rs) = super::super::vec_agg::exec_aggregate(reader, select, &input)? {
-                return Ok(rs);
-            }
-            (exec_plain(&base_stmt)?, col_qualifiers, post_filter)
-        };
-    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Aggregate);
-    let scan_cols = base_rs.columns().to_vec();
-    if crate::budget::metered() {
-        crate::budget::charge_checked(crate::budget::result_rows_bytes(&base_rs))?;
-    }
-    let scan_rows = base_rs.to_rows();
-
-    let effective_group_by = expand_group_by_aliases(select, &scan_cols, &col_qualifiers);
-
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("nested aggregate functions are not allowed"))
-    };
-
-    let mut group_map: HashMap<Vec<SqlSetValue>, usize> = HashMap::new();
-    let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
-    let metered = crate::budget::metered();
-    let mut agg_guard = crate::budget::BudgetGuard::new();
-    let mut pending_bytes = 0usize;
-
-    for row in &scan_rows {
-        crate::budget::check_cancel()?;
-        let resolve_col = |c: &ColRef| -> Result<Value> {
-            let idx = resolve_col_in_meta(c, &scan_cols, &col_qualifiers)?;
-            Ok(row[idx].clone())
-        };
-        if let Some(pf) = post_filter.as_ref()
-            && !expect_bool_condition(eval_sql_expr(pf, &resolve_col, &no_agg)?, "WHERE")?
-        {
-            continue;
+        let mut extra_cols: Vec<ColRef> = Vec::new();
+        for expr in &select.group_by {
+            collect_expr_cols(expr, &mut extra_cols);
         }
-        let mut key = Vec::with_capacity(effective_group_by.len());
-        let mut key_set = Vec::with_capacity(effective_group_by.len());
-        for g in &effective_group_by {
-            let v = eval_sql_expr(g, &resolve_col, &no_agg)?;
-            if matches!(v, Value::Json(_)) {
-                return Err(invalid("GROUP BY on Json"));
-            }
-            key_set.push(SqlSetValue(v.clone()));
-            key.push(v);
-        }
-        let gid = match group_map.get(&key_set) {
-            Some(&id) => id,
-            None => {
-                let id = groups.len();
-                let states = aggs.iter().map(ExprAggState::new).collect();
-                if metered {
-                    let kb: usize = key.iter().map(crate::budget::value_bytes).sum();
-                    pending_bytes += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
-                    if pending_bytes >= 64 * 1024 {
-                        agg_guard.reserve(pending_bytes)?;
-                        pending_bytes = 0;
-                    }
-                }
-                group_map.insert(key_set, id);
-                groups.push((key, states));
-                id
-            }
-        };
-        let states = &mut groups[gid].1;
-        for (state, spec) in states.iter_mut().zip(aggs.iter()) {
+        for spec in aggs {
             match spec {
-                AggSpec::Std(_, None) => state.push_star(),
-                AggSpec::Std(_, Some(expr)) => {
-                    let v = eval_sql_expr(expr, &resolve_col, &no_agg)?;
-                    state.push(v)?;
-                }
+                AggSpec::Std(_, Some(expr)) => collect_expr_cols(expr, &mut extra_cols),
+                AggSpec::Std(_, None) => {}
                 AggSpec::StringAgg { expr, delim, .. } => {
-                    let v = eval_sql_expr(expr, &resolve_col, &no_agg)?;
-                    let d = eval_sql_expr(delim, &resolve_col, &no_agg)?;
-                    state.push_string_agg(v, d)?;
+                    collect_expr_cols(expr, &mut extra_cols);
+                    collect_expr_cols(delim, &mut extra_cols);
                 }
             }
         }
-    }
-    if metered && pending_bytes > 0 {
-        agg_guard.reserve(pending_bytes)?;
-    }
+        let (base_items, col_qualifiers, _, _) =
+            build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, false)?;
 
-    if groups.is_empty() && effective_group_by.is_empty() {
-        let states = aggs.iter().map(ExprAggState::new).collect();
-        groups.push((Vec::new(), states));
+        let base_stmt = SelectStmt {
+            ctes: Vec::new(),
+            distinct: false,
+            items: base_items,
+            from: select.from.clone(),
+            joins: base_joins,
+            filter: pushable_filter,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_expr: None,
+            offset_expr: None,
+            unions: Vec::new(),
+        };
+        let input = super::super::vec_agg::AggInput {
+            base_stmt: &base_stmt,
+            post_filter: post_filter.as_ref(),
+            col_qualifiers: &col_qualifiers,
+        };
+        super::super::vec_agg::exec_aggregate(reader, select, &input)?
+            .ok_or_else(|| invalid("aggregate input reads outside its FROM clause"))
     }
-
-    let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
-    for (mut key, states) in groups {
-        for state in states {
-            key.push(state.finish()?);
-        }
-        agg_rows.push(key);
-    }
-
-    let agg_cols = build_agg_base_cols(
-        &effective_group_by,
-        aggs,
-        &scan_cols,
-        &col_qualifiers,
-        &agg_rows,
-    );
-
-    finish_agg_rows(select, aggs, &agg_cols, &agg_rows, &effective_group_by)
 }
 
 pub(crate) fn build_agg_base_cols(
