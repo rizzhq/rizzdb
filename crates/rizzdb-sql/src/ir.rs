@@ -1739,7 +1739,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
 
 /// Empty catalog stub used by [`bind_expr_in_meta`] when binding expressions against an already
 /// materialized `(name, DataType)` schema without catalog table lookups.
-struct EmptyCatalog;
+pub struct EmptyCatalog;
 
 impl CatalogLookup for EmptyCatalog {
     fn table_id(&self, name: &str) -> Result<TableId> {
@@ -1775,10 +1775,40 @@ pub fn bind_expr_in_meta_permissive(
     quals: &[String],
     params: &mut [Option<DataType>],
 ) -> TypedExpr {
-    let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
-    let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Permissive);
+    bind_expr_in_meta_permissive_in(None::<&EmptyCatalog>, expr, base_cols, quals, &[], params)
+}
+
+/// [`bind_expr_in_meta_permissive`] with `catalog` (if any) for the tables its subqueries read,
+/// so a scalar subquery takes the static type of its output column, and with `shadow` marking
+/// the right-hand common columns of a `NATURAL JOIN` (reachable only qualified).
+#[must_use]
+pub fn bind_expr_in_meta_permissive_in<C: CatalogLookup>(
+    catalog: Option<&C>,
+    expr: &SqlExpr,
+    base_cols: &[(String, DataType)],
+    quals: &[String],
+    shadow: &[bool],
+    params: &mut [Option<DataType>],
+) -> TypedExpr {
+    let mut scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
+    for (entry, &shadowed) in scope.entries.iter_mut().zip(shadow) {
+        entry.natural_shadow = shadowed;
+    }
+    match catalog {
+        Some(c) => bind_permissive(c, expr, &scope, params),
+        None => bind_permissive(&EmptyCatalog, expr, &scope, params),
+    }
+}
+
+fn bind_permissive<C: CatalogLookup>(
+    catalog: &C,
+    expr: &SqlExpr,
+    scope: &BindScope,
+    params: &mut [Option<DataType>],
+) -> TypedExpr {
+    let mut binder = SqlBinder::new(catalog, BindMode::Permissive);
     binder
-        .bind_expr(expr, &scope, params)
+        .bind_expr(expr, scope, params)
         .unwrap_or_else(|_| TypedExpr::Literal(Value::Null, ExprType::Unknown))
 }
 

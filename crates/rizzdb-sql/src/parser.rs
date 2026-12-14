@@ -56,6 +56,10 @@ pub const MAX_AST_NODES: usize = 131_072;
 /// Maximum total CTE definitions (`WITH ...`) accepted in a single SQL statement.
 pub const MAX_CTES: usize = 64;
 
+/// Maximum `JOIN` clauses (comma joins included) in one `SELECT`'s `FROM` (SQLite's limit of
+/// 64 tables per join): bounds the left-deep join trees every later walk recurses through.
+pub const MAX_JOINS: usize = 64;
+
 fn is_leaf_expr(e: &SqlExpr) -> bool {
     matches!(
         e,
@@ -861,6 +865,13 @@ impl<'a> Parser<'a> {
         matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(kw))
     }
 
+    /// Whether the next token starts a join clause (`[NATURAL] [INNER|LEFT|CROSS] JOIN`).
+    fn peek_join_keyword(&self) -> bool {
+        ["NATURAL", "INNER", "JOIN", "LEFT", "CROSS"]
+            .iter()
+            .any(|kw| self.is_kw(kw))
+    }
+
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.pos += 1;
@@ -1308,7 +1319,15 @@ impl<'a> Parser<'a> {
         let mut joins = Vec::new();
         if from.is_some() {
             loop {
+                if joins.len() >= MAX_JOINS
+                    && (self.peek() == Some(&Token::Comma) || self.peek_join_keyword())
+                {
+                    return Err(self.err(format!(
+                        "query exceeds maximum join count ({MAX_JOINS}) in one FROM clause"
+                    )));
+                }
                 if self.consume_if(&Token::Comma) {
+                    self.bump_nodes(1)?;
                     let table = self.parse_table_ref()?;
                     joins.push(JoinClause {
                         kind: JoinKind::Inner,
@@ -1351,6 +1370,7 @@ impl<'a> Parser<'a> {
                 let Some(kind) = kind else {
                     break;
                 };
+                self.bump_nodes(1)?;
                 let table = self.parse_table_ref()?;
                 let on = if self.eat_kw("ON") {
                     if natural {

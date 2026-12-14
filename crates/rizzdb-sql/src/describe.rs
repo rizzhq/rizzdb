@@ -19,10 +19,14 @@ pub struct PreparedDescription {
     pub columns: Option<Vec<(String, DataType)>>,
 }
 
+#[derive(Clone)]
 struct ScopeCol {
     qualifier: Option<String>,
     name: String,
     data_type: DataType,
+    /// A right-hand common column of a `NATURAL JOIN`: reachable qualified (`r.id`, `r.*`), not
+    /// by an unqualified name or `*`.
+    natural_shadow: bool,
 }
 
 fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeCol> {
@@ -31,7 +35,9 @@ fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeC
             .iter()
             .find(|c| c.qualifier.as_deref() == Some(q.as_str()) && c.name == r.column);
     }
-    scope.iter().find(|c| c.name == r.column)
+    scope
+        .iter()
+        .find(|c| !c.natural_shadow && c.name == r.column)
 }
 
 fn table_scope_cols(
@@ -44,6 +50,7 @@ fn table_scope_cols(
     Ok(def
         .live_columns()
         .map(|(_, col)| ScopeCol {
+            natural_shadow: false,
             qualifier: qualifier.clone(),
             name: col.name.clone(),
             data_type: col.data_type,
@@ -91,10 +98,50 @@ fn infer_expr_type(
         .iter()
         .map(|sc| sc.qualifier.clone().unwrap_or_default())
         .collect();
+    let shadow: Vec<bool> = scope.iter().map(|sc| sc.natural_shadow).collect();
     let mut param_copy = params.to_vec();
-    let bound = crate::ir::bind_expr_in_meta_permissive(expr, &base_cols, &quals, &mut param_copy);
+    let bound = crate::ir::bind_expr_in_meta_permissive_in(
+        None::<&crate::ir::EmptyCatalog>,
+        expr,
+        &base_cols,
+        &quals,
+        &shadow,
+        &mut param_copy,
+    );
     let coerced = crate::coercion::TypeCoercer::coerce_expr(bound);
     coerced.describe_data_type()
+}
+
+/// [`infer_expr_type`] with `reader` for the tables of the expression's subqueries (a scalar
+/// subquery types as its output column); falls back to the catalog-free inference when the
+/// expression does not bind with the catalog (a subquery over a CTE).
+fn infer_expr_type_in(
+    reader: &impl CatalogLookup,
+    expr: &SqlExpr,
+    scope: &[ScopeCol],
+    params: &[Option<DataType>],
+) -> Option<DataType> {
+    let base_cols: Vec<(String, DataType)> = scope
+        .iter()
+        .map(|sc| (sc.name.clone(), sc.data_type))
+        .collect();
+    let quals: Vec<String> = scope
+        .iter()
+        .map(|sc| sc.qualifier.clone().unwrap_or_default())
+        .collect();
+    let shadow: Vec<bool> = scope.iter().map(|sc| sc.natural_shadow).collect();
+    let mut param_copy = params.to_vec();
+    let bound = crate::ir::bind_expr_in_meta_permissive_in(
+        Some(reader),
+        expr,
+        &base_cols,
+        &quals,
+        &shadow,
+        &mut param_copy,
+    );
+    crate::coercion::TypeCoercer::coerce_expr(bound)
+        .describe_data_type()
+        .or_else(|| infer_expr_type(expr, scope, params))
 }
 
 /// Infers the output [`DataType`] of `expr` against a column schema + qualifier list via the
@@ -331,12 +378,14 @@ fn describe_table_ref(
             }
         };
         let mut cols = vec![ScopeCol {
+            natural_shadow: false,
             qualifier: Some(qual.clone()),
             name: qual.clone(),
             data_type: col_ty,
         }];
         if tref.with_ordinality {
             cols.push(ScopeCol {
+                natural_shadow: false,
                 qualifier: Some(qual.clone()),
                 name: "ordinality".to_owned(),
                 data_type: DataType::Int64,
@@ -349,6 +398,7 @@ fn describe_table_ref(
         let cols = sub_cols
             .into_iter()
             .map(|(name, data_type)| ScopeCol {
+                natural_shadow: false,
                 qualifier: Some(qual.clone()),
                 name,
                 data_type,
@@ -360,6 +410,7 @@ fn describe_table_ref(
         return Ok(cte_cols
             .iter()
             .map(|(name, data_type)| ScopeCol {
+                natural_shadow: false,
                 qualifier: Some(qual.clone()),
                 name: name.clone(),
                 data_type: *data_type,
@@ -422,11 +473,12 @@ fn describe_select_opt(
         let prev_len = scope.len();
         let right = describe_table_ref(reader, &j.table, &ctes, params)?;
         if j.natural {
-            for rc in right {
-                if !scope.iter().any(|lc| lc.name == rc.name) {
-                    check_col_limit(scope.len().saturating_add(1))?;
-                    scope.push(rc);
-                }
+            check_col_limit(scope.len().saturating_add(right.len()))?;
+            for mut rc in right {
+                rc.natural_shadow = scope[..prev_len]
+                    .iter()
+                    .any(|lc| !lc.natural_shadow && lc.name == rc.name);
+                scope.push(rc);
             }
         } else {
             check_col_limit(scope.len().saturating_add(right.len()))?;
@@ -474,7 +526,7 @@ fn describe_select_opt(
         match item {
             SelectItem::Wildcard => {
                 check_col_limit(out.len().saturating_add(scope.len()))?;
-                for sc in &scope {
+                for sc in scope.iter().filter(|sc| !sc.natural_shadow) {
                     out.push((sc.name.clone(), Some(sc.data_type)));
                 }
             }
@@ -518,7 +570,7 @@ fn describe_select_opt(
                 out.push((name, Some(agg_output_type(*func, input_ty))));
             }
             SelectItem::Expr { expr, alias } => {
-                let dt = infer_expr_type(expr, &scope, params);
+                let dt = infer_expr_type_in(reader, expr, &scope, params);
                 let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
                 out.push((name, dt));
             }
@@ -583,6 +635,7 @@ pub fn describe_returning_items(
     let scope: Vec<ScopeCol> = def
         .live_columns()
         .map(|(_, col)| ScopeCol {
+            natural_shadow: false,
             qualifier: Some(def.name.clone()),
             name: col.name.clone(),
             data_type: col.data_type,
@@ -594,7 +647,24 @@ pub fn describe_returning_items(
         }
     }
     let mut out = Vec::new();
+    // Each wildcard adds the whole table: check the width before expanding it.
+    let check_width = |len: usize, add: usize| -> Result<()> {
+        if len.saturating_add(add) > crate::parser::MAX_COLUMNS {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "RETURNING projection exceeds maximum column limit ({})",
+                    crate::parser::MAX_COLUMNS
+                ),
+            });
+        }
+        Ok(())
+    };
     for (i, item) in items.iter().enumerate() {
+        let add = match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => scope.len(),
+            _ => 1,
+        };
+        check_width(out.len(), add)?;
         match item {
             SelectItem::Wildcard => {
                 for sc in &scope {
@@ -724,6 +794,7 @@ pub fn describe_stmt_with_hints(
             {
                 let mut scope = table_scope_cols(reader, table, Some(table.clone()))?;
                 scope.extend(def.live_columns().map(|(_, col)| ScopeCol {
+                    natural_shadow: false,
                     qualifier: Some("excluded".to_owned()),
                     name: col.name.clone(),
                     data_type: col.data_type,
