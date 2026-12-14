@@ -1413,7 +1413,21 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             .iter()
                             .map(|ub| bound_select_col_type(&ub.select, col_idx)),
                     );
-                    if let Some(common) = rizzdb_core::select_common_type_opt(branch_dts) {
+                    // Untyped `NULL` arms take their peers' type; typed arms must share one.
+                    let mut common: Option<DataType> = None;
+                    for dt in branch_dts.flatten() {
+                        common = Some(match common {
+                            None => dt,
+                            Some(prev) => {
+                                prev.common_type(dt).ok_or_else(|| Error::InvalidQuery {
+                                    message: format!(
+                                        "UNION types {prev:?} and {dt:?} cannot be matched"
+                                    ),
+                                })?
+                            }
+                        });
+                    }
+                    if let Some(common) = common {
                         *col_dt = common;
                     }
                 }
@@ -1498,6 +1512,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .map(|a| self.bind_expr_inner(a, params))
                 .collect::<Result<_>>()?;
             let mut cols = table_func_columns(func_name, &bound_args, tr.with_ordinality);
+            // A single-column table function's column takes the item's name (its alias), as in
+            // PostgreSQL: `generate_series(1, 3) s` yields column `s`.
+            cols[0].0.clone_from(&tr.name);
             apply_col_aliases(&mut cols, &tr.column_aliases);
             return Ok((
                 BoundFrom::TableFunc {

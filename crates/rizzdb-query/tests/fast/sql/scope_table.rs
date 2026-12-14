@@ -48,6 +48,10 @@ const RULES: &[&str] = &[
     "SELECT COALESCE((SELECT k FROM sc_r WHERE id = 99), 0) AS z",
     // UNION: an untyped NULL takes the peer branch's type.
     "SELECT id, NULL AS x FROM sc_l WHERE id = 1 UNION ALL SELECT id, a FROM sc_l WHERE id = 2",
+    "SELECT id, a FROM sc_l WHERE id = 1 UNION SELECT id, NULL FROM sc_l WHERE id = 2 ORDER BY 1",
+    "SELECT * FROM sc_l WHERE id = 1 UNION ALL SELECT id, NULL, NULL FROM sc_r ORDER BY 1",
+    // A table function's column is named by the item's alias.
+    "SELECT s, s * 2 AS d FROM generate_series(1, 3) s ORDER BY s",
 ];
 
 #[test]
