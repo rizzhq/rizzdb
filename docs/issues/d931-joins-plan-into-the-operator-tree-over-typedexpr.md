@@ -57,3 +57,33 @@ Steps:
 
    Measure with `eshop-analytics` and the join benches against the parent. Then delete
    `execute_logical` and the `LogicalPlan::Join` evaluation.
+
+Step 1 is in place (`sql/join_tree.rs`): statements the logical binder rejects run on the bound
+join tree, and the aggregate row loop is gone. The pg_catalog join row loop stays until the
+catalog tables plan as scans.
+
+Step 2 design (the tree runs every join statement):
+- **Conjunct placement.** Each `WHERE` conjunct runs at the first step where all its slots exist:
+  - a conjunct on one leaf that no `LEFT JOIN` null-supplies is pushed into that leaf's scan;
+  - one that lands at an inner step joins that step's `ON`, so it can become a key;
+  - any other is a filter after that step.
+  An `ON` conjunct on the right leaf alone is pushed into that leaf.
+- **Leaf scans.** Pushed conjuncts lower to the planner's `BoundExpr` where they can, so leaves
+  keep index, key-range and columnar access paths. The rest filter the leaf's batches.
+- **Column pruning.** Only slots that a key, residual, filter, item, order key or aggregate reads
+  are scanned and carried.
+- **Probe and build sides.**
+  - The larger side probes.
+  - When one side of a single-key equality is keyed by primary key or an index, the other side
+    is read first. If it is small, its keys become an `IN` list on the keyed side, and the
+    planner chooses the key reads.
+  - A single `Int64`-backed key hashes on `i64`.
+- **`ORDER BY` on the first table with `LIMIT`.** When every join is on the right table's
+  primary key (each probe row then yields at most one row), the first table is read in order a
+  window at a time and the joins are key reads. The window doubles while inner joins drop rows.
+- **Consumers.** `vec_agg` folds the tree's stream. Plain statements evaluate items and order
+  keys over it, then apply `DISTINCT` / `OFFSET` / `LIMIT`.
+- **Benchmark.** A join plan with `items` (50k), `orders` (200k, `item_id` indexed) and `cats`
+  (20) covers: point probe, small build, range, `ORDER BY ... LIMIT`, a star aggregate, an
+  expression aggregate, `LEFT ... IS NULL`, `SEMI` with a residual, an inner residual, and a
+  filtered row join.
