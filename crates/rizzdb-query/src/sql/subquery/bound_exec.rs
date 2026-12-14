@@ -65,7 +65,7 @@ pub(super) fn exec_correlated<R: Reader>(
         return Ok(Some(rs));
     }
     let mut exec = BoundExec {
-        vreader,
+        src: vreader,
         memo: HashMap::new(),
         inputs: HashMap::new(),
         guard: crate::budget::BudgetGuard::new(),
@@ -79,6 +79,33 @@ pub(super) fn exec_correlated<R: Reader>(
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     rows_to_result_set(meta, rows).map(Some)
+}
+
+/// Runs `select` row by row from its one bound statement: what the vectorized operators do not
+/// compile (a function or type they lack) evaluates here as [`TypedExpr`].
+pub(in crate::sql) fn exec_bound<R: Reader>(reader: &R, select: &SelectStmt) -> Result<ResultSet> {
+    let bound = rizzdb_sql::bind_and_coerce_select(
+        &super::super::ReaderCatalog(reader),
+        select,
+        BindMode::Strict,
+        &mut [],
+    )?;
+    let mut direct = Direct(reader);
+    let mut exec = BoundExec {
+        src: &mut direct,
+        memo: HashMap::new(),
+        inputs: HashMap::new(),
+        guard: crate::budget::BudgetGuard::new(),
+        registrations: Vec::new(),
+        next_registration: 1,
+    };
+    let rows = exec.run(&bound, select, &[])?;
+    let meta = bound
+        .projections
+        .iter()
+        .map(|p| (p.name.clone(), p.data_type))
+        .collect();
+    rows_to_result_set(meta, rows)
 }
 
 /// The expressions a statement evaluates over its own rows (not its `FROM`).
@@ -251,8 +278,104 @@ fn conjuncts<'a>(e: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
     }
 }
 
-struct BoundExec<'a, 'b, R: Reader> {
-    vreader: &'a mut VirtualReader<'b, R>,
+/// Where a bound statement reads its relations: the reader, and (for statements whose `WITH`
+/// items or derived tables are materialized here) the virtual tables over it.
+trait Relations {
+    type Rd: Reader;
+    fn reader(&self) -> &Self::Rd;
+    /// Runs a statement over these relations.
+    fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet>;
+    /// What [`Relations::restore`] returns to: the virtual tables registered so far.
+    fn checkpoint(&self) -> Checkpoint;
+    fn restore(&mut self, at: Checkpoint);
+    fn register(&mut self, name: &str, cols: Option<&[String]>, rs: ResultSet) -> Result<()>;
+    fn register_derived(
+        &mut self,
+        display: &str,
+        cols: Option<&[String]>,
+        rs: ResultSet,
+    ) -> Result<String>;
+    /// `tr`, a derived table or table function, materialized and registered.
+    fn materialize(&mut self, tr: &TableRef) -> Result<TableRef>;
+}
+
+#[derive(Default)]
+struct Checkpoint {
+    next_id: u32,
+    by_name: std::collections::BTreeMap<String, rizzdb_core::TableId>,
+}
+
+impl<R: Reader> Relations for VirtualReader<'_, R> {
+    type Rd = Self;
+    fn reader(&self) -> &Self {
+        self
+    }
+    fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet> {
+        super::exec_in_virtual(self, stmt)
+    }
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            next_id: self.next_id,
+            by_name: self.by_name.clone(),
+        }
+    }
+    fn restore(&mut self, at: Checkpoint) {
+        self.prune_since(at.next_id);
+        self.by_name = at.by_name;
+    }
+    fn register(&mut self, name: &str, cols: Option<&[String]>, rs: ResultSet) -> Result<()> {
+        VirtualReader::register(self, name, cols, rs)
+    }
+    fn register_derived(
+        &mut self,
+        display: &str,
+        cols: Option<&[String]>,
+        rs: ResultSet,
+    ) -> Result<String> {
+        VirtualReader::register_derived(self, display, cols, rs)
+    }
+    fn materialize(&mut self, tr: &TableRef) -> Result<TableRef> {
+        super::materialize_table_ref(self, tr)
+    }
+}
+
+/// The relations of a statement with no `WITH` item, derived table or subquery left to
+/// materialize (the operators' row fallback): the reader itself.
+struct Direct<'a, R: Reader>(&'a R);
+
+impl<R: Reader> Relations for Direct<'_, R> {
+    type Rd = R;
+    fn reader(&self) -> &R {
+        self.0
+    }
+    fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet> {
+        // The statements run here read plain columns of the FROM: the plain plan, never a
+        // pushdown (which would wrap the reader again).
+        super::super::exec_select_plain(self.0, stmt)
+    }
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint::default()
+    }
+    fn restore(&mut self, _: Checkpoint) {}
+    fn register(&mut self, _: &str, _: Option<&[String]>, _: ResultSet) -> Result<()> {
+        Err(Self::unmaterialized())
+    }
+    fn register_derived(&mut self, _: &str, _: Option<&[String]>, _: ResultSet) -> Result<String> {
+        Err(Self::unmaterialized())
+    }
+    fn materialize(&mut self, _: &TableRef) -> Result<TableRef> {
+        Err(Self::unmaterialized())
+    }
+}
+
+impl<R: Reader> Direct<'_, R> {
+    fn unmaterialized() -> Error {
+        invalid("a WITH item or derived table reached the row executor unmaterialized")
+    }
+}
+
+struct BoundExec<'a, S: Relations> {
+    src: &'a mut S,
     /// Rows of a subquery by its address, the `WITH` registration it ran under, and the
     /// values of the outer columns it reads.
     memo: HashMap<(usize, u64, Vec<SqlSetValue>), Rc<Rows>>,
@@ -266,7 +389,7 @@ struct BoundExec<'a, 'b, R: Reader> {
     next_registration: u64,
 }
 
-impl<R: Reader> BoundExec<'_, '_, R> {
+impl<S: Relations> BoundExec<'_, S> {
     fn registration(&self) -> u64 {
         self.registrations.last().copied().unwrap_or(0)
     }
@@ -289,8 +412,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
         let rows = self.run_registered(b, ast, outer);
         if let Some((next_id, by_name)) = saved {
             self.registrations.pop();
-            self.vreader.prune_since(next_id);
-            self.vreader.by_name = by_name;
+            self.src.restore(Checkpoint { next_id, by_name });
         }
         rows
     }
@@ -312,7 +434,8 @@ impl<R: Reader> BoundExec<'_, '_, R> {
         if b.ctes.is_empty() {
             return Ok(None);
         }
-        let saved = (self.vreader.next_id, self.vreader.by_name.clone());
+        let saved = self.src.checkpoint();
+        let saved = (saved.next_id, saved.by_name);
         // Each `WITH` item already reads under this registration: a later item reads an
         // earlier one.
         self.registrations.push(self.next_registration);
@@ -324,14 +447,16 @@ impl<R: Reader> BoundExec<'_, '_, R> {
             for ((name, cte), def) in b.ctes.iter().zip(&ast.ctes) {
                 let rows = self.run(cte, &def.query, &stack)?;
                 let rs = rows_to_result_set(cte.output_schema.clone(), rows)?;
-                self.vreader.register(name, def.columns.as_deref(), rs)?;
+                self.src.register(name, def.columns.as_deref(), rs)?;
             }
             Ok(())
         };
         if let Err(e) = register() {
             self.registrations.pop();
-            self.vreader.prune_since(saved.0);
-            self.vreader.by_name = saved.1;
+            self.src.restore(Checkpoint {
+                next_id: saved.0,
+                by_name: saved.1,
+            });
             return Err(e);
         }
         Ok(Some(saved))
@@ -664,7 +789,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
                     .collect(),
                 input: Box::new(logical),
             };
-            let scanned = super::super::run_logical(&*self.vreader, logical)?.to_rows();
+            let scanned = super::super::run_logical(self.src.reader(), logical)?.to_rows();
             let rows: Rows = if kept.len() == live.len() {
                 scanned
             } else {
@@ -690,7 +815,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
         if once && let Some(rows) = self.inputs.get(&at) {
             return Ok((Rc::clone(rows), all));
         }
-        let saved_next = self.vreader.next_id;
+        let saved_next = self.src.checkpoint();
         let mut from = ast.from.clone();
         let mut joins = ast.joins.clone();
         if reads_outer {
@@ -706,7 +831,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
                 && let Some(tr) = &from
             {
                 let rows = self.join_under_outer(b, tr, &joins, outer);
-                self.vreader.prune_since(saved_next);
+                self.src.restore(saved_next);
                 let rows = rows?;
                 self.charge(&rows)?;
                 return Ok((Rc::new(rows), all));
@@ -743,10 +868,10 @@ impl<R: Reader> BoundExec<'_, '_, R> {
         let rows = if base.from.is_none() {
             Ok(vec![Vec::new()])
         } else {
-            super::exec_in_virtual(self.vreader, &base).map(|rs| rs.to_rows())
+            self.src.exec(&base).map(|rs| rs.to_rows())
         };
         if reads_outer {
-            self.vreader.prune_since(saved_next);
+            self.src.restore(saved_next);
         }
         let rows = rows?;
         self.charge(&rows)?;
@@ -849,7 +974,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
             offset_expr: None,
             unions: Vec::new(),
         };
-        let rs = super::exec_in_virtual(self.vreader, &stmt)?;
+        let rs = self.src.exec(&stmt)?;
         let names = rs.columns().to_vec();
         let rows = rs.to_rows();
         self.charge(&rows)?;
@@ -877,7 +1002,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
                 let renames = super::resolve_table_column_aliases(tr, rs.columns())?;
                 let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
                 let synth = self
-                    .vreader
+                    .src
                     .register_derived(&exposed, renames.as_deref(), rs)?;
                 Ok(TableRef {
                     name: synth,
@@ -900,7 +1025,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
                     table_func: Some((name.clone(), values)),
                     ..tr.clone()
                 };
-                super::materialize_table_ref(self.vreader, &literal)
+                self.src.materialize(&literal)
             }
             _ => Ok(tr.clone()),
         }

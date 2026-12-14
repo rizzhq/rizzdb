@@ -9,7 +9,7 @@ use rizzdb_core::{DataType, Error, Result, Value};
 
 use crate::AggFunc;
 
-use super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
+use super::parser::{OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
 
 pub(super) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -295,195 +295,6 @@ pub(super) fn expect_bool_condition(val: Value, clause: &str) -> Result<bool> {
     }
 }
 
-/// Evaluates a `SqlExpr` against a single row using caller-supplied column and aggregate resolvers.
-pub(crate) fn eval_sql_expr(
-    expr: &SqlExpr,
-    resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
-    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
-) -> Result<Value> {
-    eval_sql_expr_with(expr, resolve_col, resolve_agg, &|_| None)
-}
-
-pub(super) fn eval_sql_expr_with(
-    expr: &SqlExpr,
-    resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
-    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
-    resolve_group: &dyn Fn(&SqlExpr) -> Option<Value>,
-) -> Result<Value> {
-    crate::budget::check_cancel()?;
-    if let Some(gv) = resolve_group(expr) {
-        return Ok(gv);
-    }
-    match expr {
-        SqlExpr::Column(c) => resolve_col(c),
-        SqlExpr::Agg { func, arg } => resolve_agg(*func, arg.as_deref()),
-        SqlExpr::Literal(v) => Ok(v.clone()),
-        SqlExpr::Param(idx) => Err(invalid(format!(
-            "unbound parameter ${idx}; execute via PreparedSql with params"
-        ))),
-        SqlExpr::BinOp(op, a, b) => {
-            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
-            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
-            eval_arith(*op, lv, rv)
-        }
-        SqlExpr::Neg(a) => match eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)? {
-            Value::Null => Ok(Value::Null),
-            Value::Int64(x) => x
-                .checked_neg()
-                .map(Value::Int64)
-                .ok_or(Error::NumericOverflow),
-            Value::Float64(f) => Ok(Value::float(-f.get())),
-            other => {
-                if let Some(res) = other.try_neg_decimal() {
-                    return res;
-                }
-                Err(invalid(format!(
-                    "unary '-' requires numeric operand, found {:?}",
-                    value_data_type(&other)
-                )))
-            }
-        },
-        SqlExpr::Cmp(op, a, b) => {
-            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
-            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
-            if (matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)))
-                && !matches!(op, crate::CmpOp::Eq | crate::CmpOp::Ne)
-            {
-                return Err(invalid("Json supports only = and <>"));
-            }
-            Ok(match safe_sql_cmp(&lv, &rv)? {
-                None => Value::Null,
-                Some(ord) => Value::Bool(op.holds(ord)),
-            })
-        }
-        SqlExpr::And(a, b) => {
-            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
-            if lv == Value::Bool(false) {
-                return Ok(Value::Bool(false));
-            }
-            if !matches!(lv, Value::Bool(true) | Value::Null) {
-                return Err(invalid("AND needs boolean operands"));
-            }
-            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
-            Ok(match (lv, rv) {
-                (_, Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
-                _ => return Err(invalid("AND needs boolean operands")),
-            })
-        }
-        SqlExpr::Or(a, b) => {
-            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
-            if lv == Value::Bool(true) {
-                return Ok(Value::Bool(true));
-            }
-            if !matches!(lv, Value::Bool(false) | Value::Null) {
-                return Err(invalid("OR needs boolean operands"));
-            }
-            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
-            Ok(match (lv, rv) {
-                (_, Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
-                _ => return Err(invalid("OR needs boolean operands")),
-            })
-        }
-        SqlExpr::Not(a) => match eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
-            _ => Err(invalid("NOT needs a boolean operand")),
-        },
-        SqlExpr::IsNull(a) => {
-            let v = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
-            Ok(Value::Bool(v == Value::Null))
-        }
-        SqlExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => {
-            let s = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
-            let p = eval_sql_expr_with(pattern, resolve_col, resolve_agg, resolve_group)?;
-            for (side, val) in [("LIKE subject", &s), ("LIKE pattern", &p)] {
-                if let Some(dt) = value_data_type(val)
-                    && dt != DataType::Text
-                {
-                    return Err(invalid(format!("{side} requires Text, found {dt:?}")));
-                }
-            }
-            match (&s, &p) {
-                (Value::Text(s), Value::Text(p)) => {
-                    let pat = rizzdb_core::LikePattern::new(p);
-                    let m = pat.matches_with_cancel(s, &mut crate::budget::check_cancel)?;
-                    Ok(Value::Bool(m ^ *negated))
-                }
-                _ => Ok(Value::Null),
-            }
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op_expr) = operand {
-                let ov = eval_sql_expr_with(op_expr, resolve_col, resolve_agg, resolve_group)?;
-                if ov != Value::Null {
-                    for (when_expr, then_expr) in branches {
-                        let wv =
-                            eval_sql_expr_with(when_expr, resolve_col, resolve_agg, resolve_group)?;
-                        if safe_sql_cmp(&ov, &wv)? == Some(Ordering::Equal) {
-                            return eval_sql_expr_with(
-                                then_expr,
-                                resolve_col,
-                                resolve_agg,
-                                resolve_group,
-                            );
-                        }
-                    }
-                }
-            } else {
-                for (when_expr, then_expr) in branches {
-                    let cond =
-                        eval_sql_expr_with(when_expr, resolve_col, resolve_agg, resolve_group)?;
-                    if expect_bool_condition(cond, "CASE WHEN")? {
-                        return eval_sql_expr_with(
-                            then_expr,
-                            resolve_col,
-                            resolve_agg,
-                            resolve_group,
-                        );
-                    }
-                }
-            }
-            match else_expr {
-                Some(el) => eval_sql_expr_with(el, resolve_col, resolve_agg, resolve_group),
-                None => Ok(Value::Null),
-            }
-        }
-        SqlExpr::Func { name, args } => {
-            eval_scalar_func(name, args, resolve_col, resolve_agg, resolve_group)
-        }
-        SqlExpr::Cast { expr, target } => {
-            let v = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
-            eval_cast_target(v, target)
-        }
-        SqlExpr::InSet {
-            expr,
-            values,
-            negated,
-        } => {
-            let lv = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
-            values.eval(&lv, *negated)
-        }
-        SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {
-            Err(invalid("unmaterialized subquery in expression evaluation"))
-        }
-    }
-}
-
 #[inline(never)]
 fn eval_cast_target(v: Value, target: &rizzdb_core::CastTarget) -> Result<Value> {
     let mut guard = crate::budget::BudgetGuard::new();
@@ -508,13 +319,11 @@ mod scan;
 pub(super) use agg::{
     ExprAggState, exec_agg_widening, expand_group_by_aliases, group_expr_matches,
 };
-pub(super) use funcs::{
-    MAX_SCALAR_STRING_BYTES, eval_scalar_func, eval_strict_scalar_func, format_pg_array_values,
-};
+pub(super) use funcs::{MAX_SCALAR_STRING_BYTES, eval_strict_scalar_func, format_pg_array_values};
 pub(super) use scan::{
     apply_post_ops_with_keys, build_scan_schema, cmp_order_val, col_ref_matches, collect_expr_cols,
-    reconcile_result_columns, reconcile_sort_keys, resolve_col_in_meta, rows_to_result_set,
-    select_item_name, split_pushable_filter, validate_distinct_order_by,
+    reconcile_result_columns, reconcile_sort_keys, rows_to_result_set, select_item_name,
+    validate_distinct_order_by,
 };
 pub(crate) use scan::{
     exec_select_with_exprs, select_has_non_coercible_mixed_cmp, try_stream_select_with_exprs,

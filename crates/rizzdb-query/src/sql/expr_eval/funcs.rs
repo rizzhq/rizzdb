@@ -1,6 +1,5 @@
 //! Scalar SQL functions, string/math/JSON/array helpers, and pattern matching (`ADR-0062`).
 
-use super::super::parser::{ColRef, SqlExpr};
 use super::*;
 use rizzdb_core::ast::CmpOp;
 use rizzdb_core::{
@@ -10,41 +9,6 @@ use rizzdb_core::{
     json_field_raw, json_field_text,
 };
 use std::cmp::Ordering;
-
-/// Evaluates scalar functions while keeping the recursive stack frame small: short-circuit
-/// functions (`COALESCE`) evaluate lazily, while all strict functions evaluate their arguments
-/// first and dispatch into the non-recursive `#[inline(never)]` `eval_strict_scalar_func`.
-#[inline(never)]
-pub(crate) fn eval_scalar_func(
-    name: &str,
-    args: &[SqlExpr],
-    resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
-    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
-    resolve_group: &dyn Fn(&SqlExpr) -> Option<Value>,
-) -> Result<Value> {
-    if name == "COALESCE" {
-        if args.is_empty() {
-            return Err(invalid("COALESCE requires at least 1 argument"));
-        }
-        for a in args {
-            let v = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
-            if v != Value::Null {
-                return Ok(v);
-            }
-        }
-        return Ok(Value::Null);
-    }
-    let mut vals = Vec::with_capacity(args.len());
-    for a in args {
-        vals.push(eval_sql_expr_with(
-            a,
-            resolve_col,
-            resolve_agg,
-            resolve_group,
-        )?);
-    }
-    eval_strict_scalar_func(name, &vals)
-}
 
 #[inline(never)]
 pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {

@@ -550,9 +550,7 @@ fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     if expr_eval::select_needs_expr_eval(select)
         || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
     {
-        return expr_eval::exec_select_with_exprs(reader, select, &|plain| {
-            exec_select_plain(reader, plain)
-        });
+        return expr_eval::exec_select_with_exprs(reader, select);
     }
     exec_select_plain(reader, select)
 }

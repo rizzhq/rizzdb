@@ -80,7 +80,7 @@ pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
     }
 }
 
-mod bound_exec;
+pub(super) mod bound_exec;
 mod decorrelate;
 pub(super) mod virtual_reader;
 

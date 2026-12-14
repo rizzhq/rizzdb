@@ -13,7 +13,6 @@ use std::cmp::Ordering;
 pub(crate) fn exec_select_with_exprs(
     reader: &impl Reader,
     select: &SelectStmt,
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
     let _clock = StatementClockGuard::enter();
     if select.from.is_none() {
@@ -22,7 +21,7 @@ pub(crate) fn exec_select_with_exprs(
     if select_is_aggregate(select) {
         exec_agg_with_exprs(reader, select)
     } else {
-        exec_scan_with_exprs(reader, select, exec_plain)
+        exec_scan_with_exprs(reader, select)
     }
 }
 
@@ -162,193 +161,11 @@ fn exec_select_no_from(reader: &impl Reader, select: &SelectStmt) -> Result<Resu
     rows_to_result_set(meta, rows)
 }
 
-fn exec_scan_with_exprs(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
-) -> Result<ResultSet> {
+fn exec_scan_with_exprs(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(reader, select)? {
         return Ok(rs);
     }
-    let scan_schema = build_scan_schema(reader, select)?;
-    let (base_rs, col_qualifiers, post_filter, pushed_order_limit) = {
-        let (pushable_filter, where_post) =
-            split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-        let post_filter = where_post;
-
-        let mut extra_cols = Vec::new();
-        collect_order_by_cols(select, &mut extra_cols);
-        let (base_items, col_qualifiers, kept, schema) =
-            build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, true)?;
-
-        let pushed_order =
-            try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
-        let pushed_order_limit = pushed_order.is_some();
-
-        let base_stmt = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items: base_items,
-            from: select.from.clone(),
-            joins: Vec::new(),
-            filter: pushable_filter,
-            group_by: Vec::new(),
-            having: None,
-            order_by: pushed_order.unwrap_or_default(),
-            limit: if pushed_order_limit {
-                select.limit
-            } else {
-                None
-            },
-            offset: if pushed_order_limit {
-                select.offset
-            } else {
-                None
-            },
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-        // What the vector scan cannot compile fails as the binder rejects it (catalog
-        // relations expose columns the binder does not know).
-        if !super::super::pg_catalog::select_references_catalog(select) {
-            rizzdb_sql::bind_and_coerce_select(
-                &super::super::ReaderCatalog(reader),
-                select,
-                rizzdb_sql::BindMode::Strict,
-                &mut [],
-            )?;
-        }
-        (
-            exec_plain(&base_stmt)?,
-            col_qualifiers,
-            post_filter,
-            pushed_order_limit,
-        )
-    };
-    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::FilterProject);
-    let base_cols = base_rs.columns().to_vec();
-    if crate::budget::metered() {
-        crate::budget::charge_checked(crate::budget::result_rows_bytes(&base_rs))?;
-    }
-    let base_rows = base_rs.to_rows();
-
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("aggregate functions are not allowed here"))
-    };
-    let no_group = |_: &SqlExpr| -> Option<Value> { None };
-
-    let mut meta = infer_empty_meta(&select.items, &base_cols, &col_qualifiers)?;
-    let mut out_rows: Vec<Vec<Value>> = Vec::new();
-    let eval_order_keys = !pushed_order_limit && !select.order_by.is_empty();
-    let mut sort_keys: Vec<Vec<Value>> = Vec::new();
-    let metered = crate::budget::metered();
-    let mut pending_bytes = 0usize;
-
-    for row in &base_rows {
-        crate::budget::check_cancel()?;
-        let resolve_col = |c: &ColRef| -> Result<Value> {
-            let idx = resolve_col_in_meta(c, &base_cols, &col_qualifiers)?;
-            Ok(row[idx].clone())
-        };
-        if let Some(pf) = post_filter.as_ref()
-            && !expect_bool_condition(eval_sql_expr(pf, &resolve_col, &no_agg)?, "WHERE")?
-        {
-            continue;
-        }
-        let mut out_row = Vec::new();
-        for item in &select.items {
-            match item {
-                SelectItem::Wildcard => {
-                    for val in row {
-                        out_row.push(val.clone());
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    for (ci, val) in row.iter().enumerate() {
-                        if col_qualifiers.get(ci).is_some_and(|q| q == qual) {
-                            out_row.push(val.clone());
-                        }
-                    }
-                }
-                SelectItem::Column { col, .. } => {
-                    let idx = resolve_col_in_meta(col, &base_cols, &col_qualifiers)?;
-                    out_row.push(row[idx].clone());
-                }
-                SelectItem::Agg { .. } => {
-                    return Err(invalid("unexpected aggregate in non-aggregate query"));
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let val = eval_sql_expr(expr, &resolve_col, &no_agg)?;
-                    out_row.push(val);
-                }
-            }
-        }
-        let order_key = if eval_order_keys {
-            Some(eval_row_order_keys(
-                &select.order_by,
-                &out_row,
-                &meta,
-                &resolve_col,
-                &no_agg,
-                &no_group,
-            )?)
-        } else {
-            None
-        };
-        if metered {
-            pending_bytes += std::mem::size_of::<Vec<Value>>()
-                + out_row
-                    .iter()
-                    .map(crate::budget::value_bytes)
-                    .sum::<usize>();
-            if let Some(ref key) = order_key {
-                pending_bytes += std::mem::size_of::<Vec<Value>>()
-                    + key.iter().map(crate::budget::value_bytes).sum::<usize>();
-            }
-            if pending_bytes >= 64 * 1024 {
-                crate::budget::charge_checked(pending_bytes)?;
-                pending_bytes = 0;
-            }
-        }
-        if let Some(key) = order_key {
-            sort_keys.push(key);
-        }
-        out_rows.push(out_row);
-    }
-    if metered && pending_bytes > 0 {
-        crate::budget::charge_checked(pending_bytes)?;
-    }
-
-    if !pushed_order_limit {
-        validate_distinct_order_by(select, &meta)?;
-        apply_post_ops_with_keys(
-            &mut out_rows,
-            eval_order_keys.then_some(sort_keys),
-            &mut meta,
-            &select.order_by,
-            select.distinct,
-            select.offset.unwrap_or(0),
-            select.limit,
-        )?;
-    }
-    rows_to_result_set(meta, out_rows)
-}
-
-pub(crate) fn collect_and_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
-    match expr {
-        SqlExpr::And(a, b) => {
-            collect_and_conjuncts(a, out);
-            collect_and_conjuncts(b, out);
-        }
-        other => out.push(other),
-    }
-}
-
-pub(crate) fn combine_sql_and(mut exprs: Vec<SqlExpr>) -> Option<SqlExpr> {
-    let mut iter = exprs.drain(..);
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, e| SqlExpr::And(Box::new(acc), Box::new(e))))
+    super::super::subquery::bound_exec::exec_bound(reader, select)
 }
 
 /// Returns `true` if `expr` contains a cross-numeric comparison (`Int64` vs `Float64` / `Decimal`,
@@ -452,35 +269,6 @@ pub(crate) fn select_has_non_coercible_mixed_cmp(
             .is_some_and(|h| expr_has_non_coercible_mixed_cmp(h, &schema))
 }
 
-/// Splits top-level `AND` conjuncts of `filter` into plain predicates (pushable into the base
-/// planner/index scan) and row-expression predicates that stay in `post_filter`.
-pub(crate) fn split_pushable_filter(
-    filter: Option<&SqlExpr>,
-) -> (Option<SqlExpr>, Option<SqlExpr>) {
-    split_pushable_filter_with_schema(filter, &[])
-}
-
-pub(crate) fn split_pushable_filter_with_schema(
-    filter: Option<&SqlExpr>,
-    schema: &[(String, String, DataType)],
-) -> (Option<SqlExpr>, Option<SqlExpr>) {
-    let Some(f) = filter else {
-        return (None, None);
-    };
-    let mut parts = Vec::new();
-    collect_and_conjuncts(f, &mut parts);
-    let mut plain = Vec::new();
-    let mut post = Vec::new();
-    for part in parts {
-        if expr_needs_row_eval(part) || expr_has_non_coercible_mixed_cmp(part, schema) {
-            post.push(part.clone());
-        } else {
-            plain.push(part.clone());
-        }
-    }
-    (combine_sql_and(plain), combine_sql_and(post))
-}
-
 pub(crate) fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
     match expr {
         SqlExpr::Column(c) => out.push(c.clone()),
@@ -534,34 +322,6 @@ pub(crate) fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
     }
 }
 
-fn select_item_output_name(item: &SelectItem) -> Option<&str> {
-    match item {
-        SelectItem::Column { col, alias } => Some(alias.as_deref().unwrap_or(&col.column)),
-        SelectItem::Expr { alias, .. } | SelectItem::Agg { alias, .. } => alias.as_deref(),
-        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => None,
-    }
-}
-
-/// Collects base-table column references needed to evaluate `select.order_by` (excluding
-/// unqualified names that resolve to an output alias in `select.items`).
-pub(crate) fn collect_order_by_cols(select: &SelectStmt, out: &mut Vec<ColRef>) {
-    for item in &select.order_by {
-        match &item.target {
-            OrderTarget::Expr(e) => collect_expr_cols(e, out),
-            OrderTarget::Col(col) => {
-                let matches_output = col.table.is_none()
-                    && select.items.iter().any(|it| {
-                        select_item_output_name(it).is_some_and(|name| name == col.column)
-                    });
-                if !matches_output {
-                    out.push(col.clone());
-                }
-            }
-            OrderTarget::Ordinal(_) | OrderTarget::Agg { .. } => {}
-        }
-    }
-}
-
 /// Returns `(qualifier, column_name, data_type)` for every live column exposed by `FROM` and
 /// `INNER`/`LEFT` `JOIN`s in `SELECT *` order.
 pub(crate) fn build_scan_schema(
@@ -609,157 +369,6 @@ fn resolve_col_in_schema(c: &ColRef, schema: &[(String, String, DataType)]) -> O
     .flatten()
 }
 
-/// Builds a column-pruned `base_stmt.items` projection (falling back to `SelectItem::Wildcard`
-/// when the query selects `*` or any column reference cannot be unambiguously resolved) along
-/// with its aligned qualifier vector, optional kept schema indices, and full scan schema.
-#[allow(clippy::type_complexity)]
-pub(crate) fn build_pruned_base(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    post_filter: Option<&SqlExpr>,
-    extra_cols: &[ColRef],
-    include_select_items: bool,
-) -> Result<(
-    Vec<SelectItem>,
-    Vec<String>,
-    Option<Vec<usize>>,
-    Vec<(String, String, DataType)>,
-)> {
-    let schema = build_scan_schema(reader, select)?;
-    let all_quals = || schema.iter().map(|(q, _, _)| q.clone()).collect();
-    if schema.is_empty()
-        || select
-            .items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)))
-    {
-        return Ok((vec![SelectItem::Wildcard], all_quals(), None, schema));
-    }
-
-    let mut refs = Vec::new();
-    if include_select_items {
-        for item in &select.items {
-            match item {
-                SelectItem::Column { col, .. } => refs.push(col.clone()),
-                SelectItem::Expr { expr, .. } => collect_expr_cols(expr, &mut refs),
-                SelectItem::Agg { col: Some(c), .. } => refs.push(c.clone()),
-                SelectItem::Agg { col: None, .. }
-                | SelectItem::Wildcard
-                | SelectItem::QualifiedWildcard(_) => {}
-            }
-        }
-    }
-    if let Some(pf) = post_filter {
-        collect_expr_cols(pf, &mut refs);
-    }
-    refs.extend_from_slice(extra_cols);
-
-    let mut kept = Vec::new();
-    for c in &refs {
-        let Some(idx) = resolve_col_in_schema(c, &schema) else {
-            return Ok((vec![SelectItem::Wildcard], all_quals(), None, schema));
-        };
-        kept.push(idx);
-    }
-    kept.sort_unstable();
-    kept.dedup();
-    if kept.is_empty() {
-        // Constant expressions (`SELECT 1 + 1 FROM t`) still need one column to preserve row count.
-        kept.push(0);
-    }
-
-    let qualified = !select.joins.is_empty();
-    let items: Vec<SelectItem> = kept
-        .iter()
-        .map(|&idx| SelectItem::Column {
-            col: ColRef {
-                table: qualified.then(|| schema[idx].0.clone()),
-                column: schema[idx].1.clone(),
-            },
-            alias: None,
-        })
-        .collect();
-    let quals: Vec<String> = kept.iter().map(|&idx| schema[idx].0.clone()).collect();
-    Ok((items, quals, Some(kept), schema))
-}
-
-/// Maps `select.order_by` onto 1-based ordinals of `base_stmt.items` when `ORDER BY`, `LIMIT`,
-/// and `OFFSET` can be pushed down cleanly into the base query (no residual `post_filter`, no
-/// `DISTINCT`, and every sort key resolves unambiguously to an orderable base table column).
-fn try_push_order_limit(
-    select: &SelectStmt,
-    post_filter: Option<&SqlExpr>,
-    kept: Option<&[usize]>,
-    schema: &[(String, String, DataType)],
-) -> Option<Vec<OrderItem>> {
-    if post_filter.is_some() || select.distinct {
-        return None;
-    }
-    if select.order_by.is_empty() && select.limit.is_none() && select.offset.is_none() {
-        return None;
-    }
-    let has_wildcard = select
-        .items
-        .iter()
-        .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
-    let base_pos_of = |schema_idx: usize| -> Option<usize> {
-        match kept {
-            Some(k) => k.iter().position(|&idx| idx == schema_idx),
-            None => (schema_idx < schema.len()).then_some(schema_idx),
-        }
-    };
-
-    let mut pushed = Vec::with_capacity(select.order_by.len());
-    for item in &select.order_by {
-        let schema_idx = match &item.target {
-            OrderTarget::Expr(_) | OrderTarget::Agg { .. } => return None,
-            OrderTarget::Ordinal(n) => {
-                if has_wildcard {
-                    return None;
-                }
-                match select.items.get(n.checked_sub(1)?)? {
-                    SelectItem::Column { col, .. } => resolve_col_in_schema(col, schema)?,
-                    _ => return None,
-                }
-            }
-            OrderTarget::Col(col) => {
-                if col.table.is_none() {
-                    let matches: Vec<&SelectItem> = select
-                        .items
-                        .iter()
-                        .filter(|it| {
-                            select_item_output_name(it).is_some_and(|name| name == col.column)
-                        })
-                        .collect();
-                    match matches.as_slice() {
-                        [SelectItem::Column { col: base_col, .. }] => {
-                            if has_wildcard {
-                                // Wildcard may also emit a column with the same name (ambiguous).
-                                return None;
-                            }
-                            resolve_col_in_schema(base_col, schema)?
-                        }
-                        [] => resolve_col_in_schema(col, schema)?,
-                        // Computed expression alias or ambiguous output alias: evaluate post-scan.
-                        _ => return None,
-                    }
-                } else {
-                    resolve_col_in_schema(col, schema)?
-                }
-            }
-        };
-        if !schema[schema_idx].2.is_orderable() {
-            return None;
-        }
-        let base_pos = base_pos_of(schema_idx)?;
-        pushed.push(OrderItem {
-            target: OrderTarget::Ordinal(base_pos + 1),
-            order: item.order,
-        });
-    }
-    Some(pushed)
-}
-
 pub(crate) fn resolve_col_in_meta(
     c: &ColRef,
     cols: &[(String, DataType)],
@@ -790,67 +399,6 @@ pub(crate) fn select_item_name(item: &SelectItem, idx: usize) -> String {
             .unwrap_or_else(|| func.output_name(col.as_ref().map(|c| c.column.as_str()))),
         SelectItem::Expr { alias, .. } => alias.clone().unwrap_or_else(|| format!("expr_{idx}")),
     }
-}
-
-pub(crate) fn infer_empty_meta(
-    items: &[SelectItem],
-    base_cols: &[(String, DataType)],
-    quals: &[String],
-) -> Result<Vec<(String, DataType)>> {
-    let mut meta = Vec::new();
-    let check_cap = |len: usize| -> Result<()> {
-        rizzdb_sql::Limit::Columns.check(len + 1, || "SELECT projection".into())?;
-        Ok(())
-    };
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            SelectItem::Wildcard => {
-                rizzdb_sql::Limit::Columns
-                    .check(meta.len().saturating_add(base_cols.len()), || {
-                        "SELECT projection".into()
-                    })?;
-                meta.extend(base_cols.iter().cloned());
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                let mut found = false;
-                for (ci, col) in base_cols.iter().enumerate() {
-                    if quals.get(ci).is_some_and(|q| q == qual) {
-                        found = true;
-                        check_cap(meta.len())?;
-                        meta.push(col.clone());
-                    }
-                }
-                if !found {
-                    return Err(Error::UnknownTableName { name: qual.clone() });
-                }
-            }
-            SelectItem::Column { col, alias } => {
-                check_cap(meta.len())?;
-                let idx = resolve_col_in_meta(col, base_cols, quals)?;
-                let name = alias.clone().unwrap_or_else(|| base_cols[idx].0.clone());
-                meta.push((name, base_cols[idx].1));
-            }
-            SelectItem::Agg { func, col, .. } => {
-                check_cap(meta.len())?;
-                let input = col.as_ref().and_then(|c| {
-                    resolve_col_in_meta(c, base_cols, quals)
-                        .ok()
-                        .map(|idx| base_cols[idx].1)
-                });
-                meta.push((
-                    select_item_name(item, i),
-                    super::super::describe::agg_output_type(*func, input),
-                ));
-            }
-            SelectItem::Expr { expr, .. } => {
-                check_cap(meta.len())?;
-                let dt = super::super::describe::infer_expr_type_in_meta(expr, base_cols, quals)
-                    .unwrap_or(DataType::Int64);
-                meta.push((select_item_name(item, i), dt));
-            }
-        }
-    }
-    Ok(meta)
 }
 
 /// PostgreSQL rule (`SQLSTATE 42P10`): under `SELECT DISTINCT`, every `ORDER BY` expression must
@@ -918,63 +466,6 @@ pub(crate) fn validate_distinct_order_by(
         }
     }
     Ok(())
-}
-
-pub(crate) fn eval_row_order_keys(
-    order_by: &[OrderItem],
-    out_row: &[Value],
-    meta: &[(String, DataType)],
-    resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
-    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
-    resolve_group: &dyn Fn(&SqlExpr) -> Option<Value>,
-) -> Result<Vec<Value>> {
-    let mut keys = Vec::with_capacity(order_by.len());
-    for item in order_by {
-        let v = match &item.target {
-            OrderTarget::Col(col) => {
-                if col.table.is_some() {
-                    resolve_col(col)?
-                } else {
-                    let matches: Vec<usize> = meta
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (name, _))| *name == col.column)
-                        .map(|(i, _)| i)
-                        .collect();
-                    match matches.as_slice() {
-                        [one] => out_row[*one].clone(),
-                        [] => resolve_col(col)?,
-                        _ => {
-                            return Err(invalid(format!(
-                                "ambiguous ORDER BY column {:?}",
-                                col.column
-                            )));
-                        }
-                    }
-                }
-            }
-            OrderTarget::Ordinal(n) => {
-                if *n == 0 || *n > out_row.len() {
-                    return Err(invalid(format!(
-                        "ORDER BY position {n} is not in select list"
-                    )));
-                }
-                out_row[*n - 1].clone()
-            }
-            OrderTarget::Agg { func, col } => {
-                let arg = col.clone().map(SqlExpr::Column);
-                resolve_agg(*func, arg.as_ref())?
-            }
-            OrderTarget::Expr(expr) => {
-                eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?
-            }
-        };
-        if matches!(v, Value::Json(_)) {
-            return Err(invalid("ORDER BY on Json"));
-        }
-        keys.push(v);
-    }
-    Ok(keys)
 }
 
 pub(crate) fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {

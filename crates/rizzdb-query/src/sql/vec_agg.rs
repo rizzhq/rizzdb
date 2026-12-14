@@ -6,29 +6,19 @@ use std::collections::HashMap;
 
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, Value};
-use rizzdb_sql::{
-    AggregatePlan, BindMode, BoundOrderTarget, BoundSelect, ColRef, PlanAgg, TypedExpr,
-};
+use rizzdb_sql::{AggregatePlan, BindMode, BoundOrderTarget, BoundSelect, PlanAgg, TypedExpr};
 
 use super::expr_eval::{
     ExprAggState, SqlSetValue, apply_post_ops_with_keys, eval_typed_expr, invalid,
-    resolve_col_in_meta, rows_to_result_set, validate_distinct_order_by,
+    rows_to_result_set, validate_distinct_order_by,
 };
-use super::parser::{SelectStmt, SqlExpr};
-use super::vec_expr::{CompiledExpr, compile_expr, compile_typed_expr, eval_column, filter_batch};
+use super::parser::SelectStmt;
+use super::vec_expr::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
 use crate::ResultSet;
 use crate::aggregate::Aggregator;
 use crate::ast::{BoundAgg, BoundQuery};
 use crate::kernels::Layout;
 use crate::reader::Reader;
-
-/// The scan input of an aggregate: the plain statement it streams, the post-scan `WHERE`
-/// remainder, and the qualifier of each scanned column.
-pub(super) struct AggInput<'a> {
-    pub(super) base_stmt: &'a SelectStmt,
-    pub(super) post_filter: Option<&'a SqlExpr>,
-    pub(super) col_qualifiers: &'a [String],
-}
 
 fn bind_plan(
     reader: &impl Reader,
@@ -69,51 +59,25 @@ pub(super) fn exec_aggregate_native(
     finish(select, &plan, rows).map(Some)
 }
 
-/// Runs a grouped `SELECT` from its bound [`AggregatePlan`]. `Ok(None)` when the statement does
-/// not bind or an expression reads something other than the scanned columns (outer references,
-/// unmaterialized subqueries).
+/// Runs a grouped single-table `SELECT` from its bound [`AggregatePlan`]: the scan lowered from
+/// the same bound statement, the keys and arguments compiled over its columns. `Ok(None)` when
+/// something does not compile (the row executor runs the statement).
 pub(super) fn exec_aggregate(
     reader: &impl Reader,
     select: &SelectStmt,
-    input: &AggInput<'_>,
 ) -> Result<Option<ResultSet>> {
     let Some((bound, plan)) = bind_plan(reader, select)? else {
         return Ok(None);
     };
-    let Ok(scan) = super::PlainPlan::prepare(reader, input.base_stmt) else {
+    let (inputs, _) = join_aggregate_inputs(&plan);
+    let reads: Vec<&TypedExpr> = inputs.iter().collect();
+    let Some(input) = super::vec_expr::BoundTableScan::plan(&bound, &reads) else {
         return Ok(None);
-    };
-    let base_schema = scan.schema();
-
-    // Input scope slot -> scanned column.
-    let slot_map: Vec<Option<usize>> = bound
-        .input_scope
-        .entries
-        .iter()
-        .map(|e| {
-            let c = ColRef {
-                table: e.qualifier.clone(),
-                column: e.name.clone(),
-            };
-            resolve_col_in_meta(&c, &base_schema, input.col_qualifiers).ok()
-        })
-        .collect();
-    let compile_input = |e: &TypedExpr| -> Option<CompiledExpr> {
-        let mut e = e.clone();
-        remap_slots(&mut e, &slot_map)?;
-        compile_typed_expr(&e)
-    };
-    let filter = match input.post_filter {
-        Some(pf) => match compile_expr(pf, &base_schema, input.col_qualifiers) {
-            Some(c) if c.data_type() == DataType::Bool => Some(c),
-            _ => return Ok(None),
-        },
-        None => None,
     };
     let Some(groups) = plan
         .groups
         .iter()
-        .map(compile_input)
+        .map(|g| input.compile(g))
         .collect::<Option<Vec<_>>>()
     else {
         return Ok(None);
@@ -122,12 +86,12 @@ pub(super) fn exec_aggregate(
     for a in &plan.aggs {
         args.push(match a {
             PlanAgg::Std(_, None) => (None, None),
-            PlanAgg::Std(_, Some(e)) => match compile_input(e) {
+            PlanAgg::Std(_, Some(e)) => match input.compile(e) {
                 Some(c) => (Some(c), None),
                 None => return Ok(None),
             },
             PlanAgg::StringAgg { expr, delim, .. } => {
-                match (compile_input(expr), compile_input(delim)) {
+                match (input.compile(expr), input.compile(delim)) {
                     (Some(e), Some(d)) => (Some(e), Some(d)),
                     _ => return Ok(None),
                 }
@@ -138,12 +102,14 @@ pub(super) fn exec_aggregate(
         return Ok(None);
     }
     let fold = Fold {
-        filter: filter.as_ref(),
+        filter: input.post.as_ref(),
         groups: &groups,
         args: &args,
         plan: &plan,
     };
-    let again = || Ok(super::PlainPlan::prepare(reader, input.base_stmt).ok());
+    let prepare = || super::PlainPlan::from_logical(reader, input.logical.clone(), false, 0, None);
+    let scan = prepare()?;
+    let again = || prepare().map(Some);
     run_fold(reader, select, &fold, scan, &again)
 }
 
@@ -254,26 +220,6 @@ pub(super) fn exec_join_aggregate(
         super::PlainPlan::from_tree(tree),
         &again,
     )
-}
-
-/// Remaps depth-0 input slots to scanned column positions; `None` when one is not scanned.
-fn remap_slots(e: &mut TypedExpr, map: &[Option<usize>]) -> Option<()> {
-    if let TypedExpr::Column(b) = e {
-        if b.depth == 0 {
-            b.slot = rizzdb_sql::SlotId((*map.get(b.slot.0)?)?);
-        }
-        return Some(());
-    }
-    if !row_local(e) {
-        return None;
-    }
-    let mut ok = Some(());
-    e.for_each_child_mut(|c| {
-        if ok.is_some() {
-            ok = remap_slots(c, map);
-        }
-    });
-    ok
 }
 
 /// Whether `e` can be computed from one row of its own scope (no subquery, parameter or
