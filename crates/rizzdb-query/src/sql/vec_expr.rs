@@ -2459,6 +2459,151 @@ pub(super) fn try_exec_agg_vectorized(
     .map(Some)
 }
 
+/// Streams the scan through compiled expressions and folds every row into the general
+/// accumulators (`STRING_AGG`, `SUM` widening on overflow, `MIN`/`MAX` on any comparable
+/// type), for aggregates the columnar [`Aggregator`] does not cover. Returns `Ok(None)` only
+/// when the scan cannot be planned or an expression cannot be compiled.
+pub(super) fn try_exec_agg_states(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    base_stmt: &SelectStmt,
+    post_filter: Option<&SqlExpr>,
+    aggs: &[super::expr_eval::AggSpec],
+    col_qualifiers: &[String],
+) -> Result<Option<ResultSet>> {
+    use super::expr_eval::{AggSpec, ExprAggState, SqlSetValue};
+    use std::collections::HashMap;
+
+    let Ok(plan) = super::PlainPlan::prepare(reader, base_stmt) else {
+        return Ok(None);
+    };
+    let base_schema = plan.schema();
+    let effective_group_by =
+        super::expr_eval::expand_group_by_aliases(select, &base_schema, col_qualifiers);
+    let compile = |e: &SqlExpr| compile_expr(e, &base_schema, col_qualifiers);
+    let compiled_filter = match post_filter {
+        Some(pf) => match compile(pf) {
+            Some(c) if c.data_type() == DataType::Bool => Some(c),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+    let Some(group_exprs) = effective_group_by
+        .iter()
+        .map(compile)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    // Per aggregate: the argument and (STRING_AGG) delimiter columns, or none for COUNT(*).
+    let mut arg_exprs: Vec<(Option<CompiledExpr>, Option<CompiledExpr>)> = Vec::new();
+    for spec in aggs {
+        arg_exprs.push(match spec {
+            AggSpec::Std(_, None) => (None, None),
+            AggSpec::Std(_, Some(e)) => (compile(e), None),
+            AggSpec::StringAgg { expr, delim, .. } => (compile(expr), compile(delim)),
+        });
+        let ok = match (spec, arg_exprs.last()) {
+            (AggSpec::Std(_, None), _) => true,
+            (AggSpec::Std(_, Some(_)), Some((a, _))) => a.is_some(),
+            (AggSpec::StringAgg { .. }, Some((a, d))) => a.is_some() && d.is_some(),
+            _ => false,
+        };
+        if !ok {
+            return Ok(None);
+        }
+    }
+
+    let mut group_map: HashMap<Vec<SqlSetValue>, usize> = HashMap::new();
+    let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
+    let metered = crate::budget::metered();
+    let mut guard = crate::budget::BudgetGuard::new();
+    let mut pending = 0usize;
+    plan.stream(reader, |batch| {
+        let batch = match &compiled_filter {
+            Some(pf) => match filter_batch(batch, pf)? {
+                Some(b) => b,
+                None => return Ok(()),
+            },
+            None => batch,
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let _t = profile::timer(Phase::Aggregate);
+        profile::count(Counter::AggregateRows, batch.len() as u64);
+        let keys = group_exprs
+            .iter()
+            .map(|e| eval_column(e, &batch))
+            .collect::<Result<Vec<_>>>()?;
+        let eval_opt =
+            |e: &Option<CompiledExpr>| e.as_ref().map(|e| eval_column(e, &batch)).transpose();
+        let args = arg_exprs
+            .iter()
+            .map(|(a, d)| Ok((eval_opt(a)?, eval_opt(d)?)))
+            .collect::<Result<Vec<_>>>()?;
+        for i in 0..batch.len() {
+            let mut key = Vec::with_capacity(keys.len());
+            let mut key_set = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let v = k.get(i);
+                if matches!(v, Value::Json(_)) {
+                    return Err(super::expr_eval::invalid("GROUP BY on Json"));
+                }
+                key_set.push(SqlSetValue(v.clone()));
+                key.push(v);
+            }
+            let gid = match group_map.get(&key_set) {
+                Some(&id) => id,
+                None => {
+                    let id = groups.len();
+                    if metered {
+                        let kb: usize = key.iter().map(crate::budget::value_bytes).sum();
+                        pending += crate::budget::GROUP_BYTES + kb * 2 + aggs.len() * 64;
+                        if pending >= 64 * 1024 {
+                            guard.reserve(pending)?;
+                            pending = 0;
+                        }
+                    }
+                    group_map.insert(key_set, id);
+                    groups.push((key, aggs.iter().map(ExprAggState::new).collect()));
+                    id
+                }
+            };
+            for (state, (a, d)) in groups[gid].1.iter_mut().zip(&args) {
+                match (a, d) {
+                    (None, _) => state.push_star(),
+                    (Some(a), None) => state.push(a.get(i))?,
+                    (Some(a), Some(d)) => state.push_string_agg(a.get(i), d.get(i))?,
+                }
+            }
+        }
+        crate::budget::check()
+    })?;
+    if metered && pending > 0 {
+        guard.reserve(pending)?;
+    }
+    if groups.is_empty() && effective_group_by.is_empty() {
+        groups.push((Vec::new(), aggs.iter().map(ExprAggState::new).collect()));
+    }
+    let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+    for (mut key, states) in groups {
+        for state in states {
+            key.push(state.finish()?);
+        }
+        agg_rows.push(key);
+    }
+    let agg_cols = super::expr_eval::build_agg_base_cols(
+        &effective_group_by,
+        aggs,
+        &base_schema,
+        col_qualifiers,
+        &agg_rows,
+    );
+    super::expr_eval::finish_agg_rows(select, aggs, &agg_cols, &agg_rows, &effective_group_by)
+        .map(Some)
+}
+
 struct DirectAggProjection {
     positions: Vec<usize>,
     out_meta: Vec<(String, DataType)>,

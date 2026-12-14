@@ -12,7 +12,7 @@ use crate::reader::Reader;
 
 use super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
 
-fn invalid(msg: impl Into<String>) -> Error {
+pub(super) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
         message: msg.into(),
     }
