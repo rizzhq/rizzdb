@@ -9,10 +9,7 @@ mod pk_fast;
 
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
 pub use dml::{CompiledTableConstraints, InsertFkValidator};
-use pk_fast::{
-    SelectFastPath, analyze_pk_in_list, analyze_pk_range, analyze_pk_select, try_exec_fast_path,
-    try_stream_pk_in_list, try_stream_pk_range,
-};
+use pk_fast::{SelectFastPath, try_exec_fast_path, try_stream_pk_in_list, try_stream_pk_range};
 use row_expr::eval_constant_expr;
 mod fk;
 pub(crate) mod fts_pushdown;
@@ -36,12 +33,12 @@ use rizzdb_core::{
 pub(crate) use rizzdb_sql::{describe, parser};
 use rizzdb_txn::{Engine, Txn};
 
+use crate::ResultSet;
 use crate::logical::LogicalPlan;
 use crate::logical_exec::execute_logical;
 use crate::plan::plan_logical;
 use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
-use crate::{CmpOp, ResultSet};
 
 pub use fk::check_row_foreign_keys;
 pub use rizzdb_sql::{
@@ -101,10 +98,7 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
                 && s.from.as_ref().is_none_or(|t| t.table_func.is_none())
                 && !pg_catalog::select_references_catalog(s) =>
         {
-            analyze_pk_select(s)
-                .map(SelectFastPath::Point)
-                .or_else(|| analyze_pk_in_list(s).map(SelectFastPath::InList))
-                .or_else(|| analyze_pk_range(s).map(SelectFastPath::Range))
+            SelectFastPath::analyze(s)
         }
         _ => None,
     };

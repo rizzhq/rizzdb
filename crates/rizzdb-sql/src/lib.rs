@@ -9,6 +9,7 @@ pub mod decorrelate;
 pub mod describe;
 pub mod grouping;
 pub mod ir;
+pub mod key_lookup;
 pub(crate) mod lexer;
 pub mod limits;
 pub mod logical;

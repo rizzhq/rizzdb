@@ -378,6 +378,23 @@ fn resolve_in<'a>(
     Ok(found)
 }
 
+/// The output slots an `ORDER BY` name refers to before the `FROM` columns: PostgreSQL resolves
+/// an unqualified name against the select list's output names first. Empty for a qualified name
+/// or one no output carries.
+pub(crate) fn order_output_hits<'a>(
+    col: &ColRef,
+    outputs: impl Iterator<Item = &'a str>,
+) -> Vec<usize> {
+    if col.table.is_some() {
+        return Vec::new();
+    }
+    outputs
+        .enumerate()
+        .filter(|(_, n)| *n == col.column)
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// [`BindScope::resolve_local`] over `(name, qualifier)` pairs with no shadowed column.
 ///
 /// # Errors
@@ -1368,13 +1385,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     OrderTarget::Col(col) => {
                         // PostgreSQL rule: an unqualified ORDER BY name resolves to an
                         // unambiguous SELECT output column/alias before falling back to FROM.
-                        if col.table.is_none() {
-                            let alias_hits: Vec<usize> = projections
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.name == col.column)
-                                .map(|(i, _)| i)
-                                .collect();
+                        {
+                            let alias_hits =
+                                order_output_hits(col, projections.iter().map(|p| p.name.as_str()));
                             if let [pos, rest @ ..] = alias_hits.as_slice() {
                                 // Several outputs of that name are one column only when they
                                 // compute the same thing.
