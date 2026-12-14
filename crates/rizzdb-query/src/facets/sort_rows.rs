@@ -1103,12 +1103,20 @@ fn walk_sorted(
         bound,
     );
     match walk {
-        Ok(Some(entries)) => Ok(Some(
-            entries
+        Ok(Some(entries)) => {
+            // The entries returned are held by the caller while it reads their rows.
+            let entries: rizzdb_txn::IndexEntries = entries
                 .into_iter()
                 .map(|(tuple, id)| (tuple[eq_m..eq_m + keys.len()].to_vec(), id))
-                .collect(),
-        )),
+                .collect();
+            crate::budget::charge_checked(
+                entries
+                    .iter()
+                    .map(|(tuple, _)| crate::budget::row_values_bytes(tuple).saturating_add(16))
+                    .sum(),
+            )?;
+            Ok(Some(entries))
+        }
         Ok(None) | Err(Error::NotCovered { .. }) => Ok(None),
         Err(e) => Err(e),
     }

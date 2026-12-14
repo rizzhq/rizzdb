@@ -699,6 +699,7 @@ impl<'e> Txn<'e> {
                 &[],
             )?;
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let chunk = cursor.next_chunk(ask)?;
                 self.pin.check_live()?;
                 let raw_rows = chunk.fetched.into_rows();
@@ -798,6 +799,7 @@ impl<'e> Txn<'e> {
                 reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
             let mut own_pos = 0usize;
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let chunk = cursor.next_chunk(ask)?;
                 self.pin.check_live()?;
                 let raw_rows = chunk.fetched.into_rows();
@@ -874,6 +876,7 @@ impl<'e> Txn<'e> {
             let mut ask = 1usize;
             let mut best: Option<Key> = None;
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let limit = ask.min(batch);
                 let chunk = if max {
                     authority.reader.key_entries_rev(
@@ -1065,6 +1068,8 @@ impl<'e> Txn<'e> {
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut cursor: Option<Key> = None;
         let mut ask = 0usize;
+        // The entries kept count against the query's memory pool while they are read.
+        let mut budget = rizzdb_core::ReadBudget::new();
         loop {
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
@@ -1078,6 +1083,7 @@ impl<'e> Txn<'e> {
             } else {
                 0
             };
+            let before = committed.len();
             committed.extend(
                 chunk
                     .entries
@@ -1085,6 +1091,7 @@ impl<'e> Txn<'e> {
                     .filter(|(_, id)| !self.writes.contains_key(&(t, *id)))
                     .map(|(key, id)| (key, id, None)),
             );
+            budget.grow(crate::chunked::key_entries_bytes(&committed[before..]))?;
             // Own writes only add live entries (shadowed committed rows are filtered above), so
             // the first `limit` unshadowed committed entries suffice.
             if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
@@ -1147,6 +1154,7 @@ impl<'e> Txn<'e> {
                 }
                 let mut limit = n.saturating_add(1);
                 loop {
+                    rizzdb_core::check_query_cancel()?;
                     let mut read =
                         self.key_read_unguarded(t, def, authority, range, false, Some(limit))?;
                     if read.len() <= *n {
@@ -1173,6 +1181,7 @@ impl<'e> Txn<'e> {
                 }
                 let mut limit = n.saturating_add(1);
                 loop {
+                    rizzdb_core::check_query_cancel()?;
                     let mut read =
                         self.key_read_unguarded(t, def, authority, range, true, Some(limit))?;
                     if read.len() <= *n {
@@ -1298,9 +1307,11 @@ impl<'e> Txn<'e> {
                 limit.saturating_mul(4).clamp(64, 1024)
             };
             let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
+            let mut out_budget = rizzdb_core::ReadBudget::new();
             let mut cutoff_tie: Option<Vec<Value>> = None;
             let conform = Conformer::of(&def);
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let mut entries = self.key_read_unguarded(
                     t,
                     &def,
@@ -1401,9 +1412,12 @@ impl<'e> Txn<'e> {
                                 return Ok(out);
                             }
                             if predicate(&row) {
+                                out_budget
+                                    .grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
                                 out.push((id, row));
                             }
                         } else if predicate(&row) {
+                            out_budget.grow(rizzdb_core::query_memory::row_entry_bytes(&row))?;
                             out.push((id, row));
                             if out.len() == limit {
                                 if full_pk {
@@ -1490,6 +1504,7 @@ impl<'e> Txn<'e> {
             let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
             let mut cutoff_tie: Option<Vec<Value>> = None;
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let mut entries = self.key_read_unguarded(
                     t,
                     &def,
@@ -1648,12 +1663,15 @@ impl<'e> Txn<'e> {
                 range,
                 crate::table::Projection::Columns { def: &def, columns },
             )?;
+            let mut budget = rizzdb_core::ReadBudget::new();
             loop {
+                rizzdb_core::check_query_cancel()?;
                 let chunk = cursor.next_chunk(self.engine.work_batch())?;
                 if let crate::table::Fetched::Columns(b) = chunk.fetched {
                     if out.row_ids.is_empty() && !chunk.more {
                         return Ok(b);
                     }
+                    budget.grow(rizzdb_core::query_memory::batch_bytes(&b))?;
                     let n = b.row_ids.len();
                     out.row_ids.extend_from_slice(&b.row_ids);
                     for (col, src) in out.columns.iter_mut().zip(&b.columns) {
@@ -2018,8 +2036,11 @@ impl<'e> Txn<'e> {
         let mut cursor =
             reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
         let mut found = Vec::new();
+        let mut budget = rizzdb_core::ReadBudget::new();
         loop {
+            rizzdb_core::check_query_cancel()?;
             let chunk = cursor.next_chunk(self.engine.work_batch())?;
+            let before = found.len();
             found.extend(
                 chunk
                     .fetched
@@ -2027,6 +2048,12 @@ impl<'e> Txn<'e> {
                     .into_iter()
                     .map(|(id, _, row)| (id, row)),
             );
+            budget.grow(
+                found[before..]
+                    .iter()
+                    .map(|(_, row)| rizzdb_core::query_memory::row_entry_bytes(row))
+                    .sum(),
+            )?;
             if !chunk.more {
                 break;
             }

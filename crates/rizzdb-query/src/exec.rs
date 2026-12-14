@@ -296,6 +296,9 @@ fn scan<'r, R: Reader>(
                 let mut pred_columns = Vec::new();
                 res.columns(&mut pred_columns);
                 let mut combined: Option<Batch> = None;
+                // The ranges' batches gathered so far count against the query's pool (the
+                // combined batch is charged whole by the caller once complete).
+                let mut gathered = ctx.budget_guard();
                 let mut total_fetched = 0usize;
                 for range in ranges {
                     ctx.check_cancel()?;
@@ -320,6 +323,7 @@ fn scan<'r, R: Reader>(
                     if batch.row_ids.is_empty() {
                         continue;
                     }
+                    gathered.reserve(crate::budget::batch_bytes(&batch))?;
                     match &mut combined {
                         None => combined = Some(batch),
                         Some(dst) => {
@@ -346,6 +350,9 @@ fn scan<'r, R: Reader>(
                     rizzdb_txn::IndexKeep::All => None,
                 };
                 let mut combined: Option<Batch> = None;
+                // The ranges' batches gathered so far count against the query's pool (the
+                // combined batch is charged whole by the caller once complete).
+                let mut gathered = ctx.budget_guard();
                 let mut total_fetched = 0usize;
                 for range in ranges {
                     ctx.check_cancel()?;
@@ -387,6 +394,7 @@ fn scan<'r, R: Reader>(
                     if batch.row_ids.is_empty() {
                         continue;
                     }
+                    gathered.reserve(crate::budget::batch_bytes(&batch))?;
                     match &mut combined {
                         None => combined = Some(batch),
                         Some(dst) => {
