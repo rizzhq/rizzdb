@@ -1,12 +1,13 @@
 ---
 id: ISS-sq0b
 title: "Short statements bind and plan once on the typed path"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0032
 depends: []
 created: 2026-12-14
 adrs: [ADR-0072]
+closed: 2026-12-14
 ---
 
 # ISS-sq0b — Short statements bind and plan once on the typed path
