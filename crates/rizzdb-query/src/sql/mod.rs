@@ -8,12 +8,12 @@ mod expr_eval;
 mod pk_fast;
 
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
-use dml::eval_no_row_expr;
 pub use dml::{CompiledTableConstraints, InsertFkValidator};
 use pk_fast::{
     SelectFastPath, analyze_pk_in_list, analyze_pk_range, analyze_pk_select, try_exec_fast_path,
     try_stream_pk_in_list, try_stream_pk_range,
 };
+use row_expr::eval_constant_expr;
 mod fk;
 pub(crate) mod fts_pushdown;
 mod join_tree;
@@ -21,6 +21,7 @@ pub(crate) mod json_pushdown;
 mod pg_catalog;
 mod pushdown;
 mod regex;
+mod row_expr;
 mod subquery;
 mod vec_agg;
 mod vec_expr;
@@ -1806,7 +1807,7 @@ pub(super) fn eval_limit_offset_expr(
     clause: &str,
 ) -> Result<Option<usize>> {
     let bound = subst_expr(expr, params)?;
-    let val = eval_no_row_expr(&bound)?;
+    let val = eval_constant_expr(&bound)?;
     match val {
         Value::Null => Ok(None),
         Value::Int64(n) => usize::try_from(n)

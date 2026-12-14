@@ -4587,3 +4587,77 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
         ]
     );
 }
+
+#[test]
+fn dml_expressions_bind_and_coerce_like_select() {
+    let vfs = Arc::new(SimVfs::new(6311));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    // The same `CASE` branch coercion as `SELECT`: `1` widens to the `1.5` branch's decimal, so
+    // each expression divides decimals (`0.5`), never integers (`0`).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT CASE WHEN true THEN 1 ELSE 1.5 END / 2 = 0.5"
+        ),
+        vec![vec![Value::Bool(true)]]
+    );
+    execute_sql(
+        &engine,
+        "CREATE TABLE dc (
+            id INT PRIMARY KEY,
+            d DECIMAL(10, 2) DEFAULT (CASE WHEN true THEN 1 ELSE 1.5 END / 2),
+            CHECK (CASE WHEN id > 0 THEN 1 ELSE 1.5 END / 2 > 0)
+        )",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO dc (id) VALUES (1)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO dc VALUES (2, CASE WHEN true THEN 1 ELSE 1.5 END / 2), (3, 0)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "UPDATE dc SET d = CASE WHEN id > 0 THEN 1 ELSE 1.5 END / 2 WHERE id = 3",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO dc VALUES (4, 0) ON CONFLICT (id) DO UPDATE \
+         SET d = CASE WHEN excluded.id > 0 THEN 1 ELSE 1.5 END / 2",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO dc VALUES (4, 9) ON CONFLICT (id) DO UPDATE \
+         SET d = CASE WHEN excluded.id > 0 THEN 1 ELSE 1.5 END / 2 \
+         WHERE CASE WHEN dc.d > 0 THEN 1 ELSE 1.5 END / 2 < 1",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT id, d = 0.5 FROM dc ORDER BY id"),
+        (1..=4)
+            .map(|i| vec![Value::Int64(i), Value::Bool(true)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "UPDATE dc SET d = d WHERE id = 1 RETURNING CASE WHEN id > 0 THEN 1 ELSE 1.5 END / 2 = 0.5"
+        ),
+        vec![vec![Value::Bool(true)]]
+    );
+    // Errors keep their wording.
+    for (sql, needle) in [
+        ("INSERT INTO dc VALUES (9, id)", "not allowed"),
+        ("UPDATE dc SET d = other.d", "does not match target table"),
+        ("UPDATE dc SET d = nosuch", "nosuch"),
+        (
+            "INSERT INTO dc VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET d = other.d",
+            "or EXCLUDED",
+        ),
+    ] {
+        let err = execute_sql(&engine, sql).unwrap_err().to_string();
+        assert!(err.contains(needle), "{sql}: {err}");
+    }
+}

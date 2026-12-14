@@ -1309,11 +1309,13 @@ fn eval_table_func<R: Reader>(
             }
             let mut eval_arg = |a: &SqlExpr| -> Result<Value> {
                 let mat = materialize_expr(vreader, a)?;
-                super::expr_eval::eval_sql_expr(
+                super::row_expr::RowExpr::bind_with(
                     &mat,
-                    &|c| Err(invalid(format!("unknown column {:?}", c.column))),
-                    &|_, _| Err(invalid("aggregate not allowed in generate_series")),
-                )
+                    &super::row_expr::RowScope::Constant,
+                    &|c| invalid(format!("unknown column {:?}", c.column)),
+                    &|| invalid("aggregate not allowed in generate_series"),
+                )?
+                .eval_constant()
             };
             let v_start = eval_arg(&args[0])?;
             let v_stop = eval_arg(&args[1])?;

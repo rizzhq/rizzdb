@@ -32,8 +32,8 @@ pub use grouping::{AggregatePlan, PlanAgg};
 pub use ir::{
     BindMode, BindScope, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget, BoundProjection,
     BoundSelect, BoundUnionBranch, ColumnBinding, ExprType, JoinedItem, ScopeEntry, ScopeId,
-    SlotId, SqlBinder, TypedExpr, bind_expr_in_meta, bind_expr_in_meta_permissive, resolve_flat,
-    resolve_named,
+    SlotId, SqlBinder, TypedExpr, bind_expr_in_meta, bind_expr_in_meta_permissive,
+    bind_expr_in_scope, resolve_flat, resolve_named,
 };
 pub use limits::Limit;
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};

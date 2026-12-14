@@ -31,3 +31,7 @@ The interpreter's own scope code goes with it. The name-list walkers of `correla
 because this rewrite deletes them. When this issue closes, outer references come from the
 binder's depth > 0 bindings, and no scope rule remains in `correlated.rs`.
 
+The `SqlExpr` interpreter (`eval_sql_expr` / `eval_sql_expr_with`) goes too. Its last callers
+besides `correlated.rs` are the `expr_eval/scan.rs` row loop and the FTS top-k tie-break keys in
+`fts_pushdown.rs`; they move to bound `TypedExpr`s, and the interpreter is deleted.
+
