@@ -130,7 +130,9 @@ fn select_output_column_names<R: Reader>(
                     expand_tr(f);
                 }
                 for j in &select.joins {
-                    expand_tr(&j.table);
+                    if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
+                        expand_tr(&j.table);
+                    }
                 }
             }
             SelectItem::QualifiedWildcard(qual) => {
@@ -145,17 +147,19 @@ fn select_output_column_names<R: Reader>(
                     expand_tr(f);
                 }
                 for j in &select.joins {
-                    expand_tr(&j.table);
+                    if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
+                        expand_tr(&j.table);
+                    }
                 }
             }
             SelectItem::Column { col, alias } => {
                 out.push(alias.clone().unwrap_or_else(|| col.column.clone()));
             }
-            SelectItem::Agg { func, alias, .. } => {
+            SelectItem::Agg { func, col, alias } => {
                 out.push(
-                    alias
-                        .clone()
-                        .unwrap_or_else(|| func.name().to_ascii_lowercase()),
+                    alias.clone().unwrap_or_else(|| {
+                        func.output_name(col.as_ref().map(|c| c.column.as_str()))
+                    }),
                 );
             }
             SelectItem::Expr { expr, alias } => {
@@ -164,7 +168,7 @@ fn select_output_column_names<R: Reader>(
                 } else if let SqlExpr::Column(c) = expr {
                     out.push(c.column.clone());
                 } else {
-                    out.push(format!("col_{i}"));
+                    out.push(format!("expr_{i}"));
                 }
             }
         }
@@ -209,6 +213,26 @@ fn extend_inner_scope_with_ctes<R: Reader>(
     let mut cols = Vec::with_capacity(parent_cols.len() + sub_c.len());
     cols.extend_from_slice(parent_cols);
     cols.extend(sub_c);
+    (quals, cols)
+}
+
+/// Extends `(inner_quals, inner_cols)` with the right-hand table of `j` when `j` is a
+/// `LEFT SEMI`/`LEFT ANTI` join so its `ON` clause resolves right-hand columns locally instead
+/// of hijacking them to outer tables, while keeping them hidden from `SELECT`/`WHERE`.
+fn join_on_scope_with_ctes<R: Reader>(
+    vreader: &VirtualReader<'_, R>,
+    j: &JoinClause,
+    inner_quals: &[String],
+    inner_cols: &[String],
+    local_ctes: &[(String, Vec<String>)],
+) -> (Vec<String>, Vec<String>) {
+    let mut quals = inner_quals.to_vec();
+    let mut cols = inner_cols.to_vec();
+    if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
+        let cap = rizzdb_sql::MAX_COLUMNS + 1;
+        quals.push(table_ref_qualifier(&j.table));
+        cols.extend(table_ref_column_names(vreader, &j.table, local_ctes, cap));
+    }
     (quals, cols)
 }
 
@@ -560,14 +584,9 @@ fn select_refs_outer_with_ctes<R: Reader>(
         || sub.joins.iter().any(|j| {
             tr_refs_outer(&j.table)
                 || j.on.as_ref().is_some_and(|o| {
-                    expr_refs_outer(
-                        vreader,
-                        o,
-                        outer_schema,
-                        &inner_quals,
-                        &inner_cols,
-                        &local_ctes,
-                    )
+                    let (on_q, on_c) =
+                        join_on_scope_with_ctes(vreader, j, &inner_quals, &inner_cols, &local_ctes);
+                    expr_refs_outer(vreader, o, outer_schema, &on_q, &on_c, &local_ctes)
                 })
         })
         || sub.unions.iter().any(|(_, b)| {
@@ -922,13 +941,15 @@ fn subst_outer_in_select_with_ctes<R: Reader>(
             natural: j.natural,
             table: subst_tr(&j.table),
             on: j.on.as_ref().map(|o| {
+                let (on_q, on_c) =
+                    join_on_scope_with_ctes(vreader, j, inner_quals, inner_cols, &local_ctes);
                 subst_outer_in_expr(
                     vreader,
                     o,
                     outer_schema,
                     outer_row,
-                    inner_quals,
-                    inner_cols,
+                    &on_q,
+                    &on_c,
                     &local_ctes,
                 )
             }),
@@ -1391,12 +1412,14 @@ fn validate_correlated_outer_aggs_in_select_with_ctes<R: Reader>(
     for j in &sub.joins {
         check_tr(&j.table)?;
         if let Some(on) = &j.on {
+            let (on_q, on_c) =
+                join_on_scope_with_ctes(vreader, j, &inner_quals, &inner_cols, &local_ctes);
             validate_correlated_outer_aggs_in_expr(
                 vreader,
                 on,
                 outer_schema,
-                &inner_quals,
-                &inner_cols,
+                &on_q,
+                &on_c,
                 &local_ctes,
             )?;
         }
@@ -3044,12 +3067,14 @@ fn collect_outer_refs_in_select_with_ctes<R: Reader>(
     for j in &sub.joins {
         visit_tr(&j.table, out);
         if let Some(on) = &j.on {
+            let (on_q, on_c) =
+                join_on_scope_with_ctes(vreader, j, &inner_quals, &inner_cols, &local_ctes);
             collect_outer_refs_in_expr_with_ctes(
                 vreader,
                 on,
                 outer_schema,
-                &inner_quals,
-                &inner_cols,
+                &on_q,
+                &on_c,
                 &local_ctes,
                 out,
             );

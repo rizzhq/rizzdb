@@ -416,6 +416,7 @@ pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetP
 pub(super) fn take_range(
     rest: &mut Vec<BoundExpr>,
     c: ColumnId,
+    col_type: rizzdb_core::DataType,
 ) -> (std::ops::Bound<Value>, std::ops::Bound<Value>) {
     use std::ops::Bound;
     let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
@@ -423,7 +424,7 @@ pub(super) fn take_range(
         let Some((x, op, v)) = e.as_column_cmp() else {
             return true;
         };
-        if x != c {
+        if x != c || !col_type.admits(v) {
             return true;
         }
         let (l, u) = match op {
@@ -532,7 +533,7 @@ pub(super) fn banded_ranges(
             .clone()
             .expect("a banded position");
         let mut trial = rest.clone();
-        let (lower, upper) = take_range(&mut trial, c);
+        let (lower, upper) = take_range(&mut trial, c, def.columns[c.index()].data_type);
         let (mut touched, mut edges, mut edge_bands) = (Vec::new(), Vec::new(), Vec::new());
         for b in 0..=bands.len() {
             if let Some(inside) = band_in_range(&bands, b, &lower, &upper) {
@@ -764,7 +765,7 @@ pub(super) fn ordered_ranges(
         let Some((_, _, index, eq)) = best else {
             continue;
         };
-        let (lower, upper) = take_range(rest, c);
+        let (lower, upper) = take_range(rest, c, def.columns[c.index()].data_type);
         let index_cols = index.ordered_index_columns(def);
         let range = rizzdb_core::KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?;
         let prefix = if eq.is_empty() {

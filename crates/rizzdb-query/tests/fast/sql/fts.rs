@@ -1778,3 +1778,157 @@ fn final_blind_audit_p0_regressions() {
     );
     assert_eq!(rep_rows, vec![vec![Value::Int64(1)]]);
 }
+
+#[test]
+fn verification_round2_p0_regressions() {
+    use rizzdb_core::ast::{col, lit};
+    use rizzdb_core::{Decimal, Value};
+    use rizzdb_query::{FacetQuery, execute_sql_in_txn, facets};
+
+    let engine = Engine::create(Arc::new(SimVfs::new(4275)), EngineConfig::default()).unwrap();
+
+    // 1. Cross-precision Decimal range filter with ordered index on facets must not fail with TypeMismatch.
+    execute_sql(
+        &engine,
+        "CREATE TABLE fdec (id INT PRIMARY KEY, cat TEXT NOT NULL, price DECIMAL(5, 2) NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_fdec_cat ON fdec USING BITMAP (cat)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_fdec_price ON fdec (price)").unwrap();
+    execute_sql(&engine, "INSERT INTO fdec VALUES (1, 'a', 50.00)").unwrap();
+    {
+        let ro = engine.begin_read_only();
+        let fq = FacetQuery::table("fdec")
+            .filter(
+                col("price")
+                    .ge(lit(Value::Decimal(Decimal::new(1_000, 2).unwrap())))
+                    .and(col("price").lt(lit(Value::Decimal(Decimal::new(100_000, 2).unwrap())))),
+            )
+            .count("cat");
+        let (res, _) = facets(&ro, &fq).unwrap();
+        assert_eq!(res.matched, 1);
+    }
+
+    // 2. LEFT SEMI JOIN ON clause inside subqueries must resolve right-hand columns locally.
+    execute_sql(&engine, "CREATE TABLE so (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE s_a (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE s_b (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO so VALUES (1, 999)").unwrap();
+    execute_sql(&engine, "INSERT INTO s_a VALUES (1, 1)").unwrap();
+    execute_sql(&engine, "INSERT INTO s_b VALUES (1, 1)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT so.id FROM so \
+             WHERE EXISTS (SELECT 1 FROM s_a LEFT SEMI JOIN s_b AS so ON s_a.id = so.id AND so.v = 1)",
+        ),
+        vec![vec![Value::Int64(1)]],
+        "Semi join right-hand table aliased to outer qualifier must bind locally in ON"
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT so.id FROM so \
+             WHERE EXISTS ( \
+                 SELECT 1 FROM s_a LEFT SEMI JOIN s_b ON s_a.id = s_b.id AND v = 1 \
+                 WHERE s_a.k <= so.id \
+             )",
+        ),
+        vec![vec![Value::Int64(1)]],
+        "Semi join unqualified right-hand column in ON must not be hijacked to outer so.v"
+    );
+
+    // 3. Derived-table default column names (`expr_0`) must shadow outer columns accurately.
+    execute_sql(
+        &engine,
+        "CREATE TABLE do_t (id INT PRIMARY KEY, expr_0 INT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE da_t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO do_t VALUES (1, 999)").unwrap();
+    execute_sql(&engine, "INSERT INTO da_t VALUES (1, 5)").unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT do_t.id, (SELECT expr_0 FROM (SELECT x + 1 FROM da_t) s) FROM do_t",
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(6)]],
+        "derived table default name `expr_0` must shadow outer `do_t.expr_0`"
+    );
+
+    // 4. Chained multi-dimensional array casts over nested PG_ARRAY must honor MAX_AST_NODES.
+    let inner = vec!["1"; 2_000].join(",");
+    let casts = "::int[][]".repeat(80);
+    let sql = format!("SELECT ARRAY[ARRAY[{inner}]]{casts}");
+    assert!(
+        matches!(
+            rizzdb_sql::parse_sql(&sql),
+            Err(rizzdb_core::Error::InvalidQuery { .. })
+        ),
+        "chained multi-dimensional array cast exceeding MAX_AST_NODES must fail cleanly"
+    );
+
+    // 5. UNION arm with scalar subquery `(SELECT * FROM t LIMIT 1)` must not be treated as untyped NULL.
+    execute_sql(&engine, "CREATE TABLE ut_txt (x TEXT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "INSERT INTO ut_txt VALUES ('hello')").unwrap();
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT 1 UNION ALL SELECT (SELECT * FROM ut_txt LIMIT 1) WHERE false"
+        )
+        .is_err(),
+        "Int64 UNION Text scalar subquery must fail type compatibility check"
+    );
+    execute_sql(
+        &engine,
+        "CREATE TABLE ut_dbl (id INT PRIMARY KEY, x DOUBLE)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO ut_dbl VALUES (1, 1.5)").unwrap();
+    let dbl_rows = query_rows(
+        &engine,
+        "SELECT 1 UNION ALL SELECT (SELECT * FROM (SELECT x FROM ut_dbl) d LIMIT 1) ORDER BY 1",
+    );
+    assert_eq!(
+        dbl_rows,
+        vec![vec![Value::float(1.0)], vec![Value::float(1.5)]],
+        "Int64 UNION Float64 scalar subquery must widen to Float64"
+    );
+
+    // 6. Staged DDL op limit and DEFAULT constraint length cap bound StagedCatalog growth.
+    let huge_def = "a".repeat(20 * 1024);
+    assert!(
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE big_def (id INT PRIMARY KEY, c TEXT DEFAULT '{huge_def}')")
+        )
+        .is_err(),
+        "oversized DEFAULT expression (>16 KiB) must be rejected"
+    );
+    execute_sql(&engine, "CREATE TABLE alt_cap (id INT PRIMARY KEY, c0 INT)").unwrap();
+    let mut tx = engine.begin();
+    let mut hit_cap = false;
+    for i in 0..300 {
+        let (from, to) = if i % 2 == 0 {
+            ("c0", "c1")
+        } else {
+            ("c1", "c0")
+        };
+        match execute_sql_in_txn(
+            &mut tx,
+            &format!("ALTER TABLE alt_cap RENAME COLUMN {from} TO {to}"),
+        ) {
+            Ok(_) => {}
+            Err(rizzdb_core::Error::TransactionTooLarge { .. }) => {
+                hit_cap = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error on staged DDL cap: {e:?}"),
+        }
+    }
+    assert!(hit_cap, "staged DDL loop must hit MAX_STAGED_DDL_OPS cap");
+}

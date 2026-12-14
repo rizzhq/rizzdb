@@ -284,45 +284,111 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
+    fn expanded_untyped_null_mask<R: Reader>(
+        vr: &VirtualReader<'_, R>,
+        stmt: &SelectStmt,
+        ncols: usize,
+    ) -> Vec<bool> {
+        let mut mask = Vec::with_capacity(ncols);
+        let mut scope_cols: Vec<(String, String)> = Vec::new();
+        let mut scope_shadow: Vec<bool> = Vec::new();
+        let add_tr = |tr: &TableRef,
+                      natural: bool,
+                      scope_cols: &mut Vec<(String, String)>,
+                      scope_shadow: &mut Vec<bool>|
+         -> bool {
+            let qual = tr.alias.clone().unwrap_or_else(|| {
+                tr.name
+                    .rsplit_once('.')
+                    .map_or_else(|| tr.name.clone(), |(_, bare)| bare.to_owned())
+            });
+            let Ok(tid) = vr.table_id(&tr.name) else {
+                return false;
+            };
+            let Ok(def) = vr.table_def(tid) else {
+                return false;
+            };
+            let left_names: std::collections::HashSet<String> = if natural {
+                scope_cols
+                    .iter()
+                    .zip(scope_shadow.iter())
+                    .filter(|(_, sh)| !**sh)
+                    .map(|((_, n), _)| n.clone())
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            for (_, col) in def.live_columns() {
+                let sh = natural && left_names.contains(&col.name);
+                scope_cols.push((qual.clone(), col.name.clone()));
+                scope_shadow.push(sh);
+            }
+            true
+        };
+        let mut scope_ok = true;
+        if let Some(f) = &stmt.from {
+            scope_ok &= add_tr(f, false, &mut scope_cols, &mut scope_shadow);
+        }
+        for j in &stmt.joins {
+            if matches!(j.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
+                scope_ok &= add_tr(&j.table, j.natural, &mut scope_cols, &mut scope_shadow);
+            }
+        }
+        for item in &stmt.items {
+            match item {
+                SelectItem::Wildcard => {
+                    if !scope_ok {
+                        return vec![false; ncols];
+                    }
+                    for sh in &scope_shadow {
+                        if !*sh {
+                            mask.push(false);
+                        }
+                    }
+                }
+                SelectItem::QualifiedWildcard(qual) => {
+                    if !scope_ok {
+                        return vec![false; ncols];
+                    }
+                    for (q, _) in &scope_cols {
+                        if q == qual {
+                            mask.push(false);
+                        }
+                    }
+                }
+                SelectItem::Expr {
+                    expr: SqlExpr::Literal(Value::Null),
+                    ..
+                } => mask.push(true),
+                _ => mask.push(false),
+            }
+        }
+        if mask.len() != ncols {
+            return vec![false; ncols];
+        }
+        for (_, branch) in &stmt.unions {
+            let sub_mask = expanded_untyped_null_mask(vr, branch, ncols);
+            for (dst, src) in mask.iter_mut().zip(sub_mask) {
+                *dst = *dst && src;
+            }
+        }
+        mask
+    }
     let untyped_mask = |vr: &VirtualReader<'_, R>,
                         stmt: &SelectStmt,
                         rows: &[Vec<Value>],
                         ncols: usize|
      -> Vec<bool> {
-        let described =
-            rizzdb_sql::describe_select_untyped_nulls(&crate::sql::ReaderCatalog(vr), stmt);
-        if described.len() == ncols {
-            (0..ncols)
-                .map(|ci| {
-                    described[ci]
-                        && (stmt.unions.is_empty()
-                            || rows
-                                .iter()
-                                .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
-                })
-                .collect()
-        } else {
-            let has_wildcard = stmt
-                .items
-                .iter()
-                .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
-            (0..ncols)
-                .map(|ci| {
-                    !has_wildcard
-                        && matches!(
-                            stmt.items.get(ci),
-                            Some(SelectItem::Expr {
-                                expr: SqlExpr::Literal(Value::Null),
-                                ..
-                            })
-                        )
-                        && (stmt.unions.is_empty()
-                            || rows
-                                .iter()
-                                .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
-                })
-                .collect()
-        }
+        let expanded = expanded_untyped_null_mask(vr, stmt, ncols);
+        (0..ncols)
+            .map(|ci| {
+                expanded[ci]
+                    && (stmt.unions.is_empty()
+                        || rows
+                            .iter()
+                            .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
+            })
+            .collect()
     };
     let mut schema = first_rs.columns().to_vec();
     let first_rows = first_rs.to_rows();

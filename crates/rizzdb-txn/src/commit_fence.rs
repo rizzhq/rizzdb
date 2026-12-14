@@ -244,7 +244,12 @@ impl<'a> ExclusiveCommitFence<'a> {
         install_in_memory(wal_now);
         self.engine.note_durable_append(&section, load_ts);
         if let Some(rec) = published_record {
-            section.publish(rec, &[]);
+            let n = match &rec {
+                rizzdb_log::Record::Commit(c) => c.mutations.len(),
+                _ => 0,
+            };
+            let imgs = vec![None; n];
+            section.publish(rec, &imgs);
         }
         self.engine
             .commit

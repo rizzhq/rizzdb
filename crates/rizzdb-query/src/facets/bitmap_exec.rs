@@ -184,8 +184,27 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
         match reader.try_facet_matched_rows(&base_req)? {
             Some(rows) => (Some(rows), None),
             None => {
-                // Transaction has uncommitted writes on the table: evaluate exact counts from
-                // scalar candidates overlaid with own writes.
+                // Transaction has uncommitted writes on the table: stream exact counts from
+                // scalar candidates overlaid with own writes in bounded chunks.
+                if let Some(ids) = reader.facet_candidate_ids(req, plan.forced)? {
+                    let metered = crate::budget::metered();
+                    let mut ids_guard = crate::budget::BudgetGuard::new();
+                    if metered {
+                        ids_guard
+                            .reserve(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                    }
+                    let mut counter = Counter::new(plan);
+                    for chunk in ids.chunks(4_096) {
+                        crate::budget::check_cancel()?;
+                        let batch = reader.fetch_rows_columns(plan.table, chunk, &plan.needed)?;
+                        let mut batch_guard = crate::budget::BudgetGuard::new();
+                        if metered {
+                            batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
+                        }
+                        counter.fold(&batch)?;
+                    }
+                    return Ok(counter.finish());
+                }
                 let batch = if plan.forced {
                     reader.facet_candidates(req, &plan.needed)?
                 } else {

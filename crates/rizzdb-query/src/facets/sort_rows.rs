@@ -326,27 +326,55 @@ fn facet_rows_inner(
         .collect();
     let mut cols: Vec<rizzdb_core::Column> = schema
         .iter()
-        .map(|(_, t)| rizzdb_core::Column::with_capacity(*t, page.len()))
+        .map(|(_, t)| rizzdb_core::Column::with_capacity(*t, page.len().min(4_096)))
         .collect();
     if !page.is_empty() && !out.is_empty() {
         let mut fetched_cols = out.clone();
         fetched_cols.sort_unstable();
         fetched_cols.dedup();
-        let fetched = reader.fetch_rows_columns(plan.table, &page, &fetched_cols)?;
-        crate::budget::charge_batch(&fetched);
-        crate::budget::check()?;
-        let mut by_id: BTreeMap<RowId, usize> = BTreeMap::new();
-        for (r, id) in fetched.row_ids.iter().enumerate() {
-            by_id.insert(*id, r);
-        }
         let fetched_layout = Layout(&fetched_cols);
-        for id in &page {
-            let Some(&r) = by_id.get(id) else {
-                continue;
-            };
-            for (dst, c) in cols.iter_mut().zip(&out) {
-                dst.push_from(fetched_layout.column(&fetched, *c), r);
+        let metered = crate::budget::metered();
+        let mut out_guard = crate::budget::BudgetGuard::new();
+        for chunk in page.chunks(4_096) {
+            crate::budget::check_cancel()?;
+            let fetched = reader.fetch_rows_columns(plan.table, chunk, &fetched_cols)?;
+            let mut chunk_guard = crate::budget::BudgetGuard::new();
+            if metered {
+                chunk_guard.reserve(crate::budget::batch_bytes(&fetched))?;
             }
+            let mut by_id: BTreeMap<RowId, usize> = BTreeMap::new();
+            for (r, id) in fetched.row_ids.iter().enumerate() {
+                by_id.insert(*id, r);
+            }
+            let before_rows = cols.first().map_or(0, |c| c.len());
+            for id in chunk {
+                let Some(&r) = by_id.get(id) else {
+                    continue;
+                };
+                for (dst, c) in cols.iter_mut().zip(&out) {
+                    dst.push_from(fetched_layout.column(&fetched, *c), r);
+                }
+            }
+            if metered {
+                let appended = cols.first().map_or(0, |c| c.len()) - before_rows;
+                if appended > 0 {
+                    let mut added_bytes = 0usize;
+                    for c in &cols {
+                        for idx in before_rows..(before_rows + appended) {
+                            added_bytes =
+                                added_bytes.saturating_add(crate::budget::value_bytes(&c.get(idx)));
+                        }
+                    }
+                    out_guard.reserve(added_bytes)?;
+                }
+            }
+        }
+        // Keep output bytes permanently charged on the query meter when returning `ResultSet`.
+        if metered {
+            let final_rows = cols.first().map_or(0, |c| c.len());
+            crate::budget::charge(crate::budget::columns_bytes(&cols, final_rows));
+            drop(out_guard);
+            crate::budget::check()?;
         }
     }
     let rows = if cols.first().is_some_and(|c| !c.is_empty()) {
