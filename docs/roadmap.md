@@ -19,8 +19,8 @@ scripts/records.py issue next                       # what to work on
   (`ISS-v17h`), one `SqlBinder` namespace (`ISS-1mda`) feeding describe (`ISS-vjtv`) and typed
   subquery/`UNION` handling (`ISS-g9mk`), bound correlated subqueries (`ISS-4k7w`), and one
   `Operator` pipeline replacing the `expr_eval` fallback interpreter (`ISS-gkw3`); then the rest
-  of exit criterion 2: routing from the bound plan (`ISS-kff7`), bound derived tables and CTEs
-  (`ISS-xdq4`) and a lint on AST name/type resolution (`ISS-hdw2`), before a second closeout
+  of exit criterion 2: routing from the bound plan (`ISS-kff7`), executors on the bound statement
+  (`ISS-ft80`), bound derived tables and CTEs (`ISS-xdq4`) and their flattening (`ISS-zkp7`), and a lint on AST name/type resolution (`ISS-hdw2`), before a second closeout
   audit; precedes `MS-0023`.
 
 ## Next

@@ -4,7 +4,7 @@ title: "Lint name and type resolution over SqlExpr outside the binder"
 status: planned
 priority: P1
 milestone: MS-0032
-depends: [ISS-kff7, ISS-xdq4]
+depends: [ISS-kff7, ISS-ft80, ISS-xdq4, ISS-zkp7]
 created: 2026-12-14
 ---
 
