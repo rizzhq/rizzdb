@@ -531,10 +531,10 @@ impl<'e> Txn<'e> {
     }
 
     /// The table's definition in the transaction's effective catalog.
-    pub(crate) fn table_def_unguarded(&self, t: TableId) -> Result<rizzdb_core::TableDef> {
+    pub(crate) fn table_def_unguarded(&self, t: TableId) -> Result<Arc<rizzdb_core::TableDef>> {
         self.catalog_view()
             .catalog
-            .table_def(self.effective_catalog_version(), t)
+            .table_def_shared(self.effective_catalog_version(), t)
             .cloned()
     }
 

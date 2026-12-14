@@ -483,7 +483,7 @@ impl<'e> Txn<'e> {
             CatalogEntry {
                 commit_ts: read_ts,
                 version: next_ver,
-                def: def.clone(),
+                def: std::sync::Arc::new(def.clone()),
             },
             ephemeral,
         );
@@ -1312,7 +1312,7 @@ impl<'e> Txn<'e> {
             CatalogEntry {
                 commit_ts: read_ts,
                 version: next_ver,
-                def: new_def.clone(),
+                def: std::sync::Arc::new(new_def.clone()),
             },
             ephemeral,
         );
@@ -1597,7 +1597,7 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.add_table(CatalogEntry {
             commit_ts: read_ts,
             version: next_ver,
-            def: next_def.clone(),
+            def: std::sync::Arc::new(next_def.clone()),
         });
         s.ops.push(CatalogChange::AlterTable { table, change });
         if let Some(m) = mark {
@@ -1852,7 +1852,7 @@ impl<'e> Txn<'e> {
                         CatalogEntry {
                             commit_ts: cat_ts,
                             version: cat_version,
-                            def: def.clone(),
+                            def: std::sync::Arc::new(def.clone()),
                         },
                         table,
                     );
@@ -1888,7 +1888,7 @@ impl<'e> Txn<'e> {
                         CatalogEntry {
                             commit_ts: cat_ts,
                             version: cat_version,
-                            def: def.clone(),
+                            def: std::sync::Arc::new(def.clone()),
                         },
                         table,
                     );
@@ -2066,7 +2066,7 @@ impl<'e> Txn<'e> {
                     next_snap.catalog.add_table(CatalogEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
-                        def: evolved,
+                        def: std::sync::Arc::new(evolved),
                     });
                 }
                 _ => {}

@@ -34,7 +34,8 @@ use rizzdb_sync::sync::{AtomicU64, Ordering};
 pub(crate) struct CatalogEntry {
     pub commit_ts: Timestamp,
     pub version: CatalogVersion,
-    pub def: TableDef,
+    /// Shared: every reader of the definition holds it without copying it.
+    pub def: Arc<TableDef>,
 }
 
 /// One `create_index` step.
@@ -271,6 +272,15 @@ impl Catalog {
     /// Table `table`'s newest definition at or below `version` (a table has one
     /// entry per definition). Returns `UnknownTable` if the table is dropped at `version`.
     pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
+        self.table_def_shared(version, table).map(|d| &**d)
+    }
+
+    /// [`Catalog::table_def`] as the shared definition.
+    pub fn table_def_shared(
+        &self,
+        version: CatalogVersion,
+        table: TableId,
+    ) -> Result<&Arc<TableDef>> {
         if self.table_dropped(version, table) {
             return Err(Error::UnknownTable { table });
         }
@@ -302,7 +312,7 @@ impl Catalog {
         let mut latest = std::collections::BTreeMap::new();
         for e in &self.tables[..n] {
             if !self.table_dropped(version, e.def.id) {
-                latest.insert(e.def.id, &e.def);
+                latest.insert(e.def.id, &*e.def);
             }
         }
         latest.into_values().collect()
@@ -540,7 +550,7 @@ mod tests {
         CatalogEntry {
             commit_ts: Timestamp::new(ts),
             version: CatalogVersion::new(ts),
-            def,
+            def: Arc::new(def),
         }
     }
 

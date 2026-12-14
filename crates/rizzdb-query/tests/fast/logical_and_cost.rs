@@ -74,7 +74,7 @@ impl Reader for CountingReader<'_> {
     fn table_id(&self, name: &str) -> Result<TableId> {
         self.inner.table_id(name)
     }
-    fn table_def(&self, t: TableId) -> Result<TableDef> {
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         Reader::table_def(self.inner, t)
     }
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {

@@ -16,7 +16,7 @@ pub trait Reader {
     /// Resolves a table name.
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// The table's definition.
-    fn table_def(&self, t: TableId) -> Result<TableDef>;
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>>;
     /// The table's indexes.
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef>;
     /// All live (not dropped) user tables in the snapshot, in `TableId` order (ADR-0057).
@@ -945,7 +945,7 @@ impl Reader for Txn<'_> {
     fn table_id(&self, name: &str) -> Result<TableId> {
         self.table(name)
     }
-    fn table_def(&self, t: TableId) -> Result<TableDef> {
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         Txn::table_def(self, t)
     }
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
@@ -1533,7 +1533,7 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
         self.0.table_id(name)
     }
 
-    fn table_def(&self, table: TableId) -> Result<TableDef> {
+    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
         self.0.table_def(table)
     }
 }

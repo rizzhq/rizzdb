@@ -103,7 +103,7 @@ impl Reader for Recorded<'_> {
     fn table_id(&self, name: &str) -> Result<TableId> {
         self.tx.table(name)
     }
-    fn table_def(&self, t: TableId) -> Result<TableDef> {
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         self.tx.table_def(t)
     }
     fn indexes_of(&self, _t: TableId) -> Vec<IndexDef> {

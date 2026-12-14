@@ -128,8 +128,8 @@ impl Reader for Synthetic {
     fn table_id(&self, _name: &str) -> Result<TableId> {
         Ok(TableId::ZERO)
     }
-    fn table_def(&self, _t: TableId) -> Result<TableDef> {
-        Ok(self.def.clone())
+    fn table_def(&self, _t: TableId) -> Result<std::sync::Arc<TableDef>> {
+        Ok(std::sync::Arc::new(self.def.clone()))
     }
     fn indexes_of(&self, _t: TableId) -> Vec<IndexDef> {
         Vec::new()
@@ -591,8 +591,8 @@ impl Reader for WideGroupReader {
     fn table_id(&self, _name: &str) -> Result<TableId> {
         Ok(TableId::ZERO)
     }
-    fn table_def(&self, _t: TableId) -> Result<TableDef> {
-        Ok(self.def.clone())
+    fn table_def(&self, _t: TableId) -> Result<std::sync::Arc<TableDef>> {
+        Ok(std::sync::Arc::new(self.def.clone()))
     }
     fn indexes_of(&self, _t: TableId) -> Vec<IndexDef> {
         Vec::new()

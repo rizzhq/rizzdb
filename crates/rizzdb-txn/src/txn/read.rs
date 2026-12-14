@@ -1241,20 +1241,20 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
             crate::chunked::column_positions(&def, columns, &[])?;
-            let entries = if matches!(keep, crate::IndexKeep::All) && !self.wrote_table(t) {
+            let (ids, own) = if matches!(keep, crate::IndexKeep::All) && !self.wrote_table(t) {
                 // No own entry to merge: the row ids alone, without the keys.
-                self.key_range_ids_unguarded(&def, &*authority.reader, range)?
-                    .into_iter()
-                    .map(|id| (id, None))
-                    .collect()
+                (
+                    self.key_range_ids_unguarded(&def, &*authority.reader, range)?,
+                    Vec::new(),
+                )
             } else {
                 let read =
                     self.key_keep_read_unguarded(t, &def, &*authority.reader, range, keep)?;
                 let mut budget = rizzdb_core::ReadBudget::new();
                 budget.grow(crate::chunked::key_entries_bytes(&read))?;
-                read.into_iter().map(|(_, id, own)| (id, own)).collect()
+                crate::row_cursor::split_entries(read)
             };
-            crate::RowCursor::open(self, t, def, columns, entries)
+            crate::RowCursor::open(self, t, def, columns, ids, own)
         })
     }
 
@@ -1891,7 +1891,7 @@ impl<'e> Txn<'e> {
     /// The table's definition in the snapshot's catalog.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn table_def(&self, t: TableId) -> Result<rizzdb_core::TableDef> {
+    pub fn table_def(&self, t: TableId) -> Result<Arc<rizzdb_core::TableDef>> {
         self.guarded(None, || self.table_def_unguarded(t))
     }
 

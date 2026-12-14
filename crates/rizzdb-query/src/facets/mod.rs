@@ -242,7 +242,7 @@ pub enum FacetPath {
 /// A planned facet query.
 struct FacetPlan {
     table: TableId,
-    def: TableDef,
+    def: std::sync::Arc<TableDef>,
     /// The whole bound filter (evaluated on the `Fetch` and `Scan` paths).
     filter: Option<BoundExpr>,
     /// The filter's bitmap-answerable conjuncts (index position, values).

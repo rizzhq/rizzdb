@@ -1950,9 +1950,9 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         }
     }
 
-    fn table_def(&self, t: TableId) -> Result<TableDef> {
+    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         if let Some(view) = CatalogView::from_table_id(t) {
-            return Ok(view.table_def());
+            return Ok(std::sync::Arc::new(view.table_def()));
         }
         self.inner.table_def(t)
     }

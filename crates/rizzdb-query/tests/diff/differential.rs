@@ -83,7 +83,7 @@ impl Reader for Collected<'_, '_> {
     fn table_id(&self, name: &str) -> rizzdb_core::Result<TableId> {
         self.0.table_id(name)
     }
-    fn table_def(&self, t: TableId) -> rizzdb_core::Result<TableDef> {
+    fn table_def(&self, t: TableId) -> rizzdb_core::Result<std::sync::Arc<TableDef>> {
         Reader::table_def(self.0, t)
     }
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {

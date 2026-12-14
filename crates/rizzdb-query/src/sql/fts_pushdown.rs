@@ -468,7 +468,7 @@ struct TopKBm25Plan {
 /// Planned single-table SQL FTS query.
 pub(crate) struct FtsSelectPlan {
     table_id: TableId,
-    pub(crate) def: TableDef,
+    pub(crate) def: std::sync::Arc<TableDef>,
     indexes: Vec<IndexDef>,
     where_fts: Vec<FtsSpec>,
     /// True when a `WHERE` FTS conjunct had a `NULL` query (always matches 0 rows).
@@ -1311,8 +1311,9 @@ enum FtsRows {
     Empty,
     /// The rows `WHERE`'s FTS conjuncts match.
     Matched(Candidates),
-    /// The ids of a Block-Max WAND top-K page, ascending.
-    Page(Vec<RowId>),
+    /// A Block-Max WAND top-K page: `ids` ascending (the read order), `order` the page's rank
+    /// order (the order the scan yields its rows in).
+    Page { ids: Vec<RowId>, order: Vec<RowId> },
     /// Every row (FTS appears only outside `WHERE`'s conjuncts).
     All,
 }
@@ -1389,7 +1390,41 @@ impl<R: Reader> super::subquery::virtual_reader::LazySource<R> for FtsScan {
         let batches: crate::reader::Batches<'r> = match &self.rows {
             FtsRows::Empty => Box::new(std::iter::empty()),
             FtsRows::Matched(set) => self.fetch(reader, set.iter().map(RowId::new)),
-            FtsRows::Page(ids) => self.fetch(reader, ids.iter().copied()),
+            FtsRows::Page { ids, order } => {
+                // At most the page's limit (`TOP_K_BM25_MAX_ASK`) rows: one batch, reordered.
+                let mut read: Option<rizzdb_core::Batch> = None;
+                for b in self.fetch(reader, ids.iter().copied()) {
+                    let b = b?;
+                    match &mut read {
+                        None => read = Some(b),
+                        Some(dst) => {
+                            let n = b.row_ids.len();
+                            dst.row_ids.extend_from_slice(&b.row_ids);
+                            for (col, src) in dst.columns.iter_mut().zip(&b.columns) {
+                                col.append(src, 0..n);
+                            }
+                        }
+                    }
+                }
+                match read {
+                    None => Box::new(std::iter::empty()),
+                    Some(b) => {
+                        let at: HashMap<RowId, usize> = b
+                            .row_ids
+                            .iter()
+                            .enumerate()
+                            .map(|(i, id)| (*id, i))
+                            .collect();
+                        let rows: Vec<usize> =
+                            order.iter().filter_map(|id| at.get(id).copied()).collect();
+                        let batch = rizzdb_core::Batch {
+                            row_ids: rows.iter().map(|&i| b.row_ids[i]).collect(),
+                            columns: b.columns.iter().map(|c| c.gather(&rows)).collect(),
+                        };
+                        Box::new(std::iter::once(Ok(batch)))
+                    }
+                }
+            }
             FtsRows::All => Box::new(
                 reader
                     .table_columns(self.table_id, &self.fetch_cols, &[])?
@@ -1477,6 +1512,7 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
     let mut guard = crate::budget::BudgetGuard::new();
     let mut match_sets: HashMap<FtsSpec, Candidates> = HashMap::new();
     let mut bm25_maps: HashMap<FtsSpec, HashMap<RowId, f32>> = HashMap::new();
+    let mut rows_final = false;
     let rows = if plan.null_where_fts {
         FtsRows::Empty
     } else if let Some(tk) = &plan.top_k_bm25 {
@@ -1522,10 +1558,19 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
         }
         match_sets.insert(tk.spec.clone(), page_set);
         bm25_maps.insert(tk.spec.clone(), page.iter().copied().collect());
-        let mut ids: Vec<RowId> = page.into_iter().map(|(id, _)| id).collect();
+        let mut order: Vec<RowId> = Vec::with_capacity(page.len());
+        for (id, _) in page {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        let mut ids = order.clone();
         ids.sort_unstable();
-        ids.dedup();
-        FtsRows::Page(ids)
+        // The page holds exactly the rows of the statement's one `WHERE` conjunct (the top-K
+        // plan requires it), in the statement's order: the match filter is already applied.
+        rewritten.filter = None;
+        rows_final = true;
+        FtsRows::Page { ids, order }
     } else {
         for spec in &plan.all_match_specs {
             let hits = reader.fts_search(&spec.index_name, &spec.query, None, 0)?;
@@ -1581,5 +1626,6 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
         source: Box::new(scan),
         select: rewritten,
         plan_line: plan.plan_line(),
+        rows_final,
     }))
 }

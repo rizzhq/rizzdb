@@ -997,7 +997,7 @@ pub enum BoundFrom {
         /// Catalog table identifier.
         table_id: TableId,
         /// Snapshot table definition.
-        def: TableDef,
+        def: std::sync::Arc<TableDef>,
         /// Effective table qualifier (alias or bare table name).
         qualifier: String,
     },
@@ -2011,7 +2011,7 @@ impl CatalogLookup for EmptyCatalog {
         })
     }
 
-    fn table_def(&self, table: TableId) -> Result<TableDef> {
+    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
         Err(Error::UnknownTable { table })
     }
 }
