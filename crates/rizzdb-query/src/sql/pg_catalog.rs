@@ -2032,6 +2032,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         if CatalogView::from_table_id(t).is_some() {
             return Ok(Vec::new());
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.scan_range(t, range)
     }
 
@@ -2057,6 +2058,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         if CatalogView::from_table_id(t).is_some() {
             return Ok(None);
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.scan_range_columns(t, range, columns)
     }
 
@@ -2116,6 +2118,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         columns: &[ColumnId],
     ) -> Result<Batch> {
         self.inner
+            // whole-read: forwards the trait call to the wrapped reader.
             .index_range_keep_columns(t, i, range, keep, columns)
     }
 
@@ -2280,6 +2283,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
                 columns: full.columns.iter().map(|c| c.gather(&keep)).collect(),
             });
         }
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.fetch_rows_columns(t, ids, columns)
     }
 
@@ -2367,6 +2371,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         keep: &rizzdb_txn::IndexKeep,
         columns: &[ColumnId],
     ) -> Result<Batch> {
+        // whole-read: forwards the trait call to the wrapped reader.
         self.inner.scan_range_keep_columns(t, range, keep, columns)
     }
 

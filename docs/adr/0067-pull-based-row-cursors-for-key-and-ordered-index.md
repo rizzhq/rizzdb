@@ -3,7 +3,7 @@ id: ADR-0067
 title: "Pull-based row cursors for key and ordered-index ranges"
 status: accepted
 created: 2026-12-14
-issues: [ISS-4gts]
+issues: [ISS-4gts, ISS-v17h]
 ---
 
 # ADR-0067 — Pull-based row cursors for key and ordered-index ranges
@@ -50,3 +50,16 @@ The entries of a range (16 bytes each, plus own images) are still held while it 
 range of hundreds of millions of rows needs a key-chunked cursor (per-chunk sort would break
 `RowId` order across chunks). Callers outside `rizzdb-txn` that still call the whole-range
 reads are the targets of the deny lint that follows.
+
+## Amendments
+
+### 2026-12-14, ISS-v17h
+
+Outside `rizzdb-txn`, the cursors are the rule and whole-range reads the exception.
+`cargo xtask check-disallowed` reports every call of `scan_range`, `scan_range_columns`,
+`scan_range_keep_columns`, `index_range_keep_columns`, `index_read`, `multi_get` and
+`fetch_rows_columns` in production code of `rizzdb-query`, `rizzdb-server` and `rizzdb`. A call
+passes only with a `// whole-read: <why it is bounded>` marker, so the allowlist and its reasons
+live at the call sites: chunked id lists, top-N pages, reserved candidate sets, trait defaults
+and forwarding wrappers. A marker comment was chosen over a central list so that a moved or
+renamed caller keeps its reason and a new caller cannot reuse another's.

@@ -97,6 +97,7 @@ pub trait Reader {
         on_chunk: &mut dyn FnMut(Vec<(RowId, Row)>) -> Result<bool>,
     ) -> Result<()> {
         let _ = limit_hint;
+        // whole-read: the default for readers without a cursor; Txn overrides it.
         let rows = self.scan_range(t, range)?;
         if !rows.is_empty() {
             let _ = on_chunk(rows)?;
@@ -134,6 +135,7 @@ pub trait Reader {
     ) -> Result<Batch> {
         let _ = keep;
         let def = self.table_def(t)?;
+        // whole-read: the default for readers without a cursor; Txn overrides it.
         let mut rows = self.scan_range(t, range)?;
         rows.sort_by_key(|(id, _)| *id);
         let mut out: Vec<rizzdb_core::Column> = columns
@@ -167,6 +169,7 @@ pub trait Reader {
         keep: &rizzdb_txn::IndexKeep,
         columns: &'r [ColumnId],
     ) -> Result<Batches<'r>> {
+        // whole-read: the default for readers without a cursor; Txn overrides it.
         let batch = self.scan_range_keep_columns(t, range, keep, columns)?;
         Ok(Box::new(std::iter::once(Ok(batch))))
     }
@@ -190,6 +193,7 @@ pub trait Reader {
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
         let _ = (desc, limit, tie, prefilter, predicate_columns);
+        // whole-read: the default for readers without a cursor; Txn overrides it.
         let rows = self.scan_range(t, range)?;
         Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect())
     }
@@ -384,6 +388,7 @@ pub trait Reader {
                 }
                 _ => keep.clone(),
             };
+            // whole-read: the default for readers without a cursor; Txn overrides it.
             let batch = self.index_range_keep_columns(t, i, range, &range_keep, columns)?;
             total += batch.row_ids.len();
             if batch.row_ids.is_empty() {

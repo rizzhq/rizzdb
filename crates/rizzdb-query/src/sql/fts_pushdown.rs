@@ -1297,6 +1297,7 @@ fn select_by_tie_keys(
 
     for chunk in sorted_ids.chunks(4096) {
         crate::budget::check_cancel()?;
+        // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
         let batch = reader.fetch_rows_columns(plan.table_id, chunk, &tk.tie_cols)?;
         crate::budget::charge_batch(&batch);
         crate::budget::check()?;
@@ -1568,6 +1569,7 @@ pub(super) fn try_exec_fts_select(
             let mut chunk_ids: Vec<RowId> = page_chunk.iter().map(|(id, _)| *id).collect();
             chunk_ids.sort_unstable();
             chunk_ids.dedup();
+            // whole-read: a chunk of at most 256 page ids, cancellation polled per chunk.
             let batch = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
             let mut batch_guard = crate::budget::BudgetGuard::new();
             if metered {
@@ -1693,6 +1695,7 @@ pub(super) fn try_exec_fts_select(
             chunk_ids.push(RowId::new(seq));
             if chunk_ids.len() >= 4096 {
                 crate::budget::check_cancel()?;
+                // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                 let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
                 let extra = if batch_guard.metered() {
                     crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8
@@ -1710,6 +1713,7 @@ pub(super) fn try_exec_fts_select(
         }
         if !chunk_ids.is_empty() {
             crate::budget::check_cancel()?;
+            // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
             let b = reader.fetch_rows_columns(plan.table_id, &chunk_ids, &plan.needed_cols)?;
             let extra = if batch_guard.metered() {
                 crate::budget::columns_bytes(&b.columns, b.len()) + b.len() * 8

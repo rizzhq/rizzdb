@@ -433,6 +433,7 @@ fn exec_scan_with_json_pushdown(
             let mut sorted_ids = top_n.page_ids.clone();
             sorted_ids.sort_unstable();
             sorted_ids.dedup();
+            // whole-read: the ids of one top-N page (at most LIMIT + OFFSET).
             let batch = reader.fetch_rows_columns(plan.table_id, &sorted_ids, &fetch_cols)?;
             crate::budget::charge_batch(&batch);
             crate::budget::check()?;

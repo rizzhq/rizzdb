@@ -209,14 +209,14 @@ impl<R: Reader> Iterator for JsonBitmapBatchIter<'_, R> {
                 }));
             }
 
-            let fetched =
-                match self
-                    .reader
-                    .fetch_rows_columns(self.plan.table_id, slice, &self.fetch_cols)
-                {
-                    Ok(b) => b,
-                    Err(e) => return Some(Err(e)),
-                };
+            let fetched = match self
+                .reader
+                // whole-read: a slice of at most 4,096 candidate ids.
+                .fetch_rows_columns(self.plan.table_id, slice, &self.fetch_cols)
+            {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
             crate::budget::charge_batch(&fetched);
             if let Err(e) = crate::budget::check() {
                 return Some(Err(e));

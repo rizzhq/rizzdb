@@ -196,6 +196,7 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
                     let mut counter = Counter::new(plan);
                     for chunk in ids.chunks(4_096) {
                         crate::budget::check_cancel()?;
+                        // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                         let batch = reader.fetch_rows_columns(plan.table, chunk, &plan.needed)?;
                         let mut batch_guard = crate::budget::BudgetGuard::new();
                         if metered {
@@ -552,6 +553,7 @@ pub(super) fn facets_on_path(
                     let mut counter = Counter::new(&plan);
                     for chunk in ids.chunks(4_096) {
                         crate::budget::check_cancel()?;
+                        // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                         let batch = match reader.fetch_rows_columns(plan.table, chunk, &plan.needed)
                         {
                             Ok(b) => b,
@@ -620,6 +622,7 @@ pub(super) fn facets_on_path(
                             }
                             crate::budget::check_cancel()?;
                             let batch =
+                                // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                                 match reader.fetch_rows_columns(plan.table, &chunk, &plan.needed) {
                                     Ok(b) => b,
                                     Err(e) if !plan.forced && not_covered(&e) => {

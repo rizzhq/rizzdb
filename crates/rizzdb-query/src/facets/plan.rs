@@ -610,6 +610,7 @@ pub(super) fn banded_ranges(
                                 .saturating_mul(std::mem::size_of::<RowId>());
                             range_guard.reserve(est_bytes)?;
                         }
+                        // whole-read: the facet's candidate ids, reserved in the pool from the range's count first.
                         let batch = reader.index_range_keep_columns(
                             def.id,
                             ordered.id,
@@ -647,6 +648,7 @@ pub(super) fn banded_ranges(
                             break;
                         }
                         crate::budget::check_cancel()?;
+                        // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                         let batch = reader.fetch_rows_columns(def.id, &chunk, &[c])?;
                         let mut chunk_guard = crate::budget::BudgetGuard::new();
                         if metered {
@@ -724,6 +726,7 @@ pub(super) fn ordered_ranges(
                 .saturating_mul(std::mem::size_of::<RowId>());
             range_guard.reserve(est_bytes)?;
         }
+        // whole-read: the facet's candidate ids, reserved in the pool from the range's count first.
         let batch = reader.index_range_keep_columns(
             def.id,
             index.id,
