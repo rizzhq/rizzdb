@@ -7,6 +7,7 @@ milestone: MS-0029
 depends: []
 created: 2026-12-13
 closed: 2026-12-13
+adrs: [ADR-0064]
 ---
 
 # ISS-7rva — Enforce memory and cancel bounds by construction via BoundedDecodeSink, ExecCtx, and EnsureCooperative

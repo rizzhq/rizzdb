@@ -7,6 +7,7 @@ milestone: MS-0029
 depends: [ISS-17np]
 created: 2026-12-13
 closed: 2026-12-14
+adrs: [ADR-0065]
 ---
 
 # ISS-9b60 — Replace AST-level subquery rewrites with IR decorrelation and split SQL execution monoliths

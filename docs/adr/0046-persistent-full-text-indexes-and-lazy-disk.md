@@ -3,7 +3,7 @@ id: ADR-0046
 title: "Persistent full-text indexes and lazy disk format v3"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142, ISS-ky3t, ISS-c0mf]
+issues: [ISS-0027, ISS-0030, ISS-0140, ISS-0141, ISS-0142, ISS-ky3t, ISS-c0mf, ISS-xctj]
 ---
 
 # ADR-0046 — Persistent full-text indexes and lazy disk format v3
@@ -140,3 +140,12 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
   Okapi BM25. Double-quoted phrases (`"term1 term2 ..."`) and single-term exact quotes (`"term"`)
   work across embedded SQL, `pgwire`, `Database::fts_search`, and MVCC overlays.
 
+### 2026-12-14, ISS-xctj
+
+- **64-bit `Candidates` (`PBitmap`) across `FtsHits.matched` and FTS `within` filters:** Replaced
+  32-bit `RoaringBitmap` in `FtsHits.matched`, `Txn::{fts_search, fts_rank_scored,
+  fts_rank_scored_with_ties, fts_rank}` (`within: Option<&Candidates>`), `Reader` trait methods,
+  SQL FTS pushdown (`fts_pushdown.rs`), and faceted text search (`facets/{plan,sort_rows}.rs`)
+  with 64-bit `rizzdb_index::Candidates`. Tables with `RowId.sequence > u32::MAX` now match and
+  filter cleanly on `Txn::fts_scan_fallback_u64` without silent truncation, while tables fitting in
+  `u32` keep an O(1) single-chunk `Candidates::to_u32` / `from_u32` fast path.

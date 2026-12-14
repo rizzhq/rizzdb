@@ -7,6 +7,7 @@ milestone: MS-0029
 depends: [ISS-k7nq]
 created: 2026-12-13
 closed: 2026-12-14
+adrs: [ADR-0046]
 ---
 
 # ISS-xctj — Use 64-bit Candidates in FtsHits.matched, FTS within filter, SQL FTS pushdown, and faceted text search

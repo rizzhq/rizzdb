@@ -3,7 +3,7 @@ id: ADR-0062
 title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
 status: accepted
 created: 2026-12-14
-issues: [ISS-17np]
+issues: [ISS-17np, ISS-eacx]
 ---
 
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
@@ -59,3 +59,19 @@ sitting below storage and transaction crates per `ADR-0041`):
   coordinates needed for IR subquery decorrelation and physical-plan optimization rules.
 - Any new SQL scalar function or type rule is added once in `rizzdb-core::semantics` /
   `TypedExpr::infer_func_type` instead of five separate crates/modules.
+
+## Amendments
+
+### 2026-12-14, ISS-eacx
+
+- **Canonical value semantics & cast registry in `rizzdb-core::semantics`:** Consolidated
+  `SqlSetKey` (single `PartialEq`/`Eq`/`Hash` wrapper over `sql_set_eq`/`sql_set_hash`),
+  `f64_rounding_i64_range`/`i64_rounds_to_f64`, `BinaryTypeCoercer` / `select_common_type` /
+  `select_common_type_opt`, and `CastTarget` / `CastContext` / `CastRegistry` (supporting scalar
+  casts, `ColumnTypeBound`, `UnboundedNumeric`, and recursive `CastTarget::Array` with budget and
+  cancellation callbacks) into `crates/rizzdb-core/src/semantics.rs`.
+- **Retired AST array-cast shims & enforced via `xtask`:** `SqlExpr::Cast` carries `CastTarget`
+  directly, retiring synthetic `PG_CAST_ARRAY`, `PG_CAST_ARRAY_NUMERIC`, and `PG_CAST_NUMERIC`
+  nodes. A fixture-tested `canonical_semantics` rule in `tools/xtask` rejects duplicate set-key
+  wrappers, legacy cast shims, and ad-hoc lossy `Value::float(... as f64)` casts outside
+  `rizzdb-core`.

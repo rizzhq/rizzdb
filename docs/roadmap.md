@@ -13,17 +13,15 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
-  by-construction resource/cancel bounds (`BoundedDecodeSink`, `ExecCtx`, `EnsureCooperative`,
-  `ISS-7rva`), unified transactional DDL + shared `CommitFence` (`ISS-8zvs`), canonical
-  value/coercion/cast semantics (`ISS-eacx`), unified SQL `Binder` (`SlotId`) and single
-  `TypeCoercion` analyzer pass (`ISS-17np`), IR-level subquery decorrelation & SQL execution
-  monolith split (`ISS-9b60`), physical-plan fast-path rules with sanity checker (`ISS-gkpt`),
-  generic `SidecarIndexStore` lifecycle (`ISS-k7nq`), 64-bit FTS `Candidates` (`ISS-xctj`), and
-  `rizzdb-base` → `rizzdb-sync` rename (`ISS-b4a6`) — laying a clean foundation ahead of
-  `MS-0023`.
+- No active milestone (`MS-0029` closed on 2026-12-14; pick the next milestone from `## Next`
+  below or address open P0 follow-ups `ISS-0wfc` and `ISS-4dv9`).
 
 ## Next
+- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
+  scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
+  `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`
+  (`ISS-yrwr`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`), repeatable `scripts/bench-smoke.py`
+  (`ISS-steg`), and `xtask` multi-row fetch/scan budget/cancel audit lint (`ISS-v17h`).
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
   (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),
@@ -186,6 +184,17 @@ scripts/records.py issue next                       # what to work on
   `ci.yml` `~6m -> 2m51s` `ISS-5xaz`, shared `release-checked` nextest archive and `rizzdb-server`
   binary across 6 `nightly.yml` jobs `ISS-d78s`, and system-first `docs/testing.md` rewrite +
   slimmed `AGENTS.md` `ISS-j2c4`; 10/10 green `nightly.yml` `49169387215`, 2 suggestions triaged).
+- [MS-0029 — Structural consolidation: unified SQL IR, sidecar lifecycle, and by-construction bounds](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md):
+  closed on 2026-12-14; 3 of 4 exit criteria met, Exit Criterion 4 (zero-P0 4-domain Red-Team
+  audit) **not met** and user-waived with follow-up P0s filed in `ISS-0wfc` & `ISS-4dv9` (16/16
+  issues done: `BoundedDecodeSink`/`ExecCtx`/`EnsureCooperative` via `ADR-0064`, unified DDL +
+  `CommitFence` via `ADR-0061`, `rizzdb-core::semantics` + `SqlBinder`/`TypeCoercer` via
+  `ADR-0062`, `SlotId` IR decorrelation + `SqlPhysicalPlan` optimizer/sanity checker via
+  `ADR-0065`, generic `SidecarIndexStore<I>` via `ADR-0063`, 64-bit FTS `Candidates` via
+  `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
+  in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
+  `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
+
 
 
 

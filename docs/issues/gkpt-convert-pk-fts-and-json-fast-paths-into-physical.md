@@ -7,6 +7,7 @@ milestone: MS-0029
 depends: [ISS-9b60]
 created: 2026-12-13
 closed: 2026-12-14
+adrs: [ADR-0065]
 ---
 
 # ISS-gkpt — Convert PK, FTS, and JSON fast-paths into physical-plan rules with sanity checker

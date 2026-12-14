@@ -7,6 +7,7 @@ milestone: MS-0029
 depends: []
 created: 2026-12-13
 closed: 2026-12-14
+adrs: [ADR-0062]
 ---
 
 # ISS-eacx — Centralize canonical value semantics, coercion rules, and cast registry
