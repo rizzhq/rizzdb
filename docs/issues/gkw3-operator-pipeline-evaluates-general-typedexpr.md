@@ -6,6 +6,7 @@ priority: P1
 milestone: MS-0032
 depends: [ISS-g9mk]
 created: 2026-12-14
+adrs: [ADR-0069]
 ---
 
 # ISS-gkw3 — Operator pipeline evaluates general TypedExpr and retires the row-at-a-time expr_eval fallback interpreter
