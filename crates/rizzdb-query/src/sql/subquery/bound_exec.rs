@@ -210,7 +210,35 @@ fn with_outer_values(e: &TypedExpr, outer: &[&[Value]]) -> Option<TypedExpr> {
     let mut out = e.clone();
     let mut ok = true;
     walk(&mut out, outer, &mut ok);
+    if ok {
+        fold_arithmetic(&mut out);
+    }
     ok.then_some(out)
+}
+
+/// Replaces arithmetic, negation and casts over literals by their value, so that an outer value
+/// in `key = outer + 1` reaches the plan as a key literal. A node whose evaluation fails stays
+/// as written and fails where the statement evaluates it.
+fn fold_arithmetic(e: &mut TypedExpr) {
+    e.for_each_child_mut(fold_arithmetic);
+    if !matches!(
+        e,
+        TypedExpr::BinOp { .. } | TypedExpr::Neg { .. } | TypedExpr::Cast { .. }
+    ) {
+        return;
+    }
+    let mut literal_children = true;
+    e.for_each_child(|c| literal_children &= matches!(c, TypedExpr::Literal(..)));
+    if !literal_children {
+        return;
+    }
+    if let Ok(v) = eval_typed_expr(e, &[], &[]) {
+        let ty = match e.expr_type() {
+            ExprType::Known(dt) => ExprType::Known(dt),
+            _ => ExprType::of_value(&v),
+        };
+        *e = TypedExpr::Literal(v, ty);
+    }
 }
 
 fn conjuncts<'a>(e: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
@@ -621,15 +649,36 @@ impl<R: Reader> BoundExec<'_, '_, R> {
                     input: Box::new(logical),
                 };
             }
+            // Only the columns the statement reads are scanned; the others stay NULL in their
+            // slots.
+            let read = read_slots(b, live.len());
+            let mut kept: Vec<usize> = (0..live.len()).filter(|&i| read[i]).collect();
+            if kept.is_empty() && !live.is_empty() {
+                kept.push(0);
+            }
             logical = rizzdb_sql::LogicalPlan::Project {
-                columns: live.iter().map(|(id, _)| *id).collect(),
-                schema: live
+                columns: kept.iter().map(|&i| live[i].0).collect(),
+                schema: kept
                     .iter()
-                    .map(|(_, c)| (c.name.clone(), c.data_type))
+                    .map(|&i| (live[i].1.name.clone(), live[i].1.data_type))
                     .collect(),
                 input: Box::new(logical),
             };
-            let rows = super::super::run_logical(&*self.vreader, logical)?.to_rows();
+            let scanned = super::super::run_logical(&*self.vreader, logical)?.to_rows();
+            let rows: Rows = if kept.len() == live.len() {
+                scanned
+            } else {
+                scanned
+                    .into_iter()
+                    .map(|r| {
+                        let mut full = vec![Value::Null; live.len()];
+                        for (&slot, v) in kept.iter().zip(r) {
+                            full[slot] = v;
+                        }
+                        full
+                    })
+                    .collect()
+            };
             self.charge(&rows)?;
             return Ok((Rc::new(rows), residual));
         }
@@ -1049,6 +1098,32 @@ impl<R: Reader> BoundExec<'_, '_, R> {
             }
         }
     }
+}
+
+/// Which of the `width` input slots of `b` its own clauses or its subqueries read.
+fn read_slots(b: &BoundSelect, width: usize) -> Vec<bool> {
+    fn walk(e: &TypedExpr, read: &mut [bool]) {
+        match e {
+            TypedExpr::Column(c) if c.depth == 0 => {
+                if let Some(r) = read.get_mut(c.slot.0) {
+                    *r = true;
+                }
+            }
+            _ => {
+                if let Some(sub) = subquery_of(e) {
+                    for c in sub.outer_refs.iter().filter(|c| c.depth == 1) {
+                        if let Some(r) = read.get_mut(c.slot.0) {
+                            *r = true;
+                        }
+                    }
+                }
+                e.for_each_child(|c| walk(c, read));
+            }
+        }
+    }
+    let mut read = vec![false; width];
+    statement_exprs(b).for_each(|e| walk(e, &mut read));
+    read
 }
 
 /// Whether `e` reads a column of an enclosing statement (`depth > 0`), here or in a subquery.

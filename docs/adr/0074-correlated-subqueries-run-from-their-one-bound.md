@@ -25,7 +25,9 @@ there, and audits kept finding the two copies apart.
   binder's `depth > 0` column bindings. A subquery's `outer_refs` lists those it reads.
 - The executor runs a bound statement over its input rows:
   - **Input:** one base table is scanned under the `WHERE` conjuncts that lower to the plain
-    plan, with outer columns standing in as literals, so key and index reads apply. Any other
+    plan, with outer columns standing in as literals and arithmetic over literals folded, so
+    key and index reads apply (`j.id = i.id + 1` is a key lookup). Only the columns the
+    statement reads are scanned. Any other
     `FROM` runs as a statement, once when nothing in it reads the outer row. A derived table or
     table function that reads the outer row runs under it and is registered for that run.
   - **Everything after `FROM`:** the remaining `WHERE`, grouping (`AggregatePlan`), `HAVING`,
