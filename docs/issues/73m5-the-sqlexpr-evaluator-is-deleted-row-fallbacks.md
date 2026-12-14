@@ -1,12 +1,13 @@
 ---
 id: ISS-73m5
 title: "The SqlExpr evaluator is deleted: row fallbacks and FTS tie keys evaluate bound TypedExpr"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0032
 depends: [ISS-4k7w]
 created: 2026-12-14
 adrs: [ADR-0075]
+closed: 2026-12-14
 ---
 
 # ISS-73m5 — The SqlExpr evaluator is deleted: row fallbacks and FTS tie keys evaluate bound TypedExpr
