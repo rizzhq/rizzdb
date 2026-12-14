@@ -20,7 +20,7 @@ pub(crate) fn exec_select_with_exprs(
 ) -> Result<ResultSet> {
     let _clock = StatementClockGuard::enter();
     if select.from.is_none() {
-        return exec_select_no_from(select);
+        return exec_select_no_from(reader, select);
     }
     if let Some(rs) = super::super::fts_pushdown::try_exec_fts_select(reader, select)? {
         return Ok(rs);
@@ -138,63 +138,84 @@ pub(crate) fn try_stream_select_with_exprs(
     )
 }
 
-fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
+fn exec_select_no_from(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if !select.joins.is_empty() || !select.group_by.is_empty() || select.having.is_some() {
         return Err(invalid("JOIN, GROUP BY, and HAVING require a FROM clause"));
     }
-    let no_col = |c: &ColRef| -> Result<Value> {
-        Err(invalid(format!(
-            "column {:?} requires a FROM clause",
-            c.column
-        )))
-    };
-    let no_agg = |f: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid(format!("aggregate {f:?} requires a FROM clause")))
-    };
-    if let Some(f) = &select.filter
-        && !expect_bool_condition(eval_sql_expr(f, &no_col, &no_agg)?, "WHERE")?
-    {
-        let meta = infer_empty_meta(&select.items, &[], &[])?;
-        return Ok(ResultSet::new(meta, Vec::new()));
+    fn needs_from(e: &SqlExpr) -> Result<()> {
+        match e {
+            SqlExpr::Column(c) => Err(invalid(format!(
+                "column {:?} requires a FROM clause",
+                c.column
+            ))),
+            SqlExpr::Agg { func, .. } => Err(invalid(format!(
+                "aggregate {func:?} requires a FROM clause"
+            ))),
+            _ => {
+                let mut res = Ok(());
+                e.for_each_child(|c| {
+                    if res.is_ok() {
+                        res = needs_from(c);
+                    }
+                });
+                res
+            }
+        }
     }
-    let mut meta = infer_empty_meta(&select.items, &[], &[])?;
-    let metered = crate::budget::metered();
-    let mut row_guard = crate::budget::BudgetGuard::new();
-    let mut row = Vec::with_capacity(select.items.len());
     for item in &select.items {
-        crate::budget::check_cancel()?;
-        let val = match item {
+        match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 return Err(invalid("SELECT * requires a FROM clause"));
             }
-            SelectItem::Column { col, .. } => no_col(col)?,
-            SelectItem::Agg { func, col, .. } => {
-                let arg = col.clone().map(SqlExpr::Column);
-                no_agg(*func, arg.as_ref())?
+            SelectItem::Column { col, .. } => needs_from(&SqlExpr::Column(col.clone()))?,
+            SelectItem::Agg { func, .. } => {
+                return Err(invalid(format!(
+                    "aggregate {func:?} requires a FROM clause"
+                )));
             }
-            SelectItem::Expr { expr, .. } => eval_sql_expr(expr, &no_col, &no_agg)?,
-        };
-        if metered {
+            SelectItem::Expr { expr, .. } => needs_from(expr)?,
+        }
+    }
+    if let Some(f) = &select.filter {
+        needs_from(f)?;
+    }
+    let bound = rizzdb_sql::bind_and_coerce_select(
+        &super::super::ReaderCatalog(reader),
+        select,
+        rizzdb_sql::BindMode::Strict,
+        &mut [],
+    )?;
+    let mut meta: Vec<(String, DataType)> = bound
+        .projections
+        .iter()
+        .map(|p| (p.name.clone(), p.data_type))
+        .collect();
+    if let Some(f) = &bound.filter
+        && !expect_bool_condition(super::eval_typed_expr(f, &[], &[])?, "WHERE")?
+    {
+        return Ok(ResultSet::new(meta, Vec::new()));
+    }
+    let mut row_guard = crate::budget::BudgetGuard::new();
+    let mut row = Vec::with_capacity(bound.projections.len());
+    for p in &bound.projections {
+        let val = super::eval_typed_expr(&p.expr, &[], &[])?;
+        if crate::budget::metered() {
             row_guard.reserve(crate::budget::value_bytes(&val))?;
         }
         row.push(val);
     }
-    let no_group = |_: &SqlExpr| -> Option<Value> { None };
-    let eval_order_keys = select
-        .order_by
-        .iter()
-        .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
-    let sort_keys = if eval_order_keys {
-        Some(vec![eval_row_order_keys(
-            &select.order_by,
-            &row,
-            &meta,
-            &no_col,
-            &no_agg,
-            &no_group,
-        )?])
-    } else {
+    let sort_keys = if bound.order_by.is_empty() {
         None
+    } else {
+        let key = bound
+            .order_by
+            .iter()
+            .map(|o| match &o.target {
+                rizzdb_sql::BoundOrderTarget::OutputSlot(s) => Ok(row[s.0].clone()),
+                rizzdb_sql::BoundOrderTarget::Expr(e) => super::eval_typed_expr(e, &[], &[]),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Some(vec![key])
     };
     let mut rows = vec![row];
     apply_post_ops_with_keys(
@@ -875,9 +896,13 @@ pub(crate) fn exec_joins_with_expr_on(
         Ok((cols, quals, rs.to_rows()))
     };
 
-    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
-        Err(invalid("aggregate functions are not allowed in JOIN ON"))
-    };
+    if select
+        .joins
+        .iter()
+        .any(|j| j.on.as_ref().is_some_and(super::expr_contains_agg))
+    {
+        return Err(invalid("aggregate functions are not allowed in JOIN ON"));
+    }
 
     let (mut cur_cols, mut cur_quals, mut cur_rows) = scan_table(from)?;
     let mut join_guard = crate::budget::BudgetGuard::new();
@@ -906,6 +931,15 @@ pub(crate) fn exec_joins_with_expr_on(
         eval_quals.extend_from_slice(&cur_quals);
         eval_quals.extend_from_slice(&r_quals);
 
+        let on = jc
+            .on
+            .as_ref()
+            .map(|on| {
+                rizzdb_sql::bind_expr_in_meta(on, &eval_cols, &eval_quals)
+                    .map(rizzdb_sql::TypeCoercer::coerce_expr)
+            })
+            .transpose()?;
+        let mut pair: Vec<Value> = Vec::with_capacity(eval_cols.len());
         let mut next_rows: Vec<Vec<Value>> = Vec::new();
         let mut pending_bytes = 0usize;
         let charge_row = |row: &[Value],
@@ -940,19 +974,11 @@ pub(crate) fn exec_joins_with_expr_on(
                 if !ok {
                     continue;
                 }
-                if let Some(on_expr) = jc.on.as_ref() {
-                    let resolve_col = |c: &ColRef| -> Result<Value> {
-                        let idx = resolve_col_in_meta(c, &eval_cols, &eval_quals)?;
-                        if idx < left_len {
-                            Ok(l_row[idx].clone())
-                        } else {
-                            Ok(r_row[idx - left_len].clone())
-                        }
-                    };
-                    if !expect_bool_condition(
-                        eval_sql_expr(on_expr, &resolve_col, &no_agg)?,
-                        "JOIN ON",
-                    )? {
+                if let Some(on) = &on {
+                    pair.clear();
+                    pair.extend_from_slice(l_row);
+                    pair.extend_from_slice(r_row);
+                    if !expect_bool_condition(super::eval_typed_expr(on, &pair, &[])?, "JOIN ON")? {
                         continue;
                     }
                 }
