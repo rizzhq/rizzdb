@@ -1,7 +1,7 @@
 ---
 id: ISS-kff7
 title: "Route SELECTs from the bound plan and delete the AST routing and type helpers in expr_eval"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0032
 depends: []
