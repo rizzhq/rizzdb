@@ -1,7 +1,7 @@
 ---
 id: ISS-4k7w
 title: "Correlated subqueries evaluate bound TypedExpr against outer rows instead of AST substitution"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0032
 depends: [ISS-d931, ISS-k0cf, ISS-h7w8]
@@ -31,7 +31,6 @@ The interpreter's own scope code goes with it. The name-list walkers of `correla
 because this rewrite deletes them. When this issue closes, outer references come from the
 binder's depth > 0 bindings, and no scope rule remains in `correlated.rs`.
 
-The `SqlExpr` interpreter (`eval_sql_expr` / `eval_sql_expr_with`) goes too. Its last callers
-besides `correlated.rs` are the `expr_eval/scan.rs` row loop and the FTS top-k tie-break keys in
-`fts_pushdown.rs`; they move to bound `TypedExpr`s, and the interpreter is deleted.
+`correlated.rs` no longer calls the `SqlExpr` interpreter; ISS-73m5 deletes the interpreter
+once its other callers have moved.
 
