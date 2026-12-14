@@ -509,7 +509,7 @@ fn eval_cast_target(v: Value, target: &rizzdb_core::CastTarget) -> Result<Value>
     rizzdb_core::CastRegistry::cast(v, target, &mut ctx)
 }
 
-mod agg;
+pub(super) mod agg;
 mod funcs;
 mod scan;
 

@@ -242,7 +242,7 @@ pub(crate) fn default_agg_type(func: AggFunc) -> DataType {
     }
 }
 
-fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<AggSpec>> {
+pub(crate) fn collect_select_aggs(select: &SelectStmt) -> Result<Vec<AggSpec>> {
     // Collect every aggregate call referenced in SELECT items, HAVING, and ORDER BY.
     let mut aggs: Vec<AggSpec> = Vec::new();
     for item in &select.items {
@@ -519,7 +519,7 @@ fn exec_agg_from_rows(
         .collect();
 
     if select.joins.is_empty()
-        && let Some(ref std) = std_aggs
+        && std_aggs.is_some()
         && let Some(from) = &select.from
         && from.subquery.is_none()
         && let Ok(tid) = reader.table_id(&from.name)
@@ -534,12 +534,14 @@ fn exec_agg_from_rows(
             .map(|(_, c)| (c.name.clone(), c.data_type))
             .collect();
         let effective_group_by = expand_group_by_aliases(select, &full_meta, &full_quals);
-        if let Some(plan) = super::super::json_pushdown::try_plan_json_subcol_scan(
-            reader,
-            select,
-            std,
-            &effective_group_by,
-        ) {
+        if let crate::plan::optimizer::SqlPhysicalPlan::JsonBitmapAgg { plan } =
+            crate::plan::optimizer::optimize_sql_physical(
+                reader,
+                select,
+                crate::plan::optimizer::OptimizeTarget::JsonAgg,
+                false,
+            )?
+        {
             return exec_agg_with_json_pushdown(reader, select, aggs, &effective_group_by, &plan);
         }
     }

@@ -87,7 +87,9 @@ pub use join::{
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use kernels::{group_key_values, kernel_rows};
-pub use plan::{BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical};
+pub use plan::{
+    BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical, verify_plan,
+};
 pub use reader::{Batches, Reader};
 pub use rewrite::{optimize, simplify_expr};
 pub use rizzdb_core::ast::{

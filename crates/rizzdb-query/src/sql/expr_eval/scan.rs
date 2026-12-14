@@ -75,7 +75,15 @@ pub(crate) fn try_stream_select_with_exprs(
     if super::super::fts_pushdown::select_has_fts_expr(select) {
         return Ok(None);
     }
-    if super::super::json_pushdown::try_plan_json_subcol_scan(reader, select, &[], &[]).is_some() {
+    if matches!(
+        crate::plan::optimizer::optimize_sql_physical(
+            reader,
+            select,
+            crate::plan::optimizer::OptimizeTarget::JsonScan,
+            false,
+        )?,
+        crate::plan::optimizer::SqlPhysicalPlan::JsonBitmapScan { .. }
+    ) {
         return Ok(None);
     }
 
@@ -206,8 +214,13 @@ fn exec_scan_with_exprs(
     select: &SelectStmt,
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
-    if let Some(plan) =
-        super::super::json_pushdown::try_plan_json_subcol_scan(reader, select, &[], &[])
+    if let crate::plan::optimizer::SqlPhysicalPlan::JsonBitmapScan { plan } =
+        crate::plan::optimizer::optimize_sql_physical(
+            reader,
+            select,
+            crate::plan::optimizer::OptimizeTarget::JsonScan,
+            false,
+        )?
     {
         return exec_scan_with_json_pushdown(reader, select, &plan);
     }
