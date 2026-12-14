@@ -1,0 +1,63 @@
+---
+id: ADR-0068
+title: "One FROM-clause namespace in BindScope"
+status: accepted
+created: 2026-12-14
+issues: [ISS-1mda]
+---
+
+# ADR-0068 — One FROM-clause namespace in BindScope
+
+## Context
+
+The scoping rules of a query's `FROM` clause decide what each column name means. They cover
+`NATURAL JOIN` common columns and their shadowing, what `ON` can see, the right side of a
+`LEFT SEMI` / `LEFT ANTI` join disappearing after the join, `*` and `t.*`, and the qualifier of
+a table, derived table or CTE. These rules were written out separately in the IR binder
+(`SqlBinder`), the logical binder (`binder.rs`), the statement describer, the branch-coercion
+pass, the expression evaluator, and the subquery code. Audits found each new rule broken in
+each copy in turn. Two copies also disagreed:
+- an ambiguous `NATURAL` column was an error in one and silently shadowed in another;
+- one copy dropped the right common column so that `r.id` no longer resolved.
+
+## Decision
+
+- `rizzdb_sql::BindScope` is the namespace: an ordered list of qualified, typed slots, each
+  with a shadow flag. It is the one implementation of the rules:
+  - `push_item` appends a `FROM` item;
+  - `push_join` appends a join's right side and, for `NATURAL`, returns the common
+    `(left, right)` slots, shadows the right ones, and rejects a common name that is ambiguous
+    on the left or a pair whose types do not compare;
+  - `close_join` drops the right side of `SEMI` / `ANTI` after `ON` was bound;
+  - `star` / `qualified_star` expand wildcards;
+  - `resolve_local` resolves a reference: qualified matches its qualifier, shadowed columns
+    included; unqualified matches any non-shadowed column; more than one match is ambiguous.
+- `resolve_named` / `resolve_flat` apply the same reference rule to flat schemas without
+  building a scope, for evaluators that keep `(name, qualifier)` metadata.
+- `TableRef::qualifier` is the one rule for an item's qualifier (alias, else the bare name).
+- Every binder, describer and evaluator builds its namespace through these calls.
+  `cargo xtask check-disallowed` (scope rules) reports any other use of a join's `.natural`
+  flag (outside a `push_join` argument or an AST copy) and any use of `natural_shadow` outside
+  `ir.rs`, unless it carries a `// scope: <why>` marker.
+
+## Alternatives considered
+
+- **A namespace per consumer with shared tests:** the audits showed tests do not keep
+  independent copies in step; each new rule must still be written once per copy.
+- **Bind once and pass bound plans everywhere now:** this is the end state, but the expression
+  evaluator and the correlated-subquery interpreter still consume the AST. Sharing the namespace
+  first removes the rule copies without waiting for those rewrites (ISS-g9mk, ISS-4k7w,
+  ISS-gkw3).
+
+## Consequences
+
+- A new scoping rule (`USING`, `RIGHT` / `FULL` joins, `LATERAL`) is added once, in
+  `BindScope`, and every consumer gets it.
+- `NATURAL JOIN` with a common name that appears twice on the left is now rejected by every
+  path, as in PostgreSQL.
+- The expression evaluator's join still leaves the right common columns out of its flat
+  output, so `r.id` after a `NATURAL JOIN` resolves only on the bound paths. The correlated
+  interpreter's name-list walkers (inner and outer classification) remain. Both go away with
+  their rewrites (ISS-4k7w, ISS-gkw3).
+- `tests/pg_regress/scoping.sql` checks the rules against live PostgreSQL, and
+  `rizzdb-query` `sql::scope_table` checks `SEMI` / `ANTI` joins and statement descriptions.

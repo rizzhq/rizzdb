@@ -428,6 +428,7 @@ fn extract_decorrelatable_filter(
         return None;
     }
     for j in &sub.joins {
+        // scope: a decorrelation bail-out, not a scoping rule.
         if j.natural
             || from_has_outer_refs(&j.right)
             || j.on.as_ref().is_some_and(expr_has_outer_refs)

@@ -870,12 +870,7 @@ pub(crate) fn exec_joins_with_expr_on(
             crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
         }
         let cols = rs.columns().to_vec();
-        let qual = table.alias.clone().unwrap_or_else(|| {
-            table
-                .name
-                .rsplit_once('.')
-                .map_or_else(|| table.name.clone(), |(_, tbl)| tbl.to_owned())
-        });
+        let qual = table.qualifier();
         let quals = vec![qual; cols.len()];
         Ok((cols, quals, rs.to_rows()))
     };
@@ -889,21 +884,21 @@ pub(crate) fn exec_joins_with_expr_on(
 
     for jc in &select.joins {
         let (r_cols, r_quals, r_rows) = scan_table(&jc.table)?;
-        let mut natural_pairs: Vec<(usize, usize)> = Vec::new();
-        let mut r_keep: Vec<usize> = Vec::with_capacity(r_cols.len());
-        if jc.natural {
-            for (ri, (rname, _)) in r_cols.iter().enumerate() {
-                if let Some(li) = cur_cols.iter().position(|(lname, _)| lname == rname) {
-                    natural_pairs.push((li, ri));
-                } else {
-                    r_keep.push(ri);
-                }
-            }
-        } else {
-            r_keep.extend(0..r_cols.len());
-        }
-
         let left_len = cur_cols.len();
+        // The namespace rules give the NATURAL common columns; the right one of each pair is
+        // left out of the joined rows (reachable through neither `*` nor its name here).
+        let joined =
+            rizzdb_sql::BindScope::from_meta(rizzdb_sql::ScopeId(0), &cur_cols, &cur_quals)
+                .push_join(Some(jc.table.qualifier()), &r_cols, jc.natural)?;
+        let natural_pairs: Vec<(usize, usize)> = joined
+            .natural_pairs
+            .iter()
+            .map(|&(l, r)| (l, r - left_len))
+            .collect();
+        let r_keep: Vec<usize> = (0..r_cols.len())
+            .filter(|ri| !natural_pairs.iter().any(|&(_, r)| r == *ri))
+            .collect();
+
         let mut eval_cols = Vec::with_capacity(left_len + r_cols.len());
         eval_cols.extend_from_slice(&cur_cols);
         eval_cols.extend_from_slice(&r_cols);
@@ -1016,14 +1011,6 @@ pub(crate) fn exec_joins_with_expr_on(
     Ok((rows_to_result_set(cur_cols, cur_rows)?, cur_quals))
 }
 
-fn table_ref_qualifier(tr: &rizzdb_sql::TableRef) -> String {
-    tr.alias.clone().unwrap_or_else(|| {
-        tr.name
-            .rsplit_once('.')
-            .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
-    })
-}
-
 pub(crate) fn qualify_expr_cols(
     mut expr: SqlExpr,
     scope: &[(String, String, DataType)],
@@ -1054,10 +1041,10 @@ pub(super) fn split_complex_inner_join_on(
     let mut post_parts = Vec::new();
     let mut visible_quals: Vec<String> = Vec::with_capacity(joins.len() + 1);
     if let Some(tr) = from {
-        visible_quals.push(table_ref_qualifier(tr));
+        visible_quals.push(tr.qualifier());
     }
     for jc in joins {
-        visible_quals.push(table_ref_qualifier(&jc.table));
+        visible_quals.push(jc.table.qualifier());
         if jc.kind == crate::JoinKind::Inner
             && let Some(on_expr) = jc.on.as_ref()
         {
@@ -1171,52 +1158,45 @@ pub(crate) fn build_scan_schema(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Result<Vec<(String, String, DataType)>> {
-    let mut schema = Vec::new();
     let Some(from) = &select.from else {
-        return Ok(schema);
+        return Ok(Vec::new());
     };
-    let tid = reader.table_id(&from.name)?;
-    let def = reader.table_def(tid)?;
-    let q = from.alias.clone().unwrap_or_else(|| {
-        from.name
-            .rsplit_once('.')
-            .map_or_else(|| from.name.clone(), |(_, tbl)| tbl.to_owned())
-    });
-    for (_, col) in def.live_columns() {
-        schema.push((q.clone(), col.name.clone(), col.data_type));
-    }
+    let table_cols = |name: &str| -> Result<Vec<(String, DataType)>> {
+        let def = reader.table_def(reader.table_id(name)?)?;
+        Ok(def
+            .live_columns()
+            .map(|(_, col)| (col.name.clone(), col.data_type))
+            .collect())
+    };
+    // The columns of `*` over the FROM clause's namespace.
+    let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
+    scope.push_item(Some(from.qualifier()), &table_cols(&from.name)?)?;
     for jc in &select.joins {
-        if matches!(jc.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
-            let rtid = reader.table_id(&jc.table.name)?;
-            let rdef = reader.table_def(rtid)?;
-            let rq = jc.table.alias.clone().unwrap_or_else(|| {
-                jc.table
-                    .name
-                    .rsplit_once('.')
-                    .map_or_else(|| jc.table.name.clone(), |(_, tbl)| tbl.to_owned())
-            });
-            for (_, col) in rdef.live_columns() {
-                if jc.natural && schema.iter().any(|(_, name, _)| *name == col.name) {
-                    continue;
-                }
-                schema.push((rq.clone(), col.name.clone(), col.data_type));
-            }
-        }
+        let cols = table_cols(&jc.table.name)?;
+        let joined = scope.push_join(Some(jc.table.qualifier()), &cols, jc.natural)?;
+        scope.close_join(jc.kind, &joined);
     }
-    Ok(schema)
+    Ok(scope
+        .star()
+        .map(|e| {
+            (
+                e.qualifier.clone().unwrap_or_default(),
+                e.name.clone(),
+                e.binding.data_type,
+            )
+        })
+        .collect())
 }
 
 fn resolve_col_in_schema(c: &ColRef, schema: &[(String, String, DataType)]) -> Option<usize> {
-    let mut found = None;
-    for (i, (qual, name, _)) in schema.iter().enumerate() {
-        if *name == c.column && c.table.as_ref().is_none_or(|t| qual == t) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(i);
-        }
-    }
-    found
+    rizzdb_sql::resolve_named(
+        c,
+        schema
+            .iter()
+            .map(|(qual, name, _)| (name.as_str(), Some(qual.as_str()))),
+    )
+    .ok()
+    .flatten()
 }
 
 /// Builds a column-pruned `base_stmt.items` projection (falling back to `SelectItem::Wildcard`
@@ -1375,21 +1355,7 @@ pub(crate) fn resolve_col_in_meta(
     cols: &[(String, DataType)],
     quals: &[String],
 ) -> Result<usize> {
-    let mut found: Option<usize> = None;
-    for (i, (name, _)) in cols.iter().enumerate() {
-        if *name == c.column
-            && match &c.table {
-                Some(t) => quals.get(i).is_some_and(|q| q == t),
-                None => true,
-            }
-        {
-            if found.is_some() {
-                return Err(invalid(format!("ambiguous column {:?}", c.column)));
-            }
-            found = Some(i);
-        }
-    }
-    found.ok_or_else(|| Error::UnknownColumnName {
+    rizzdb_sql::resolve_flat(c, cols, quals)?.ok_or_else(|| Error::UnknownColumnName {
         name: c.column.clone(),
     })
 }

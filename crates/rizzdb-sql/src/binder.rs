@@ -5,73 +5,84 @@ use rizzdb_core::ast::{AggFunc, BoundAgg, BoundExpr, CmpOp, InList, Order, eval_
 use rizzdb_core::types::TypeKind;
 use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, Value};
 
-use crate::logical::{JoinKind, LogicalPlan, Schema};
+use crate::logical::{LogicalPlan, Schema};
 use crate::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef};
 use crate::{CatalogLookup, combine_conjuncts};
 
+/// A resolved column of the query's namespace, with the `ColumnId` it has in the plan.
 #[derive(Clone, Debug)]
 struct ScopeCol {
     qualifier: String,
     name: String,
     col_id: ColumnId,
     data_type: DataType,
-    /// True for the right-hand common column of a `NATURAL JOIN`, hidden from `SELECT *` and
-    /// unqualified column resolution (still accessible when qualified with its table/alias).
-    natural_shadow: bool,
 }
 
+/// The namespace of the `FROM` clause ([`crate::BindScope`], which owns the scoping rules) and
+/// the plan's `ColumnId` of each slot.
 #[derive(Clone, Debug)]
 struct BindScope {
-    cols: Vec<ScopeCol>,
+    ns: crate::BindScope,
+    ids: Vec<ColumnId>,
 }
 
 impl BindScope {
-    fn from_table(tr: &TableRef, def: &TableDef, positional: bool) -> Self {
-        let qualifier = tr.alias.clone().unwrap_or_else(|| {
-            tr.name
-                .rsplit_once('.')
-                .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
-        });
-        let cols = def
-            .live_columns()
+    /// The columns of `def` in `tr`'s namespace item; `positional` numbers them by position
+    /// (a join's input) instead of by `ColumnId`.
+    fn table_cols(def: &TableDef, positional: bool) -> (Vec<(String, DataType)>, Vec<ColumnId>) {
+        def.live_columns()
             .enumerate()
-            .map(|(pos, (id, col))| ScopeCol {
-                qualifier: qualifier.clone(),
-                name: col.name.clone(),
-                col_id: if positional {
+            .map(|(pos, (id, col))| {
+                let id = if positional {
                     ColumnId::new(u16::try_from(pos).expect("columns fit in u16"))
                 } else {
                     id
-                },
-                data_type: col.data_type,
-                natural_shadow: false,
+                };
+                ((col.name.clone(), col.data_type), id)
             })
-            .collect();
-        Self { cols }
+            .unzip()
     }
 
-    fn resolve(&self, r: &ColRef) -> Result<&ScopeCol> {
-        let matches: Vec<&ScopeCol> = self
-            .cols
-            .iter()
-            .filter(|c| {
-                c.name == r.column
-                    && match &r.table {
-                        Some(t) => c.qualifier == *t,
-                        None => !c.natural_shadow,
-                    }
-            })
-            .collect();
-        match matches.as_slice() {
-            [one] => Ok(one),
-            [] => Err(Error::UnknownColumnName {
+    fn from_table(tr: &TableRef, def: &TableDef, positional: bool) -> Result<Self> {
+        let (cols, ids) = Self::table_cols(def, positional);
+        let mut ns = crate::BindScope::new(crate::ScopeId(0));
+        ns.push_item(Some(tr.qualifier()), &cols)?;
+        Ok(Self { ns, ids })
+    }
+
+    fn col(&self, slot: usize) -> ScopeCol {
+        let e = &self.ns.entries[slot];
+        ScopeCol {
+            qualifier: e.qualifier.clone().unwrap_or_default(),
+            name: e.name.clone(),
+            col_id: self.ids[slot],
+            data_type: e.binding.data_type,
+        }
+    }
+
+    fn resolve(&self, r: &ColRef) -> Result<ScopeCol> {
+        match self.ns.resolve_local(r)? {
+            Some(b) => Ok(self.col(b.slot.0)),
+            None => Err(Error::UnknownColumnName {
                 name: match &r.table {
                     Some(t) => format!("{t}.{}", r.column),
                     None => r.column.clone(),
                 },
             }),
-            _ => Err(invalid(format!("ambiguous column {:?}", r.column))),
         }
+    }
+
+    /// The columns of `*`.
+    fn star(&self) -> Vec<ScopeCol> {
+        self.ns.star().map(|e| self.col(e.binding.slot.0)).collect()
+    }
+
+    /// The columns of `qualifier.*`.
+    fn qualified_star(&self, qualifier: &str) -> Vec<ScopeCol> {
+        self.ns
+            .qualified_star(qualifier)
+            .map(|e| self.col(e.binding.slot.0))
+            .collect()
     }
 }
 
@@ -333,7 +344,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
     let has_joins = !stmt.joins.is_empty();
     let base_id = reader.table_id(&from.name)?;
     let base_def = reader.table_def(base_id)?;
-    let mut scope = BindScope::from_table(from, &base_def, has_joins);
+    let mut scope = BindScope::from_table(from, &base_def, has_joins)?;
     let mut plan = LogicalPlan::TableScan {
         table: base_id,
         def: base_def,
@@ -346,7 +357,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
         let right_id = reader.table_id(&jc.table.name)?;
         let right_def = reader.table_def(right_id)?;
         let left_len = plan.schema().len();
-        let right_scope_raw = BindScope::from_table(&jc.table, &right_def, true);
+        let (right_cols, right_ids) = BindScope::table_cols(&right_def, true);
         let right_plan = LogicalPlan::TableScan {
             table: right_id,
             def: right_def,
@@ -357,50 +368,20 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
 
         let mut on_pairs = Vec::new();
         let mut extra_filters = Vec::new();
-        let mut natural_matched_right = vec![false; right_scope_raw.cols.len()];
-
-        if jc.natural {
-            for (r_idx, rc) in right_scope_raw.cols.iter().enumerate() {
-                let left_matches: Vec<&ScopeCol> = scope
-                    .cols
-                    .iter()
-                    .filter(|lc| !lc.natural_shadow && lc.name == rc.name)
-                    .collect();
-                match left_matches.as_slice() {
-                    [] => {}
-                    [lc] => {
-                        if !DataType::comparable(lc.data_type, rc.data_type) {
-                            return Err(invalid(format!(
-                                "NATURAL JOIN column {:?} has incompatible types {:?} and {:?}",
-                                rc.name, lc.data_type, rc.data_type
-                            )));
-                        }
-                        on_pairs.push((lc.col_id.index(), r_idx));
-                        natural_matched_right[r_idx] = true;
-                    }
-                    _ => {
-                        return Err(invalid(format!(
-                            "NATURAL JOIN column {:?} is ambiguous on left side",
-                            rc.name
-                        )));
-                    }
-                }
-            }
-        }
-
         // Combined scope for binding the ON clause: left at 0..L, right at L..L+R.
-        crate::Limit::Columns.check(left_len.saturating_add(right_scope_raw.cols.len()), || {
-            "query".into()
-        })?;
-        let mut combined_cols = scope.cols.clone();
-        for (r_idx, mut rc) in right_scope_raw.cols.into_iter().enumerate() {
-            rc.col_id = col_id_from_usize(left_len + rc.col_id.index())?;
-            rc.natural_shadow = natural_matched_right[r_idx];
-            combined_cols.push(rc);
+        let mut combined_scope = scope.clone();
+        let joined =
+            combined_scope
+                .ns
+                .push_join(Some(jc.table.qualifier()), &right_cols, jc.natural)?;
+        for id in right_ids {
+            combined_scope
+                .ids
+                .push(col_id_from_usize(left_len + id.index())?);
         }
-        let combined_scope = BindScope {
-            cols: combined_cols,
-        };
+        for &(l, r) in &joined.natural_pairs {
+            on_pairs.push((scope.ids[l].index(), r - joined.slots.start));
+        }
 
         if let Some(on_expr) = &jc.on {
             let bound_on = bind_sql_expr(on_expr, &combined_scope)?;
@@ -438,10 +419,9 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
             combine_conjuncts(extra_filters),
         )?;
 
-        if matches!(jc.kind, JoinKind::Inner | JoinKind::Left) {
-            scope = combined_scope;
-        }
-        // Semi / Anti keep only left scope.
+        combined_scope.ns.close_join(jc.kind, &joined);
+        combined_scope.ids.truncate(combined_scope.ns.entries.len());
+        scope = combined_scope;
     }
 
     if let Some(filter_expr) = &stmt.filter {
@@ -806,10 +786,7 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
     for item in &stmt.items {
         match item {
             SelectItem::Wildcard => {
-                for sc in &scope.cols {
-                    if sc.natural_shadow {
-                        continue;
-                    }
+                for sc in scope.star() {
                     check_col_cap(proj_cols.len())?;
                     proj_cols.push(sc.col_id);
                     proj_schema.push((sc.name.clone(), sc.data_type));
@@ -818,18 +795,12 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
             }
             SelectItem::QualifiedWildcard(qual) => {
                 let mut found = false;
-                for sc in &scope.cols {
-                    if sc.qualifier == *qual {
-                        found = true;
-                        check_col_cap(proj_cols.len())?;
-                        proj_cols.push(sc.col_id);
-                        proj_schema.push((sc.name.clone(), sc.data_type));
-                        output_meta.push((
-                            sc.name.clone(),
-                            Some(sc.qualifier.clone()),
-                            sc.data_type,
-                        ));
-                    }
+                for sc in scope.qualified_star(qual) {
+                    found = true;
+                    check_col_cap(proj_cols.len())?;
+                    proj_cols.push(sc.col_id);
+                    proj_schema.push((sc.name.clone(), sc.data_type));
+                    output_meta.push((sc.name.clone(), Some(sc.qualifier.clone()), sc.data_type));
                 }
                 if !found {
                     return Err(Error::UnknownTableName { name: qual.clone() });

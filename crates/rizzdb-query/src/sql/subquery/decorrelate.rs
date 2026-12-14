@@ -43,6 +43,7 @@ pub(super) fn try_exec_decorrelated<R: Reader>(
         || !select.unions.is_empty()
         || select.limit_expr.is_some()
         || select.offset_expr.is_some()
+        // scope: a decorrelation bail-out, not a scoping rule.
         || outer_joins.iter().any(|j| j.natural)
     {
         return Ok(None);

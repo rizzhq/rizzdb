@@ -8,14 +8,6 @@ use crate::ResultSet;
 use crate::reader::Reader;
 use rizzdb_core::{Error, Result, Value};
 
-pub(super) fn table_ref_qualifier(tr: &TableRef) -> String {
-    tr.alias.clone().unwrap_or_else(|| {
-        tr.name
-            .rsplit_once('.')
-            .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
-    })
-}
-
 fn table_ref_column_names<R: Reader>(
     vreader: &VirtualReader<'_, R>,
     tr: &TableRef,
@@ -24,7 +16,7 @@ fn table_ref_column_names<R: Reader>(
 ) -> Vec<String> {
     let mut cols = Vec::new();
     if tr.table_func.is_some() {
-        cols.push(table_ref_qualifier(tr));
+        cols.push(tr.qualifier());
         if tr.with_ordinality {
             cols.push("ordinality".to_owned());
         }
@@ -62,38 +54,31 @@ pub(super) fn collect_scope_schema<R: Reader>(
     from: &TableRef,
     joins: &[JoinClause],
 ) -> Result<(ScopeSchema, Vec<bool>)> {
-    let mut schema = Vec::new();
-    let mut shadow = Vec::new();
-    let tid = vreader.table_id(&from.name)?;
-    let def = vreader.table_def(tid)?;
-    let q = table_ref_qualifier(from);
-    for (_, col) in def.live_columns() {
-        schema.push((q.clone(), col.name.clone(), col.data_type));
-        shadow.push(false);
-    }
+    let table_cols = |name: &str| -> Result<Vec<(String, rizzdb_core::DataType)>> {
+        let def = vreader.table_def(vreader.table_id(name)?)?;
+        Ok(def
+            .live_columns()
+            .map(|(_, col)| (col.name.clone(), col.data_type))
+            .collect())
+    };
+    let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
+    scope.push_item(Some(from.qualifier()), &table_cols(&from.name)?)?;
     for jc in joins {
-        if matches!(jc.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
-            let rtid = vreader.table_id(&jc.table.name)?;
-            let rdef = vreader.table_def(rtid)?;
-            let rq = table_ref_qualifier(&jc.table);
-            let left_names: std::collections::HashSet<String> = if jc.natural {
-                schema
-                    .iter()
-                    .zip(&shadow)
-                    .filter(|(_, sh)| !**sh)
-                    .map(|((_, name, _), _)| name.clone())
-                    .collect()
-            } else {
-                std::collections::HashSet::new()
-            };
-            for (_, col) in rdef.live_columns() {
-                let is_shadow = jc.natural && left_names.contains(&col.name);
-                schema.push((rq.clone(), col.name.clone(), col.data_type));
-                shadow.push(is_shadow);
-            }
-        }
+        let cols = table_cols(&jc.table.name)?;
+        let joined = scope.push_join(Some(jc.table.qualifier()), &cols, jc.natural)?;
+        scope.close_join(jc.kind, &joined);
     }
-    Ok((schema, shadow))
+    Ok(scope
+        .entries
+        .into_iter()
+        .map(|e| {
+            (
+                (e.qualifier.unwrap_or_default(), e.name, e.binding.data_type),
+                // scope: the namespace as the evaluator's flat schema with its shadow flags.
+                e.natural_shadow,
+            )
+        })
+        .unzip())
 }
 
 fn select_output_column_names<R: Reader>(
@@ -137,7 +122,7 @@ fn select_output_column_names<R: Reader>(
             }
             SelectItem::QualifiedWildcard(qual) => {
                 let mut expand_tr = |tr: &TableRef| {
-                    if out.len() >= cap || table_ref_qualifier(tr) != *qual {
+                    if out.len() >= cap || tr.qualifier() != *qual {
                         return;
                     }
                     let rem = cap - out.len();
@@ -185,7 +170,7 @@ fn inner_scope_tables_with_ctes<R: Reader>(
     let mut col_names = Vec::new();
     let cap = rizzdb_sql::Limit::Columns.max() + 1;
     let mut add_tr = |tr: &TableRef| {
-        quals.push(table_ref_qualifier(tr));
+        quals.push(tr.qualifier());
         col_names.extend(table_ref_column_names(vreader, tr, local_ctes, cap));
     };
     if let Some(f) = &sub.from {
@@ -230,7 +215,7 @@ fn join_on_scope_with_ctes<R: Reader>(
     let mut cols = inner_cols.to_vec();
     if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
         let cap = rizzdb_sql::Limit::Columns.max() + 1;
-        quals.push(table_ref_qualifier(&j.table));
+        quals.push(j.table.qualifier());
         cols.extend(table_ref_column_names(vreader, &j.table, local_ctes, cap));
     }
     (quals, cols)
@@ -2003,6 +1988,7 @@ pub(super) fn try_exec_correlated<R: Reader>(
     let base_select = SelectStmt {
         ctes: Vec::new(),
         distinct: false,
+        // scope: `*` hides the shadowed NATURAL columns the outer schema keeps, so each column is named.
         items: if outer_joins.iter().any(|j| j.natural) {
             outer_schema
                 .iter()

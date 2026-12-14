@@ -391,6 +391,52 @@ pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
+/// ADR-0068 (one namespace): the FROM clause's scoping rules live in `BindScope`
+/// (`crates/rizzdb-sql/src/ir.rs`). Elsewhere, outside test code and without a
+/// `// scope: <why>` marker, a read of a join's `.natural` flag is reported unless it is passed
+/// to `push_join(..)` or copied into a struct literal (`natural: j.natural`), and so is any use
+/// of `natural_shadow`.
+pub(crate) fn scope_rules(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut uses = BTreeSet::new();
+    let in_push_join = |i: usize| {
+        (1..i).rev().any(|k| {
+            t[k].opens('(').is_some_and(|close| close > i) && t[k - 1].is_ident("push_join")
+        })
+    };
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            if t[i].is_ident("natural_shadow") {
+                uses.insert(t[i].line);
+            }
+            let read = i + 1 < t.len()
+                && t[i].is_punct('.')
+                && t[i + 1].is_ident("natural")
+                && t.get(i + 2).is_none_or(|n| n.opens('(').is_none());
+            if !read {
+                continue;
+            }
+            let copied = i >= 3
+                && t[i - 1].ident().is_some()
+                && t[i - 2].is_punct(':')
+                && !t[i - 2].joint
+                && !t[i - 3].is_punct(':')
+                && t[i - 3].is_ident("natural");
+            if !copied && !in_push_join(i) {
+                uses.insert(t[i + 1].line);
+            }
+        }
+        Some(())
+    });
+    uses.iter()
+        .copied()
+        .filter(|&l| !marked(src, l, "// scope:", &uses))
+        .collect()
+}
+
 const RETIRED_CAST_SHIMS: [&str; 3] = [
     "\"PG_CAST_ARRAY\"",
     "\"PG_CAST_ARRAY_NUMERIC\"",
@@ -1714,6 +1760,42 @@ impl Lint<'_> {
         Ok(())
     }
 
+    /// ADR-0068: a join's scoping rules are `BindScope`'s alone.
+    fn scope_rules(&self) -> Res<()> {
+        let fixture = self.fixture("scope-rules", &["scope/rules.rs"], &scope_rules)?;
+        let ir = self.root.join("crates/rizzdb-sql/src/ir.rs");
+        if !ir.is_file() {
+            return Err(
+                "the scope-rules check's namespace crates/rizzdb-sql/src/ir.rs does not exist (moved? update its scope)"
+                    .to_owned(),
+            );
+        }
+        let mut dirs = Vec::new();
+        for name in ["rizzdb-sql", "rizzdb-query", "rizzdb-server"] {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the scope-rules check's directory crates/{name}/src does not exist"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty(
+            "scope-rules",
+            files(&dirs, &|p| is_production_name(p) && p != ir)?,
+        )?;
+        self.scan(
+            &paths,
+            "a join scoping rule outside BindScope (resolve through push_join / close_join / star / resolve_local, or mark '// scope: <why>'; ADR-0068)",
+            &scope_rules,
+        )?;
+        println!(
+            "check-disallowed: scope rules ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
     /// ADR-0067: production code of the crates above `rizzdb-txn` reads ranges through the
     /// streaming cursors; each remaining whole-range read carries a `// whole-read:` reason.
     fn whole_range_reads(&self) -> Res<()> {
@@ -1803,6 +1885,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.canonical_semantics()?;
     lint.query_limits()?;
     lint.whole_range_reads()?;
+    lint.scope_rules()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -1825,7 +1908,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 15] = [
+        let cases: [(&str, &[&str], Rule<'_>); 16] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1844,6 +1927,7 @@ mod tests {
             ),
             ("query-limits", &["limits/uses.rs"], &limit_uses),
             ("whole-reads", &["reads/whole.rs"], &whole_reads),
+            ("scope-rules", &["scope/rules.rs"], &scope_rules),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),

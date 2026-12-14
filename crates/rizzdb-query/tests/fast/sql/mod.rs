@@ -17,6 +17,7 @@ mod keyless;
 mod ordered_index;
 mod pk_pushdown;
 mod scope_limits;
+mod scope_table;
 
 fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
     match execute_sql(engine, sql).unwrap_or_else(|e| panic!("SQL failed: {sql}\nerror: {e}")) {

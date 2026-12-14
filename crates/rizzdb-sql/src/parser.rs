@@ -361,6 +361,19 @@ pub struct TableRef {
     pub column_aliases: Vec<String>,
 }
 
+impl TableRef {
+    /// The name that qualifies this item's columns: its alias, else the table name without a
+    /// schema prefix.
+    #[must_use]
+    pub fn qualifier(&self) -> String {
+        self.alias.clone().unwrap_or_else(|| {
+            self.name
+                .rsplit_once('.')
+                .map_or_else(|| self.name.clone(), |(_, bare)| bare.to_owned())
+        })
+    }
+}
+
 /// A `JOIN` clause.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JoinClause {

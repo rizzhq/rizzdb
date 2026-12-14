@@ -409,15 +409,7 @@ fn qualify_group_by_for_join(
         .iter()
         .chain(select.joins.iter().map(|j| &j.table))
     {
-        let qual = tr
-            .alias
-            .as_deref()
-            .unwrap_or_else(|| {
-                tr.name
-                    .rsplit_once('.')
-                    .map_or(tr.name.as_str(), |(_, t)| t)
-            })
-            .to_owned();
+        let qual = tr.qualifier();
         if let Ok(tid) = reader.table_id(&tr.name)
             && let Ok(def) = reader.table_def(tid)
         {

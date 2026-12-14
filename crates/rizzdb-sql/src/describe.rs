@@ -19,43 +19,34 @@ pub struct PreparedDescription {
     pub columns: Option<Vec<(String, DataType)>>,
 }
 
-#[derive(Clone)]
-struct ScopeCol {
-    qualifier: Option<String>,
-    name: String,
-    data_type: DataType,
-    /// A right-hand common column of a `NATURAL JOIN`: reachable qualified (`r.id`, `r.*`), not
-    /// by an unqualified name or `*`.
-    natural_shadow: bool,
-}
+use crate::BindScope;
 
-fn resolve_scope_col<'a>(scope: &'a [ScopeCol], r: &ColRef) -> Option<&'a ScopeCol> {
-    if let Some(q) = &r.table {
-        return scope
+/// The type of `r` in `scope` (the first match when it is ambiguous: describing does not
+/// report the ambiguity binding does).
+fn resolve_type(scope: &BindScope, r: &ColRef) -> Option<DataType> {
+    match scope.resolve_local(r) {
+        Ok(b) => b.map(|b| b.data_type),
+        Err(_) => scope
+            .entries
             .iter()
-            .find(|c| c.qualifier.as_deref() == Some(q.as_str()) && c.name == r.column);
+            .find(|e| e.name == r.column)
+            .map(|e| e.binding.data_type),
     }
-    scope
-        .iter()
-        .find(|c| !c.natural_shadow && c.name == r.column)
 }
 
-fn table_scope_cols(
-    reader: &impl CatalogLookup,
-    name: &str,
-    qualifier: Option<String>,
-) -> Result<Vec<ScopeCol>> {
+/// The namespace of table `name`'s live columns, qualified by `qualifier`.
+fn table_scope(reader: &impl CatalogLookup, name: &str, qualifier: String) -> Result<BindScope> {
     let tid = reader.table_id(name)?;
     let def = reader.table_def(tid)?;
-    Ok(def
-        .live_columns()
-        .map(|(_, col)| ScopeCol {
-            natural_shadow: false,
-            qualifier: qualifier.clone(),
-            name: col.name.clone(),
-            data_type: col.data_type,
-        })
-        .collect())
+    let mut scope = BindScope::new(crate::ScopeId(0));
+    scope.push_item(Some(qualifier), &table_cols(&def))?;
+    Ok(scope)
+}
+
+fn table_cols(def: &rizzdb_core::TableDef) -> Vec<(String, DataType)> {
+    def.live_columns()
+        .map(|(_, col)| (col.name.clone(), col.data_type))
+        .collect()
 }
 
 fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
@@ -69,7 +60,7 @@ fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
 
 fn infer_update_expr_params(
     expr: &SqlUpdateExpr,
-    scope: &[ScopeCol],
+    scope: &BindScope,
     expected: DataType,
     params: &mut [Option<DataType>],
 ) {
@@ -87,25 +78,14 @@ fn infer_update_expr_params(
 
 fn infer_expr_type(
     expr: &SqlExpr,
-    scope: &[ScopeCol],
+    scope: &BindScope,
     params: &[Option<DataType>],
 ) -> Option<DataType> {
-    let base_cols: Vec<(String, DataType)> = scope
-        .iter()
-        .map(|sc| (sc.name.clone(), sc.data_type))
-        .collect();
-    let quals: Vec<String> = scope
-        .iter()
-        .map(|sc| sc.qualifier.clone().unwrap_or_default())
-        .collect();
-    let shadow: Vec<bool> = scope.iter().map(|sc| sc.natural_shadow).collect();
     let mut param_copy = params.to_vec();
-    let bound = crate::ir::bind_expr_in_meta_permissive_in(
+    let bound = crate::ir::bind_expr_in_scope_permissive(
         None::<&crate::ir::EmptyCatalog>,
         expr,
-        &base_cols,
-        &quals,
-        &shadow,
+        scope,
         &mut param_copy,
     );
     let coerced = crate::coercion::TypeCoercer::coerce_expr(bound);
@@ -118,27 +98,12 @@ fn infer_expr_type(
 fn infer_expr_type_in(
     reader: &impl CatalogLookup,
     expr: &SqlExpr,
-    scope: &[ScopeCol],
+    scope: &BindScope,
     params: &[Option<DataType>],
 ) -> Option<DataType> {
-    let base_cols: Vec<(String, DataType)> = scope
-        .iter()
-        .map(|sc| (sc.name.clone(), sc.data_type))
-        .collect();
-    let quals: Vec<String> = scope
-        .iter()
-        .map(|sc| sc.qualifier.clone().unwrap_or_default())
-        .collect();
-    let shadow: Vec<bool> = scope.iter().map(|sc| sc.natural_shadow).collect();
     let mut param_copy = params.to_vec();
-    let bound = crate::ir::bind_expr_in_meta_permissive_in(
-        Some(reader),
-        expr,
-        &base_cols,
-        &quals,
-        &shadow,
-        &mut param_copy,
-    );
+    let bound =
+        crate::ir::bind_expr_in_scope_permissive(Some(reader), expr, scope, &mut param_copy);
     crate::coercion::TypeCoercer::coerce_expr(bound)
         .describe_data_type()
         .or_else(|| infer_expr_type(expr, scope, params))
@@ -161,7 +126,7 @@ pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     crate::ir::agg_output_type(func, input)
 }
 
-fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<DataType>]) {
+fn infer_expr_params(expr: &SqlExpr, scope: &BindScope, params: &mut [Option<DataType>]) {
     match expr {
         SqlExpr::Cmp(_, a, b) | SqlExpr::BinOp(_, a, b) => {
             infer_expr_params(a, scope, params);
@@ -338,18 +303,15 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
 
 type CteSchemaEntry = (String, std::sync::Arc<[(String, DataType)]>);
 
+/// The columns of a `FROM` item (named as its column aliases say).
 fn describe_table_ref(
     reader: &impl CatalogLookup,
     tref: &TableRef,
     ctes: &[CteSchemaEntry],
     params: &mut [Option<DataType>],
-) -> Result<Vec<ScopeCol>> {
-    let qual = tref.alias.clone().unwrap_or_else(|| {
-        tref.name
-            .rsplit_once('.')
-            .map_or_else(|| tref.name.clone(), |(_, bare)| bare.to_owned())
-    });
-    let apply_aliases = |mut cols: Vec<ScopeCol>| -> Result<Vec<ScopeCol>> {
+) -> Result<Vec<(String, DataType)>> {
+    let qual = tref.qualifier();
+    let apply_aliases = |mut cols: Vec<(String, DataType)>| -> Result<Vec<(String, DataType)>> {
         if tref.column_aliases.len() > cols.len() {
             return Err(Error::InvalidQuery {
                 message: format!(
@@ -361,13 +323,14 @@ fn describe_table_ref(
             });
         }
         for (col, alias) in cols.iter_mut().zip(&tref.column_aliases) {
-            col.name = alias.clone();
+            col.0 = alias.clone();
         }
         Ok(cols)
     };
     if let Some((func_name, args)) = &tref.table_func {
+        let empty = BindScope::new(crate::ScopeId(0));
         for a in args {
-            infer_expr_params(a, &[], params);
+            infer_expr_params(a, &empty, params);
         }
         let col_ty = match func_name.as_str() {
             "GENERATE_SERIES" | "PG_PARTITION_ANCESTORS" => DataType::Int64,
@@ -377,47 +340,20 @@ fn describe_table_ref(
                 });
             }
         };
-        let mut cols = vec![ScopeCol {
-            natural_shadow: false,
-            qualifier: Some(qual.clone()),
-            name: qual.clone(),
-            data_type: col_ty,
-        }];
+        let mut cols = vec![(qual.clone(), col_ty)];
         if tref.with_ordinality {
-            cols.push(ScopeCol {
-                natural_shadow: false,
-                qualifier: Some(qual.clone()),
-                name: "ordinality".to_owned(),
-                data_type: DataType::Int64,
-            });
+            cols.push(("ordinality".to_owned(), DataType::Int64));
         }
         return apply_aliases(cols);
     }
     if let Some(sub) = &tref.subquery {
-        let sub_cols = describe_select(reader, sub, ctes, params)?;
-        let cols = sub_cols
-            .into_iter()
-            .map(|(name, data_type)| ScopeCol {
-                natural_shadow: false,
-                qualifier: Some(qual.clone()),
-                name,
-                data_type,
-            })
-            .collect();
-        return apply_aliases(cols);
+        return apply_aliases(describe_select(reader, sub, ctes, params)?);
     }
     if let Some((_, cte_cols)) = ctes.iter().rev().find(|(n, _)| *n == tref.name) {
-        return Ok(cte_cols
-            .iter()
-            .map(|(name, data_type)| ScopeCol {
-                natural_shadow: false,
-                qualifier: Some(qual.clone()),
-                name: name.clone(),
-                data_type: *data_type,
-            })
-            .collect());
+        return Ok(cte_cols.to_vec());
     }
-    table_scope_cols(reader, &tref.name, Some(qual))
+    let tid = reader.table_id(&tref.name)?;
+    Ok(table_cols(&reader.table_def(tid)?))
 }
 
 fn describe_select(
@@ -452,37 +388,22 @@ fn describe_select_opt(
         ctes.push((cte.name.clone(), std::sync::Arc::from(cols)));
     }
 
-    let mut scope: Vec<ScopeCol> = Vec::new();
     let check_col_limit = |len: usize| -> Result<()> {
         crate::Limit::Columns.check(len, || "query".into())?;
         Ok(())
     };
+    let mut scope = BindScope::new(crate::ScopeId(0));
     if let Some(from) = &select.from {
         let cols = describe_table_ref(reader, from, &ctes, params)?;
-        check_col_limit(scope.len().saturating_add(cols.len()))?;
-        scope.extend(cols);
+        scope.push_item(Some(from.qualifier()), &cols)?;
     }
     for j in &select.joins {
-        let prev_len = scope.len();
         let right = describe_table_ref(reader, &j.table, &ctes, params)?;
-        if j.natural {
-            check_col_limit(scope.len().saturating_add(right.len()))?;
-            for mut rc in right {
-                rc.natural_shadow = scope[..prev_len]
-                    .iter()
-                    .any(|lc| !lc.natural_shadow && lc.name == rc.name);
-                scope.push(rc);
-            }
-        } else {
-            check_col_limit(scope.len().saturating_add(right.len()))?;
-            scope.extend(right);
-        }
+        let joined = scope.push_join(Some(j.table.qualifier()), &right, j.natural)?;
         if let Some(on) = &j.on {
             infer_expr_params(on, &scope, params);
         }
-        if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
-            scope.truncate(prev_len);
-        }
+        scope.close_join(j.kind, &joined);
     }
     if let Some(f) = &select.filter {
         infer_expr_params(f, &scope, params);
@@ -518,43 +439,39 @@ fn describe_select_opt(
         check_col_limit(out.len().saturating_add(1))?;
         match item {
             SelectItem::Wildcard => {
-                check_col_limit(out.len().saturating_add(scope.len()))?;
-                for sc in scope.iter().filter(|sc| !sc.natural_shadow) {
-                    out.push((sc.name.clone(), Some(sc.data_type)));
+                check_col_limit(out.len().saturating_add(scope.entries.len()))?;
+                for e in scope.star() {
+                    out.push((e.name.clone(), Some(e.binding.data_type)));
                 }
             }
             SelectItem::QualifiedWildcard(qual) => {
                 let mut found = false;
-                for sc in &scope {
-                    if sc.qualifier.as_deref() == Some(qual.as_str()) {
-                        found = true;
-                        check_col_limit(out.len().saturating_add(1))?;
-                        out.push((sc.name.clone(), Some(sc.data_type)));
-                    }
+                for e in scope.qualified_star(qual) {
+                    found = true;
+                    check_col_limit(out.len().saturating_add(1))?;
+                    out.push((e.name.clone(), Some(e.binding.data_type)));
                 }
                 if !found {
                     return Err(Error::UnknownTableName { name: qual.clone() });
                 }
             }
             SelectItem::Column { col, alias } => {
-                let sc =
-                    resolve_scope_col(&scope, col).ok_or_else(|| Error::UnknownColumnName {
-                        name: col.column.clone(),
-                    })?;
-                let name = alias.clone().unwrap_or_else(|| sc.name.clone());
-                out.push((name, Some(sc.data_type)));
+                let dt = resolve_type(&scope, col).ok_or_else(|| Error::UnknownColumnName {
+                    name: col.column.clone(),
+                })?;
+                let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                out.push((name, Some(dt)));
             }
             SelectItem::Agg { func, col, alias } => {
-                let input_ty = match col {
-                    None => None,
-                    Some(c) => Some(
-                        resolve_scope_col(&scope, c)
-                            .ok_or_else(|| Error::UnknownColumnName {
+                let input_ty =
+                    match col {
+                        None => None,
+                        Some(c) => Some(resolve_type(&scope, c).ok_or_else(|| {
+                            Error::UnknownColumnName {
                                 name: c.column.clone(),
-                            })?
-                            .data_type,
-                    ),
-                };
+                            }
+                        })?),
+                    };
                 let name = alias.clone().unwrap_or_else(|| match (func, col) {
                     (AggFunc::Count, None) => "count".to_owned(),
                     (_, Some(c)) => format!("{}_{}", agg_fn_name(*func), c.column),
@@ -625,15 +542,8 @@ pub fn describe_returning_items(
     items: &[SelectItem],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
-    let scope: Vec<ScopeCol> = def
-        .live_columns()
-        .map(|(_, col)| ScopeCol {
-            natural_shadow: false,
-            qualifier: Some(def.name.clone()),
-            name: col.name.clone(),
-            data_type: col.data_type,
-        })
-        .collect();
+    let mut scope = BindScope::new(crate::ScopeId(0));
+    scope.push_item(Some(def.name.clone()), &table_cols(def))?;
     for item in items {
         if let SelectItem::Expr { expr, .. } = item {
             infer_expr_params(expr, &scope, params);
@@ -647,14 +557,14 @@ pub fn describe_returning_items(
     };
     for (i, item) in items.iter().enumerate() {
         let add = match item {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => scope.len(),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => scope.entries.len(),
             _ => 1,
         };
         check_width(out.len(), add)?;
         match item {
             SelectItem::Wildcard => {
-                for sc in &scope {
-                    out.push((sc.name.clone(), sc.data_type));
+                for e in &scope.entries {
+                    out.push((e.name.clone(), e.binding.data_type));
                 }
             }
             SelectItem::QualifiedWildcard(qual) => {
@@ -666,17 +576,16 @@ pub fn describe_returning_items(
                         ),
                     });
                 }
-                for sc in &scope {
-                    out.push((sc.name.clone(), sc.data_type));
+                for e in &scope.entries {
+                    out.push((e.name.clone(), e.binding.data_type));
                 }
             }
             SelectItem::Column { col, alias } => {
-                let sc =
-                    resolve_scope_col(&scope, col).ok_or_else(|| Error::UnknownColumnName {
-                        name: col.column.clone(),
-                    })?;
-                let name = alias.clone().unwrap_or_else(|| sc.name.clone());
-                out.push((name, sc.data_type));
+                let dt = resolve_type(&scope, col).ok_or_else(|| Error::UnknownColumnName {
+                    name: col.column.clone(),
+                })?;
+                let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                out.push((name, dt));
             }
             SelectItem::Agg { .. } => {
                 return Err(Error::InvalidQuery {
@@ -759,7 +668,11 @@ pub fn describe_stmt_with_hints(
                                 if let SqlExpr::Param(idx) = e {
                                     set_param(&mut param_types, *idx, ty);
                                 } else {
-                                    infer_expr_params(e, &[], &mut param_types);
+                                    infer_expr_params(
+                                        e,
+                                        &BindScope::new(crate::ScopeId(0)),
+                                        &mut param_types,
+                                    );
                                 }
                             }
                         }
@@ -778,13 +691,8 @@ pub fn describe_stmt_with_hints(
                 ..
             }) = on_conflict
             {
-                let mut scope = table_scope_cols(reader, table, Some(table.clone()))?;
-                scope.extend(def.live_columns().map(|(_, col)| ScopeCol {
-                    natural_shadow: false,
-                    qualifier: Some("excluded".to_owned()),
-                    name: col.name.clone(),
-                    data_type: col.data_type,
-                }));
+                let mut scope = table_scope(reader, table, table.clone())?;
+                scope.push_item(Some("excluded".to_owned()), &table_cols(&def))?;
                 for (col_name, expr) in assignments {
                     let cid =
                         live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
@@ -814,7 +722,7 @@ pub fn describe_stmt_with_hints(
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
-            let scope = table_scope_cols(reader, table, Some(table.clone()))?;
+            let scope = table_scope(reader, table, table.clone())?;
             for (col_name, expr) in assignments {
                 let cid = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
                     name: col_name.clone(),
@@ -841,7 +749,7 @@ pub fn describe_stmt_with_hints(
         } => {
             let tid = reader.table_id(table)?;
             let def = reader.table_def(tid)?;
-            let scope = table_scope_cols(reader, table, Some(table.clone()))?;
+            let scope = table_scope(reader, table, table.clone())?;
             if let Some(f) = filter {
                 infer_expr_params(f, &scope, &mut param_types);
             }
@@ -964,11 +872,7 @@ pub fn rewrite_json_dot_paths(
     let mut qualifiers: Vec<String> = Vec::new();
     let mut json_cols: Vec<String> = Vec::new();
     let mut inspect_tref = |tr: &TableRef| {
-        qualifiers.push(tr.alias.clone().unwrap_or_else(|| {
-            tr.name
-                .rsplit_once('.')
-                .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
-        }));
+        qualifiers.push(tr.qualifier());
         if tr.subquery.is_none()
             && let Ok(tid) = reader.table_id(&tr.name)
             && let Ok(def) = reader.table_def(tid)
