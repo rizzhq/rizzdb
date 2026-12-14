@@ -48,3 +48,28 @@ Performance to recover here: at `ee0fcc3` short queries (`rizzdb-sqlbench`, 50k 
 run 5% to 25% slower than at the baseline `046e439` (tens of microseconds, accumulated over
 ISS-4gts, ISS-1mda and ISS-vjtv). The milestone's performance gate needs them back within noise.
 
+## Plan and progress
+
+Done (commits `e25eee6`, `3721686`):
+- `vec_expr::CompiledExpr::Row` evaluates a bound `TypedExpr` no vector kernel covers row by
+  row inside the batch (`eval_typed_expr`), typing the column from its values as the row path
+  did; a result with such a column is reconciled once complete.
+- The vector scan runs `ORDER BY` (the binder classifies each key as an output column or an
+  input expression), `DISTINCT`, `OFFSET`, `LIMIT` and `t.*`. Instrumented over the fast suites,
+  the single-table row loop in `exec_scan_with_exprs` is reached only by joins (ISS-d931) and
+  by statements the binder rejects.
+
+Next:
+1. Aggregates: one typed aggregate executor for every expression aggregate. Group keys and
+   aggregate arguments bind once against the scan's schema and evaluate per batch
+   (`compile_typed_expr`, vector or `Row`), folding into the existing accumulators
+   (`ExprAggState`: `STRING_AGG`, `DISTINCT`, `SUM` widening on overflow); post-aggregate
+   items, `HAVING` and `ORDER BY` bind against the `[groups..., aggregates...]` output and run
+   as compiled expressions. The grouping rules (alias expansion, ungrouped-column errors)
+   move into `rizzdb-sql`. Instrumented, the remaining row-loop reasons were `STRING_AGG`,
+   `SUM` overflow widening, `MIN` over `Json`, and an outer join.
+2. Errors the binder raises replace the row loop's for single-table statements; then
+   `exec_scan_with_exprs` / `exec_agg_from_rows` keep only the join input (ISS-d931).
+3. `unify_float_branch_exprs` / `coerce_select_branches_in_meta` lose their consumer and go.
+4. Same-host A/B, including the short-query regression listed above.
+
