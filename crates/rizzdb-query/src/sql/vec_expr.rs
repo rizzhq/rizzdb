@@ -96,6 +96,8 @@ pub(super) enum CompiledExpr {
         else_expr: Option<Box<CompiledExpr>>,
         dt: DataType,
     },
+    /// `CAST(expr AS DOUBLE PRECISION)` of an `Int64` expression.
+    IntToFloat(Box<CompiledExpr>),
     /// A bound expression no vector kernel covers, evaluated row by row inside the batch
     /// (`eval_typed_expr`) and collected into a column of its static type.
     Row {
@@ -115,6 +117,7 @@ impl CompiledExpr {
             | Self::CaseSimple { dt, .. }
             | Self::Row { dt, .. } => *dt,
             Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => DataType::Int64,
+            Self::IntToFloat(_) => DataType::Float64,
             Self::Cmp { .. }
             | Self::InTextLits { .. }
             | Self::InIntLits { .. }
@@ -138,7 +141,10 @@ impl CompiledExpr {
             Self::Cmp { lhs, rhs, .. } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
                 lhs.may_error() || rhs.may_error()
             }
-            Self::Not(e) | Self::IsNull(e) | Self::LikeConst { expr: e, .. } => e.may_error(),
+            Self::Not(e)
+            | Self::IsNull(e)
+            | Self::IntToFloat(e)
+            | Self::LikeConst { expr: e, .. } => e.may_error(),
             Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => false,
             Self::CaseCond {
                 branches,
@@ -395,6 +401,17 @@ fn compile_typed_expr_hint(
                 }
                 _ => return Err(CompileSkip::Unsupported),
             };
+            // `Int64` with `Float64` computes in `Float64` (the numeric promotion).
+            let widen = |e: CompiledExpr| match e.data_type() {
+                DataType::Int64 => CompiledExpr::IntToFloat(Box::new(e)),
+                _ => e,
+            };
+            let (lhs, rhs) = match (lhs.data_type(), rhs.data_type()) {
+                (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64) => {
+                    (widen(lhs), widen(rhs))
+                }
+                _ => (lhs, rhs),
+            };
             let dt = lhs.data_type();
             if dt != rhs.data_type() || !matches!(dt, DataType::Int64 | DataType::Float64) {
                 return Err(CompileSkip::Unsupported);
@@ -405,6 +422,20 @@ fn compile_typed_expr_hint(
                 rhs: Box::new(rhs),
                 dt,
             })
+        }
+        TypedExpr::Cast {
+            expr: a,
+            target:
+                rizzdb_core::CastTarget::Scalar {
+                    data_type: DataType::Float64,
+                    bound: None,
+                },
+        } => {
+            let inner = compile_typed_expr_hint(a, Some(DataType::Int64))?;
+            if inner.data_type() != DataType::Int64 {
+                return Err(CompileSkip::Unsupported);
+            }
+            Ok(CompiledExpr::IntToFloat(Box::new(inner)))
         }
         TypedExpr::Neg { expr: a, .. } => {
             let inner = compile_typed_expr_hint(a, null_hint)?;
@@ -785,6 +816,19 @@ pub(super) fn eval_column(expr: &CompiledExpr, batch: &ResultBatch) -> Result<Co
         CompiledExpr::Lit { val, dt } => Ok(lit_column(val, *dt, n)),
         CompiledExpr::BinOp { op, lhs, rhs, dt } => eval_binop(*op, lhs, rhs, *dt, batch),
         CompiledExpr::Neg { expr: inner, dt } => eval_neg(inner, *dt, batch),
+        CompiledExpr::IntToFloat(inner) => {
+            let col = eval_column(inner, batch)?;
+            let ColumnVec::Int64(v) = col.data() else {
+                unreachable!("checked Int64 cast operand");
+            };
+            #[expect(clippy::cast_precision_loss, reason = "SQL integer to double cast")]
+            let out: Vec<F64> = v.iter().map(|&x| F64::new(x as f64)).collect();
+            Ok(Column::typed(
+                DataType::Float64,
+                ColumnVec::Float64(out),
+                col.validity().to_vec(),
+            ))
+        }
         CompiledExpr::Cmp { op, lhs, rhs } => eval_cmp(*op, lhs, rhs, batch),
         CompiledExpr::InTextLits { col, lits } => {
             Ok(eval_in_text_lits(&batch.columns()[*col], lits))

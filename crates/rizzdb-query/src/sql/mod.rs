@@ -539,6 +539,11 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
+    if !select.joins.is_empty()
+        && let Some(rs) = join_tree::exec_select(reader, select)?
+    {
+        return Ok(rs);
+    }
     if expr_eval::select_needs_expr_eval(select)
         || expr_eval::select_has_non_coercible_mixed_cmp(reader, select)
     {
@@ -721,6 +726,20 @@ pub(super) struct PlainPlan {
 }
 
 impl PlainPlan {
+    /// A plan whose rows are `tree`'s outputs.
+    fn from_tree(tree: join_tree::JoinTree) -> Self {
+        Self {
+            opt: LogicalPlan::Empty {
+                schema: tree.schema(),
+            },
+            joined: Some(Box::new(tree)),
+            physical: None,
+            distinct: false,
+            offset: 0,
+            limit: None,
+        }
+    }
+
     pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
         use rizzdb_core::profile::{self, Phase};
         let logical = match binder::bind_select(&ReaderCatalog(reader), select) {

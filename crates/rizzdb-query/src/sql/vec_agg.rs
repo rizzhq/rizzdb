@@ -188,13 +188,7 @@ pub(super) fn exec_aggregate(
             }
         });
     }
-    let out_ok = plan.items.iter().all(|(_, e)| reads_agg_row(e))
-        && plan.having.as_ref().is_none_or(reads_agg_row)
-        && plan.order_by.iter().all(|o| match &o.target {
-            BoundOrderTarget::OutputSlot(_) => true,
-            BoundOrderTarget::Expr(e) => reads_agg_row(e),
-        });
-    if !out_ok {
+    if !output_reads_agg_row(&plan) {
         return Ok(None);
     }
     let fold = Fold {
@@ -203,12 +197,33 @@ pub(super) fn exec_aggregate(
         args: &args,
         plan: &plan,
     };
+    let again = || Ok(super::PlainPlan::prepare(reader, input.base_stmt).ok());
+    run_fold(reader, select, &fold, scan, &again)
+}
 
-    let direct = direct_projection(&plan, select);
+/// Whether the plan's output, `HAVING` and order keys read only the aggregate row.
+fn output_reads_agg_row(plan: &AggregatePlan) -> bool {
+    plan.items.iter().all(|(_, e)| reads_agg_row(e))
+        && plan.having.as_ref().is_none_or(reads_agg_row)
+        && plan.order_by.iter().all(|o| match &o.target {
+            BoundOrderTarget::OutputSlot(_) => true,
+            BoundOrderTarget::Expr(e) => reads_agg_row(e),
+        })
+}
+
+/// Folds `scan` and finishes the statement. When `SUM` passes `Int64` in the columnar fold, it
+/// folds again (`again`) with the widening accumulators.
+fn run_fold(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    fold: &Fold<'_>,
+    scan: super::PlainPlan,
+    again: &dyn Fn() -> Result<Option<super::PlainPlan>>,
+) -> Result<Option<ResultSet>> {
+    let direct = direct_projection(fold.plan, select);
     let columnar = if fold.columnar_fits() {
         match fold.columnar(reader, scan, direct.as_ref()) {
             Ok(r) => Some(r),
-            // SUM past Int64: fold again with the widening accumulators.
             Err(Error::NumericOverflow) => None,
             Err(e) => return Err(e),
         }
@@ -219,13 +234,70 @@ pub(super) fn exec_aggregate(
         Some(Folded::Direct(rs)) => return Ok(Some(rs)),
         Some(Folded::Rows(rows)) => rows,
         None => {
-            let Ok(scan) = super::PlainPlan::prepare(reader, input.base_stmt) else {
+            let Some(scan) = again()? else {
                 return Ok(None);
             };
             fold.states(reader, scan)?
         }
     };
-    finish(select, &plan, agg_rows).map(Some)
+    finish(select, fold.plan, agg_rows).map(Some)
+}
+
+/// Runs a grouped `SELECT` over joined tables: the join tree produces the grouping keys and
+/// aggregate arguments, and the fold reads them as columns. `None` when it does not plan as a
+/// join tree.
+pub(super) fn exec_join_aggregate(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    bound: &BoundSelect,
+) -> Result<Option<ResultSet>> {
+    let plan = AggregatePlan::from_bound(bound)?;
+    if !output_reads_agg_row(&plan) {
+        return Ok(None);
+    }
+    let mut inputs: Vec<TypedExpr> = plan.groups.clone();
+    let mut at: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(plan.aggs.len());
+    for a in &plan.aggs {
+        match a {
+            PlanAgg::Std(_, None) => at.push((None, None)),
+            PlanAgg::Std(_, Some(e)) => {
+                at.push((Some(inputs.len()), None));
+                inputs.push(e.clone());
+            }
+            PlanAgg::StringAgg { expr, delim, .. } => {
+                at.push((Some(inputs.len()), Some(inputs.len() + 1)));
+                inputs.push(expr.clone());
+                inputs.push(delim.clone());
+            }
+        }
+    }
+    let Some(tree) = super::join_tree::JoinTree::plan(reader, bound, &inputs)? else {
+        return Ok(None);
+    };
+    let types = tree.output_types();
+    let col = |i: usize| {
+        compile_typed_expr(&super::join_tree::column(i, types[i])).expect("a column compiles")
+    };
+    let groups: Vec<CompiledExpr> = (0..plan.groups.len()).map(col).collect();
+    let args: Vec<(Option<CompiledExpr>, Option<CompiledExpr>)> =
+        at.iter().map(|(a, d)| (a.map(col), d.map(col))).collect();
+    let fold = Fold {
+        filter: None,
+        groups: &groups,
+        args: &args,
+        plan: &plan,
+    };
+    let again = || {
+        Ok(super::join_tree::JoinTree::plan(reader, bound, &inputs)?
+            .map(super::PlainPlan::from_tree))
+    };
+    run_fold(
+        reader,
+        select,
+        &fold,
+        super::PlainPlan::from_tree(tree),
+        &again,
+    )
 }
 
 /// Remaps depth-0 input slots to scanned column positions; `None` when one is not scanned.
