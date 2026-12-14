@@ -1,12 +1,13 @@
 ---
 id: ISS-h7w8
 title: "Plain statements plan from the one bound statement; the logical binder is deleted"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0032
 depends: []
 created: 2026-12-14
 adrs: [ADR-0073]
+closed: 2026-12-14
 ---
 
 # ISS-h7w8 — Plain statements plan from the one bound statement; the logical binder is deleted
