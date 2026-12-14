@@ -3,6 +3,7 @@ id: ISS-4dv9
 title: "Enforce MAX_JOINS, RETURNING MAX_COLUMNS, NATURAL JOIN shadowing, and scalar subquery type preservation"
 status: planned
 priority: P0
+milestone: MS-0032
 depends: []
 created: 2026-12-14
 ---

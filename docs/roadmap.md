@@ -17,11 +17,18 @@ scripts/records.py issue next                       # what to work on
   below or address open P0 follow-ups `ISS-0wfc` and `ISS-4dv9`).
 
 ## Next
+- [MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits](milestones/0032-structural-convergence-single-binder-streaming.md):
+  open P0s `ISS-0wfc` and `ISS-4dv9` first, then central `QueryLimits` & iterative `Drop`
+  (`ISS-w8pv`), streaming `Txn` cursors (`ISS-4gts`) with a deny lint on monolithic read APIs
+  (`ISS-v17h`), one `SqlBinder` namespace (`ISS-1mda`) feeding describe (`ISS-vjtv`) and typed
+  subquery/`UNION` handling (`ISS-g9mk`), bound correlated subqueries (`ISS-4k7w`), and one
+  `Operator` pipeline replacing the `expr_eval` fallback interpreter (`ISS-gkw3`); precedes
+  `MS-0023`.
 - [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
   scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
   `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`
-  (`ISS-yrwr`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`), repeatable `scripts/bench-smoke.py`
-  (`ISS-steg`), and `xtask` multi-row fetch/scan budget/cancel audit lint (`ISS-v17h`).
+  (`ISS-yrwr`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`), and repeatable
+  `scripts/bench-smoke.py` (`ISS-steg`).
 - [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
   (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),

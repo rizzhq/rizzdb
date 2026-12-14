@@ -3,6 +3,7 @@ id: ISS-0wfc
 title: "Stream and cancel-check Scan::RowRange, Scan::OrderedIndex, and ordered tie-group walks"
 status: planned
 priority: P0
+milestone: MS-0032
 depends: []
 created: 2026-12-14
 ---

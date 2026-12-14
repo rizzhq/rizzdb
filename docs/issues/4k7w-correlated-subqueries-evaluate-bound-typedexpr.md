@@ -1,0 +1,26 @@
+---
+id: ISS-4k7w
+title: "Correlated subqueries evaluate bound TypedExpr against outer rows instead of AST substitution"
+status: planned
+priority: P1
+milestone: MS-0032
+depends: [ISS-g9mk]
+created: 2026-12-14
+---
+
+# ISS-4k7w — Correlated subqueries evaluate bound TypedExpr against outer rows instead of AST substitution
+
+## Goal
+
+`subquery/correlated.rs` (3,230 LOC) evaluates correlated subqueries by substituting outer
+values into the `SqlExpr` AST per outer row, with its own string-level walkers and a
+`VirtualReader`, and re-infers types (`infer_corr_default_dt` against `EmptyCatalog`). It is a
+third execution path with its own scoping, typing, budgeting, and cancellation.
+
+When this issue closes, correlated subqueries are bound once (outer references as depth > 0
+bindings from `ISS-1mda`) and evaluated as `TypedExpr` / bound plans parameterized by outer rows;
+the cases a general decorrelation can handle are unnested into joins (cf.
+`refs/duckdb/src/planner/subquery/flatten_dependent_join.cpp`,
+`refs/datafusion/datafusion/optimizer/src/decorrelate.rs`), the rest run a parameterized subplan
+per distinct outer key under `ExecCtx`. AST substitution and the string walkers are deleted, and
+`correlated.rs` shrinks by at least half.

@@ -13,10 +13,9 @@ Eliminate recurring developer, CI, and audit friction surfaced across `MS-0028` 
 tightening static `xtask` guardrails, closeout/ADR checks, Loom test helpers, repeatable baseline
 benchmarking, and cloud-devbox CI tooling:
 
-- **Static `xtask` guardrails (`ISS-5qah`, `ISS-v17h`):** Scope the `ADR-0041` hidden-method lint
-  so `.cancel` no longer false-positives in `rizzdb-query`, and add an audit lint flagging
-  unchunked multi-row `multi_get`/`fetch_rows_columns`/`index_read` loops missing `BudgetGuard` or
-  `check_query_cancel()`.
+- **Static `xtask` guardrails (`ISS-5qah`):** Scope the `ADR-0041` hidden-method lint so
+  `.cancel` no longer false-positives in `rizzdb-query` (the multi-row read-API lint `ISS-v17h`
+  moved to `MS-0032`, where it becomes a deny rule over the streaming `Txn` cursors).
 - **Process & test-harness ergonomics (`ISS-dxb5`, `ISS-vbp1`):** Enforce ADR closeout checks in
   `scripts/records.py` (plus backfill `ADR-0030` amendment for `ISS-acg9`), document `SimVfs`'s
   `std::sync::Mutex` interaction with `#[cfg(loom)]`, and provide a shared Loom-safe in-memory
