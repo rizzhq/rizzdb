@@ -588,7 +588,6 @@ pub(super) fn unify_float_branch_exprs(
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
 /// column lookups; `ADR-0062`).
-#[allow(dead_code)]
 pub(super) fn eval_typed_expr(
     expr: &rizzdb_sql::TypedExpr,
     row: &[Value],
