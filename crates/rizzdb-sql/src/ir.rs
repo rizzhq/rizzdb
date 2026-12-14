@@ -2028,6 +2028,17 @@ pub fn bind_expr_in_meta(
     binder.bind_expr(expr, &scope, &mut [])
 }
 
+/// Binds a standalone [`SqlExpr`] in [`BindMode::Strict`] against an already built `scope`
+/// with no catalog (expressions over one row, such as DML assignments and constraints).
+///
+/// # Errors
+///
+/// The binder's errors for unknown or ambiguous columns and ill-typed operations.
+pub fn bind_expr_in_scope(expr: &SqlExpr, scope: &BindScope) -> Result<TypedExpr> {
+    let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Strict);
+    binder.bind_expr(expr, scope, &mut [])
+}
+
 /// Binds a standalone [`SqlExpr`] against a flat `(name, DataType)` + qualifier schema in
 /// [`BindMode::Permissive`] (used for metadata inference where subqueries or opaque catalog
 /// columns degrade cleanly to [`ExprType::Unknown`]).

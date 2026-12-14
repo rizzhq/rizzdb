@@ -1,5 +1,6 @@
 //! SQL DML execution (`INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, `RETURNING`, constraints; `ADR-0061`, `ADR-0062`).
 
+use super::row_expr::{RowExpr, RowScope, eval_constant_expr};
 use super::*;
 
 fn parse_finite_float_text(text: &str) -> Result<Value> {
@@ -37,8 +38,8 @@ pub(super) fn resolve_arg(arg: &SqlArg, params: &[Value]) -> Result<Value> {
 /// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an
 /// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (ADR-0056).
 pub struct CompiledTableConstraints {
-    defaults: HashMap<ColumnId, (String, SqlExpr)>,
-    checks: Vec<(Option<String>, SqlExpr)>,
+    defaults: HashMap<ColumnId, (String, RowExpr)>,
+    checks: Vec<(Option<String>, RowExpr)>,
 }
 
 impl CompiledTableConstraints {
@@ -47,12 +48,14 @@ impl CompiledTableConstraints {
         let mut defaults = HashMap::with_capacity(def.constraints.default_exprs.len());
         for (&cid, expr_sql) in &def.constraints.default_exprs {
             if !def.is_dropped(cid) {
-                defaults.insert(cid, (expr_sql.clone(), parse_sql_expr(expr_sql)?));
+                let bound = RowExpr::bind(&parse_sql_expr(expr_sql)?, &RowScope::Constant)?;
+                defaults.insert(cid, (expr_sql.clone(), bound));
             }
         }
         let mut checks = Vec::with_capacity(def.constraints.checks.len());
         for chk in &def.constraints.checks {
-            checks.push((chk.name.clone(), parse_sql_expr(&chk.expr)?));
+            let bound = RowExpr::bind(&parse_sql_expr(&chk.expr)?, &RowScope::Table(def))?;
+            checks.push((chk.name.clone(), bound));
         }
         Ok(Self { defaults, checks })
     }
@@ -77,7 +80,7 @@ impl CompiledTableConstraints {
             let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
                 v
             } else {
-                let val = check_finite_float(eval_no_row_expr(expr)?)?;
+                let val = check_finite_float(expr.eval_constant()?)?;
                 if let Value::Text(s) = &val
                     && dt != rizzdb_core::DataType::Text
                 {
@@ -109,7 +112,7 @@ impl CompiledTableConstraints {
             return Ok(());
         }
         for (name, expr) in &self.checks {
-            let val = eval_table_row_sql_expr(expr, def, row)?;
+            let val = expr.eval_row(def, row, None)?;
             match val {
                 Value::Bool(true) | Value::Null => {}
                 Value::Bool(false) => {
@@ -464,49 +467,6 @@ pub(super) fn expr_references_col(expr: &SqlExpr, col_name: &str) -> bool {
     }
 }
 
-pub(super) fn eval_no_row_expr(expr: &SqlExpr) -> Result<Value> {
-    expr_eval::eval_sql_expr(
-        expr,
-        &|c| {
-            Err(Error::InvalidQuery {
-                message: format!("column reference {:?} is not allowed here", c.column),
-            })
-        },
-        &|_, _| {
-            Err(Error::InvalidQuery {
-                message: "aggregate functions are not allowed here".to_owned(),
-            })
-        },
-    )
-}
-
-fn eval_table_row_sql_expr(expr: &SqlExpr, def: &TableDef, row: &Row) -> Result<Value> {
-    expr_eval::eval_sql_expr(
-        expr,
-        &|c| {
-            if let Some(t) = &c.table
-                && t != &def.name
-            {
-                return Err(Error::InvalidQuery {
-                    message: format!(
-                        "table qualifier {t:?} does not match target table {:?}",
-                        def.name
-                    ),
-                });
-            }
-            let cid = live_col_ci(def, &c.column).ok_or_else(|| Error::UnknownColumnName {
-                name: c.column.clone(),
-            })?;
-            Ok(row.slot(def, cid).clone())
-        },
-        &|_, _| {
-            Err(Error::InvalidQuery {
-                message: "aggregate functions are not allowed here".to_owned(),
-            })
-        },
-    )
-}
-
 pub(super) fn build_table_constraints(
     table_name: &str,
     columns: &[ColumnDef],
@@ -546,7 +506,7 @@ pub(super) fn build_table_constraints(
         let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
             v
         } else {
-            let v = check_finite_float(eval_no_row_expr(&parsed)?)?;
+            let v = check_finite_float(eval_constant_expr(&parsed)?)?;
             if let Value::Text(s) = &v
                 && col.data_type != rizzdb_core::DataType::Text
             {
@@ -633,7 +593,10 @@ fn resolve_insert_value(
                 return target.parse_assignment_value(s);
             }
             let bound = subst_expr(expr, params)?;
-            let evaluated = check_finite_float(eval_no_row_expr(&bound)?)?;
+            let evaluated = match &bound {
+                SqlExpr::Literal(v) => check_finite_float(v.clone())?,
+                _ => check_finite_float(eval_constant_expr(&bound)?)?,
+            };
             evaluated.coerce_numeric_literal(target)
         }
     }
@@ -733,37 +696,6 @@ fn validate_conflict_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Resu
     Ok(())
 }
 
-fn eval_conflict_row_sql_expr(
-    expr: &SqlExpr,
-    def: &TableDef,
-    existing: &Row,
-    excluded: &Row,
-) -> Result<Value> {
-    expr_eval::eval_sql_expr(
-        expr,
-        &|c| {
-            let cid = live_col_ci(def, &c.column).ok_or_else(|| Error::UnknownColumnName {
-                name: c.column.clone(),
-            })?;
-            match c.table.as_deref() {
-                Some("excluded") => Ok(excluded.slot(def, cid).clone()),
-                Some(t) if t != def.name => Err(Error::InvalidQuery {
-                    message: format!(
-                        "table qualifier {t:?} does not match target table {:?} or EXCLUDED",
-                        def.name
-                    ),
-                }),
-                _ => Ok(existing.slot(def, cid).clone()),
-            }
-        },
-        &|_, _| {
-            Err(Error::InvalidQuery {
-                message: "aggregate functions are not allowed in ON CONFLICT".to_owned(),
-            })
-        },
-    )
-}
-
 enum ConflictArbiter {
     PrimaryKey,
     UniqueIndex(rizzdb_core::IndexId),
@@ -774,7 +706,7 @@ enum BoundConflictAction {
     DoNothing,
     DoUpdate {
         assignments: Vec<(ColumnId, BoundUpdateExpr)>,
-        filter: Option<SqlExpr>,
+        filter: Option<RowExpr>,
     },
 }
 
@@ -810,7 +742,10 @@ fn bind_conflict_update_expr(
             if let SqlExpr::Literal(v) = &bound {
                 return Ok(BoundUpdateExpr::Literal(check_finite_float(v.clone())?));
             }
-            Ok(BoundUpdateExpr::Expr(bound))
+            Ok(BoundUpdateExpr::Expr(RowExpr::bind(
+                &bound,
+                &RowScope::Conflict(def),
+            )?))
         }
     }
 }
@@ -888,10 +823,10 @@ fn compile_on_conflict(
             }
             let bound_filter = filter
                 .as_ref()
-                .map(|f| -> Result<SqlExpr> {
+                .map(|f| -> Result<RowExpr> {
                     let b = subst_expr(f, params)?;
                     validate_conflict_row_expr(&b, def, "ON CONFLICT WHERE")?;
-                    Ok(b)
+                    RowExpr::bind(&b, &RowScope::Conflict(def))
                 })
                 .transpose()?;
             BoundConflictAction::DoUpdate {
@@ -947,7 +882,7 @@ fn probe_conflict_row(
 enum BoundReturningItem {
     Wildcard,
     Column(ColumnId),
-    Expr(SqlExpr),
+    Expr(RowExpr),
 }
 
 fn project_returning_rows(
@@ -1000,7 +935,10 @@ fn project_returning_rows(
             SelectItem::Expr { expr, .. } => {
                 let bound = subst_expr(expr, params)?;
                 validate_live_row_expr(&bound, def, "RETURNING")?;
-                bound_items.push(BoundReturningItem::Expr(bound));
+                bound_items.push(BoundReturningItem::Expr(RowExpr::bind(
+                    &bound,
+                    &RowScope::Table(def),
+                )?));
             }
         }
     }
@@ -1021,7 +959,7 @@ fn project_returning_rows(
                 }
                 BoundReturningItem::Column(cid) => vals.push(row.slot(def, *cid).clone()),
                 BoundReturningItem::Expr(expr) => {
-                    let v = check_finite_float(eval_table_row_sql_expr(expr, def, row)?)?;
+                    let v = check_finite_float(expr.eval_row(def, row, None)?)?;
                     vals.push(v);
                 }
             }
@@ -1115,7 +1053,7 @@ pub(super) fn exec_insert(
                         });
                     };
                     if let Some(cond) = filter {
-                        let v = eval_conflict_row_sql_expr(cond, &def, &existing, &proposed)?;
+                        let v = cond.eval_row(&def, &existing, Some(&proposed))?;
                         if !expr_eval::expect_bool_condition(v, "ON CONFLICT WHERE")? {
                             return Ok(());
                         }
@@ -1131,9 +1069,9 @@ pub(super) fn exec_insert(
                         let v = match expr {
                             BoundUpdateExpr::Default => compiled.eval_default(&def, *cid)?,
                             BoundUpdateExpr::Literal(lit) => lit.clone(),
-                            BoundUpdateExpr::Expr(e) => check_finite_float(
-                                eval_conflict_row_sql_expr(e, &def, &existing, &proposed)?,
-                            )?,
+                            BoundUpdateExpr::Expr(e) => {
+                                check_finite_float(e.eval_row(&def, &existing, Some(&proposed))?)?
+                            }
                         };
                         values[cid.index()] =
                             v.coerce_numeric_literal(def.columns[cid.index()].data_type)?;
@@ -1292,7 +1230,7 @@ fn single_pk_eq_literal(def: &TableDef, filter: Option<&SqlExpr>) -> Option<Valu
 enum BoundUpdateExpr {
     Default,
     Literal(Value),
-    Expr(SqlExpr),
+    Expr(RowExpr),
 }
 
 fn bind_update_expr(
@@ -1322,7 +1260,10 @@ fn bind_update_expr(
             if let SqlExpr::Literal(v) = &bound {
                 return Ok(BoundUpdateExpr::Literal(check_finite_float(v.clone())?));
             }
-            Ok(BoundUpdateExpr::Expr(bound))
+            Ok(BoundUpdateExpr::Expr(RowExpr::bind(
+                &bound,
+                &RowScope::Table(def),
+            )?))
         }
     }
 }
@@ -1337,7 +1278,7 @@ fn eval_bound_update_expr(
     match expr {
         BoundUpdateExpr::Default => compiled.eval_default(def, col_id),
         BoundUpdateExpr::Literal(v) => Ok(v.clone()),
-        BoundUpdateExpr::Expr(e) => check_finite_float(eval_table_row_sql_expr(e, def, row)?),
+        BoundUpdateExpr::Expr(e) => check_finite_float(e.eval_row(def, row, None)?),
     }
 }
 
